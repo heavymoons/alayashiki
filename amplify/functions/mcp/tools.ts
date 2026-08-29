@@ -157,17 +157,16 @@ export const tools: Tool[] = [
   {
     name: 'suggest_tags',
     description:
-      'Turn what you already have into this workspace\'s tags. Send raw material, not tags: the ' +
-      'output of `git remote get-url origin` if you are in a repository, the URLs you are reading ' +
-      'from or writing to, what a person calls this body of work, what kind of act this was, and ' +
-      'whether it is still current. This normalises them — one repository has one tag whichever ' +
-      'remote form you hold, one document has one tag however you reached it — and tells you what ' +
-      'it could not use. It also tells you which of the resulting tags this workspace already uses, ' +
-      'how often overall and how often lately, and — for ones it does not — the established names ' +
-      'closest to them, so the same ' +
-      'work does not end up under two names. Prefer an established tag over a new one unless what ' +
-      'you are describing really is something else. Call it before create_object or record_progress; ' +
-      'tags you pass to those are normalised the same way regardless.',
+      'Turn raw material into the tags this workspace uses, for the specific things you name. Send ' +
+      'the output of `git remote get-url origin` if you are in a repository, the URLs you are ' +
+      'working from, what a person calls this body of work, what kind of act this was, and whether ' +
+      'it is still current — not tags you have already written. One repository lands on one tag ' +
+      'whichever remote form you hold; one document lands on one tag however you reached it, and ' +
+      'anything it could not use comes back with the reason. For each result it says whether the ' +
+      'workspace already uses it and, when it does not, the established names closest to it, so ' +
+      'the same work does not end up under two names. For the vocabulary in use, call orient — ' +
+      'this answers only about the tags you asked about. Tags passed to create_object or ' +
+      'record_progress are normalised the same way regardless.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -215,9 +214,12 @@ export const tools: Tool[] = [
       ).flat()
 
       const byTag = new Map(known.map((entry) => [entry.tag, entry]))
+      // Scoped to what the caller named. Returning the workspace vocabulary
+      // here as well would make this and `orient` a confusable pair answering
+      // the same question, which is the overlap the design refuses.
       return {
         tags: suggestion.tags,
-        usage: suggestion.tags.map((tag) => {
+        candidates: suggestion.tags.map((tag) => {
           const entry = byTag.get(tag)
           return {
             tag,

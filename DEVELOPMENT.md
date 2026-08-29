@@ -44,6 +44,32 @@ pnpm build    # static export of the web UI
 `pnpm test` and `pnpm lint` need nothing from AWS. They cover the pure parts — index key shapes,
 normalization, the inline-storage boundary — and the backend definition's types.
 
+## Tests that need a database
+
+Most tests need nothing. The ones named `*.integration.test.ts` run the real
+handler modules against DynamoDB Local, because what they check is what a
+condition does — whether a compare-and-swap actually refuses a stale write,
+whether a child counter keeps a non-empty directory alive — and a mock is free
+to get exactly that wrong.
+
+```sh
+pnpm ddb:start          # docker, in-memory, shared database
+pnpm test:integration
+pnpm ddb:stop
+```
+
+**`-sharedDb` is not optional.** DynamoDB Local keeps a separate database per
+access key and region by default, so without it the tables a test creates are
+invisible to the handler that reads them, and every call fails with
+"Cannot do operations on a non-existent table".
+
+The tables are declared in [amplify/testing/tables.ts](amplify/testing/tables.ts),
+which restates the key schemas and indexes from the data schema. It is a
+duplicate, and the risk is real: move an index in one and not the other, and
+these tests pass against a shape production does not have.
+
+`pnpm test` skips them, so a machine without Docker still runs everything else.
+
 ## A sandbox
 
 ```sh

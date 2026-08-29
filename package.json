@@ -8,14 +8,17 @@
     "node": ">=22"
   },
   "scripts": {
-    "dev": "next dev",
     "build": "next build",
-    "start": "next start",
+    "ddb:start": "docker run -d --rm --name alayashiki-ddb -p 8123:8000 amazon/dynamodb-local:latest -jar DynamoDBLocal.jar -inMemory -sharedDb",
+    "ddb:stop": "docker rm -f alayashiki-ddb",
+    "dev": "next dev",
     "lint": "eslint . && tsc --noEmit",
-    "test": "vitest run",
-    "test:watch": "vitest",
     "sandbox": "ampx sandbox",
-    "sandbox:delete": "ampx sandbox delete"
+    "sandbox:delete": "ampx sandbox delete",
+    "start": "next start",
+    "test": "vitest run --exclude \"**/*.integration.test.ts\"",
+    "test:integration": "vitest run **/*.integration.test.ts",
+    "test:watch": "vitest"
   },
   "dependencies": {
     "aws-amplify": "^6.17.0",

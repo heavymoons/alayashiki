@@ -42,6 +42,29 @@ pnpm build    # Web UI の static export
 `pnpm test` と `pnpm lint` は AWS を必要としません。純粋な部分（index キーの形、正規化、inline 保存の
 境界）と、backend 定義の型を検証します。
 
+## データベースを必要とするテスト
+
+大半のテストは何も必要としません。`*.integration.test.ts` は、実際のハンドラの
+モジュールを DynamoDB Local に対して動かします。ここで確かめているのは**条件が
+実際に何をするか**（古いリビジョンへの書き込みを本当に拒否するか、childCount が
+非空ディレクトリを守るか）で、モックはまさにそこを自由に間違えられるためです。
+
+```sh
+pnpm ddb:start          # docker、インメモリ、共有データベース
+pnpm test:integration
+pnpm ddb:stop
+```
+
+**`-sharedDb` は省略できません。** DynamoDB Local は既定でアクセスキーとリージョン
+ごとに別のデータベースを持つため、これが無いとテストが作ったテーブルはハンドラから
+見えず、すべての呼び出しが「Cannot do operations on a non-existent table」で失敗します。
+
+テーブル定義は [amplify/testing/tables.ts](amplify/testing/tables.ts) にあり、データ
+スキーマのキー構成と index を書き写したものです。二重管理であり、リスクは実在します。
+片方で index を動かしてもう片方を忘れると、本番に無い形に対してテストが通ります。
+
+`pnpm test` はこれらを除外するので、Docker の無い環境でも他は全部動きます。
+
 ## sandbox
 
 ```sh

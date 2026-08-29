@@ -1,0 +1,144 @@
+/**
+ * The tables, as DynamoDB sees them.
+ *
+ * Amplify generates these from the schema in `amplify/data/resource.ts`; this
+ * restates the parts the handlers depend on — key schemas and the indexes they
+ * query — so the transaction paths can be exercised without AWS. It is a
+ * duplicate, and the risk that comes with one is real: if an index moves in the
+ * schema and not here, these tests pass against a shape production does not
+ * have. The alternative was leaving conditional writes and transactions
+ * untested, which is worse.
+ */
+import { CreateTableCommand, DeleteTableCommand, DynamoDBClient } from '@aws-sdk/client-dynamodb'
+import type { CreateTableCommandInput } from '@aws-sdk/client-dynamodb'
+
+type Index = { name: string; pk: string; sk?: string }
+
+type Definition = {
+  model: string
+  pk: string
+  sk?: string
+  indexes?: Index[]
+}
+
+export const DEFINITIONS: Definition[] = [
+  { model: 'Bootstrap', pk: 'pk' },
+  { model: 'Approval', pk: 'workspaceId', sk: 'username' },
+  { model: 'Workspace', pk: 'workspaceId' },
+  {
+    model: 'Member',
+    pk: 'workspaceId',
+    sk: 'memberId',
+    indexes: [{ name: 'byCognitoSub', pk: 'cognitoSub', sk: 'workspaceId' }],
+  },
+  {
+    model: 'Object',
+    pk: 'workspaceId',
+    sk: 'objectId',
+    indexes: [
+      { name: 'byWorkspaceUpdated', pk: 'wsUpdatedPk', sk: 'wsUpdatedSk' },
+      { name: 'byKindUpdated', pk: 'kindUpdatedPk', sk: 'kindUpdatedSk' },
+      { name: 'byKindTitle', pk: 'kindTitlePk', sk: 'normalizedTitle' },
+    ],
+  },
+  {
+    model: 'ObjectRevision',
+    pk: 'workspaceObjectId',
+    sk: 'revisionId',
+    indexes: [{ name: 'byActor', pk: 'actorPk', sk: 'actorSk' }],
+  },
+  {
+    model: 'TaskFacet',
+    pk: 'workspaceId',
+    sk: 'objectId',
+    indexes: [{ name: 'byStatusDue', pk: 'statusDuePk', sk: 'statusDueSk' }],
+  },
+  {
+    model: 'FileFacet',
+    pk: 'workspaceId',
+    sk: 'objectId',
+    indexes: [{ name: 'byParentName', pk: 'parentNamePk', sk: 'parentNameSk' }],
+  },
+  {
+    model: 'ObjectTag',
+    pk: 'workspaceObjectId',
+    sk: 'tag',
+    indexes: [{ name: 'byTag', pk: 'tagPk', sk: 'tagSk' }],
+  },
+  { model: 'TagStat', pk: 'workspaceId', sk: 'tag' },
+  { model: 'Artifact', pk: 'artifactId' },
+  {
+    model: 'ApiKey',
+    pk: 'tokenHash',
+    indexes: [
+      { name: 'byMemberCreated', pk: 'apiKeyMemberPk', sk: 'apiKeyMemberSk' },
+      { name: 'byKeyId', pk: 'apiKeyIdPk' },
+    ],
+  },
+  { model: 'MembershipEvent', pk: 'workspaceId', sk: 'eventSk' },
+]
+
+const attributes = (definition: Definition): CreateTableCommandInput['AttributeDefinitions'] => {
+  const names = new Set<string>([definition.pk, ...(definition.sk ? [definition.sk] : [])])
+  for (const index of definition.indexes ?? []) {
+    names.add(index.pk)
+    if (index.sk) names.add(index.sk)
+  }
+  // Every key attribute is a string here, as it is in the deployed tables:
+  // ids, composite sort keys and timestamps alike.
+  return Array.from(names).map((name) => ({ AttributeName: name, AttributeType: 'S' }))
+}
+
+export const tableName = (model: string, suffix: string): string => `${model}-${suffix}`
+
+/** Creates one deployment's worth of tables, isolated from other runs by the suffix. */
+export const createTables = async (client: DynamoDBClient, suffix: string): Promise<void> => {
+  for (const definition of DEFINITIONS) {
+    await client.send(
+      new CreateTableCommand({
+        TableName: tableName(definition.model, suffix),
+        BillingMode: 'PAY_PER_REQUEST',
+        AttributeDefinitions: attributes(definition),
+        KeySchema: [
+          { AttributeName: definition.pk, KeyType: 'HASH' },
+          ...(definition.sk ? [{ AttributeName: definition.sk, KeyType: 'RANGE' as const }] : []),
+        ],
+        GlobalSecondaryIndexes: definition.indexes?.length
+          ? definition.indexes.map((index) => ({
+              IndexName: index.name,
+              KeySchema: [
+                { AttributeName: index.pk, KeyType: 'HASH' as const },
+                ...(index.sk ? [{ AttributeName: index.sk, KeyType: 'RANGE' as const }] : []),
+              ],
+              Projection: { ProjectionType: 'ALL' as const },
+            }))
+          : undefined,
+      }),
+    )
+  }
+}
+
+export const dropTables = async (client: DynamoDBClient, suffix: string): Promise<void> => {
+  for (const definition of DEFINITIONS) {
+    await client
+      .send(new DeleteTableCommand({ TableName: tableName(definition.model, suffix) }))
+      .catch(() => undefined)
+  }
+}
+
+/** The environment the handlers read their table names from. */
+export const tableEnvironment = (suffix: string): Record<string, string> => ({
+  BOOTSTRAP_TABLE: tableName('Bootstrap', suffix),
+  APPROVAL_TABLE: tableName('Approval', suffix),
+  WORKSPACE_TABLE: tableName('Workspace', suffix),
+  MEMBER_TABLE: tableName('Member', suffix),
+  OBJECT_TABLE: tableName('Object', suffix),
+  REVISION_TABLE: tableName('ObjectRevision', suffix),
+  TASK_FACET_TABLE: tableName('TaskFacet', suffix),
+  FILE_FACET_TABLE: tableName('FileFacet', suffix),
+  OBJECT_TAG_TABLE: tableName('ObjectTag', suffix),
+  TAG_STAT_TABLE: tableName('TagStat', suffix),
+  ARTIFACT_TABLE: tableName('Artifact', suffix),
+  API_KEY_TABLE: tableName('ApiKey', suffix),
+  MEMBERSHIP_EVENT_TABLE: tableName('MembershipEvent', suffix),
+})

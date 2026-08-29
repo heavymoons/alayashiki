@@ -18,6 +18,7 @@ import {
 } from 'aws-amplify/auth'
 
 import { fetchViewer } from '@/lib/client'
+import { t } from '@/lib/i18n'
 import type { Viewer } from '@/lib/client'
 
 type Mode = 'signIn' | 'signUp'
@@ -262,7 +263,7 @@ export default function Home() {
   if (status.kind === 'loading') {
     return (
       <main className="shell">
-        <p>Loading…</p>
+        <p>{t('common.loading')}</p>
       </main>
     )
   }
@@ -302,12 +303,12 @@ export default function Home() {
           </p>
         )}
         <nav className="row">
-          <Link href="/notes">Notes</Link>
-          <Link href="/tasks">Tasks</Link>
-          <Link href="/files">Files</Link>
-          <Link href="/search">Search</Link>
-          <Link href="/account/keys">API keys</Link>
-          {status.viewer?.role === 'admin' ? <Link href="/admin/members">Members</Link> : null}
+          <Link href="/notes">{t('nav.notes')}</Link>
+          <Link href="/tasks">{t('nav.tasks')}</Link>
+          <Link href="/files">{t('nav.files')}</Link>
+          <Link href="/search">{t('nav.search')}</Link>
+          <Link href="/account/keys">{t('nav.keys')}</Link>
+          {status.viewer?.role === 'admin' ? <Link href="/admin/members">{t('nav.members')}</Link> : null}
         </nav>
 
         {emailVerified === false ? (
@@ -404,7 +405,7 @@ export default function Home() {
 
       {mode === 'signIn' ? (
         <button type="button" onClick={signInWithPasskey} disabled={busy || !email}>
-          Sign in with a passkey
+          {t('auth.passkey')}
         </button>
       ) : null}
 
