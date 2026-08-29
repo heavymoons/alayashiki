@@ -11,6 +11,7 @@ import { apiKeys } from './functions/api-keys/resource'
 import { bootstrap } from './functions/bootstrap/resource'
 import { mcp } from './functions/mcp/resource'
 import { members } from './functions/members/resource'
+import { reconcile } from './functions/reconcile/resource'
 import { storage } from './storage/resource'
 import { objects } from './functions/objects/resource'
 import { viewer } from './functions/viewer/resource'
@@ -26,6 +27,7 @@ const backend = defineBackend({
   bootstrap,
   mcp,
   members,
+  reconcile,
   objects,
   viewer,
 })
@@ -167,6 +169,9 @@ const bootstrapLambda = backend.bootstrap.resources.lambda
 
 const bootstrapTables = {
   BOOTSTRAP_TABLE: 'Bootstrap',
+  // Post confirmation consumes the administrator's approval; without one it
+  // creates no member.
+  APPROVAL_TABLE: 'Approval',
   WORKSPACE_TABLE: 'Workspace',
   MEMBER_TABLE: 'Member',
   OBJECT_TABLE: 'Object',
@@ -229,6 +234,18 @@ backend.mcp.addEnvironment('APPSYNC_ENDPOINT', backend.data.resources.cfnResourc
 tables['ApiKey']!.grantReadWriteData(backend.mcp.resources.lambda)
 tables['Member']!.grantReadData(backend.mcp.resources.lambda)
 
+/**
+ * A ceiling on how fast agents can arrive.
+ *
+ * Member count does not bound this — an agent writes far faster than a person,
+ * and the endpoint is reachable by anyone holding a key. Reserved concurrency
+ * is the limit that exists whether or not anything else is configured, and it
+ * also stops one workspace's agents from consuming the account's whole Lambda
+ * capacity.
+ */
+backend.mcp.resources.cfnResources.cfnFunction.reservedConcurrentExecutions = 10
+backend.objects.resources.cfnResources.cfnFunction.reservedConcurrentExecutions = 20
+
 backend.addOutput({ custom: { mcpEndpoint: mcpUrl.url } })
 
 /**
@@ -237,6 +254,7 @@ backend.addOutput({ custom: { mcpEndpoint: mcpUrl.url } })
  */
 const memberTables = {
   MEMBER_TABLE: 'Member',
+  APPROVAL_TABLE: 'Approval',
   WORKSPACE_TABLE: 'Workspace',
   API_KEY_TABLE: 'ApiKey',
   MEMBERSHIP_EVENT_TABLE: 'MembershipEvent',
@@ -306,6 +324,12 @@ for (const [variable, model] of Object.entries(artifactTables)) {
 }
 
 backend.artifacts.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
+
+// The sweeper reads artifact rows and deletes versions nothing names.
+backend.reconcile.addEnvironment('ARTIFACT_TABLE', tables['Artifact']!.tableName)
+backend.reconcile.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
+tables['Artifact']!.grantReadData(backend.reconcile.resources.lambda)
+bucket.grantReadWrite(backend.reconcile.resources.lambda)
 bucket.grantReadWrite(backend.artifacts.resources.lambda)
 
 // The viewer query reads one row and writes nothing.

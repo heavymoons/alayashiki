@@ -10,13 +10,21 @@ import {
   DynamoDBDocumentClient,
   GetCommand,
   PutCommand,
+  QueryCommand,
   TransactWriteCommand,
 } from '@aws-sdk/lib-dynamodb'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 
 import { MAX_ARTIFACT_BYTES, WORKSPACE_ID } from '../../shared/constants'
 import { newId } from '../../shared/ids'
-import { actorPk, actorSk, workspaceObjectId, wsUpdatedSk } from '../../shared/keys'
+import {
+  actorPk,
+  actorSk,
+  kindUpdatedSk,
+  tagSk,
+  workspaceObjectId,
+  wsUpdatedSk,
+} from '../../shared/keys'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
 const s3 = new S3Client({})
@@ -237,7 +245,13 @@ const completeUpload = async (event: ResolverEvent<CompleteArgs>) => {
   if (Number(head.ContentLength) !== Number(artifact.size)) {
     throw new Error('the uploaded size does not match what was declared')
   }
-  if (head.ChecksumSHA256 && head.ChecksumSHA256 !== String(artifact.checksumSha256)) {
+  // Fail closed on a missing checksum. Treating "absent" as "fine" would let an
+  // upload that S3 never checksummed through, which is exactly the case the
+  // declared checksum exists to catch.
+  if (!head.ChecksumSHA256) {
+    throw new Error('S3 returned no checksum for these bytes; refusing to commit')
+  }
+  if (head.ChecksumSHA256 !== String(artifact.checksumSha256)) {
     throw new Error('the uploaded checksum does not match what was declared')
   }
 
@@ -266,6 +280,17 @@ const completeUpload = async (event: ResolverEvent<CompleteArgs>) => {
   )
   if (!object) throw new Error('no such file')
 
+  // Every tag row's sort key carries the object's update time, so a write that
+  // leaves them behind puts this file in the wrong place in every tag listing.
+  const { Items: tagRows } = await db.send(
+    new QueryCommand({
+      TableName: table('OBJECT_TAG_TABLE'),
+      KeyConditionExpression: 'workspaceObjectId = :k',
+      ExpressionAttributeValues: { ':k': workspaceObjectId(WORKSPACE_ID, objectId) },
+      ConsistentRead: true,
+    }),
+  )
+
   // 4. Everything else, at once.
   await db.send(
     new TransactWriteCommand({
@@ -281,7 +306,9 @@ const completeUpload = async (event: ResolverEvent<CompleteArgs>) => {
               parentRevisionId: String(object.currentRevisionId),
               content: '',
               createdByActorId: memberId,
-              createdByAgent: event.arguments.agent ?? undefined,
+              // A signed-in caller is the web UI whatever it claims; only the
+              // MCP handler names an agent, from the key it verified.
+              createdByAgent: event.identity?.sub ? 'web' : (event.arguments.agent ?? undefined),
               createdAt: now,
               actorPk: actorPk(WORKSPACE_ID, memberId),
               actorSk: actorSk(now, revisionId),
@@ -305,13 +332,17 @@ const completeUpload = async (event: ResolverEvent<CompleteArgs>) => {
             Key: { workspaceId: WORKSPACE_ID, objectId },
             UpdateExpression:
               'SET currentRevisionId = :rev, updatedAt = :now, lastEditedByActorId = :actor,' +
-              ' wsUpdatedSk = :wsSk',
+              ' wsUpdatedSk = :wsSk, kindUpdatedSk = :kindSk',
             ConditionExpression: 'currentRevisionId = :expected AND attribute_not_exists(deletedAt)',
             ExpressionAttributeValues: {
               ':rev': revisionId,
               ':now': now,
               ':actor': memberId,
               ':wsSk': wsUpdatedSk(now, objectId),
+              // The kind listing orders by this. Updating only the feed key
+              // would leave a file that was just replaced sitting where it was
+              // a week ago in `/files`.
+              ':kindSk': kindUpdatedSk(now, objectId),
               ':expected': expectedRevisionId,
             },
           },
@@ -329,6 +360,14 @@ const completeUpload = async (event: ResolverEvent<CompleteArgs>) => {
             },
           },
         },
+        ...(tagRows ?? []).map((row) => ({
+          Update: {
+            TableName: table('OBJECT_TAG_TABLE'),
+            Key: { workspaceObjectId: String(row.workspaceObjectId), tag: String(row.tag) },
+            UpdateExpression: 'SET tagSk = :sk, updatedAt = :now',
+            ExpressionAttributeValues: { ':sk': tagSk(now, objectId), ':now': now },
+          },
+        })),
         {
           Update: {
             TableName: table('ARTIFACT_TABLE'),

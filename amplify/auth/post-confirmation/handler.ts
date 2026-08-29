@@ -61,7 +61,14 @@ export const handler: PostConfirmationTriggerHandler = async (event) => {
   // Not the bootstrap: an admin approved this person, so they get an ordinary
   // member row — conditioned on the workspace existing, so a confirmation that
   // matches nothing creates nothing and reaches nothing.
-  const created = await client.mutations.createApprovedMember({ memberId, email })
+  const created = await client.mutations.createApprovedMember({
+    memberId,
+    email,
+    // Cognito's own user name. The administrator's approval is recorded against
+    // it, and the write below consumes that approval — so a confirmation nobody
+    // approved creates nothing.
+    userName: event.userName,
+  })
   if (failed(created.errors)) {
     console.error(
       JSON.stringify({ event: 'membership.create.error', memberId, errors: created.errors }),

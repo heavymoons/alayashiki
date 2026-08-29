@@ -85,6 +85,19 @@ type ObjectRow = {
  * because it has already verified an API key and read the member off that row;
  * it reaches this API under an IAM identity no browser can obtain.
  */
+/**
+ * Which agent this write is attributed to.
+ *
+ * A signed-in person is the web UI, always, whatever the request says. Only the
+ * MCP handler may name an agent, because it takes the label from the `ApiKey`
+ * row it verified — an argument from a browser is a claim about somebody else's
+ * identity.
+ */
+const agentOf = (event: ResolverEvent<unknown>): string | undefined => {
+  if (event.identity?.sub) return 'web'
+  return (event.arguments as { agent?: string | null } | undefined)?.agent ?? undefined
+}
+
 const actorOf = (event: ResolverEvent<unknown>): string => {
   const fromToken = event.identity?.sub
   if (fromToken) return fromToken
@@ -380,7 +393,7 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
       revisionId,
       content,
       actorId: member.memberId,
-      agent: event.arguments.agent,
+      agent: agentOf(event),
       createdAt: now,
     }),
     {
@@ -520,7 +533,24 @@ const updateObject = async (event: ResolverEvent<UpdateArgs>) => {
     event.arguments.tags ?? before.filter((tag) => !tag.startsWith('userId:')),
     member.memberId,
   )
-  const status = (event.arguments.status ?? 'todo') as TaskStatus
+  // Read the facet before writing it: an update that only changes the title
+  // must not send a `done` task back to `todo`, and an omitted due date means
+  // "unchanged", not "cleared".
+  const facet =
+    current.kind === 'task'
+      ? (
+          await client.send(
+            new GetCommand({
+              TableName: table('TASK_FACET_TABLE'),
+              Key: { workspaceId: WORKSPACE_ID, objectId },
+              ConsistentRead: true,
+            }),
+          )
+        ).Item
+      : undefined
+  const status = (event.arguments.status ?? facet?.status ?? 'todo') as TaskStatus
+  const dueAt = event.arguments.dueAt ?? (facet?.dueAt as string | undefined)
+  const priority = event.arguments.priority ?? (facet?.priority as number | undefined)
 
   let written
   try {
@@ -531,13 +561,13 @@ const updateObject = async (event: ResolverEvent<UpdateArgs>) => {
       title,
       content,
       actorId: member.memberId,
-      agent: event.arguments.agent,
+      agent: agentOf(event),
       beforeTags: before,
       afterTags: after,
       now,
       facet:
         current.kind === 'task'
-          ? [taskFacetItem(objectId, status, event.arguments.dueAt, event.arguments.priority)]
+          ? [taskFacetItem(objectId, status, dueAt, priority)]
           : undefined,
     })
   } catch (error) {
@@ -583,7 +613,7 @@ const deleteObject = async (event: ResolverEvent<DeleteArgs>) => {
       parentRevisionId: current.currentRevisionId,
       content: String(previous?.content ?? ''),
       actorId: member.memberId,
-      agent: event.arguments.agent,
+      agent: agentOf(event),
       createdAt: now,
     }),
     {
@@ -734,6 +764,66 @@ const listTags = async (event: ResolverEvent<TagsArgs>) => {
           .reduce((total, [, value]) => total + Number(value ?? 0), 0),
         lastUsedAt: item.lastUsedAt ? String(item.lastUsedAt) : undefined,
       })),
+  }
+}
+
+type TasksArgs = {
+  status: string
+  limit?: number | null
+  cursor?: string | null
+  actorId?: string | null
+}
+
+/**
+ * One page of tasks in a status, by due date.
+ *
+ * Driven by `byStatusDue`, which is the index the screen exists to consume:
+ * anything that cannot be paged this way does not belong on this screen. Tasks
+ * with no due date sort under the sentinel rather than dropping out of the
+ * index, so "undated" still appears — at the end, where it belongs.
+ */
+const listTasks = async (event: ResolverEvent<TasksArgs>) => {
+  await requireMember(event)
+  const status = event.arguments.status as TaskStatus
+  const limit = Math.min(event.arguments.limit ?? 50, DRIVE_PAGE_SIZE)
+
+  const { Items, LastEvaluatedKey } = await client.send(
+    new QueryCommand({
+      TableName: table('TASK_FACET_TABLE'),
+      IndexName: 'byStatusDue',
+      KeyConditionExpression: 'statusDuePk = :pk',
+      ExpressionAttributeValues: { ':pk': statusDuePk(WORKSPACE_ID, status) },
+      Limit: limit,
+      ExclusiveStartKey: event.arguments.cursor
+        ? JSON.parse(Buffer.from(event.arguments.cursor, 'base64').toString('utf8'))
+        : undefined,
+    }),
+  )
+
+  const facets = Items ?? []
+  const objects = facets.length > 0 ? await batchGetObjects(facets.map((f) => String(f.objectId))) : []
+  const byId = new Map(objects.map((object) => [String(object.objectId), object]))
+
+  return {
+    items: facets
+      // Hydrate, then filter: the driving index knows nothing about tombstones,
+      // and a listing must not show one.
+      .map((facet) => ({ facet, object: byId.get(String(facet.objectId)) }))
+      .filter((row) => row.object && !row.object.deletedAt)
+      .map(({ facet, object }) => ({
+        objectId: String(facet.objectId),
+        title: String(object!.title),
+        snippet: object!.snippet ? String(object!.snippet) : undefined,
+        tags: (object!.tags ?? []) as string[],
+        status: String(facet.status),
+        dueAt: facet.dueAt ? String(facet.dueAt) : undefined,
+        priority: facet.priority !== undefined ? Number(facet.priority) : undefined,
+        currentRevisionId: String(object!.currentRevisionId),
+        updatedAt: String(object!.updatedAt),
+      })),
+    cursor: LastEvaluatedKey
+      ? Buffer.from(JSON.stringify(LastEvaluatedKey), 'utf8').toString('base64')
+      : undefined,
   }
 }
 
@@ -1059,9 +1149,17 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
   // Read what is current before writing, so the new object can link to it.
   const previous = await findContext({
     ...event,
-    arguments: { anchors, types: [type], limit: 20, actorId: event.arguments.actorId },
+    arguments: { anchors, types: [type], limit: 50, actorId: event.arguments.actorId },
   } as unknown as ResolverEvent<ContextArgs>)
-  const superseded = previous.items.filter((item) => item.status === 'current')
+  const superseded = previous.items.filter(
+    (item) =>
+      item.status === 'current' &&
+      // `findContext` unions its anchors, which is right for reading and wrong
+      // for retiring: a finding about A alone is not replaced by one about A
+      // and B together. Only something covering every anchor is the same
+      // subject.
+      anchors.every((anchor) => item.tags.includes(anchor)),
+  )
 
   const created = await createObject({
     ...event,
@@ -1076,7 +1174,7 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
         ...superseded.map((item) => `objectId:${item.objectId}`),
       ],
       actorId: event.arguments.actorId,
-      agent: event.arguments.agent,
+      agent: agentOf(event),
     },
   } as unknown as ResolverEvent<CreateArgs>)
 
@@ -1095,7 +1193,7 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
         title: current.title,
         content: String(revision?.content ?? ''),
         actorId: member.memberId,
-        agent: event.arguments.agent,
+        agent: agentOf(event),
         beforeTags: await loadTags(item.objectId),
         afterTags: mergeMachineTags(
           [...tags, 'status:superseded', `objectId:${created.objectId}`],
@@ -1293,7 +1391,7 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
       revisionId,
       content,
       actorId: member.memberId,
-      agent: event.arguments.agent,
+      agent: agentOf(event),
       createdAt: now,
     }),
     {
@@ -1405,7 +1503,7 @@ const renameNode = async (event: ResolverEvent<RenameNodeArgs>) => {
       title,
       content: String(previous?.content ?? ''),
       actorId: member.memberId,
-      agent: event.arguments.agent,
+      agent: agentOf(event),
       beforeTags: before,
       afterTags: after,
       now,
@@ -1475,7 +1573,7 @@ const moveNode = async (event: ResolverEvent<MoveNodeArgs>) => {
       title: current.title,
       content: String(previous?.content ?? ''),
       actorId: member.memberId,
-      agent: event.arguments.agent,
+      agent: agentOf(event),
       beforeTags: before,
       afterTags: after,
       now,
@@ -1515,14 +1613,15 @@ const deleteNode = async (event: ResolverEvent<DeleteNodeArgs>) => {
   const now = new Date().toISOString()
   const before = await loadTags(objectId)
 
+  const deleteRevisionId = newId()
   const items: NonNullable<TransactWriteCommandInput['TransactItems']> = [
     revisionItem({
       objectId,
-      revisionId: newId(),
+      revisionId: deleteRevisionId,
       parentRevisionId: current.currentRevisionId,
       content: String(previous?.content ?? ''),
       actorId: member.memberId,
-      agent: event.arguments.agent,
+      agent: agentOf(event),
       createdAt: now,
     }),
     {
@@ -1530,12 +1629,16 @@ const deleteNode = async (event: ResolverEvent<DeleteNodeArgs>) => {
         TableName: table('OBJECT_TABLE'),
         Key: { workspaceId: WORKSPACE_ID, objectId },
         UpdateExpression:
-          'SET deletedAt = :now, updatedAt = :now, lastEditedByActorId = :actor,' +
-          ' wsUpdatedSk = :wsSk, tags = :tags' +
+          'SET deletedAt = :now, updatedAt = :now, currentRevisionId = :rev,' +
+          ' lastEditedByActorId = :actor, wsUpdatedSk = :wsSk, tags = :tags' +
           ' REMOVE kindUpdatedPk, kindUpdatedSk, kindTitlePk',
         ConditionExpression: 'currentRevisionId = :expected AND attribute_not_exists(deletedAt)',
         ExpressionAttributeValues: {
           ':now': now,
+          // The tombstone is a revision like any other, and the object has to
+          // point at it: leaving `currentRevisionId` behind would make the
+          // deletion invisible to anything that reads the current revision.
+          ':rev': deleteRevisionId,
           ':actor': member.memberId,
           ':wsSk': wsUpdatedSk(now, objectId),
           ':expected': expectedRevisionId,
@@ -1579,7 +1682,7 @@ const deleteNode = async (event: ResolverEvent<DeleteNodeArgs>) => {
 
   await updateTagStats([], before, now)
   console.log(JSON.stringify({ event: 'node.deleted', objectId, kind: current.kind, actorId: member.memberId }))
-  return { objectId, revisionId: expectedRevisionId, updatedAt: now }
+  return { objectId, revisionId: deleteRevisionId, updatedAt: now }
 }
 
 /**
@@ -1652,6 +1755,8 @@ export const handler = async (event: ResolverEvent<never>) => {
       return recordFinding(event as unknown as ResolverEvent<FindingArgs>)
     case 'listTags':
       return listTags(event as unknown as ResolverEvent<TagsArgs>)
+    case 'listTasks':
+      return listTasks(event as unknown as ResolverEvent<TasksArgs>)
     case 'listChanges':
       return listChanges(event as unknown as ResolverEvent<ChangesArgs>)
     case 'recordProgress':

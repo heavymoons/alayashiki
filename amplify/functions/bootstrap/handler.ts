@@ -48,7 +48,7 @@ type ResolverEvent<Args> = {
 
 type ClaimArgs = { userName: string }
 type CompleteArgs = { userName: string; memberId: string; email?: string | null }
-type MemberArgs = { memberId: string; email?: string | null }
+type MemberArgs = { memberId: string; email?: string | null; userName: string }
 
 /**
  * Every write the sign-up path performs. The Cognito triggers call these as
@@ -288,6 +288,7 @@ const completeBootstrap = async ({
 const createApprovedMember = async ({
   memberId,
   email,
+  userName,
 }: MemberArgs): Promise<{ outcome: string }> => {
   const nowIso = new Date().toISOString()
 
@@ -302,6 +303,18 @@ const createApprovedMember = async ({
               TableName: table('WORKSPACE_TABLE'),
               Key: { workspaceId: WORKSPACE_ID },
               ConditionExpression: 'attribute_exists(workspaceId)',
+            },
+          },
+          {
+            // Deleting the approval is what proves one existed. Cognito's event
+            // looks the same for an approved sign-up and for a stale
+            // confirmation from a bootstrap claimant whose reservation lapsed;
+            // this row is the only thing that separates them, and consuming it
+            // here means one approval admits one person, once.
+            Delete: {
+              TableName: table('APPROVAL_TABLE'),
+              Key: { workspaceId: WORKSPACE_ID, username: userName },
+              ConditionExpression: 'attribute_exists(username)',
             },
           },
           {
@@ -328,7 +341,10 @@ const createApprovedMember = async ({
     )
   } catch (error) {
     if (isConditionalCheckFailure(error)) {
-      console.log(JSON.stringify({ event: 'membership.create.noop', memberId }))
+      // No approval, no workspace, or a member that already exists. In each of
+      // those cases nothing is created, and a confirmed user without a `Member`
+      // row reaches nothing.
+      console.log(JSON.stringify({ event: 'membership.create.declined', memberId, userName }))
       return { outcome: 'noop' }
     }
     console.error(

@@ -365,6 +365,31 @@ const schema = a
       .disableOperations(['queries', 'mutations', 'subscriptions'])
       .authorization((allow) => [allow.authenticated()]),
 
+    /**
+     * An administrator's decision to admit someone, waiting for them to confirm.
+     *
+     * Post confirmation cannot tell an approved sign-up from a stale one on its
+     * own: Cognito hands it the same event either way, and "the workspace
+     * exists" is true for both. Without this row, a delayed confirmation from a
+     * bootstrap claimant whose reservation had lapsed becomes an ordinary
+     * member — approved by nobody, and able to read everything.
+     *
+     * The row is written by `approveMember`, and consumed in the same
+     * transaction that creates the `Member`, so it admits exactly one person
+     * once.
+     */
+    Approval: a
+      .model({
+        workspaceId: a.id().required(),
+        /** The Cognito user name, which is what the trigger receives. */
+        username: a.id().required(),
+        approvedByActorId: a.string().required(),
+        approvedAt: a.string().required(),
+      })
+      .identifier(['workspaceId', 'username'])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
     /** Where "who banned whom" is recorded, written in the same transaction as the change it describes. */
     MembershipEvent: a
       .model({
@@ -501,6 +526,25 @@ const schema = a
 
     MembershipEventList: a.customType({
       items: a.ref('MembershipEventEntry').array().required(),
+    }),
+
+    /** A task as the task screen shows it. */
+    TaskRow: a.customType({
+      objectId: a.string().required(),
+      title: a.string().required(),
+      snippet: a.string(),
+      tags: a.string().array(),
+      status: a.string().required(),
+      /** Absent means undated; those sort last rather than disappearing. */
+      dueAt: a.string(),
+      priority: a.integer(),
+      currentRevisionId: a.string().required(),
+      updatedAt: a.string().required(),
+    }),
+
+    TaskPage: a.customType({
+      items: a.ref('TaskRow').array().required(),
+      cursor: a.string(),
     }),
 
     /** A node in the tree, paired with the id that is its identity. */
@@ -945,6 +989,23 @@ const schema = a
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),
 
+    /**
+     * Tasks in one status, by due date — the screen and the index are the same
+     * shape on purpose. A screen that cannot name the index it pages is a
+     * screen that eventually scans.
+     */
+    listTasks: a
+      .query()
+      .arguments({
+        status: a.string().required(),
+        limit: a.integer(),
+        cursor: a.string(),
+        actorId: a.string(),
+      })
+      .returns(a.ref('TaskPage'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
     listChanges: a
       .query()
       .arguments({ since: a.string(), limit: a.integer(), actorId: a.string() })
@@ -1030,7 +1091,12 @@ const schema = a
 
     createApprovedMember: a
       .mutation()
-      .arguments({ memberId: a.string().required(), email: a.string() })
+      .arguments({
+        memberId: a.string().required(),
+        email: a.string(),
+        /** From Cognito's event, not from a client: the approval is keyed by it. */
+        userName: a.string().required(),
+      })
       .returns(a.ref('OperationOutcome'))
       .handler(a.handler.function(bootstrap))
       .authorization((allow) => [allow.groups([INTERNAL_ONLY])]),

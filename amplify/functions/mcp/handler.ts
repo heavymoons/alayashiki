@@ -16,6 +16,9 @@ const table = (variable: string): string => {
 
 const PROTOCOL_VERSION = '2024-11-05'
 
+/** How many requests one JSON-RPC batch may carry. */
+const MAX_BATCH = 20
+
 const INSTRUCTIONS = [
   "Alayashiki is a shared workspace: notes, tasks and their history, stored in the owner's own AWS account.",
   'It is also how several agents working on the same projects stay aware of each other.',
@@ -221,9 +224,17 @@ export const handler = async (event: FunctionUrlEvent) => {
   }
 
   if (Array.isArray(payload)) {
-    const responses = (await Promise.all(payload.map((item) => dispatch(item, caller)))).filter(
-      (item) => item !== null,
-    )
+    // A batch is bounded and sequential. Unbounded `Promise.all` turns one
+    // request into as many concurrent writes as the caller cares to name, which
+    // is the cheapest way to overwhelm a workspace from a single key.
+    if (payload.length > MAX_BATCH) {
+      return json(200, failure(null, -32600, `a batch may hold at most ${MAX_BATCH} requests`))
+    }
+    const responses: unknown[] = []
+    for (const item of payload) {
+      const response = await dispatch(item, caller)
+      if (response !== null) responses.push(response)
+    }
     return responses.length === 0 ? { statusCode: 202, body: '' } : json(200, responses)
   }
 

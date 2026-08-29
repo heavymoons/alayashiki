@@ -209,6 +209,8 @@ export default function Home() {
         )}
         <nav className="row">
           <Link href="/notes">Notes</Link>
+          <Link href="/tasks">Tasks</Link>
+          <Link href="/files">Files</Link>
           <Link href="/account/keys">API keys</Link>
           {status.viewer?.role === 'admin' ? <Link href="/admin/members">Members</Link> : null}
         </nav>

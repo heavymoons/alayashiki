@@ -138,22 +138,38 @@ type ApproveArgs = { username: string }
 const approveMember = async (event: ResolverEvent<ApproveArgs>) => {
   const admin = await requireAdmin(event)
   const { username } = event.arguments
+  const now = new Date().toISOString()
 
-  await cognito.send(
-    new AdminConfirmSignUpCommand({ UserPoolId: process.env.USER_POOL_ID, Username: username }),
-  )
-
+  // The marker goes down first. Post confirmation fires inside the confirm call
+  // below, and it refuses to create a `Member` without finding this — so
+  // writing it afterwards would be a race the trigger loses.
   await db.send(
     new TransactWriteCommand({
       TransactItems: [
+        {
+          Put: {
+            TableName: table('APPROVAL_TABLE'),
+            Item: {
+              workspaceId: WORKSPACE_ID,
+              username,
+              approvedByActorId: admin.memberId,
+              approvedAt: now,
+              __typename: 'Approval',
+            },
+          },
+        },
         membershipEvent({
           actorId: admin.memberId,
           targetMemberId: username,
           action: 'approve',
-          occurredAt: new Date().toISOString(),
+          occurredAt: now,
         }),
       ],
     }),
+  )
+
+  await cognito.send(
+    new AdminConfirmSignUpCommand({ UserPoolId: process.env.USER_POOL_ID, Username: username }),
   )
 
   console.log(JSON.stringify({ event: 'membership.approved', username, actorId: admin.memberId }))
