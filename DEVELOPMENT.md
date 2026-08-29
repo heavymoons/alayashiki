@@ -1,0 +1,194 @@
+# Development
+
+Working on Alayashiki itself. Its Japanese counterpart is [DEVELOPMENT.ja.md](DEVELOPMENT.ja.md).
+If you want to *run* Alayashiki rather than change it, see [SETUP.md](SETUP.md).
+
+> These steps have not yet been executed end-to-end against a live AWS account. Please report what
+> breaks.
+
+## What you need
+
+- Node 22 or newer, and pnpm.
+- AWS credentials the CLI can use — `aws sts get-caller-identity` should answer. The sandbox deploys
+  into whatever account and region those credentials resolve to.
+- `jq`, for the commands below.
+
+## How dependencies are resolved
+
+The arrangement follows ampless, which runs the same stack in production.
+
+- **esbuild is a direct devDependency.** Amplify bundles each function by shelling out to
+  `pnpm exec -- esbuild`, and pnpm's isolated `node_modules` does not link a transitive
+  dependency's binary. Without it the deploy fails at `FailedToBundleAsset` with
+  `Command "esbuild" not found`.
+- **`pnpm.onlyBuiltDependencies` allows esbuild's build script**, which is what installs its
+  platform binary. pnpm blocks package build scripts by default, so the allowlist is not optional —
+  and it stays an allowlist, so nothing else runs a postinstall by accident.
+- **`pnpm.overrides` pins esbuild to `^0.28.1`**, past the versions transitive dependencies ask
+  for. Anything below it carries GHSA-gv7w-rqvm-qjhr and GHSA-g7r4-m6w7-qqqr.
+- **`.npmrc` sets `auto-install-peers=true`**, so peer ranges resolve rather than warn.
+
+AWS SDK versions matter more here than in an ordinary app: Amplify's bundler inlines
+`@aws-sdk/*` into the Lambda artifact rather than relying on the runtime's copy, so the declared
+version is the one that ships. Functions pin `runtime: 22`.
+
+## The loop
+
+```sh
+pnpm install
+pnpm test     # unit tests
+pnpm lint     # eslint and tsc --noEmit
+pnpm build    # static export of the web UI
+```
+
+`pnpm test` and `pnpm lint` need nothing from AWS. They cover the pure parts — index key shapes,
+normalization, the inline-storage boundary — and the backend definition's types.
+
+## A sandbox
+
+```sh
+pnpm sandbox
+```
+
+`ampx sandbox` deploys a personal stack into your account, then watches for changes and redeploys
+them. It writes `amplify_outputs.json`, which is deployment output and is never committed — it
+belongs to your deployment, not to the repository.
+
+The first sandbox in an account and region also bootstraps CDK there, which adds several minutes to
+that one run.
+
+Remove it with:
+
+```sh
+pnpm sandbox:delete
+```
+
+That deletes the stack and everything in it, including the workspace's data.
+
+## When a sandbox stack is stuck
+
+A stack whose **first** create failed sits in `CREATE_FAILED` and cannot be updated — the next run
+reports `NoStack: CloudFormationStack object does not hold a stack`, which reads like a CDK bug and
+is not one. Delete it and deploy again:
+
+```sh
+pnpm sandbox:delete
+```
+
+The reason the create failed is in CloudFormation, not in the CLI output. The parent stack names the
+nested stack that failed, and that nested stack's events carry the actual message:
+
+```sh
+aws cloudformation describe-stack-events --stack-name <nested-stack-arn> \
+  --query 'StackEvents[?ResourceStatus==`CREATE_FAILED`].{Logical:LogicalResourceId,Reason:ResourceStatusReason}'
+```
+
+## Passkeys, and the domain they are bound to
+
+The user pool carries `webAuthnRelyingPartyId`, which **must be the domain the app is served from** —
+a passkey registered under one domain is not offered under another. It comes from
+`ALAYASHIKI_WEBAUTHN_RP_ID` and defaults to `localhost`, which is what a sandbox driven by
+`pnpm dev` needs. A real deployment sets it to its own domain, as a deploy-time argument rather
+than a tracked value.
+
+Two consequences worth knowing before changing it:
+
+- Passkeys need the **Essentials tier**, which is priced above Lite.
+- These settings are reported by `aws cognito-idp get-user-pool-mfa-config`, **not** by
+  `describe-user-pool`, which returns null for them whether or not they are set.
+- Cognito will not accept them as an **update** to an existing pool — CloudFormation fails with
+  `User pool attributes cannot be changed after a user pool has been created`, and the sandbox has
+  to be recreated. A fresh deployment is unaffected.
+
+## Exercising the bootstrap
+
+The claim and the approval gate are the parts unit tests cannot reach. Run the sandbox, start the
+app against it, and register in the browser:
+
+```sh
+pnpm sandbox   # writes amplify_outputs.json, which the app reads at build time
+pnpm dev
+```
+
+The first registration should sign straight in and come back as `admin`; a second address should be
+told it is waiting for approval, and stay unable to sign in. Approving it is the CLI command in
+[SETUP.md](SETUP.md) until the admin screen exists.
+
+**The claim is once per deployment.** A completed bootstrap matches neither branch of the claim
+condition, so the second registration cannot become an admin no matter what happens to the first.
+To get a fresh one, delete the sandbox and deploy again.
+
+What the triggers did is in CloudWatch Logs — they log a JSON line per outcome
+(`bootstrap.claim.reserved`, `bootstrap.claim.declined`, `bootstrap.completed`,
+`membership.created`).
+
+## Why the Cognito triggers do not touch DynamoDB
+
+Three references would otherwise close a loop that CloudFormation rejects with
+`CloudformationStackCircularDependencyError`:
+
+1. **data → auth.** The AppSync API authorizes against the user pool, so the data stack references
+   the auth stack. This one is not optional; it is what `defaultAuthorizationMode: 'userPool'`
+   means.
+2. **auth → the trigger.** The user pool references the Lambda it invokes.
+3. **the trigger → data.** A `grantReadWriteData` or a table name passed with `addEnvironment`
+   is a reference to a data-stack resource.
+
+The third is the only one that can go, and moving the function between stacks does not remove it —
+placing an auth trigger in the data stack simply makes the cycle `auth ↔ data` directly.
+
+So the triggers hold no references to data at all. They call custom mutations
+(`claimBootstrap`, `completeBootstrap`, `createApprovedMember`), and the endpoint reaches them
+through **SSM at runtime**, which is Amplify's mechanism precisely because it is not a
+CloudFormation reference. `getAmplifyDataClientConfig(process.env)` reads it and the data client
+signs with the function's own IAM role. The grant is schema-level — `allow.resource(...)` cannot be
+expressed on a custom operation — and the three mutations carry no rule of their own, so those two
+functions are the only callers.
+
+Behind the mutations, [amplify/functions/bootstrap/](amplify/functions/bootstrap/) does the actual
+`TransactWriteItems`. It lives in the data stack with the tables, where grants and table names are
+same-stack references. Any future function that writes tables belongs there too, and any function
+the user pool invokes belongs in the auth stack without data references.
+
+This is also what the design asks for on its own terms: writes go through the data API, and a
+trigger is a client of it in the same way the MCP handler will be.
+
+## Changing the schema, and what it costs
+
+Pull, install, and the running sandbox redeploys:
+
+```sh
+git pull
+pnpm install
+```
+
+**Some schema changes replace a table and take its data with them.** DynamoDB cannot alter a key
+schema in place, so changing a model's `.identifier([...])`, renaming a model, or changing the type
+of a key field destroys and recreates the table. Adding or removing a secondary index is applied in
+place, but one index change is processed at a time and a large backfill takes a while. While the
+first slice is still being built, treat sandbox data as disposable and recreate it after any change
+to a key's shape.
+
+Two rules are worth keeping in mind while editing
+[amplify/data/resource.ts](amplify/data/resource.ts):
+
+- **Every model disables every generated operation.** A generated mutation writes a row directly and
+  bypasses the transaction that keeps facets, tags and history in agreement. A generated query
+  cannot consult `Member.status`, so it would keep answering a banned member's pre-ban token.
+- **The schema needs at least one custom query.** With every generated operation disabled, a
+  schema carrying only mutations has no `Query` root, and AppSync rejects it with
+  `There is no top level schema object defined`. `getViewer` is that query, and it would exist
+  anyway — every authenticated path needs the caller's `Member` row.
+- **Every index owns its own key fields.** A sparse index drops an item only when *that index's* keys
+  are absent, so two indexes cannot share one key field and behave.
+
+## Where the design lives
+
+The [Wiki](https://github.com/heavymoons/alayashiki/wiki) is authoritative, and
+[Requirements](https://github.com/heavymoons/alayashiki/wiki/Requirements) wins where pages
+disagree. Implementation work is tracked in
+[#1](https://github.com/heavymoons/alayashiki/issues/1), whose checklist is the working definition
+of done for the first slice.
+
+Documentation in this repository is written in English and paired with a `.ja.md` counterpart. A
+change to one is incomplete until the other says the same thing.

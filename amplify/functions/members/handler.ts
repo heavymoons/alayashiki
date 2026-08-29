@@ -1,0 +1,422 @@
+import {
+  AdminConfirmSignUpCommand,
+  AdminDisableUserCommand,
+  CognitoIdentityProviderClient,
+  ListUsersCommand,
+} from '@aws-sdk/client-cognito-identity-provider'
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
+import {
+  DynamoDBDocumentClient,
+  GetCommand,
+  QueryCommand,
+  TransactWriteCommand,
+  UpdateCommand,
+} from '@aws-sdk/lib-dynamodb'
+
+import { WORKSPACE_ID } from '../../shared/constants'
+import { newId } from '../../shared/ids'
+import { apiKeyMemberPk } from '../../shared/keys'
+
+const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
+const cognito = new CognitoIdentityProviderClient({})
+
+const table = (variable: string): string => {
+  const name = process.env[variable]
+  if (!name) throw new Error(`${variable} is not set`)
+  return name
+}
+
+type ResolverEvent<Args> = {
+  fieldName: string
+  arguments: Args
+  identity?: { sub?: string; userArn?: string } | null
+}
+
+type Member = { memberId: string; role: string; status: string }
+
+const loadMember = async (memberId: string): Promise<Member | null> => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: table('MEMBER_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, memberId },
+      ConsistentRead: true,
+    }),
+  )
+  if (!Item) return null
+  return { memberId, role: String(Item.role), status: String(Item.status) }
+}
+
+/**
+ * Administration requires the row to say so, read strongly consistent.
+ *
+ * The token's group claim is not consulted: a demotion has to take effect
+ * immediately, not when the token that carried the old claim expires.
+ */
+const requireAdmin = async (event: ResolverEvent<unknown>): Promise<Member> => {
+  const memberId = event.identity?.sub
+  if (!memberId) throw new Error('unauthenticated')
+  const member = await loadMember(memberId)
+  if (!member || member.status !== 'active') throw new Error('not an active member of this workspace')
+  if (member.role !== 'admin') throw new Error('this operation is for administrators')
+  return member
+}
+
+/** Written in the same transaction as the change it describes, wherever a transaction exists. */
+const membershipEvent = (args: {
+  actorId: string
+  targetMemberId: string
+  action: string
+  occurredAt: string
+}) => ({
+  Put: {
+    TableName: table('MEMBERSHIP_EVENT_TABLE'),
+    Item: {
+      workspaceId: WORKSPACE_ID,
+      eventSk: `${args.occurredAt}#${newId()}`,
+      eventId: newId(),
+      occurredAt: args.occurredAt,
+      actorId: args.actorId,
+      targetMemberId: args.targetMemberId,
+      action: args.action,
+      __typename: 'MembershipEvent',
+    },
+  },
+})
+
+/**
+ * Everyone in the workspace, and everyone waiting to be let in.
+ *
+ * The waiting ones have no row here: an unapproved sign-up is a Cognito user in
+ * `UNCONFIRMED` and nothing else, which is what makes the gate cheap — they
+ * hold no token, so nothing of theirs can reach the data at all.
+ */
+const listMembers = async (event: ResolverEvent<unknown>) => {
+  await requireAdmin(event)
+
+  const { Items } = await db.send(
+    new QueryCommand({
+      TableName: table('MEMBER_TABLE'),
+      KeyConditionExpression: 'workspaceId = :ws',
+      ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+    }),
+  )
+
+  const pending = await cognito.send(
+    new ListUsersCommand({
+      UserPoolId: process.env.USER_POOL_ID,
+      Filter: 'cognito:user_status = "UNCONFIRMED"',
+      Limit: 60,
+    }),
+  )
+
+  return {
+    members: (Items ?? []).map((item) => ({
+      memberId: String(item.memberId),
+      email: item.email ? String(item.email) : undefined,
+      role: String(item.role),
+      status: String(item.status),
+      createdAt: String(item.createdAt),
+    })),
+    pending: (pending.Users ?? []).map((user) => ({
+      username: String(user.Username),
+      email: user.Attributes?.find((attribute) => attribute.Name === 'email')?.Value ?? undefined,
+      requestedAt: user.UserCreateDate?.toISOString() ?? undefined,
+    })),
+  }
+}
+
+type ApproveArgs = { username: string }
+
+/**
+ * Approval is `AdminConfirmSignUp`; the `Member` row follows from the post
+ * confirmation trigger.
+ *
+ * The audit entry is written here rather than in the trigger because this is
+ * the only place that knows who approved: the trigger sees Cognito's event, not
+ * an administrator's identity.
+ */
+const approveMember = async (event: ResolverEvent<ApproveArgs>) => {
+  const admin = await requireAdmin(event)
+  const { username } = event.arguments
+
+  await cognito.send(
+    new AdminConfirmSignUpCommand({ UserPoolId: process.env.USER_POOL_ID, Username: username }),
+  )
+
+  await db.send(
+    new TransactWriteCommand({
+      TransactItems: [
+        membershipEvent({
+          actorId: admin.memberId,
+          targetMemberId: username,
+          action: 'approve',
+          occurredAt: new Date().toISOString(),
+        }),
+      ],
+    }),
+  )
+
+  console.log(JSON.stringify({ event: 'membership.approved', username, actorId: admin.memberId }))
+  return { memberId: username, action: 'approve' }
+}
+
+type RoleArgs = { memberId: string; role: string }
+
+/**
+ * Promotion and demotion, with the last administrator protected by a condition
+ * rather than a check.
+ *
+ * Reading the count and then demoting lets two administrators demote each other
+ * at the same time and leave the workspace with none. The count is decremented
+ * in the same transaction, conditioned on staying above one — and on the target
+ * still being an admin, so a repeated call cannot decrement twice.
+ */
+const setMemberRole = async (event: ResolverEvent<RoleArgs>) => {
+  const admin = await requireAdmin(event)
+  const { memberId, role } = event.arguments
+  if (role !== 'admin' && role !== 'member') throw new Error('role must be admin or member')
+
+  const target = await loadMember(memberId)
+  if (!target) throw new Error('no such member')
+  if (target.role === role) return { memberId, action: role === 'admin' ? 'promote' : 'demote' }
+  if (memberId === admin.memberId && role === 'member') {
+    throw new Error('an administrator cannot demote themselves')
+  }
+
+  const now = new Date().toISOString()
+  const demoting = role === 'member'
+
+  try {
+    await db.send(
+      new TransactWriteCommand({
+        TransactItems: [
+          {
+            Update: {
+              TableName: table('MEMBER_TABLE'),
+              Key: { workspaceId: WORKSPACE_ID, memberId },
+              UpdateExpression: 'SET #role = :role, updatedAt = :now',
+              // The target must still hold the role being changed, or a repeated
+              // call would move the workspace's admin count twice.
+              ConditionExpression: '#role = :from AND #status = :active',
+              ExpressionAttributeNames: { '#role': 'role', '#status': 'status' },
+              ExpressionAttributeValues: {
+                ':role': role,
+                ':from': target.role,
+                ':now': now,
+                ':active': 'active',
+              },
+            },
+          },
+          {
+            Update: {
+              TableName: table('WORKSPACE_TABLE'),
+              Key: { workspaceId: WORKSPACE_ID },
+              UpdateExpression: 'ADD adminCount :delta',
+              ...(demoting
+                ? {
+                    ConditionExpression: 'adminCount > :one',
+                    ExpressionAttributeValues: { ':delta': -1, ':one': 1 },
+                  }
+                : { ExpressionAttributeValues: { ':delta': 1 } }),
+            },
+          },
+          membershipEvent({
+            actorId: admin.memberId,
+            targetMemberId: memberId,
+            action: demoting ? 'demote' : 'promote',
+            occurredAt: now,
+          }),
+        ],
+      }),
+    )
+  } catch (error) {
+    const name = error instanceof Error ? error.name : ''
+    if (name === 'TransactionCanceledException') {
+      throw new Error(
+        demoting
+          ? 'this would leave the workspace without an administrator, or the member changed meanwhile'
+          : 'the member changed while this was being applied; re-read and retry',
+      )
+    }
+    throw error
+  }
+
+  console.log(
+    JSON.stringify({ event: 'membership.role', memberId, role, actorId: admin.memberId }),
+  )
+  return { memberId, action: demoting ? 'demote' : 'promote' }
+}
+
+type BanArgs = { memberId: string }
+
+/**
+ * A ban in three steps, in this order.
+ *
+ * ① marks the `Member` row banned — the ban takes effect here, because every
+ * request resolves that row. ② revokes the member's API keys and ③ disables the
+ * Cognito user; both are retryable cleanup. If either fails after ① has landed,
+ * the keys that remain authorise nothing.
+ */
+const banMember = async (event: ResolverEvent<BanArgs>) => {
+  const admin = await requireAdmin(event)
+  const { memberId } = event.arguments
+  if (memberId === admin.memberId) throw new Error('an administrator cannot ban themselves')
+
+  const target = await loadMember(memberId)
+  if (!target) throw new Error('no such member')
+
+  const now = new Date().toISOString()
+  const wasAdmin = target.role === 'admin'
+
+  try {
+    await db.send(
+      new TransactWriteCommand({
+        TransactItems: [
+          {
+            Update: {
+              TableName: table('MEMBER_TABLE'),
+              Key: { workspaceId: WORKSPACE_ID, memberId },
+              UpdateExpression: 'SET #status = :banned, updatedAt = :now',
+              ConditionExpression: '#status = :active',
+              ExpressionAttributeNames: { '#status': 'status' },
+              ExpressionAttributeValues: { ':banned': 'banned', ':active': 'active', ':now': now },
+            },
+          },
+          // Banning an admin removes an admin: the same condition that protects
+          // the last one applies here too.
+          ...(wasAdmin
+            ? [
+                {
+                  Update: {
+                    TableName: table('WORKSPACE_TABLE'),
+                    Key: { workspaceId: WORKSPACE_ID },
+                    UpdateExpression: 'ADD adminCount :minusOne',
+                    ConditionExpression: 'adminCount > :one',
+                    ExpressionAttributeValues: { ':minusOne': -1, ':one': 1 },
+                  },
+                },
+              ]
+            : []),
+          membershipEvent({
+            actorId: admin.memberId,
+            targetMemberId: memberId,
+            action: 'ban',
+            occurredAt: now,
+          }),
+        ],
+      }),
+    )
+  } catch (error) {
+    const name = error instanceof Error ? error.name : ''
+    if (name === 'TransactionCanceledException') {
+      throw new Error(
+        wasAdmin
+          ? 'this would leave the workspace without an administrator, or the member changed meanwhile'
+          : 'the member changed while this was being applied; re-read and retry',
+      )
+    }
+    throw error
+  }
+
+  // ② and ③: retryable cleanup, logged rather than allowed to undo ①.
+  const revoked = await revokeKeysOf(memberId, now)
+  try {
+    await cognito.send(
+      new AdminDisableUserCommand({ UserPoolId: process.env.USER_POOL_ID, Username: memberId }),
+    )
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        event: 'membership.ban.disable_failed',
+        memberId,
+        message: error instanceof Error ? error.message : String(error),
+      }),
+    )
+  }
+
+  console.log(
+    JSON.stringify({ event: 'membership.banned', memberId, revokedKeys: revoked, actorId: admin.memberId }),
+  )
+  return { memberId, action: 'ban' }
+}
+
+/** Idempotent: a key already revoked stays as it was. */
+const revokeKeysOf = async (memberId: string, now: string): Promise<number> => {
+  const { Items } = await db.send(
+    new QueryCommand({
+      TableName: table('API_KEY_TABLE'),
+      IndexName: 'byMemberCreated',
+      KeyConditionExpression: 'apiKeyMemberPk = :pk',
+      ExpressionAttributeValues: { ':pk': apiKeyMemberPk(WORKSPACE_ID, memberId) },
+    }),
+  )
+
+  let revoked = 0
+  for (const item of Items ?? []) {
+    if (item.revokedAt) continue
+    try {
+      await db.send(
+        new UpdateCommand({
+          TableName: table('API_KEY_TABLE'),
+          Key: { tokenHash: String(item.tokenHash) },
+          UpdateExpression: 'SET revokedAt = :now',
+          ExpressionAttributeValues: { ':now': now },
+        }),
+      )
+      revoked += 1
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          event: 'membership.ban.revoke_failed',
+          keyId: String(item.keyId),
+          message: error instanceof Error ? error.message : String(error),
+        }),
+      )
+    }
+  }
+  return revoked
+}
+
+type EventsArgs = { limit?: number | null }
+
+/** Without somewhere to show it, "who banned whom" is not visible as a product. */
+const listMembershipEvents = async (event: ResolverEvent<EventsArgs>) => {
+  await requireAdmin(event)
+  const limit = Math.min(event.arguments?.limit ?? 50, 100)
+
+  const { Items } = await db.send(
+    new QueryCommand({
+      TableName: table('MEMBERSHIP_EVENT_TABLE'),
+      KeyConditionExpression: 'workspaceId = :ws',
+      ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+      ScanIndexForward: false,
+      Limit: limit,
+    }),
+  )
+
+  return {
+    items: (Items ?? []).map((item) => ({
+      occurredAt: String(item.occurredAt),
+      actorId: String(item.actorId),
+      targetMemberId: String(item.targetMemberId),
+      action: String(item.action),
+    })),
+  }
+}
+
+export const handler = async (event: ResolverEvent<never>) => {
+  switch (event.fieldName) {
+    case 'listMembers':
+      return listMembers(event)
+    case 'approveMember':
+      return approveMember(event as unknown as ResolverEvent<ApproveArgs>)
+    case 'setMemberRole':
+      return setMemberRole(event as unknown as ResolverEvent<RoleArgs>)
+    case 'banMember':
+      return banMember(event as unknown as ResolverEvent<BanArgs>)
+    case 'listMembershipEvents':
+      return listMembershipEvents(event as unknown as ResolverEvent<EventsArgs>)
+    default:
+      throw new Error(`unsupported field ${event.fieldName}`)
+  }
+}

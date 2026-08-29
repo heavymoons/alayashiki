@@ -1,0 +1,308 @@
+/**
+ * The tag vocabulary, as code rather than as advice.
+ *
+ * Agents are told in a tool description what raw material to send — a git
+ * remote, the URLs they are working from, what kind of act this was — and the
+ * normalisation happens here. A vocabulary that lives only in prose is a
+ * vocabulary that drifts: two agents write `project:Alayashiki本体` and
+ * `project:alayashiki` and neither finds the other.
+ *
+ * The same functions run on the write path, so an agent that never calls
+ * `suggest_tags` still lands on the standard form.
+ */
+import { normalizeName } from './keys'
+
+/**
+ * What kind of act an object records. A recommendation, not a constraint:
+ * anything outside it is kept as a plain tag rather than rejected, because a
+ * vocabulary that refuses unfamiliar work is one people route around.
+ */
+export const TYPES = [
+  'decision',
+  'research',
+  'meeting',
+  'runbook',
+  'incident',
+  'plan',
+  'draft',
+  'review',
+  'summary',
+  'progress',
+  'note',
+] as const
+
+/** Whether what an object says is still meant to be believed. */
+export const STATUSES = ['current', 'draft', 'superseded'] as const
+
+const TYPE_SYNONYMS: Record<string, (typeof TYPES)[number]> = {
+  adr: 'decision',
+  decided: 'decision',
+  決定: 'decision',
+  investigation: 'research',
+  調査: 'research',
+  minutes: 'meeting',
+  議事録: 'meeting',
+  postmortem: 'incident',
+  障害: 'incident',
+  outage: 'incident',
+  roadmap: 'plan',
+  計画: 'plan',
+  wip: 'draft',
+  下書き: 'draft',
+  feedback: 'review',
+  レビュー: 'review',
+  digest: 'summary',
+  要約: 'summary',
+  progress: 'progress',
+  進捗: 'progress',
+  runbook: 'runbook',
+  手順書: 'runbook',
+}
+
+const STATUS_SYNONYMS: Record<string, (typeof STATUSES)[number]> = {
+  active: 'current',
+  live: 'current',
+  現行: 'current',
+  wip: 'draft',
+  下書き: 'draft',
+  obsolete: 'superseded',
+  outdated: 'superseded',
+  廃止: 'superseded',
+  旧: 'superseded',
+}
+
+/** A tag value: NFKC, case-folded, spaces collapsed to hyphens. */
+const value = (raw: string): string => normalizeName(raw).replace(/\s+/g, '-')
+
+/**
+ * `git@github.com:owner/name.git` and `https://github.com/owner/name` are the
+ * same repository, and an agent has whichever one the remote happens to hold.
+ */
+export const repoTag = (remote: string): string | null => {
+  const trimmed = remote.trim().replace(/\.git$/, '')
+  const ssh = /^[\w.-]+@([\w.-]+):(.+)$/.exec(trimmed)
+  if (ssh?.[1] && ssh[2]) return `repo:${ssh[1].toLowerCase()}/${ssh[2].toLowerCase()}`
+  try {
+    const url = new URL(trimmed)
+    const path = url.pathname.replace(/^\/+|\/+$/g, '')
+    return path ? `repo:${url.hostname.toLowerCase()}/${path.toLowerCase()}` : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The canonical form of an external thing the work is about.
+ *
+ * Query strings and fragments are dropped: the same document reached through a
+ * search result and through a bookmark has to land on one tag, or the anchor
+ * stops anchoring.
+ */
+export const urlTag = (raw: string): string | null => {
+  try {
+    const url = new URL(raw.trim())
+    if (!/^https?:$/.test(url.protocol)) return null
+    const host = url.hostname.toLowerCase().replace(/^www\./, '')
+    const path = url.pathname.replace(/\/+$/, '')
+    return `url:${host}${path}`.toLowerCase()
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The ISO week a moment falls in, as `2026-W35`.
+ *
+ * Usage is bucketed by week rather than kept as one running total, so a name
+ * that was busy last year and is dead now can be told apart from one being
+ * adopted this month. A single counter cannot express that difference, and it
+ * is exactly the difference between a tag worth suggesting and one worth
+ * leaving alone.
+ */
+export const isoWeek = (at: Date): string => {
+  const date = new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate()))
+  // ISO weeks belong to the year containing their Thursday.
+  const day = date.getUTCDay() || 7
+  date.setUTCDate(date.getUTCDate() + 4 - day)
+  const yearStart = Date.UTC(date.getUTCFullYear(), 0, 1)
+  const week = Math.ceil(((date.getTime() - yearStart) / 86_400_000 + 1) / 7)
+  return `${date.getUTCFullYear()}-W${String(week).padStart(2, '0')}`
+}
+
+/** The attribute a week's count lives in. Flat rather than nested: `ADD` creates it, a map would need initialising first. */
+export const weekAttribute = (week: string): string => `w${week.replace('-', '')}`
+
+/** How many weeks of buckets a tag keeps. */
+export const WEEKS_KEPT = 8
+
+/** The window "recent" means when ranking suggestions. */
+export const RECENT_WEEKS = 4
+
+/** The part before the colon, or `plain` for a tag that has none. */
+export const namespaceOf = (tag: string): string => {
+  const index = tag.indexOf(':')
+  return index > 0 ? tag.slice(0, index) : 'plain'
+}
+
+export type Candidates = {
+  /** `git remote get-url origin`, verbatim. */
+  gitRemote?: string | null
+  /** Whatever the work is being read from or written to. */
+  urls?: readonly string[] | null
+  /** What a person calls this body of work. */
+  project?: string | null
+  /** What kind of act this was, in the agent's own words. */
+  type?: string | null
+  /** Whether it is still meant to be believed. */
+  status?: string | null
+  /** Anything else worth finding this by. */
+  extra?: readonly string[] | null
+}
+
+export type Suggestion = {
+  tags: string[]
+  /** What could not be turned into a tag, and why — so the caller can send better material. */
+  dropped: { candidate: string; reason: string }[]
+}
+
+/**
+ * Turns what an agent has into the tags this workspace uses.
+ *
+ * A GitHub URL yields both the page and the repository it belongs to: an agent
+ * looking for "work on this repository" and one looking for "work on this
+ * issue" are asking different questions, and collapsing them loses the first.
+ */
+export const suggestTags = (candidates: Candidates): Suggestion => {
+  const tags: string[] = []
+  const dropped: { candidate: string; reason: string }[] = []
+
+  if (candidates.gitRemote) {
+    const tag = repoTag(candidates.gitRemote)
+    if (tag) tags.push(tag)
+    else dropped.push({ candidate: candidates.gitRemote, reason: 'not a git remote this understands' })
+  }
+
+  for (const raw of candidates.urls ?? []) {
+    const tag = urlTag(raw)
+    if (!tag) {
+      dropped.push({ candidate: raw, reason: 'not an http(s) URL' })
+      continue
+    }
+    tags.push(tag)
+    const repo = /^url:github\.com\/([^/]+)\/([^/]+)/.exec(tag)
+    if (repo) tags.push(`repo:github.com/${repo[1]}/${repo[2]}`)
+  }
+
+  if (candidates.project) tags.push(`project:${value(candidates.project)}`)
+
+  if (candidates.type) {
+    const raw = value(candidates.type)
+    const mapped = TYPE_SYNONYMS[raw] ?? (TYPES as readonly string[]).find((t) => t === raw)
+    if (mapped) tags.push(`type:${mapped}`)
+    else dropped.push({ candidate: candidates.type, reason: `not one of: ${TYPES.join(', ')}` })
+  }
+
+  if (candidates.status) {
+    const raw = value(candidates.status)
+    const mapped = STATUS_SYNONYMS[raw] ?? (STATUSES as readonly string[]).find((s) => s === raw)
+    if (mapped) tags.push(`status:${mapped}`)
+    else dropped.push({ candidate: candidates.status, reason: `not one of: ${STATUSES.join(', ')}` })
+  }
+
+  for (const raw of candidates.extra ?? []) {
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    const [namespace, ...rest] = trimmed.split(':')
+    tags.push(rest.length > 0 ? `${value(namespace ?? '')}:${value(rest.join(':'))}` : value(trimmed))
+  }
+
+  return { tags: Array.from(new Set(tags.filter(Boolean))), dropped }
+}
+
+/**
+ * The same normalisation applied to tags arriving on a write.
+ *
+ * Machine-maintained namespaces are left alone: they are written by the
+ * transaction, not by a caller, and re-normalising them would corrupt ids.
+ */
+const MACHINE = /^(userId|user|objectId|agent):/
+
+export const normalizeTags = (tags: readonly string[]): string[] =>
+  Array.from(
+    new Set(
+      tags
+        .map((tag) => tag.trim())
+        .filter(Boolean)
+        .map((tag) => {
+          if (MACHINE.test(tag)) return tag
+          const [namespace, ...rest] = tag.split(':')
+          return rest.length > 0
+            ? `${value(namespace ?? '')}:${value(rest.join(':'))}`
+            : value(tag)
+        }),
+    ),
+  )
+
+/**
+ * How close two tags are, as a Dice coefficient over character bigrams.
+ *
+ * The problem this solves is not spelling but naming: `project:alayashiki-本体`
+ * and `project:alayashiki` are the same work under two names, and no amount of
+ * normalisation merges them, because the difference is a person's choice rather
+ * than a form. Showing the second when someone is about to mint the first is
+ * the only thing that helps.
+ */
+export const similarity = (a: string, b: string): number => {
+  if (a === b) return 1
+  const bigrams = (value: string): string[] =>
+    Array.from({ length: Math.max(value.length - 1, 0) }, (_, i) => value.slice(i, i + 2))
+  const first = bigrams(a)
+  const second = bigrams(b)
+  if (first.length === 0 || second.length === 0) return 0
+
+  const pool = new Map<string, number>()
+  for (const gram of first) pool.set(gram, (pool.get(gram) ?? 0) + 1)
+
+  let shared = 0
+  for (const gram of second) {
+    const left = pool.get(gram) ?? 0
+    if (left > 0) {
+      shared += 1
+      pool.set(gram, left - 1)
+    }
+  }
+  return (2 * shared) / (first.length + second.length)
+}
+
+export type KnownTag = {
+  tag: string
+  /** Every use since the tag first appeared. */
+  count: number
+  /** Uses within the recent window — what says whether the name is alive now. */
+  recentCount?: number | null
+  lastUsedAt?: string | null
+}
+
+/**
+ * Existing tags close enough to be what the caller meant.
+ *
+ * Closeness decides first. Then recent use, then use overall — a name that was
+ * busy two years ago and untouched since is not the convention any more, and
+ * ranking it above one in active use would push people back onto a dead name.
+ */
+export const similarTags = (
+  candidate: string,
+  known: readonly KnownTag[],
+  { threshold = 0.55, limit = 3 } = {},
+): (KnownTag & { similarity: number })[] =>
+  known
+    .filter((entry) => entry.tag !== candidate && namespaceOf(entry.tag) === namespaceOf(candidate))
+    .map((entry) => ({ ...entry, similarity: similarity(candidate, entry.tag) }))
+    .filter((entry) => entry.similarity >= threshold)
+    .sort(
+      (a, b) =>
+        b.similarity - a.similarity ||
+        (b.recentCount ?? 0) - (a.recentCount ?? 0) ||
+        b.count - a.count,
+    )
+    .slice(0, limit)

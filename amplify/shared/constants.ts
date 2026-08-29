@@ -1,0 +1,79 @@
+/**
+ * Deployment-level constants.
+ *
+ * A deployment serves exactly one workspace, so the *value* of `workspaceId` is
+ * a constant compiled into the backend — not configuration, not a deploy-time
+ * argument. The field stays real on every workspace-scoped model; only its
+ * value is fixed in the first slice.
+ */
+export const WORKSPACE_ID = 'ws-default'
+
+/** The root directory is a real Object with a fixed id, created at bootstrap. */
+export const ROOT_OBJECT_ID = 'root'
+
+/** `Bootstrap` is a deployment singleton, older than any workspace. */
+export const BOOTSTRAP_PK = 'bootstrap'
+
+/**
+ * A stranded reservation lapses after five minutes. Pre sign-up and post
+ * confirmation happen within a single `SignUp` call, seconds apart, so nothing
+ * legitimate needs longer — and the short expiry is what makes a deployment
+ * self-healing when a reservation is written but the user is never created.
+ */
+export const BOOTSTRAP_EXPIRY_MS = 5 * 60 * 1000
+
+/**
+ * Tasks with no due date sort under a sentinel rather than omitting `dueAt`.
+ * Omitting it would drop the item out of `byStatusDue` entirely — sparse-index
+ * behaviour arriving where it is not wanted — and an undated task still belongs
+ * in the task list.
+ */
+export const DUE_AT_SENTINEL = '9999-12-31T00:00:00.000Z'
+
+/**
+ * Bodies larger than this go to S3. Measured in UTF-8 bytes, not characters:
+ * Japanese runs three bytes per character, so 64KB is roughly 21,000 of them.
+ *
+ * The limit sits well below DynamoDB's 400KB item cap on purpose. A threshold
+ * set at the ceiling means the S3 path almost never runs, and a path that never
+ * runs is broken by the time it does.
+ */
+export const INLINE_CONTENT_LIMIT_BYTES = 64 * 1024
+
+/**
+ * Total tags per Object, machine-maintained namespaces included. This is what
+ * closes the transaction's action count: 47 actions in the ordinary case and 87
+ * in the worst, against `TransactWriteItems`' limit of 100.
+ */
+export const MAX_TAGS_PER_OBJECT = 40
+
+/** Single PUT only in the first slice. The cap is what makes deferring multipart safe. */
+export const MAX_ARTIFACT_BYTES = 100 * 1024 * 1024
+
+/** The ancestor walk fails closed rather than reading unboundedly inside a Lambda. */
+export const MAX_ANCESTOR_HOPS = 64
+
+/** One page of the driving index, and the cap on how many pages one request drives. */
+export const DRIVE_PAGE_SIZE = 100
+export const MAX_DRIVE_PAGES = 10
+
+export const OBJECT_KINDS = ['note', 'task', 'file', 'directory'] as const
+export type ObjectKind = (typeof OBJECT_KINDS)[number]
+
+export const TASK_STATUSES = ['todo', 'doing', 'done'] as const
+export type TaskStatus = (typeof TASK_STATUSES)[number]
+
+export const MEMBER_ROLES = ['admin', 'member'] as const
+export type MemberRole = (typeof MEMBER_ROLES)[number]
+
+export const MEMBER_STATUSES = ['active', 'banned'] as const
+export type MemberStatus = (typeof MEMBER_STATUSES)[number]
+
+export const MEMBERSHIP_ACTIONS = ['approve', 'promote', 'demote', 'ban', 'unban'] as const
+export type MembershipAction = (typeof MEMBERSHIP_ACTIONS)[number]
+
+export const BOOTSTRAP_STATES = ['reserved', 'completed'] as const
+export type BootstrapState = (typeof BOOTSTRAP_STATES)[number]
+
+export const ARTIFACT_STATES = ['pending', 'committed'] as const
+export type ArtifactState = (typeof ARTIFACT_STATES)[number]

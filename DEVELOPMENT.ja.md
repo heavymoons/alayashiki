@@ -1,0 +1,184 @@
+# 開発
+
+Alayashiki 自体を開発するための手順です。英語版は [DEVELOPMENT.md](DEVELOPMENT.md)。
+Alayashiki を**使う**側の手順は [SETUP.ja.md](SETUP.ja.md) にあります。
+
+> これらの手順は、まだ実 AWS アカウントで通しで実行していません。壊れた箇所は報告してください。
+
+## 必要なもの
+
+- Node 22 以上と pnpm
+- CLI から使える AWS 認証情報（`aws sts get-caller-identity` が応答すること）。sandbox は、その認証情報が
+  解決するアカウントとリージョンへデプロイされます
+- `jq`（以下のコマンドで使用）
+
+## 依存関係の解決方針
+
+同じスタックを本番で動かしている ampless に倣っています。
+
+- **esbuild を直接の devDependency に置く。** Amplify は各関数のバンドルを `pnpm exec -- esbuild` の
+  呼び出しで行いますが、pnpm の隔離された `node_modules` は推移的依存の bin をリンクしません。
+  無いとデプロイが `Command "esbuild" not found` → `FailedToBundleAsset` で失敗します
+- **`pnpm.onlyBuiltDependencies` で esbuild の build script を許可する。** プラットフォーム
+  バイナリを配置するのがこの build script です。pnpm は既定でブロックするので省略できません。
+  許可リスト形式なので、他のパッケージの postinstall が勝手に走ることもありません
+- **`pnpm.overrides` で esbuild を `^0.28.1` に固定する。** 推移的依存が要求する範囲より上へ
+  引き上げます。それ未満は GHSA-gv7w-rqvm-qjhr と GHSA-g7r4-m6w7-qqqr を抱えます
+- **`.npmrc` に `auto-install-peers=true`** を置き、peer 範囲を警告ではなく解決させます
+
+AWS SDK のバージョンは通常のアプリより重要です。Amplify のバンドラは `@aws-sdk/*` を Lambda の
+成果物へインライン化し、ランタイム同梱版に依存しないため、宣言したバージョンがそのまま動きます。
+関数は `runtime: 22` を明示しています。
+
+## 開発ループ
+
+```sh
+pnpm install
+pnpm test     # ユニットテスト
+pnpm lint     # eslint と tsc --noEmit
+pnpm build    # Web UI の static export
+```
+
+`pnpm test` と `pnpm lint` は AWS を必要としません。純粋な部分（index キーの形、正規化、inline 保存の
+境界）と、backend 定義の型を検証します。
+
+## sandbox
+
+```sh
+pnpm sandbox
+```
+
+`ampx sandbox` は個人用のスタックをアカウントへデプロイし、以後は変更を監視して再デプロイします。
+`amplify_outputs.json` を書き出しますが、これはデプロイ出力なので commit しません。リポジトリではなく
+デプロイに属するものです。
+
+そのアカウント・リージョンで最初の sandbox は CDK の bootstrap も行うため、その1回だけ数分余計に
+かかります。
+
+削除:
+
+```sh
+pnpm sandbox:delete
+```
+
+スタックと、その中のすべて（workspace のデータを含む）を削除します。
+
+## sandbox スタックが詰まったとき
+
+**初回の**作成に失敗したスタックは `CREATE_FAILED` のまま残り、更新できません。次の実行は
+`NoStack: CloudFormationStack object does not hold a stack` を返します。CDK のバグに見えますが
+違います。削除してからやり直してください。
+
+```sh
+pnpm sandbox:delete
+```
+
+失敗の理由は CLI の出力ではなく CloudFormation にあります。親スタックが失敗した nested stack を
+指し、その nested stack のイベントに実際のメッセージが載っています。
+
+```sh
+aws cloudformation describe-stack-events --stack-name <nested-stack-arn> \
+  --query 'StackEvents[?ResourceStatus==`CREATE_FAILED`].{Logical:LogicalResourceId,Reason:ResourceStatusReason}'
+```
+
+## パスキーと、束縛されるドメイン
+
+User Pool は `webAuthnRelyingPartyId` を持ちます。これは**アプリが配信されるドメインと一致している
+必要があります**。あるドメインで登録したパスキーは、別のドメインでは提示されません。値は
+`ALAYASHIKI_WEBAUTHN_RP_ID` から取り、既定は `localhost`（`pnpm dev` の sandbox 用）。実デプロイでは
+自分のドメインを、tracked な値ではなくデプロイ時引数として渡します。
+
+変更前に知っておくべき点が3つあります。
+
+- パスキーには **Essentials tier** が必要で、Lite より料金が上がります
+- この設定を返すのは `aws cognito-idp get-user-pool-mfa-config` で、**`describe-user-pool` ではありません**。
+  後者は設定の有無にかかわらず null を返します
+- 既存 User Pool への**更新としては受け付けられません**。CloudFormation が
+  `User pool attributes cannot be changed after a user pool has been created` で失敗し、sandbox の
+  作り直しが必要になります。新規デプロイでは起きません
+
+## bootstrap を実際に動かす
+
+予約（claim）と承認ゲートはユニットテストが届かない部分です。sandbox を立ち上げ、アプリをそこへ
+向けて、ブラウザから登録してください。
+
+```sh
+pnpm sandbox   # amplify_outputs.json を書き出す。アプリはビルド時にこれを読む
+pnpm dev
+```
+
+最初の登録はそのままサインインでき、`admin` として返るはずです。2つ目のアドレスは「承認待ち」と
+表示され、サインインできないままになります。その承認は、管理画面ができるまで
+[SETUP.ja.md](SETUP.ja.md) の CLI コマンドで行います。
+
+**予約は1デプロイに1回だけです。** 完了した bootstrap は claim 条件のどちらの枝にも一致しないため、
+最初の登録に何があっても2番目が admin になることはありません。やり直すには sandbox を削除して
+デプロイし直します。
+
+トリガーの挙動は CloudWatch Logs に出ます（`bootstrap.claim.reserved` / `bootstrap.claim.declined` /
+`bootstrap.completed` / `membership.created` を JSON 1行で記録）。
+
+## Cognito トリガーが DynamoDB を触らない理由
+
+そのままだと次の3本の参照が閉路になり、CloudFormation が
+`CloudformationStackCircularDependencyError` で拒否します。
+
+1. **data → auth**: AppSync が User Pool を認可に使うので、data スタックが auth スタックを参照する。
+   これは外せません。`defaultAuthorizationMode: 'userPool'` とはそういう意味です
+2. **auth → トリガー**: User Pool が呼び出す Lambda を参照する
+3. **トリガー → data**: `grantReadWriteData` や `addEnvironment` で渡すテーブル名は、data スタックの
+   リソースへの参照です
+
+外せるのは3本目だけで、**関数を別スタックへ移しても消えません**。auth トリガーを data スタックへ
+置けば、閉路が `auth ↔ data` の直結になるだけです。
+
+そこでトリガーは data への参照を一切持ちません。カスタムミューテーション（`claimBootstrap` /
+`completeBootstrap` / `createApprovedMember`）を呼び、エンドポイントは**実行時に SSM 経由**で
+受け取ります。これが CloudFormation 参照ではないからこそ、Amplify はこの仕組みを持っています。
+`getAmplifyDataClientConfig(process.env)` がそれを読み、data クライアントは関数自身の IAM ロールで
+署名します。付与はスキーマレベルです（`allow.resource(...)` はカスタムオペレーションに書けません）。
+3つのミューテーションは自前のルールを持たないので、呼べるのはこの2つの関数だけです。
+
+ミューテーションの背後で実際の `TransactWriteItems` を行うのが
+[amplify/functions/bootstrap/](amplify/functions/bootstrap/) です。テーブルと同じ data スタックに
+あるため、権限付与もテーブル名も同一スタック内の参照で済みます。今後テーブルを書く関数はここへ、
+User Pool が呼ぶ関数は data 参照を持たない形で auth スタックへ置いてください。
+
+これは設計そのものとも一致します。書き込みは data API を通り、トリガーは MCP ハンドラと同じく
+その API のクライアントである、という形です。
+
+## スキーマ変更の代償
+
+pull して install すれば、起動中の sandbox が再デプロイします。
+
+```sh
+git pull
+pnpm install
+```
+
+**スキーマ変更の一部はテーブルを作り直し、データも消えます。** DynamoDB はキースキーマをその場で
+変更できないため、model の `.identifier([...])` 変更・model のリネーム・キーフィールドの型変更は、
+テーブルの削除と再作成になります。secondary index の追加・削除はその場で適用されますが、一度に
+処理できる index 変更は1つで、大きな backfill には時間がかかります。第一slice の実装中は sandbox の
+データを使い捨てと考え、キーの形を変えたら作り直してください。
+
+[amplify/data/resource.ts](amplify/data/resource.ts) を触るときは、次の2つを忘れないでください。
+
+- **全 model が全生成 operation を無効化する。** 生成ミューテーションは行を直接書き、facet・tag・履歴の
+  整合を保つ transaction を迂回します。生成クエリは `Member.status` を参照できないため、ban された
+  メンバーの ban 前トークンに答え続けます
+- **カスタムクエリが最低1本必要。** 生成 operation を全て無効化した状態で mutation しか無いと
+  `Query` ルートが存在せず、AppSync が `There is no top level schema object defined` で拒否します。
+  その1本が `getViewer` で、これはどのみち必要です（認証済みの全経路が呼び出し元の `Member` 行を
+  必要とするため）
+- **各 index は自分のキーフィールドを持つ。** sparse index が項目を落とすのは*その index 自身の*キーが
+  無いときだけなので、2つの index が1つのキーフィールドを共有すると正しく動きません
+
+## 設計の場所
+
+正本は [Wiki](https://github.com/heavymoons/alayashiki/wiki) で、ページ間が矛盾する場合は
+[Requirements](https://github.com/heavymoons/alayashiki/wiki/Requirements) が優先します。実装作業は
+[#1](https://github.com/heavymoons/alayashiki/issues/1) で追跡しており、そのチェックリストが第一slice の
+完了条件です。
+
+このリポジトリのドキュメントは英語を正本とし、`.ja.md` を対で置きます。片方だけの変更は未完了です。

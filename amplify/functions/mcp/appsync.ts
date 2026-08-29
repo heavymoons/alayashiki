@@ -1,0 +1,69 @@
+import { Sha256 } from '@aws-crypto/sha256-js'
+import { defaultProvider } from '@aws-sdk/credential-provider-node'
+import { HttpRequest } from '@smithy/protocol-http'
+import { SignatureV4 } from '@smithy/signature-v4'
+
+/**
+ * Calls the data API with SigV4 under this function's own role.
+ *
+ * No Cognito identity, no shared key: AppSync verifies the request came from
+ * the role the schema granted, and the actor a write is attributed to travels
+ * as an argument the handler only trusts from this caller.
+ */
+export const callAppSync = async <T>(
+  query: string,
+  variables: Record<string, unknown>,
+): Promise<T> => {
+  const endpoint = process.env.APPSYNC_ENDPOINT
+  const region = process.env.AWS_REGION
+  if (!endpoint || !region) throw new Error('APPSYNC_ENDPOINT or AWS_REGION is not set')
+
+  const url = new URL(endpoint)
+  const body = JSON.stringify({ query, variables })
+  const signer = new SignatureV4({
+    service: 'appsync',
+    region,
+    credentials: defaultProvider(),
+    sha256: Sha256,
+  })
+
+  const signed = await signer.sign(
+    new HttpRequest({
+      method: 'POST',
+      protocol: url.protocol,
+      hostname: url.hostname,
+      path: url.pathname,
+      // `host` is required for SigV4 canonicalisation.
+      headers: { host: url.hostname, 'content-type': 'application/json' },
+      body,
+    }),
+  )
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: signed.headers as Record<string, string>,
+    body,
+  })
+
+  if (!response.ok) {
+    const text = await response.text().catch(() => '')
+    console.error(
+      JSON.stringify({ event: 'appsync.http_error', status: response.status, body: text.slice(0, 500) }),
+    )
+    throw new Error(`AppSync ${response.status}`)
+  }
+
+  const payload = (await response.json()) as {
+    data?: T
+    errors?: Array<{ message: string; errorType?: string }>
+  }
+
+  // AppSync answers 200 with an `errors` array rather than throwing, so a
+  // missed check here would turn a failure into a silent empty result.
+  if (payload.errors?.length) {
+    console.error(JSON.stringify({ event: 'appsync.errors', errors: payload.errors }))
+    throw new Error(payload.errors[0]?.message ?? 'AppSync error')
+  }
+  if (!payload.data) throw new Error('AppSync returned no data')
+  return payload.data
+}

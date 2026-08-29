@@ -1,0 +1,156 @@
+import { describe, expect, it } from 'vitest'
+
+import {
+  isoWeek,
+  normalizeTags,
+  repoTag,
+  similarTags,
+  suggestTags,
+  urlTag,
+  weekAttribute,
+} from './vocabulary'
+
+describe('repoTag', () => {
+  it('reads the same repository out of either remote form', () => {
+    const ssh = repoTag('git@github.com:heavymoons/alayashiki.git')
+    const https = repoTag('https://github.com/heavymoons/alayashiki.git')
+    // An agent has whichever form the remote happens to hold; both have to land
+    // on one tag or the anchor stops anchoring.
+    expect(ssh).toBe('repo:github.com/heavymoons/alayashiki')
+    expect(https).toBe(ssh)
+  })
+
+  it('works for hosts other than GitHub', () => {
+    expect(repoTag('git@gitlab.com:team/thing.git')).toBe('repo:gitlab.com/team/thing')
+  })
+
+  it('reports what it cannot read rather than inventing a tag', () => {
+    expect(repoTag('not a remote')).toBeNull()
+  })
+})
+
+describe('urlTag', () => {
+  it('drops the query and fragment so one document is one tag', () => {
+    const bookmarked = urlTag('https://docs.example.com/a/b')
+    const fromSearch = urlTag('https://docs.example.com/a/b?utm_source=x#section-2')
+    expect(fromSearch).toBe(bookmarked)
+  })
+
+  it('ignores www and trailing slashes', () => {
+    expect(urlTag('https://www.example.com/page/')).toBe('url:example.com/page')
+  })
+
+  it('refuses anything that is not http(s)', () => {
+    expect(urlTag('file:///Users/me/secret.txt')).toBeNull()
+  })
+})
+
+describe('suggestTags', () => {
+  it('yields both the page and its repository for a GitHub URL', () => {
+    const { tags } = suggestTags({ urls: ['https://github.com/heavymoons/alayashiki/issues/4'] })
+    // "work on this issue" and "work on this repository" are different
+    // questions; collapsing them loses the second.
+    expect(tags).toContain('url:github.com/heavymoons/alayashiki/issues/4')
+    expect(tags).toContain('repo:github.com/heavymoons/alayashiki')
+  })
+
+  it('maps a synonym onto the controlled vocabulary', () => {
+    expect(suggestTags({ type: 'ADR' }).tags).toEqual(['type:decision'])
+    expect(suggestTags({ type: '議事録' }).tags).toEqual(['type:meeting'])
+    expect(suggestTags({ status: 'outdated' }).tags).toEqual(['status:superseded'])
+  })
+
+  it('reports an unmapped type instead of guessing', () => {
+    const { tags, dropped } = suggestTags({ type: 'vibes' })
+    expect(tags).toEqual([])
+    expect(dropped[0]?.reason).toMatch(/decision/)
+  })
+
+  it('folds a project name written two ways onto one tag', () => {
+    expect(suggestTags({ project: 'Alayashiki Core' }).tags).toEqual(['project:alayashiki-core'])
+    expect(suggestTags({ project: 'ａｌａｙａｓｈｉｋｉ　core' }).tags).toEqual([
+      'project:alayashiki-core',
+    ])
+  })
+
+  it('keeps unfamiliar namespaces rather than refusing the work', () => {
+    expect(suggestTags({ extra: ['Client:ACME Corp'] }).tags).toEqual(['client:acme-corp'])
+  })
+
+  it('never repeats a tag', () => {
+    const { tags } = suggestTags({
+      gitRemote: 'git@github.com:heavymoons/alayashiki.git',
+      urls: ['https://github.com/heavymoons/alayashiki'],
+    })
+    expect(tags.filter((t) => t.startsWith('repo:'))).toHaveLength(1)
+  })
+})
+
+describe('normalizeTags', () => {
+  it('applies the same folding to tags that arrive on a write', () => {
+    expect(normalizeTags(['Project:Alayashiki Core'])).toEqual(['project:alayashiki-core'])
+  })
+
+  it('leaves machine-maintained namespaces untouched', () => {
+    // These carry ids. Folding their case would break the row they point at.
+    const machine = ['userId:87542A98-3051', 'objectId:AB-CD', 'agent:Claude Code', 'user:XY']
+    expect(normalizeTags(machine)).toEqual(machine)
+  })
+})
+
+describe('similarTags', () => {
+  const known = [
+    { tag: 'project:alayashiki', count: 40, lastUsedAt: '2026-08-29T00:00:00.000Z' },
+    { tag: 'project:ampless', count: 12 },
+    { tag: 'type:decision', count: 5 },
+  ]
+
+  it('offers the established name when a near-duplicate is about to be minted', () => {
+    // Normalisation cannot merge these: the difference is a person's choice of
+    // name, not a difference in form.
+    const [best] = similarTags('project:alayashiki-本体', known)
+    expect(best?.tag).toBe('project:alayashiki')
+    expect(best?.count).toBe(40)
+  })
+
+  it('stays inside the namespace', () => {
+    expect(similarTags('type:decisions', known).map((s) => s.tag)).toEqual(['type:decision'])
+  })
+
+  it('says nothing when nothing is close', () => {
+    expect(similarTags('project:completely-unrelated', known)).toEqual([])
+  })
+
+  it('does not offer the candidate back to itself', () => {
+    expect(similarTags('project:ampless', known)).toEqual([])
+  })
+})
+
+describe('isoWeek', () => {
+  it('groups a week together across the month boundary', () => {
+    expect(isoWeek(new Date('2026-08-31T00:00:00Z'))).toBe(isoWeek(new Date('2026-09-04T00:00:00Z')))
+  })
+
+  it('puts the turn of the year in the week owning its Thursday', () => {
+    // 2026-12-31 is a Thursday, so it belongs to 2026's last week, and
+    // 2027-01-01 (Friday) belongs to the same one.
+    expect(isoWeek(new Date('2026-12-31T00:00:00Z'))).toBe(isoWeek(new Date('2027-01-01T00:00:00Z')))
+  })
+
+  it('produces an attribute name an update expression accepts', () => {
+    // Expression identifiers cannot start with a digit or contain a hyphen.
+    expect(weekAttribute(isoWeek(new Date('2026-08-29T00:00:00Z')))).toMatch(/^w\d{4}W\d{2}$/)
+  })
+})
+
+describe('similarTags ranking', () => {
+  const known = [
+    { tag: 'project:alayashiki-old', count: 300, recentCount: 0 },
+    { tag: 'project:alayashiki-now', count: 9, recentCount: 7 },
+  ]
+
+  it('prefers the name in active use over the one that used to be busy', () => {
+    const [best] = similarTags('project:alayashiki-nows', known, { threshold: 0.5 })
+    expect(best?.tag).toBe('project:alayashiki-now')
+  })
+})

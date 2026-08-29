@@ -1,0 +1,1064 @@
+import { a, defineData } from '@aws-amplify/backend'
+import type { ClientSchema } from '@aws-amplify/backend'
+
+import { postConfirmation } from '../auth/post-confirmation/resource'
+import { preSignUp } from '../auth/pre-sign-up/resource'
+import { apiKeys } from '../functions/api-keys/resource'
+import { artifacts } from '../functions/artifacts/resource'
+import { bootstrap } from '../functions/bootstrap/resource'
+import { members } from '../functions/members/resource'
+import { mcp } from '../functions/mcp/resource'
+import { objects } from '../functions/objects/resource'
+import { viewer } from '../functions/viewer/resource'
+
+/**
+ * A Cognito group nobody is ever placed in.
+ *
+ * Every custom operation must carry an authorization rule of its own — it does
+ * not inherit the schema's — and none of the rules available to a custom
+ * operation can name a function. So the rule here denies every human caller,
+ * and the schema-level `allow.resource(...)` grants the two triggers that
+ * actually call these. Anything else reaching them would need a membership no
+ * account can hold.
+ */
+const INTERNAL_ONLY = '__alayashiki_internal__'
+
+/**
+ * The first slice schema.
+ *
+ * Two rules govern everything below.
+ *
+ * **Every model disables every generated operation.** Authorization rules do
+ * not stop a generated mutation from bypassing the transaction — a member is
+ * authorized, and the write lands directly. Left enabled they permit exactly
+ * what the design forbids: hard-deleting an Object past its tombstone, editing
+ * an `ObjectRevision` and destroying immutable history, writing a facet that no
+ * longer agrees with its Object, or self-declaring an `ApiKey` or a `Member`.
+ * Generated *queries* go too, because Amplify's group authorization reads the
+ * `cognito:groups` claim and cannot consult `Member.status` — so a generated
+ * `listObjects` would keep answering a banned member's pre-ban token. The
+ * entire API surface is custom operations backed by Lambda, which is the only
+ * arrangement in which "every request resolves a Member" is true.
+ *
+ * **Every index key is a real stored field**, written by the transaction
+ * Lambda. Each index owns its own key attributes: a sparse index drops an item
+ * only when that index's keys are absent, so one shared `listKey` could not
+ * govern several indexes.
+ */
+const schema = a
+  .schema({
+    /** A deployment serves one workspace. `adminCount` and `treeVersion` are transaction conditions, not statistics. */
+    Workspace: a
+      .model({
+        workspaceId: a.id().required(),
+        // Decremented inside the same transaction as a demotion or ban, conditioned
+        // on staying above one. Reading the count and then demoting lets two admins
+        // demote each other simultaneously and leave the workspace with none.
+        adminCount: a.integer().required(),
+        // CAS'd by every structural mutation of the tree. An ancestor walk alone
+        // lets A and B move under each other concurrently and form a cycle.
+        treeVersion: a.integer().required(),
+        createdAt: a.string().required(),
+      })
+      .identifier(['workspaceId'])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * The authoritative membership boundary. Every authenticated request — web
+     * UI and MCP handler alike — resolves this row strongly-consistently and
+     * requires `status = "active"`. The token's claims are never the authority,
+     * or a ban would wait on token expiry.
+     */
+    Member: a
+      .model({
+        workspaceId: a.id().required(),
+        memberId: a.id().required(),
+        cognitoSub: a.string().required(),
+        role: a.enum(['admin', 'member']),
+        status: a.enum(['active', 'banned']),
+        email: a.string(),
+        displayName: a.string(),
+        createdAt: a.string().required(),
+        updatedAt: a.string().required(),
+      })
+      .identifier(['workspaceId', 'memberId'])
+      .secondaryIndexes((index) => [
+        // Not workspace-partitioned: a person is one Cognito identity and may hold
+        // membership in more than one workspace. Prefixing the partition with the
+        // workspace would make "which workspaces is this person in?" unanswerable.
+        index('cognitoSub').sortKeys(['workspaceId']).name('byCognitoSub').queryField(null),
+      ])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** An identity envelope, not a blob of every domain field. */
+    Object: a
+      .model({
+        workspaceId: a.id().required(),
+        objectId: a.id().required(),
+        kind: a.enum(['note', 'task', 'file', 'directory']),
+        /** Original Unicode, round-tripped unchanged. */
+        title: a.string().required(),
+        /** Derived from `title`: NFKC, trimmed, case-folded. Sort key of `byKindTitle`. */
+        normalizedTitle: a.string(),
+        currentRevisionId: a.string(),
+        /** Written by the transaction so listing and search never read `content` or touch S3. */
+        snippet: a.string(),
+        /**
+         * The object's tags, copied here by the same transaction that writes the
+         * `ObjectTag` rows.
+         *
+         * `ObjectTag` stays authoritative — `byTag` needs one row per tag, and a
+         * set-valued attribute cannot be an index key. This copy exists so a feed
+         * page can show what an object is about without a query per row, which is
+         * what a feed cheap enough to poll requires. It is a cache, like
+         * `snippet`, and is never read to answer "which objects carry this tag".
+         */
+        tags: a.string().array(),
+        createdByActorId: a.string(),
+        lastEditedByActorId: a.string(),
+        createdAt: a.string().required(),
+        updatedAt: a.string().required(),
+        deletedAt: a.string(),
+        // The change feed. These survive deletion on purpose: a feed that omits
+        // removals forces every agent to reconcile against a full listing.
+        wsUpdatedPk: a.string(),
+        wsUpdatedSk: a.string(),
+        // Listing keys. Stripped on delete, which is how a tombstone leaves the
+        // listing without any filter expression in the read path.
+        kindUpdatedPk: a.string(),
+        kindUpdatedSk: a.string(),
+        kindTitlePk: a.string(),
+      })
+      .identifier(['workspaceId', 'objectId'])
+      .secondaryIndexes((index) => [
+        index('wsUpdatedPk').sortKeys(['wsUpdatedSk']).name('byWorkspaceUpdated').queryField(null),
+        index('kindUpdatedPk').sortKeys(['kindUpdatedSk']).name('byKindUpdated').queryField(null),
+        index('kindTitlePk').sortKeys(['normalizedTitle']).name('byKindTitle').queryField(null),
+      ])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Never modified after creation, and no path exists that edits or deletes
+     * one — not through a tool, an API or an admin screen. History being
+     * unerasable is the security property standing in place of access control.
+     */
+    ObjectRevision: a
+      .model({
+        /** `{workspaceId}#{objectId}`: history is workspace-scoped. */
+        workspaceObjectId: a.id().required(),
+        revisionId: a.id().required(),
+        workspaceId: a.string().required(),
+        objectId: a.string().required(),
+        parentRevisionId: a.string(),
+        /** Inline up to 64KB of UTF-8; past that the body lives in S3 under `contentS3Key`. */
+        content: a.string(),
+        contentS3Key: a.string(),
+        contentBytes: a.integer(),
+        metadata: a.json(),
+        createdByActorId: a.string().required(),
+        createdByAgent: a.string(),
+        createdAt: a.string().required(),
+        actorPk: a.string(),
+        actorSk: a.string(),
+        // A full snapshot of the artifact this revision points at. `currentArtifactId`
+        // on the facet alone cannot reconstruct an earlier revision's bytes.
+        artifactId: a.string(),
+        artifactVersionId: a.string(),
+        artifactChecksumSha256: a.string(),
+        artifactSize: a.integer(),
+        artifactDeclaredMimeType: a.string(),
+      })
+      .identifier(['workspaceObjectId', 'revisionId'])
+      .secondaryIndexes((index) => [
+        index('actorPk').sortKeys(['actorSk']).name('byActor').queryField(null),
+      ])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    TaskFacet: a
+      .model({
+        workspaceId: a.id().required(),
+        objectId: a.id().required(),
+        status: a.enum(['todo', 'doing', 'done']),
+        priority: a.integer(),
+        dueAt: a.string(),
+        completedAt: a.string(),
+        projectObjectId: a.string(),
+        statusDuePk: a.string(),
+        /** `{dueAt ?? "9999-12-31T00:00:00.000Z"}#{objectId}` — an undated task still belongs in the list. */
+        statusDueSk: a.string(),
+      })
+      .identifier(['workspaceId', 'objectId'])
+      .secondaryIndexes((index) => [
+        index('statusDuePk').sortKeys(['statusDueSk']).name('byStatusDue').queryField(null),
+      ])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** The tree. `Object.kind` says what a node is; this carries no `nodeType`. */
+    FileFacet: a
+      .model({
+        workspaceId: a.id().required(),
+        objectId: a.id().required(),
+        /** The authority for hierarchy. Absent on the root, and only there. */
+        parentObjectId: a.string(),
+        normalizedName: a.string(),
+        /** Directories only. Maintained transactionally; deletion is conditioned on it being zero. */
+        childCount: a.integer(),
+        currentArtifactId: a.string(),
+        /** A client claim, never verified. No safety decision uses it. */
+        declaredMimeType: a.string(),
+        /** Verified — `ContentLength` is the stored length. */
+        size: a.integer(),
+        // Stripped on delete, which is what keeps a tombstone out of its parent's
+        // listing. They live here rather than on `Object`, so the delete action that
+        // removes them is the FileFacet update.
+        parentNamePk: a.string(),
+        parentNameSk: a.string(),
+      })
+      .identifier(['workspaceId', 'objectId'])
+      .secondaryIndexes((index) => [
+        index('parentNamePk').sortKeys(['parentNameSk']).name('byParentName').queryField(null),
+      ])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * An uploaded file's bytes, and the row that decides whether they are
+     * still referenced. Orphan reconciliation reads *this* row strongly
+     * consistently: `committed` and the Revision are written in one
+     * transaction, so a committed row means the revision exists.
+     */
+    Artifact: a
+      .model({
+        artifactId: a.id().required(),
+        workspaceId: a.string().required(),
+        objectId: a.string().required(),
+        memberId: a.string(),
+        s3Key: a.string(),
+        /** Set at commit from the destination copy's response — never a condition, since it does not exist until then. */
+        versionId: a.string(),
+        size: a.integer(),
+        checksumSha256: a.string(),
+        /** Unverified: S3 reads back what the uploader set. A hint for display, never for safety. */
+        declaredMimeType: a.string(),
+        state: a.enum(['pending', 'committed']),
+        /** What makes reconciliation safe: past it, a pending row can no longer commit. */
+        expiresAt: a.string(),
+        createdAt: a.string().required(),
+      })
+      .identifier(['artifactId'])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * One row per (workspace, object, tag). The last hand-maintained
+     * projection: a set-valued attribute cannot be a GSI key. Machine
+     * namespaces — `user:`, `userId:`, `objectId:` — ride the same mechanism
+     * and count against the same 40-tag budget, which is what keeps the
+     * transaction's action count closed.
+     */
+    ObjectTag: a
+      .model({
+        workspaceObjectId: a.id().required(),
+        tag: a.id().required(),
+        workspaceId: a.string().required(),
+        objectId: a.string().required(),
+        tagPk: a.string(),
+        /** `{updatedAt}#{objectId}` — rewritten on every write of the object, for every surviving tag. */
+        tagSk: a.string(),
+        updatedAt: a.string().required(),
+      })
+      .identifier(['workspaceObjectId', 'tag'])
+      .secondaryIndexes((index) => [
+        index('tagPk').sortKeys(['tagSk']).name('byTag').queryField(null),
+      ])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Keyed by the token hash so authentication is a strongly-consistent
+     * `GetItem` with no index hop. Not workspace-partitioned: authentication
+     * resolves the workspace *from* the token, so demanding the workspace to
+     * find the credential that reveals it is circular.
+     */
+    ApiKey: a
+      .model({
+        tokenHash: a.id().required(),
+        keyId: a.string().required(),
+        workspaceId: a.string().required(),
+        memberId: a.string().required(),
+        agentLabel: a.string(),
+        createdAt: a.string().required(),
+        expiresAt: a.string(),
+        revokedAt: a.string(),
+        lastUsedAt: a.string(),
+        apiKeyMemberPk: a.string(),
+        apiKeyMemberSk: a.string(),
+        /** Scoped, unlike `tokenHash`: revocation happens after authentication, so the workspace is known. */
+        apiKeyIdPk: a.string(),
+      })
+      .identifier(['tokenHash'])
+      .secondaryIndexes((index) => [
+        index('apiKeyMemberPk')
+          .sortKeys(['apiKeyMemberSk'])
+          .name('byMemberCreated')
+          .queryField(null),
+        index('apiKeyIdPk').name('byKeyId').queryField(null),
+      ])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * A deployment singleton, older than any workspace, and the reason the
+     * first registration is *claimed* rather than observed: two simultaneous
+     * first sign-ups would both read nothing and both be auto-confirmed.
+     */
+    Bootstrap: a
+      .model({
+        pk: a.id().required(),
+        state: a.enum(['reserved', 'completed']),
+        /** The user name Cognito assigned. Not part of the claim condition — that is what would be forgeable. */
+        claimedBy: a.string(),
+        claimedAt: a.string(),
+        /** Five minutes. A reservation written before a failed `SignUp` must lapse, or the deployment is unrecoverable. */
+        expiresAt: a.string(),
+      })
+      .identifier(['pk'])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * How often each tag is used, and when it was last used.
+     *
+     * `byTag` answers "which objects carry this tag"; nothing answers "which
+     * tags exist", because its partition key names one tag. Suggestion needs the
+     * second question — an agent about to mint `project:alayashiki-本体` should
+     * be shown that `project:alayashiki` already exists with forty objects in it.
+     *
+     * The primary key sorts by tag, so one Query returns a namespace in order
+     * (`begins_with(tag, "project:")`). Counts are maintained outside the write
+     * transaction on purpose: they inform a suggestion, they do not prove
+     * anything, and paying two transaction actions per tag change would push a
+     * forty-tag object past the hundred-action limit that budget exists to
+     * respect.
+     */
+    TagStat: a
+      .model({
+        workspaceId: a.id().required(),
+        tag: a.id().required(),
+        namespace: a.string(),
+        count: a.integer(),
+        lastUsedAt: a.string(),
+        tagNamespacePk: a.string(),
+        tagNamespaceSk: a.string(),
+      })
+      .identifier(['workspaceId', 'tag'])
+      .secondaryIndexes((index) => [
+        // Recency, not raw count: a tag used yesterday is a better suggestion
+        // than one used two hundred times last year.
+        index('tagNamespacePk').sortKeys(['tagNamespaceSk']).name('byNamespaceUsed').queryField(null),
+      ])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** Where "who banned whom" is recorded, written in the same transaction as the change it describes. */
+    MembershipEvent: a
+      .model({
+        workspaceId: a.id().required(),
+        /** `{occurredAt}#{eventId}`. */
+        eventSk: a.id().required(),
+        eventId: a.string().required(),
+        occurredAt: a.string().required(),
+        actorId: a.string().required(),
+        targetMemberId: a.string().required(),
+        action: a.enum(['approve', 'promote', 'demote', 'ban', 'unban']),
+      })
+      .identifier(['workspaceId', 'eventSk'])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * The sign-up path's writes, exposed as custom mutations.
+     *
+     * The Cognito triggers call these rather than writing DynamoDB themselves.
+     * That is not indirection for its own sake: a trigger that references the
+     * tables closes a CloudFormation cycle, because the data stack already
+     * references the user pool for its authorization mode. Reaching data
+     * through the API leaves one direction — see
+     * [DEVELOPMENT.md](../../DEVELOPMENT.md).
+     *
+     * Each is authorized for exactly the function that calls it, and for
+     * nothing else. No member, admin or agent can invoke them.
+     */
+    /** What a write did, and the revision it produced — the caller's next CAS token. */
+    WriteResult: a.customType({
+      objectId: a.string().required(),
+      revisionId: a.string().required(),
+      updatedAt: a.string().required(),
+    }),
+
+    /**
+     * One line of the change feed: enough to decide whether to read further,
+     * and nothing more.
+     *
+     * Bodies are absent on purpose. An agent scans this, picks what touches its
+     * own work, and calls `readObject` for those alone — which is what keeps a
+     * feed from filling a context window with other people's work.
+     */
+    ChangeItem: a.customType({
+      objectId: a.string().required(),
+      kind: a.string().required(),
+      title: a.string().required(),
+      snippet: a.string(),
+      tags: a.string().array(),
+      updatedAt: a.string().required(),
+      lastEditedByActorId: a.string(),
+      /** A tombstone appears in the feed as an ordinary change carrying this. */
+      deleted: a.boolean().required(),
+    }),
+
+    ChangePage: a.customType({
+      items: a.ref('ChangeItem').array().required(),
+      cursor: a.string(),
+    }),
+
+    /** A tag as it is actually used in this workspace. */
+    TagUsage: a.customType({
+      tag: a.string().required(),
+      /** Every use since the tag first appeared. */
+      count: a.integer().required(),
+      /** Uses within the recent window — what says whether the name is alive now. */
+      recentCount: a.integer(),
+      lastUsedAt: a.string(),
+    }),
+
+    TagUsageList: a.customType({
+      items: a.ref('TagUsage').array().required(),
+    }),
+
+    /** A reserved upload: where to put the bytes, and what must be sent with them. */
+    UploadReservation: a.customType({
+      artifactId: a.string().required(),
+      url: a.string().required(),
+      /** JSON. The signature covers these, so an upload without them is rejected. */
+      requiredHeaders: a.string().required(),
+    }),
+
+    /** A committed upload, and the revision that now names it. */
+    UploadResult: a.customType({
+      objectId: a.string().required(),
+      revisionId: a.string().required(),
+      updatedAt: a.string().required(),
+      artifactId: a.string().required(),
+    }),
+
+    /** A short-lived link to exactly the bytes a revision names. */
+    DownloadLink: a.customType({
+      url: a.string().required(),
+      expiresInSeconds: a.integer().required(),
+      size: a.integer(),
+      checksumSha256: a.string(),
+      /** Read back from S3, never verified. A hint for display, not a safety decision. */
+      declaredMimeType: a.string(),
+    }),
+
+    /** Someone in the workspace. */
+    MemberSummary: a.customType({
+      memberId: a.string().required(),
+      email: a.string(),
+      role: a.string().required(),
+      status: a.string().required(),
+      createdAt: a.string().required(),
+    }),
+
+    /** Someone who signed up and is waiting. They hold no token and reach nothing. */
+    PendingMember: a.customType({
+      username: a.string().required(),
+      email: a.string(),
+      requestedAt: a.string(),
+    }),
+
+    MemberList: a.customType({
+      members: a.ref('MemberSummary').array().required(),
+      pending: a.ref('PendingMember').array().required(),
+    }),
+
+    MembershipChange: a.customType({
+      memberId: a.string().required(),
+      action: a.string().required(),
+    }),
+
+    MembershipEventEntry: a.customType({
+      occurredAt: a.string().required(),
+      actorId: a.string().required(),
+      targetMemberId: a.string().required(),
+      action: a.string().required(),
+    }),
+
+    MembershipEventList: a.customType({
+      items: a.ref('MembershipEventEntry').array().required(),
+    }),
+
+    /** A node in the tree, paired with the id that is its identity. */
+    DirectoryEntry: a.customType({
+      objectId: a.string().required(),
+      kind: a.string().required(),
+      title: a.string().required(),
+      currentRevisionId: a.string().required(),
+      updatedAt: a.string().required(),
+      tags: a.string().array(),
+    }),
+
+    DirectoryPage: a.customType({
+      items: a.ref('DirectoryEntry').array().required(),
+      cursor: a.string(),
+    }),
+
+    /** Something already known about an anchor: what it says, and whether it still holds. */
+    ContextItem: a.customType({
+      objectId: a.string().required(),
+      kind: a.string().required(),
+      title: a.string().required(),
+      snippet: a.string(),
+      tags: a.string().array(),
+      updatedAt: a.string().required(),
+      /** `current` unless something later replaced it. */
+      status: a.string().required(),
+      lastEditedByActorId: a.string(),
+    }),
+
+    ContextList: a.customType({
+      items: a.ref('ContextItem').array().required(),
+    }),
+
+    /** A write, plus what it retired. */
+    FindingResult: a.customType({
+      objectId: a.string().required(),
+      revisionId: a.string().required(),
+      updatedAt: a.string().required(),
+      supersededObjectIds: a.string().array(),
+    }),
+
+    /** A listing row: metadata and a snippet. Bodies are fetched one at a time, deliberately. */
+    ObjectSummary: a.customType({
+      objectId: a.string().required(),
+      kind: a.string().required(),
+      title: a.string().required(),
+      snippet: a.string(),
+      /** From the copy on the Object row, so a listing still costs one query. */
+      tags: a.string().array(),
+      currentRevisionId: a.string().required(),
+      updatedAt: a.string().required(),
+      lastEditedByActorId: a.string(),
+    }),
+
+    /** One page, plus the cursor that says whether more remains. */
+    ObjectPage: a.customType({
+      items: a.ref('ObjectSummary').array().required(),
+      cursor: a.string(),
+    }),
+
+    /** One object with its current body. */
+    ObjectDetail: a.customType({
+      objectId: a.string().required(),
+      kind: a.string().required(),
+      title: a.string().required(),
+      content: a.string().required(),
+      currentRevisionId: a.string().required(),
+      createdAt: a.string().required(),
+      updatedAt: a.string().required(),
+      createdByActorId: a.string(),
+      lastEditedByActorId: a.string(),
+      tags: a.string().array(),
+    }),
+
+    /** A freshly issued key. The plaintext appears here once and is never stored. */
+    IssuedApiKey: a.customType({
+      keyId: a.string().required(),
+      token: a.string().required(),
+      agentLabel: a.string(),
+      createdAt: a.string().required(),
+    }),
+
+    /** A key as it can be shown afterwards: everything except the secret. */
+    ApiKeySummary: a.customType({
+      keyId: a.string().required(),
+      agentLabel: a.string(),
+      createdAt: a.string().required(),
+      expiresAt: a.string(),
+      revokedAt: a.string(),
+      lastUsedAt: a.string(),
+    }),
+
+    ApiKeyList: a.customType({
+      items: a.ref('ApiKeySummary').array().required(),
+    }),
+
+    RevokedApiKey: a.customType({
+      keyId: a.string().required(),
+      revokedAt: a.string().required(),
+    }),
+
+    /** What a sign-up write did, in a word the caller can branch on. */
+    OperationOutcome: a.customType({
+      outcome: a.string().required(),
+    }),
+
+    /** The caller's membership, as the `Member` row states it. */
+    ViewerMember: a.customType({
+      memberId: a.string().required(),
+      role: a.string().required(),
+      status: a.string().required(),
+      displayName: a.string(),
+      email: a.string(),
+    }),
+
+    /**
+     * Who the caller is, resolved from the `Member` row rather than the token.
+     *
+     * Every authenticated path needs this answer, and a GraphQL schema needs a
+     * query root: with every generated operation disabled, without a custom
+     * query there is no `Query` type and AppSync rejects the schema outright.
+     */
+    getViewer: a
+      .query()
+      .returns(a.ref('ViewerMember'))
+      .handler(a.handler.function(viewer))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Notes and tasks: create, read, update, delete, and one page of a listing.
+     *
+     * Each write is one `TransactWriteItems` — the new revision, the `Object`
+     * with a compare-and-swap on the revision the caller last saw, the facet if
+     * the kind has one, and every tag row including the survivors whose sort key
+     * moves. A CAS mismatch comes back as a conflict rather than a lost write.
+     *
+     * Audit fields are never arguments. The transaction derives them from the
+     * caller's identity, so nobody writes history in somebody else's name.
+     */
+    createObject: a
+      .mutation()
+      .arguments({
+        kind: a.string().required(),
+        title: a.string().required(),
+        content: a.string(),
+        tags: a.string().array(),
+        status: a.string(),
+        dueAt: a.string(),
+        priority: a.integer(),
+        // Named by the MCP handler after it verified an API key. A signed-in
+        // caller's value is discarded — the handler takes the actor from the
+        // token instead, so nobody writes history in somebody else's name.
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('WriteResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    updateObject: a
+      .mutation()
+      .arguments({
+        objectId: a.string().required(),
+        // The revision the caller last saw. This is the compare-and-swap.
+        expectedRevisionId: a.string().required(),
+        title: a.string(),
+        content: a.string(),
+        tags: a.string().array(),
+        status: a.string(),
+        dueAt: a.string(),
+        priority: a.integer(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('WriteResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    deleteObject: a
+      .mutation()
+      .arguments({
+        objectId: a.string().required(),
+        expectedRevisionId: a.string().required(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('WriteResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Named apart from the model.
+     *
+     * A custom operation must not share a name with one derived from a model —
+     * `Object` would generate `getObject` and `listObjects` — because the field
+     * signatures merge even when every generated operation is disabled. The
+     * result is a field with this resolver and the generated arguments, which
+     * fails at call time asking for a `workspaceId` nobody passes.
+     */
+    listObjectsByKind: a
+      .query()
+      .arguments({
+        kind: a.string().required(),
+        limit: a.integer(),
+        cursor: a.string(),
+        // Reads resolve a member too: a listing is data, and a banned member's
+        // agent must not page through it either.
+        actorId: a.string(),
+      })
+      .returns(a.ref('ObjectPage'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * What changed in this workspace, oldest first, from a cursor.
+     *
+     * Driven by `byWorkspaceUpdated`, whose sort key ends in the object id, so a
+     * cursor needs no overlap and no de-duplication. Deletions are included:
+     * a feed that omitted them would force every agent to reconcile against a
+     * full listing to notice one, which is the read the feed exists to avoid.
+     */
+    /**
+     * The tags in use, optionally within one namespace.
+     *
+     * One Query over one partition, ordered by tag, so `project:` comes back
+     * together and in order — which is what makes suggesting an existing tag
+     * cheap enough to do on every call.
+     */
+    /**
+     * What is already known about an anchor — a repository, a document, a
+     * project — before planning work on it again.
+     *
+     * Drives on `byTag`, hydrates the objects, and filters by type here,
+     * because a tag row carries neither the type nor the status and a
+     * `FilterExpression` cannot span models.
+     */
+    /**
+     * Files and directories.
+     *
+     * Every one of these is a single `TransactWriteItems` carrying a check that
+     * the parent is an undeleted directory, the parent's child counter, and a
+     * compare-and-swap on `Workspace.treeVersion` — which is what stops two
+     * concurrent moves from each passing an ancestor walk and leaving a cycle.
+     *
+     * Identity is `objectId`. Nothing here takes a path: names are not unique
+     * within a directory, so a path can address more than one node.
+     */
+    /**
+     * Membership administration.
+     *
+     * Each of these checks the caller's own `Member` row for `role = admin`,
+     * read strongly consistent — a demotion has to bite immediately rather than
+     * when a token expires. Role changes carry the workspace's admin count in
+     * the same transaction, conditioned on staying above one, so two
+     * administrators cannot demote each other into an empty room.
+     */
+    /**
+     * File bodies.
+     *
+     * An upload is reserved, sent straight to S3 against a signed URL that
+     * covers its checksum, and then committed — at which point the exact
+     * version that was checked is copied where lifecycle rules cannot reach it,
+     * and a revision records that version. Nothing else ever touches the bucket.
+     */
+    initiateUpload: a
+      .mutation()
+      .arguments({
+        objectId: a.string().required(),
+        size: a.integer().required(),
+        /** Base64 SHA-256, as S3 expects it. Signed into the URL and checked again at commit. */
+        checksumSha256: a.string().required(),
+        declaredMimeType: a.string(),
+        actorId: a.string(),
+      })
+      .returns(a.ref('UploadReservation'))
+      .handler(a.handler.function(artifacts))
+      .authorization((allow) => [allow.authenticated()]),
+
+    completeUpload: a
+      .mutation()
+      .arguments({
+        artifactId: a.string().required(),
+        objectId: a.string().required(),
+        expectedRevisionId: a.string().required(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('UploadResult'))
+      .handler(a.handler.function(artifacts))
+      .authorization((allow) => [allow.authenticated()]),
+
+    getDownloadUrl: a
+      .query()
+      .arguments({
+        objectId: a.string().required(),
+        /** Defaults to the current revision. Any earlier one still resolves to its own bytes. */
+        revisionId: a.string(),
+        actorId: a.string(),
+      })
+      .returns(a.ref('DownloadLink'))
+      .handler(a.handler.function(artifacts))
+      .authorization((allow) => [allow.authenticated()]),
+
+    listMembers: a
+      .query()
+      .returns(a.ref('MemberList'))
+      .handler(a.handler.function(members))
+      .authorization((allow) => [allow.authenticated()]),
+
+    approveMember: a
+      .mutation()
+      .arguments({ username: a.string().required() })
+      .returns(a.ref('MembershipChange'))
+      .handler(a.handler.function(members))
+      .authorization((allow) => [allow.authenticated()]),
+
+    setMemberRole: a
+      .mutation()
+      .arguments({ memberId: a.string().required(), role: a.string().required() })
+      .returns(a.ref('MembershipChange'))
+      .handler(a.handler.function(members))
+      .authorization((allow) => [allow.authenticated()]),
+
+    banMember: a
+      .mutation()
+      .arguments({ memberId: a.string().required() })
+      .returns(a.ref('MembershipChange'))
+      .handler(a.handler.function(members))
+      .authorization((allow) => [allow.authenticated()]),
+
+    listMembershipEvents: a
+      .query()
+      .arguments({ limit: a.integer() })
+      .returns(a.ref('MembershipEventList'))
+      .handler(a.handler.function(members))
+      .authorization((allow) => [allow.authenticated()]),
+
+    createNode: a
+      .mutation()
+      .arguments({
+        kind: a.string().required(),
+        parentObjectId: a.string().required(),
+        title: a.string().required(),
+        content: a.string(),
+        tags: a.string().array(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('WriteResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    renameNode: a
+      .mutation()
+      .arguments({
+        objectId: a.string().required(),
+        expectedRevisionId: a.string().required(),
+        title: a.string().required(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('WriteResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    moveNode: a
+      .mutation()
+      .arguments({
+        objectId: a.string().required(),
+        expectedRevisionId: a.string().required(),
+        newParentObjectId: a.string().required(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('WriteResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    deleteNode: a
+      .mutation()
+      .arguments({
+        objectId: a.string().required(),
+        expectedRevisionId: a.string().required(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('WriteResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    listDirectory: a
+      .query()
+      .arguments({
+        parentObjectId: a.string().required(),
+        limit: a.integer(),
+        cursor: a.string(),
+        actorId: a.string(),
+      })
+      .returns(a.ref('DirectoryPage'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    findContext: a
+      .query()
+      .arguments({
+        anchors: a.string().array().required(),
+        types: a.string().array(),
+        limit: a.integer(),
+        actorId: a.string(),
+      })
+      .returns(a.ref('ContextList'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Record what an investigation or a plan concluded, and retire what it
+     * replaces.
+     *
+     * The retiring is why this is not `createObject` with tags: a store of
+     * plans fails by having an old one read as current, and that cannot rest on
+     * an agent remembering to go back and mark it.
+     */
+    recordFinding: a
+      .mutation()
+      .arguments({
+        anchors: a.string().array().required(),
+        type: a.string().required(),
+        title: a.string().required(),
+        content: a.string().required(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('FindingResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    listTags: a
+      .query()
+      .arguments({ prefix: a.string(), limit: a.integer(), actorId: a.string() })
+      .returns(a.ref('TagUsageList'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    listChanges: a
+      .query()
+      .arguments({ since: a.string(), limit: a.integer(), actorId: a.string() })
+      .returns(a.ref('ChangePage'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Append a line to a project's work log.
+     *
+     * Writing progress has to be one call. Read-keep-the-revision-send is the
+     * shape of an edit a person makes deliberately; an agent recording what it
+     * just did will not do it, and the record that is never written is worth
+     * nothing. The conflict resolution happens server-side here.
+     */
+    recordProgress: a
+      .mutation()
+      .arguments({
+        project: a.string().required(),
+        summary: a.string().required(),
+        detail: a.string(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('WriteResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    readObject: a
+      .query()
+      .arguments({ objectId: a.string().required(), actorId: a.string() })
+      .returns(a.ref('ObjectDetail'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * A member's own API keys — how their agents reach the workspace over MCP.
+     *
+     * Keys are personal rather than administrative: an agent acting with one
+     * writes revisions under that member's actor id, so handing one out is
+     * lending your name, not granting a role.
+     */
+    createApiKey: a
+      .mutation()
+      .arguments({ agentLabel: a.string().required(), expiresInDays: a.integer() })
+      .returns(a.ref('IssuedApiKey'))
+      .handler(a.handler.function(apiKeys))
+      .authorization((allow) => [allow.authenticated()]),
+
+    listApiKeys: a
+      .query()
+      .returns(a.ref('ApiKeyList'))
+      .handler(a.handler.function(apiKeys))
+      .authorization((allow) => [allow.authenticated()]),
+
+    revokeApiKey: a
+      .mutation()
+      .arguments({ keyId: a.string().required() })
+      .returns(a.ref('RevokedApiKey'))
+      .handler(a.handler.function(apiKeys))
+      .authorization((allow) => [allow.authenticated()]),
+
+    claimBootstrap: a
+      .mutation()
+      .arguments({ userName: a.string().required() })
+      // A named field rather than `a.json()`: the caller branches on this value,
+      // and an untyped blob leaves it guessing whether it holds an object or a
+      // string — a guess that fails silently, as a claim that quietly declines.
+      .returns(a.ref('OperationOutcome'))
+      .handler(a.handler.function(bootstrap))
+      .authorization((allow) => [allow.groups([INTERNAL_ONLY])]),
+
+    completeBootstrap: a
+      .mutation()
+      .arguments({
+        userName: a.string().required(),
+        memberId: a.string().required(),
+        email: a.string(),
+      })
+      .returns(a.ref('OperationOutcome'))
+      .handler(a.handler.function(bootstrap))
+      .authorization((allow) => [allow.groups([INTERNAL_ONLY])]),
+
+    createApprovedMember: a
+      .mutation()
+      .arguments({ memberId: a.string().required(), email: a.string() })
+      .returns(a.ref('OperationOutcome'))
+      .handler(a.handler.function(bootstrap))
+      .authorization((allow) => [allow.groups([INTERNAL_ONLY])]),
+  })
+  /**
+   * The schema-level rules grant the two Cognito triggers, and nobody else.
+   *
+   * `allow.resource` is not expressible on a custom operation, so the grant
+   * lives here while the operations themselves carry a rule no account can
+   * satisfy. Every model declares its own `allow.authenticated()`, so nothing
+   * inherits from here.
+   */
+  .authorization((allow) => [
+    allow.resource(preSignUp).to(['mutate']),
+    allow.resource(postConfirmation).to(['mutate']),
+    // The MCP handler is a client of this API, not a second implementation of
+    // it: an agent's write goes through the same operations the web UI calls.
+    allow.resource(mcp).to(['query', 'mutate']),
+  ])
+
+export type Schema = ClientSchema<typeof schema>
+
+export const data = defineData({
+  schema,
+  authorizationModes: {
+    // No public surface: every page is behind login, and no API key mode exists
+    // to widen it. Declarative rules compose with OR, so an added public rule
+    // could only ever grant more.
+    defaultAuthorizationMode: 'userPool',
+  },
+})
