@@ -4,6 +4,7 @@ import Link from 'next/link'
 import { useEffect, useState } from 'react'
 
 import { client } from '@/lib/client'
+import { t } from '@/lib/i18n'
 import { loadSession } from '@/lib/session'
 import type { Session } from '@/lib/session'
 
@@ -77,7 +78,7 @@ export default function Search() {
   if (session.kind === 'loading') {
     return (
       <main className="shell">
-        <p>Loading…</p>
+        <p>{t('common.loading')}</p>
       </main>
     )
   }
@@ -85,9 +86,9 @@ export default function Search() {
   if (session.kind !== 'signedIn' || !session.viewer) {
     return (
       <main className="shell">
-        <h1>Search</h1>
+        <h1>{t('nav.search')}</h1>
         <p>{session.kind === 'failed' ? session.message : 'No session in this tab.'}</p>
-        <Link href="/">Sign in</Link>
+        <Link href="/">{t('auth.signIn')}</Link>
       </main>
     )
   }
@@ -95,7 +96,7 @@ export default function Search() {
   return (
     <main className="shell wide">
       <header className="bar">
-        <h1>Search</h1>
+        <h1>{t('nav.search')}</h1>
         <Link href="/">{session.viewer.email || session.viewer.memberId}</Link>
       </header>
 

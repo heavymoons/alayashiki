@@ -4,6 +4,7 @@ import Link from 'next/link'
 import { useEffect, useState } from 'react'
 
 import { client } from '@/lib/client'
+import { t } from '@/lib/i18n'
 import { loadSession } from '@/lib/session'
 import type { Session } from '@/lib/session'
 
@@ -59,7 +60,7 @@ export default function Members() {
   if (session.kind === 'loading') {
     return (
       <main className="shell">
-        <p>Loading…</p>
+        <p>{t('common.loading')}</p>
       </main>
     )
   }
@@ -67,9 +68,9 @@ export default function Members() {
   if (session.kind !== 'signedIn' || !session.viewer) {
     return (
       <main className="shell">
-        <h1>Members</h1>
+        <h1>{t('nav.members')}</h1>
         <p>{session.kind === 'failed' ? session.message : 'No session in this tab.'}</p>
-        <Link href="/">Sign in</Link>
+        <Link href="/">{t('auth.signIn')}</Link>
       </main>
     )
   }
@@ -77,11 +78,11 @@ export default function Members() {
   if (session.viewer.role !== 'admin') {
     return (
       <main className="shell">
-        <h1>Members</h1>
+        <h1>{t('nav.members')}</h1>
         {/* Membership is the only boundary here; managing it is the only thing
             being an administrator means. */}
         <p>Managing membership is for administrators.</p>
-        <Link href="/">Back</Link>
+        <Link href="/">{t('common.back')}</Link>
       </main>
     )
   }
@@ -91,7 +92,7 @@ export default function Members() {
   return (
     <main className="shell wide">
       <header className="bar">
-        <h1>Members</h1>
+        <h1>{t('nav.members')}</h1>
         <Link href="/admin/audit">Audit</Link>
       </header>
 
@@ -172,7 +173,7 @@ export default function Members() {
       </section>
 
       {error ? <p className="error">{error}</p> : null}
-      <Link href="/">Back</Link>
+      <Link href="/">{t('common.back')}</Link>
     </main>
   )
 }

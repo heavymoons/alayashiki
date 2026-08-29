@@ -4,6 +4,7 @@ import Link from 'next/link'
 import { useEffect, useState } from 'react'
 
 import { client } from '@/lib/client'
+import { t } from '@/lib/i18n'
 import { loadSession } from '@/lib/session'
 import type { Session } from '@/lib/session'
 
@@ -33,7 +34,7 @@ export default function Audit() {
   if (session.kind === 'loading') {
     return (
       <main className="shell">
-        <p>Loading…</p>
+        <p>{t('common.loading')}</p>
       </main>
     )
   }
@@ -43,7 +44,7 @@ export default function Audit() {
       <main className="shell">
         <h1>Audit</h1>
         <p>This is for administrators.</p>
-        <Link href="/">Back</Link>
+        <Link href="/">{t('common.back')}</Link>
       </main>
     )
   }
@@ -73,7 +74,7 @@ export default function Audit() {
       </ul>
 
       {error ? <p className="error">{error}</p> : null}
-      <Link href="/">Back</Link>
+      <Link href="/">{t('common.back')}</Link>
     </main>
   )
 }

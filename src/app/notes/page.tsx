@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react'
 
 import { Markdown } from '@/lib/markdown'
 import { client } from '@/lib/client'
+import { t } from '@/lib/i18n'
 import { loadSession } from '@/lib/session'
 import type { Session } from '@/lib/session'
 
@@ -154,7 +155,7 @@ export default function Notes() {
   if (session.kind === 'loading') {
     return (
       <main className="shell">
-        <p>Loading…</p>
+        <p>{t('common.loading')}</p>
       </main>
     )
   }
@@ -162,12 +163,12 @@ export default function Notes() {
   if (session.kind === 'anonymous') {
     return (
       <main className="shell">
-        <h1>Notes</h1>
+        <h1>{t('nav.notes')}</h1>
         <p>
           No session in this tab. A session lasts until the tab is closed — it is not carried into a
           new tab, and nothing is left behind on this machine afterwards.
         </p>
-        <Link href="/">Sign in</Link>
+        <Link href="/">{t('auth.signIn')}</Link>
       </main>
     )
   }
@@ -175,10 +176,10 @@ export default function Notes() {
   if (session.kind === 'failed') {
     return (
       <main className="shell">
-        <h1>Notes</h1>
+        <h1>{t('nav.notes')}</h1>
         <p>You are signed in, but the membership lookup failed.</p>
         <p className="error">{session.message}</p>
-        <Link href="/">Back</Link>
+        <Link href="/">{t('common.back')}</Link>
       </main>
     )
   }
@@ -186,9 +187,9 @@ export default function Notes() {
   if (!session.viewer) {
     return (
       <main className="shell">
-        <h1>Notes</h1>
+        <h1>{t('nav.notes')}</h1>
         <p>This account holds no active membership in this workspace, so it reaches nothing.</p>
-        <Link href="/">Back</Link>
+        <Link href="/">{t('common.back')}</Link>
       </main>
     )
   }
@@ -198,7 +199,7 @@ export default function Notes() {
   return (
     <main className="shell wide">
       <header className="bar">
-        <h1>Notes</h1>
+        <h1>{t('nav.notes')}</h1>
         <Link href="/">{viewer.email || viewer.memberId}</Link>
       </header>
 
@@ -225,7 +226,7 @@ export default function Notes() {
           </button>
           {editing ? (
             <button type="button" onClick={reset}>
-              Cancel
+              {t('common.cancel')}
             </button>
           ) : null}
         </div>
@@ -275,7 +276,7 @@ export default function Notes() {
             <div className="row">
               <time>{new Date(note.updatedAt).toLocaleString()}</time>
               <button type="button" onClick={() => remove(note)}>
-                Delete
+                {t('common.delete')}
               </button>
             </div>
           </li>

@@ -65,7 +65,12 @@ export const DEFINITIONS: Definition[] = [
     sk: 'tag',
     indexes: [{ name: 'byTag', pk: 'tagPk', sk: 'tagSk' }],
   },
-  { model: 'TagStat', pk: 'workspaceId', sk: 'tag' },
+  {
+    model: 'TagStat',
+    pk: 'workspaceId',
+    sk: 'tag',
+    indexes: [{ name: 'byNamespaceUsed', pk: 'tagNamespacePk', sk: 'tagNamespaceSk' }],
+  },
   { model: 'Artifact', pk: 'artifactId' },
   {
     model: 'ApiKey',
