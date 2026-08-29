@@ -65,9 +65,27 @@ const claimTask = taskTransition('claimTask')
 const completeTask = taskTransition('completeTask')
 const blockTask = taskTransition('blockTask', 'waitingOn')
 
-const listTasksByTag = `query TaggedTasks($tags: [String]!, $status: String, $limit: Int, $actorId: String) {
-  listTasksByTag(tags: $tags, status: $status, limit: $limit, actorId: $actorId) {
+const listTasksByTag = `query TaggedTasks($tags: [String], $mine: Boolean, $status: String,
+  $limit: Int, $cursor: String, $actorId: String) {
+  listTasksByTag(tags: $tags, mine: $mine, status: $status, limit: $limit, cursor: $cursor,
+    actorId: $actorId) {
     items { objectId title snippet tags status dueAt priority currentRevisionId updatedAt }
+    cursor
+  }
+}`
+
+const listTasksByStatus = `query StatusTasks($status: String!, $limit: Int, $cursor: String,
+  $actorId: String) {
+  listTasks(status: $status, limit: $limit, cursor: $cursor, actorId: $actorId) {
+    items { objectId title snippet tags status dueAt priority currentRevisionId updatedAt }
+    cursor
+  }
+}`
+
+const captureMutation = `mutation Capture($items: [String]!, $project: String, $actorId: String,
+  $agent: String) {
+  capture(items: $items, project: $project, actorId: $actorId, agent: $agent) {
+    items { objectId title }
   }
 }`
 
@@ -120,6 +138,8 @@ export const orientQuery = `query Orient($limit: Int, $actorId: String) {
   orient(limit: $limit, actorId: $actorId) {
     workspaceGuide { objectId title content truncated updatedAt }
     personalGuide { objectId title content truncated updatedAt }
+    myTasks { hasMore items { objectId title status dueAt } }
+    inbox { hasMore items { objectId title status dueAt } }
     myRecent { objectId kind title snippet tags updatedAt lastEditedByActorId }
     recentElsewhere { objectId kind title snippet tags updatedAt lastEditedByActorId }
     vocabulary { namespace tags { tag count } }
@@ -344,11 +364,42 @@ export const tools: Tool[] = [
     handler: async (args, ctx) => callAppSync(blockTask, { ...args, ...ctx }),
   },
   {
+    name: 'capture',
+    description:
+      'Write several things down at once, deciding nothing about any of them. One line per task, ' +
+      'and an item containing newlines becomes several. Everything lands in inbox with an empty ' +
+      'body: capture is not the moment to decide who does it or what finished means — that is ' +
+      'clarify, and it happens when the task leaves inbox. Reach for this when you are about to ' +
+      'tell someone what is left: that list is the list that belongs here, and it belongs here ' +
+      'before the message, not after. All or nothing, at most 20 lines.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        items: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'One line per task. A short phrase is enough; this is not the write-up.',
+        },
+        project: {
+          type: 'string',
+          description:
+            'A bare project name, e.g. "alayashiki". Adds project: so these can be found again. ' +
+            'Leave it out when the work does not belong to one yet.',
+        },
+      },
+      required: ['items'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(captureMutation, { ...args, ...ctx }),
+  },
+  {
     name: 'list_tasks',
     description:
-      'Tasks carrying every tag you name — what is next *here*: in a context, on a project, or ' +
-      'meant for an agent rather than a person. Due first, undated last. Narrow by status when you ' +
-      'know which you want.',
+      'Tasks, either by tag or by status. With tags (or mine), the most recently touched come ' +
+      'first — what is next *here*: in a context, on a project, addressed to you. With status ' +
+      'alone it is the whole workspace in that status, due first and undated last; this is how ' +
+      'you read a whole inbox. Pass mine to mean "addressed to me" without needing to know your ' +
+      'own member id. Pass back the cursor to continue.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -357,13 +408,29 @@ export const tools: Tool[] = [
           items: { type: 'string' },
           description: 'Every one must be present. E.g. ["context:agent", "project:alayashiki"].',
         },
-        status: { type: 'string', description: 'One status, when you want only that one.' },
+        mine: { type: 'boolean', description: 'Only tasks addressed to you.' },
+        status: {
+          type: 'string',
+          enum: [...TASK_STATUSES],
+          description: 'One status. Required when you give neither tags nor mine.',
+        },
         limit: { type: 'integer' },
+        cursor: { type: 'string', description: 'From a previous call, to read on.' },
       },
-      required: ['tags'],
     },
     readOnly: true,
-    handler: async (args, ctx) => callAppSync(listTasksByTag, { ...args, actorId: ctx.actorId }),
+    handler: async (args, ctx) => {
+      const { tags, mine } = args as { tags?: string[]; mine?: boolean }
+      // Two drives, one tool: a second listing tool would only make the caller
+      // choose between them, and choosing wrong is silent.
+      if ((tags && tags.length > 0) || mine) {
+        return callAppSync(listTasksByTag, { ...args, actorId: ctx.actorId })
+      }
+      if (!(args as { status?: string }).status) {
+        throw new Error('give tags, or mine: true, or a status')
+      }
+      return callAppSync(listTasksByStatus, { ...args, actorId: ctx.actorId })
+    },
   },
   {
     name: 'list_directory',

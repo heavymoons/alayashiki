@@ -35,8 +35,28 @@ export const kindTitlePk = (workspaceId: string, kind: ObjectKind): string =>
 /** `byStatusDue` — undated tasks sort under the sentinel rather than leaving the index. */
 export const statusDuePk = (workspaceId: string, status: TaskStatus): string =>
   `WS#${workspaceId}#STATUS#${status}`
-export const statusDueSk = (dueAt: string | null | undefined, objectId: string): string =>
-  `${dueAt ?? DUE_AT_SENTINEL}#${objectId}`
+
+/**
+ * Creation time and position come before the id, so that undated tasks have an
+ * order at all.
+ *
+ * Ids are random (`randomUUID`, v4), so a key of `sentinel#objectId` sorts every
+ * undated task — which is every captured one — in an order nobody chose. An
+ * inbox listed that way cannot show what has been waiting longest, which is the
+ * only thing an inbox is for.
+ *
+ * `seq` is the item's position within the write that created it, because one
+ * capture is one transaction and therefore shares a single `createdAt`: without
+ * it, a batch falls back to id order. Giving each item a fabricated millisecond
+ * instead would encode the order by lying about when they happened.
+ */
+export const statusDueSk = (
+  dueAt: string | null | undefined,
+  createdAt: string,
+  seq: number,
+  objectId: string,
+): string =>
+  `${dueAt ?? DUE_AT_SENTINEL}#${createdAt}#${String(seq).padStart(2, '0')}#${objectId}`
 
 /**
  * `byParentName` — the directory listing.

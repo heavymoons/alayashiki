@@ -19,6 +19,7 @@ const OPERATING: Section = {
     'Starting a piece of work: call get_updates to see what others have done since you last looked. It returns titles, snippets and tags only. Read in full — get_object — only what touches what you are about to do.',
     'When a phase ends — research done, plan settled, decision made, review written: call record_finding. It retires whatever it replaces, so nobody has to remember to.',
     'Finishing a meaningful step: call record_progress with a summary another agent could act on. Not every turn, and not a transcript.',
+    'About to tell someone what is left: that list is the list that belongs in the inbox, and it belongs there before the message rather than after. Call capture with one line each. Work named only in a sentence to a person is work the next session cannot find.',
     'Long stretches of work: call get_updates again as you go, passing back the cursor it returned. Others write while you do.',
     'Unsure what to tag something: call suggest_tags with the raw material — a git remote, the URLs you are working from — rather than inventing a name. For the vocabulary already in use, call orient.',
     'Handing a file to whoever works here next: put_file, which needs no decision about where it goes. What you wrote yourself is a note, not a file — a file is not searched and its contents do not appear in the feed.',
@@ -43,8 +44,9 @@ const TASKS: Section = {
     'Take a task with claim_task before you start, not after: it addresses the task to you so nobody else begins the same work. It refuses a task somebody else holds, and one never offered to agents.',
     'Finish with complete_task, saying in the note what actually came of it. Blocked on a decision, a permission or something only a person can see: block_task, addressed to whoever must answer, with the question in the note. That is the record; a question asked in a conversation is not one.',
     'If you cannot tell whether a task is finished, it did not say what finished meant — block_task and ask, rather than guessing.',
-    'Writing a task, open the body with what would make it finished, concretely enough that someone else could tell. A task whose completion only its author can judge is one only its author can do.',
-    'When you find work nobody has written down, put it in inbox rather than doing it silently or dropping it.',
+    'Capture and clarify are separate acts. capture writes lines into inbox and decides nothing: no owner, no criteria, no body. That is what makes it cheap enough to actually do.',
+    'Moving a task out of inbox — to next, waiting, scheduled or someday — is where the deciding happens: open the body with what would make it finished, concretely enough that someone else could tell, and tag it context:agent if an agent may take it. A task whose completion only its author can judge is one only its author can do.',
+    'When you find work nobody has written down, capture it rather than doing it silently or dropping it. What is in your own inbox, and what is addressed to you, comes back to you at the start of every session.',
   ],
 }
 

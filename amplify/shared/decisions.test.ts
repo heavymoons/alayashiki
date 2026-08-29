@@ -4,6 +4,8 @@ import {
   addressedTo,
   attributedActor,
   attributedAgent,
+  captureLines,
+  captureProjectTag,
   findingsToSupersede,
   mergedTaskFacet,
   uploadMatchesDeclaration,
@@ -177,5 +179,58 @@ describe('addressedTo', () => {
 
   it('does not duplicate an address the task already carries', () => {
     expect(addressedTo(['user:bob'], 'bob', true)).toEqual(['user:bob'])
+  })
+})
+
+describe('captureLines', () => {
+  const limits = { maxItems: 20, maxTitleLength: 200 }
+
+  it('splits an item on newlines, because a line is a task', () => {
+    expect(captureLines(['first\nsecond'], limits)).toEqual(['first', 'second'])
+  })
+
+  it('drops blank lines rather than refusing the batch', () => {
+    expect(captureLines(['a\n\n  \nb', '  '], limits)).toEqual(['a', 'b'])
+  })
+
+  it('refuses a request that would write nothing', () => {
+    expect(() => captureLines(['   ', '\n'], limits)).toThrow(/nothing to capture/)
+    expect(() => captureLines([], limits)).toThrow(/nothing to capture/)
+  })
+
+  it('keeps the first of a repeated line', () => {
+    expect(captureLines(['a', 'b', 'a'], limits)).toEqual(['a', 'b'])
+  })
+
+  it('counts the limit after splitting, not before', () => {
+    expect(() => captureLines([Array.from({ length: 21 }, (_, i) => `t${i}`).join('\n')], limits)).toThrow(
+      /at most 20/,
+    )
+    expect(captureLines([Array.from({ length: 20 }, (_, i) => `t${i}`).join('\n')], limits)).toHaveLength(20)
+  })
+
+  it('measures a title in code points, so a limit does not depend on the language', () => {
+    const kanji = 'あ'.repeat(200)
+    expect(captureLines([kanji], limits)).toEqual([kanji])
+    expect(() => captureLines(['あ'.repeat(201)], limits)).toThrow(/at most 200 characters/)
+    // Astral characters are one each here, though UTF-16 stores them as two.
+    expect(captureLines(['🙂'.repeat(200)], limits)).toHaveLength(1)
+    expect(() => captureLines(['🙂'.repeat(201)], limits)).toThrow(/at most 200 characters/)
+  })
+})
+
+describe('captureProjectTag', () => {
+  it('takes a bare name', () => {
+    expect(captureProjectTag('alayashiki')).toBe('project:alayashiki')
+  })
+
+  it('does not prefix a name that already carries the namespace', () => {
+    expect(captureProjectTag('project:alayashiki')).toBe('project:alayashiki')
+  })
+
+  it('is absent when no project is given', () => {
+    expect(captureProjectTag(undefined)).toBeUndefined()
+    expect(captureProjectTag('  ')).toBeUndefined()
+    expect(captureProjectTag('project:')).toBeUndefined()
   })
 })

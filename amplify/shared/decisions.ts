@@ -152,3 +152,65 @@ export const addressedTo = (
   const kept = tags.filter((tag) => !(rewrite && tag.startsWith('user:')))
   return holder && !kept.includes(`user:${holder}`) ? [...kept, `user:${holder}`] : kept
 }
+
+/**
+ * The lines a `capture` request actually becomes.
+ *
+ * Capture has to be cheap or it does not happen, so this forgives what a person
+ * or an agent will really send: trailing blank lines, a list pasted as one
+ * string, the same list pasted twice. What it does not forgive is a request
+ * that would leave nothing behind, or a line long enough that it was plainly
+ * not meant as a title — those are reported, because unlike a blank line they
+ * leave the caller believing something was written when it was not.
+ *
+ * A line is a task, so an item containing newlines becomes several. That means
+ * the result is not one-to-one with the input, which is why the caller is told
+ * what was written rather than handed a bare list of ids.
+ */
+export const captureLines = (
+  items: readonly string[],
+  limits: { maxItems: number; maxTitleLength: number },
+): string[] => {
+  const lines: string[] = []
+  const seen = new Set<string>()
+
+  for (const item of items) {
+    for (const line of item.split('\n')) {
+      const trimmed = line.trim()
+      // A blank line is not a mistake worth refusing a whole batch over.
+      if (trimmed === '') continue
+      // Counted in code points: UTF-16 units would count an emoji as two, and
+      // bytes would make the limit depend on the language.
+      if ([...trimmed].length > limits.maxTitleLength) {
+        throw new Error(
+          `a captured line may be at most ${limits.maxTitleLength} characters; one is ${[...trimmed].length}`,
+        )
+      }
+      // First occurrence wins. Pasting the same list twice is likelier than
+      // wanting two identical entries in an inbox.
+      if (seen.has(trimmed)) continue
+      seen.add(trimmed)
+      lines.push(trimmed)
+    }
+  }
+
+  if (lines.length === 0) throw new Error('there is nothing to capture')
+  if (lines.length > limits.maxItems) {
+    throw new Error(`at most ${limits.maxItems} lines can be captured at once; this is ${lines.length}`)
+  }
+  return lines
+}
+
+/**
+ * The `project:` tag a capture carries, from a name given either way round.
+ *
+ * Callers pass a bare name, but one that has read the vocabulary will pass the
+ * finished tag; accepting both costs a line and removes a whole class of
+ * `project:project:x`.
+ */
+export const captureProjectTag = (project: string | null | undefined): string | undefined => {
+  const trimmed = project?.trim()
+  if (!trimmed) return undefined
+  const name = trimmed.startsWith('project:') ? trimmed.slice('project:'.length).trim() : trimmed
+  return name === '' ? undefined : `project:${name}`
+}

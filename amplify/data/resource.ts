@@ -426,6 +426,22 @@ const schema = a
       updatedAt: a.string().required(),
     }),
 
+    /**
+     * What a capture actually wrote.
+     *
+     * Not a bare list of ids: lines are split and repeats dropped, so the result
+     * is not one-to-one with the input, and the caller should be able to see
+     * what became a task.
+     */
+    CaptureResult: a.customType({
+      items: a.ref('CapturedTask').array().required(),
+    }),
+
+    CapturedTask: a.customType({
+      objectId: a.string().required(),
+      title: a.string().required(),
+    }),
+
     /** A write that also moved a task, so the caller can see where it landed. */
     TaskWriteResult: a.customType({
       objectId: a.string().required(),
@@ -576,9 +592,24 @@ const schema = a
      * What this workspace is like right now: the conventions, what the caller
      * has been doing, what everyone else has, and the vocabulary in use.
      */
+    /**
+     * A few rows of a list, and whether the list goes on.
+     *
+     * No total: a Query returns the count of one page, not of the workspace,
+     * and a real total would mean walking every page on every session.
+     */
+    TaskList: a.customType({
+      items: a.ref('TaskRow').array().required(),
+      hasMore: a.boolean().required(),
+    }),
+
     Orientation: a.customType({
       workspaceGuide: a.ref('Guide'),
       personalGuide: a.ref('Guide'),
+      /** Addressed to the caller and still open, most recently touched first. */
+      myTasks: a.ref('TaskList'),
+      /** Captured and not yet decided on, longest-waiting first. */
+      inbox: a.ref('TaskList'),
       myRecent: a.ref('ObjectSummary').array().required(),
       recentElsewhere: a.ref('ObjectSummary').array().required(),
       vocabulary: a.ref('VocabularyNamespace').array().required(),
@@ -1138,6 +1169,31 @@ const schema = a
      * meant for an agent rather than a person.
      */
     /**
+     * Write down several things at once, deciding nothing about any of them.
+     *
+     * Everything lands in `inbox` with an empty body and no routing tags. What
+     * it costs to capture is what decides whether capture happens at all, and a
+     * turn that ends with the remaining work named only in a sentence to a
+     * person is a turn whose work the next session cannot find.
+     *
+     * All or nothing: the result says only what was written, so a partial
+     * success would leave the caller unable to tell what to retry.
+     */
+    capture: a
+      .mutation()
+      .arguments({
+        /** One line per task. An item containing newlines becomes several. */
+        items: a.string().array().required(),
+        /** A bare project name; the `project:` namespace is added here. */
+        project: a.string(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('CaptureResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
      * Take a task.
      *
      * Taking, finishing and getting stuck are things that happen to a task, not
@@ -1185,9 +1241,15 @@ const schema = a
     listTasksByTag: a
       .query()
       .arguments({
-        tags: a.string().array().required(),
+        tags: a.string().array(),
+        /**
+         * Addressed to the caller. Says "mine" without the caller having to be
+         * told its own member id, so the address stays a fact the server holds.
+         */
+        mine: a.boolean(),
         status: a.string(),
         limit: a.integer(),
+        cursor: a.string(),
         actorId: a.string(),
       })
       .returns(a.ref('TaskPage'))

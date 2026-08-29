@@ -88,6 +88,8 @@ type OrientationPayload = {
   orient: {
     workspaceGuide?: { title: string; content: string; truncated: boolean } | null
     personalGuide?: { title: string; content: string; truncated: boolean } | null
+    myTasks?: { items: { title: string; status: string; dueAt?: string | null }[]; hasMore: boolean } | null
+    inbox?: { items: { title: string; status: string; dueAt?: string | null }[]; hasMore: boolean } | null
     myRecent: { title: string; tags: string[]; updatedAt: string }[]
     recentElsewhere: { title: string; tags: string[]; updatedAt: string }[]
     vocabulary: { namespace: string; tags: { tag: string; count: number }[] }[]
@@ -120,6 +122,24 @@ const orientation = async (caller: Caller): Promise<string> => {
 
     const list = (rows: { title: string; tags: string[]; updatedAt: string }[]) =>
       rows.map((row) => `- ${row.title} [${row.tags.filter((t) => !t.startsWith('userId:')).join(' ')}]`)
+
+    // What is owed comes before what happened. A session told only what was
+    // recently written knows the news and not its own obligations.
+    const owed = (rows: { title: string; status: string; dueAt?: string | null }[]) =>
+      rows.map((row) => `- [${row.status}] ${row.title}${row.dueAt ? ` (due ${row.dueAt})` : ''}`)
+
+    if (orient.myTasks && orient.myTasks.items.length > 0) {
+      lines.push('### Addressed to you', ...owed(orient.myTasks.items))
+      if (orient.myTasks.hasMore) {
+        lines.push('- … more: list_tasks({mine: true, status: "next"}) or "waiting"')
+      }
+    }
+    if (orient.inbox && orient.inbox.items.length > 0) {
+      lines.push('### Waiting to be sorted — longest first', ...owed(orient.inbox.items))
+      if (orient.inbox.hasMore) {
+        lines.push('- … more: list_tasks({status: "inbox"})')
+      }
+    }
 
     if (orient.myRecent.length > 0) {
       lines.push('### What you worked on recently', ...list(orient.myRecent))

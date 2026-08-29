@@ -138,3 +138,28 @@ export const DURABLE_TYPES = ['research', 'plan', 'decision', 'review'] as const
 
 export const ARTIFACT_STATES = ['pending', 'committed'] as const
 export type ArtifactState = (typeof ARTIFACT_STATES)[number]
+
+/**
+ * How many lines one `capture` may carry.
+ *
+ * The bound is the transaction, not taste: a captured task costs a revision, an
+ * object, a facet and its `userId:` tag row, plus a `project:` row when one is
+ * given — five actions at worst, and `TransactWriteItems` allows a hundred.
+ * Twenty is therefore exactly the limit, with nothing to spare, which is why a
+ * test builds the real transaction rather than trusting this arithmetic to stay
+ * true.
+ */
+export const CAPTURE_MAX_ITEMS = 20
+
+/**
+ * The longest line `capture` will accept, in Unicode code points.
+ *
+ * Counted with `[...title].length` rather than `title.length`: UTF-16 units
+ * would count an emoji as two and a kanji as one, and bytes would make the
+ * limit depend on the language — 200 bytes is about 66 Japanese characters.
+ * Code points are the closest cheap approximation of what a person sees.
+ *
+ * Generous for one line of text; it exists to catch a paste that went wrong,
+ * not to make anyone count.
+ */
+export const CAPTURE_MAX_TITLE_LENGTH = 200

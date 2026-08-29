@@ -64,15 +64,38 @@ describe('time-ordered sort keys end in the item id', () => {
 })
 
 describe('undated tasks stay in byStatusDue', () => {
+  const AT = '2026-08-30T00:00:00.000Z'
+
   it('sorts a task with no due date under the sentinel', () => {
-    expect(statusDueSk(undefined, 'obj-1')).toBe(`${DUE_AT_SENTINEL}#obj-1`)
-    expect(statusDueSk(null, 'obj-1')).toBe(`${DUE_AT_SENTINEL}#obj-1`)
+    expect(statusDueSk(undefined, AT, 0, 'obj-1')).toBe(`${DUE_AT_SENTINEL}#${AT}#00#obj-1`)
+    expect(statusDueSk(null, AT, 0, 'obj-1')).toBe(`${DUE_AT_SENTINEL}#${AT}#00#obj-1`)
   })
 
   it('sorts every dated task ahead of every undated one', () => {
-    const dated = statusDueSk('2099-01-01T00:00:00.000Z', 'obj-1')
-    const undated = statusDueSk(null, 'obj-0')
+    const dated = statusDueSk('2099-01-01T00:00:00.000Z', AT, 0, 'obj-1')
+    const undated = statusDueSk(null, AT, 0, 'obj-0')
     expect([undated, dated].sort()).toEqual([dated, undated])
+  })
+
+  it('orders undated tasks by when they were captured, oldest first', () => {
+    const older = statusDueSk(null, '2026-08-29T00:00:00.000Z', 0, 'zzz')
+    const newer = statusDueSk(null, '2026-08-30T00:00:00.000Z', 0, 'aaa')
+    // Ids sort the other way round, which is exactly what must not decide this.
+    expect([newer, older].sort()).toEqual([older, newer])
+  })
+
+  it('keeps one capture in input order, though every item shares a createdAt', () => {
+    // The whole batch is one transaction and one instant. Without `seq` these
+    // would fall back to random id order.
+    const first = statusDueSk(null, AT, 0, 'zzz')
+    const second = statusDueSk(null, AT, 1, 'aaa')
+    expect([second, first].sort()).toEqual([first, second])
+  })
+
+  it('pads the position so ten does not sort before two', () => {
+    const second = statusDueSk(null, AT, 2, 'obj')
+    const tenth = statusDueSk(null, AT, 10, 'obj')
+    expect([tenth, second].sort()).toEqual([second, tenth])
   })
 })
 

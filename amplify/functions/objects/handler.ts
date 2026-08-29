@@ -13,14 +13,16 @@ import type { TransactWriteCommandInput } from '@aws-sdk/lib-dynamodb'
 import { createHash } from 'node:crypto'
 
 import {
+  CAPTURE_MAX_ITEMS,
+  CAPTURE_MAX_TITLE_LENGTH,
   DEFAULT_TASK_STATUS,
   DRIVE_PAGE_SIZE,
   DURABLE_TYPES,
-  MAX_INLINE_FILE_BYTES,
-  TEMP_DIRECTORY_OBJECT_ID,
   GUIDE_CHARACTER_CAP,
   MAX_ANCESTOR_HOPS,
+  MAX_INLINE_FILE_BYTES,
   ROOT_OBJECT_ID,
+  TEMP_DIRECTORY_OBJECT_ID,
   WORKSPACE_GUIDE_OBJECT_ID,
   WORKSPACE_ID,
   personalGuideObjectId,
@@ -29,6 +31,9 @@ import type { ObjectKind, TaskStatus } from '../../shared/constants'
 import { storesInline, utf8ByteLength } from '../../shared/content'
 import { newId, snippetOf } from '../../shared/ids'
 import {
+  actorPk,
+  actorSk,
+  addressedTag,
   kindTitlePk,
   kindUpdatedPk,
   kindUpdatedSk,
@@ -39,8 +44,6 @@ import {
   statusDueSk,
   tagPk,
   tagSk,
-  actorPk,
-  actorSk,
   workspaceObjectId,
   wsUpdatedPk,
   wsUpdatedSk,
@@ -52,7 +55,13 @@ import {
   mergedTaskFacet,
   validateFinding,
 } from '../../shared/decisions'
-import { addressedTo, claimableByAgent, holdersOf } from '../../shared/decisions'
+import {
+  addressedTo,
+  captureLines,
+  captureProjectTag,
+  claimableByAgent,
+  holdersOf,
+} from '../../shared/decisions'
 import { diffTags, mergeMachineTags } from '../../shared/tags'
 import {
   RECENT_WEEKS,
@@ -350,6 +359,13 @@ const taskFacetItem = (
   status: TaskStatus,
   dueAt: string | null | undefined,
   priority: number | null | undefined,
+  /** When the task was created, which is what orders undated ones. */
+  createdAt: string,
+  /**
+   * The item's position in the write that created it. Only `capture` writes
+   * several at once; everything else is the first and only item.
+   */
+  seq = 0,
 ) => ({
   Put: {
     TableName: table('TASK_FACET_TABLE'),
@@ -361,7 +377,7 @@ const taskFacetItem = (
       priority: priority ?? undefined,
       completedAt: status === 'done' ? new Date().toISOString() : undefined,
       statusDuePk: statusDuePk(WORKSPACE_ID, status),
-      statusDueSk: statusDueSk(dueAt, objectId),
+      statusDueSk: statusDueSk(dueAt, createdAt, seq, objectId),
       __typename: 'TaskFacet',
     },
   },
@@ -482,7 +498,7 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
       },
     },
     ...(kind === 'task'
-      ? [taskFacetItem(objectId, status, event.arguments.dueAt, event.arguments.priority)]
+      ? [taskFacetItem(objectId, status, event.arguments.dueAt, event.arguments.priority, now)]
       : []),
     ...tagActions(objectId, now, [], tags),
   ]
@@ -625,7 +641,7 @@ const updateObject = async (event: ResolverEvent<UpdateArgs>) => {
       now,
       facet:
         current.kind === 'task'
-          ? [taskFacetItem(objectId, status, dueAt, priority)]
+          ? [taskFacetItem(objectId, status, dueAt, priority, String(current.createdAt))]
           : undefined,
     })
   } catch (error) {
@@ -886,6 +902,134 @@ const listTasks = async (event: ResolverEvent<TasksArgs>) => {
   }
 }
 
+type CaptureArgs = {
+  items: string[]
+  project?: string | null
+  actorId?: string | null
+  agent?: string | null
+}
+
+/**
+ * Everything one `capture` writes, built without touching AWS.
+ *
+ * Exported so a test can build the real transaction for a full batch and count
+ * its actions. Two hand-written constants multiplied together would not notice
+ * a new machine tag; this does, because it is the same code production runs.
+ */
+export const captureTransactItems = (args: {
+  lines: readonly string[]
+  objectIds: readonly string[]
+  projectTag?: string
+  memberId: string
+  agent?: string | null
+  now: string
+}): NonNullable<TransactWriteCommandInput['TransactItems']> => {
+  const { lines, objectIds, memberId, now } = args
+  const routing = args.projectTag ? [args.projectTag] : []
+
+  return lines.flatMap((title, index) => {
+    const objectId = objectIds[index]!
+    const revisionId = `${objectId}-initial`
+    // `userId:` is machine-maintained and always present; what capture leaves
+    // out is routing — no context:, no user:. Deciding who does it is triage,
+    // and triage is not capture.
+    const tags = mergeMachineTags(routing, memberId)
+
+    return [
+      revisionItem({
+        objectId,
+        revisionId,
+        content: '',
+        contentBytes: 0,
+        actorId: memberId,
+        agent: args.agent,
+        createdAt: now,
+      }),
+      {
+        Put: {
+          TableName: table('OBJECT_TABLE'),
+          Item: {
+            workspaceId: WORKSPACE_ID,
+            objectId,
+            kind: 'task',
+            title,
+            normalizedTitle: normalizeName(title),
+            currentRevisionId: revisionId,
+            snippet: '',
+            createdByActorId: memberId,
+            lastEditedByActorId: memberId,
+            tags,
+            createdAt: now,
+            updatedAt: now,
+            wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
+            wsUpdatedSk: wsUpdatedSk(now, objectId),
+            kindUpdatedPk: kindUpdatedPk(WORKSPACE_ID, 'task'),
+            kindUpdatedSk: kindUpdatedSk(now, objectId),
+            kindTitlePk: kindTitlePk(WORKSPACE_ID, 'task'),
+            __typename: 'Object',
+          },
+          ConditionExpression: 'attribute_not_exists(objectId)',
+        },
+      },
+      // One capture is one transaction and therefore one `createdAt`, so the
+      // position is what keeps the batch in the order it was written in.
+      taskFacetItem(objectId, 'inbox', undefined, undefined, now, index),
+      ...tagActions(objectId, now, [], tags),
+    ]
+  })
+}
+
+/**
+ * Write down several things at once, deciding nothing about any of them.
+ *
+ * The cost of capture is what determines whether it happens at all: an agent
+ * that must choose a kind, a status and a set of tags for each line will end a
+ * turn having named its remaining work only in a sentence to the user, where
+ * the next session cannot find it. So this asks for lines and nothing else,
+ * and everything it writes lands in `inbox` — captured, not yet decided on.
+ *
+ * All or nothing. With a return value that says only what was written, a
+ * partial success would leave the caller unable to tell what to retry, and a
+ * retry would duplicate.
+ */
+const capture = async (event: ResolverEvent<CaptureArgs>) => {
+  const member = await requireMember(event)
+  const lines = captureLines(event.arguments.items ?? [], {
+    maxItems: CAPTURE_MAX_ITEMS,
+    maxTitleLength: CAPTURE_MAX_TITLE_LENGTH,
+  })
+  const projectTag = captureProjectTag(event.arguments.project)
+  const now = new Date().toISOString()
+  const objectIds = lines.map(() => newId())
+
+  await client.send(
+    new TransactWriteCommand({
+      TransactItems: captureTransactItems({
+        lines,
+        objectIds,
+        projectTag,
+        memberId: member.memberId,
+        agent: agentOf(event),
+        now,
+      }),
+    }),
+  )
+
+  // Once, for the whole batch, and after the transaction: statistics are not
+  // worth failing a write over.
+  await updateTagStats(mergeMachineTags(projectTag ? [projectTag] : [], member.memberId), [], now)
+  console.log(
+    JSON.stringify({
+      event: 'objects.captured',
+      count: lines.length,
+      project: projectTag,
+      actorId: member.memberId,
+    }),
+  )
+
+  return { items: lines.map((title, index) => ({ objectId: objectIds[index]!, title })) }
+}
+
 type TaskActionArgs = {
   objectId: string
   note?: string | null
@@ -988,6 +1132,7 @@ const transitionTask = async (
             intent.status,
             facet?.dueAt as string | undefined,
             facet?.priority as number | undefined,
+            String(current.createdAt),
           ),
         ],
       })
@@ -1271,9 +1416,11 @@ const putFile = async (event: ResolverEvent<PutFileArgs>) => {
 }
 
 type TaggedTasksArgs = {
-  tags: string[]
+  tags?: string[] | null
+  mine?: boolean | null
   status?: string | null
   limit?: number | null
+  cursor?: string | null
   actorId?: string | null
 }
 
@@ -1286,68 +1433,131 @@ type TaggedTasksArgs = {
  * neither the kind nor the status, so both are evaluated after hydrating, and a
  * `FilterExpression` could not have done it: it cannot span models.
  */
+/** How many pages of the driving index one tag-driven listing may walk. */
+const TAG_DRIVE_MAX_PAGES = 4
+
+/**
+ * Tasks carrying every one of these tags, in the order the driving index holds
+ * them: most recently touched first.
+ *
+ * The page is *not* re-sorted by due date. Sorting one truncated page that way
+ * produces a list that looks like "what is most urgent" and is not — it is the
+ * most urgent of an arbitrary handful. Date-ordered work is `listTasks`, which
+ * is driven by `byStatusDue` and really is in that order.
+ *
+ * Keeping drive order is also what makes `orient`'s first few and the caller's
+ * continuation the same list rather than two different ones.
+ */
+const queryTasksByTag = async (args: {
+  driveTags: readonly string[]
+  statuses?: readonly string[]
+  limit: number
+  cursor?: string | null
+}): Promise<{ items: Record<string, unknown>[]; cursor?: string; hasMore: boolean }> => {
+  const { driveTags, limit } = args
+  const rows: { objectId: string }[] = []
+  const seen = new Set<string>()
+  let startKey = args.cursor
+    ? (JSON.parse(Buffer.from(args.cursor, 'base64').toString('utf8')) as Record<string, unknown>)
+    : undefined
+  let exhausted = false
+
+  // One page of the index rarely survives hydrating and filtering: rows may be
+  // tombstones, other kinds, or the wrong status. Walking on until enough
+  // eligible rows are in hand is what keeps `hasMore` honest — otherwise a page
+  // of `done` tasks would report an empty list with nothing after it.
+  for (let page = 0; page < TAG_DRIVE_MAX_PAGES && rows.length <= limit; page += 1) {
+    const { Items, LastEvaluatedKey } = await client.send(
+      new QueryCommand({
+        TableName: table('OBJECT_TAG_TABLE'),
+        IndexName: 'byTag',
+        KeyConditionExpression: 'tagPk = :pk',
+        ExpressionAttributeValues: { ':pk': tagPk(WORKSPACE_ID, driveTags[0]!) },
+        ScanIndexForward: false,
+        Limit: DRIVE_PAGE_SIZE,
+        ExclusiveStartKey: startKey,
+      }),
+    )
+
+    const candidates = (Items ?? [])
+      .map((item) => String(item.objectId))
+      .filter((objectId) => !seen.has(objectId))
+    candidates.forEach((objectId) => seen.add(objectId))
+
+    if (candidates.length > 0) {
+      const objects = await batchGetObjects(candidates)
+      const byId = new Map(objects.map((object) => [String(object.objectId), object]))
+      // Back into the order the index gave them: `BatchGetItem` does not
+      // promise to answer in the order it was asked.
+      const ordered = candidates
+        .map((objectId) => byId.get(objectId))
+        .filter(
+          (object): object is Record<string, unknown> =>
+            object !== undefined &&
+            !object.deletedAt &&
+            object.kind === 'task' &&
+            driveTags.every((tag) => ((object.tags ?? []) as string[]).includes(tag)),
+        )
+
+      for (const object of ordered) {
+        const { Item: facet } = await client.send(
+          new GetCommand({
+            TableName: table('TASK_FACET_TABLE'),
+            Key: { workspaceId: WORKSPACE_ID, objectId: String(object.objectId) },
+          }),
+        )
+        const status = String(facet?.status ?? DEFAULT_TASK_STATUS)
+        if (args.statuses && !args.statuses.includes(status)) continue
+        rows.push({
+          objectId: String(object.objectId),
+          title: String(object.title),
+          snippet: object.snippet ? String(object.snippet) : undefined,
+          tags: (object.tags ?? []) as string[],
+          status,
+          dueAt: facet?.dueAt ? String(facet.dueAt) : undefined,
+          priority: facet?.priority !== undefined ? Number(facet.priority) : undefined,
+          currentRevisionId: String(object.currentRevisionId),
+          updatedAt: String(object.updatedAt),
+        } as unknown as { objectId: string })
+        if (rows.length > limit) break
+      }
+    }
+
+    startKey = LastEvaluatedKey as Record<string, unknown> | undefined
+    if (!startKey) {
+      exhausted = true
+      break
+    }
+  }
+
+  // One row past the limit is fetched only to answer "is there more?", and is
+  // not returned. Running out of drive pages with the index still going also
+  // means more, even if this page came up short.
+  const hasMore = rows.length > limit || !exhausted
+  return {
+    items: (rows.slice(0, limit) as unknown as Record<string, unknown>[]),
+    cursor: startKey ? Buffer.from(JSON.stringify(startKey)).toString('base64') : undefined,
+    hasMore,
+  }
+}
+
 const listTasksByTag = async (event: ResolverEvent<TaggedTasksArgs>) => {
-  await requireMember(event)
-  const tags = event.arguments.tags ?? []
-  if (tags.length === 0) throw new Error('at least one tag is required')
+  const member = await requireMember(event)
+  const asked = event.arguments.tags ?? []
+  // `mine` is how a caller says "addressed to me" without being told its own
+  // member id: the address stays a fact the server holds.
+  const driveTags = event.arguments.mine ? [addressedTag(member.memberId), ...asked] : asked
+  if (driveTags.length === 0) throw new Error('at least one tag is required, or mine: true')
   const limit = Math.min(event.arguments.limit ?? 25, DRIVE_PAGE_SIZE)
   const wantedStatus = event.arguments.status
 
-  // The first tag drives. Any of them would do; the rest are checked after
-  // hydrating, where the object's own copy of its tags is already at hand.
-  const { Items } = await client.send(
-    new QueryCommand({
-      TableName: table('OBJECT_TAG_TABLE'),
-      IndexName: 'byTag',
-      KeyConditionExpression: 'tagPk = :pk',
-      ExpressionAttributeValues: { ':pk': tagPk(WORKSPACE_ID, tags[0]!) },
-      ScanIndexForward: false,
-      Limit: DRIVE_PAGE_SIZE,
-    }),
-  )
-
-  const objectIds = Array.from(new Set((Items ?? []).map((item) => String(item.objectId))))
-  if (objectIds.length === 0) return { items: [] }
-
-  const objects = (await batchGetObjects(objectIds)).filter(
-    (object) =>
-      !object.deletedAt &&
-      object.kind === 'task' &&
-      tags.every((tag) => ((object.tags ?? []) as string[]).includes(tag)),
-  )
-  if (objects.length === 0) return { items: [] }
-
-  const facets = await Promise.all(
-    objects.map(async (object) => {
-      const { Item } = await client.send(
-        new GetCommand({
-          TableName: table('TASK_FACET_TABLE'),
-          Key: { workspaceId: WORKSPACE_ID, objectId: String(object.objectId) },
-        }),
-      )
-      return { object, facet: Item }
-    }),
-  )
-
-  return {
-    items: facets
-      .filter(({ facet }) => !wantedStatus || String(facet?.status) === wantedStatus)
-      .map(({ object, facet }) => ({
-        objectId: String(object.objectId),
-        title: String(object.title),
-        snippet: object.snippet ? String(object.snippet) : undefined,
-        tags: (object.tags ?? []) as string[],
-        status: String(facet?.status ?? DEFAULT_TASK_STATUS),
-        dueAt: facet?.dueAt ? String(facet.dueAt) : undefined,
-        priority: facet?.priority !== undefined ? Number(facet.priority) : undefined,
-        currentRevisionId: String(object.currentRevisionId),
-        updatedAt: String(object.updatedAt),
-      }))
-      // Due first, undated last — the same order `byStatusDue` produces, so the
-      // two ways of asking do not disagree about what is urgent.
-      .sort((a, b) => (a.dueAt ?? '9999').localeCompare(b.dueAt ?? '9999'))
-      .slice(0, limit),
-  }
+  const { items, cursor } = await queryTasksByTag({
+    driveTags,
+    statuses: wantedStatus ? [wantedStatus] : undefined,
+    limit,
+    cursor: event.arguments.cursor,
+  })
+  return { items, cursor }
 }
 
 type GuideArgs = {
@@ -1487,6 +1697,12 @@ type OrientArgs = { actorId?: string | null; limit?: number | null }
  * buy a model call, a cost and a failure mode to do worse what the reader
  * already does well.
  */
+/**
+ * How many owed tasks orientation carries. Deliberately small: this is rendered
+ * into every session's instructions, so its size is the server's problem.
+ */
+const ORIENT_TASK_LIMIT = 5
+
 const orient = async (event: ResolverEvent<OrientArgs>) => {
   const member = await requireMember(event)
   const limit = Math.min(event.arguments?.limit ?? 15, 50)
@@ -1511,6 +1727,47 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
       updatedAt: String(Item.updatedAt),
     }
   }
+
+  // What is owed, which is the half of orientation that closes the loop: a
+  // session that is told only what was recently written knows what happened and
+  // not what it is on the hook for.
+  const mineTasks = await queryTasksByTag({
+    driveTags: [addressedTag(member.memberId)],
+    statuses: ['next', 'waiting'],
+    limit: ORIENT_TASK_LIMIT,
+  })
+
+  // `byStatusDue` holds the inbox in due order, and undated tasks — which is
+  // every captured one — by when they were captured, oldest first. Oldest is
+  // what an inbox should show: the point of an inbox is to empty it, and newest
+  // first hides exactly what has been going stale.
+  const { Items: inboxFacets } = await client.send(
+    new QueryCommand({
+      TableName: table('TASK_FACET_TABLE'),
+      IndexName: 'byStatusDue',
+      KeyConditionExpression: 'statusDuePk = :pk',
+      ExpressionAttributeValues: { ':pk': statusDuePk(WORKSPACE_ID, 'inbox') },
+      Limit: ORIENT_TASK_LIMIT + 1,
+    }),
+  )
+  const inboxIds = (inboxFacets ?? []).map((facet) => String(facet.objectId))
+  const inboxObjects = inboxIds.length > 0 ? await batchGetObjects(inboxIds) : []
+  const inboxById = new Map(inboxObjects.map((object) => [String(object.objectId), object]))
+  const inboxRows = (inboxFacets ?? [])
+    .map((facet) => ({ facet, object: inboxById.get(String(facet.objectId)) }))
+    // Hydrate, then filter: the index knows nothing about tombstones.
+    .filter((row) => row.object && !row.object.deletedAt)
+    .map(({ facet, object }) => ({
+      objectId: String(facet.objectId),
+      title: String(object!.title),
+      snippet: object!.snippet ? String(object!.snippet) : undefined,
+      tags: (object!.tags ?? []) as string[],
+      status: String(facet.status),
+      dueAt: facet.dueAt ? String(facet.dueAt) : undefined,
+      priority: facet.priority !== undefined ? Number(facet.priority) : undefined,
+      currentRevisionId: String(object!.currentRevisionId),
+      updatedAt: String(object!.updatedAt),
+    }))
 
   // Mine leads: a member reads mostly what they themselves changed.
   const { Items: mine } = await client.send(
@@ -1576,6 +1833,14 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
   return {
     workspaceGuide: await guideOf(WORKSPACE_GUIDE_OBJECT_ID),
     personalGuide: await guideOf(personalGuideObjectId(member.memberId)),
+    // Neither list claims to be complete, and neither carries a total: a single
+    // page's `Count` is not the workspace's, and a true count would mean walking
+    // every page on every session.
+    myTasks: { items: mineTasks.items, hasMore: mineTasks.hasMore },
+    inbox: {
+      items: inboxRows.slice(0, ORIENT_TASK_LIMIT),
+      hasMore: inboxRows.length > ORIENT_TASK_LIMIT,
+    },
     myRecent: mineIds
       .map((objectId) => mineObjects.find((object) => String(object.objectId) === objectId))
       .filter((object): object is Record<string, unknown> => Boolean(object) && !object?.deletedAt)
@@ -2527,6 +2792,8 @@ export const handler = async (event: ResolverEvent<never>) => {
       return recordFinding(event as unknown as ResolverEvent<FindingArgs>)
     case 'listTags':
       return listTags(event as unknown as ResolverEvent<TagsArgs>)
+    case 'capture':
+      return capture(event as unknown as ResolverEvent<CaptureArgs>)
     case 'claimTask':
       return transitionTask(event as unknown as ResolverEvent<TaskActionArgs>, {
         status: 'next',
