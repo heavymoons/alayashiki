@@ -3,6 +3,7 @@
 import Link from 'next/link'
 import { useEffect, useState } from 'react'
 
+import { Markdown } from '@/lib/markdown'
 import { client } from '@/lib/client'
 import { loadSession } from '@/lib/session'
 import type { Session } from '@/lib/session'
@@ -17,6 +18,14 @@ type Summary = {
 }
 
 type Editing = { objectId: string; revisionId: string; title: string; content: string } | null
+
+type Revision = {
+  revisionId: string
+  createdAt: string
+  createdByActorId: string
+  createdByAgent?: string | null
+  contentBytes?: number | null
+}
 
 /**
  * Tags are edited as text, one per space or comma. The server normalises what
@@ -40,6 +49,8 @@ export default function Notes() {
   const [tags, setTags] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [history, setHistory] = useState<Revision[]>([])
+  const [preview, setPreview] = useState('')
 
   useEffect(() => {
     loadSession().then(async (found) => {
@@ -63,6 +74,8 @@ export default function Notes() {
     setTitle('')
     setContent('')
     setTags('')
+    setHistory([])
+    setPreview('')
   }
 
   const save = async (event: React.FormEvent) => {
@@ -110,6 +123,11 @@ export default function Notes() {
       title: data.title,
       content: data.content,
     })
+    setPreview(data.content)
+    // History is shown beside the editor rather than on a page of its own: the
+    // point of an unerasable trail is that it is in front of whoever is editing.
+    const revisions = await client.queries.listRevisions({ objectId: data.objectId, limit: 20 })
+    setHistory((revisions.data?.items ?? []) as Revision[])
     setTitle(data.title)
     setContent(data.content)
     setTags(
@@ -214,6 +232,28 @@ export default function Notes() {
       </form>
 
       {error ? <p className="error">{error}</p> : null}
+
+      {editing ? (
+        <section className="detail">
+          <h2>Preview</h2>
+          {/* Rendered as React elements, never as HTML: a note is text, and a
+              workspace without access control cannot afford embedded markup. */}
+          <Markdown text={content || preview} />
+          <h2>History</h2>
+          <ul className="rows">
+            {history.map((entry) => (
+              <li key={entry.revisionId}>
+                <span className="hint">{new Date(entry.createdAt).toLocaleString()}</span>
+                <span>{entry.createdByAgent || 'web'}</span>
+                <span className="hint">{entry.contentBytes ?? 0} bytes</span>
+              </li>
+            ))}
+          </ul>
+          <p className="hint">
+            Every save is a revision, and none of them can be edited or removed.
+          </p>
+        </section>
+      ) : null}
 
       <ul className="notes">
         {notes.length === 0 ? <p className="hint">No notes yet.</p> : null}

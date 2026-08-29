@@ -528,6 +528,54 @@ const schema = a
       items: a.ref('MembershipEventEntry').array().required(),
     }),
 
+    /** One entry in an object's history. */
+    RevisionEntry: a.customType({
+      revisionId: a.string().required(),
+      parentRevisionId: a.string(),
+      createdAt: a.string().required(),
+      createdByActorId: a.string().required(),
+      /** `web` for a person, an agent's label when a key was used. */
+      createdByAgent: a.string(),
+      contentBytes: a.integer(),
+      artifactId: a.string(),
+    }),
+
+    RevisionList: a.customType({
+      items: a.ref('RevisionEntry').array().required(),
+    }),
+
+    /** One of the two guides, capped to what a session can afford to carry. */
+    Guide: a.customType({
+      objectId: a.string().required(),
+      title: a.string().required(),
+      content: a.string().required(),
+      truncated: a.boolean().required(),
+      updatedAt: a.string().required(),
+    }),
+
+    /** A tag in use, with how often. */
+    VocabularyTag: a.customType({
+      tag: a.string().required(),
+      count: a.integer().required(),
+    }),
+
+    VocabularyNamespace: a.customType({
+      namespace: a.string().required(),
+      tags: a.ref('VocabularyTag').array().required(),
+    }),
+
+    /**
+     * What this workspace is like right now: the conventions, what the caller
+     * has been doing, what everyone else has, and the vocabulary in use.
+     */
+    Orientation: a.customType({
+      workspaceGuide: a.ref('Guide'),
+      personalGuide: a.ref('Guide'),
+      myRecent: a.ref('ObjectSummary').array().required(),
+      recentElsewhere: a.ref('ObjectSummary').array().required(),
+      vocabulary: a.ref('VocabularyNamespace').array().required(),
+    }),
+
     /** A task as the task screen shows it. */
     TaskRow: a.customType({
       objectId: a.string().required(),
@@ -994,6 +1042,32 @@ const schema = a
      * shape on purpose. A screen that cannot name the index it pages is a
      * screen that eventually scans.
      */
+    /**
+     * The third channel: how this workspace is actually being used.
+     *
+     * The server's instructions and the tool descriptions ship with the code
+     * and cannot know anything about *this* workspace. This is read from the
+     * database, embedded in `instructions` when a session connects, and
+     * available here to refresh mid-session.
+     */
+    /**
+     * An object's history. Immutable history is what stands in place of access
+     * control, and it is only a property of the product if it can be seen.
+     */
+    listRevisions: a
+      .query()
+      .arguments({ objectId: a.string().required(), limit: a.integer(), actorId: a.string() })
+      .returns(a.ref('RevisionList'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    orient: a
+      .query()
+      .arguments({ limit: a.integer(), actorId: a.string() })
+      .returns(a.ref('Orientation'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
     listTasks: a
       .query()
       .arguments({

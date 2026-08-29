@@ -2,8 +2,15 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
 import { DynamoDBDocumentClient, GetCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
 
 import { WORKSPACE_ID } from '../../shared/constants'
+import {
+  RATE_LIMIT_PER_MINUTE,
+  rateWindowOf,
+  secondsUntilNextWindow,
+} from '../../shared/ratelimit'
+import type { RateVerdict } from '../../shared/ratelimit'
 import { hashApiKey } from '../../shared/token'
-import { toolByName, tools } from './tools'
+import { callAppSync } from './appsync'
+import { orientQuery, toolByName, tools } from './tools'
 import type { ToolContext } from './tools'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
@@ -45,7 +52,7 @@ const INSTRUCTIONS = [
   '- Updates are compare-and-swap: read an object, keep its currentRevisionId, pass it back as expectedRevisionId. A conflict means someone changed it first; re-read before retrying. record_progress is the exception — it resolves conflicts itself.',
 ].join('\n')
 
-type Caller = ToolContext & { keyId: string }
+type Caller = ToolContext & { keyId: string; token: string }
 
 /**
  * Bearer verification.
@@ -94,8 +101,126 @@ const authenticate = async (authorization: string | undefined): Promise<Caller |
 
   return {
     keyId: String(key.keyId),
+    token,
     actorId: String(key.memberId),
     agent: key.agentLabel ? String(key.agentLabel) : 'unknown-agent',
+  }
+}
+
+type OrientationPayload = {
+  orient: {
+    workspaceGuide?: { title: string; content: string; truncated: boolean } | null
+    personalGuide?: { title: string; content: string; truncated: boolean } | null
+    myRecent: { title: string; tags: string[]; updatedAt: string }[]
+    recentElsewhere: { title: string; tags: string[]; updatedAt: string }[]
+    vocabulary: { namespace: string; tags: { tag: string; count: number }[] }[]
+  }
+}
+
+/**
+ * The workspace's own conventions, read at connection time.
+ *
+ * A failure here must not stop a session: an agent with the shipped rules and
+ * no local conventions is worse off than one with both, and far better off than
+ * one that cannot connect.
+ */
+const orientation = async (caller: Caller): Promise<string> => {
+  try {
+    const { orient } = await callAppSync<OrientationPayload>(orientQuery, {
+      limit: 10,
+      actorId: caller.actorId,
+    })
+
+    const lines: string[] = ['## This workspace']
+    for (const [label, guide] of [
+      ['Workspace guide', orient.workspaceGuide],
+      ['Your guide', orient.personalGuide],
+    ] as const) {
+      if (!guide) continue
+      lines.push(`### ${label}: ${guide.title}`)
+      lines.push(guide.content + (guide.truncated ? '\n… (truncated; read it in full with get_object)' : ''))
+    }
+
+    const list = (rows: { title: string; tags: string[]; updatedAt: string }[]) =>
+      rows.map((row) => `- ${row.title} [${row.tags.filter((t) => !t.startsWith('userId:')).join(' ')}]`)
+
+    if (orient.myRecent.length > 0) {
+      lines.push('### What you worked on recently', ...list(orient.myRecent))
+    }
+    if (orient.recentElsewhere.length > 0) {
+      lines.push('### What others changed recently', ...list(orient.recentElsewhere))
+    }
+    if (orient.vocabulary.length > 0) {
+      lines.push('### Tags in use — prefer these over new ones')
+      for (const group of orient.vocabulary) {
+        lines.push(`- ${group.namespace}: ${group.tags.map((t) => `${t.tag} (${t.count})`).join(', ')}`)
+      }
+    }
+    return lines.join('\n')
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        event: 'orientation.failed',
+        message: error instanceof Error ? error.message : String(error),
+      }),
+    )
+    return ''
+  }
+}
+
+/**
+ * Counts this request against the key's window, and says whether to proceed.
+ *
+ * The counter lives on the `ApiKey` row, so the limit is per credential — the
+ * unit a person actually revokes. A failure to count lets the request through:
+ * a limiter that fails closed would turn a DynamoDB blip into an outage, and
+ * the thing it protects against is a loop, not a single call.
+ */
+const withinRate = async (tokenHash: string, now: Date): Promise<RateVerdict> => {
+  const window = rateWindowOf(now)
+  try {
+    await db.send(
+      new UpdateCommand({
+        TableName: table('API_KEY_TABLE'),
+        Key: { tokenHash },
+        UpdateExpression: 'SET rateWindow = :window, rateCount = :one',
+        // Only when the window has moved on. The other branch handles the
+        // window that is still current.
+        ConditionExpression: 'attribute_not_exists(rateWindow) OR rateWindow <> :window',
+        ExpressionAttributeValues: { ':window': window, ':one': 1 },
+      }),
+    )
+    return { allowed: true }
+  } catch (error) {
+    if (!(error instanceof Error) || error.name !== 'ConditionalCheckFailedException') {
+      console.error(
+        JSON.stringify({ event: 'ratelimit.unavailable', message: String(error) }),
+      )
+      return { allowed: true }
+    }
+  }
+
+  try {
+    await db.send(
+      new UpdateCommand({
+        TableName: table('API_KEY_TABLE'),
+        Key: { tokenHash },
+        UpdateExpression: 'ADD rateCount :one',
+        ConditionExpression: 'rateWindow = :window AND rateCount < :limit',
+        ExpressionAttributeValues: {
+          ':one': 1,
+          ':window': window,
+          ':limit': RATE_LIMIT_PER_MINUTE,
+        },
+      }),
+    )
+    return { allowed: true }
+  } catch (error) {
+    if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
+      return { allowed: false, retryAfterSeconds: secondsUntilNextWindow(now) }
+    }
+    console.error(JSON.stringify({ event: 'ratelimit.unavailable', message: String(error) }))
+    return { allowed: true }
   }
 }
 
@@ -108,7 +233,11 @@ const failure = (id: unknown, code: number, message: string) => ({
   error: { code, message },
 })
 
-const dispatch = async (request: JsonRpcRequest, caller: Caller): Promise<unknown | null> => {
+const dispatch = async (
+  request: JsonRpcRequest,
+  caller: Caller,
+  requestId: string,
+): Promise<unknown | null> => {
   const { id, method } = request
 
   switch (method) {
@@ -117,8 +246,10 @@ const dispatch = async (request: JsonRpcRequest, caller: Caller): Promise<unknow
         protocolVersion: PROTOCOL_VERSION,
         capabilities: { tools: {} },
         serverInfo: { name: 'alayashiki', version: '0.1.0' },
-        // The shared model an agent cannot infer from the tool list.
-        instructions: INSTRUCTIONS,
+        // The shared model an agent cannot infer from the tool list, plus how
+        // this particular workspace is being used. Guidance that has to be
+        // asked for gets skipped; guidance that arrives unasked does not.
+        instructions: `${INSTRUCTIONS}\n\n${await orientation(caller)}`,
       })
 
     case 'notifications/initialized':
@@ -156,6 +287,7 @@ const dispatch = async (request: JsonRpcRequest, caller: Caller): Promise<unknow
             actorId: caller.actorId,
             agent: caller.agent,
             credentialId: caller.keyId,
+            requestId,
             durationMs: Date.now() - started,
             status: 'ok',
           }),
@@ -173,6 +305,7 @@ const dispatch = async (request: JsonRpcRequest, caller: Caller): Promise<unknow
             actorId: caller.actorId,
             agent: caller.agent,
             credentialId: caller.keyId,
+            requestId,
             durationMs: Date.now() - started,
             status: 'error',
             message,
@@ -188,7 +321,7 @@ const dispatch = async (request: JsonRpcRequest, caller: Caller): Promise<unknow
 }
 
 type FunctionUrlEvent = {
-  requestContext?: { http?: { method?: string } }
+  requestContext?: { http?: { method?: string }; requestId?: string }
   headers?: Record<string, string | undefined>
   body?: string | null
   isBase64Encoded?: boolean
@@ -201,6 +334,9 @@ const json = (statusCode: number, body: unknown) => ({
 })
 
 export const handler = async (event: FunctionUrlEvent) => {
+  // Carried into every log line: without it, two agents working at once are one
+  // interleaved stream that nothing can be pulled apart from.
+  const requestId = event.requestContext?.requestId ?? 'unknown'
   const method = event.requestContext?.http?.method ?? 'POST'
   if (method !== 'POST') {
     return json(405, { error: 'this endpoint speaks JSON-RPC over POST' })
@@ -208,8 +344,23 @@ export const handler = async (event: FunctionUrlEvent) => {
 
   const caller = await authenticate(event.headers?.authorization ?? event.headers?.Authorization)
   if (!caller) {
-    console.log(JSON.stringify({ event: 'mcp.unauthenticated' }))
+    console.log(JSON.stringify({ event: 'mcp.unauthenticated', requestId }))
     return json(401, { error: 'invalid credentials' })
+  }
+
+  const verdict = await withinRate(hashApiKey(caller.token), new Date())
+  if (!verdict.allowed) {
+    console.log(
+      JSON.stringify({ event: 'mcp.rate_limited', requestId, credentialId: caller.keyId }),
+    )
+    return {
+      statusCode: 429,
+      headers: { 'content-type': 'application/json', 'retry-after': String(verdict.retryAfterSeconds) },
+      body: JSON.stringify({
+        error: `this key has made more than ${RATE_LIMIT_PER_MINUTE} requests this minute`,
+        retryAfterSeconds: verdict.retryAfterSeconds,
+      }),
+    }
   }
 
   const raw = event.isBase64Encoded && event.body
@@ -232,13 +383,13 @@ export const handler = async (event: FunctionUrlEvent) => {
     }
     const responses: unknown[] = []
     for (const item of payload) {
-      const response = await dispatch(item, caller)
+      const response = await dispatch(item, caller, requestId)
       if (response !== null) responses.push(response)
     }
     return responses.length === 0 ? { statusCode: 202, body: '' } : json(200, responses)
   }
 
-  const response = await dispatch(payload, caller)
+  const response = await dispatch(payload, caller, requestId)
   // A notification gets an acknowledgement with no body, per JSON-RPC.
   return response === null ? { statusCode: 202, body: '' } : json(200, response)
 }

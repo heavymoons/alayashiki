@@ -243,6 +243,17 @@ tables['Member']!.grantReadData(backend.mcp.resources.lambda)
  * also stops one workspace's agents from consuming the account's whole Lambda
  * capacity.
  */
+/**
+ * What the API refuses to attempt.
+ *
+ * AppSync has no per-caller request throttle to set here — that lives in the
+ * MCP handler, per key — but it can refuse queries that would be expensive
+ * whoever sent them. Nothing this schema exposes needs more than a few levels
+ * or a handful of resolvers, so a request that does is a mistake or an attack.
+ */
+backend.data.resources.cfnResources.cfnGraphqlApi.queryDepthLimit = 8
+backend.data.resources.cfnResources.cfnGraphqlApi.resolverCountLimit = 20
+
 backend.mcp.resources.cfnResources.cfnFunction.reservedConcurrentExecutions = 10
 backend.objects.resources.cfnResources.cfnFunction.reservedConcurrentExecutions = 20
 
@@ -324,6 +335,10 @@ for (const [variable, model] of Object.entries(artifactTables)) {
 }
 
 backend.artifacts.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
+
+// Bodies past the inline limit live in the same bucket, under `content/`.
+backend.objects.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
+bucket.grantReadWrite(backend.objects.resources.lambda)
 
 // The sweeper reads artifact rows and deletes versions nothing names.
 backend.reconcile.addEnvironment('ARTIFACT_TABLE', tables['Artifact']!.tableName)

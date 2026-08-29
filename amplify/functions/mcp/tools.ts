@@ -90,6 +90,16 @@ const recordFinding = `mutation Finding($anchors: [String]!, $type: String!, $ti
     actorId: $actorId, agent: $agent) { objectId revisionId updatedAt supersededObjectIds }
 }`
 
+export const orientQuery = `query Orient($limit: Int, $actorId: String) {
+  orient(limit: $limit, actorId: $actorId) {
+    workspaceGuide { objectId title content truncated updatedAt }
+    personalGuide { objectId title content truncated updatedAt }
+    myRecent { objectId kind title snippet tags updatedAt lastEditedByActorId }
+    recentElsewhere { objectId kind title snippet tags updatedAt lastEditedByActorId }
+    vocabulary { namespace tags { tag count } }
+  }
+}`
+
 const listTags = `query Tags($prefix: String, $limit: Int, $actorId: String) {
   listTags(prefix: $prefix, limit: $limit, actorId: $actorId) {
     items { tag count recentCount lastUsedAt }
@@ -437,7 +447,23 @@ export const tools: Tool[] = [
     handler: async (args, ctx) => callAppSync(recordFinding, { ...args, ...ctx }),
   },
   {
-    name: 'list_changes',
+    name: 'orient',
+    description:
+      'How this workspace is actually being used: the workspace guide, your own guide, what you ' +
+      'have worked on recently, what others have, and the tag vocabulary in use with counts. The ' +
+      'same payload arrives in the server instructions when a session connects, so call this to ' +
+      'refresh it after long work — or use get_updates for just what is new. Nothing here is ' +
+      'summarised: read the guides before writing, and take tags from the vocabulary rather than ' +
+      'inventing near-duplicates.',
+    inputSchema: {
+      type: 'object',
+      properties: { limit: { type: 'integer', description: 'Rows per section. Defaults to 15.' } },
+    },
+    readOnly: true,
+    handler: async (args, ctx) => callAppSync(orientQuery, { ...args, actorId: ctx.actorId }),
+  },
+  {
+    name: 'get_updates',
     description:
       'What has changed in this workspace since a cursor, oldest first — including what other ' +
       'people and their agents have written. Returns titles, snippets and tags only, so it is cheap ' +

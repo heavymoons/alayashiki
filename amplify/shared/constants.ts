@@ -11,6 +11,26 @@ export const WORKSPACE_ID = 'ws-default'
 /** The root directory is a real Object with a fixed id, created at bootstrap. */
 export const ROOT_OBJECT_ID = 'root'
 
+/**
+ * The workspace guide: conventions everyone relies on.
+ *
+ * An ordinary note with a reserved id, so it inherits revisions, participation
+ * and the audit trail — "who changed the conventions, and when" is answered by
+ * machinery that already exists.
+ */
+export const WORKSPACE_GUIDE_OBJECT_ID = 'guide-workspace'
+
+/** A member's own guide: how they work, not what others must do. */
+export const personalGuideObjectId = (memberId: string): string => `guide-${memberId}`
+
+/**
+ * How much of a guide is carried into every session.
+ *
+ * The orientation payload is paid at every connection, so this is a rule rather
+ * than a preference — it is the failure mode CLAUDE.md files reach on their own.
+ */
+export const GUIDE_CHARACTER_CAP = 4000
+
 /** `Bootstrap` is a deployment singleton, older than any workspace. */
 export const BOOTSTRAP_PK = 'bootstrap'
 
@@ -74,6 +94,9 @@ export type MembershipAction = (typeof MEMBERSHIP_ACTIONS)[number]
 
 export const BOOTSTRAP_STATES = ['reserved', 'completed'] as const
 export type BootstrapState = (typeof BOOTSTRAP_STATES)[number]
+
+/** The kinds of finding worth carrying into the next piece of work. */
+export const DURABLE_TYPES = ['research', 'plan', 'decision', 'review'] as const
 
 export const ARTIFACT_STATES = ['pending', 'committed'] as const
 export type ArtifactState = (typeof ARTIFACT_STATES)[number]

@@ -4,9 +4,14 @@ import Link from 'next/link'
 import { useEffect, useState } from 'react'
 import {
   associateWebAuthnCredential,
+  confirmResetPassword,
+  confirmUserAttribute,
   deleteWebAuthnCredential,
+  fetchUserAttributes,
   getCurrentUser,
   listWebAuthnCredentials,
+  resetPassword,
+  sendUserAttributeVerificationCode,
   signIn,
   signOut,
   signUp,
@@ -31,6 +36,12 @@ export default function Home() {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [passkeys, setPasskeys] = useState<Passkey[]>([])
+  const [emailVerified, setEmailVerified] = useState<boolean | null>(null)
+  const [verificationCode, setVerificationCode] = useState('')
+  const [notice, setNotice] = useState<string | null>(null)
+  const [recovering, setRecovering] = useState(false)
+  const [resetCode, setResetCode] = useState('')
+  const [newPassword, setNewPassword] = useState('')
 
   const loadViewer = async () => {
     try {
@@ -40,6 +51,87 @@ export default function Home() {
       setError(cause instanceof Error ? cause.message : String(cause))
     }
     await loadPasskeys()
+    await loadAttributes()
+  }
+
+  /**
+   * Whether this address has been verified.
+   *
+   * Nothing is auto-verified — self-service confirmation would walk past the
+   * admin's approval — so an approved member starts out unverified, and until
+   * they verify, a forgotten password cannot be recovered. Saying so here is
+   * the difference between a cost and a trap.
+   */
+  const loadAttributes = async () => {
+    try {
+      const attributes = await fetchUserAttributes()
+      setEmailVerified(attributes.email_verified === 'true')
+    } catch {
+      setEmailVerified(null)
+    }
+  }
+
+  const sendVerification = async () => {
+    setError(null)
+    setBusy(true)
+    try {
+      await sendUserAttributeVerificationCode({ userAttributeKey: 'email' })
+      setNotice('A code is on its way to your address.')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const verifyEmail = async () => {
+    setError(null)
+    setBusy(true)
+    try {
+      await confirmUserAttribute({ userAttributeKey: 'email', confirmationCode: verificationCode })
+      setVerificationCode('')
+      setNotice('Verified. Password recovery works from now on.')
+      await loadAttributes()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const startRecovery = async () => {
+    setError(null)
+    setBusy(true)
+    try {
+      await resetPassword({ username: email })
+      setRecovering(true)
+      setNotice('If that address is verified, a code is on its way.')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const finishRecovery = async (event: React.FormEvent) => {
+    event.preventDefault()
+    setError(null)
+    setBusy(true)
+    try {
+      await confirmResetPassword({
+        username: email,
+        confirmationCode: resetCode,
+        newPassword,
+      })
+      setRecovering(false)
+      setResetCode('')
+      setNewPassword('')
+      setNotice('Password changed. Sign in with it.')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setBusy(false)
+    }
   }
 
   const loadPasskeys = async () => {
@@ -162,6 +254,8 @@ export default function Home() {
     setEmail('')
     setPassword('')
     setPasskeys([])
+    setEmailVerified(null)
+    setNotice(null)
     setError(null)
   }
 
@@ -211,9 +305,34 @@ export default function Home() {
           <Link href="/notes">Notes</Link>
           <Link href="/tasks">Tasks</Link>
           <Link href="/files">Files</Link>
+          <Link href="/search">Search</Link>
           <Link href="/account/keys">API keys</Link>
           {status.viewer?.role === 'admin' ? <Link href="/admin/members">Members</Link> : null}
         </nav>
+
+        {emailVerified === false ? (
+          <section className="passkeys">
+            <h2>Verify your address</h2>
+            <p className="hint">
+              Nothing here mails you a confirmation code when you register — that would let anyone
+              past the approval this workspace runs on. The consequence is that until you verify,
+              a forgotten password cannot be recovered.
+            </p>
+            <div className="row">
+              <button type="button" onClick={sendVerification} disabled={busy}>
+                Send a code
+              </button>
+              <input
+                value={verificationCode}
+                placeholder="code"
+                onChange={(e) => setVerificationCode(e.target.value)}
+              />
+              <button type="button" onClick={verifyEmail} disabled={busy || !verificationCode}>
+                Verify
+              </button>
+            </div>
+          </section>
+        ) : null}
 
         <section className="passkeys">
           <h2>Passkeys</h2>
@@ -290,6 +409,35 @@ export default function Home() {
       ) : null}
 
       {error ? <p className="error">{error}</p> : null}
+      {notice ? <p className="hint">{notice}</p> : null}
+
+      {mode === 'signIn' && !recovering ? (
+        <button type="button" className="switch" onClick={startRecovery} disabled={busy || !email}>
+          I have forgotten my password
+        </button>
+      ) : null}
+
+      {recovering ? (
+        <form onSubmit={finishRecovery}>
+          <label>
+            Code
+            <input value={resetCode} required onChange={(e) => setResetCode(e.target.value)} />
+          </label>
+          <label>
+            New password
+            <input
+              type="password"
+              value={newPassword}
+              required
+              autoComplete="new-password"
+              onChange={(e) => setNewPassword(e.target.value)}
+            />
+          </label>
+          <button type="submit" disabled={busy}>
+            Set it
+          </button>
+        </form>
+      ) : null}
 
       <button
         type="button"

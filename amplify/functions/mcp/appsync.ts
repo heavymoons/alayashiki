@@ -39,18 +39,30 @@ export const callAppSync = async <T>(
     }),
   )
 
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: signed.headers as Record<string, string>,
-    body,
-  })
-
-  if (!response.ok) {
-    const text = await response.text().catch(() => '')
-    console.error(
-      JSON.stringify({ event: 'appsync.http_error', status: response.status, body: text.slice(0, 500) }),
+  // A throttle is a request to wait, not a failure. Retrying without a pause is
+  // what turns one busy moment into a queue that never drains, so each attempt
+  // waits longer than the last.
+  let response: Response | undefined
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: signed.headers as Record<string, string>,
+      body,
+    })
+    if (response.status !== 429 && response.status < 500) break
+    const wait = 100 * 2 ** attempt
+    console.log(
+      JSON.stringify({ event: 'appsync.backoff', status: response.status, attempt, waitMs: wait }),
     )
-    throw new Error(`AppSync ${response.status}`)
+    await new Promise((resolve) => setTimeout(resolve, wait))
+  }
+
+  if (!response || !response.ok) {
+    const text = (await response?.text().catch(() => '')) ?? ''
+    console.error(
+      JSON.stringify({ event: 'appsync.http_error', status: response?.status, body: text.slice(0, 500) }),
+    )
+    throw new Error(`AppSync ${response?.status ?? 'no response'}`)
   }
 
   const payload = (await response.json()) as {

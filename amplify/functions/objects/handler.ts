@@ -1,3 +1,4 @@
+import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
 import {
   DynamoDBDocumentClient,
@@ -11,9 +12,13 @@ import type { TransactWriteCommandInput } from '@aws-sdk/lib-dynamodb'
 
 import {
   DRIVE_PAGE_SIZE,
+  DURABLE_TYPES,
+  GUIDE_CHARACTER_CAP,
   MAX_ANCESTOR_HOPS,
   ROOT_OBJECT_ID,
+  WORKSPACE_GUIDE_OBJECT_ID,
   WORKSPACE_ID,
+  personalGuideObjectId,
 } from '../../shared/constants'
 import type { ObjectKind, TaskStatus } from '../../shared/constants'
 import { storesInline, utf8ByteLength } from '../../shared/content'
@@ -35,6 +40,13 @@ import {
   wsUpdatedPk,
   wsUpdatedSk,
 } from '../../shared/keys'
+import {
+  attributedActor,
+  attributedAgent,
+  findingsToSupersede,
+  mergedTaskFacet,
+  validateFinding,
+} from '../../shared/decisions'
 import { diffTags, mergeMachineTags } from '../../shared/tags'
 import {
   RECENT_WEEKS,
@@ -45,6 +57,13 @@ import {
 } from '../../shared/vocabulary'
 
 const client = DynamoDBDocumentClient.from(new DynamoDBClient({}))
+const s3 = new S3Client({})
+
+const bucket = (): string => {
+  const name = process.env.ARTIFACT_BUCKET
+  if (!name) throw new Error('ARTIFACT_BUCKET is not set')
+  return name
+}
 
 const table = (variable: string): string => {
   const name = process.env[variable]
@@ -93,19 +112,16 @@ type ObjectRow = {
  * row it verified — an argument from a browser is a claim about somebody else's
  * identity.
  */
-const agentOf = (event: ResolverEvent<unknown>): string | undefined => {
-  if (event.identity?.sub) return 'web'
-  return (event.arguments as { agent?: string | null } | undefined)?.agent ?? undefined
-}
+const agentOf = (event: ResolverEvent<unknown>): string | undefined =>
+  attributedAgent(event.identity, (event.arguments as { agent?: string | null } | undefined)?.agent)
 
 const actorOf = (event: ResolverEvent<unknown>): string => {
-  const fromToken = event.identity?.sub
-  if (fromToken) return fromToken
-
-  const declared = (event.arguments as { actorId?: string } | undefined)?.actorId
-  if (event.identity?.userArn && declared) return declared
-
-  throw new Error('unauthenticated')
+  const actor = attributedActor(
+    event.identity,
+    (event.arguments as { actorId?: string } | undefined)?.actorId,
+  )
+  if (!actor) throw new Error('unauthenticated')
+  return actor
 }
 
 /**
@@ -292,7 +308,9 @@ const revisionItem = (args: {
   objectId: string
   revisionId: string
   parentRevisionId?: string
-  content: string
+  content?: string
+  contentS3Key?: string
+  contentBytes: number
   actorId: string
   agent?: string | null
   createdAt: string
@@ -306,7 +324,8 @@ const revisionItem = (args: {
       objectId: args.objectId,
       parentRevisionId: args.parentRevisionId,
       content: args.content,
-      contentBytes: utf8ByteLength(args.content),
+      contentS3Key: args.contentS3Key,
+      contentBytes: args.contentBytes,
       // Derived from the caller's identity, never from an argument: an argument
       // would let a caller write history in somebody else's name.
       createdByActorId: args.actorId,
@@ -353,12 +372,44 @@ function assertWritableKind(kind: string): asserts kind is WritableKind {
   }
 }
 
-const assertInline = (content: string): void => {
-  if (!storesInline(content)) {
-    // Bodies past the limit belong in S3. Until that path exists, saying so is
-    // better than silently truncating or blowing the item limit.
-    throw new Error('this body is larger than 64KB; S3 storage for large bodies is not built yet')
-  }
+/**
+ * Where a revision's body goes.
+ *
+ * Under the limit it rides in the item; over it, it goes to S3 and the item
+ * keeps a key. The threshold sits far below DynamoDB's own so that the S3 path
+ * runs often enough to work — a path taken only at the ceiling is broken by the
+ * time it is needed.
+ *
+ * The key includes the revision id, so nothing is ever overwritten: a revision
+ * that existed keeps resolving to the bytes it was written with.
+ */
+const storeBody = async (
+  objectId: string,
+  revisionId: string,
+  content: string,
+): Promise<{ content?: string; contentS3Key?: string }> => {
+  if (storesInline(content)) return { content }
+
+  const key = `content/${objectId}/${revisionId}`
+  await s3.send(
+    new PutObjectCommand({
+      Bucket: bucket(),
+      Key: key,
+      Body: content,
+      ContentType: 'text/plain; charset=utf-8',
+    }),
+  )
+  return { contentS3Key: key }
+}
+
+/** Reads a revision's body from wherever it was put. */
+const readBody = async (revision: Record<string, unknown> | undefined): Promise<string> => {
+  if (!revision) return ''
+  if (!revision.contentS3Key) return String(revision.content ?? '')
+  const object = await s3.send(
+    new GetObjectCommand({ Bucket: bucket(), Key: String(revision.contentS3Key) }),
+  )
+  return (await object.Body?.transformToString('utf-8')) ?? ''
 }
 
 type CreateArgs = {
@@ -377,12 +428,12 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
   const { kind, title } = event.arguments
   assertWritableKind(kind)
   const content = event.arguments.content ?? ''
-  assertInline(content)
 
   // Callers that must find the object again without a lookup — the per-project
   // work log — supply the id; everything else gets a fresh one.
   const objectId = explicitObjectId ?? newId()
   const revisionId = newId()
+  const body = await storeBody(objectId, revisionId, content)
   const now = new Date().toISOString()
   const tags = mergeMachineTags(event.arguments.tags ?? [], member.memberId)
   const status = (event.arguments.status ?? 'todo') as TaskStatus
@@ -391,7 +442,8 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
     revisionItem({
       objectId,
       revisionId,
-      content,
+      ...body,
+      contentBytes: utf8ByteLength(content),
       actorId: member.memberId,
       agent: agentOf(event),
       createdAt: now,
@@ -469,14 +521,15 @@ const writeRevision = async (args: {
 }): Promise<{ objectId: string; revisionId: string; updatedAt: string }> => {
   const revisionId = newId()
   const { objectId, now } = args
-  assertInline(args.content)
+  const body = await storeBody(objectId, revisionId, args.content)
 
   const items: NonNullable<TransactWriteCommandInput['TransactItems']> = [
     revisionItem({
       objectId,
       revisionId,
       parentRevisionId: args.expectedRevisionId,
-      content: args.content,
+      ...body,
+      contentBytes: utf8ByteLength(args.content),
       actorId: args.actorId,
       agent: args.agent,
       createdAt: now,
@@ -523,8 +576,7 @@ const updateObject = async (event: ResolverEvent<UpdateArgs>) => {
   assertWritableKind(current.kind)
 
   const previous = await loadRevision(objectId, current.currentRevisionId)
-  const content = event.arguments.content ?? String(previous?.content ?? '')
-  assertInline(content)
+  const content = event.arguments.content ?? (await readBody(previous))
   const title = event.arguments.title ?? current.title
 
   const now = new Date().toISOString()
@@ -548,9 +600,9 @@ const updateObject = async (event: ResolverEvent<UpdateArgs>) => {
           )
         ).Item
       : undefined
-  const status = (event.arguments.status ?? facet?.status ?? 'todo') as TaskStatus
-  const dueAt = event.arguments.dueAt ?? (facet?.dueAt as string | undefined)
-  const priority = event.arguments.priority ?? (facet?.priority as number | undefined)
+  const merged = mergedTaskFacet(facet, event.arguments)
+  const status = merged.status as TaskStatus
+  const { dueAt, priority } = merged
 
   let written
   try {
@@ -611,7 +663,8 @@ const deleteObject = async (event: ResolverEvent<DeleteArgs>) => {
       objectId,
       revisionId,
       parentRevisionId: current.currentRevisionId,
-      content: String(previous?.content ?? ''),
+      content: await readBody(previous),
+      contentBytes: Number(previous?.contentBytes ?? 0),
       actorId: member.memberId,
       agent: agentOf(event),
       createdAt: now,
@@ -827,6 +880,161 @@ const listTasks = async (event: ResolverEvent<TasksArgs>) => {
   }
 }
 
+type HistoryArgs = { objectId: string; limit?: number | null; actorId?: string | null }
+
+/**
+ * An object's revisions, newest first.
+ *
+ * The immutable history is the property that stands in place of access control,
+ * and it only means something if it is visible. Bodies are left out: this is a
+ * list of what happened, and reading one back is `readObject` with a revision.
+ */
+const listRevisions = async (event: ResolverEvent<HistoryArgs>) => {
+  await requireMember(event)
+  const { objectId } = event.arguments
+  const limit = Math.min(event.arguments.limit ?? 50, DRIVE_PAGE_SIZE)
+
+  const { Items } = await client.send(
+    new QueryCommand({
+      TableName: table('REVISION_TABLE'),
+      KeyConditionExpression: 'workspaceObjectId = :k',
+      ExpressionAttributeValues: { ':k': workspaceObjectId(WORKSPACE_ID, objectId) },
+      Limit: limit,
+    }),
+  )
+
+  return {
+    items: (Items ?? [])
+      .map((item) => ({
+        revisionId: String(item.revisionId),
+        parentRevisionId: item.parentRevisionId ? String(item.parentRevisionId) : undefined,
+        createdAt: String(item.createdAt),
+        createdByActorId: String(item.createdByActorId),
+        createdByAgent: item.createdByAgent ? String(item.createdByAgent) : undefined,
+        contentBytes: Number(item.contentBytes ?? 0),
+        artifactId: item.artifactId ? String(item.artifactId) : undefined,
+      }))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+  }
+}
+
+type OrientArgs = { actorId?: string | null; limit?: number | null }
+
+/**
+ * What this workspace is like, right now.
+ *
+ * Two guides, what the caller has been doing, what everyone else has been
+ * doing, and the tag vocabulary actually in use. Nothing is summarised: an
+ * agent reading this is itself a summariser, and pre-digesting the signal would
+ * buy a model call, a cost and a failure mode to do worse what the reader
+ * already does well.
+ */
+const orient = async (event: ResolverEvent<OrientArgs>) => {
+  const member = await requireMember(event)
+  const limit = Math.min(event.arguments?.limit ?? 15, 50)
+
+  const guideOf = async (objectId: string) => {
+    const { Item } = await client.send(
+      new GetCommand({
+        TableName: table('OBJECT_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+      }),
+    )
+    if (!Item || Item.deletedAt) return undefined
+    const revision = await loadRevision(objectId, String(Item.currentRevisionId))
+    const content = String(revision?.content ?? '')
+    return {
+      objectId,
+      title: String(Item.title),
+      // Capped rather than trusted to stay short: this is carried into every
+      // session, so its size is the server's problem, not the author's.
+      content: content.slice(0, GUIDE_CHARACTER_CAP),
+      truncated: content.length > GUIDE_CHARACTER_CAP,
+      updatedAt: String(Item.updatedAt),
+    }
+  }
+
+  // Mine leads: a member reads mostly what they themselves changed.
+  const { Items: mine } = await client.send(
+    new QueryCommand({
+      TableName: table('REVISION_TABLE'),
+      IndexName: 'byActor',
+      KeyConditionExpression: 'actorPk = :pk',
+      ExpressionAttributeValues: { ':pk': actorPk(WORKSPACE_ID, member.memberId) },
+      ScanIndexForward: false,
+      Limit: DRIVE_PAGE_SIZE,
+    }),
+  )
+  // `byActor` returns revisions, so the same object appears once per edit.
+  const mineIds = Array.from(new Set((mine ?? []).map((row) => String(row.objectId)))).slice(0, limit)
+  const mineObjects = mineIds.length > 0 ? await batchGetObjects(mineIds) : []
+
+  const { Items: elsewhere } = await client.send(
+    new QueryCommand({
+      TableName: table('OBJECT_TABLE'),
+      IndexName: 'byWorkspaceUpdated',
+      KeyConditionExpression: 'wsUpdatedPk = :pk',
+      ExpressionAttributeValues: { ':pk': wsUpdatedPk(WORKSPACE_ID) },
+      ScanIndexForward: false,
+      Limit: limit * 2,
+    }),
+  )
+
+  const summarise = (object: Record<string, unknown>) => ({
+    objectId: String(object.objectId),
+    kind: String(object.kind),
+    title: String(object.title),
+    snippet: object.snippet ? String(object.snippet) : undefined,
+    tags: (object.tags ?? []) as string[],
+    updatedAt: String(object.updatedAt),
+    lastEditedByActorId: object.lastEditedByActorId ? String(object.lastEditedByActorId) : undefined,
+  })
+
+  const { Items: tagRows } = await client.send(
+    new QueryCommand({
+      TableName: table('TAG_STAT_TABLE'),
+      KeyConditionExpression: 'workspaceId = :ws',
+      ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+      Limit: 500,
+    }),
+  )
+
+  // Workspace-wide, never per-member: tags exist for cross-agent retrieval, and
+  // a vocabulary that differed by member would encourage the divergence they
+  // are there to prevent.
+  const grouped = new Map<string, { tag: string; count: number }[]>()
+  for (const row of tagRows ?? []) {
+    if (Number(row.count ?? 0) <= 0) continue
+    const tag = String(row.tag)
+    // Machine-maintained namespaces name people and objects rather than
+    // vocabulary; listing them would drown the part an agent has to choose from.
+    if (/^(userId|objectId|user):/.test(tag)) continue
+    const namespace = namespaceOf(tag)
+    const bucket = grouped.get(namespace) ?? []
+    bucket.push({ tag, count: Number(row.count ?? 0) })
+    grouped.set(namespace, bucket)
+  }
+
+  return {
+    workspaceGuide: await guideOf(WORKSPACE_GUIDE_OBJECT_ID),
+    personalGuide: await guideOf(personalGuideObjectId(member.memberId)),
+    myRecent: mineIds
+      .map((objectId) => mineObjects.find((object) => String(object.objectId) === objectId))
+      .filter((object): object is Record<string, unknown> => Boolean(object) && !object?.deletedAt)
+      .map(summarise),
+    recentElsewhere: (elsewhere ?? [])
+      .filter((object) => !object.deletedAt && String(object.lastEditedByActorId) !== member.memberId)
+      .slice(0, limit)
+      .map(summarise),
+    vocabulary: Array.from(grouped.entries())
+      .map(([namespace, tags]) => ({
+        namespace,
+        tags: tags.sort((a, b) => b.count - a.count).slice(0, 25),
+      }))
+      .sort((a, b) => a.namespace.localeCompare(b.namespace)),
+  }
+}
+
 type ContextArgs = {
   anchors: string[]
   types?: string[] | null
@@ -834,8 +1042,7 @@ type ContextArgs = {
   actorId?: string | null
 }
 
-/** The kinds of object worth carrying into the next piece of work. */
-const DURABLE_TYPES = ['research', 'plan', 'decision', 'review'] as const
+
 
 /**
  * What is already known about something, before planning it again.
@@ -994,7 +1201,7 @@ const getObject = async (event: ResolverEvent<GetArgs>) => {
     objectId: object.objectId,
     kind: object.kind,
     title: object.title,
-    content: String(revision?.content ?? ''),
+    content: await readBody(revision),
     currentRevisionId: object.currentRevisionId,
     updatedAt: object.updatedAt,
     createdAt: object.createdAt,
@@ -1138,28 +1345,17 @@ type FindingArgs = {
 const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
   const member = await requireMember(event)
   const { anchors, type, title, content } = event.arguments
-  if (!(DURABLE_TYPES as readonly string[]).includes(type)) {
-    throw new Error(`type must be one of: ${DURABLE_TYPES.join(', ')}`)
-  }
-  if (anchors.length === 0) {
-    // Without an anchor nothing can find this again, which is the whole point.
-    throw new Error('at least one anchor is required (repo:, url: or project:)')
-  }
+  const valid = validateFinding(type, anchors)
+  if (!valid.ok) throw new Error(valid.reason)
 
   // Read what is current before writing, so the new object can link to it.
   const previous = await findContext({
     ...event,
     arguments: { anchors, types: [type], limit: 50, actorId: event.arguments.actorId },
   } as unknown as ResolverEvent<ContextArgs>)
-  const superseded = previous.items.filter(
-    (item) =>
-      item.status === 'current' &&
-      // `findContext` unions its anchors, which is right for reading and wrong
-      // for retiring: a finding about A alone is not replaced by one about A
-      // and B together. Only something covering every anchor is the same
-      // subject.
-      anchors.every((anchor) => item.tags.includes(anchor)),
-  )
+  // `findContext` unions its anchors, which is right for reading and wrong for
+  // retiring — see `findingsToSupersede`.
+  const superseded = findingsToSupersede(previous.items, anchors)
 
   const created = await createObject({
     ...event,
@@ -1191,7 +1387,7 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
         expectedRevisionId: current.currentRevisionId,
         kind: 'note' as const,
         title: current.title,
-        content: String(revision?.content ?? ''),
+        content: await readBody(revision),
         actorId: member.memberId,
         agent: agentOf(event),
         beforeTags: await loadTags(item.objectId),
@@ -1376,11 +1572,11 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
   const { kind, parentObjectId, title } = event.arguments
   assertTreeKind(kind)
   const content = event.arguments.content ?? ''
-  assertInline(content)
 
   const workspace = await loadWorkspace()
   const objectId = newId()
   const revisionId = newId()
+  const body = await storeBody(objectId, revisionId, content)
   const now = new Date().toISOString()
   const tags = mergeMachineTags(event.arguments.tags ?? [], member.memberId)
   const normalizedName = normalizeName(title)
@@ -1389,7 +1585,8 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
     revisionItem({
       objectId,
       revisionId,
-      content,
+      ...body,
+      contentBytes: utf8ByteLength(content),
       actorId: member.memberId,
       agent: agentOf(event),
       createdAt: now,
@@ -1619,7 +1816,8 @@ const deleteNode = async (event: ResolverEvent<DeleteNodeArgs>) => {
       objectId,
       revisionId: deleteRevisionId,
       parentRevisionId: current.currentRevisionId,
-      content: String(previous?.content ?? ''),
+      content: await readBody(previous),
+      contentBytes: Number(previous?.contentBytes ?? 0),
       actorId: member.memberId,
       agent: agentOf(event),
       createdAt: now,
@@ -1755,6 +1953,10 @@ export const handler = async (event: ResolverEvent<never>) => {
       return recordFinding(event as unknown as ResolverEvent<FindingArgs>)
     case 'listTags':
       return listTags(event as unknown as ResolverEvent<TagsArgs>)
+    case 'listRevisions':
+      return listRevisions(event as unknown as ResolverEvent<HistoryArgs>)
+    case 'orient':
+      return orient(event as unknown as ResolverEvent<OrientArgs>)
     case 'listTasks':
       return listTasks(event as unknown as ResolverEvent<TasksArgs>)
     case 'listChanges':

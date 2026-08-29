@@ -16,6 +16,7 @@ import {
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 
 import { MAX_ARTIFACT_BYTES, WORKSPACE_ID } from '../../shared/constants'
+import { uploadMatchesDeclaration } from '../../shared/decisions'
 import { newId } from '../../shared/ids'
 import {
   actorPk,
@@ -240,20 +241,12 @@ const completeUpload = async (event: ResolverEvent<CompleteArgs>) => {
     )
     throw new Error('the bytes for this upload are not there; PUT them before completing')
   }
-  const sourceVersionId = head.VersionId
-  if (!sourceVersionId) throw new Error('the bucket is not versioned; refusing to commit')
-  if (Number(head.ContentLength) !== Number(artifact.size)) {
-    throw new Error('the uploaded size does not match what was declared')
-  }
-  // Fail closed on a missing checksum. Treating "absent" as "fine" would let an
-  // upload that S3 never checksummed through, which is exactly the case the
-  // declared checksum exists to catch.
-  if (!head.ChecksumSHA256) {
-    throw new Error('S3 returned no checksum for these bytes; refusing to commit')
-  }
-  if (head.ChecksumSHA256 !== String(artifact.checksumSha256)) {
-    throw new Error('the uploaded checksum does not match what was declared')
-  }
+  const verdict = uploadMatchesDeclaration(head, {
+    size: Number(artifact.size),
+    checksumSha256: String(artifact.checksumSha256),
+  })
+  if (!verdict.ok) throw new Error(`${verdict.reason}; refusing to commit`)
+  const sourceVersionId = head.VersionId!
 
   // 2. Copy that exact version.
   const committedKey = `committed/${artifactId}`
