@@ -29,7 +29,7 @@ describe('partition keys carry the workspace', () => {
     expect(wsUpdatedPk('ws-default')).toBe('WS#ws-default')
     expect(kindUpdatedPk('ws-default', 'note')).toBe('WS#ws-default#KIND#note')
     expect(kindTitlePk('ws-default', 'task')).toBe('WS#ws-default#KIND#task')
-    expect(statusDuePk('ws-default', 'todo')).toBe('WS#ws-default#STATUS#todo')
+    expect(statusDuePk('ws-default', 'next')).toBe('WS#ws-default#STATUS#next')
     expect(parentNamePk('ws-default', 'root')).toBe('WS#ws-default#PARENT#root')
     expect(tagPk('ws-default', 'project:x')).toBe('WS#ws-default#TAG#project:x')
     expect(apiKeyIdPk('ws-default', 'key-1')).toBe('WS#ws-default#KEY#key-1')

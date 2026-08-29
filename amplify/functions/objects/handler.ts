@@ -10,9 +10,14 @@ import {
 } from '@aws-sdk/lib-dynamodb'
 import type { TransactWriteCommandInput } from '@aws-sdk/lib-dynamodb'
 
+import { createHash } from 'node:crypto'
+
 import {
+  DEFAULT_TASK_STATUS,
   DRIVE_PAGE_SIZE,
   DURABLE_TYPES,
+  MAX_INLINE_FILE_BYTES,
+  TEMP_DIRECTORY_OBJECT_ID,
   GUIDE_CHARACTER_CAP,
   MAX_ANCESTOR_HOPS,
   ROOT_OBJECT_ID,
@@ -47,6 +52,7 @@ import {
   mergedTaskFacet,
   validateFinding,
 } from '../../shared/decisions'
+import { addressedTo, claimableByAgent, holdersOf } from '../../shared/decisions'
 import { diffTags, mergeMachineTags } from '../../shared/tags'
 import {
   RECENT_WEEKS,
@@ -436,7 +442,7 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
   const body = await storeBody(objectId, revisionId, content)
   const now = new Date().toISOString()
   const tags = mergeMachineTags(event.arguments.tags ?? [], member.memberId)
-  const status = (event.arguments.status ?? 'todo') as TaskStatus
+  const status = (event.arguments.status ?? DEFAULT_TASK_STATUS) as TaskStatus
 
   const items: NonNullable<TransactWriteCommandInput['TransactItems']> = [
     revisionItem({
@@ -880,6 +886,470 @@ const listTasks = async (event: ResolverEvent<TasksArgs>) => {
   }
 }
 
+type TaskActionArgs = {
+  objectId: string
+  note?: string | null
+  waitingOn?: string | null
+  actorId?: string | null
+  agent?: string | null
+}
+
+/**
+ * Moving a task through its states, as an action rather than an edit.
+ *
+ * Taking a task, finishing it and getting stuck are things that happen, not
+ * revisions someone composes. Making the caller carry a revision id for them —
+ * read, keep, send, handle the conflict — is the friction that stops an agent
+ * doing it at all, and a task nobody claimed is a task two agents start.
+ *
+ * The compare-and-swap is still there; it is just resolved here, by re-reading
+ * and re-applying, which is what a caller would have had to do anyway.
+ */
+const transitionTask = async (
+  event: ResolverEvent<TaskActionArgs>,
+  intent: {
+    status: TaskStatus
+    address?: 'self' | 'argument' | 'release'
+    requireClaimable?: boolean
+    line?: (actor: string) => string
+  },
+) => {
+  const member = await requireMember(event)
+  const { objectId } = event.arguments
+
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const current = await loadObject(objectId)
+    if (current.kind !== 'task') throw new Error('this is not a task')
+
+    const before = await loadTags(objectId)
+    if (intent.requireClaimable && !claimableByAgent(before, member.memberId)) {
+      // Either it was not offered to agents, or somebody else is holding it.
+      // Both are refusals a caller can act on, and neither is a conflict.
+      const holders = holdersOf(before)
+      throw new Error(
+        holders.length > 0 && !holders.includes(member.memberId)
+          ? `this task is held by ${holders.join(', ')}`
+          : 'this task is not marked for agents (context:agent)',
+      )
+    }
+
+    const previous = await loadRevision(objectId, current.currentRevisionId)
+    const body = await readBody(previous)
+    const now = new Date().toISOString()
+    const note = event.arguments.note?.trim()
+    const content = intent.line
+      ? [body, `${intent.line(member.memberId)}${note ? `: ${note}` : ''} (${now})`]
+          .filter(Boolean)
+          .join('\n\n')
+      : body
+
+    // Who the task is addressed to is the whole of who holds it, so a transition
+    // that changes hands must replace the address rather than add to it.
+    const addressed =
+      intent.address === 'self'
+        ? member.memberId
+        : intent.address === 'argument'
+          ? (event.arguments.waitingOn?.trim() || undefined)
+          : undefined
+    const after = mergeMachineTags(
+      addressedTo(
+        before.filter((tag) => !tag.startsWith('userId:')),
+        addressed,
+        intent.address !== undefined,
+      ),
+      member.memberId,
+    )
+
+    const facet = (
+      await client.send(
+        new GetCommand({
+          TableName: table('TASK_FACET_TABLE'),
+          Key: { workspaceId: WORKSPACE_ID, objectId },
+          ConsistentRead: true,
+        }),
+      )
+    ).Item
+
+    try {
+      const written = await writeRevision({
+        objectId,
+        expectedRevisionId: current.currentRevisionId,
+        kind: 'task',
+        title: current.title,
+        content,
+        actorId: member.memberId,
+        agent: agentOf(event),
+        beforeTags: before,
+        afterTags: after,
+        now,
+        facet: [
+          taskFacetItem(
+            objectId,
+            intent.status,
+            facet?.dueAt as string | undefined,
+            facet?.priority as number | undefined,
+          ),
+        ],
+      })
+      console.log(
+        JSON.stringify({
+          event: 'task.transition',
+          objectId,
+          status: intent.status,
+          actorId: member.memberId,
+        }),
+      )
+      return { ...written, status: intent.status }
+    } catch (error) {
+      if (isConflict(error) && attempt < 3) continue
+      throw error
+    }
+  }
+
+  throw new Error('this task is being changed faster than this can retry')
+}
+
+type PutFileArgs = {
+  name: string
+  contentBase64: string
+  tags?: string[] | null
+  bucket?: string | null
+  declaredMimeType?: string | null
+  actorId?: string | null
+  agent?: string | null
+}
+
+/** A directory that exists because something needs a place, not because someone chose one. */
+const ensureDirectory = async (
+  objectId: string,
+  parentObjectId: string,
+  title: string,
+  actorId: string,
+): Promise<string> => {
+  const { Item } = await client.send(
+    new GetCommand({
+      TableName: table('OBJECT_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, objectId },
+      ConsistentRead: true,
+    }),
+  )
+  if (Item && !Item.deletedAt) return objectId
+
+  const now = new Date().toISOString()
+  const revisionId = newId()
+  const normalizedName = normalizeName(title)
+  const workspace = await loadWorkspace()
+
+  try {
+    await client.send(
+      new TransactWriteCommand({
+        TransactItems: [
+          revisionItem({
+            objectId,
+            revisionId,
+            content: '',
+            contentBytes: 0,
+            actorId,
+            createdAt: now,
+          }),
+          {
+            Put: {
+              TableName: table('OBJECT_TABLE'),
+              Item: {
+                workspaceId: WORKSPACE_ID,
+                objectId,
+                kind: 'directory',
+                title,
+                normalizedTitle: normalizedName,
+                currentRevisionId: revisionId,
+                snippet: '',
+                createdByActorId: actorId,
+                lastEditedByActorId: actorId,
+                tags: [],
+                createdAt: now,
+                updatedAt: now,
+                wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
+                wsUpdatedSk: wsUpdatedSk(now, objectId),
+                kindUpdatedPk: kindUpdatedPk(WORKSPACE_ID, 'directory'),
+                kindUpdatedSk: kindUpdatedSk(now, objectId),
+                kindTitlePk: kindTitlePk(WORKSPACE_ID, 'directory'),
+                __typename: 'Object',
+              },
+              ConditionExpression: 'attribute_not_exists(objectId)',
+            },
+          },
+          {
+            Put: {
+              TableName: table('FILE_FACET_TABLE'),
+              Item: {
+                workspaceId: WORKSPACE_ID,
+                objectId,
+                parentObjectId,
+                normalizedName,
+                childCount: 0,
+                parentNamePk: parentNamePk(WORKSPACE_ID, parentObjectId),
+                parentNameSk: parentNameSk(normalizedName, objectId),
+                __typename: 'FileFacet',
+              },
+              ConditionExpression: 'attribute_not_exists(objectId)',
+            },
+          },
+          parentCheck(parentObjectId),
+          childCountDelta(parentObjectId, 1),
+          treeVersionCas(Number(workspace.treeVersion ?? 0)),
+        ],
+      }),
+    )
+  } catch (error) {
+    // Another agent created it a moment earlier, or the tree moved. Either way
+    // the directory this needed now exists.
+    if (!isConflict(error)) throw error
+  }
+  return objectId
+}
+
+/**
+ * Hands a small file to whoever else is working here, without asking where it goes.
+ *
+ * The structured tree is for what someone decided belongs somewhere. This is
+ * for what is being passed along — a screenshot, an export, a file too small to
+ * put in a repository. Choosing a directory for that is a decision nobody
+ * wants to make, and the cost of making them make it is that they use something
+ * else instead.
+ *
+ * Bytes travel inline, which is what makes it one call. Past a megabyte the
+ * presigned route is the right one: it exists so that large files do not pass
+ * through this API at all.
+ */
+const putFile = async (event: ResolverEvent<PutFileArgs>) => {
+  const member = await requireMember(event)
+  const { name, contentBase64 } = event.arguments
+
+  const bytes = Buffer.from(contentBase64, 'base64')
+  if (bytes.length === 0) throw new Error('the file is empty')
+  if (bytes.length > MAX_INLINE_FILE_BYTES) {
+    throw new Error(
+      `this file is larger than ${MAX_INLINE_FILE_BYTES} bytes; use initiate_upload for it`,
+    )
+  }
+
+  await ensureDirectory(TEMP_DIRECTORY_OBJECT_ID, ROOT_OBJECT_ID, 'tmp', member.memberId)
+
+  // One drop, one directory. Dated so it is obvious when it happened, with a
+  // suffix so two drops on the same day stay apart.
+  const bucketId =
+    event.arguments.bucket ??
+    `${TEMP_DIRECTORY_OBJECT_ID}-${new Date().toISOString().slice(0, 10)}-${newId().slice(0, 4)}`
+  await ensureDirectory(
+    bucketId,
+    TEMP_DIRECTORY_OBJECT_ID,
+    bucketId.replace(`${TEMP_DIRECTORY_OBJECT_ID}-`, ''),
+    member.memberId,
+  )
+
+  const created = await createNode({
+    ...event,
+    arguments: {
+      kind: 'file',
+      parentObjectId: bucketId,
+      title: name,
+      tags: event.arguments.tags ?? [],
+      actorId: event.arguments.actorId,
+      agent: event.arguments.agent,
+    },
+  } as unknown as ResolverEvent<CreateNodeArgs>)
+
+  const artifactId = newId()
+  const checksum = createHash('sha256').update(bytes).digest('base64')
+  const key = `committed/${artifactId}`
+  const stored = await s3.send(
+    new PutObjectCommand({
+      Bucket: bucket(),
+      Key: key,
+      Body: bytes,
+      ChecksumSHA256: checksum,
+      ContentType: event.arguments.declaredMimeType ?? undefined,
+    }),
+  )
+  if (!stored.VersionId) throw new Error('the bucket is not versioned; refusing to record this file')
+
+  const now = new Date().toISOString()
+  const revisionId = newId()
+  await client.send(
+    new TransactWriteCommand({
+      TransactItems: [
+        {
+          Put: {
+            TableName: table('ARTIFACT_TABLE'),
+            Item: {
+              artifactId,
+              workspaceId: WORKSPACE_ID,
+              objectId: created.objectId,
+              memberId: member.memberId,
+              s3Key: key,
+              versionId: stored.VersionId,
+              size: bytes.length,
+              checksumSha256: checksum,
+              declaredMimeType: event.arguments.declaredMimeType ?? undefined,
+              state: 'committed',
+              createdAt: now,
+              __typename: 'Artifact',
+            },
+            ConditionExpression: 'attribute_not_exists(artifactId)',
+          },
+        },
+        {
+          Put: {
+            TableName: table('REVISION_TABLE'),
+            Item: {
+              workspaceObjectId: workspaceObjectId(WORKSPACE_ID, created.objectId),
+              revisionId,
+              workspaceId: WORKSPACE_ID,
+              objectId: created.objectId,
+              parentRevisionId: created.revisionId,
+              content: '',
+              createdByActorId: member.memberId,
+              createdByAgent: agentOf(event),
+              createdAt: now,
+              actorPk: actorPk(WORKSPACE_ID, member.memberId),
+              actorSk: actorSk(now, revisionId),
+              // The revision names the version, as every other path does: this
+              // one keeps resolving to these bytes whatever happens later.
+              artifactId,
+              artifactVersionId: stored.VersionId,
+              artifactChecksumSha256: checksum,
+              artifactSize: bytes.length,
+              artifactDeclaredMimeType: event.arguments.declaredMimeType ?? undefined,
+              __typename: 'ObjectRevision',
+            },
+            ConditionExpression: 'attribute_not_exists(revisionId)',
+          },
+        },
+        {
+          Update: {
+            TableName: table('OBJECT_TABLE'),
+            Key: { workspaceId: WORKSPACE_ID, objectId: created.objectId },
+            UpdateExpression:
+              'SET currentRevisionId = :rev, updatedAt = :now, wsUpdatedSk = :wsSk,' +
+              ' kindUpdatedSk = :kindSk',
+            ConditionExpression: 'currentRevisionId = :expected',
+            ExpressionAttributeValues: {
+              ':rev': revisionId,
+              ':now': now,
+              ':wsSk': wsUpdatedSk(now, created.objectId),
+              ':kindSk': kindUpdatedSk(now, created.objectId),
+              ':expected': created.revisionId,
+            },
+          },
+        },
+        {
+          Update: {
+            TableName: table('FILE_FACET_TABLE'),
+            Key: { workspaceId: WORKSPACE_ID, objectId: created.objectId },
+            UpdateExpression: 'SET currentArtifactId = :a, size = :size, declaredMimeType = :mime',
+            ExpressionAttributeValues: {
+              ':a': artifactId,
+              ':size': bytes.length,
+              ':mime': event.arguments.declaredMimeType ?? null,
+            },
+          },
+        },
+      ],
+    }),
+  )
+
+  console.log(
+    JSON.stringify({
+      event: 'file.put',
+      objectId: created.objectId,
+      bucket: bucketId,
+      bytes: bytes.length,
+      actorId: member.memberId,
+    }),
+  )
+  return { objectId: created.objectId, revisionId, updatedAt: now, bucket: bucketId }
+}
+
+type TaggedTasksArgs = {
+  tags: string[]
+  status?: string | null
+  limit?: number | null
+  actorId?: string | null
+}
+
+/**
+ * Tasks carrying every tag given, optionally in one status.
+ *
+ * Drives on `byTag` rather than `byStatusDue`, because this answers a different
+ * question: not "what is next" but "what is next *here*" — a context, a
+ * project, work meant for an agent rather than a person. A tag row carries
+ * neither the kind nor the status, so both are evaluated after hydrating, and a
+ * `FilterExpression` could not have done it: it cannot span models.
+ */
+const listTasksByTag = async (event: ResolverEvent<TaggedTasksArgs>) => {
+  await requireMember(event)
+  const tags = event.arguments.tags ?? []
+  if (tags.length === 0) throw new Error('at least one tag is required')
+  const limit = Math.min(event.arguments.limit ?? 25, DRIVE_PAGE_SIZE)
+  const wantedStatus = event.arguments.status
+
+  // The first tag drives. Any of them would do; the rest are checked after
+  // hydrating, where the object's own copy of its tags is already at hand.
+  const { Items } = await client.send(
+    new QueryCommand({
+      TableName: table('OBJECT_TAG_TABLE'),
+      IndexName: 'byTag',
+      KeyConditionExpression: 'tagPk = :pk',
+      ExpressionAttributeValues: { ':pk': tagPk(WORKSPACE_ID, tags[0]!) },
+      ScanIndexForward: false,
+      Limit: DRIVE_PAGE_SIZE,
+    }),
+  )
+
+  const objectIds = Array.from(new Set((Items ?? []).map((item) => String(item.objectId))))
+  if (objectIds.length === 0) return { items: [] }
+
+  const objects = (await batchGetObjects(objectIds)).filter(
+    (object) =>
+      !object.deletedAt &&
+      object.kind === 'task' &&
+      tags.every((tag) => ((object.tags ?? []) as string[]).includes(tag)),
+  )
+  if (objects.length === 0) return { items: [] }
+
+  const facets = await Promise.all(
+    objects.map(async (object) => {
+      const { Item } = await client.send(
+        new GetCommand({
+          TableName: table('TASK_FACET_TABLE'),
+          Key: { workspaceId: WORKSPACE_ID, objectId: String(object.objectId) },
+        }),
+      )
+      return { object, facet: Item }
+    }),
+  )
+
+  return {
+    items: facets
+      .filter(({ facet }) => !wantedStatus || String(facet?.status) === wantedStatus)
+      .map(({ object, facet }) => ({
+        objectId: String(object.objectId),
+        title: String(object.title),
+        snippet: object.snippet ? String(object.snippet) : undefined,
+        tags: (object.tags ?? []) as string[],
+        status: String(facet?.status ?? DEFAULT_TASK_STATUS),
+        dueAt: facet?.dueAt ? String(facet.dueAt) : undefined,
+        priority: facet?.priority !== undefined ? Number(facet.priority) : undefined,
+        currentRevisionId: String(object.currentRevisionId),
+        updatedAt: String(object.updatedAt),
+      }))
+      // Due first, undated last — the same order `byStatusDue` produces, so the
+      // two ways of asking do not disagree about what is urgent.
+      .sort((a, b) => (a.dueAt ?? '9999').localeCompare(b.dueAt ?? '9999'))
+      .slice(0, limit),
+  }
+}
+
 type GuideArgs = {
   scope: string
   title?: string | null
@@ -1284,6 +1754,19 @@ const getObject = async (event: ResolverEvent<GetArgs>) => {
   const object = await loadObject(event.arguments.objectId)
   const revision = await loadRevision(object.objectId, object.currentRevisionId)
   const tags = await loadTags(object.objectId)
+  // A task's state lives on its facet, and a caller that has just read the task
+  // in full should not have to make a second call to learn whether it is done.
+  const facet =
+    object.kind === 'task'
+      ? (
+          await client.send(
+            new GetCommand({
+              TableName: table('TASK_FACET_TABLE'),
+              Key: { workspaceId: WORKSPACE_ID, objectId: object.objectId },
+            }),
+          )
+        ).Item
+      : undefined
 
   return {
     objectId: object.objectId,
@@ -1296,6 +1779,9 @@ const getObject = async (event: ResolverEvent<GetArgs>) => {
     createdByActorId: object.createdByActorId,
     lastEditedByActorId: object.lastEditedByActorId,
     tags,
+    status: facet?.status as string | undefined,
+    dueAt: facet?.dueAt as string | undefined,
+    priority: facet?.priority as number | undefined,
   }
 }
 
@@ -2041,6 +2527,33 @@ export const handler = async (event: ResolverEvent<never>) => {
       return recordFinding(event as unknown as ResolverEvent<FindingArgs>)
     case 'listTags':
       return listTags(event as unknown as ResolverEvent<TagsArgs>)
+    case 'claimTask':
+      return transitionTask(event as unknown as ResolverEvent<TaskActionArgs>, {
+        status: 'next',
+        address: 'self',
+        requireClaimable: true,
+        line: (actor) => `Taken by ${actor}`,
+      })
+    case 'completeTask':
+      return transitionTask(event as unknown as ResolverEvent<TaskActionArgs>, {
+        status: 'done',
+        // Nobody holds a finished task. Leaving the address on would keep it in
+        // the holder's own queries forever.
+        address: 'release',
+        line: (actor) => `Finished by ${actor}`,
+      })
+    case 'blockTask':
+      return transitionTask(event as unknown as ResolverEvent<TaskActionArgs>, {
+        status: 'waiting',
+        // Handing it to whoever can unblock it — an agent escalating to a person
+        // is exactly this call.
+        address: 'argument',
+        line: (actor) => `Blocked, raised by ${actor}`,
+      })
+    case 'putFile':
+      return putFile(event as unknown as ResolverEvent<PutFileArgs>)
+    case 'listTasksByTag':
+      return listTasksByTag(event as unknown as ResolverEvent<TaggedTasksArgs>)
     case 'saveGuide':
       return saveGuide(event as unknown as ResolverEvent<GuideArgs>)
     case 'listRevisions':

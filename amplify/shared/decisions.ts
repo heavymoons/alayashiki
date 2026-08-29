@@ -5,7 +5,7 @@
  * testing: each one is a rule a review found broken at least once, and none of
  * them needs AWS to be exercised.
  */
-import { DURABLE_TYPES } from './constants'
+import { DEFAULT_TASK_STATUS, DURABLE_TYPES, TASK_STATUSES } from './constants'
 
 /**
  * Which agent a write is attributed to.
@@ -44,11 +44,14 @@ export const attributedActor = (
  * An omitted field means unchanged. Treating it as "reset to the default" sent
  * finished tasks back to `todo` when someone edited only the title.
  */
+export const isTaskStatus = (value: string): boolean =>
+  (TASK_STATUSES as readonly string[]).includes(value)
+
 export const mergedTaskFacet = (
   existing: { status?: unknown; dueAt?: unknown; priority?: unknown } | undefined,
   update: { status?: string | null; dueAt?: string | null; priority?: number | null },
 ): { status: string; dueAt?: string; priority?: number } => ({
-  status: update.status ?? (existing?.status as string | undefined) ?? 'todo',
+  status: update.status ?? (existing?.status as string | undefined) ?? DEFAULT_TASK_STATUS,
   dueAt: update.dueAt ?? (existing?.dueAt as string | undefined),
   priority: update.priority ?? (existing?.priority as number | undefined),
 })
@@ -101,4 +104,51 @@ export const validateFinding = (
     return { ok: false, reason: 'at least one anchor is required (repo:, url: or project:)' }
   }
   return { ok: true }
+}
+
+/**
+ * Who is holding a task, if anyone.
+ *
+ * Addressing is how that is said — `user:{memberId}` — rather than a state on
+ * the facet. A task addressed to nobody is unclaimed; addressed to two people
+ * it is shared, which is a thing that happens and which a single field could
+ * not have expressed.
+ */
+export const holdersOf = (tags: readonly string[]): string[] =>
+  tags.filter((tag) => tag.startsWith('user:')).map((tag) => tag.slice('user:'.length))
+
+/**
+ * Whether an agent should pick this up.
+ *
+ * Explicitly for agents, and not already held by someone else. Silence is not
+ * consent: a task that says nothing about who does it is a task a person wrote
+ * for themselves.
+ */
+export const claimableByAgent = (
+  tags: readonly string[],
+  memberId: string,
+): boolean => {
+  if (!tags.includes('context:agent')) return false
+  const holders = holdersOf(tags)
+  return holders.length === 0 || holders.includes(memberId)
+}
+
+/**
+ * The tags a task carries after it changes hands.
+ *
+ * Holding is said by addressing, so a transition that changes who holds a task
+ * must *replace* the address rather than add to it — otherwise finishing a
+ * task leaves it in its old holder's queries forever, and handing one on leaves
+ * two people believing it is theirs. `undefined` releases it.
+ *
+ * A transition that says nothing about holding (`rewrite` false) leaves every
+ * existing address alone: only the state moved.
+ */
+export const addressedTo = (
+  tags: readonly string[],
+  holder: string | undefined,
+  rewrite: boolean,
+): string[] => {
+  const kept = tags.filter((tag) => !(rewrite && tag.startsWith('user:')))
+  return holder && !kept.includes(`user:${holder}`) ? [...kept, `user:${holder}`] : kept
 }

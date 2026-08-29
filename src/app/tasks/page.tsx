@@ -16,11 +16,26 @@ type Task = {
   currentRevisionId: string
 }
 
-const STATUSES = ['todo', 'doing', 'done'] as const
+/**
+ * GTD's states, in the order a person moves through them.
+ *
+ * `byStatusDue` partitions on these, so each tab is one query over one
+ * partition — the screen and the index are the same shape.
+ */
+const STATUSES = ['inbox', 'next', 'waiting', 'scheduled', 'someday', 'done'] as const
+
+const EXPLANATION: Record<(typeof STATUSES)[number], string> = {
+  inbox: 'Captured, not yet decided about. Clarify these, do not work from them.',
+  next: 'Actionable now.',
+  waiting: 'Waiting on someone. Who, is in the tags.',
+  scheduled: 'Not until its date.',
+  someday: 'Not now, and not forgotten.',
+  done: 'Over.',
+}
 
 export default function Tasks() {
   const [session, setSession] = useState<Session>({ kind: 'loading' })
-  const [status, setStatus] = useState<(typeof STATUSES)[number]>('todo')
+  const [status, setStatus] = useState<(typeof STATUSES)[number]>('inbox')
   const [tasks, setTasks] = useState<Task[]>([])
   const [title, setTitle] = useState('')
   const [dueAt, setDueAt] = useState('')
@@ -58,7 +73,8 @@ export default function Tasks() {
       const { errors } = await client.mutations.createObject({
         kind: 'task',
         title,
-        status: 'todo',
+        // Capture first, decide later: everything lands in the inbox.
+        status: 'inbox',
         // An empty due date is left unset; the server sorts those under a
         // sentinel so they stay in the index rather than vanishing from it.
         dueAt: dueAt ? new Date(dueAt).toISOString() : undefined,
@@ -69,7 +85,7 @@ export default function Tasks() {
       }
       setTitle('')
       setDueAt('')
-      await show('todo')
+      await show('inbox')
     } finally {
       setBusy(false)
     }
@@ -142,6 +158,8 @@ export default function Tasks() {
         ))}
       </nav>
 
+      <p className="hint">{EXPLANATION[status]}</p>
+
       {error ? <p className="error">{error}</p> : null}
 
       <ul className="rows">
@@ -153,7 +171,7 @@ export default function Tasks() {
               {task.dueAt ? new Date(task.dueAt).toLocaleDateString() : 'no date'}
             </span>
             {STATUSES.filter((which) => which !== task.status).map((which) => (
-              <button key={which} type="button" onClick={() => moveTo(task, which)}>
+              <button key={which} type="button" className="link" onClick={() => moveTo(task, which)}>
                 → {which}
               </button>
             ))}

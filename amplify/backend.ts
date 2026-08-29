@@ -199,6 +199,8 @@ const objectTables = {
   FILE_FACET_TABLE: 'FileFacet',
   OBJECT_TAG_TABLE: 'ObjectTag',
   TAG_STAT_TABLE: 'TagStat',
+  // Light file drops record their bytes here without a separate round trip.
+  ARTIFACT_TABLE: 'Artifact',
 } as const
 
 for (const [variable, model] of Object.entries(objectTables)) {

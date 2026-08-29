@@ -10,6 +10,7 @@ import { members } from '../functions/members/resource'
 import { mcp } from '../functions/mcp/resource'
 import { objects } from '../functions/objects/resource'
 import { viewer } from '../functions/viewer/resource'
+import { TASK_STATUSES } from '../shared/constants'
 
 /**
  * A Cognito group nobody is ever placed in.
@@ -182,11 +183,10 @@ const schema = a
       .model({
         workspaceId: a.id().required(),
         objectId: a.id().required(),
-        status: a.enum(['todo', 'doing', 'done']),
+        status: a.enum([...TASK_STATUSES]),
         priority: a.integer(),
         dueAt: a.string(),
         completedAt: a.string(),
-        projectObjectId: a.string(),
         statusDuePk: a.string(),
         /** `{dueAt ?? "9999-12-31T00:00:00.000Z"}#{objectId}` — an undated task still belongs in the list. */
         statusDueSk: a.string(),
@@ -426,6 +426,14 @@ const schema = a
       updatedAt: a.string().required(),
     }),
 
+    /** A write that also moved a task, so the caller can see where it landed. */
+    TaskWriteResult: a.customType({
+      objectId: a.string().required(),
+      revisionId: a.string().required(),
+      updatedAt: a.string().required(),
+      status: a.string().required(),
+    }),
+
     /**
      * One line of the change feed: enough to decide whether to read further,
      * and nothing more.
@@ -595,6 +603,15 @@ const schema = a
       cursor: a.string(),
     }),
 
+    /** A file handed over, and the drop it landed in. */
+    FileDrop: a.customType({
+      objectId: a.string().required(),
+      revisionId: a.string().required(),
+      updatedAt: a.string().required(),
+      /** Pass this back to put the next file beside this one. */
+      bucket: a.string().required(),
+    }),
+
     /** A node in the tree, paired with the id that is its identity. */
     DirectoryEntry: a.customType({
       objectId: a.string().required(),
@@ -666,6 +683,13 @@ const schema = a
       createdByActorId: a.string(),
       lastEditedByActorId: a.string(),
       tags: a.string().array(),
+      /**
+       * Tasks only. Reading a task without its state told the caller everything
+       * except the one thing it needed to decide what to do next.
+       */
+      status: a.string(),
+      dueAt: a.string(),
+      priority: a.integer(),
     }),
 
     /** A freshly issued key. The plaintext appears here once and is never stored. */
@@ -1083,6 +1107,90 @@ const schema = a
       .query()
       .arguments({ limit: a.integer(), actorId: a.string() })
       .returns(a.ref('Orientation'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Hand over a small file without deciding where it goes.
+     *
+     * It lands in a dated directory under `tmp`, which exists so that passing
+     * something along costs no thought about placement. Files that belong
+     * somewhere go through `createNode` and the presigned upload.
+     */
+    putFile: a
+      .mutation()
+      .arguments({
+        name: a.string().required(),
+        contentBase64: a.string().required(),
+        tags: a.string().array(),
+        /** From a previous call, to keep a set of files together. */
+        bucket: a.string(),
+        declaredMimeType: a.string(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('FileDrop'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Tasks by tag: what is next *here* — in this context, on this project, or
+     * meant for an agent rather than a person.
+     */
+    /**
+     * Take a task.
+     *
+     * Taking, finishing and getting stuck are things that happen to a task, not
+     * revisions of it, so none of them ask the caller for the revision they last
+     * saw: the compare-and-swap is resolved server-side. A caller made to read
+     * first, hold an id and handle a conflict simply does not claim, and an
+     * unclaimed task is one two agents start at once.
+     *
+     * Refuses a task held by somebody else, and one not offered to agents at
+     * all. Both are answers, not conflicts.
+     */
+    claimTask: a
+      .mutation()
+      .arguments({ objectId: a.string().required(), note: a.string(), actorId: a.string(), agent: a.string() })
+      .returns(a.ref('TaskWriteResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** Finish a task, releasing whoever held it. */
+    completeTask: a
+      .mutation()
+      .arguments({ objectId: a.string().required(), note: a.string(), actorId: a.string(), agent: a.string() })
+      .returns(a.ref('TaskWriteResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Hand a task to whoever can unblock it, with the question that stopped it.
+     * An agent escalating to a person is this call.
+     */
+    blockTask: a
+      .mutation()
+      .arguments({
+        objectId: a.string().required(),
+        /** The member who can answer. Left out, the task simply waits. */
+        waitingOn: a.string(),
+        note: a.string(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('TaskWriteResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    listTasksByTag: a
+      .query()
+      .arguments({
+        tags: a.string().array().required(),
+        status: a.string(),
+        limit: a.integer(),
+        actorId: a.string(),
+      })
+      .returns(a.ref('TaskPage'))
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),
 

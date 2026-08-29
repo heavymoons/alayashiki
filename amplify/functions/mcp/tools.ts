@@ -1,6 +1,7 @@
 import { namespaceOf, similarTags, suggestTags } from '../../shared/vocabulary'
 import { STATUSES, TYPES } from '../../shared/vocabulary'
 import type { KnownTag } from '../../shared/vocabulary'
+import { TASK_STATUSES } from '../../shared/constants'
 import { callAppSync } from './appsync'
 
 export type ToolContext = { actorId: string; agent: string }
@@ -42,6 +43,31 @@ const completeUpload = `mutation Complete($artifactId: String!, $objectId: Strin
 const getDownloadUrl = `query Download($objectId: String!, $revisionId: String, $actorId: String) {
   getDownloadUrl(objectId: $objectId, revisionId: $revisionId, actorId: $actorId) {
     url expiresInSeconds size checksumSha256 declaredMimeType
+  }
+}`
+
+const putFile = `mutation Put($name: String!, $contentBase64: String!, $tags: [String],
+  $bucket: String, $declaredMimeType: String, $actorId: String, $agent: String) {
+  putFile(name: $name, contentBase64: $contentBase64, tags: $tags, bucket: $bucket,
+    declaredMimeType: $declaredMimeType, actorId: $actorId, agent: $agent) {
+    objectId revisionId updatedAt bucket
+  }
+}`
+
+const taskTransition = (field: string, extra = '') =>
+  `mutation Transition($objectId: String!, $note: String, ${extra ? '$waitingOn: String, ' : ''}$actorId: String, $agent: String) {
+  ${field}(objectId: $objectId, note: $note, ${extra ? 'waitingOn: $waitingOn, ' : ''}actorId: $actorId, agent: $agent) {
+    objectId revisionId updatedAt status
+  }
+}`
+
+const claimTask = taskTransition('claimTask')
+const completeTask = taskTransition('completeTask')
+const blockTask = taskTransition('blockTask', 'waitingOn')
+
+const listTasksByTag = `query TaggedTasks($tags: [String]!, $status: String, $limit: Int, $actorId: String) {
+  listTasksByTag(tags: $tags, status: $status, limit: $limit, actorId: $actorId) {
+    items { objectId title snippet tags status dueAt priority currentRevisionId updatedAt }
   }
 }`
 
@@ -129,7 +155,7 @@ const listObjects = `query List($kind: String!, $limit: Int, $cursor: String, $a
 const getObject = `query Get($objectId: String!, $actorId: String) {
   readObject(objectId: $objectId, actorId: $actorId) {
     objectId kind title content currentRevisionId createdAt updatedAt
-    createdByActorId lastEditedByActorId tags
+    createdByActorId lastEditedByActorId tags status dueAt priority
   }
 }`
 
@@ -235,6 +261,109 @@ export const tools: Tool[] = [
         dropped: suggestion.dropped,
       }
     },
+  },
+  {
+    name: 'put_file',
+    description:
+      'Hand a small file to whoever else is working here, without deciding where it goes. It lands ' +
+      'in a dated directory under tmp/ and comes back with that directory, which you can pass as ' +
+      'bucket to keep a set of files together. Use it for what is being passed along — a ' +
+      'screenshot, an export, something too small for a repository. Files that belong somewhere in ' +
+      'the structure go through create_node instead, and anything over a megabyte through ' +
+      'initiate_upload. What you write yourself — research, plans, progress — is a note, not a file: ' +
+      'a file is not searched, and does not appear in the feed with its contents.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'The display name, extension included.' },
+        contentBase64: { type: 'string', description: 'The bytes, base64-encoded. Up to 1MB.' },
+        tags: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'How this will be found again — agents read by tag, not by walking the tree.',
+        },
+        bucket: { type: 'string', description: 'From a previous put_file, to group a set together.' },
+        declaredMimeType: { type: 'string', description: 'Recorded as claimed; it decides nothing.' },
+      },
+      required: ['name', 'contentBase64'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(putFile, { ...args, ...ctx }),
+  },
+  {
+    name: 'claim_task',
+    description:
+      'Take a task, in one call. It moves to next and is addressed to you, so nobody else starts ' +
+      'the same work — claim before you begin, not after. Refused if somebody else already holds ' +
+      'it, or if it was never offered to agents (context:agent); silence is not an invitation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        objectId: { type: 'string' },
+        note: { type: 'string', description: 'What you intend to do, if it is not obvious.' },
+      },
+      required: ['objectId'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(claimTask, { ...args, ...ctx }),
+  },
+  {
+    name: 'complete_task',
+    description:
+      'Finish a task, in one call. It moves to done and stops being held by anyone. Say in the ' +
+      'note what actually came of it, so the next reader need not reconstruct it. If you cannot ' +
+      'tell whether it is finished, it did not say what finished meant — block_task instead and ' +
+      'ask.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        objectId: { type: 'string' },
+        note: { type: 'string', description: 'What came of it, in a sentence or two.' },
+      },
+      required: ['objectId'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(completeTask, { ...args, ...ctx }),
+  },
+  {
+    name: 'block_task',
+    description:
+      'Stop, and hand the task to whoever can unblock it. It moves to waiting and is addressed to ' +
+      'them. This is how you escalate: ask the question here rather than guessing, and rather than ' +
+      'leaving the task looking as though it is still moving. Without waitingOn it simply waits.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        objectId: { type: 'string' },
+        waitingOn: { type: 'string', description: 'The memberId who can answer.' },
+        note: { type: 'string', description: 'The question, stated so it can be answered.' },
+      },
+      required: ['objectId'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(blockTask, { ...args, ...ctx }),
+  },
+  {
+    name: 'list_tasks',
+    description:
+      'Tasks carrying every tag you name — what is next *here*: in a context, on a project, or ' +
+      'meant for an agent rather than a person. Due first, undated last. Narrow by status when you ' +
+      'know which you want.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tags: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Every one must be present. E.g. ["context:agent", "project:alayashiki"].',
+        },
+        status: { type: 'string', description: 'One status, when you want only that one.' },
+        limit: { type: 'integer' },
+      },
+      required: ['tags'],
+    },
+    readOnly: true,
+    handler: async (args, ctx) => callAppSync(listTasksByTag, { ...args, actorId: ctx.actorId }),
   },
   {
     name: 'list_directory',
@@ -539,7 +668,11 @@ export const tools: Tool[] = [
   },
   {
     name: 'create_object',
-    description: `Create a note or a task. ${STORAGE_RULES}`,
+    description:
+      'Create a note or a task. Writing a task, open the body with what would make it finished, ' +
+      'concretely enough that someone else could tell — a task whose completion only its author ' +
+      'can judge is one only its author can do. Tag it context:agent to offer it to agents; ' +
+      `without that it reads as someone's own. ${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -547,7 +680,13 @@ export const tools: Tool[] = [
         title: { type: 'string' },
         content: { type: 'string', description: 'Body text. Up to 64KB of UTF-8.' },
         tags: { type: 'array', items: { type: 'string' } },
-        status: { type: 'string', enum: ['todo', 'doing', 'done'], description: 'Tasks only.' },
+        status: {
+          type: 'string',
+          enum: [...TASK_STATUSES],
+          description:
+            'Tasks only. Defaults to inbox — captured, not yet decided on. Use next only for what ' +
+            'is actionable now.',
+        },
         dueAt: { type: 'string', description: 'Tasks only. ISO 8601.' },
       },
       required: ['kind', 'title'],
@@ -569,7 +708,7 @@ export const tools: Tool[] = [
         title: { type: 'string' },
         content: { type: 'string' },
         tags: { type: 'array', items: { type: 'string' } },
-        status: { type: 'string', enum: ['todo', 'doing', 'done'] },
+        status: { type: 'string', enum: [...TASK_STATUSES] },
         dueAt: { type: 'string' },
       },
       required: ['objectId', 'expectedRevisionId'],

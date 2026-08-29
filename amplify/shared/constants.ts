@@ -20,6 +20,18 @@ export const ROOT_OBJECT_ID = 'root'
  */
 export const WORKSPACE_GUIDE_OBJECT_ID = 'guide-workspace'
 
+/**
+ * Where light file sharing lands.
+ *
+ * A reserved directory, so handing a file to another agent needs no decision
+ * about placement. The structured tree is for what a person has decided
+ * belongs somewhere; this is for what is being passed along.
+ */
+export const TEMP_DIRECTORY_OBJECT_ID = 'tmp'
+
+/** How large a file may be when its bytes travel inline rather than through a presigned PUT. */
+export const MAX_INLINE_FILE_BYTES = 1024 * 1024
+
 /** A member's own guide: how they work, not what others must do. */
 export const personalGuideObjectId = (memberId: string): string => `guide-${memberId}`
 
@@ -80,8 +92,34 @@ export const MAX_DRIVE_PAGES = 10
 export const OBJECT_KINDS = ['note', 'task', 'file', 'directory'] as const
 export type ObjectKind = (typeof OBJECT_KINDS)[number]
 
-export const TASK_STATUSES = ['todo', 'doing', 'done'] as const
+/**
+ * What a task is waiting on, in GTD's terms.
+ *
+ * `byStatusDue` partitions on this, so each value is a list someone actually
+ * opens: what has not been thought about yet, what can be done now, what is
+ * waiting on somebody, what is not due yet, what is not now, and what is over.
+ *
+ * There is no `doing`. Who holds a task is said by addressing it to them —
+ * `user:{memberId}` — which the tag mechanism already indexes; a state for it
+ * would say the same thing twice, and the two would disagree.
+ */
+export const TASK_STATUSES = [
+  /** Captured, not yet decided about. Where an agent puts what a person must judge. */
+  'inbox',
+  /** Actionable now. */
+  'next',
+  /** Waiting on someone's answer. Who, is the `user:` tag. */
+  'waiting',
+  /** Not until its date. Carries `dueAt`. */
+  'scheduled',
+  /** Not now, and not forgotten. Kept out of the ordinary lists. */
+  'someday',
+  'done',
+] as const
 export type TaskStatus = (typeof TASK_STATUSES)[number]
+
+/** What a task is when nobody has said. Capture first, decide later. */
+export const DEFAULT_TASK_STATUS: TaskStatus = 'inbox'
 
 export const MEMBER_ROLES = ['admin', 'member'] as const
 export type MemberRole = (typeof MEMBER_ROLES)[number]

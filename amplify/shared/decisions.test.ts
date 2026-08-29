@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  addressedTo,
   attributedActor,
   attributedAgent,
   findingsToSupersede,
@@ -43,11 +44,12 @@ describe('mergedTaskFacet', () => {
   })
 
   it('applies what it did', () => {
-    expect(mergedTaskFacet(done, { status: 'todo' }).status).toBe('todo')
+    expect(mergedTaskFacet(done, { status: 'next' }).status).toBe('next')
   })
 
   it('defaults only when there is nothing to keep', () => {
-    expect(mergedTaskFacet(undefined, {}).status).toBe('todo')
+    // Capture first, decide later: an unstated status is an inbox item.
+    expect(mergedTaskFacet(undefined, {}).status).toBe('inbox')
     expect(mergedTaskFacet(undefined, {}).dueAt).toBeUndefined()
   })
 })
@@ -124,5 +126,56 @@ describe('rate limiting', () => {
     // What a caller is told to wait: the rest of this window, not a guess.
     expect(secondsUntilNextWindow(late)).toBe(1)
     expect(secondsUntilNextWindow(early)).toBe(59)
+  })
+})
+
+describe('task states and holding', () => {
+  it('accepts the GTD vocabulary and nothing else', async () => {
+    const { isTaskStatus } = await import('./decisions')
+    for (const status of ['inbox', 'next', 'waiting', 'scheduled', 'someday', 'done']) {
+      expect(isTaskStatus(status)).toBe(true)
+    }
+    // The values that were there before any of this was decided.
+    expect(isTaskStatus('todo')).toBe(false)
+    expect(isTaskStatus('doing')).toBe(false)
+  })
+
+  it('captures into the inbox when nobody has said what it is', async () => {
+    const { mergedTaskFacet } = await import('./decisions')
+    expect(mergedTaskFacet(undefined, {}).status).toBe('inbox')
+  })
+
+  it('reads who holds a task from the addressing tags', async () => {
+    const { holdersOf } = await import('./decisions')
+    // Two holders is a real state; a single field could not have said it.
+    expect(holdersOf(['user:a', 'user:b', 'userId:c', 'project:x'])).toEqual(['a', 'b'])
+    expect(holdersOf(['project:x'])).toEqual([])
+  })
+
+  it('lets an agent take only what was offered to agents and is unheld', async () => {
+    const { claimableByAgent } = await import('./decisions')
+    expect(claimableByAgent(['context:agent'], 'me')).toBe(true)
+    expect(claimableByAgent(['context:agent', 'user:me'], 'me')).toBe(true)
+    expect(claimableByAgent(['context:agent', 'user:someone-else'], 'me')).toBe(false)
+    // Silence is not consent: an untagged task is one a person wrote for themselves.
+    expect(claimableByAgent(['project:x'], 'me')).toBe(false)
+  })
+})
+
+describe('addressedTo', () => {
+  it('replaces the holder rather than adding a second one', () => {
+    expect(addressedTo(['project:x', 'user:alice'], 'bob', true)).toEqual(['project:x', 'user:bob'])
+  })
+
+  it('releases the task when nobody is named', () => {
+    expect(addressedTo(['project:x', 'user:alice'], undefined, true)).toEqual(['project:x'])
+  })
+
+  it('leaves the holder alone when the transition is not about holding', () => {
+    expect(addressedTo(['user:alice'], undefined, false)).toEqual(['user:alice'])
+  })
+
+  it('does not duplicate an address the task already carries', () => {
+    expect(addressedTo(['user:bob'], 'bob', true)).toEqual(['user:bob'])
   })
 })

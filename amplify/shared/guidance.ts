@@ -21,6 +21,7 @@ const OPERATING: Section = {
     'Finishing a meaningful step: call record_progress with a summary another agent could act on. Not every turn, and not a transcript.',
     'Long stretches of work: call get_updates again as you go, passing back the cursor it returned. Others write while you do.',
     'Unsure what to tag something: call suggest_tags with the raw material — a git remote, the URLs you are working from — rather than inventing a name. For the vocabulary already in use, call orient.',
+    'Handing a file to whoever works here next: put_file, which needs no decision about where it goes. What you wrote yourself is a note, not a file — a file is not searched and its contents do not appear in the feed.',
   ],
 }
 
@@ -31,6 +32,19 @@ const PLACEMENT: Section = {
     '"What is true now?" is state: put it in one living document per subject with record_finding, and record a new version when it changes rather than adding a second document beside it. The revision history keeps every earlier version, so consolidating loses nothing.',
     'Open a finding with a paragraph that stands on its own. That paragraph is what find_context shows, and it is what another agent decides on before spending a read on the whole thing.',
     'When a finding grows past what someone would read in one sitting, split it by a narrower anchor — a specific url: or a narrower project: — rather than letting it sprawl.',
+  ],
+}
+
+const TASKS: Section = {
+  heading: 'Tasks, and how they are taken',
+  lines: [
+    'A task is in one of six states: inbox (captured, nobody has decided what it is), next (actionable now), waiting (on someone\'s answer), scheduled (not until its date), someday (not now, not forgotten), done.',
+    'What is yours to do is tagged context:agent. A task that says nothing about who does it is one a person wrote for themselves — silence is not an invitation.',
+    'Take a task with claim_task before you start, not after: it addresses the task to you so nobody else begins the same work. It refuses a task somebody else holds, and one never offered to agents.',
+    'Finish with complete_task, saying in the note what actually came of it. Blocked on a decision, a permission or something only a person can see: block_task, addressed to whoever must answer, with the question in the note. That is the record; a question asked in a conversation is not one.',
+    'If you cannot tell whether a task is finished, it did not say what finished meant — block_task and ask, rather than guessing.',
+    'Writing a task, open the body with what would make it finished, concretely enough that someone else could tell. A task whose completion only its author can judge is one only its author can do.',
+    'When you find work nobody has written down, put it in inbox rather than doing it silently or dropping it.',
   ],
 }
 
@@ -48,7 +62,7 @@ const RULES: Section = {
 const PREAMBLE =
   'Alayashiki is a shared workspace: notes, tasks and their history, stored in the owner\'s own AWS account. It is also how several agents working on the same projects stay aware of each other.'
 
-const SECTIONS = [OPERATING, PLACEMENT, RULES]
+const SECTIONS = [OPERATING, PLACEMENT, TASKS, RULES]
 
 /** The server's `instructions`, which an agent receives whether or not it asks. */
 export const instructionsText = (): string =>
