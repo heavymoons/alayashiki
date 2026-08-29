@@ -307,6 +307,7 @@ export default function Home() {
           <Link href="/tasks">{t('nav.tasks')}</Link>
           <Link href="/files">{t('nav.files')}</Link>
           <Link href="/search">{t('nav.search')}</Link>
+          <Link href="/guides">Guides</Link>
           <Link href="/account/keys">{t('nav.keys')}</Link>
           {status.viewer?.role === 'admin' ? <Link href="/admin/members">{t('nav.members')}</Link> : null}
         </nav>

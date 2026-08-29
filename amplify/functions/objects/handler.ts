@@ -880,6 +880,94 @@ const listTasks = async (event: ResolverEvent<TasksArgs>) => {
   }
 }
 
+type GuideArgs = {
+  scope: string
+  title?: string | null
+  content: string
+  actorId?: string | null
+  agent?: string | null
+}
+
+/**
+ * Writes one of the two guides, creating it the first time.
+ *
+ * A guide is the living-document case in its purest form: one per subject,
+ * replaced rather than appended to, and read by every session. The
+ * compare-and-swap is resolved here for the same reason `record_progress`
+ * resolves it — the alternative is a person losing an edit to a race with an
+ * agent, which is not a trade a conventions document should make.
+ */
+const saveGuide = async (event: ResolverEvent<GuideArgs>) => {
+  const member = await requireMember(event)
+  const { scope, content } = event.arguments
+  if (scope !== 'workspace' && scope !== 'personal') {
+    throw new Error('scope must be workspace or personal')
+  }
+
+  const objectId =
+    scope === 'workspace' ? WORKSPACE_GUIDE_OBJECT_ID : personalGuideObjectId(member.memberId)
+  const title =
+    event.arguments.title ??
+    (scope === 'workspace' ? 'Workspace guide' : `Guide: ${member.memberId}`)
+
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const { Item } = await client.send(
+      new GetCommand({
+        TableName: table('OBJECT_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+        ConsistentRead: true,
+      }),
+    )
+
+    if (!Item) {
+      try {
+        return await createObject(
+          {
+            ...event,
+            arguments: {
+              kind: 'note',
+              title,
+              content,
+              // A guide is findable as itself, and as a guide.
+              tags: [`type:runbook`, `guide:${scope}`],
+              actorId: event.arguments.actorId,
+              agent: event.arguments.agent,
+            },
+          } as unknown as ResolverEvent<CreateArgs>,
+          objectId,
+        )
+      } catch (error) {
+        if (!isConflict(error)) throw error
+        continue
+      }
+    }
+
+    const before = await loadTags(objectId)
+    try {
+      return await writeRevision({
+        objectId,
+        expectedRevisionId: String(Item.currentRevisionId),
+        kind: 'note',
+        title,
+        content,
+        actorId: member.memberId,
+        agent: agentOf(event),
+        beforeTags: before,
+        afterTags: mergeMachineTags(
+          before.filter((tag) => !tag.startsWith('userId:')),
+          member.memberId,
+        ),
+        now: new Date().toISOString(),
+      })
+    } catch (error) {
+      if (isConflict(error) && attempt < 3) continue
+      throw error
+    }
+  }
+
+  throw new Error('the guide is being written to faster than this can retry')
+}
+
 type HistoryArgs = { objectId: string; limit?: number | null; actorId?: string | null }
 
 /**
@@ -1953,6 +2041,8 @@ export const handler = async (event: ResolverEvent<never>) => {
       return recordFinding(event as unknown as ResolverEvent<FindingArgs>)
     case 'listTags':
       return listTags(event as unknown as ResolverEvent<TagsArgs>)
+    case 'saveGuide':
+      return saveGuide(event as unknown as ResolverEvent<GuideArgs>)
     case 'listRevisions':
       return listRevisions(event as unknown as ResolverEvent<HistoryArgs>)
     case 'orient':

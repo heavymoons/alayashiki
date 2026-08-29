@@ -1054,6 +1054,24 @@ const schema = a
      * An object's history. Immutable history is what stands in place of access
      * control, and it is only a property of the product if it can be seen.
      */
+    /**
+     * Write a guide. Agents use the ordinary write path with the id `orient`
+     * returns; this exists because a person editing conventions in the web UI
+     * should not have to know whether the document exists yet.
+     */
+    saveGuide: a
+      .mutation()
+      .arguments({
+        scope: a.string().required(),
+        title: a.string(),
+        content: a.string().required(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('WriteResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
     listRevisions: a
       .query()
       .arguments({ objectId: a.string().required(), limit: a.integer(), actorId: a.string() })
