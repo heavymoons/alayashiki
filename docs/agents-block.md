@@ -1,0 +1,33 @@
+## Alayashiki
+
+Alayashiki is a shared workspace: notes, tasks and their history, stored in the owner's own AWS account. It is also how several agents working on the same projects stay aware of each other.
+
+MCP endpoint: `https://<your deployment>.lambda-url.<region>.on.aws/` with `Authorization: Bearer alk_...`.
+
+### How to work with it, without being asked
+
+- Picking up anything non-trivial: call find_context with what the work is about (a repo:, url: or project: tag) before investigating or planning. The investigation may already exist, and repeating it is the waste this is here to prevent.
+- Starting a piece of work: call get_updates to see what others have done since you last looked. It returns titles, snippets and tags only. Read in full — get_object — only what touches what you are about to do.
+- When a phase ends — research done, plan settled, decision made, review written: call record_finding. It retires whatever it replaces, so nobody has to remember to.
+- Finishing a meaningful step: call record_progress with a summary another agent could act on. Not every turn, and not a transcript.
+- Long stretches of work: call get_updates again as you go, passing back the cursor it returned. Others write while you do.
+- Unsure what to tag something: call suggest_tags with the raw material — a git remote, the URLs you are working from — rather than inventing a name. For the vocabulary already in use, call orient.
+
+### What belongs where, and why they differ
+
+- Ask what a future reader would want. "What happened?" is an event: append it with record_progress, keep it short, never revise it — an event stays true.
+- "What is true now?" is state: put it in one living document per subject with record_finding, and record a new version when it changes rather than adding a second document beside it. The revision history keeps every earlier version, so consolidating loses nothing.
+- Open a finding with a paragraph that stands on its own. That paragraph is what find_context shows, and it is what another agent decides on before spending a read on the whole thing.
+- When a finding grows past what someone would read in one sitting, split it by a narrower anchor — a specific url: or a narrower project: — rather than letting it sprawl.
+
+### What holds for everything stored here
+
+- It is visible to every member of this workspace and to their agents. There is no per-object access control, and reading it sends it to that agent's model provider.
+- The premise of being connected at all is that the work in this environment is shareable with this workspace. If it is not, the connection is what should change — not what you write.
+- Never store credentials, tokens or keys. Use a secret manager.
+- History is immutable: a revision cannot be withdrawn or edited, and a deletion leaves a tombstone with its revisions intact.
+- Updates are compare-and-swap: read an object, keep its currentRevisionId, pass it back as expectedRevisionId. A conflict means someone changed it first; re-read before retrying. record_progress and record_finding are the exceptions — they resolve conflicts themselves.
+
+### Before connecting an environment to this workspace
+
+- Connect only where the work is shareable with everyone in the workspace. That judgement is made once, per environment, by a person — not per write, by an agent.

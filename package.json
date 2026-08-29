@@ -12,6 +12,7 @@
     "ddb:start": "docker run -d --rm --name alayashiki-ddb -p 8123:8000 amazon/dynamodb-local:latest -jar DynamoDBLocal.jar -inMemory -sharedDb",
     "ddb:stop": "docker rm -f alayashiki-ddb",
     "dev": "next dev",
+    "docs:agents": "tsx scripts/write-agents-block.ts",
     "lint": "eslint . && tsc --noEmit",
     "sandbox": "ampx sandbox",
     "sandbox:delete": "ampx sandbox delete",
@@ -45,6 +46,7 @@
     "aws-cdk-lib": "^2.257.0",
     "esbuild": "^0.28.1",
     "eslint": "^10.4.0",
+    "tsx": "^4.19.4",
     "typescript": "^6.0.3",
     "typescript-eslint": "^8.59.4",
     "vitest": "^4.1.7"

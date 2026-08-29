@@ -41,7 +41,8 @@ src/app/         Web UI（static export）。ブラウザが持つのは Cognito
 
 ## 開発
 
-自分の AWS アカウントで動かす手順は [SETUP.ja.md](SETUP.ja.md)、Alayashiki 自体を開発する手順は
+自分の AWS アカウントで動かす手順は [SETUP.ja.md](SETUP.ja.md)、エージェントを接続する手順は
+[docs/connecting-agents.ja.md](docs/connecting-agents.ja.md)、Alayashiki 自体を開発する手順は
 [DEVELOPMENT.ja.md](DEVELOPMENT.ja.md) にあります。
 
 ```sh

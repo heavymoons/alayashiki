@@ -41,7 +41,8 @@ src/app/         the web UI, a static export — the browser holds a Cognito tok
 
 ## Development
 
-Running it in your own AWS account is [SETUP.md](SETUP.md); working on Alayashiki itself is
+Running it in your own AWS account is [SETUP.md](SETUP.md); pointing an agent at it is
+[docs/connecting-agents.md](docs/connecting-agents.md); working on Alayashiki itself is
 [DEVELOPMENT.md](DEVELOPMENT.md).
 
 ```sh
