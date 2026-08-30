@@ -64,11 +64,18 @@ Resolution: remove `defineAuth` from your backend, deploy, then add it back.
 デプロイが失敗し、提示される唯一の前進手段が**全アカウントの削除**です。**最初のデプロイより前に設定するか、
 さもなければ設定しないか**のどちらかです。
 
-**まず relying party を決めます。** スキームもパスも無いドメインです。同じ名前の下で複数のホストから公開
-する可能性があるなら（いまは `alayashiki.example.com`、あとで `example.com` も、など）**apex の
-`example.com` を使ってください**。relying party は公開ホスト自身か**その registrable suffix** でよく、
-逆はできないので、**apex なら両方を覆えますが、サブドメインは自分しか覆えません。** 後から広げるのも、
-他と同じ片道の変更です。
+**まず relying party を決めます。** スキームもパスも無いドメインです。
+
+**公開するホスト名をそのまま使ってください** — `alayashiki.example.com`。例外は、**その deployment 自身**が
+同じ名前の下で複数のホストから公開される場合で、そのときは registrable parent の `example.com` を使います。
+relying party は公開ホスト自身か**その registrable suffix** でよく逆はできないので、parent なら両方を
+覆えますが、ホスト名は自分しか覆えません。後から広げるのも、他と同じ片道の変更です。
+
+**「alayashiki を同じ親ドメインの下で複数動かすから parent にする」は誤りです。** 2つの deployment が
+relying party を共有すると、**ブラウザが片方のパスキーをもう片方でも提示します**。user pool が違うので
+必ず失敗しますが、**提示されてから拒否される**のは、そもそも提示されないより悪い壊れ方です。
+親が異なる deployment 同士（`alayashiki.you.example` と `alayashiki.yourcompany.example`）は衝突しないので、
+この問題は起きません。
 
 そのうえで、この順序で行います。
 

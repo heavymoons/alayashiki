@@ -149,10 +149,11 @@ export default function Settings() {
             This site is served from <strong>{servedFrom}</strong>, but passkeys are bound to{' '}
             <strong>{identity?.relyingPartyId}</strong>. <strong>They will not work here.</strong>{' '}
             Set <code>ALAYASHIKI_WEBAUTHN_RP_ID</code> in the Amplify app&apos;s environment
-            variables — to <code>{servedFrom}</code>, or to a registrable parent of it such as{' '}
-            <code>{servedFrom.split('.').slice(-2).join('.')}</code> if this site may later be served
-            from more than one host under that name. A relying party may be the host or a suffix of
-            it, but never the other way round, so the parent is the wider choice.{' '}
+            variables to <code>{servedFrom}</code> — or to a registrable parent of it, such as{' '}
+            <code>{servedFrom.split('.').slice(-2).join('.')}</code>, only if <em>this</em>{' '}
+            deployment will be served from more than one host under that name. Not because you run
+            other alayashiki under it: sharing a relying party makes the browser offer each
+            deployment&apos;s passkeys at the other, where they cannot work.{' '}
             <strong>
               This cannot be changed after the deployment exists: Cognito refuses the user pool
               update, and recreating the pool deletes every account.

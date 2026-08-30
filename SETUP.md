@@ -67,11 +67,20 @@ That is the observed result of changing `ALAYASHIKI_WEBAUTHN_RP_ID` on a deploym
 exists — the deploy fails, and the only way forward deletes every account. **Set it before the first
 deploy or not at all.**
 
-**Decide the relying party first.** It is a domain, with no scheme and no path. If the site might
-ever be served from more than one host under the same name — `alayashiki.example.com` now,
-`example.com` later — use **the apex**, `example.com`: a relying party may be the served host or a
-registrable suffix of it, never the other way round, so the apex covers both while a subdomain covers
-only itself. Widening it later is the same one-way change as any other.
+**Decide the relying party first.** It is a domain, with no scheme and no path.
+
+**Use the host the site is served from** — `alayashiki.example.com` — unless *this* deployment will
+be served from more than one host under the same name. Then use the registrable parent,
+`example.com`: a relying party may be the served host or a registrable suffix of it, never the other
+way round, so the parent covers both while the host covers only itself. Widening it later is the
+same one-way change as any other.
+
+**Do not reach for the parent just because you run more than one alayashiki under it.** Two
+deployments sharing a relying party means the browser offers each one's passkeys at the other, where
+they cannot work — they belong to a different user pool. Credentials that are offered and then
+refused are a worse failure than credentials that are not offered. Deployments under *different*
+parents — `alayashiki.you.example` and `alayashiki.yourcompany.example` — never collide, and this
+does not arise.
 
 Then, in this order:
 
