@@ -772,6 +772,8 @@ const schema = a
      */
     WorkspaceIdentity: a.customType({
       workspaceRef: a.string().required(),
+      /** The domain passkeys are bound to. Deployment config, not workspace state. */
+      relyingPartyId: a.string(),
       label: a.string(),
       purpose: a.string(),
       projectScope: a.string().array().required(),

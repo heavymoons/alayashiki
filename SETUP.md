@@ -51,6 +51,13 @@ mostly produce one predictable substitution of a short word, written down somewh
 works its own out from the Amplify build — `main.<appId>.amplifyapp.com` for a branch called `main`.
 A local sandbox has no such domain and uses `localhost`, which is what a sandbox wants.
 
+A custom domain is **not** picked up automatically, on purpose. It is attached after the first
+deploy, attaching it does not rebuild the backend, and more than one can be attached to a branch —
+so there is no moment at which following it would be right. Worse, if it did follow, **attaching a
+domain would silently invalidate every passkey registered until then**, with nobody having asked for
+that. `/admin/settings` shows which domain passkeys bind to, and says so plainly when the site is
+being served from a different one.
+
 **If you are going to serve this from a custom domain, set it before anybody registers a passkey.**
 Add `ALAYASHIKI_WEBAUTHN_RP_ID` to the Amplify app's environment variables, with the domain the site
 will actually be served from, and deploy. **Changing it later invalidates every passkey already

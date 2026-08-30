@@ -218,6 +218,9 @@ for (const [variable, model] of Object.entries(objectTables)) {
 
 // The workspace's own identity: its row, and the membership that says who may
 // change it.
+// So the settings page can say which domain passkeys bind to, and notice when
+// it is not the one the site is served from.
+backend.workspace.addEnvironment('WEBAUTHN_RP_ID', relyingPartyId(process.env))
 backend.workspace.addEnvironment('WORKSPACE_TABLE', tables['Workspace']!.tableName)
 backend.workspace.addEnvironment('MEMBER_TABLE', tables['Member']!.tableName)
 tables['Workspace']!.grantReadWriteData(backend.workspace.resources.lambda)

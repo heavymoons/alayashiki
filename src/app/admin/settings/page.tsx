@@ -10,6 +10,7 @@ import type { Session } from '@/lib/session'
 
 type Identity = {
   workspaceRef: string
+  relyingPartyId?: string | null
   label?: string | null
   purpose?: string | null
   projectScope: string[]
@@ -92,6 +93,16 @@ export default function Settings() {
   const viewer = session.viewer
   const isAdmin = viewer.role === 'admin'
   const undescribed = !identity?.describedAt
+  // A passkey is bound to a relying party, and the relying party must be a
+  // registrable suffix of the host the page is served from. When it is not,
+  // registration simply fails, at sign-in, with nothing saying why — so say it
+  // here, where it can still be fixed before anybody has a passkey to lose.
+  const servedFrom = typeof window === 'undefined' ? '' : window.location.hostname
+  const passkeyDomainWrong =
+    Boolean(identity?.relyingPartyId) &&
+    servedFrom !== '' &&
+    servedFrom !== identity!.relyingPartyId &&
+    !servedFrom.endsWith(`.${identity!.relyingPartyId}`)
 
   return (
     <main className="page">
@@ -127,6 +138,21 @@ export default function Settings() {
           The ref never changes and is what cursors and cross-workspace references are stamped with.
           The label is only for people, and may change.
         </p>
+        <dl className="rows">
+          <div>
+            <dt>Passkeys bind to</dt>
+            <dd className="hint">{identity?.relyingPartyId ?? '—'}</dd>
+          </div>
+        </dl>
+        {passkeyDomainWrong ? (
+          <p role="alert">
+            This site is served from <strong>{servedFrom}</strong>, but passkeys are bound to{' '}
+            <strong>{identity?.relyingPartyId}</strong>. <strong>They will not work here.</strong> Set{' '}
+            <code>ALAYASHIKI_WEBAUTHN_RP_ID</code> to <code>{servedFrom}</code> in the Amplify app&apos;s
+            environment variables and redeploy. Do it before anybody registers a passkey — changing it
+            afterwards invalidates every one already made.
+          </p>
+        ) : null}
       </section>
 
       {isAdmin ? (

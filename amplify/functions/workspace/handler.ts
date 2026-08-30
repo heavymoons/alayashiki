@@ -50,6 +50,9 @@ const requireMember = async (event: ResolverEvent<unknown>) => {
 
 const identityOf = (item: Record<string, unknown> | undefined, workspaceRef: string) => ({
   workspaceRef,
+  // Reported so a person can see the mismatch that would otherwise show up as
+  // passkeys simply not working, at sign-in, with nothing saying why.
+  relyingPartyId: process.env.WEBAUTHN_RP_ID ?? 'localhost',
   label: (item?.label as string | undefined) ?? undefined,
   purpose: (item?.purpose as string | undefined) ?? undefined,
   // Always an array. An empty one means "all work", and is told apart from

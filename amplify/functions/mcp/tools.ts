@@ -141,7 +141,7 @@ const recordFinding = `mutation Finding($anchors: [String]!, $type: String!, $ti
 
 export const identityQuery = `query Identity($actorId: String) {
   readWorkspaceIdentity(actorId: $actorId) {
-    workspaceRef label purpose projectScope describedBy describedAt
+    workspaceRef relyingPartyId label purpose projectScope describedBy describedAt
   }
 }`
 
