@@ -16,6 +16,32 @@ not made per write by an agent — a store whose safety depends on an agent
 correctly redacting each thing it writes is a store that leaks the first time it
 is wrong.
 
+## More than one alayashiki
+
+An agent can be connected to several at once, and the ordinary arrangement is a nest: a personal one
+everywhere, an organization's on that organization's work, a project's on one project.
+
+**This is not about secrecy.** Anything an agent may see, it may write anywhere it is connected. What
+differs is the grain: a narrow workspace holds specialist knowledge — this repository, this team's
+way of doing it — and a wide one holds what transfers. Keeping them apart means an agent working on
+one project does not wade through general advice, and a general lesson is not duplicated across
+twenty project workspaces.
+
+Two questions come out of one piece of work and point opposite ways:
+
+- **The record of the work** goes to the narrowest connected workspace that covers it.
+- **What you learned that holds more widely** goes to the workspace whose readers it holds for —
+  *generalised*, not summarised. A summary is a shorter version of the same thing; what belongs in a
+  wider workspace is the part that is true beyond this one. Most work produces none.
+
+Each deployment declares who reads it and what it covers, and says so at connection time, so an
+agent can work this out without being told. Describe each one at `/admin/settings` — an undescribed
+workspace says it is undescribed rather than guessing.
+
+The deployments never talk to each other. Your agent holds several clients; that is the whole
+mechanism. Because of that, **a cursor from one is refused by another** rather than being accepted as
+a position and silently skipping history.
+
 ## Point a client at it
 
 The endpoint is the Function URL from your deployment, and the credential is a

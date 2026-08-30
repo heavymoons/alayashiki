@@ -52,6 +52,32 @@ session to register one, so the order is: register with a password, add a passke
 Registering creates, in one transaction, the workspace, your `Member` row as `admin`, and the root
 directory — its `Object`, its first `ObjectRevision` and its `FileFacet`.
 
+## Say what this workspace is for
+
+Go to **`/admin/settings`** and describe it. Until you do, agents connecting are told the workspace
+has not been described and to treat it as the only one they are on — which is right for exactly as
+long as it is the only one.
+
+Three things, saved together:
+
+- **Label** — a name for people. It appears as `alayashiki (your-label)` in an MCP client's own list,
+  which is how you tell two connections apart on screen. It may change.
+- **Who reads it** — a project, an organization, or you alone. This is not the same question as what
+  it covers: a one-person company's organization workspace and a personal one both cover everything,
+  and it is the readers that decide where a thing belongs.
+- **Projects it covers** — bare names, one per line. Leave it empty to cover all work.
+
+There is also a **ref**, generated once and never changed. That is what cursors and cross-workspace
+references are stamped with, so renaming the label breaks nothing.
+
+**A change takes effect on an agent's next connection.** Instructions are handed over when a session
+connects and there is no way back into one that already has them; a long session that calls `orient`
+sees the new identity sooner.
+
+If you are only ever going to run one alayashiki, describing it still costs a minute and makes the
+instructions honest. If you run several, it is what makes them work together — see
+[connecting agents](docs/connecting-agents.md).
+
 ## Admitting someone else
 
 Everyone after the first registers the same way and is told their account is waiting. They **cannot
