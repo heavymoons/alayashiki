@@ -17,7 +17,7 @@ import {
   signUp,
 } from 'aws-amplify/auth'
 
-import { fetchViewer } from '@/lib/client'
+import { client, fetchViewer } from '@/lib/client'
 import { t } from '@/lib/i18n'
 import type { Viewer } from '@/lib/client'
 
@@ -37,6 +37,7 @@ export default function Home() {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [passkeys, setPasskeys] = useState<Passkey[]>([])
+  const [relyingParty, setRelyingParty] = useState<string | null>(null)
   const [emailVerified, setEmailVerified] = useState<boolean | null>(null)
   const [verificationCode, setVerificationCode] = useState('')
   const [notice, setNotice] = useState<string | null>(null)
@@ -53,6 +54,11 @@ export default function Home() {
     }
     await loadPasskeys()
     await loadAttributes()
+    // Which domain a passkey would be bound to. Worth knowing *here*, because
+    // this is where the mistake gets made: one registered against the wrong
+    // relying party fails later, at sign-in, with nothing saying why.
+    const { data } = await client.queries.readWorkspaceIdentity({})
+    setRelyingParty((data as { relyingPartyId?: string } | null)?.relyingPartyId ?? null)
   }
 
   /**
@@ -284,6 +290,14 @@ export default function Home() {
   }
 
   if (status.kind === 'signedIn') {
+    const servedFrom = typeof window === 'undefined' ? '' : window.location.hostname
+    // A relying party must be the served host, or a registrable suffix of it.
+    const passkeyDomainWrong =
+      Boolean(relyingParty) &&
+      servedFrom !== '' &&
+      servedFrom !== relyingParty &&
+      !servedFrom.endsWith(`.${relyingParty}`)
+
     return (
       <main className="shell">
         <h1>Alayashiki</h1>
@@ -338,6 +352,15 @@ export default function Home() {
 
         <section className="passkeys">
           <h2>Passkeys</h2>
+          {passkeyDomainWrong ? (
+            <p role="alert">
+              This site is served from <strong>{servedFrom}</strong>, but a passkey made here would
+              be bound to <strong>{relyingParty}</strong>, so it would not work.{' '}
+              <strong>Do not add one yet.</strong> An administrator should set{' '}
+              <code>ALAYASHIKI_WEBAUTHN_RP_ID</code> to <code>{servedFrom}</code> in the Amplify app
+              and redeploy. Sign in with your password until then.
+            </p>
+          ) : null}
           {passkeys.length === 0 ? (
             <p className="hint">
               None yet. A passkey is bound to this site, so it cannot be replayed anywhere else.

@@ -47,22 +47,47 @@ mostly produce one predictable substitution of a short word, written down somewh
 
 ### Passkeys and the domain they are bound to
 
-**You do not have to configure anything for this.** A passkey is bound to a domain, and the backend
-works its own out from the Amplify build — `main.<appId>.amplifyapp.com` for a branch called `main`.
+A passkey is bound to a domain. On the Amplify default domain there is **nothing to configure**: the
+backend works its own out from the build — `main.<appId>.amplifyapp.com` for a branch called `main`.
 A local sandbox has no such domain and uses `localhost`, which is what a sandbox wants.
 
-A custom domain is **not** picked up automatically, on purpose. It is attached after the first
-deploy, attaching it does not rebuild the backend, and more than one can be attached to a branch —
-so there is no moment at which following it would be right. Worse, if it did follow, **attaching a
-domain would silently invalidate every passkey registered until then**, with nobody having asked for
-that. `/admin/settings` shows which domain passkeys bind to, and says so plainly when the site is
-being served from a different one.
+**On a custom domain there is one setting, and the order it is done in matters.**
 
-**If you are going to serve this from a custom domain, set it before anybody registers a passkey.**
-Add `ALAYASHIKI_WEBAUTHN_RP_ID` to the Amplify app's environment variables, with the domain the site
-will actually be served from, and deploy. **Changing it later invalidates every passkey already
-registered** — they are bound to the relying party they were made under, and there is no migration.
-This is the one thing worth deciding before the first sign-in rather than after.
+### Serving from your own domain
+
+Passkeys work on a custom domain. They will not survive being moved onto one afterwards — a passkey
+is bound to the relying party it was created under, and there is no migration — so the domain is
+worth settling before the first passkey exists rather than after.
+
+**Decide the relying party first.** It is the domain, without a scheme or a path. If you might ever
+serve the site from more than one host under the same name — `alayashiki.example.com` now,
+`example.com` later — use **the apex**, `example.com`: a relying party may be the served host or a
+registrable suffix of it, so the apex covers both while a subdomain covers only itself. You cannot
+widen it later without invalidating what exists.
+
+Then, in this order:
+
+1. **Deploy** and open the site on its `amplifyapp.com` address.
+2. **Register the first account** — with a password. **Do not add a passkey yet.**
+3. **Attach the domain** in the Amplify console and wait for it to validate.
+4. **Set `ALAYASHIKI_WEBAUTHN_RP_ID`** in the Amplify app's environment variables to the domain you
+   decided on, and **redeploy** — an environment variable does not reach the backend until a build.
+5. **Check `/admin/settings`.** It shows which domain passkeys bind to, and says so plainly if the
+   site is being served from a different one. The sign-in page says the same thing beside the passkey
+   list, which is where the mistake would otherwise be made.
+6. **Now add passkeys**, from the site on its own domain.
+
+Steps 2 and 6 are separated on purpose: everything else can be done in any order, but a passkey made
+before step 4 is a passkey made against the wrong domain.
+
+**If you already registered one against the wrong domain**, nothing is lost. Sign in with your
+password, remove the passkey from the list on the front page, finish step 4, and register it again.
+
+**Why the domain is not detected automatically:** it is attached after the first deploy, attaching it
+does not rebuild the backend, and a branch can carry several — there is no moment at which following
+it would be right. And if it did follow, **attaching a domain would silently invalidate every passkey
+registered until then**, with nobody having asked for that. A setting you cannot undo should be
+somebody's decision, made once.
 
 **Add a passkey once you are in.** It is bound to this site's domain, so a copy of it is worth
 nothing anywhere else, and signing in stops involving a password at all. Cognito requires a signed-in
