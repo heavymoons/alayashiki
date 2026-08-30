@@ -64,6 +64,12 @@ claude mcp add --scope local --transport http alayashiki \
 場所へ置きます。[agents-block.md](agents-block.md) をリポジトリの `AGENTS.md` に
 貼り付けてください。
 
+**このリポジトリが複数の workspace に接続しているなら**、代わりに
+[agents-block-several.md](agents-block-several.md) を使ってください。規則は同じで、
+接続している各 workspace が何のために保たれ何を扱うかの表が付きます。**配置の規則は
+purpose の語で書かれているので、どの接続がどれなのかが読み手に見えるまで使えません。**
+例の行を自分のものに置き換えてください。
+
 Claude Code は `AGENTS.md` ではなく `CLAUDE.md` を読むので、インポートします。
 
 ```markdown
@@ -81,6 +87,9 @@ Claude Code は `AGENTS.md` ではなく `CLAUDE.md` を読むので、インポ
 使ってください。上のどちらより強く、そのぶん正しく保つ手間もかかります。
 
 ## ブロックを最新に保つ
+
+`pnpm docs:agents` は `docs/agents-block.md` と `docs/agents-block-several.md` の
+両方を書き出します。
 
 `docs/agents-block.md` はサーバーの instructions と**同一のソースから生成**されるので、
 両者が食い違うことはありません。

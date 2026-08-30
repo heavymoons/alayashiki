@@ -69,6 +69,13 @@ make it more than a suggestion, put the same rules where your agent reads them
 unconditionally: paste [agents-block.md](agents-block.md) into your repository's
 `AGENTS.md`.
 
+**If this repository is connected to more than one workspace**, use
+[agents-block-several.md](agents-block-several.md) instead. It is the same
+rules with a table naming each connected workspace, what it is kept for and
+what it covers — which the placement rules need, since they are written in
+terms of purpose and are unusable until a reader can see which connection has
+which. Replace the example rows with your own.
+
 Claude Code reads `CLAUDE.md` rather than `AGENTS.md`, so import it:
 
 ```markdown
@@ -87,6 +94,9 @@ client's hooks. That is stronger than either of the above, and correspondingly
 more work to keep correct.
 
 ## Keeping the block current
+
+`pnpm docs:agents` writes both `docs/agents-block.md` and
+`docs/agents-block-several.md`.
 
 `docs/agents-block.md` is generated from the same source as the server's
 instructions, so the two cannot disagree:

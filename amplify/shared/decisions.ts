@@ -239,9 +239,14 @@ export const captureProjectTag = (project: string | null | undefined): string | 
  *
  * `!` sorts before every key a feed can hold, so an old server reads it as
  * "from the beginning" and re-sends. Repeats are safe; gaps are not. It is
- * outside the base64 alphabet, so it cannot occur by accident, and an old
- * listing that tries to decode it throws rather than paging from somewhere
- * arbitrary.
+ * outside the base64 alphabet, so it cannot occur by accident.
+ *
+ * It does not, however, break an old decoder: Node's base64 decoder skips
+ * characters outside the alphabet, so an old *listing* still recovers the
+ * envelope. What stops that one is the envelope's shape — `{ref, k}` is not a
+ * table key, so DynamoDB refuses it as an `ExclusiveStartKey`. Loudly wrong
+ * rather than quietly wrong, which is the property that matters; the mark is
+ * what saves the change feed, and the shape is what saves the listings.
  */
 const SEAL = '!'
 
@@ -485,13 +490,18 @@ export const validateWorkspaceDescription = (input: {
  * silently reading it as "everything" is the widening this whole path exists to
  * prevent. Only a box with nothing in it is empty.
  *
- * Trailing blank lines are dropped because every textarea has them and nobody
- * typed them. Blank lines *between* names are kept, and refused by the server.
+ * Trailing *empty* lines are dropped, because a newline at the end of a
+ * textarea produces one nobody typed. Whitespace is not empty: a line of
+ * spaces is characters somebody put there, and it goes to the server to be
+ * refused, as does a blank line between two names.
  */
 export const scopeFromForm = (text: string): string[] => {
   if (text === '') return []
   const lines = text.split('\n')
-  const lastNamed = lines.reduce((last, line, i) => (line.trim() !== '' ? i : last), -1)
-  // Nothing usable anywhere: send it as typed so the server says so.
-  return lastNamed === -1 ? lines : lines.slice(0, lastNamed + 1)
+  // Only a genuinely empty last line is dropped, and only because a newline at
+  // the end of a textarea produces one that nobody typed. A line of spaces is
+  // characters somebody put there, so it travels and is refused — dropping it
+  // would be the same silent correction, one step smaller.
+  while (lines.length > 1 && lines[lines.length - 1] === '') lines.pop()
+  return lines
 }

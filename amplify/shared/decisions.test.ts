@@ -255,6 +255,18 @@ describe('cursors carry the deployment that issued them', () => {
     expect(() => openCursor(ours, sealCursor('ref-b', { pk: 'x' }))).toThrow(/different alayashiki/)
   })
 
+  it('cannot be mistaken for a page position by an older listing', () => {
+    // Node's base64 decoder skips characters outside the alphabet, so the mark
+    // does not stop an old server recovering the envelope. What stops it is the
+    // shape: `{ref, k}` is not a table key, so DynamoDB refuses it as an
+    // ExclusiveStartKey rather than paging from somewhere arbitrary.
+    const sealed = sealCursor(ours, { workspaceId: 'ws-default', objectId: 'o' })
+    const asAnOldServerWouldRead = JSON.parse(Buffer.from(sealed, 'base64').toString('utf8'))
+    expect(asAnOldServerWouldRead).toHaveProperty('ref')
+    expect(asAnOldServerWouldRead).not.toHaveProperty('workspaceId')
+    expect(asAnOldServerWouldRead).not.toHaveProperty('objectId')
+  })
+
   it('marks a sealed cursor so an older deployment restarts rather than skipping', () => {
     const sealed = sealCursor(ours, 'x')
     expect(sealed.startsWith('!')).toBe(true)
@@ -434,9 +446,13 @@ describe('scopeFromForm', () => {
     expect(scopeFromForm('\n\n')).not.toEqual([])
   })
 
-  it('drops the trailing blank lines a textarea always has', () => {
+  it('drops the empty last line a textarea gets from a newline', () => {
     expect(scopeFromForm('acme-b\n')).toEqual(['acme-b'])
     expect(scopeFromForm('acme-a\nacme-b\n\n')).toEqual(['acme-a', 'acme-b'])
+  })
+
+  it('keeps a trailing line of spaces, which somebody actually typed', () => {
+    expect(scopeFromForm('acme-b\n   ')).toEqual(['acme-b', '   '])
   })
 
   it('keeps a blank line between names, for the server to refuse', () => {
