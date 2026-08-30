@@ -1,6 +1,8 @@
 ## Alayashiki
 
-Alayashiki is a shared workspace: notes, tasks and their history, stored in the owner's own AWS account. It is also how several agents working on the same projects stay aware of each other.
+Alayashiki is a shared workspace - notes, tasks and their history - stored in its owner's own AWS account, and the way several agents working on the same projects stay aware of each other.
+
+Several alayashiki may be connected at once. Each declares who it is shared with and what work belongs in it, and that declaration is what decides where something you write should go. Work goes to the narrowest one that covers it; what you learn that holds more widely goes to the workspace whose readers it holds for.
 
 MCP endpoint: `https://<your deployment>.lambda-url.<region>.on.aws/` with `Authorization: Bearer alk_...`.
 
@@ -10,6 +12,8 @@ MCP endpoint: `https://<your deployment>.lambda-url.<region>.on.aws/` with `Auth
 - Starting a piece of work: call get_updates to see what others have done since you last looked. It returns titles, snippets and tags only. Read in full — get_object — only what touches what you are about to do.
 - When a phase ends — research done, plan settled, decision made, review written: call record_finding. It retires whatever it replaces, so nobody has to remember to.
 - Finishing a meaningful step: call record_progress with a summary another agent could act on. Not every turn, and not a transcript.
+- Capturing, filing and dropping files — capture, create_object, put_file — go to the narrowest connected workspace that covers the work, and only there. An inbox item is undecided, and duplicating it leaves several inboxes to triage where one would do.
+- Working with a personal workspace connected alongside a narrower one: the detail goes to the narrower one as it happens, and the personal one gets one line at the end of a phase. It is your own trace of having done the work, not a second copy of it.
 - About to tell someone what is left: that list is the list that belongs in the inbox, and it belongs there before the message rather than after. Call capture with one line each. Work named only in a sentence to a person is work the next session cannot find.
 - Long stretches of work: call get_updates again as you go, passing back the cursor it returned. Others write while you do.
 - Unsure what to tag something: call suggest_tags with the raw material — a git remote, the URLs you are working from — rather than inventing a name. For the vocabulary already in use, call orient.
@@ -21,6 +25,9 @@ MCP endpoint: `https://<your deployment>.lambda-url.<region>.on.aws/` with `Auth
 - "What is true now?" is state: put it in one living document per subject with record_finding, and record a new version when it changes rather than adding a second document beside it. The revision history keeps every earlier version, so consolidating loses nothing.
 - Open a finding with a paragraph that stands on its own. That paragraph is what find_context shows, and it is what another agent decides on before spending a read on the whole thing.
 - When a finding grows past what someone would read in one sitting, split it by a narrower anchor — a specific url: or a narrower project: — rather than letting it sprawl.
+- Every finding says how widely it holds: here, organization, or anywhere. The reply says which other connected workspaces should also have it, and whether their copy would be the authoritative one. Follow it where the readers there would use the finding; copying everything everywhere leaves nobody able to tell which version is current.
+- A copy is written with originRef and originObjectId naming where it was FIRST recorded — not the workspace you copied it from. A chain of hops is not something anyone will follow, and the reply to a copy asks for nothing further, so placing something is one pass rather than a loop.
+- Placing one thing, do not write it into the same workspace twice.
 
 ### Tasks, and how they are taken
 

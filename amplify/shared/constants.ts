@@ -163,3 +163,27 @@ export const CAPTURE_MAX_ITEMS = 20
  * not to make anyone count.
  */
 export const CAPTURE_MAX_TITLE_LENGTH = 200
+
+/**
+ * Who a workspace is shared with - its readers, not its subject matter.
+ *
+ * Not derivable from the project scope, though it is tempting to try: a
+ * one-person company's organization workspace and a personal one both cover
+ * everything, and it is the readers that decide where something belongs.
+ * `organization` means any group of people - a company, a department, a team;
+ * what separates a company's workspace from a team's is the scope, not this.
+ */
+export const WORKSPACE_PURPOSES = ['project', 'organization', 'personal'] as const
+export type WorkspacePurpose = (typeof WORKSPACE_PURPOSES)[number]
+
+/**
+ * How widely a finding claims to hold - the breadth of the claim, not the
+ * audience of a workspace.
+ *
+ * Related to `WORKSPACE_PURPOSES` but not the same vocabulary, and not a
+ * one-to-one mapping: `anywhere` does not mean "belongs to a personal
+ * workspace", it means true beyond any one organization, and the widest
+ * workspace someone happens to be connected to is usually a personal one.
+ */
+export const FINDING_HOLDS = ['here', 'organization', 'anywhere'] as const
+export type FindingHolds = (typeof FINDING_HOLDS)[number]

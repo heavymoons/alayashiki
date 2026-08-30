@@ -6,6 +6,7 @@
  * them needs AWS to be exercised.
  */
 
+import { WORKSPACE_PURPOSES } from './constants'
 import { normalizeTagValue } from './vocabulary'
 import { DEFAULT_TASK_STATUS, DURABLE_TYPES, TASK_STATUSES } from './constants'
 
@@ -310,4 +311,146 @@ export const normalizeProjectScope = (scope: readonly string[]): string[] => {
     throw new Error(`a workspace may name at most ${MAX_PROJECT_SCOPE} projects`)
   }
   return projects
+}
+
+export type PlacementAdvice = {
+  advice: string
+  /** Purposes where the authoritative version belongs. Empty means "here". */
+  canonicalIn: string[]
+  /** Purposes whose readers may need their own copy. Candidates, not orders. */
+  copyTo: string[]
+  determined: boolean
+}
+
+/**
+ * Where a finding belongs, given what it claims and who reads this workspace.
+ *
+ * Two lists rather than one, because they answer different questions. The
+ * canonical home is where the authoritative version lives; a copy exists
+ * because **a different set of people read a different workspace**, and a
+ * pointer is worth nothing to someone who cannot follow it. Collapsing them
+ * loses the second: an organization's convention recorded in the organization
+ * workspace is canonical there and still never reaches the project teams.
+ *
+ * `copyTo` is a candidate list, not an instruction. Copied unconditionally,
+ * every general lesson ends up in every workspace, which is the duplication
+ * this exists to avoid.
+ *
+ * A call carrying an origin is a copy of something already placed, and returns
+ * nothing to do: without that, following the advice from one workspace to the
+ * next would bounce back and forth forever.
+ */
+export const placementAdvice = (args: {
+  purpose?: string | null
+  holds: string
+  isCopy: boolean
+  originRef?: string | null
+}): PlacementAdvice => {
+  if (args.isCopy) {
+    return {
+      advice: `Recorded as a copy of what was first written in ${args.originRef ?? 'another workspace'}. Nothing further to place.`,
+      canonicalIn: [],
+      copyTo: [],
+      determined: true,
+    }
+  }
+
+  if (!args.purpose) {
+    return {
+      advice:
+        'This workspace has not been described, so where else this belongs cannot be worked out. An admin should say who it is shared with, at /admin/settings.',
+      canonicalIn: [],
+      copyTo: [],
+      determined: false,
+    }
+  }
+
+  const table: Record<string, Record<string, { canonicalIn: string[]; copyTo: string[]; advice: string }>> = {
+    project: {
+      here: { canonicalIn: [], copyTo: [], advice: 'Specific to this project, and this is that project. It belongs here and nowhere else.' },
+      organization: {
+        canonicalIn: ['organization'],
+        copyTo: [],
+        advice: 'Declared to hold across the organization. The authoritative version belongs in the organization workspace; this one stays as this project\'s copy.',
+      },
+      anywhere: {
+        canonicalIn: ['personal'],
+        copyTo: ['organization'],
+        advice: 'Declared to hold beyond any organization. The authoritative version belongs in the widest workspace you are on; the organization workspace wants its own copy if its readers would use it.',
+      },
+    },
+    organization: {
+      here: {
+        canonicalIn: ['project'],
+        copyTo: [],
+        advice: 'Declared specific to one project. If a workspace for that project is connected, the authoritative version belongs there.',
+      },
+      organization: {
+        canonicalIn: [],
+        copyTo: ['project'],
+        advice: 'This is the organization it holds for, so it is canonical here. The project workspaces want their own copies where their readers would use it - they cannot see this one.',
+      },
+      anywhere: {
+        canonicalIn: ['personal'],
+        copyTo: ['project'],
+        advice: 'Declared to hold beyond this organization. The authoritative version belongs in the widest workspace you are on; project workspaces want copies where their readers would use it.',
+      },
+    },
+    personal: {
+      here: {
+        canonicalIn: ['project'],
+        copyTo: [],
+        advice: 'Declared specific to one project. If a workspace for that project is connected, the authoritative version belongs there and what stays here is your own trace of it.',
+      },
+      organization: {
+        canonicalIn: ['organization'],
+        copyTo: ['project'],
+        advice: 'Declared to hold across an organization. The authoritative version belongs in that organization\'s workspace; its project workspaces want copies where their readers would use it.',
+      },
+      anywhere: {
+        canonicalIn: [],
+        copyTo: ['organization', 'project'],
+        advice: 'Holds anywhere, and this is the widest workspace you are on, so it is canonical here. Narrower workspaces want their own copies where their readers would use it - the people who read them cannot see this one.',
+      },
+    },
+  }
+
+  const row = table[args.purpose]?.[args.holds]
+  if (!row) {
+    return {
+      advice: `Unrecognised combination of purpose ${args.purpose} and holds ${args.holds}.`,
+      canonicalIn: [],
+      copyTo: [],
+      determined: false,
+    }
+  }
+  return { ...row, determined: true }
+}
+
+const MAX_LABEL_LENGTH = 64
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/
+
+/**
+ * What an admin is allowed to say this workspace is.
+ *
+ * Kept whole rather than validated field by field, because the three are read
+ * as a set: the placement advice asks purpose and scope together, and a
+ * half-applied description would answer with something nobody meant.
+ */
+export const validateWorkspaceDescription = (input: {
+  label: string
+  purpose: string
+  projectScope: readonly string[]
+}): { label: string; purpose: string; projectScope: string[] } => {
+  const label = input.label.trim()
+  if (label === '' || label.length > MAX_LABEL_LENGTH) {
+    throw new Error(`a label is 1 to ${MAX_LABEL_LENGTH} characters`)
+  }
+  if (CONTROL_CHARACTERS.test(label)) throw new Error('a label may not contain control characters')
+
+  if (!(WORKSPACE_PURPOSES as readonly string[]).includes(input.purpose)) {
+    throw new Error(`purpose must be one of ${WORKSPACE_PURPOSES.join(', ')}`)
+  }
+
+  return { label, purpose: input.purpose, projectScope: normalizeProjectScope(input.projectScope) }
 }

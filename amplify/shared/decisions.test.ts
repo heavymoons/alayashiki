@@ -11,10 +11,13 @@ import {
   mergedTaskFacet,
   normalizeProjectScope,
   openCursor,
+  placementAdvice,
   sealCursor,
   uploadMatchesDeclaration,
   validateFinding,
+  validateWorkspaceDescription,
 } from './decisions'
+import { FINDING_HOLDS, WORKSPACE_PURPOSES } from './constants'
 
 const cognito = { sub: 'member-1' }
 const iam = { userArn: 'arn:aws:sts::1:assumed-role/mcp' }
@@ -302,5 +305,108 @@ describe('normalizeProjectScope', () => {
     // 64 after the namespace is stripped, not before.
     expect(normalizeProjectScope([`project:${'a'.repeat(64)}`])).toHaveLength(1)
     expect(() => normalizeProjectScope(['a'.repeat(65)])).toThrow(/at most 64/)
+  })
+})
+
+describe('placementAdvice', () => {
+  const first = (purpose: string, holds: string) => placementAdvice({ purpose, holds, isCopy: false })
+
+  it('covers all nine combinations of who reads this and how widely it holds', () => {
+    const expected: Record<string, Record<string, [string[], string[]]>> = {
+      project: {
+        here: [[], []],
+        organization: [['organization'], []],
+        anywhere: [['personal'], ['organization']],
+      },
+      organization: {
+        here: [['project'], []],
+        organization: [[], ['project']],
+        anywhere: [['personal'], ['project']],
+      },
+      personal: {
+        here: [['project'], []],
+        organization: [['organization'], ['project']],
+        anywhere: [[], ['organization', 'project']],
+      },
+    }
+
+    for (const purpose of WORKSPACE_PURPOSES) {
+      for (const holds of FINDING_HOLDS) {
+        const [canonicalIn, copyTo] = expected[purpose]![holds]!
+        const advice = first(purpose, holds)
+        expect({ purpose, holds, ...advice }).toMatchObject({ purpose, holds, canonicalIn, copyTo })
+        expect(advice.determined).toBe(true)
+        expect(advice.advice).not.toBe('')
+      }
+    }
+  })
+
+  it('sends an organization convention to the project teams, who cannot see it otherwise', () => {
+    // The case the single-list version silently lost.
+    expect(first('organization', 'organization').copyTo).toEqual(['project'])
+    expect(first('personal', 'anywhere').copyTo).toEqual(['organization', 'project'])
+  })
+
+  it('never names the workspace it is already in', () => {
+    for (const purpose of WORKSPACE_PURPOSES) {
+      for (const holds of FINDING_HOLDS) {
+        const { canonicalIn, copyTo } = first(purpose, holds)
+        expect([...canonicalIn, ...copyTo]).not.toContain(purpose)
+      }
+    }
+  })
+
+  it('gives a copy nothing to do, so following advice cannot bounce between workspaces', () => {
+    for (const purpose of WORKSPACE_PURPOSES) {
+      for (const holds of FINDING_HOLDS) {
+        const advice = placementAdvice({ purpose, holds, isCopy: true, originRef: 'ref-x' })
+        expect(advice.canonicalIn).toEqual([])
+        expect(advice.copyTo).toEqual([])
+        expect(advice.determined).toBe(true)
+      }
+    }
+  })
+
+  it('admits it cannot tell when nobody has described the workspace', () => {
+    for (const holds of FINDING_HOLDS) {
+      const advice = placementAdvice({ purpose: undefined, holds, isCopy: false })
+      expect(advice.determined).toBe(false)
+      expect(advice.canonicalIn).toEqual([])
+      expect(advice.copyTo).toEqual([])
+      expect(advice.advice).toMatch(/not been described/)
+    }
+  })
+})
+
+describe('validateWorkspaceDescription', () => {
+  const ok = { label: 'heavymoons-acme-b', purpose: 'project', projectScope: ['acme-b'] }
+
+  it('accepts a description and normalises the scope', () => {
+    expect(validateWorkspaceDescription({ ...ok, projectScope: ['project:Acme-B'] })).toEqual({
+      label: 'heavymoons-acme-b',
+      purpose: 'project',
+      projectScope: ['acme-b'],
+    })
+  })
+
+  it('accepts an empty scope, which means all work', () => {
+    expect(validateWorkspaceDescription({ ...ok, projectScope: [] }).projectScope).toEqual([])
+  })
+
+  it('refuses a purpose outside the three', () => {
+    expect(() => validateWorkspaceDescription({ ...ok, purpose: 'team' })).toThrow(/purpose must be/)
+  })
+
+  it('refuses a label that is blank or too long', () => {
+    expect(() => validateWorkspaceDescription({ ...ok, label: '   ' })).toThrow(/1 to 64/)
+    expect(() => validateWorkspaceDescription({ ...ok, label: 'a'.repeat(65) })).toThrow(/1 to 64/)
+  })
+
+  it('refuses control characters in a label', () => {
+    expect(() => validateWorkspaceDescription({ ...ok, label: 'a\u0007b' })).toThrow(/control characters/)
+  })
+
+  it('refuses a blank scope entry rather than widening to all work', () => {
+    expect(() => validateWorkspaceDescription({ ...ok, projectScope: ['acme-b', ''] })).toThrow(/empty name/)
   })
 })

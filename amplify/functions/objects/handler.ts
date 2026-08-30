@@ -18,6 +18,7 @@ import {
   DEFAULT_TASK_STATUS,
   DRIVE_PAGE_SIZE,
   DURABLE_TYPES,
+  FINDING_HOLDS,
   GUIDE_CHARACTER_CAP,
   MAX_ANCESTOR_HOPS,
   MAX_INLINE_FILE_BYTES,
@@ -59,6 +60,7 @@ import {
 import {
   addressedTo,
   captureLines,
+  placementAdvice,
   openCursor,
   sealCursor,
   captureProjectTag,
@@ -1835,7 +1837,16 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
     grouped.set(namespace, bucket)
   }
 
+  const workspace = await loadWorkspace()
   return {
+    identity: {
+      workspaceRef: String(workspace.workspaceRef ?? ''),
+      label: workspace.label as string | undefined,
+      purpose: workspace.purpose as string | undefined,
+      projectScope: (workspace.projectScope ?? []) as string[],
+      describedBy: workspace.describedBy as string | undefined,
+      describedAt: workspace.describedAt as string | undefined,
+    },
     workspaceGuide: await guideOf(WORKSPACE_GUIDE_OBJECT_ID),
     personalGuide: await guideOf(personalGuideObjectId(member.memberId)),
     // Neither list claims to be complete, and neither carries a total: a single
@@ -2179,9 +2190,15 @@ type FindingArgs = {
   type: string
   title: string
   content: string
+  holds: string
+  originRef?: string | null
+  originObjectId?: string | null
   actorId?: string | null
   agent?: string | null
 }
+
+/** Workspace refs are UUIDs. Whether one exists elsewhere is unknowable here. */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /**
  * Record what an investigation or a plan concluded, and retire what it replaces.
@@ -2195,9 +2212,22 @@ type FindingArgs = {
  */
 const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
   const member = await requireMember(event)
-  const { anchors, type, title, content } = event.arguments
+  const { anchors, type, title, content, holds } = event.arguments
   const valid = validateFinding(type, anchors)
   if (!valid.ok) throw new Error(valid.reason)
+  if (!(FINDING_HOLDS as readonly string[]).includes(holds)) {
+    throw new Error(`holds must be one of ${FINDING_HOLDS.join(', ')}`)
+  }
+
+  // Where a copy came from, as a pair. Half a pair is a mistake worth naming
+  // rather than storing: a ref with no object points nowhere, and an object id
+  // with no ref names a row in a workspace nobody said.
+  const originRef = event.arguments.originRef?.trim() || undefined
+  const originObjectId = event.arguments.originObjectId?.trim() || undefined
+  if (Boolean(originRef) !== Boolean(originObjectId)) {
+    throw new Error('give both originRef and originObjectId, or neither')
+  }
+  if (originRef && !UUID.test(originRef)) throw new Error('originRef is not a workspace ref')
 
   // Read what is current before writing, so the new object can link to it.
   const previous = await findContext({
@@ -2218,6 +2248,17 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
         ...anchors,
         `type:${type}`,
         'status:current',
+        // How widely this claims to hold, kept rather than only answered with:
+        // a later reader, and any workspace this is copied into, has no other
+        // way to know what breadth was claimed.
+        `holds:${holds}`,
+        // Provenance as one tag, not two. `objectId:` already carries the
+        // supersession backlinks, so a bare `objectId:<origin>` beside them
+        // could not be told apart from one of those — the pair has to travel
+        // together. `at:` is the projection that makes "what did I learn in
+        // that workspace" answerable, since a tag index matches exactly and
+        // cannot search a prefix.
+        ...(originRef && originObjectId ? [`origin:${originRef}:${originObjectId}`, `at:${originRef}`] : []),
         ...superseded.map((item) => `objectId:${item.objectId}`),
       ],
       actorId: event.arguments.actorId,
@@ -2273,7 +2314,17 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
       actorId: member.memberId,
     }),
   )
-  return { ...created, supersededObjectIds: retired }
+  const workspace = await loadWorkspace()
+  return {
+    ...created,
+    supersededObjectIds: retired,
+    placement: placementAdvice({
+      purpose: workspace.describedAt ? (workspace.purpose as string | undefined) : undefined,
+      holds,
+      isCopy: Boolean(originRef),
+      originRef,
+    }),
+  }
 }
 
 type TreeKind = 'file' | 'directory'

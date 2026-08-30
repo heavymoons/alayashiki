@@ -10,6 +10,7 @@ import { members } from '../functions/members/resource'
 import { mcp } from '../functions/mcp/resource'
 import { objects } from '../functions/objects/resource'
 import { viewer } from '../functions/viewer/resource'
+import { workspace } from '../functions/workspace/resource'
 import { TASK_STATUSES } from '../shared/constants'
 
 /**
@@ -61,6 +62,15 @@ const schema = a
          * once and never changed; machines use this, people use `label`.
          */
         workspaceRef: a.string(),
+        /** A display name an admin sets. May change; machines use `workspaceRef`. */
+        label: a.string(),
+        /** Who reads this workspace. Not derivable from `projectScope`. */
+        purpose: a.enum(['project', 'organization', 'personal']),
+        /** The projects whose work belongs here. Empty means all work. */
+        projectScope: a.string().array(),
+        describedBy: a.string(),
+        /** Absent means nobody has said what this workspace is for. */
+        describedAt: a.string(),
         // Decremented inside the same transaction as a demotion or ban, conditioned
         // on staying above one. Reading the count and then demoting lets two admins
         // demote each other simultaneously and leave the workspace with none.
@@ -613,6 +623,8 @@ const schema = a
     }),
 
     Orientation: a.customType({
+      /** So a long session can notice an identity change without reconnecting. */
+      identity: a.ref('WorkspaceIdentity'),
       workspaceGuide: a.ref('Guide'),
       personalGuide: a.ref('Guide'),
       /** Addressed to the caller and still open, most recently touched first. */
@@ -690,6 +702,24 @@ const schema = a
       revisionId: a.string().required(),
       updatedAt: a.string().required(),
       supersededObjectIds: a.string().array(),
+      placement: a.ref('PlacementAdvice'),
+    }),
+
+    /**
+     * Where else a finding belongs, given what it claims and who reads here.
+     *
+     * Two lists, not one: the canonical home is where the authoritative version
+     * lives, while a copy exists because a *different set of people* read a
+     * different workspace and a pointer is worth nothing to someone who cannot
+     * follow it. `copyTo` names candidates, not obligations - copied
+     * unconditionally, every lesson ends up in every workspace.
+     */
+    PlacementAdvice: a.customType({
+      advice: a.string().required(),
+      canonicalIn: a.string().array().required(),
+      copyTo: a.string().array().required(),
+      /** False when nobody has said what this workspace is for. */
+      determined: a.boolean().required(),
     }),
 
     /** A listing row: metadata and a snippet. Bodies are fetched one at a time, deliberately. */
@@ -730,6 +760,23 @@ const schema = a
       status: a.string(),
       dueAt: a.string(),
       priority: a.integer(),
+    }),
+
+    /**
+     * What a deployment says it is.
+     *
+     * `workspaceRef` is always present; the rest is absent until an admin says
+     * what this workspace is for. `describedAt` being null *is* the definition
+     * of undescribed - `projectScope: []` means "all work, deliberately",
+     * which is a different thing.
+     */
+    WorkspaceIdentity: a.customType({
+      workspaceRef: a.string().required(),
+      label: a.string(),
+      purpose: a.string(),
+      projectScope: a.string().array().required(),
+      describedBy: a.string(),
+      describedAt: a.string(),
     }),
 
     /** A freshly issued key. The plaintext appears here once and is never stored. */
@@ -1087,6 +1134,14 @@ const schema = a
         type: a.string().required(),
         title: a.string().required(),
         content: a.string().required(),
+        /**
+         * How widely this claims to hold: `here`, `organization`, `anywhere`.
+         * Required, because a judgement nobody is asked for is one nobody makes.
+         */
+        holds: a.string().required(),
+        /** Where this was *first* recorded, when writing a copy of it. */
+        originRef: a.string(),
+        originObjectId: a.string(),
         actorId: a.string(),
         agent: a.string(),
       })
@@ -1188,6 +1243,34 @@ const schema = a
      * All or nothing: the result says only what was written, so a partial
      * success would leave the caller unable to tell what to retry.
      */
+    /**
+     * Say who this workspace is shared with and what work belongs in it.
+     *
+     * All three at once rather than field by field: placement advice reads
+     * purpose and scope as a pair, and a partial update would leave a pair
+     * that says something nobody meant.
+     */
+    describeWorkspace: a
+      .mutation()
+      .arguments({
+        label: a.string().required(),
+        purpose: a.string().required(),
+        /** Bare project names. Empty means this workspace covers all work. */
+        projectScope: a.string().array().required(),
+        actorId: a.string(),
+      })
+      .returns(a.ref('WorkspaceIdentity'))
+      .handler(a.handler.function(workspace))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** Open to every member: which alayashiki you are on is not a secret. */
+    readWorkspaceIdentity: a
+      .query()
+      .arguments({ actorId: a.string() })
+      .returns(a.ref('WorkspaceIdentity'))
+      .handler(a.handler.function(workspace))
+      .authorization((allow) => [allow.authenticated()]),
+
     capture: a
       .mutation()
       .arguments({

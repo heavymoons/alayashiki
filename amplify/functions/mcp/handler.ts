@@ -3,6 +3,7 @@ import { DynamoDBDocumentClient, GetCommand, UpdateCommand } from '@aws-sdk/lib-
 
 import { WORKSPACE_ID } from '../../shared/constants'
 import { instructionsText } from '../../shared/guidance'
+import type { WorkspaceIdentity } from '../../shared/guidance'
 import {
   RATE_LIMIT_PER_MINUTE,
   rateWindowOf,
@@ -11,7 +12,7 @@ import {
 import type { RateVerdict } from '../../shared/ratelimit'
 import { hashApiKey } from '../../shared/token'
 import { callAppSync } from './appsync'
-import { orientQuery, toolByName, tools } from './tools'
+import { identityQuery, orientQuery, toolByName, tools } from './tools'
 import type { ToolContext } from './tools'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
@@ -27,7 +28,38 @@ const PROTOCOL_VERSION = '2024-11-05'
 /** How many requests one JSON-RPC batch may carry. */
 const MAX_BATCH = 20
 
-const INSTRUCTIONS = instructionsText()
+/**
+ * What this deployment says it is.
+ *
+ * Read on every `initialize` rather than cached: an admin can change it, and a
+ * warm container holding the old answer would hand stale instructions to
+ * sessions that connected long after the change — not "effective on the next
+ * connection" but effective whenever a container happens to recycle. This is
+ * one query beside the orientation one already made here, once per session.
+ *
+ * A change still cannot reach a session that already holds its instructions;
+ * `orient` returns the same identity, so a long one can notice without
+ * reconnecting.
+ */
+const identityFor = async (caller: Caller): Promise<WorkspaceIdentity | undefined> => {
+  try {
+    const { readWorkspaceIdentity } = await callAppSync<{ readWorkspaceIdentity: WorkspaceIdentity }>(
+      identityQuery,
+      { actorId: caller.actorId },
+    )
+    return readWorkspaceIdentity
+  } catch (error) {
+    // An unknown identity is better than a refused connection: the shipped
+    // rules still apply, and the undescribed wording is honest.
+    console.error(
+      JSON.stringify({
+        event: 'identity.failed',
+        message: error instanceof Error ? error.message : String(error),
+      }),
+    )
+    return undefined
+  }
+}
 
 type Caller = ToolContext & { keyId: string; token: string }
 
@@ -88,6 +120,7 @@ type OrientationPayload = {
   orient: {
     workspaceGuide?: { title: string; content: string; truncated: boolean } | null
     personalGuide?: { title: string; content: string; truncated: boolean } | null
+    identity?: WorkspaceIdentity | null
     myTasks?: { items: { title: string; status: string; dueAt?: string | null }[]; hasMore: boolean } | null
     inbox?: { items: { title: string; status: string; dueAt?: string | null }[]; hasMore: boolean } | null
     myRecent: { title: string; tags: string[]; updatedAt: string }[]
@@ -111,6 +144,13 @@ const orientation = async (caller: Caller): Promise<string> => {
     })
 
     const lines: string[] = ['## This workspace']
+    if (orient.identity?.describedAt) {
+      lines.push(
+        `Label ${orient.identity.label ?? '(unnamed)'} · shared with ${orient.identity.purpose} · covers ${
+          (orient.identity.projectScope ?? []).join(', ') || 'all work'
+        }`,
+      )
+    }
     for (const [label, guide] of [
       ['Workspace guide', orient.workspaceGuide],
       ['Your guide', orient.personalGuide],
@@ -238,16 +278,24 @@ const dispatch = async (
   const { id, method } = request
 
   switch (method) {
-    case 'initialize':
+    case 'initialize': {
+      const identity = await identityFor(caller)
       return result(id, {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: { tools: {} },
-        serverInfo: { name: 'alayashiki', version: '0.1.0' },
+        // Named so that a person with two of these connected can tell which is
+        // which; every deployment answering to `alayashiki` is indistinguishable
+        // in a client's own list.
+        serverInfo: {
+          name: `alayashiki (${identity?.label ?? 'undescribed'})`,
+          version: '0.1.0',
+        },
         // The shared model an agent cannot infer from the tool list, plus how
         // this particular workspace is being used. Guidance that has to be
         // asked for gets skipped; guidance that arrives unasked does not.
-        instructions: `${INSTRUCTIONS}\n\n${await orientation(caller)}`,
+        instructions: `${instructionsText(identity)}\n\n${await orientation(caller)}`,
       })
+    }
 
     case 'notifications/initialized':
       // A notification carries no id and takes no response.

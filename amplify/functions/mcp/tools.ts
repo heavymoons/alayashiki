@@ -1,7 +1,7 @@
 import { namespaceOf, similarTags, suggestTags } from '../../shared/vocabulary'
 import { STATUSES, TYPES } from '../../shared/vocabulary'
 import type { KnownTag } from '../../shared/vocabulary'
-import { TASK_STATUSES } from '../../shared/constants'
+import { FINDING_HOLDS, TASK_STATUSES } from '../../shared/constants'
 import { callAppSync } from './appsync'
 
 export type ToolContext = { actorId: string; agent: string }
@@ -129,13 +129,25 @@ const findContext = `query Context($anchors: [String]!, $types: [String], $limit
 }`
 
 const recordFinding = `mutation Finding($anchors: [String]!, $type: String!, $title: String!,
-  $content: String!, $actorId: String, $agent: String) {
+  $content: String!, $holds: String!, $originRef: String, $originObjectId: String,
+  $actorId: String, $agent: String) {
   recordFinding(anchors: $anchors, type: $type, title: $title, content: $content,
-    actorId: $actorId, agent: $agent) { objectId revisionId updatedAt supersededObjectIds }
+    holds: $holds, originRef: $originRef, originObjectId: $originObjectId,
+    actorId: $actorId, agent: $agent) {
+    objectId revisionId updatedAt supersededObjectIds
+    placement { advice canonicalIn copyTo determined }
+  }
+}`
+
+export const identityQuery = `query Identity($actorId: String) {
+  readWorkspaceIdentity(actorId: $actorId) {
+    workspaceRef label purpose projectScope describedBy describedAt
+  }
 }`
 
 export const orientQuery = `query Orient($limit: Int, $actorId: String) {
   orient(limit: $limit, actorId: $actorId) {
+    identity { workspaceRef label purpose projectScope describedAt }
     workspaceGuide { objectId title content truncated updatedAt }
     personalGuide { objectId title content truncated updatedAt }
     myTasks { hasMore items { objectId title status dueAt } }
@@ -638,8 +650,24 @@ export const tools: Tool[] = [
             'What was concluded and why, in enough detail that someone else could act on it without ' +
             'redoing the work. Open with a self-contained paragraph: it becomes the snippet others see.',
         },
+        holds: {
+          type: 'string',
+          enum: [...FINDING_HOLDS],
+          description:
+            'How widely this holds. "here" is specific to this project; "organization" is how this ' +
+            'organization does it and could differ elsewhere; "anywhere" is true beyond any one ' +
+            'organization. The answer decides which connected workspaces should also have it, and ' +
+            'the reply tells you which — a claim nobody is asked to make is one nobody makes.',
+        },
+        originRef: {
+          type: 'string',
+          description:
+            'When writing a copy of something first recorded elsewhere: the workspaceRef it was ' +
+            'FIRST recorded in, not the one you copied from. Pass originObjectId with it.',
+        },
+        originObjectId: { type: 'string', description: 'Its objectId in that workspace.' },
       },
-      required: ['anchors', 'type', 'title', 'content'],
+      required: ['anchors', 'type', 'title', 'content', 'holds'],
     },
     readOnly: false,
     handler: async (args, ctx) => callAppSync(recordFinding, { ...args, ...ctx }),

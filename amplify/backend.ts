@@ -15,6 +15,7 @@ import { reconcile } from './functions/reconcile/resource'
 import { storage } from './storage/resource'
 import { objects } from './functions/objects/resource'
 import { viewer } from './functions/viewer/resource'
+import { workspace } from './functions/workspace/resource'
 
 const backend = defineBackend({
   artifacts,
@@ -30,6 +31,7 @@ const backend = defineBackend({
   reconcile,
   objects,
   viewer,
+  workspace,
 })
 
 /**
@@ -209,6 +211,13 @@ for (const [variable, model] of Object.entries(objectTables)) {
   table.grantReadWriteData(backend.objects.resources.lambda)
   grantIndexQuery(backend.objects.resources.lambda, model)
 }
+
+// The workspace's own identity: its row, and the membership that says who may
+// change it.
+backend.workspace.addEnvironment('WORKSPACE_TABLE', tables['Workspace']!.tableName)
+backend.workspace.addEnvironment('MEMBER_TABLE', tables['Member']!.tableName)
+tables['Workspace']!.grantReadWriteData(backend.workspace.resources.lambda)
+tables['Member']!.grantReadData(backend.workspace.resources.lambda)
 
 // Key issuance touches its own table and the membership it belongs to.
 backend.apiKeys.addEnvironment('API_KEY_TABLE', tables['ApiKey']!.tableName)
