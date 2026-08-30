@@ -1,4 +1,5 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
+import { randomUUID } from 'node:crypto'
 import { DynamoDBDocumentClient, PutCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb'
 import { BOOTSTRAP_EXPIRY_MS, BOOTSTRAP_PK, ROOT_OBJECT_ID, WORKSPACE_ID } from '../../shared/constants'
 import {
@@ -150,6 +151,9 @@ const completeBootstrap = async ({
               TableName: table('WORKSPACE_TABLE'),
               Item: {
                 workspaceId: WORKSPACE_ID,
+                // Named here rather than backfilled later, so a deployment has
+                // an identity from its first row onwards.
+                workspaceRef: randomUUID(),
                 adminCount: 1,
                 treeVersion: 0,
                 createdAt: nowIso,

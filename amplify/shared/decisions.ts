@@ -5,6 +5,8 @@
  * testing: each one is a rule a review found broken at least once, and none of
  * them needs AWS to be exercised.
  */
+
+import { normalizeTagValue } from './vocabulary'
 import { DEFAULT_TASK_STATUS, DURABLE_TYPES, TASK_STATUSES } from './constants'
 
 /**
@@ -213,4 +215,99 @@ export const captureProjectTag = (project: string | null | undefined): string | 
   if (!trimmed) return undefined
   const name = trimmed.startsWith('project:') ? trimmed.slice('project:'.length).trim() : trimmed
   return name === '' ? undefined : `project:${name}`
+}
+
+/**
+ * A cursor, sealed with the deployment that issued it.
+ *
+ * Every deployment calls its workspace `ws-default` and its cursors are plain
+ * index positions, so one handed to a different alayashiki is accepted as a
+ * valid bound and silently skips whatever lies between. An agent connected to
+ * two of them is one mixed-up variable away from losing history without an
+ * error anywhere.
+ */
+export const sealCursor = (workspaceRef: string, k: unknown): string =>
+  Buffer.from(JSON.stringify({ ref: workspaceRef, k })).toString('base64')
+
+export type OpenedCursor =
+  | { kind: 'none' }
+  /** Issued before cursors were sealed. Restart rather than refuse. */
+  | { kind: 'legacy' }
+  | { kind: 'ours'; k: unknown }
+
+/**
+ * Reads a cursor back, refusing one issued by a different deployment.
+ *
+ * Two shapes predate sealing — a bare sort key from the change feed, and a
+ * base64'd `LastEvaluatedKey` — and both are indistinguishable from a corrupt
+ * value. Neither is refused: a caller holding one has done nothing wrong, and
+ * restarting a listing costs a page where an error costs the call.
+ */
+export const openCursor = (
+  workspaceRef: string,
+  cursor: string | null | undefined,
+): OpenedCursor => {
+  if (!cursor) return { kind: 'none' }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(Buffer.from(cursor, 'base64').toString('utf8'))
+  } catch {
+    return { kind: 'legacy' }
+  }
+
+  if (typeof parsed !== 'object' || parsed === null) return { kind: 'legacy' }
+  const envelope = parsed as { ref?: unknown; k?: unknown }
+  if (typeof envelope.ref !== 'string' || !('k' in envelope)) return { kind: 'legacy' }
+
+  if (envelope.ref !== workspaceRef) {
+    throw new Error(
+      'this cursor was issued by a different alayashiki; pass back the one this workspace gave you',
+    )
+  }
+  return { kind: 'ours', k: envelope.k }
+}
+
+/** How many projects one workspace may name, after normalising and deduping. */
+export const MAX_PROJECT_SCOPE = 50
+const MAX_PROJECT_NAME_LENGTH = 64
+
+/**
+ * The projects a workspace declares it covers.
+ *
+ * Deliberately stricter than `normalizeTags`, which drops anything that trims
+ * to nothing. That leniency is right for tags a caller writes freely and wrong
+ * here, where **an empty list means "everything"**: `[""]` normalising to `[]`
+ * would silently widen a workspace's scope to all work because an admin left a
+ * blank row in a form. Only an empty list on the way in means everything;
+ * anything that arrives non-empty and normalises to nothing is refused.
+ */
+export const normalizeProjectScope = (scope: readonly string[]): string[] => {
+  if (scope.length === 0) return []
+
+  const projects: string[] = []
+  for (const raw of scope) {
+    const trimmed = raw.trim()
+    const bare = trimmed.startsWith('project:') ? trimmed.slice('project:'.length).trim() : trimmed
+
+    // The argument is a project scope, so a tag from another namespace is not
+    // something to quietly store under a name that would misdescribe it.
+    if (bare.includes(':')) {
+      throw new Error(`a project scope names projects, not ${bare.split(':')[0]}: tags`)
+    }
+
+    const normalized = normalizeTagValue(bare)
+    if (normalized === '') {
+      throw new Error('a project scope may not contain an empty name; leave the list empty to cover all work')
+    }
+    if (normalized.length > MAX_PROJECT_NAME_LENGTH) {
+      throw new Error(`a project name may be at most ${MAX_PROJECT_NAME_LENGTH} characters`)
+    }
+    if (!projects.includes(normalized)) projects.push(normalized)
+  }
+
+  if (projects.length > MAX_PROJECT_SCOPE) {
+    throw new Error(`a workspace may name at most ${MAX_PROJECT_SCOPE} projects`)
+  }
+  return projects
 }

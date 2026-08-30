@@ -29,6 +29,7 @@ import {
 } from '../../shared/constants'
 import type { ObjectKind, TaskStatus } from '../../shared/constants'
 import { storesInline, utf8ByteLength } from '../../shared/content'
+import { ensureWorkspaceRef } from '../shared/workspace'
 import { newId, snippetOf } from '../../shared/ids'
 import {
   actorPk,
@@ -58,6 +59,8 @@ import {
 import {
   addressedTo,
   captureLines,
+  openCursor,
+  sealCursor,
   captureProjectTag,
   claimableByAgent,
   holdersOf,
@@ -761,6 +764,10 @@ const listObjects = async (event: ResolverEvent<ListArgs>) => {
   const { kind } = event.arguments
   const limit = Math.min(event.arguments.limit ?? 25, DRIVE_PAGE_SIZE)
 
+  const ref = await workspaceRef()
+  const opened = openCursor(ref, event.arguments.cursor)
+  const startKey = opened.kind === 'ours' ? (opened.k as Record<string, unknown>) : undefined
+
   const { Items, LastEvaluatedKey } = await client.send(
     new QueryCommand({
       TableName: table('OBJECT_TABLE'),
@@ -769,9 +776,7 @@ const listObjects = async (event: ResolverEvent<ListArgs>) => {
       ExpressionAttributeValues: { ':pk': kindUpdatedPk(WORKSPACE_ID, kind as ObjectKind) },
       ScanIndexForward: false,
       Limit: limit,
-      ExclusiveStartKey: event.arguments.cursor
-        ? JSON.parse(Buffer.from(event.arguments.cursor, 'base64').toString('utf8'))
-        : undefined,
+      ExclusiveStartKey: startKey,
     }),
   )
 
@@ -786,9 +791,7 @@ const listObjects = async (event: ResolverEvent<ListArgs>) => {
       updatedAt: String(item.updatedAt),
       lastEditedByActorId: item.lastEditedByActorId ? String(item.lastEditedByActorId) : undefined,
     })),
-    cursor: LastEvaluatedKey
-      ? Buffer.from(JSON.stringify(LastEvaluatedKey), 'utf8').toString('base64')
-      : undefined,
+    cursor: LastEvaluatedKey ? sealCursor(ref, LastEvaluatedKey) : undefined,
   }
 }
 
@@ -862,6 +865,10 @@ const listTasks = async (event: ResolverEvent<TasksArgs>) => {
   const status = event.arguments.status as TaskStatus
   const limit = Math.min(event.arguments.limit ?? 50, DRIVE_PAGE_SIZE)
 
+  const ref = await workspaceRef()
+  const opened = openCursor(ref, event.arguments.cursor)
+  const startKey = opened.kind === 'ours' ? (opened.k as Record<string, unknown>) : undefined
+
   const { Items, LastEvaluatedKey } = await client.send(
     new QueryCommand({
       TableName: table('TASK_FACET_TABLE'),
@@ -869,9 +876,7 @@ const listTasks = async (event: ResolverEvent<TasksArgs>) => {
       KeyConditionExpression: 'statusDuePk = :pk',
       ExpressionAttributeValues: { ':pk': statusDuePk(WORKSPACE_ID, status) },
       Limit: limit,
-      ExclusiveStartKey: event.arguments.cursor
-        ? JSON.parse(Buffer.from(event.arguments.cursor, 'base64').toString('utf8'))
-        : undefined,
+      ExclusiveStartKey: startKey,
     }),
   )
 
@@ -896,9 +901,7 @@ const listTasks = async (event: ResolverEvent<TasksArgs>) => {
         currentRevisionId: String(object!.currentRevisionId),
         updatedAt: String(object!.updatedAt),
       })),
-    cursor: LastEvaluatedKey
-      ? Buffer.from(JSON.stringify(LastEvaluatedKey), 'utf8').toString('base64')
-      : undefined,
+    cursor: LastEvaluatedKey ? sealCursor(ref, LastEvaluatedKey) : undefined,
   }
 }
 
@@ -1453,13 +1456,13 @@ const queryTasksByTag = async (args: {
   statuses?: readonly string[]
   limit: number
   cursor?: string | null
+  workspaceRef: string
 }): Promise<{ items: Record<string, unknown>[]; cursor?: string; hasMore: boolean }> => {
   const { driveTags, limit } = args
   const rows: { objectId: string }[] = []
   const seen = new Set<string>()
-  let startKey = args.cursor
-    ? (JSON.parse(Buffer.from(args.cursor, 'base64').toString('utf8')) as Record<string, unknown>)
-    : undefined
+  const opened = openCursor(args.workspaceRef, args.cursor)
+  let startKey = opened.kind === 'ours' ? (opened.k as Record<string, unknown>) : undefined
   let exhausted = false
 
   // One page of the index rarely survives hydrating and filtering: rows may be
@@ -1536,7 +1539,7 @@ const queryTasksByTag = async (args: {
   const hasMore = rows.length > limit || !exhausted
   return {
     items: (rows.slice(0, limit) as unknown as Record<string, unknown>[]),
-    cursor: startKey ? Buffer.from(JSON.stringify(startKey)).toString('base64') : undefined,
+    cursor: startKey ? sealCursor(args.workspaceRef, startKey) : undefined,
     hasMore,
   }
 }
@@ -1556,6 +1559,7 @@ const listTasksByTag = async (event: ResolverEvent<TaggedTasksArgs>) => {
     statuses: wantedStatus ? [wantedStatus] : undefined,
     limit,
     cursor: event.arguments.cursor,
+    workspaceRef: await workspaceRef(),
   })
   return { items, cursor }
 }
@@ -1735,6 +1739,7 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
     driveTags: [addressedTag(member.memberId)],
     statuses: ['next', 'waiting'],
     limit: ORIENT_TASK_LIMIT,
+    workspaceRef: await workspaceRef(),
   })
 
   // `byStatusDue` holds the inbox in due order, and undated tasks — which is
@@ -1973,7 +1978,9 @@ type ChangesArgs = { since?: string | null; limit?: number | null; actorId?: str
 const listChanges = async (event: ResolverEvent<ChangesArgs>) => {
   await requireMember(event)
   const limit = Math.min(event.arguments.limit ?? 50, DRIVE_PAGE_SIZE)
-  const since = event.arguments.since
+  const ref = await workspaceRef()
+  const opened = openCursor(ref, event.arguments.since)
+  const since = opened.kind === 'ours' ? (opened.k as string) : undefined
 
   const { Items, LastEvaluatedKey } = await client.send(
     new QueryCommand({
@@ -2008,7 +2015,12 @@ const listChanges = async (event: ResolverEvent<ChangesArgs>) => {
   const last = (Items ?? [])[Items?.length ? Items.length - 1 : 0]
   return {
     items,
-    cursor: items.length > 0 && last ? String(last.wsUpdatedSk) : (LastEvaluatedKey ? since : undefined),
+    cursor:
+      items.length > 0 && last
+        ? sealCursor(ref, String(last.wsUpdatedSk))
+        : LastEvaluatedKey && since
+          ? sealCursor(ref, since)
+          : undefined,
   }
 }
 
@@ -2333,6 +2345,18 @@ const loadFacet = async (objectId: string) => {
   )
   if (!Item) throw new Error('this object is not part of the tree')
   return Item
+}
+
+/**
+ * This deployment's ref, resolved once per container.
+ *
+ * It never changes after the first write, so re-reading it per request would
+ * buy nothing. Cached at module scope, which is per warm Lambda.
+ */
+let cachedRef: string | undefined
+const workspaceRef = async (): Promise<string> => {
+  cachedRef ??= await ensureWorkspaceRef(client, table('WORKSPACE_TABLE'))
+  return cachedRef
 }
 
 const loadWorkspace = async () => {
@@ -2733,6 +2757,10 @@ const listDirectory = async (event: ResolverEvent<ListDirectoryArgs>) => {
   const { parentObjectId } = event.arguments
   const limit = Math.min(event.arguments.limit ?? 50, DRIVE_PAGE_SIZE)
 
+  const ref = await workspaceRef()
+  const opened = openCursor(ref, event.arguments.cursor)
+  const startKey = opened.kind === 'ours' ? (opened.k as Record<string, unknown>) : undefined
+
   const { Items, LastEvaluatedKey } = await client.send(
     new QueryCommand({
       TableName: table('FILE_FACET_TABLE'),
@@ -2740,9 +2768,7 @@ const listDirectory = async (event: ResolverEvent<ListDirectoryArgs>) => {
       KeyConditionExpression: 'parentNamePk = :pk',
       ExpressionAttributeValues: { ':pk': parentNamePk(WORKSPACE_ID, parentObjectId) },
       Limit: limit,
-      ExclusiveStartKey: event.arguments.cursor
-        ? JSON.parse(Buffer.from(event.arguments.cursor, 'base64').toString('utf8'))
-        : undefined,
+      ExclusiveStartKey: startKey,
     }),
   )
 
@@ -2762,9 +2788,7 @@ const listDirectory = async (event: ResolverEvent<ListDirectoryArgs>) => {
         updatedAt: String(object.updatedAt),
         tags: (object.tags ?? []) as string[],
       })),
-    cursor: LastEvaluatedKey
-      ? Buffer.from(JSON.stringify(LastEvaluatedKey), 'utf8').toString('base64')
-      : undefined,
+    cursor: LastEvaluatedKey ? sealCursor(ref, LastEvaluatedKey) : undefined,
   }
 }
 

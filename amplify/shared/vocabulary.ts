@@ -72,7 +72,8 @@ const STATUS_SYNONYMS: Record<string, (typeof STATUSES)[number]> = {
 }
 
 /** A tag value: NFKC, case-folded, spaces collapsed to hyphens. */
-const value = (raw: string): string => normalizeName(raw).replace(/\s+/g, '-')
+export const normalizeTagValue = (raw: string): string => normalizeName(raw).replace(/\s+/g, '-')
+const value = normalizeTagValue
 
 /**
  * `git@github.com:owner/name.git` and `https://github.com/owner/name` are the

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  MAX_PROJECT_SCOPE,
   addressedTo,
   attributedActor,
   attributedAgent,
@@ -8,6 +9,9 @@ import {
   captureProjectTag,
   findingsToSupersede,
   mergedTaskFacet,
+  normalizeProjectScope,
+  openCursor,
+  sealCursor,
   uploadMatchesDeclaration,
   validateFinding,
 } from './decisions'
@@ -232,5 +236,71 @@ describe('captureProjectTag', () => {
     expect(captureProjectTag(undefined)).toBeUndefined()
     expect(captureProjectTag('  ')).toBeUndefined()
     expect(captureProjectTag('project:')).toBeUndefined()
+  })
+})
+
+describe('cursors carry the deployment that issued them', () => {
+  const ours = 'ref-a'
+
+  it('round-trips a key', () => {
+    const opened = openCursor(ours, sealCursor(ours, { pk: 'x', sk: 'y' }))
+    expect(opened).toEqual({ kind: 'ours', k: { pk: 'x', sk: 'y' } })
+  })
+
+  it('refuses a cursor from another alayashiki rather than skipping history', () => {
+    expect(() => openCursor(ours, sealCursor('ref-b', { pk: 'x' }))).toThrow(/different alayashiki/)
+  })
+
+  it('restarts on the change feed cursors that predate sealing', () => {
+    // A bare sort key: `{updatedAt}#{objectId}`.
+    expect(openCursor(ours, '2026-08-30T00:00:00.000Z#obj-1')).toEqual({ kind: 'legacy' })
+  })
+
+  it('restarts on a base64 LastEvaluatedKey that predates sealing', () => {
+    const old = Buffer.from(JSON.stringify({ workspaceId: 'ws-default', objectId: 'o' })).toString('base64')
+    expect(openCursor(ours, old)).toEqual({ kind: 'legacy' })
+  })
+
+  it('treats a missing cursor as the start', () => {
+    expect(openCursor(ours, undefined)).toEqual({ kind: 'none' })
+    expect(openCursor(ours, '')).toEqual({ kind: 'none' })
+  })
+
+  it('seals a bare string as readily as a key', () => {
+    expect(openCursor(ours, sealCursor(ours, 'x#y'))).toEqual({ kind: 'ours', k: 'x#y' })
+  })
+})
+
+describe('normalizeProjectScope', () => {
+  it('treats only an empty list as "everything"', () => {
+    expect(normalizeProjectScope([])).toEqual([])
+  })
+
+  it('refuses a blank entry rather than widening the scope to everything', () => {
+    // The whole point: `[""]` must not become `[]`, which means all work.
+    expect(() => normalizeProjectScope([''])).toThrow(/empty name/)
+    expect(() => normalizeProjectScope(['   '])).toThrow(/empty name/)
+    expect(() => normalizeProjectScope(['project:'])).toThrow(/empty name/)
+    expect(() => normalizeProjectScope(['acme', ''])).toThrow(/empty name/)
+  })
+
+  it('accepts a name written either with or without the namespace', () => {
+    expect(normalizeProjectScope(['project:Acme', 'acme'])).toEqual(['acme'])
+  })
+
+  it('refuses a tag from another namespace', () => {
+    expect(() => normalizeProjectScope(['repo:github.com/x/y'])).toThrow(/not repo: tags/)
+  })
+
+  it('counts the limit after deduping', () => {
+    const fifty = Array.from({ length: MAX_PROJECT_SCOPE }, (_, i) => `p${i}`)
+    expect(normalizeProjectScope([...fifty, 'p0', 'P0'])).toHaveLength(MAX_PROJECT_SCOPE)
+    expect(() => normalizeProjectScope([...fifty, 'one-more'])).toThrow(/at most 50/)
+  })
+
+  it('measures the length of what will be stored', () => {
+    // 64 after the namespace is stripped, not before.
+    expect(normalizeProjectScope([`project:${'a'.repeat(64)}`])).toHaveLength(1)
+    expect(() => normalizeProjectScope(['a'.repeat(65)])).toThrow(/at most 64/)
   })
 })

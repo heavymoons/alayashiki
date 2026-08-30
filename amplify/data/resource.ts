@@ -52,6 +52,15 @@ const schema = a
     Workspace: a
       .model({
         workspaceId: a.id().required(),
+        /**
+         * What actually names this deployment.
+         *
+         * `workspaceId` is a compiled-in constant, so every alayashiki calls
+         * itself the same thing and nothing tells two of them apart — which is
+         * how a cursor from one comes to be accepted by another. Generated
+         * once and never changed; machines use this, people use `label`.
+         */
+        workspaceRef: a.string(),
         // Decremented inside the same transaction as a demotion or ban, conditioned
         // on staying above one. Reading the count and then demoting lets two admins
         // demote each other simultaneously and leave the workspace with none.
