@@ -22,17 +22,49 @@ Nothing needs to be installed on your machine. AWS CloudShell is the documented 
 browser terminal inside the AWS console, the credentials you signed in with are already present,
 and there is no `aws configure` step at all.
 
-## Deploy — not built yet
+## Deploy
 
-The intended flow, recorded in
-[Distribution](https://github.com/heavymoons/alayashiki/wiki/Distribution):
+There is no deploy script yet — the one described in
+[Distribution](https://github.com/heavymoons/alayashiki/wiki/Distribution) and tracked in
+[#1](https://github.com/heavymoons/alayashiki/issues/1) section 5 will automate exactly what follows.
+Until then, this is the whole of it, done by hand. It works; it is just not one command.
 
-1. Create your own private copy of this repository and clone it.
-2. Run the deploy command: pre-flight checks, the IAM service role, the Amplify app and branch, the
-   first release, and a check that the deployment actually answers.
-3. Sign in to the web UI, issue an API key, and point your MCP clients at it.
+**Read "Serving from your own domain" below before step 4.** One setting cannot be changed after the
+first deploy, and it is the only step here that is not reversible.
 
-Each of those is tracked in [#1](https://github.com/heavymoons/alayashiki/issues/1) section 5.
+1. **Make your own private copy of this repository.** *Use this template*, or clone and push to a
+   repository you own. It must be one you have admin rights on: the Amplify GitHub App can only be
+   installed on those.
+
+2. **Amplify console → Create new app → GitHub**, and authorise it if you have not before. Pick your
+   copy and the branch you want deployed.
+
+   Connecting from the console is what creates the IAM service role and runs the CDK bootstrap for
+   you. Doing it any other way means writing those by hand.
+
+3. **Check the build settings.** The repository carries `amplify.yml`, so the console should show it
+   rather than asking you to write one. It deploys the backend before building the site, which
+   matters: the backend writes `amplify_outputs.json` and the site reads it at build time.
+
+4. **Set environment variables**, if you are going to serve this from your own domain — see below.
+   `ALAYASHIKI_WEBAUTHN_RP_ID` has to be set now, not later.
+
+5. **Deploy**, and wait. The first build is slower than the rest: it bootstraps CDK in this account
+   and region.
+
+6. **Open the site** at the address Amplify gives the branch, and register — see "Claiming the
+   workspace".
+
+7. **Attach your domain**, if you have one, and wait for it to validate.
+
+8. **Say what the workspace is for** at `/admin/settings`, and check what it reports about passkeys
+   before adding one.
+
+9. **Issue an API key** at `/account/keys` and point an MCP client at the Function URL shown there.
+
+**If a build fails**, the console shows the frontend log; a backend failure is in CloudFormation.
+Find the nested stack that failed and read its events, not the parent's — the parent only says which
+child failed. `DEVELOPMENT.md` has the command.
 
 ## Claiming the workspace
 
@@ -150,18 +182,12 @@ sign in at all** until an admin approves them: they receive no token, so there i
 gap in an authorization rule lets them through. No mail is sent and there is no code to enter —
 approval happens inside the workspace.
 
-The admin screen for approving them is not built yet
-([#1](https://github.com/heavymoons/alayashiki/issues/1) section 4). Until it is, an admin approves
-from the AWS CLI:
+An admin approves them at **`/admin/members`**, which lists everyone waiting. Approval creates their
+`Member` row as `member`, and is recorded in `/admin/audit` with who approved whom and when.
 
-```sh
-POOL_ID=$(aws cognito-idp list-user-pools --max-results 60 \
-  --query "UserPools[?starts_with(Name, 'amplify')].Id" --output text)
-
-aws cognito-idp admin-confirm-sign-up --user-pool-id "$POOL_ID" --username teammate@example.com
-```
-
-Approval creates their `Member` row as `member`.
+The same page promotes, demotes and bans. The last administrator cannot be demoted or banned — the
+count is checked inside the same transaction that changes the role, so two admins cannot demote each
+other simultaneously and leave the workspace with none.
 
 Membership is the only boundary the system has. Inside a workspace there is no access control:
 every member and every agent sees all of the workspace's data, and history is what makes that
@@ -182,9 +208,18 @@ aws cognito-idp admin-set-user-password \
   --user-pool-id "$POOL_ID" --username teammate@example.com --password 'An0therPassw0rd!' --permanent
 ```
 
-## Upgrading — not built yet
+## Upgrading
 
-Upgrading will be `git pull upstream <tag>` followed by a push, and it is always a fast-forward:
+There is no upgrade command. There does not need to be one:
+
+```sh
+git remote add upstream https://github.com/heavymoons/alayashiki.git   # once
+git fetch upstream
+git merge upstream/main        # or a tag
+git push                       # Amplify builds it
+```
+
+Upgrading is `git pull upstream <tag>` followed by a push, and it is always a fast-forward:
 no owner-specific value is ever tracked in the repository, so there is nothing of yours for an
 upstream change to collide with. Your configuration lives in deploy-time arguments, in
 infrastructure settings, and in the admin UI — never in a tracked file.
@@ -194,6 +229,12 @@ so an upgrade cannot produce a second admin.
 
 ## Removing it
 
-A teardown command is part of [#1](https://github.com/heavymoons/alayashiki/issues/1) section 5 and
-is not built yet. A sandbox is removed with `pnpm sandbox:delete` — see
-[DEVELOPMENT.md](DEVELOPMENT.md).
+Delete the app in the Amplify console. That takes the backend stack with it, and everything in it —
+the workspace, its history, the accounts. **There is no undo and no export**, so if any of it is
+worth keeping, read it out through the API first.
+
+The S3 bucket may survive, depending on how it was configured; check for a leftover bucket and empty
+it if you want the storage costs to stop.
+
+A one-command teardown is part of [#1](https://github.com/heavymoons/alayashiki/issues/1) section 5.
+A sandbox is removed with `pnpm sandbox:delete` — see [DEVELOPMENT.md](DEVELOPMENT.md).

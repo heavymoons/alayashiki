@@ -1,0 +1,31 @@
+# How Amplify builds this.
+#
+# Written out rather than left to the console's detection, because the order
+# matters: `ampx pipeline-deploy` writes `amplify_outputs.json`, and the static
+# export reads it at build time. A frontend built first is a frontend pointed at
+# nothing.
+version: 1
+frontend:
+  phases:
+    preBuild:
+      commands:
+        # The repository pins its package manager, and corepack is how the build
+        # image is told to honour that rather than whatever pnpm it happens to
+        # have. `--frozen-lockfile` makes a build fail on a lockfile that does
+        # not match, instead of resolving something nobody tested.
+        - corepack enable
+        - pnpm install --frozen-lockfile
+    build:
+      commands:
+        - npx ampx pipeline-deploy --branch $AWS_BRANCH --app-id $AWS_APP_ID
+        - pnpm build
+  artifacts:
+    # `next.config.ts` sets `output: 'export'`, so the site is `out/`, not
+    # `.next/`.
+    baseDirectory: out
+    files:
+      - '**/*'
+  cache:
+    paths:
+      - node_modules/**/*
+      - .next/cache/**/*

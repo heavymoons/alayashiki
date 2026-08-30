@@ -20,16 +20,46 @@ Alayashiki 自体を開発する場合は [DEVELOPMENT.ja.md](DEVELOPMENT.ja.md)
 コンソール内のブラウザターミナルで、サインインした認証情報がそのまま使え、`aws configure` の手順自体が
 ありません。
 
-## デプロイ — まだ実装されていません
+## デプロイ
 
-[Distribution](https://github.com/heavymoons/alayashiki/wiki/Distribution) に記録された想定フロー:
+deploy スクリプトはまだありません。[Distribution](https://github.com/heavymoons/alayashiki/wiki/Distribution)
+に記録され [#1](https://github.com/heavymoons/alayashiki/issues/1) のセクション5で追跡しているスクリプトは、
+**以下をそのまま自動化するもの**です。それまでは手で行います。**動きます。1コマンドでないだけです。**
 
-1. このリポジトリの private なコピーを作って clone する
-2. deploy コマンドを実行する — pre-flight、IAM service role、Amplify app と branch、初回リリース、
-   そしてデプロイが実際に応答することの検証
-3. Web UI にサインインし、API key を発行して、MCP クライアントを向ける
+**手順4の前に、下の「独自ドメインで公開する」を読んでください。** 最初のデプロイ後に変更できない設定が
+1つあり、ここで唯一やり直しの効かない手順です。
 
-いずれも [#1](https://github.com/heavymoons/alayashiki/issues/1) のセクション5で追跡しています。
+1. **このリポジトリの private なコピーを作る。** *Use this template*、または clone して自分のリポジトリへ
+   push します。**管理権限を持つリポジトリである必要があります** — Amplify の GitHub App はそこにしか
+   インストールできません
+
+2. **Amplify コンソール → 新しいアプリを作成 → GitHub**。初回は認可します。作ったコピーと、デプロイしたい
+   ブランチを選びます
+
+   **コンソールから接続することが、IAM service role の作成と CDK bootstrap を代行させる唯一の経路**です。
+   別の方法で繋ぐと、それらを自分で書くことになります
+
+3. **ビルド設定を確認する。** リポジトリに `amplify.yml` があるので、コンソールは書けと言わずにそれを
+   表示するはずです。**バックエンドをサイトより先にデプロイします**。バックエンドが
+   `amplify_outputs.json` を書き、サイトはビルド時にそれを読むためです
+
+4. **環境変数を設定する** — 独自ドメインで公開するなら。**`ALAYASHIKI_WEBAUTHN_RP_ID` は今設定します。
+   あとからではありません**
+
+5. **デプロイ**して待ちます。初回だけ遅いのは、このアカウントとリージョンで CDK の bootstrap を行うためです
+
+6. Amplify がブランチに与えたアドレスで**サイトを開き、登録**します（「workspace を取得する」）
+
+7. ドメインがあれば**追加**し、検証が通るまで待ちます
+
+8. **`/admin/settings` でこの workspace が何のためのものかを書き**、パスキーについて何と表示されるかを
+   確認してから追加します
+
+9. **`/account/keys` で API キーを発行**し、そこに表示される Function URL に MCP クライアントを向けます
+
+**ビルドが失敗したら**、フロントエンドのログはコンソールに、バックエンドの失敗は CloudFormation にあります。
+**失敗した nested stack を見つけてそのイベントを読んでください。親スタックはどの子が失敗したかしか言いません。**
+コマンドは `DEVELOPMENT.ja.md` にあります。
 
 ## workspace を取得する（最初の登録）
 
@@ -141,17 +171,12 @@ alayashiki を1つしか動かさないつもりでも、記述するのに1分�
 できません**。トークンを一切受け取らないので、認可ルールの不備で素通りする経路が存在しません。
 メールは送られず、入力する確認コードもありません。承認は workspace の内側で行います。
 
-承認用の管理画面はまだ実装されていません（[#1](https://github.com/heavymoons/alayashiki/issues/1)
-セクション4）。それまでは admin が AWS CLI から承認します。
+承認は **`/admin/members`** で行います。待機中の人が一覧されます。承認するとその人の `Member` 行が
+`member` として作られ、誰がいつ誰を承認したかが `/admin/audit` に記録されます。
 
-```sh
-POOL_ID=$(aws cognito-idp list-user-pools --max-results 60 \
-  --query "UserPools[?starts_with(Name, 'amplify')].Id" --output text)
-
-aws cognito-idp admin-confirm-sign-up --user-pool-id "$POOL_ID" --username teammate@example.com
-```
-
-承認によって、その人の `Member` 行が `member` として作られます。
+同じ画面で昇格・降格・ban も行えます。**最後の管理者は降格も ban もできません** — role を変更する
+transaction の中で数を検査しているので、2人の管理者が同時に互いを降格させて管理者ゼロにすることも
+できません。
 
 メンバーシップがこのシステムの唯一の境界です。workspace の内側にアクセス制御はありません。すべての
 メンバーとエージェントが workspace の全データを見ます。それを許容できるのは履歴があるからで、
@@ -171,9 +196,18 @@ aws cognito-idp admin-set-user-password \
   --user-pool-id "$POOL_ID" --username teammate@example.com --password 'An0therPassw0rd!' --permanent
 ```
 
-## アップグレード — まだ実装されていません
+## アップグレード
 
-アップグレードは `git pull upstream <tag>` と push になり、常に fast-forward です。owner 固有の値は
+アップグレード用のコマンドはありません。**必要もありません。**
+
+```sh
+git remote add upstream https://github.com/heavymoons/alayashiki.git   # 最初の1回
+git fetch upstream
+git merge upstream/main        # あるいはタグ
+git push                       # Amplify がビルドします
+```
+
+アップグレードは `git pull upstream <tag>` と push で、常に fast-forward です。owner 固有の値は
 リポジトリで一切 track しないため、upstream の変更と衝突する自分の変更が存在しません。設定は
 デプロイ時引数・インフラ設定・管理 UI にあり、tracked ファイルには置きません。
 
@@ -182,6 +216,11 @@ aws cognito-idp admin-set-user-password \
 
 ## 撤去する
 
-teardown コマンドは [#1](https://github.com/heavymoons/alayashiki/issues/1) のセクション5に含まれ、
-まだ実装されていません。sandbox の削除は `pnpm sandbox:delete` です
-（[DEVELOPMENT.ja.md](DEVELOPMENT.ja.md)）。
+Amplify コンソールでアプリを削除します。バックエンドのスタックも一緒に消え、その中のすべて——workspace、
+履歴、アカウント——が消えます。**取り消しも書き出しもありません。** 残したいものがあるなら、先に API から
+読み出してください。
+
+S3 バケットは設定によっては残ります。ストレージ料金を止めたいなら、残っていないか確認して空にしてください。
+
+1コマンドの teardown は [#1](https://github.com/heavymoons/alayashiki/issues/1) のセクション5に含まれます。
+sandbox の削除は `pnpm sandbox:delete` です（[DEVELOPMENT.ja.md](DEVELOPMENT.ja.md)）。
