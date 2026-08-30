@@ -227,8 +227,26 @@ export const captureProjectTag = (project: string | null | undefined): string | 
  * two of them is one mixed-up variable away from losing history without an
  * error anywhere.
  */
+/**
+ * Marks a sealed cursor, and makes an *older* deployment fail safely.
+ *
+ * The prefix is not decoration. During a rollout the deployments cannot be
+ * updated at once, so a sealed cursor will reach a server that has never heard
+ * of the envelope and will use it raw as a `wsUpdatedSk > :since` bound. Bare
+ * base64 begins with `ey`, which sorts after every real key (`2026-...`), so
+ * that server would answer with nothing and skip history — exactly the silent
+ * skip this was written to stop, back again for the length of the rollout.
+ *
+ * `!` sorts before every key a feed can hold, so an old server reads it as
+ * "from the beginning" and re-sends. Repeats are safe; gaps are not. It is
+ * outside the base64 alphabet, so it cannot occur by accident, and an old
+ * listing that tries to decode it throws rather than paging from somewhere
+ * arbitrary.
+ */
+const SEAL = '!'
+
 export const sealCursor = (workspaceRef: string, k: unknown): string =>
-  Buffer.from(JSON.stringify({ ref: workspaceRef, k })).toString('base64')
+  SEAL + Buffer.from(JSON.stringify({ ref: workspaceRef, k })).toString('base64')
 
 export type OpenedCursor =
   | { kind: 'none' }
@@ -250,9 +268,13 @@ export const openCursor = (
 ): OpenedCursor => {
   if (!cursor) return { kind: 'none' }
 
+  // Anything without the mark predates sealing: a bare sort key, or a base64'd
+  // `LastEvaluatedKey`.
+  if (!cursor.startsWith(SEAL)) return { kind: 'legacy' }
+
   let parsed: unknown
   try {
-    parsed = JSON.parse(Buffer.from(cursor, 'base64').toString('utf8'))
+    parsed = JSON.parse(Buffer.from(cursor.slice(SEAL.length), 'base64').toString('utf8'))
   } catch {
     return { kind: 'legacy' }
   }
@@ -453,4 +475,23 @@ export const validateWorkspaceDescription = (input: {
   }
 
   return { label, purpose: input.purpose, projectScope: normalizeProjectScope(input.projectScope) }
+}
+
+/**
+ * The scope a settings form means, from the text somebody typed.
+ *
+ * An empty scope means "all work", so this must never turn typed characters
+ * into one: a box holding only spaces means somebody meant to type a name, and
+ * silently reading it as "everything" is the widening this whole path exists to
+ * prevent. Only a box with nothing in it is empty.
+ *
+ * Trailing blank lines are dropped because every textarea has them and nobody
+ * typed them. Blank lines *between* names are kept, and refused by the server.
+ */
+export const scopeFromForm = (text: string): string[] => {
+  if (text === '') return []
+  const lines = text.split('\n')
+  const lastNamed = lines.reduce((last, line, i) => (line.trim() !== '' ? i : last), -1)
+  // Nothing usable anywhere: send it as typed so the server says so.
+  return lastNamed === -1 ? lines : lines.slice(0, lastNamed + 1)
 }

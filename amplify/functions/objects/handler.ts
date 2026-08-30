@@ -1840,7 +1840,9 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
   const workspace = await loadWorkspace()
   return {
     identity: {
-      workspaceRef: String(workspace.workspaceRef ?? ''),
+      // Through the same path as everything else: a row that predates the field
+      // is backfilled here rather than reported as having no identity.
+      workspaceRef: await workspaceRef(),
       label: workspace.label as string | undefined,
       purpose: workspace.purpose as string | undefined,
       projectScope: (workspace.projectScope ?? []) as string[],

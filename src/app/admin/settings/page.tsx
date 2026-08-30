@@ -3,6 +3,7 @@
 import Link from 'next/link'
 import { useEffect, useState } from 'react'
 
+import { scopeFromForm } from '@/../amplify/shared/decisions'
 import { client } from '@/lib/client'
 import { loadSession } from '@/lib/session'
 import type { Session } from '@/lib/session'
@@ -20,14 +21,14 @@ const PURPOSES = [
   {
     value: 'project',
     label: 'A project',
-    hint: 'Read by the people working on it. The most specific audience there is.',
+    hint: 'Kept for the people working on it. The most specific audience there is.',
   },
   {
     value: 'organization',
     label: 'An organization',
-    hint: 'Read by a group of people — a company, a department, a team.',
+    hint: 'Kept for a group of people — a company, a department, a team.',
   },
-  { value: 'personal', label: 'You alone', hint: 'Nobody else reads this workspace.' },
+  { value: 'personal', label: 'One person', hint: 'Kept for you rather than for a group.' },
 ] as const
 
 export default function Settings() {
@@ -66,13 +67,7 @@ export default function Settings() {
     setBusy(true)
     setError(null)
     setSaved(false)
-    // Blank lines are dropped here because a textarea always has them; a line
-    // with something unusable in it is the server's to refuse, not this form's
-    // to guess at.
-    const projectScope = scope
-      .split('\n')
-      .map((line) => line.trim())
-      .filter((line) => line !== '')
+    const projectScope = scopeFromForm(scope)
     const { errors } = await client.mutations.describeWorkspace({ label, purpose, projectScope })
     setBusy(false)
     if (errors?.length) {
@@ -144,7 +139,7 @@ export default function Settings() {
             </label>
 
             <fieldset>
-              <legend>Who reads it</legend>
+              <legend>What it is kept for</legend>
               {PURPOSES.map((option) => (
                 <label key={option.value} className="choice">
                   <input
@@ -167,6 +162,13 @@ export default function Settings() {
             <p className="hint">
               Leave it empty to cover all work. Bare names — `acme-b`, not `project:acme-b`,
               though both are accepted.
+            </p>
+            <p className="hint">
+              <strong>None of this restricts access.</strong> Every active member of this workspace
+              reads everything in it, whichever purpose you pick. What you are describing is what the
+              workspace is <em>for</em>, so that an agent connected to several knows which one a
+              thing belongs in. To keep somebody out, do not admit them —{' '}
+              <Link href="/admin/members">Members</Link> is where that is decided.
             </p>
 
             <button type="submit" disabled={busy}>

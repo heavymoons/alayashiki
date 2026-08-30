@@ -18,7 +18,7 @@
     "sandbox:delete": "ampx sandbox delete",
     "start": "next start",
     "test": "vitest run --exclude \"**/*.integration.test.ts\"",
-    "test:integration": "vitest run **/*.integration.test.ts",
+    "test:integration": "vitest run integration.test.ts",
     "test:watch": "vitest"
   },
   "dependencies": {

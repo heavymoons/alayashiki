@@ -117,7 +117,14 @@ const readWorkspaceIdentity = async (event: ResolverEvent<{ actorId?: string | n
   await requireMember(event)
   const workspaceRef = await ensureWorkspaceRef(client, table('WORKSPACE_TABLE'))
   const { Item } = await client.send(
-    new GetCommand({ TableName: table('WORKSPACE_TABLE'), Key: { workspaceId: WORKSPACE_ID } }),
+    new GetCommand({
+      TableName: table('WORKSPACE_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID },
+      // An admin saving and then reconnecting an agent is the ordinary case, and
+      // an eventually consistent read there hands back the label they just
+      // replaced.
+      ConsistentRead: true,
+    }),
   )
   return identityOf(Item, workspaceRef)
 }

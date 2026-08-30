@@ -35,6 +35,7 @@ const PLACEMENT: Section = {
     '"What is true now?" is state: put it in one living document per subject with record_finding, and record a new version when it changes rather than adding a second document beside it. The revision history keeps every earlier version, so consolidating loses nothing.',
     'Open a finding with a paragraph that stands on its own. That paragraph is what find_context shows, and it is what another agent decides on before spending a read on the whole thing.',
     'When a finding grows past what someone would read in one sitting, split it by a narrower anchor — a specific url: or a narrower project: — rather than letting it sprawl.',
+    'When placement names a kind of workspace and two of the ones you are connected to answer to it — two organizations covering the same work, or two with the same purpose and the same scope — do not pick one. Follow the project\'s AGENTS.md if it says which; otherwise ask the person. A record written to the wrong one of two is worse than one not yet written, because nobody knows to look for it.',
     'Every finding says how widely it holds: here, organization, or anywhere. The reply says which other connected workspaces should also have it, and whether their copy would be the authoritative one. Follow it where the readers there would use the finding; copying everything everywhere leaves nobody able to tell which version is current.',
     'A copy is written with originRef and originObjectId naming where it was FIRST recorded — not the workspace you copied it from. A chain of hops is not something anyone will follow, and the reply to a copy asks for nothing further, so placing something is one pass rather than a loop.',
     'Placing one thing, do not write it into the same workspace twice.',
@@ -98,15 +99,20 @@ const identityText = (identity: WorkspaceIdentity | undefined): string[] => {
   const scope = identity.projectScope ?? []
   const audience =
     identity.purpose === 'personal'
-      ? 'you alone'
+      ? 'one person'
       : identity.purpose === 'project'
         ? `the people working on ${scope.length > 0 ? scope.join(', ') : 'this project'}`
-        : 'everyone in this organization'
+        : 'an organization'
 
   return [
     `Label:        ${identity.label ?? '(unnamed)'}`,
-    `Shared with:  ${audience} (${identity.purpose})`,
+    `Kept for:     ${audience} (${identity.purpose})`,
     `Covers:       ${scope.length > 0 ? scope.join(', ') : 'all work'}`,
+    '',
+    // Said plainly because the words invite the opposite reading: `personal`
+    // sounds like a privacy boundary and is not one. It is a declaration of
+    // what a workspace is kept for, and it restricts nothing.
+    'That is what this workspace is kept for, not who can read it. Every active member of it reads everything in it, whatever the purpose says — see the rules below.',
   ]
 }
 
@@ -168,13 +174,55 @@ export const instructionsText = (identity?: WorkspaceIdentity): string =>
  * `@AGENTS.md` import: prose asking an agent to go and read another file is
  * advice, and an import is a mechanism.
  */
-export const agentsBlockText = (endpoint = 'https://<your deployment>.lambda-url.<region>.on.aws/'): string =>
-  [
+export type ConnectedWorkspace = {
+  endpoint: string
+  label?: string
+  purpose?: string
+  projectScope?: readonly string[]
+}
+
+const PLACEHOLDER: ConnectedWorkspace = {
+  endpoint: 'https://<your deployment>.lambda-url.<region>.on.aws/',
+}
+
+/**
+ * How the connected workspaces are introduced, as a list rather than a line.
+ *
+ * A repository with a project workspace and a personal one needs the reader to
+ * know both exist and which is which, because the placement rules below are
+ * written in terms of purpose. One endpoint on one line cannot say that.
+ */
+const connectionLines = (workspaces: readonly ConnectedWorkspace[]): string[] => {
+  if (workspaces.length === 1 && !workspaces[0]!.label) {
+    return [`MCP endpoint: \`${workspaces[0]!.endpoint}\` with \`Authorization: Bearer alk_...\`.`]
+  }
+
+  return [
+    `Connected workspaces, each with \`Authorization: Bearer alk_...\`:`,
+    '',
+    '| Workspace | Kept for | Covers | Endpoint |',
+    '| --- | --- | --- | --- |',
+    ...workspaces.map((workspace) => {
+      const covers = workspace.projectScope?.length ? workspace.projectScope.join(', ') : 'all work'
+      return `| ${workspace.label ?? '(unnamed)'} | ${workspace.purpose ?? '(undescribed)'} | ${covers} | \`${workspace.endpoint}\` |`
+    }),
+    '',
+    'Purpose says what a workspace is kept for, not who may read it: every active member of a workspace reads everything in it. To keep somebody out, do not admit them to that workspace.',
+  ]
+}
+
+export const agentsBlockText = (
+  connections: string | readonly ConnectedWorkspace[] = [PLACEHOLDER],
+): string => {
+  const workspaces =
+    typeof connections === 'string' ? [{ endpoint: connections }] : [...connections]
+
+  return [
     '## Alayashiki',
     '',
     PREAMBLE,
     '',
-    `MCP endpoint: \`${endpoint}\` with \`Authorization: Bearer alk_...\`.`,
+    ...connectionLines(workspaces),
     '',
     ...SECTIONS.flatMap((section) => [`### ${section.heading}`, '', ...section.lines.map((line) => `- ${line}`), '']),
     '### Before connecting an environment to this workspace',
@@ -182,3 +230,4 @@ export const agentsBlockText = (endpoint = 'https://<your deployment>.lambda-url
     '- Connect only where the work is shareable with everyone in the workspace. That judgement is made once, per environment, by a person — not per write, by an agent.',
     '',
   ].join('\n')
+}

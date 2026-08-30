@@ -12,6 +12,7 @@ import {
   normalizeProjectScope,
   openCursor,
   placementAdvice,
+  scopeFromForm,
   sealCursor,
   uploadMatchesDeclaration,
   validateFinding,
@@ -254,6 +255,16 @@ describe('cursors carry the deployment that issued them', () => {
     expect(() => openCursor(ours, sealCursor('ref-b', { pk: 'x' }))).toThrow(/different alayashiki/)
   })
 
+  it('marks a sealed cursor so an older deployment restarts rather than skipping', () => {
+    const sealed = sealCursor(ours, 'x')
+    expect(sealed.startsWith('!')).toBe(true)
+    // A deployment that has never heard of the envelope uses this raw as a
+    // `wsUpdatedSk > :since` bound. It must sort before every real key, or it
+    // answers with nothing and the history in between is lost.
+    expect(sealed < '2026-08-30T00:00:00.000Z#obj-1').toBe(true)
+    expect(sealed < '0').toBe(true)
+  })
+
   it('restarts on the change feed cursors that predate sealing', () => {
     // A bare sort key: `{updatedAt}#{objectId}`.
     expect(openCursor(ours, '2026-08-30T00:00:00.000Z#obj-1')).toEqual({ kind: 'legacy' })
@@ -408,5 +419,27 @@ describe('validateWorkspaceDescription', () => {
 
   it('refuses a blank scope entry rather than widening to all work', () => {
     expect(() => validateWorkspaceDescription({ ...ok, projectScope: ['acme-b', ''] })).toThrow(/empty name/)
+  })
+})
+
+describe('scopeFromForm', () => {
+  it('reads an empty box as "all work"', () => {
+    expect(scopeFromForm('')).toEqual([])
+  })
+
+  it('does not turn typed characters into "all work"', () => {
+    // The bug this exists to stop: a box of spaces became [], which is every
+    // project rather than none.
+    expect(scopeFromForm('   ')).toEqual(['   '])
+    expect(scopeFromForm('\n\n')).not.toEqual([])
+  })
+
+  it('drops the trailing blank lines a textarea always has', () => {
+    expect(scopeFromForm('acme-b\n')).toEqual(['acme-b'])
+    expect(scopeFromForm('acme-a\nacme-b\n\n')).toEqual(['acme-a', 'acme-b'])
+  })
+
+  it('keeps a blank line between names, for the server to refuse', () => {
+    expect(scopeFromForm('acme-a\n\nacme-b')).toEqual(['acme-a', '', 'acme-b'])
   })
 })
