@@ -355,10 +355,10 @@ export default function Home() {
           {passkeyDomainWrong ? (
             <p role="alert">
               This site is served from <strong>{servedFrom}</strong>, but a passkey made here would
-              be bound to <strong>{relyingParty}</strong>, so it would not work.{' '}
-              <strong>Do not add one yet.</strong> An administrator should set{' '}
-              <code>ALAYASHIKI_WEBAUTHN_RP_ID</code> to <code>{servedFrom}</code> in the Amplify app
-              and redeploy. Sign in with your password until then.
+              be bound to <strong>{relyingParty}</strong>, so it would not work. Adding one is
+              disabled. Sign in with your password, and see{' '}
+              <Link href="/admin/settings">this workspace</Link> for what an administrator has to
+              change.
             </p>
           ) : null}
           {passkeys.length === 0 ? (
@@ -377,7 +377,9 @@ export default function Home() {
               ))}
             </ul>
           )}
-          <button type="button" onClick={addPasskey} disabled={busy}>
+          {/* Gated on the same condition as the warning: a registration that is
+              known to fail should not be offered. */}
+          <button type="button" onClick={addPasskey} disabled={busy || passkeyDomainWrong}>
             {busy ? 'Working…' : 'Add a passkey'}
           </button>
         </section>

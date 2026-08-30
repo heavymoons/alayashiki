@@ -124,7 +124,13 @@ Two consequences worth knowing before changing it:
   `describe-user-pool`, which returns null for them whether or not they are set.
 - Cognito will not accept them as an **update** to an existing pool — CloudFormation fails with
   `User pool attributes cannot be changed after a user pool has been created`, and the sandbox has
-  to be recreated. A fresh deployment is unaffected.
+  to be recreated. A fresh deployment is unaffected. **This holds for a real deployment too**, where
+  recreating the pool means losing every account, which is why `SETUP` settles the relying party
+  before the first deploy rather than after.
+- Changing it leaves the stack and the pool disagreeing. Deploying a new relying party against an
+  existing sandbox failed as above **and the pool's live WebAuthn configuration changed anyway** —
+  `get-user-pool-mfa-config` reported the new value while CloudFormation reported failure. Read the
+  pool, not the template, when you need to know what is in force.
 
 ## Exercising the bootstrap
 

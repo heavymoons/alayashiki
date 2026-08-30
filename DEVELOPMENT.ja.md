@@ -118,7 +118,13 @@ User Pool は `webAuthnRelyingPartyId` を持ちます。これは**アプリが
   後者は設定の有無にかかわらず null を返します
 - 既存 User Pool への**更新としては受け付けられません**。CloudFormation が
   `User pool attributes cannot be changed after a user pool has been created` で失敗し、sandbox の
-  作り直しが必要になります。新規デプロイでは起きません
+  作り直しが必要になります。新規デプロイでは起きません。**これは本番のデプロイでも同じ**で、そこでの
+  pool 作り直しは**全アカウントの喪失**を意味します。`SETUP` が relying party を最初のデプロイより前に
+  決めさせているのはそのためです
+- 変更すると **stack と pool が食い違った状態で残ります**。既存の sandbox に新しい relying party を
+  デプロイしたところ、上記のとおり失敗した**にもかかわらず pool の WebAuthn 設定は変わっていました** —
+  `get-user-pool-mfa-config` は新しい値を返し、CloudFormation は失敗を報告していました。**何が有効かを
+  知る必要があるときは、template ではなく pool を読んでください**
 
 ## bootstrap を実際に動かす
 

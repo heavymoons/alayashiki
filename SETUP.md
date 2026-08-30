@@ -51,43 +51,55 @@ A passkey is bound to a domain. On the Amplify default domain there is **nothing
 backend works its own out from the build — `main.<appId>.amplifyapp.com` for a branch called `main`.
 A local sandbox has no such domain and uses `localhost`, which is what a sandbox wants.
 
-**On a custom domain there is one setting, and the order it is done in matters.**
+### Serving from your own domain — decide this before the first deploy
 
-### Serving from your own domain
+Passkeys work on a custom domain. **What does not work is switching to one afterwards**, and the
+reason is worse than losing passkeys:
 
-Passkeys work on a custom domain. They will not survive being moved onto one afterwards — a passkey
-is bound to the relying party it was created under, and there is no migration — so the domain is
-worth settling before the first passkey exists rather than after.
+```text
+[CFNUpdateNotSupportedError] User pool attributes cannot be changed after a
+                             user pool has been created.
+Resolution: remove `defineAuth` from your backend, deploy, then add it back.
+            Note that this will delete any users stored in your UserPool.
+```
 
-**Decide the relying party first.** It is the domain, without a scheme or a path. If you might ever
-serve the site from more than one host under the same name — `alayashiki.example.com` now,
+That is the observed result of changing `ALAYASHIKI_WEBAUTHN_RP_ID` on a deployment that already
+exists — the deploy fails, and the only way forward deletes every account. **Set it before the first
+deploy or not at all.**
+
+**Decide the relying party first.** It is a domain, with no scheme and no path. If the site might
+ever be served from more than one host under the same name — `alayashiki.example.com` now,
 `example.com` later — use **the apex**, `example.com`: a relying party may be the served host or a
-registrable suffix of it, so the apex covers both while a subdomain covers only itself. You cannot
-widen it later without invalidating what exists.
+registrable suffix of it, never the other way round, so the apex covers both while a subdomain covers
+only itself. Widening it later is the same one-way change as any other.
 
 Then, in this order:
 
-1. **Deploy** and open the site on its `amplifyapp.com` address.
-2. **Register the first account** — with a password. **Do not add a passkey yet.**
-3. **Attach the domain** in the Amplify console and wait for it to validate.
-4. **Set `ALAYASHIKI_WEBAUTHN_RP_ID`** in the Amplify app's environment variables to the domain you
-   decided on, and **redeploy** — an environment variable does not reach the backend until a build.
-5. **Check `/admin/settings`.** It shows which domain passkeys bind to, and says so plainly if the
-   site is being served from a different one. The sign-in page says the same thing beside the passkey
-   list, which is where the mistake would otherwise be made.
-6. **Now add passkeys**, from the site on its own domain.
+1. **Create the Amplify app** and connect the repository, but **do not deploy yet**. If the first
+   build has already run, that is fine — as long as nobody has registered an account, see below.
+2. **Set `ALAYASHIKI_WEBAUTHN_RP_ID`** in the Amplify app's environment variables to the domain you
+   decided on.
+3. **Deploy.** The user pool is created with that relying party, and it is now fixed.
+4. **Attach the domain** in the Amplify console and wait for it to validate.
+5. **Check `/admin/settings`** once you are signed in. It reports the domain passkeys bind to and
+   says so plainly if the site is served from a different one.
+6. **Register accounts and add passkeys**, from the site on its own domain.
 
-Steps 2 and 6 are separated on purpose: everything else can be done in any order, but a passkey made
-before step 4 is a passkey made against the wrong domain.
+**If you have already deployed without it**, the fix is to recreate the user pool, which deletes
+every account. On day one, with only your own account and no data, that costs nothing — do it now
+rather than later. Delete the app's backend stack, set the variable, and deploy again. **Once other
+people have signed up, this stops being cheap**, which is why it comes first.
 
-**If you already registered one against the wrong domain**, nothing is lost. Sign in with your
-password, remove the passkey from the list on the front page, finish step 4, and register it again.
+**On the Amplify default domain** the backend works the value out from the build, and there is
+usually nothing to set. Usually, not always: Amplify's default subdomain comes from the branch's
+*display name*, which starts out as the branch name and can be changed, while the build only
+publishes the branch name. **So check `/admin/settings` before anybody registers a passkey.** While
+there are no accounts, a wrong value costs a redeploy.
 
-**Why the domain is not detected automatically:** it is attached after the first deploy, attaching it
-does not rebuild the backend, and a branch can carry several — there is no moment at which following
-it would be right. And if it did follow, **attaching a domain would silently invalidate every passkey
-registered until then**, with nobody having asked for that. A setting you cannot undo should be
-somebody's decision, made once.
+**Why a custom domain is not detected automatically:** it is attached after the first deploy,
+attaching it does not rebuild the backend, and a branch can carry several — there is no moment at
+which following it would be right. And a value that cannot be changed afterwards should be
+somebody's decision, made once, not something that moves on its own.
 
 **Add a passkey once you are in.** It is bound to this site's domain, so a copy of it is worth
 nothing anywhere else, and signing in stops involving a password at all. Cognito requires a signed-in

@@ -9,7 +9,10 @@ describe('amplifyBranchDomain', () => {
     )
   })
 
-  it('forms the subdomain the way Amplify does', () => {
+  it('guesses a subdomain for a branch name that cannot be one', () => {
+    // Amplify's real prefix comes from the branch's displayName, which the
+    // build does not publish. This is the guess; the settings page is what
+    // catches it being wrong, while correcting it is still free.
     expect(amplifyBranchDomain({ AWS_APP_ID: 'd1abc', AWS_BRANCH: 'feature/Thing' })).toBe(
       'feature-thing.d1abc.amplifyapp.com',
     )
