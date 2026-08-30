@@ -45,6 +45,18 @@ Passwords need six characters and nothing else — no required character classes
 own floor, not a choice made here. Length is what costs an attacker anything; composition rules
 mostly produce one predictable substitution of a short word, written down somewhere.
 
+### Passkeys and the domain they are bound to
+
+**You do not have to configure anything for this.** A passkey is bound to a domain, and the backend
+works its own out from the Amplify build — `main.<appId>.amplifyapp.com` for a branch called `main`.
+A local sandbox has no such domain and uses `localhost`, which is what a sandbox wants.
+
+**If you are going to serve this from a custom domain, set it before anybody registers a passkey.**
+Add `ALAYASHIKI_WEBAUTHN_RP_ID` to the Amplify app's environment variables, with the domain the site
+will actually be served from, and deploy. **Changing it later invalidates every passkey already
+registered** — they are bound to the relying party they were made under, and there is no migration.
+This is the one thing worth deciding before the first sign-in rather than after.
+
 **Add a passkey once you are in.** It is bound to this site's domain, so a copy of it is worth
 nothing anywhere else, and signing in stops involving a password at all. Cognito requires a signed-in
 session to register one, so the order is: register with a password, add a passkey, then use it.

@@ -3,6 +3,7 @@ import { PolicyStatement } from 'aws-cdk-lib/aws-iam'
 import { FunctionUrlAuthType } from 'aws-cdk-lib/aws-lambda'
 
 import { auth } from './auth/resource'
+import { relyingPartyId } from './shared/deployment'
 import { artifacts } from './functions/artifacts/resource'
 import { postConfirmation } from './auth/post-confirmation/resource'
 import { preSignUp } from './auth/pre-sign-up/resource'
@@ -115,13 +116,16 @@ cfnUserPool.policies = {
  *   priced above Lite, which is worth knowing before deploying;
  * - the **relying party id**, which must be the domain the app is served from —
  *   a passkey registered under one is not offered under another. It arrives as
- *   a deploy-time argument rather than a tracked value, since it belongs to the
- *   owner's deployment, and defaults to `localhost` for a sandbox;
+ *   worked out from the Amplify build environment rather than configured, since
+ *   an owner who has to set it by hand and does not will register passkeys
+ *   against `localhost` and discover it at sign-in rather than at deploy. A
+ *   custom domain overrides it — and must, before anybody registers a passkey,
+ *   because changing it invalidates every one already made;
  * - **user verification**, required rather than preferred: a passkey that
  *   authenticates without a biometric or PIN is only the device, not the person.
  */
 cfnUserPool.userPoolTier = 'ESSENTIALS'
-cfnUserPool.webAuthnRelyingPartyId = process.env.ALAYASHIKI_WEBAUTHN_RP_ID ?? 'localhost'
+cfnUserPool.webAuthnRelyingPartyId = relyingPartyId(process.env)
 cfnUserPool.webAuthnUserVerification = 'required'
 
 /**
