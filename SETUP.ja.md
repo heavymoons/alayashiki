@@ -29,9 +29,23 @@ deploy スクリプトはまだありません。[Distribution](https://github.c
 **手順4の前に、下の「独自ドメインで公開する」を読んでください。** 最初のデプロイ後に変更できない設定が
 1つあり、ここで唯一やり直しの効かない手順です。
 
-1. **このリポジトリの private なコピーを作る。** *Use this template*、または clone して自分のリポジトリへ
-   push します。**管理権限を持つリポジトリである必要があります** — Amplify の GitHub App はそこにしか
-   インストールできません
+1. **このリポジトリの private なコピーを、clone して push することで作る。**
+
+   ```sh
+   git clone https://github.com/heavymoons/alayashiki.git
+   cd alayashiki
+   git remote rename origin upstream
+   git remote add origin https://github.com/<you>/<your-copy>.git
+   git push -u origin main
+   ```
+
+   **管理権限を持つリポジトリである必要があります** — Amplify の GitHub App はそこにしかインストール
+   できません。
+
+   **GitHub の *Use this template* は使いません。** あれは**履歴の無いリポジトリ**を作るので、このリポジトリ
+   と**共通の祖先を持ちません**。そうなるとアップグレードは merge ですらなく、git が「無関係な履歴は
+   統合しない」と拒否する作業になります。clone なら履歴が残り、**それがアップグレードを常に fast-forward に
+   している当のもの**です。fork も使えません。public リポジトリの fork は private にできないからです
 
 2. **Amplify コンソール → 新しいアプリを作成 → GitHub**。初回は認可します。作ったコピーと、デプロイしたい
    ブランチを選びます

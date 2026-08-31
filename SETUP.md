@@ -32,9 +32,24 @@ Until then, this is the whole of it, done by hand. It works; it is just not one 
 **Read "Serving from your own domain" below before step 4.** One setting cannot be changed after the
 first deploy, and it is the only step here that is not reversible.
 
-1. **Make your own private copy of this repository.** *Use this template*, or clone and push to a
-   repository you own. It must be one you have admin rights on: the Amplify GitHub App can only be
-   installed on those.
+1. **Make your own private copy of this repository — by cloning and pushing.**
+
+   ```sh
+   git clone https://github.com/heavymoons/alayashiki.git
+   cd alayashiki
+   git remote rename origin upstream
+   git remote add origin https://github.com/<you>/<your-copy>.git
+   git push -u origin main
+   ```
+
+   It must be a repository you have admin rights on: the Amplify GitHub App can only be installed on
+   those.
+
+   **Not GitHub's *Use this template*.** That makes a repository with no history, which leaves it
+   with no ancestor in common with this one — and then upgrading is not a merge at all, but git
+   refusing to combine unrelated histories. Cloning keeps the history, which is what makes every
+   upgrade a fast-forward. A fork is no good either: a fork of a public repository cannot be made
+   private.
 
 2. **Amplify console → Create new app → GitHub**, and authorise it if you have not before. Pick your
    copy and the branch you want deployed.
