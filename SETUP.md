@@ -85,13 +85,25 @@ here that is not reversible. "Serving from your own domain" below is the whole o
    actually serve the site from. Leave it unset if you are staying on the `amplifyapp.com` address
    Amplify gives the branch; the backend works that out on its own.
 
-   **It has to be here, in this wizard.** Finishing the wizard starts a build, that build creates the
-   Cognito user pool, and the relying party is fixed from that moment: setting the variable
-   afterwards makes the *next* deploy fail, with recreating the pool — and losing every account — as
-   the only way forward. See "Serving from your own domain" below.
+   **It goes in this wizard.** Finishing it starts a build, that build creates the Cognito user
+   pool, and the relying party is fixed from then on.
 
 4. **Finish the wizard.** The first build starts, and takes longer than later ones: it bootstraps CDK
    in this account and region.
+
+5. **Set the hosting platform to static**, while that build runs. This app is a static export, and
+   Amplify defaults a Next.js repository to server-side hosting.
+
+   ```sh
+   aws amplify update-app    --app-id <appId> --platform WEB
+   aws amplify update-branch --app-id <appId> --branch-name main --framework "Web"
+   ```
+
+6. **Deploy again**, so the build lands on the right platform.
+
+   ```sh
+   aws amplify start-job --app-id <appId> --branch-name main --job-type RELEASE
+   ```
 
 5. **Set the hosting platform to static**, while that build runs. This app is a static export, and
    Amplify defaults a Next.js repository to server-side hosting.
@@ -121,10 +133,6 @@ here that is not reversible. "Serving from your own domain" below is the whole o
 
 10. **Issue an API key** at `/account/keys` and point an MCP client at the Function URL shown there.
 
-**If a build fails**, the console shows the frontend log; a backend failure is in CloudFormation.
-Find the nested stack that failed and read its events, not the parent's — the parent only says which
-child failed. `DEVELOPMENT.md` has the command.
-
 ## Claiming the workspace
 
 Open the deployed site and register. **The first account to register becomes this workspace's
@@ -144,19 +152,8 @@ A local sandbox has no such domain and uses `localhost`, which is what a sandbox
 
 ### Serving from your own domain — decide this before the first deploy
 
-Passkeys work on a custom domain. **What does not work is switching to one afterwards**, and the
-reason is worse than losing passkeys:
-
-```text
-[CFNUpdateNotSupportedError] User pool attributes cannot be changed after a
-                             user pool has been created.
-Resolution: remove `defineAuth` from your backend, deploy, then add it back.
-            Note that this will delete any users stored in your UserPool.
-```
-
-That is the observed result of changing `ALAYASHIKI_WEBAUTHN_RP_ID` on a deployment that already
-exists — the deploy fails, and the only way forward deletes every account. **Set it before the first
-deploy or not at all.**
+Passkeys are bound to a domain, and the domain is fixed when the user pool is created. It cannot be
+changed afterwards, so it is settled before the first deploy.
 
 **Decide the relying party first.** It is a domain, with no scheme and no path.
 
@@ -177,11 +174,6 @@ does not arise.
 into the wizard at step 3b, and the build that step 4 starts is what creates the user pool with it.
 Step 9 is where you check what it actually became, and it comes before adding any passkey on
 purpose.
-
-**If you have already deployed without it**, the fix is to recreate the user pool, which deletes
-every account. On day one, with only your own account and no data, that costs nothing — do it now
-rather than later. Delete the app's backend stack, set the variable, and deploy again. **Once other
-people have signed up, this stops being cheap**, which is why it comes first.
 
 **On the Amplify default domain** the backend works the value out from the build, and there is
 usually nothing to set. Usually, not always: Amplify's default subdomain comes from the branch's
