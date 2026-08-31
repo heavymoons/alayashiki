@@ -58,10 +58,14 @@ const workspaces = () => {
 
   const collect = (servers) => {
     for (const [name, server] of Object.entries(servers ?? {})) {
-      if (!name.toLowerCase().includes('alayashiki')) continue
       const url = server?.url
       const authorization = server?.headers?.Authorization
-      if (url && authorization && !found.has(url)) found.set(url, { name, url, authorization })
+      // Recognised by the key it is reached with, not by what it was named.
+      // Somebody running a personal and a team workspace side by side will call
+      // them whatever suits them, and a name nobody promised is not something
+      // to depend on. `alk_` is alayashiki's own key format.
+      if (!url || !/Bearer\s+alk_/.test(authorization ?? '')) continue
+      if (!found.has(url)) found.set(url, { name, url, authorization })
     }
   }
 
@@ -129,6 +133,35 @@ const writeCursor = (workspace, cursor) => {
   }
 }
 
+/**
+ * What the workspace calls itself, rather than what this machine calls it.
+ *
+ * The MCP entry's name is local: two people connected to the same team
+ * workspace may have named it differently, and neither name is the one an
+ * admin set. `orient` reports the declared label, so the heading says the same
+ * thing everywhere. Cached beside the cursor, because it changes about never.
+ */
+const labelPath = (workspace) => `${cursorPath(workspace)}.label`
+
+const labelFor = async (workspace) => {
+  try {
+    return readFileSync(labelPath(workspace), 'utf8').trim() || workspace.name
+  } catch {
+    // Only worth a call at session start; later prompts use what it wrote.
+    if (mode !== 'start') return workspace.name
+    const oriented = await call(workspace, 'orient', { limit: 1 })
+    const label = oriented?.orient?.identity?.label
+    if (!label) return workspace.name
+    try {
+      mkdirSync(CURSORS, { recursive: true })
+      writeFileSync(labelPath(workspace), label)
+    } catch {
+      // Naming it by its local entry next time is a small loss.
+    }
+    return label
+  }
+}
+
 const line = (row) => {
   const tags = (row.tags ?? []).filter((tag) => !tag.startsWith('userId:')).join(' ')
   return `- ${row.title}${tags ? ` [${tags}]` : ''}\n  ${(row.snippet ?? '').slice(0, 200)}`
@@ -157,6 +190,7 @@ const cursorForNow = async (workspace) => {
 
 const start = async (workspace) => {
   const anchor = repoAnchor(payload.cwd)
+  const label = await labelFor(workspace)
   const out = []
 
   if (anchor) {
@@ -165,7 +199,7 @@ const start = async (workspace) => {
     const current = items.filter((item) => item.status !== 'superseded')
     if (current.length > 0) {
       out.push(
-        `### ${workspace.name} already knows about ${anchor}`,
+        `### ${label} already knows about ${anchor}`,
         ...current.map(line),
         '',
         'Read any of these in full with get_object before planning work they touch.',
@@ -204,7 +238,7 @@ const prompt = async (workspace) => {
   if (rows.length === 0) return []
 
   return [
-    `### Written in ${workspace.name} since this session last looked`,
+    `### Written in ${await labelFor(workspace)} since this session last looked`,
     ...rows.map(line),
     '',
     'Another agent may be working on the same thing. Read what touches yours.',
