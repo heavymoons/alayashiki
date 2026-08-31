@@ -65,8 +65,11 @@ const workspaces = () => {
     }
   }
 
+  // User-level servers are reachable from anywhere; a project-scoped one only
+  // from its own project. Collecting every project's would mean asking a
+  // sandbox about work in an unrelated repository.
   collect(config.mcpServers)
-  for (const project of Object.values(config.projects ?? {})) collect(project?.mcpServers)
+  collect(config.projects?.[payload.cwd ?? process.cwd()]?.mcpServers)
   return [...found.values()]
 }
 
