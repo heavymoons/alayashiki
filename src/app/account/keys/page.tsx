@@ -3,6 +3,7 @@
 import Link from 'next/link'
 import { useEffect, useState } from 'react'
 
+import outputs from '../../../../amplify_outputs.json'
 import { client } from '@/lib/client'
 import { t } from '@/lib/i18n'
 import { useViewer } from '@/lib/viewer'
@@ -93,6 +94,26 @@ await load()
         A key lets an agent reach this workspace over MCP as you. What it writes carries your name in
         the revision history, so a key is a loan of your identity rather than a role of its own.
       </p>
+
+      {/*
+        The endpoint belongs beside the key, because neither is any use without
+        the other and this is the one screen where somebody has both in hand.
+        It comes from the deployment's own outputs rather than being written
+        down anywhere a person could get it wrong.
+      */}
+      <section className="endpoint">
+        <h2>Where to point a client</h2>
+        <p>
+          <code>{outputs.custom?.mcpEndpoint ?? 'not deployed'}</code>
+        </p>
+        <p className="hint">
+          With <code>Authorization: Bearer alk_…</code>, using a key from below. See{' '}
+          <a href="https://github.com/heavymoons/alayashiki/blob/main/docs/connecting-agents.md">
+            connecting agents
+          </a>
+          .
+        </p>
+      </section>
 
       <form onSubmit={issue}>
         <label>
