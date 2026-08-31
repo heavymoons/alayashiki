@@ -195,13 +195,18 @@ const orientation = async (caller: Caller): Promise<string> => {
     }
     return lines.join('\n')
   } catch (error) {
-    console.error(
-      JSON.stringify({
-        event: 'orientation.failed',
-        message: error instanceof Error ? error.message : String(error),
-      }),
-    )
-    return ''
+    const message = error instanceof Error ? error.message : String(error)
+    console.error(JSON.stringify({ event: 'orientation.failed', message }))
+    // Still connect: an agent with the shipped rules and no local conventions
+    // is far better off than one that cannot connect at all. But say so in the
+    // instructions rather than only in the logs — silence here looks exactly
+    // like a workspace that has no conventions yet, which is why this went
+    // unnoticed from the first slice until somebody called `orient` directly.
+    return [
+      '## This workspace',
+      `Its guides, recent activity and tag vocabulary could not be read: ${message}`,
+      'Work without them, and tell whoever runs this workspace.',
+    ].join('\n')
   }
 }
 

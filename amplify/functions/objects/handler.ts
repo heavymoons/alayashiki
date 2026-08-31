@@ -1808,6 +1808,10 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
     title: String(object.title),
     snippet: object.snippet ? String(object.snippet) : undefined,
     tags: (object.tags ?? []) as string[],
+    // Required by `ObjectSummary`, and required in practice: a summary is what
+    // a caller decides to read or edit from, and editing needs the revision it
+    // saw.
+    currentRevisionId: String(object.currentRevisionId),
     updatedAt: String(object.updatedAt),
     lastEditedByActorId: object.lastEditedByActorId ? String(object.lastEditedByActorId) : undefined,
   })
