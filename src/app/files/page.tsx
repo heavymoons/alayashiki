@@ -5,8 +5,7 @@ import { useEffect, useState } from 'react'
 
 import { client } from '@/lib/client'
 import { t } from '@/lib/i18n'
-import { loadSession } from '@/lib/session'
-import type { Session } from '@/lib/session'
+import { useViewer } from '@/lib/viewer'
 
 type Entry = {
   objectId: string
@@ -20,7 +19,7 @@ type Entry = {
 const ROOT = 'root'
 
 export default function Files() {
-  const [session, setSession] = useState<Session>({ kind: 'loading' })
+  const viewer = useViewer()
   // The trail is how a path is shown without one being stored: names are not
   // identity here, so the UI remembers where it walked.
   const [trail, setTrail] = useState<{ objectId: string; title: string }[]>([
@@ -34,11 +33,11 @@ export default function Files() {
   const here = trail[trail.length - 1]?.objectId ?? ROOT
 
   useEffect(() => {
-    loadSession().then(async (found) => {
-      setSession(found)
-      if (found.kind === 'signedIn' && found.viewer) await load(ROOT)
-    })
-  }, [])
+    if (!viewer) return
+    void (async () => {
+await load(ROOT)
+    })()
+  }, [viewer])
 
   const load = async (parentObjectId: string) => {
     const { data, errors } = await client.queries.listDirectory({ parentObjectId, limit: 100 })
@@ -96,20 +95,14 @@ export default function Files() {
     window.open(data.url, '_blank', 'noreferrer')
   }
 
-  if (session.kind === 'loading') {
+  if (!viewer) {
     return (
-      <main className="shell">
-        <p>{t('common.loading')}</p>
-      </main>
-    )
-  }
-
-  if (session.kind !== 'signedIn' || !session.viewer) {
-    return (
-      <main className="shell">
-        <h1>{t('nav.files')}</h1>
-        <p>{session.kind === 'failed' ? session.message : 'No session in this tab.'}</p>
-        <Link href="/">{t('auth.signIn')}</Link>
+      <main className="page">
+        <p>
+          Your account exists but has not been admitted to this workspace yet. An administrator
+          approves it from the members screen; nothing here answers until then.
+        </p>
+        <Link href="/">Back</Link>
       </main>
     )
   }
@@ -118,7 +111,7 @@ export default function Files() {
     <main className="shell wide">
       <header className="bar">
         <h1>{t('nav.files')}</h1>
-        <Link href="/">{session.viewer.email || session.viewer.memberId}</Link>
+        <Link href="/">{viewer.email || viewer.memberId}</Link>
       </header>
 
       <nav className="row">

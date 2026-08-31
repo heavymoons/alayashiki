@@ -5,8 +5,7 @@ import { useEffect, useState } from 'react'
 
 import { client } from '@/lib/client'
 import { t } from '@/lib/i18n'
-import { loadSession } from '@/lib/session'
-import type { Session } from '@/lib/session'
+import { useViewer } from '@/lib/viewer'
 
 type Key = {
   keyId: string
@@ -18,7 +17,7 @@ type Key = {
 }
 
 export default function Keys() {
-  const [session, setSession] = useState<Session>({ kind: 'loading' })
+  const viewer = useViewer()
   const [keys, setKeys] = useState<Key[]>([])
   const [label, setLabel] = useState('')
   /** Held only until the page is left. The server cannot show it again. */
@@ -27,11 +26,11 @@ export default function Keys() {
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
-    loadSession().then(async (found) => {
-      setSession(found)
-      if (found.kind === 'signedIn' && found.viewer) await load()
-    })
-  }, [])
+    if (!viewer) return
+    void (async () => {
+await load()
+    })()
+  }, [viewer])
 
   const load = async () => {
     const { data, errors } = await client.queries.listApiKeys()
@@ -71,24 +70,14 @@ export default function Keys() {
     await load()
   }
 
-  if (session.kind === 'loading') {
+  if (!viewer) {
     return (
-      <main className="shell">
-        <p>{t('common.loading')}</p>
-      </main>
-    )
-  }
-
-  if (session.kind !== 'signedIn' || !session.viewer) {
-    return (
-      <main className="shell">
-        <h1>{t('nav.keys')}</h1>
+      <main className="page">
         <p>
-          {session.kind === 'failed'
-            ? session.message
-            : 'No session in this tab. A session lasts until the tab is closed.'}
+          Your account exists but has not been admitted to this workspace yet. An administrator
+          approves it from the members screen; nothing here answers until then.
         </p>
-        <Link href="/">{t('auth.signIn')}</Link>
+        <Link href="/">Back</Link>
       </main>
     )
   }
@@ -97,7 +86,7 @@ export default function Keys() {
     <main className="shell wide">
       <header className="bar">
         <h1>{t('nav.keys')}</h1>
-        <Link href="/">{session.viewer.email || session.viewer.memberId}</Link>
+        <Link href="/">{viewer.email || viewer.memberId}</Link>
       </header>
 
       <p className="lede">

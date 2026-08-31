@@ -6,8 +6,7 @@ import { useEffect, useState } from 'react'
 import { client } from '@/lib/client'
 import { t } from '@/lib/i18n'
 import { Markdown } from '@/lib/markdown'
-import { loadSession } from '@/lib/session'
-import type { Session } from '@/lib/session'
+import { useViewer } from '@/lib/viewer'
 
 type Scope = 'workspace' | 'personal'
 
@@ -19,7 +18,7 @@ type Scope = 'workspace' | 'personal'
  * so this page is where conventions are actually set, not a settings screen.
  */
 export default function Guides() {
-  const [session, setSession] = useState<Session>({ kind: 'loading' })
+  const viewer = useViewer()
   const [scope, setScope] = useState<Scope>('workspace')
   const [content, setContent] = useState('')
   const [saved, setSaved] = useState<Record<Scope, string>>({ workspace: '', personal: '' })
@@ -28,11 +27,11 @@ export default function Guides() {
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
-    loadSession().then(async (found) => {
-      setSession(found)
-      if (found.kind === 'signedIn' && found.viewer) await load()
-    })
-  }, [])
+    if (!viewer) return
+    void (async () => {
+await load()
+    })()
+  }, [viewer])
 
   const load = async () => {
     const { data, errors } = await client.queries.orient({ limit: 1 })
@@ -71,20 +70,14 @@ export default function Guides() {
     }
   }
 
-  if (session.kind === 'loading') {
+  if (!viewer) {
     return (
-      <main className="shell">
-        <p>{t('common.loading')}</p>
-      </main>
-    )
-  }
-
-  if (session.kind !== 'signedIn' || !session.viewer) {
-    return (
-      <main className="shell">
-        <h1>Guides</h1>
-        <p>{session.kind === 'failed' ? session.message : t('auth.noSession')}</p>
-        <Link href="/">{t('auth.signIn')}</Link>
+      <main className="page">
+        <p>
+          Your account exists but has not been admitted to this workspace yet. An administrator
+          approves it from the members screen; nothing here answers until then.
+        </p>
+        <Link href="/">Back</Link>
       </main>
     )
   }
@@ -93,7 +86,7 @@ export default function Guides() {
     <main className="shell wide">
       <header className="bar">
         <h1>Guides</h1>
-        <Link href="/">{session.viewer.email || session.viewer.memberId}</Link>
+        <Link href="/">{viewer.email || viewer.memberId}</Link>
       </header>
 
       <p className="lede">

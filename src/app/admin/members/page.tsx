@@ -5,8 +5,7 @@ import { useEffect, useState } from 'react'
 
 import { client } from '@/lib/client'
 import { t } from '@/lib/i18n'
-import { loadSession } from '@/lib/session'
-import type { Session } from '@/lib/session'
+import { useViewer } from '@/lib/viewer'
 
 type MemberRow = {
   memberId: string
@@ -19,18 +18,18 @@ type MemberRow = {
 type PendingRow = { username: string; email?: string | null; requestedAt?: string | null }
 
 export default function Members() {
-  const [session, setSession] = useState<Session>({ kind: 'loading' })
+  const viewer = useViewer()
   const [members, setMembers] = useState<MemberRow[]>([])
   const [pending, setPending] = useState<PendingRow[]>([])
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
-    loadSession().then(async (found) => {
-      setSession(found)
-      if (found.kind === 'signedIn' && found.viewer?.role === 'admin') await load()
-    })
-  }, [])
+    if (viewer?.role !== 'admin') return
+    void (async () => {
+await load()
+    })()
+  }, [viewer])
 
   const load = async () => {
     const { data, errors } = await client.queries.listMembers()
@@ -57,37 +56,27 @@ export default function Members() {
     }
   }
 
-  if (session.kind === 'loading') {
+  if (!viewer) {
     return (
-      <main className="shell">
-        <p>{t('common.loading')}</p>
+      <main className="page">
+        <p>
+          Your account exists but has not been admitted to this workspace yet. An administrator
+          approves it from the members screen; nothing here answers until then.
+        </p>
+        <Link href="/">Back</Link>
       </main>
     )
   }
 
-  if (session.kind !== 'signedIn' || !session.viewer) {
+  if (viewer.role !== 'admin') {
     return (
-      <main className="shell">
-        <h1>{t('nav.members')}</h1>
-        <p>{session.kind === 'failed' ? session.message : 'No session in this tab.'}</p>
-        <Link href="/">{t('auth.signIn')}</Link>
+      <main className="page">
+        <p>This screen is for administrators.</p>
+        <Link href="/">Back</Link>
       </main>
     )
   }
 
-  if (session.viewer.role !== 'admin') {
-    return (
-      <main className="shell">
-        <h1>{t('nav.members')}</h1>
-        {/* Membership is the only boundary here; managing it is the only thing
-            being an administrator means. */}
-        <p>Managing membership is for administrators.</p>
-        <Link href="/">{t('common.back')}</Link>
-      </main>
-    )
-  }
-
-  const viewer = session.viewer
 
   return (
     <main className="shell wide">

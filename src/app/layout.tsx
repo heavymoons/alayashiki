@@ -1,7 +1,8 @@
 import type { Metadata } from 'next'
 import type { ReactNode } from 'react'
 
-import outputs from '../../amplify_outputs.json'
+import { viewerOnServer } from '@/lib/viewer-server'
+import { ViewerProvider } from '@/lib/viewer'
 
 import './globals.css'
 
@@ -10,36 +11,25 @@ export const metadata: Metadata = {
   description: 'Your serverless backend for AI agents',
 }
 
-export default function RootLayout({ children }: { children: ReactNode }) {
+/**
+ * Who is asking is resolved here, once, and handed down.
+ *
+ * The alternative — every page asking for itself — is a rule each new page has
+ * to remember, and the page that forgets is the one that renders as though
+ * nobody is signed in.
+ *
+ * What is handed down is identity. Nothing below decides access from it: the
+ * data API refuses what must be refused, for this app and for the MCP tools
+ * with the same code.
+ */
+export default async function RootLayout({ children }: { children: ReactNode }) {
+  const viewer = await viewerOnServer()
+
   return (
     <html lang="en">
-      <head>
-        {/*
-          Strict by construction: no inline scripts of our own, nothing loaded
-          from anywhere but this origin, and no framing. A static export has no
-          server to set headers, so this is where the policy lives — hosting
-          headers can repeat it, but the app should not depend on that being
-          configured.
-
-          `connect-src` names the two backends the browser actually talks to,
-          which are read from the deployment's own outputs rather than hardcoded.
-        */}
-        <meta
-          httpEquiv="Content-Security-Policy"
-          content={[
-            "default-src 'self'",
-            "script-src 'self' 'unsafe-inline'",
-            "style-src 'self' 'unsafe-inline'",
-            "img-src 'self' data: blob:",
-            `connect-src 'self' ${outputs.data.url} https://cognito-idp.${outputs.auth.aws_region}.amazonaws.com https://*.amazonaws.com`,
-            "frame-ancestors 'none'",
-            "base-uri 'none'",
-            "form-action 'none'",
-            "object-src 'none'",
-          ].join('; ')}
-        />
-      </head>
-      <body>{children}</body>
+      <body>
+        <ViewerProvider viewer={viewer}>{children}</ViewerProvider>
+      </body>
     </html>
   )
 }

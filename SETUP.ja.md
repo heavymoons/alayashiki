@@ -89,28 +89,14 @@ deploy スクリプトはまだありません。[Distribution](https://github.c
 4. **ウィザードを完了します。** 初回ビルドが始まります。初回だけ遅いのは、このアカウントとリージョンで
    CDK の bootstrap を行うためです
 
-5. **そのビルドが走っているあいだに、ホスティングを静的に設定します。** このアプリは静的書き出しですが、
-   Amplify は Next.js のリポジトリをサーバーサイドホスティングとして扱います
+5. Amplify がブランチに与えたアドレスで**サイトを開き、登録**します（「workspace を取得する」）
 
-   ```sh
-   aws amplify update-app    --app-id <appId> --platform WEB
-   aws amplify update-branch --app-id <appId> --branch-name main --framework "Web"
-   ```
+6. ドメインがあれば**追加**し、検証が通るまで待ちます
 
-6. **もう一度デプロイします。**
-
-   ```sh
-   aws amplify start-job --app-id <appId> --branch-name main --job-type RELEASE
-   ```
-
-7. Amplify がブランチに与えたアドレスで**サイトを開き、登録**します（「workspace を取得する」）
-
-8. ドメインがあれば**追加**し、検証が通るまで待ちます
-
-9. **`/admin/settings` でこの workspace が何のためのものかを書き**、パスキーについて何と表示されるかを
+7. **`/admin/settings` でこの workspace が何のためのものかを書き**、パスキーについて何と表示されるかを
    確認してから追加します
 
-10. **`/account/keys` で API キーを発行**し、そこに表示される Function URL に MCP クライアントを向けます
+8. **`/account/keys` で API キーを発行**し、そこに表示される Function URL に MCP クライアントを向けます
 
 ## workspace を取得する（最初の登録）
 
@@ -148,7 +134,7 @@ relying party を共有すると、**ブラウザが片方のパスキーをも�
 この問題は起きません。
 
 **決めたあとは、上のデプロイ手順が既に正しい順序になっています** — 変数はウィザード内の手順3bで入れ、
-手順4で始まるビルドがそれを持った user pool を作ります。実際に何になったかを確認するのが手順9で、
+手順4で始まるビルドがそれを持った user pool を作ります。実際に何になったかを確認するのが手順7で、
 **それがパスキー追加より前に置かれているのは意図的**です。
 
 **Amplify の既定ドメインなら**、バックエンドがビルドから値を組み立てるので、通常は設定不要です。

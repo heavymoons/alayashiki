@@ -5,8 +5,7 @@ import { useEffect, useState } from 'react'
 
 import { scopeFromForm } from '@/../amplify/shared/decisions'
 import { client } from '@/lib/client'
-import { loadSession } from '@/lib/session'
-import type { Session } from '@/lib/session'
+import { useViewer } from '@/lib/viewer'
 
 type Identity = {
   workspaceRef: string
@@ -33,7 +32,7 @@ const PURPOSES = [
 ] as const
 
 export default function Settings() {
-  const [session, setSession] = useState<Session>({ kind: 'loading' })
+  const viewer = useViewer()
   const [identity, setIdentity] = useState<Identity | null>(null)
   const [label, setLabel] = useState('')
   const [purpose, setPurpose] = useState<string>('personal')
@@ -43,11 +42,10 @@ export default function Settings() {
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
-    loadSession().then(async (found) => {
-      setSession(found)
-      if (found.kind === 'signedIn') await load()
-    })
-  }, [])
+    void (async () => {
+await load()
+    })()
+  }, [viewer])
 
   const load = async () => {
     const { data, errors } = await client.queries.readWorkspaceIdentity({})
@@ -79,18 +77,18 @@ export default function Settings() {
     await load()
   }
 
-  if (session.kind === 'loading') return <main className="page" />
-  if (session.kind !== 'signedIn' || !session.viewer) {
+  if (!viewer) {
     return (
       <main className="page">
         <p>
-          <Link href="/">Sign in</Link> first.
+          Your account exists but has not been admitted to this workspace yet. An administrator
+          approves it from the members screen; nothing here answers until then.
         </p>
+        <Link href="/">Back</Link>
       </main>
     )
   }
 
-  const viewer = session.viewer
   const isAdmin = viewer.role === 'admin'
   const undescribed = !identity?.describedAt
   // A passkey is bound to a relying party, and the relying party must be a

@@ -94,29 +94,15 @@ here that is not reversible. "Serving from your own domain" below is the whole o
 4. **Finish the wizard.** The first build starts, and takes longer than later ones: it bootstraps CDK
    in this account and region.
 
-5. **Set the hosting platform to static**, while that build runs. This app is a static export, and
-   Amplify defaults a Next.js repository to server-side hosting.
-
-   ```sh
-   aws amplify update-app    --app-id <appId> --platform WEB
-   aws amplify update-branch --app-id <appId> --branch-name main --framework "Web"
-   ```
-
-6. **Deploy again**, so the build lands on the right platform.
-
-   ```sh
-   aws amplify start-job --app-id <appId> --branch-name main --job-type RELEASE
-   ```
-
-7. **Open the site** at the address Amplify gives the branch, and register — see "Claiming the
+5. **Open the site** at the address Amplify gives the branch, and register — see "Claiming the
    workspace".
 
-8. **Attach your domain**, if you have one, and wait for it to validate.
+6. **Attach your domain**, if you have one, and wait for it to validate.
 
-9. **Say what the workspace is for** at `/admin/settings`, and check what it reports about passkeys
+7. **Say what the workspace is for** at `/admin/settings`, and check what it reports about passkeys
    before adding one.
 
-10. **Issue an API key** at `/account/keys` and point an MCP client at the Function URL shown there.
+8. **Issue an API key** at `/account/keys` and point an MCP client at the Function URL shown there.
 
 ## Claiming the workspace
 
@@ -157,7 +143,7 @@ does not arise.
 
 **Once you have decided, the deploy above already has this in the right order** — the variable goes
 into the wizard at step 3b, and the build that step 4 starts is what creates the user pool with it.
-Step 9 is where you check what it actually became, and it comes before adding any passkey on
+Step 7 is where you check what it actually became, and it comes before adding any passkey on
 purpose.
 
 **On the Amplify default domain** the backend works the value out from the build, and there is

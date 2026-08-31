@@ -6,8 +6,7 @@ import { useEffect, useState } from 'react'
 import { Markdown } from '@/lib/markdown'
 import { client } from '@/lib/client'
 import { t } from '@/lib/i18n'
-import { loadSession } from '@/lib/session'
-import type { Session } from '@/lib/session'
+import { useViewer } from '@/lib/viewer'
 
 type Summary = {
   objectId: string
@@ -42,7 +41,7 @@ const parseTags = (value: string): string[] =>
 const MACHINE_TAG = /^(userId|objectId|agent):/
 
 export default function Notes() {
-  const [session, setSession] = useState<Session>({ kind: 'loading' })
+  const viewer = useViewer()
   const [notes, setNotes] = useState<Summary[]>([])
   const [editing, setEditing] = useState<Editing>(null)
   const [title, setTitle] = useState('')
@@ -54,11 +53,11 @@ export default function Notes() {
   const [preview, setPreview] = useState('')
 
   useEffect(() => {
-    loadSession().then(async (found) => {
-      setSession(found)
-      if (found.kind === 'signedIn' && found.viewer) await load()
-    })
-  }, [])
+    if (!viewer) return
+    void (async () => {
+await load()
+    })()
+  }, [viewer])
 
   const load = async () => {
     const { data, errors } = await client.queries.listObjectsByKind({ kind: 'note', limit: 50 })
@@ -152,49 +151,18 @@ export default function Notes() {
     await load()
   }
 
-  if (session.kind === 'loading') {
+  if (!viewer) {
     return (
-      <main className="shell">
-        <p>{t('common.loading')}</p>
-      </main>
-    )
-  }
-
-  if (session.kind === 'anonymous') {
-    return (
-      <main className="shell">
-        <h1>{t('nav.notes')}</h1>
+      <main className="page">
         <p>
-          No session in this tab. A session lasts until the tab is closed — it is not carried into a
-          new tab, and nothing is left behind on this machine afterwards.
+          Your account exists but has not been admitted to this workspace yet. An administrator
+          approves it from the members screen; nothing here answers until then.
         </p>
-        <Link href="/">{t('auth.signIn')}</Link>
+        <Link href="/">Back</Link>
       </main>
     )
   }
 
-  if (session.kind === 'failed') {
-    return (
-      <main className="shell">
-        <h1>{t('nav.notes')}</h1>
-        <p>You are signed in, but the membership lookup failed.</p>
-        <p className="error">{session.message}</p>
-        <Link href="/">{t('common.back')}</Link>
-      </main>
-    )
-  }
-
-  if (!session.viewer) {
-    return (
-      <main className="shell">
-        <h1>{t('nav.notes')}</h1>
-        <p>This account holds no active membership in this workspace, so it reaches nothing.</p>
-        <Link href="/">{t('common.back')}</Link>
-      </main>
-    )
-  }
-
-  const viewer = session.viewer
 
   return (
     <main className="shell wide">

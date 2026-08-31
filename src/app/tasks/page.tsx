@@ -5,8 +5,7 @@ import { useEffect, useState } from 'react'
 
 import { client } from '@/lib/client'
 import { t } from '@/lib/i18n'
-import { loadSession } from '@/lib/session'
-import type { Session } from '@/lib/session'
+import { useViewer } from '@/lib/viewer'
 
 type Task = {
   objectId: string
@@ -34,7 +33,7 @@ const EXPLANATION: Record<(typeof STATUSES)[number], string> = {
 }
 
 export default function Tasks() {
-  const [session, setSession] = useState<Session>({ kind: 'loading' })
+  const viewer = useViewer()
   const [status, setStatus] = useState<(typeof STATUSES)[number]>('inbox')
   const [tasks, setTasks] = useState<Task[]>([])
   const [title, setTitle] = useState('')
@@ -43,12 +42,12 @@ export default function Tasks() {
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
-    loadSession().then(async (found) => {
-      setSession(found)
-      if (found.kind === 'signedIn' && found.viewer) await load(status)
-    })
+    if (!viewer) return
+    void (async () => {
+await load(status)
+    })()
     // The status filter drives its own reload below.
-  }, [])
+  }, [viewer])
 
   const load = async (which: (typeof STATUSES)[number]) => {
     const { data, errors } = await client.queries.listTasks({ status: which, limit: 50 })
@@ -106,20 +105,14 @@ export default function Tasks() {
     await load(status)
   }
 
-  if (session.kind === 'loading') {
+  if (!viewer) {
     return (
-      <main className="shell">
-        <p>{t('common.loading')}</p>
-      </main>
-    )
-  }
-
-  if (session.kind !== 'signedIn' || !session.viewer) {
-    return (
-      <main className="shell">
-        <h1>{t('nav.tasks')}</h1>
-        <p>{session.kind === 'failed' ? session.message : 'No session in this tab.'}</p>
-        <Link href="/">{t('auth.signIn')}</Link>
+      <main className="page">
+        <p>
+          Your account exists but has not been admitted to this workspace yet. An administrator
+          approves it from the members screen; nothing here answers until then.
+        </p>
+        <Link href="/">Back</Link>
       </main>
     )
   }
@@ -128,7 +121,7 @@ export default function Tasks() {
     <main className="shell wide">
       <header className="bar">
         <h1>{t('nav.tasks')}</h1>
-        <Link href="/">{session.viewer.email || session.viewer.memberId}</Link>
+        <Link href="/">{viewer.email || viewer.memberId}</Link>
       </header>
 
       <form onSubmit={create}>

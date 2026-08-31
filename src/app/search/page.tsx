@@ -5,8 +5,7 @@ import { useEffect, useState } from 'react'
 
 import { client } from '@/lib/client'
 import { t } from '@/lib/i18n'
-import { loadSession } from '@/lib/session'
-import type { Session } from '@/lib/session'
+import { useViewer } from '@/lib/viewer'
 
 type Row = {
   objectId: string
@@ -19,7 +18,7 @@ type Row = {
 }
 
 export default function Search() {
-  const [session, setSession] = useState<Session>({ kind: 'loading' })
+  const viewer = useViewer()
   const [anchors, setAnchors] = useState('')
   const [rows, setRows] = useState<Row[]>([])
   const [vocabulary, setVocabulary] = useState<{ namespace: string; tags: { tag: string; count: number }[] }[]>([])
@@ -27,9 +26,8 @@ export default function Search() {
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
-    loadSession().then(async (found) => {
-      setSession(found)
-      if (found.kind === 'signedIn' && found.viewer) {
+    if (!viewer) return
+    void (async () => {
         // The vocabulary in use, so a search starts from tags that exist rather
         // than from guesses about what someone might have typed.
         const { data } = await client.queries.orient({ limit: 5 })
@@ -42,9 +40,8 @@ export default function Search() {
             })),
           })),
         )
-      }
-    })
-  }, [])
+    })()
+  }, [viewer])
 
   const run = async (query: string) => {
     setError(null)
@@ -75,20 +72,14 @@ export default function Search() {
     }
   }
 
-  if (session.kind === 'loading') {
+  if (!viewer) {
     return (
-      <main className="shell">
-        <p>{t('common.loading')}</p>
-      </main>
-    )
-  }
-
-  if (session.kind !== 'signedIn' || !session.viewer) {
-    return (
-      <main className="shell">
-        <h1>{t('nav.search')}</h1>
-        <p>{session.kind === 'failed' ? session.message : 'No session in this tab.'}</p>
-        <Link href="/">{t('auth.signIn')}</Link>
+      <main className="page">
+        <p>
+          Your account exists but has not been admitted to this workspace yet. An administrator
+          approves it from the members screen; nothing here answers until then.
+        </p>
+        <Link href="/">Back</Link>
       </main>
     )
   }
@@ -97,7 +88,7 @@ export default function Search() {
     <main className="shell wide">
       <header className="bar">
         <h1>{t('nav.search')}</h1>
-        <Link href="/">{session.viewer.email || session.viewer.memberId}</Link>
+        <Link href="/">{viewer.email || viewer.memberId}</Link>
       </header>
 
       <form
