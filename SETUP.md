@@ -74,20 +74,34 @@ here that is not reversible. "Serving from your own domain" below is the whole o
    time. If the console offers to write its own build spec instead, stop and say so — a site built
    before its backend points at nothing.
 
-   **The app has to be a static site, not a Next.js server.** Amplify sees Next.js in the repository
-   and defaults to SSR hosting (`WEB_COMPUTE`), which is the wrong guess here: `next.config.ts` sets
-   `output: 'export'`, so the build produces plain files in `out/` and no server. If the console
-   lets you choose, choose static hosting. It usually does not ask, so check once the app exists and
-   fix it there:
+   **The app has to be a static site, not a Next.js server, and Amplify will get this wrong.** It
+   sees Next.js in the repository and hosts it as SSR — a fair guess about the framework and the
+   wrong one here, because `next.config.ts` sets `output: 'export'`: the build produces plain files
+   in `out/` and no server at all. The console has no setting for this, so **expect the first
+   deployment to fail** and fix it afterwards.
+
+   It is recorded in two places, and fixing only one leaves it broken:
 
    ```sh
-   aws amplify get-app --app-id <appId> --query 'app.platform' --output text   # want: WEB
-   aws amplify update-app --app-id <appId> --platform WEB
+   aws amplify get-app --app-id <appId> --query 'app.platform' --output text            # want: WEB
+   aws amplify list-branches --app-id <appId> --query 'branches[].framework' --output text  # want: Web
+
+   aws amplify update-app    --app-id <appId> --platform WEB
+   aws amplify update-branch --app-id <appId> --branch-name main --framework "Web"
    ```
 
-   Left as `WEB_COMPUTE`, **the build succeeds and the deployment fails** with
-   `CustomerError: Can't find required-server-files.json in build output directory` — a file only an
-   SSR build produces. Setting the platform and redeploying is the whole fix; nothing else is wrong.
+   Then redeploy — from the console, or:
+
+   ```sh
+   aws amplify start-job --app-id <appId> --branch-name main --job-type RELEASE
+   ```
+
+   Until then, **the build succeeds and the deployment fails** with `CustomerError: Can't find
+   required-server-files.json in build output directory`, a file only an SSR build produces.
+
+   **Nothing else is wrong when this happens**, and there is nothing to recreate: the failure is in
+   the deployment step, after the backend has been built and deployed. Your environment variable, the
+   user pool and its relying party are already correct.
 
    **b. Set the environment variable, under Advanced settings**, if you will serve this from your own
    domain:
