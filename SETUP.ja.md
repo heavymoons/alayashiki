@@ -70,36 +70,6 @@ deploy スクリプトはまだありません。[Distribution](https://github.c
    書こうとしたら、そこで止めて報告してください** — バックエンドより先にビルドされたサイトは、どこも
    指していません
 
-   **アプリは静的サイトであって Next.js サーバーではありません。そして Amplify はこれを必ず間違えます。**
-   リポジトリに Next.js を見つけて SSR としてホストします。フレームワークの判定としては妥当ですが、
-   ここでは誤りです。`next.config.ts` が `output: 'export'` なので、ビルドは `out/` に素のファイルを吐き、
-   **サーバーは1つも動きません**。**コンソールにこの設定はありません**。**初回のデプロイは失敗するものと
-   思って**、あとから直します。
-
-   **記録されている場所が2つあり、片方だけ直すと壊れたままです:**
-
-   ```sh
-   aws amplify get-app --app-id <appId> --query 'app.platform' --output text            # 期待値: WEB
-   aws amplify list-branches --app-id <appId> --query 'branches[].framework' --output text  # 期待値: Web
-
-   aws amplify update-app    --app-id <appId> --platform WEB
-   aws amplify update-branch --app-id <appId> --branch-name main --framework "Web"
-   ```
-
-   そのあと再デプロイします。コンソールから、または:
-
-   ```sh
-   aws amplify start-job --app-id <appId> --branch-name main --job-type RELEASE
-   ```
-
-   直すまでは、**ビルドは成功してデプロイだけが失敗**します。
-   `CustomerError: Can't find required-server-files.json in build output directory` — SSR ビルドしか
-   作らないファイルです。
-
-   **これが起きても他は何も壊れていませんし、作り直すものもありません。** 失敗しているのはデプロイ段階で、
-   **バックエンドは既にビルドされデプロイされています**。環境変数も user pool も relying party も、
-   すべて正しい状態です
-
    **b. 詳細設定（Advanced settings）で環境変数を設定する** — 独自ドメインで公開するなら:
 
    ```text
@@ -115,23 +85,34 @@ deploy スクリプトはまだありません。[Distribution](https://github.c
    **次のデプロイが失敗**し、pool の作り直し——**全アカウントの喪失**——が唯一の前進手段になります。
    下の「独自ドメインで公開する」を参照
 
-4. **ウィザードを完了し、ビルドを待ちます。** 初回だけ遅いのは、このアカウントとリージョンで CDK の
-   bootstrap を行うためです
+4. **ウィザードを完了します。** 初回ビルドが始まります。初回だけ遅いのは、このアカウントとリージョンで
+   CDK の bootstrap を行うためです
 
-   **変数を入れずにウィザードを完了してしまい、まだ誰もアカウントを登録していないなら**、アプリを削除して
-   この手順からやり直してください。**いまなら代償はゼロ**です。アカウントができた瞬間から無料ではなくなります
+   **変数を入れずに完了してしまい、まだ誰もアカウントを登録していないなら**、アプリを削除してこの手順から
+   やり直してください
 
-5. Amplify がブランチに与えたアドレスで**サイトを開き、登録**します（「workspace を取得する」）
+5. **そのビルドが走っているあいだに、ホスティングを静的に設定します。** このアプリは静的書き出しですが、
+   Amplify は Next.js のリポジトリをサーバーサイドホスティングとして扱います
 
-6. ドメインがあれば**追加**し、検証が通るまで待ちます
+   ```sh
+   aws amplify update-app    --app-id <appId> --platform WEB
+   aws amplify update-branch --app-id <appId> --branch-name main --framework "Web"
+   ```
 
-7. **`/admin/settings` でこの workspace が何のためのものかを書き**、パスキーについて何と表示されるかを
+6. **もう一度デプロイします。**
+
+   ```sh
+   aws amplify start-job --app-id <appId> --branch-name main --job-type RELEASE
+   ```
+
+7. Amplify がブランチに与えたアドレスで**サイトを開き、登録**します（「workspace を取得する」）
+
+8. ドメインがあれば**追加**し、検証が通るまで待ちます
+
+9. **`/admin/settings` でこの workspace が何のためのものかを書き**、パスキーについて何と表示されるかを
    確認してから追加します
 
-8. **`/account/keys` で API キーを発行**し、そこに表示される Function URL に MCP クライアントを向けます
-
-**ビルドは成功したのにデプロイが `Can't find required-server-files.json` で失敗したら**、アプリが SSR
-プラットフォームになっています。手順3a を参照してください。
+10. **`/account/keys` で API キーを発行**し、そこに表示される Function URL に MCP クライアントを向けます
 
 **ビルドが失敗したら**、フロントエンドのログはコンソールに、バックエンドの失敗は CloudFormation にあります。
 **失敗した nested stack を見つけてそのイベントを読んでください。親スタックはどの子が失敗したかしか言いません。**
@@ -184,7 +165,7 @@ relying party を共有すると、**ブラウザが片方のパスキーをも�
 この問題は起きません。
 
 **決めたあとは、上のデプロイ手順が既に正しい順序になっています** — 変数はウィザード内の手順3bで入れ、
-手順4で始まるビルドがそれを持った user pool を作ります。実際に何になったかを確認するのが手順7で、
+手順4で始まるビルドがそれを持った user pool を作ります。実際に何になったかを確認するのが手順9で、
 **それがパスキー追加より前に置かれているのは意図的**です。
 
 **既に設定せずデプロイしてしまった場合**、直す手段は user pool の作り直しで、**全アカウントが消えます**。

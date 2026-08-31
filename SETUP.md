@@ -74,35 +74,6 @@ here that is not reversible. "Serving from your own domain" below is the whole o
    time. If the console offers to write its own build spec instead, stop and say so — a site built
    before its backend points at nothing.
 
-   **The app has to be a static site, not a Next.js server, and Amplify will get this wrong.** It
-   sees Next.js in the repository and hosts it as SSR — a fair guess about the framework and the
-   wrong one here, because `next.config.ts` sets `output: 'export'`: the build produces plain files
-   in `out/` and no server at all. The console has no setting for this, so **expect the first
-   deployment to fail** and fix it afterwards.
-
-   It is recorded in two places, and fixing only one leaves it broken:
-
-   ```sh
-   aws amplify get-app --app-id <appId> --query 'app.platform' --output text            # want: WEB
-   aws amplify list-branches --app-id <appId> --query 'branches[].framework' --output text  # want: Web
-
-   aws amplify update-app    --app-id <appId> --platform WEB
-   aws amplify update-branch --app-id <appId> --branch-name main --framework "Web"
-   ```
-
-   Then redeploy — from the console, or:
-
-   ```sh
-   aws amplify start-job --app-id <appId> --branch-name main --job-type RELEASE
-   ```
-
-   Until then, **the build succeeds and the deployment fails** with `CustomerError: Can't find
-   required-server-files.json in build output directory`, a file only an SSR build produces.
-
-   **Nothing else is wrong when this happens**, and there is nothing to recreate: the failure is in
-   the deployment step, after the backend has been built and deployed. Your environment variable, the
-   user pool and its relying party are already correct.
-
    **b. Set the environment variable, under Advanced settings**, if you will serve this from your own
    domain:
 
@@ -119,25 +90,36 @@ here that is not reversible. "Serving from your own domain" below is the whole o
    afterwards makes the *next* deploy fail, with recreating the pool — and losing every account — as
    the only way forward. See "Serving from your own domain" below.
 
-4. **Finish the wizard and wait for the build.** The first one is slower than the rest: it bootstraps
-   CDK in this account and region.
+4. **Finish the wizard.** The first build starts, and takes longer than later ones: it bootstraps CDK
+   in this account and region.
+
+5. **Set the hosting platform to static**, while that build runs. This app is a static export, and
+   Amplify defaults a Next.js repository to server-side hosting.
+
+   ```sh
+   aws amplify update-app    --app-id <appId> --platform WEB
+   aws amplify update-branch --app-id <appId> --branch-name main --framework "Web"
+   ```
+
+6. **Deploy again**, so the build lands on the right platform.
+
+   ```sh
+   aws amplify start-job --app-id <appId> --branch-name main --job-type RELEASE
+   ```
 
    **If you have already finished the wizard without the variable**, and nobody has registered an
    account yet, delete the app and start this step again. Right now that costs nothing. It stops
    being free the moment there are accounts.
 
-5. **Open the site** at the address Amplify gives the branch, and register — see "Claiming the
+7. **Open the site** at the address Amplify gives the branch, and register — see "Claiming the
    workspace".
 
-6. **Attach your domain**, if you have one, and wait for it to validate.
+8. **Attach your domain**, if you have one, and wait for it to validate.
 
-7. **Say what the workspace is for** at `/admin/settings`, and check what it reports about passkeys
+9. **Say what the workspace is for** at `/admin/settings`, and check what it reports about passkeys
    before adding one.
 
-8. **Issue an API key** at `/account/keys` and point an MCP client at the Function URL shown there.
-
-**If the build succeeds and the deployment fails** with `Can't find required-server-files.json`, the
-app is on the SSR platform — see step 3a.
+10. **Issue an API key** at `/account/keys` and point an MCP client at the Function URL shown there.
 
 **If a build fails**, the console shows the frontend log; a backend failure is in CloudFormation.
 Find the nested stack that failed and read its events, not the parent's — the parent only says which
@@ -193,7 +175,7 @@ does not arise.
 
 **Once you have decided, the deploy above already has this in the right order** — the variable goes
 into the wizard at step 3b, and the build that step 4 starts is what creates the user pool with it.
-Step 7 is where you check what it actually became, and it comes before adding any passkey on
+Step 9 is where you check what it actually became, and it comes before adding any passkey on
 purpose.
 
 **If you have already deployed without it**, the fix is to recreate the user pool, which deletes
