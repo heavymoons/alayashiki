@@ -1,0 +1,370 @@
+import { defineBackend } from '@aws-amplify/backend'
+import { PolicyStatement } from 'aws-cdk-lib/aws-iam'
+import { FunctionUrlAuthType } from 'aws-cdk-lib/aws-lambda'
+
+import { auth } from './auth/resource'
+import { relyingPartyId } from './shared/deployment'
+import { artifacts } from './functions/artifacts/resource'
+import { postConfirmation } from './auth/post-confirmation/resource'
+import { preSignUp } from './auth/pre-sign-up/resource'
+import { data } from './data/resource'
+import { apiKeys } from './functions/api-keys/resource'
+import { bootstrap } from './functions/bootstrap/resource'
+import { mcp } from './functions/mcp/resource'
+import { members } from './functions/members/resource'
+import { reconcile } from './functions/reconcile/resource'
+import { storage } from './storage/resource'
+import { objects } from './functions/objects/resource'
+import { viewer } from './functions/viewer/resource'
+import { workspace } from './functions/workspace/resource'
+
+const backend = defineBackend({
+  artifacts,
+  auth,
+  data,
+  storage,
+  preSignUp,
+  postConfirmation,
+  apiKeys,
+  bootstrap,
+  mcp,
+  members,
+  reconcile,
+  objects,
+  viewer,
+  workspace,
+})
+
+/**
+ * No self-service email verification.
+ *
+ * With an auto-verified attribute Cognito mails a confirmation code, and anyone
+ * who signs up can confirm themselves — walking straight past the admin
+ * approval that is the system's only boundary. Approval is `AdminConfirmSignUp`
+ * and nothing else. The consequence is that an approved member's address starts
+ * out unverified, so the UI must offer verification after approval; otherwise a
+ * forgotten password locks that member out for good.
+ */
+const cfnUserPool = backend.auth.resources.cfnResources.cfnUserPool
+const cfnUserPoolClient = backend.auth.resources.cfnResources.cfnUserPoolClient
+
+cfnUserPool.autoVerifiedAttributes = []
+
+/**
+ * And with no auto-verified attribute, nothing may require verification before
+ * an update either. Amplify's default asks Cognito to verify `email` before an
+ * address change, and Cognito rejects the pool outright when that names an
+ * attribute it is not auto-verifying:
+ *
+ *   All attributes in AttributesRequireVerificationBeforeUpdate must exist in
+ *   AutoVerifiedAttributes
+ *
+ * The two settings have to be cleared together.
+ */
+cfnUserPool.userAttributeUpdateSettings = undefined
+
+/**
+ * No unauthenticated identities.
+ *
+ * Amplify's default identity pool hands guests a role. Nothing in the schema
+ * grants that role anything, but the rule is that no public surface exists at
+ * all — declarative rules compose with OR, so this stays true by not having the
+ * principal rather than by auditing what it can reach.
+ */
+backend.auth.resources.cfnResources.cfnIdentityPool.allowUnauthenticatedIdentities = false
+
+/**
+ * No composition rules on passwords, and the shortest minimum Cognito accepts.
+ *
+ * Character-class requirements push people towards one predictable substitution
+ * of a short word, and towards writing it down; length is what actually costs
+ * an attacker anything. Cognito will not go below six characters — that floor
+ * is the service's, not a choice made here.
+ */
+cfnUserPool.policies = {
+  passwordPolicy: {
+    minimumLength: 6,
+    requireLowercase: false,
+    requireNumbers: false,
+    requireSymbols: false,
+    requireUppercase: false,
+  },
+  /**
+   * Which factors may *start* a sign-in.
+   *
+   * Configuring the relying party is not enough on its own: unless `WEB_AUTHN`
+   * is listed here, Cognito answers a registration attempt with "WebAuthn not
+   * enabled for this pool", and the default list holds `PASSWORD` alone.
+   * Password stays, because registering the first passkey requires a session
+   * obtained some other way.
+   */
+  signInPolicy: {
+    allowedFirstAuthFactors: ['PASSWORD', 'WEB_AUTHN'],
+  },
+}
+
+/**
+ * Passkeys.
+ *
+ * A passkey is bound to this origin and cannot be replayed elsewhere, which
+ * removes the failure a shared workspace is most exposed to: one reused
+ * password reaching everything, with no access control inside to contain it.
+ *
+ * Three settings make it work, and all three are Cognito's:
+ *
+ * - the **Essentials tier**, below which the feature does not exist. It is
+ *   priced above Lite, which is worth knowing before deploying;
+ * - the **relying party id**, which must be the domain the app is served from —
+ *   a passkey registered under one is not offered under another. It arrives as
+ *   worked out from the Amplify build environment rather than configured, since
+ *   an owner who has to set it by hand and does not will register passkeys
+ *   against `localhost` and discover it at sign-in rather than at deploy. A
+ *   custom domain overrides it — and must, before anybody registers a passkey,
+ *   because changing it invalidates every one already made;
+ * - **user verification**, required rather than preferred: a passkey that
+ *   authenticates without a biometric or PIN is only the device, not the person.
+ */
+cfnUserPool.userPoolTier = 'ESSENTIALS'
+cfnUserPool.webAuthnRelyingPartyId = relyingPartyId(process.env)
+cfnUserPool.webAuthnUserVerification = 'required'
+
+/**
+ * `USER_AUTH` is the flow that lets the client choose a factor, and it is what
+ * a passkey sign-in negotiates over. The SRP and refresh flows stay for
+ * password sign-in and for renewing a session.
+ */
+cfnUserPoolClient.explicitAuthFlows = [
+  'ALLOW_USER_AUTH',
+  'ALLOW_USER_SRP_AUTH',
+  'ALLOW_REFRESH_TOKEN_AUTH',
+]
+
+/**
+ * Table access belongs to the bootstrap function alone.
+ *
+ * It sits in the data stack with the tables, so these are same-stack
+ * references. The Cognito triggers deliberately get none of this: a reference
+ * from an auth-stack function to a data-stack table closes a cycle, because the
+ * data stack already references the user pool as its authorization mode.
+ * CloudFormation rejects the deployment outright — nested stacks cannot depend
+ * on each other in both directions.
+ */
+const tables = backend.data.resources.tables
+
+/**
+ * Index reads need granting separately.
+ *
+ * `grantReadWriteData` covers the table's own ARN; a secondary index is a
+ * distinct resource (`.../index/*`) and is not included, so every listing would
+ * fail with "not authorized to perform: dynamodb:Query on .../index/byX".
+ *
+ * Only `Query` is granted here, never `Scan`. Every listing in this system is
+ * answered by an index whose sort key is the order the caller pages in, so a
+ * `Scan` would mean a design mistake — and this policy makes that mistake fail
+ * at the IAM layer rather than quietly costing a full table read.
+ */
+const grantIndexQuery = (lambda: { addToRolePolicy: (statement: PolicyStatement) => void }, model: string) => {
+  lambda.addToRolePolicy(
+    new PolicyStatement({
+      actions: ['dynamodb:Query'],
+      resources: [`${tables[model]!.tableArn}/index/*`],
+    }),
+  )
+}
+const bootstrapLambda = backend.bootstrap.resources.lambda
+
+const bootstrapTables = {
+  BOOTSTRAP_TABLE: 'Bootstrap',
+  // Post confirmation consumes the administrator's approval; without one it
+  // creates no member.
+  APPROVAL_TABLE: 'Approval',
+  WORKSPACE_TABLE: 'Workspace',
+  MEMBER_TABLE: 'Member',
+  OBJECT_TABLE: 'Object',
+  REVISION_TABLE: 'ObjectRevision',
+  FILE_FACET_TABLE: 'FileFacet',
+} as const
+
+for (const [variable, model] of Object.entries(bootstrapTables)) {
+  const table = tables[model]!
+  backend.bootstrap.addEnvironment(variable, table.tableName)
+  table.grantReadWriteData(bootstrapLambda)
+}
+
+/**
+ * The object writer needs the tables its transaction spans, and the `Member`
+ * table it resolves the caller against on every request.
+ */
+const objectTables = {
+  MEMBER_TABLE: 'Member',
+  // The tree serialises structural change on `Workspace.treeVersion`.
+  WORKSPACE_TABLE: 'Workspace',
+  OBJECT_TABLE: 'Object',
+  REVISION_TABLE: 'ObjectRevision',
+  TASK_FACET_TABLE: 'TaskFacet',
+  FILE_FACET_TABLE: 'FileFacet',
+  OBJECT_TAG_TABLE: 'ObjectTag',
+  TAG_STAT_TABLE: 'TagStat',
+  // Light file drops record their bytes here without a separate round trip.
+  ARTIFACT_TABLE: 'Artifact',
+} as const
+
+for (const [variable, model] of Object.entries(objectTables)) {
+  const table = tables[model]!
+  backend.objects.addEnvironment(variable, table.tableName)
+  table.grantReadWriteData(backend.objects.resources.lambda)
+  grantIndexQuery(backend.objects.resources.lambda, model)
+}
+
+// The workspace's own identity: its row, and the membership that says who may
+// change it.
+// So the settings page can say which domain passkeys bind to, and notice when
+// it is not the one the site is served from.
+backend.workspace.addEnvironment('WEBAUTHN_RP_ID', relyingPartyId(process.env))
+backend.workspace.addEnvironment('WORKSPACE_TABLE', tables['Workspace']!.tableName)
+backend.workspace.addEnvironment('MEMBER_TABLE', tables['Member']!.tableName)
+tables['Workspace']!.grantReadWriteData(backend.workspace.resources.lambda)
+tables['Member']!.grantReadData(backend.workspace.resources.lambda)
+
+// Key issuance touches its own table and the membership it belongs to.
+backend.apiKeys.addEnvironment('API_KEY_TABLE', tables['ApiKey']!.tableName)
+backend.apiKeys.addEnvironment('MEMBER_TABLE', tables['Member']!.tableName)
+tables['ApiKey']!.grantReadWriteData(backend.apiKeys.resources.lambda)
+tables['Member']!.grantReadData(backend.apiKeys.resources.lambda)
+// `byMemberCreated` lists a member's keys; `byKeyId` finds the row to revoke.
+grantIndexQuery(backend.apiKeys.resources.lambda, 'ApiKey')
+
+/**
+ * The MCP endpoint.
+ *
+ * The Function URL is unauthenticated at the AWS layer because the credential
+ * is ours: a `Bearer alk_...` key the handler verifies against `ApiKey` and the
+ * `Member` row behind it. IAM auth on the URL would mean handing agents AWS
+ * credentials, which is what the API key exists to avoid.
+ */
+const mcpUrl = backend.mcp.resources.lambda.addFunctionUrl({
+  authType: FunctionUrlAuthType.NONE,
+})
+
+backend.mcp.addEnvironment('API_KEY_TABLE', tables['ApiKey']!.tableName)
+backend.mcp.addEnvironment('MEMBER_TABLE', tables['Member']!.tableName)
+backend.mcp.addEnvironment('APPSYNC_ENDPOINT', backend.data.resources.cfnResources.cfnGraphqlApi.attrGraphQlUrl)
+tables['ApiKey']!.grantReadWriteData(backend.mcp.resources.lambda)
+tables['Member']!.grantReadData(backend.mcp.resources.lambda)
+
+/**
+ * A ceiling on how fast agents can arrive.
+ *
+ * Member count does not bound this — an agent writes far faster than a person,
+ * and the endpoint is reachable by anyone holding a key. Reserved concurrency
+ * is the limit that exists whether or not anything else is configured, and it
+ * also stops one workspace's agents from consuming the account's whole Lambda
+ * capacity.
+ */
+/**
+ * What the API refuses to attempt.
+ *
+ * AppSync has no per-caller request throttle to set here — that lives in the
+ * MCP handler, per key — but it can refuse queries that would be expensive
+ * whoever sent them. Nothing this schema exposes needs more than a few levels
+ * or a handful of resolvers, so a request that does is a mistake or an attack.
+ */
+backend.data.resources.cfnResources.cfnGraphqlApi.queryDepthLimit = 8
+backend.data.resources.cfnResources.cfnGraphqlApi.resolverCountLimit = 20
+
+backend.mcp.resources.cfnResources.cfnFunction.reservedConcurrentExecutions = 10
+backend.objects.resources.cfnResources.cfnFunction.reservedConcurrentExecutions = 20
+
+backend.addOutput({ custom: { mcpEndpoint: mcpUrl.url } })
+
+/**
+ * Membership administration reads and writes the rows that decide who is in the
+ * workspace, and reaches Cognito to approve and to disable.
+ */
+const memberTables = {
+  MEMBER_TABLE: 'Member',
+  APPROVAL_TABLE: 'Approval',
+  WORKSPACE_TABLE: 'Workspace',
+  API_KEY_TABLE: 'ApiKey',
+  MEMBERSHIP_EVENT_TABLE: 'MembershipEvent',
+} as const
+
+for (const [variable, model] of Object.entries(memberTables)) {
+  const table = tables[model]!
+  backend.members.addEnvironment(variable, table.tableName)
+  table.grantReadWriteData(backend.members.resources.lambda)
+}
+grantIndexQuery(backend.members.resources.lambda, 'ApiKey')
+
+backend.members.addEnvironment('USER_POOL_ID', backend.auth.resources.userPool.userPoolId)
+backend.members.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    // Exactly the three the operations use: listing who is waiting, letting
+    // someone in, and shutting someone out.
+    actions: [
+      'cognito-idp:ListUsers',
+      'cognito-idp:AdminConfirmSignUp',
+      'cognito-idp:AdminDisableUser',
+    ],
+    resources: [backend.auth.resources.userPool.userPoolArn],
+  }),
+)
+
+/**
+ * Artifacts: the bucket, and the one function allowed to touch it.
+ *
+ * **Versioning is on.** A presigned PUT can be replayed while its window is
+ * open, so a key alone does not identify bytes — the revision names a version,
+ * and reads always ask for that version.
+ *
+ * **`pending/` expires; `committed/` does not.** The lifecycle rule cannot read
+ * an artifact's state, so anything it can reach must be something no revision
+ * names. Committed bytes are copied out of its reach precisely so that a rule
+ * meant for abandoned uploads cannot take away what history points at.
+ */
+const bucket = backend.storage.resources.bucket
+const cfnBucket = backend.storage.resources.cfnResources.cfnBucket
+cfnBucket.versioningConfiguration = { status: 'Enabled' }
+cfnBucket.lifecycleConfiguration = {
+  rules: [
+    {
+      id: 'expire-abandoned-uploads',
+      status: 'Enabled',
+      prefix: 'pending/',
+      expirationInDays: 1,
+      noncurrentVersionExpiration: { noncurrentDays: 1 },
+      abortIncompleteMultipartUpload: { daysAfterInitiation: 1 },
+    },
+  ],
+}
+
+const artifactTables = {
+  MEMBER_TABLE: 'Member',
+  OBJECT_TABLE: 'Object',
+  REVISION_TABLE: 'ObjectRevision',
+  FILE_FACET_TABLE: 'FileFacet',
+  ARTIFACT_TABLE: 'Artifact',
+} as const
+
+for (const [variable, model] of Object.entries(artifactTables)) {
+  const table = tables[model]!
+  backend.artifacts.addEnvironment(variable, table.tableName)
+  table.grantReadWriteData(backend.artifacts.resources.lambda)
+}
+
+backend.artifacts.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
+
+// Bodies past the inline limit live in the same bucket, under `content/`.
+backend.objects.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
+bucket.grantReadWrite(backend.objects.resources.lambda)
+
+// The sweeper reads artifact rows and deletes versions nothing names.
+backend.reconcile.addEnvironment('ARTIFACT_TABLE', tables['Artifact']!.tableName)
+backend.reconcile.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
+tables['Artifact']!.grantReadData(backend.reconcile.resources.lambda)
+bucket.grantReadWrite(backend.reconcile.resources.lambda)
+bucket.grantReadWrite(backend.artifacts.resources.lambda)
+
+// The viewer query reads one row and writes nothing.
+backend.viewer.addEnvironment('MEMBER_TABLE', tables['Member']!.tableName)
+tables['Member']!.grantReadData(backend.viewer.resources.lambda)

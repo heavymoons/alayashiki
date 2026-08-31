@@ -1,0 +1,461 @@
+import { describe, expect, it } from 'vitest'
+
+import {
+  MAX_PROJECT_SCOPE,
+  addressedTo,
+  attributedActor,
+  attributedAgent,
+  captureLines,
+  captureProjectTag,
+  findingsToSupersede,
+  mergedTaskFacet,
+  normalizeProjectScope,
+  openCursor,
+  placementAdvice,
+  scopeFromForm,
+  sealCursor,
+  uploadMatchesDeclaration,
+  validateFinding,
+  validateWorkspaceDescription,
+} from './decisions'
+import { FINDING_HOLDS, WORKSPACE_PURPOSES } from './constants'
+
+const cognito = { sub: 'member-1' }
+const iam = { userArn: 'arn:aws:sts::1:assumed-role/mcp' }
+
+describe('attribution', () => {
+  it('records a signed-in caller as the web UI whatever it claims', () => {
+    // An argument from a browser is a claim about somebody else's identity.
+    expect(attributedAgent(cognito, 'totally-not-a-browser')).toBe('web')
+    expect(attributedActor(cognito, 'somebody-else')).toBe('member-1')
+  })
+
+  it('lets the MCP handler name the agent and actor it verified', () => {
+    expect(attributedAgent(iam, 'claude-code')).toBe('claude-code')
+    expect(attributedActor(iam, 'member-2')).toBe('member-2')
+  })
+
+  it('refuses a caller that is neither', () => {
+    expect(attributedActor(null, 'member-2')).toBeNull()
+    expect(attributedActor(iam, undefined)).toBeNull()
+  })
+})
+
+describe('mergedTaskFacet', () => {
+  const done = { status: 'done', dueAt: '2026-09-01T00:00:00.000Z', priority: 2 }
+
+  it('keeps what an update did not mention', () => {
+    // Editing a title used to send a finished task back to todo.
+    expect(mergedTaskFacet(done, { })).toEqual({
+      status: 'done',
+      dueAt: '2026-09-01T00:00:00.000Z',
+      priority: 2,
+    })
+  })
+
+  it('applies what it did', () => {
+    expect(mergedTaskFacet(done, { status: 'next' }).status).toBe('next')
+  })
+
+  it('defaults only when there is nothing to keep', () => {
+    // Capture first, decide later: an unstated status is an inbox item.
+    expect(mergedTaskFacet(undefined, {}).status).toBe('inbox')
+    expect(mergedTaskFacet(undefined, {}).dueAt).toBeUndefined()
+  })
+})
+
+describe('findingsToSupersede', () => {
+  const candidates = [
+    { status: 'current', tags: ['repo:x', 'type:plan'] },
+    { status: 'current', tags: ['repo:x', 'url:y', 'type:plan'] },
+    { status: 'superseded', tags: ['repo:x', 'url:y', 'type:plan'] },
+  ]
+
+  it('retires only what covers every anchor', () => {
+    // A finding about one anchor is not replaced by one about two.
+    const retired = findingsToSupersede(candidates, ['repo:x', 'url:y'])
+    expect(retired).toHaveLength(1)
+    expect(retired[0]?.tags).toContain('url:y')
+  })
+
+  it('never retires something already retired', () => {
+    expect(findingsToSupersede(candidates, ['repo:x']).every((f) => f.status === 'current')).toBe(true)
+  })
+})
+
+describe('uploadMatchesDeclaration', () => {
+  const declared = { size: 10, checksumSha256: 'abc=' }
+
+  it('accepts bytes that match', () => {
+    expect(
+      uploadMatchesDeclaration({ ContentLength: 10, ChecksumSHA256: 'abc=', VersionId: 'v1' }, declared),
+    ).toEqual({ ok: true })
+  })
+
+  it('fails closed when S3 returned no checksum', () => {
+    // "Absent" is the case the declared checksum exists to catch, not a pass.
+    const result = uploadMatchesDeclaration({ ContentLength: 10, VersionId: 'v1' }, declared)
+    expect(result.ok).toBe(false)
+  })
+
+  it('refuses a mismatched checksum or size', () => {
+    expect(
+      uploadMatchesDeclaration({ ContentLength: 10, ChecksumSHA256: 'zzz=', VersionId: 'v1' }, declared).ok,
+    ).toBe(false)
+    expect(
+      uploadMatchesDeclaration({ ContentLength: 11, ChecksumSHA256: 'abc=', VersionId: 'v1' }, declared).ok,
+    ).toBe(false)
+  })
+
+  it('refuses to commit without a version', () => {
+    // Without versioning, a key does not identify bytes.
+    expect(uploadMatchesDeclaration({ ContentLength: 10, ChecksumSHA256: 'abc=' }, declared).ok).toBe(false)
+  })
+})
+
+describe('validateFinding', () => {
+  it('requires a durable type', () => {
+    expect(validateFinding('progress', ['repo:x']).ok).toBe(false)
+    expect(validateFinding('plan', ['repo:x']).ok).toBe(true)
+  })
+
+  it('requires an anchor, because nothing could find it otherwise', () => {
+    expect(validateFinding('plan', []).ok).toBe(false)
+  })
+})
+
+describe('rate limiting', () => {
+  it('groups a minute together and separates the next', async () => {
+    const { rateWindowOf, secondsUntilNextWindow } = await import('./ratelimit')
+    const early = new Date('2026-08-29T13:04:01.000Z')
+    const late = new Date('2026-08-29T13:04:59.000Z')
+    const next = new Date('2026-08-29T13:05:00.000Z')
+
+    expect(rateWindowOf(early)).toBe(rateWindowOf(late))
+    expect(rateWindowOf(next)).not.toBe(rateWindowOf(late))
+    // What a caller is told to wait: the rest of this window, not a guess.
+    expect(secondsUntilNextWindow(late)).toBe(1)
+    expect(secondsUntilNextWindow(early)).toBe(59)
+  })
+})
+
+describe('task states and holding', () => {
+  it('accepts the GTD vocabulary and nothing else', async () => {
+    const { isTaskStatus } = await import('./decisions')
+    for (const status of ['inbox', 'next', 'waiting', 'scheduled', 'someday', 'done']) {
+      expect(isTaskStatus(status)).toBe(true)
+    }
+    // The values that were there before any of this was decided.
+    expect(isTaskStatus('todo')).toBe(false)
+    expect(isTaskStatus('doing')).toBe(false)
+  })
+
+  it('captures into the inbox when nobody has said what it is', async () => {
+    const { mergedTaskFacet } = await import('./decisions')
+    expect(mergedTaskFacet(undefined, {}).status).toBe('inbox')
+  })
+
+  it('reads who holds a task from the addressing tags', async () => {
+    const { holdersOf } = await import('./decisions')
+    // Two holders is a real state; a single field could not have said it.
+    expect(holdersOf(['user:a', 'user:b', 'userId:c', 'project:x'])).toEqual(['a', 'b'])
+    expect(holdersOf(['project:x'])).toEqual([])
+  })
+
+  it('lets an agent take only what was offered to agents and is unheld', async () => {
+    const { claimableByAgent } = await import('./decisions')
+    expect(claimableByAgent(['context:agent'], 'me')).toBe(true)
+    expect(claimableByAgent(['context:agent', 'user:me'], 'me')).toBe(true)
+    expect(claimableByAgent(['context:agent', 'user:someone-else'], 'me')).toBe(false)
+    // Silence is not consent: an untagged task is one a person wrote for themselves.
+    expect(claimableByAgent(['project:x'], 'me')).toBe(false)
+  })
+})
+
+describe('addressedTo', () => {
+  it('replaces the holder rather than adding a second one', () => {
+    expect(addressedTo(['project:x', 'user:alice'], 'bob', true)).toEqual(['project:x', 'user:bob'])
+  })
+
+  it('releases the task when nobody is named', () => {
+    expect(addressedTo(['project:x', 'user:alice'], undefined, true)).toEqual(['project:x'])
+  })
+
+  it('leaves the holder alone when the transition is not about holding', () => {
+    expect(addressedTo(['user:alice'], undefined, false)).toEqual(['user:alice'])
+  })
+
+  it('does not duplicate an address the task already carries', () => {
+    expect(addressedTo(['user:bob'], 'bob', true)).toEqual(['user:bob'])
+  })
+})
+
+describe('captureLines', () => {
+  const limits = { maxItems: 20, maxTitleLength: 200 }
+
+  it('splits an item on newlines, because a line is a task', () => {
+    expect(captureLines(['first\nsecond'], limits)).toEqual(['first', 'second'])
+  })
+
+  it('drops blank lines rather than refusing the batch', () => {
+    expect(captureLines(['a\n\n  \nb', '  '], limits)).toEqual(['a', 'b'])
+  })
+
+  it('refuses a request that would write nothing', () => {
+    expect(() => captureLines(['   ', '\n'], limits)).toThrow(/nothing to capture/)
+    expect(() => captureLines([], limits)).toThrow(/nothing to capture/)
+  })
+
+  it('keeps the first of a repeated line', () => {
+    expect(captureLines(['a', 'b', 'a'], limits)).toEqual(['a', 'b'])
+  })
+
+  it('counts the limit after splitting, not before', () => {
+    expect(() => captureLines([Array.from({ length: 21 }, (_, i) => `t${i}`).join('\n')], limits)).toThrow(
+      /at most 20/,
+    )
+    expect(captureLines([Array.from({ length: 20 }, (_, i) => `t${i}`).join('\n')], limits)).toHaveLength(20)
+  })
+
+  it('measures a title in code points, so a limit does not depend on the language', () => {
+    const kanji = 'あ'.repeat(200)
+    expect(captureLines([kanji], limits)).toEqual([kanji])
+    expect(() => captureLines(['あ'.repeat(201)], limits)).toThrow(/at most 200 characters/)
+    // Astral characters are one each here, though UTF-16 stores them as two.
+    expect(captureLines(['🙂'.repeat(200)], limits)).toHaveLength(1)
+    expect(() => captureLines(['🙂'.repeat(201)], limits)).toThrow(/at most 200 characters/)
+  })
+})
+
+describe('captureProjectTag', () => {
+  it('takes a bare name', () => {
+    expect(captureProjectTag('alayashiki')).toBe('project:alayashiki')
+  })
+
+  it('does not prefix a name that already carries the namespace', () => {
+    expect(captureProjectTag('project:alayashiki')).toBe('project:alayashiki')
+  })
+
+  it('is absent when no project is given', () => {
+    expect(captureProjectTag(undefined)).toBeUndefined()
+    expect(captureProjectTag('  ')).toBeUndefined()
+    expect(captureProjectTag('project:')).toBeUndefined()
+  })
+})
+
+describe('cursors carry the deployment that issued them', () => {
+  const ours = 'ref-a'
+
+  it('round-trips a key', () => {
+    const opened = openCursor(ours, sealCursor(ours, { pk: 'x', sk: 'y' }))
+    expect(opened).toEqual({ kind: 'ours', k: { pk: 'x', sk: 'y' } })
+  })
+
+  it('refuses a cursor from another alayashiki rather than skipping history', () => {
+    expect(() => openCursor(ours, sealCursor('ref-b', { pk: 'x' }))).toThrow(/different alayashiki/)
+  })
+
+  it('cannot be mistaken for a page position by an older listing', () => {
+    // Node's base64 decoder skips characters outside the alphabet, so the mark
+    // does not stop an old server recovering the envelope. What stops it is the
+    // shape: `{ref, k}` is not a table key, so DynamoDB refuses it as an
+    // ExclusiveStartKey rather than paging from somewhere arbitrary.
+    const sealed = sealCursor(ours, { workspaceId: 'ws-default', objectId: 'o' })
+    const asAnOldServerWouldRead = JSON.parse(Buffer.from(sealed, 'base64').toString('utf8'))
+    expect(asAnOldServerWouldRead).toHaveProperty('ref')
+    expect(asAnOldServerWouldRead).not.toHaveProperty('workspaceId')
+    expect(asAnOldServerWouldRead).not.toHaveProperty('objectId')
+  })
+
+  it('marks a sealed cursor so an older deployment restarts rather than skipping', () => {
+    const sealed = sealCursor(ours, 'x')
+    expect(sealed.startsWith('!')).toBe(true)
+    // A deployment that has never heard of the envelope uses this raw as a
+    // `wsUpdatedSk > :since` bound. It must sort before every real key, or it
+    // answers with nothing and the history in between is lost.
+    expect(sealed < '2026-08-30T00:00:00.000Z#obj-1').toBe(true)
+    expect(sealed < '0').toBe(true)
+  })
+
+  it('restarts on the change feed cursors that predate sealing', () => {
+    // A bare sort key: `{updatedAt}#{objectId}`.
+    expect(openCursor(ours, '2026-08-30T00:00:00.000Z#obj-1')).toEqual({ kind: 'legacy' })
+  })
+
+  it('restarts on a base64 LastEvaluatedKey that predates sealing', () => {
+    const old = Buffer.from(JSON.stringify({ workspaceId: 'ws-default', objectId: 'o' })).toString('base64')
+    expect(openCursor(ours, old)).toEqual({ kind: 'legacy' })
+  })
+
+  it('treats a missing cursor as the start', () => {
+    expect(openCursor(ours, undefined)).toEqual({ kind: 'none' })
+    expect(openCursor(ours, '')).toEqual({ kind: 'none' })
+  })
+
+  it('seals a bare string as readily as a key', () => {
+    expect(openCursor(ours, sealCursor(ours, 'x#y'))).toEqual({ kind: 'ours', k: 'x#y' })
+  })
+})
+
+describe('normalizeProjectScope', () => {
+  it('treats only an empty list as "everything"', () => {
+    expect(normalizeProjectScope([])).toEqual([])
+  })
+
+  it('refuses a blank entry rather than widening the scope to everything', () => {
+    // The whole point: `[""]` must not become `[]`, which means all work.
+    expect(() => normalizeProjectScope([''])).toThrow(/empty name/)
+    expect(() => normalizeProjectScope(['   '])).toThrow(/empty name/)
+    expect(() => normalizeProjectScope(['project:'])).toThrow(/empty name/)
+    expect(() => normalizeProjectScope(['acme', ''])).toThrow(/empty name/)
+  })
+
+  it('accepts a name written either with or without the namespace', () => {
+    expect(normalizeProjectScope(['project:Acme', 'acme'])).toEqual(['acme'])
+  })
+
+  it('refuses a tag from another namespace', () => {
+    expect(() => normalizeProjectScope(['repo:github.com/x/y'])).toThrow(/not repo: tags/)
+  })
+
+  it('counts the limit after deduping', () => {
+    const fifty = Array.from({ length: MAX_PROJECT_SCOPE }, (_, i) => `p${i}`)
+    expect(normalizeProjectScope([...fifty, 'p0', 'P0'])).toHaveLength(MAX_PROJECT_SCOPE)
+    expect(() => normalizeProjectScope([...fifty, 'one-more'])).toThrow(/at most 50/)
+  })
+
+  it('measures the length of what will be stored', () => {
+    // 64 after the namespace is stripped, not before.
+    expect(normalizeProjectScope([`project:${'a'.repeat(64)}`])).toHaveLength(1)
+    expect(() => normalizeProjectScope(['a'.repeat(65)])).toThrow(/at most 64/)
+  })
+})
+
+describe('placementAdvice', () => {
+  const first = (purpose: string, holds: string) => placementAdvice({ purpose, holds, isCopy: false })
+
+  it('covers all nine combinations of who reads this and how widely it holds', () => {
+    const expected: Record<string, Record<string, [string[], string[]]>> = {
+      project: {
+        here: [[], []],
+        organization: [['organization'], []],
+        anywhere: [['personal'], ['organization']],
+      },
+      organization: {
+        here: [['project'], []],
+        organization: [[], ['project']],
+        anywhere: [['personal'], ['project']],
+      },
+      personal: {
+        here: [['project'], []],
+        organization: [['organization'], ['project']],
+        anywhere: [[], ['organization', 'project']],
+      },
+    }
+
+    for (const purpose of WORKSPACE_PURPOSES) {
+      for (const holds of FINDING_HOLDS) {
+        const [canonicalIn, copyTo] = expected[purpose]![holds]!
+        const advice = first(purpose, holds)
+        expect({ purpose, holds, ...advice }).toMatchObject({ purpose, holds, canonicalIn, copyTo })
+        expect(advice.determined).toBe(true)
+        expect(advice.advice).not.toBe('')
+      }
+    }
+  })
+
+  it('sends an organization convention to the project teams, who cannot see it otherwise', () => {
+    // The case the single-list version silently lost.
+    expect(first('organization', 'organization').copyTo).toEqual(['project'])
+    expect(first('personal', 'anywhere').copyTo).toEqual(['organization', 'project'])
+  })
+
+  it('never names the workspace it is already in', () => {
+    for (const purpose of WORKSPACE_PURPOSES) {
+      for (const holds of FINDING_HOLDS) {
+        const { canonicalIn, copyTo } = first(purpose, holds)
+        expect([...canonicalIn, ...copyTo]).not.toContain(purpose)
+      }
+    }
+  })
+
+  it('gives a copy nothing to do, so following advice cannot bounce between workspaces', () => {
+    for (const purpose of WORKSPACE_PURPOSES) {
+      for (const holds of FINDING_HOLDS) {
+        const advice = placementAdvice({ purpose, holds, isCopy: true, originRef: 'ref-x' })
+        expect(advice.canonicalIn).toEqual([])
+        expect(advice.copyTo).toEqual([])
+        expect(advice.determined).toBe(true)
+      }
+    }
+  })
+
+  it('admits it cannot tell when nobody has described the workspace', () => {
+    for (const holds of FINDING_HOLDS) {
+      const advice = placementAdvice({ purpose: undefined, holds, isCopy: false })
+      expect(advice.determined).toBe(false)
+      expect(advice.canonicalIn).toEqual([])
+      expect(advice.copyTo).toEqual([])
+      expect(advice.advice).toMatch(/not been described/)
+    }
+  })
+})
+
+describe('validateWorkspaceDescription', () => {
+  const ok = { label: 'heavymoons-acme-b', purpose: 'project', projectScope: ['acme-b'] }
+
+  it('accepts a description and normalises the scope', () => {
+    expect(validateWorkspaceDescription({ ...ok, projectScope: ['project:Acme-B'] })).toEqual({
+      label: 'heavymoons-acme-b',
+      purpose: 'project',
+      projectScope: ['acme-b'],
+    })
+  })
+
+  it('accepts an empty scope, which means all work', () => {
+    expect(validateWorkspaceDescription({ ...ok, projectScope: [] }).projectScope).toEqual([])
+  })
+
+  it('refuses a purpose outside the three', () => {
+    expect(() => validateWorkspaceDescription({ ...ok, purpose: 'team' })).toThrow(/purpose must be/)
+  })
+
+  it('refuses a label that is blank or too long', () => {
+    expect(() => validateWorkspaceDescription({ ...ok, label: '   ' })).toThrow(/1 to 64/)
+    expect(() => validateWorkspaceDescription({ ...ok, label: 'a'.repeat(65) })).toThrow(/1 to 64/)
+  })
+
+  it('refuses control characters in a label', () => {
+    expect(() => validateWorkspaceDescription({ ...ok, label: 'a\u0007b' })).toThrow(/control characters/)
+  })
+
+  it('refuses a blank scope entry rather than widening to all work', () => {
+    expect(() => validateWorkspaceDescription({ ...ok, projectScope: ['acme-b', ''] })).toThrow(/empty name/)
+  })
+})
+
+describe('scopeFromForm', () => {
+  it('reads an empty box as "all work"', () => {
+    expect(scopeFromForm('')).toEqual([])
+  })
+
+  it('does not turn typed characters into "all work"', () => {
+    // The bug this exists to stop: a box of spaces became [], which is every
+    // project rather than none.
+    expect(scopeFromForm('   ')).toEqual(['   '])
+    expect(scopeFromForm('\n\n')).not.toEqual([])
+  })
+
+  it('drops the empty last line a textarea gets from a newline', () => {
+    expect(scopeFromForm('acme-b\n')).toEqual(['acme-b'])
+    expect(scopeFromForm('acme-a\nacme-b\n\n')).toEqual(['acme-a', 'acme-b'])
+  })
+
+  it('keeps a trailing line of spaces, which somebody actually typed', () => {
+    expect(scopeFromForm('acme-b\n   ')).toEqual(['acme-b', '   '])
+  })
+
+  it('keeps a blank line between names, for the server to refuse', () => {
+    expect(scopeFromForm('acme-a\n\nacme-b')).toEqual(['acme-a', '', 'acme-b'])
+  })
+})

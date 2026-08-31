@@ -1,0 +1,16 @@
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+
+# Owner-specific deploy output. Never tracked — upgrades must stay fast-forward.
+amplify_outputs*.json
+.amplify/
+amplify-*.json
+
+.DS_Store
+.env
+.env.local
+
+# Browser-automation output from local verification runs.
+.playwright-mcp/

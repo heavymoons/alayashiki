@@ -1,0 +1,189 @@
+/**
+ * Deployment-level constants.
+ *
+ * A deployment serves exactly one workspace, so the *value* of `workspaceId` is
+ * a constant compiled into the backend — not configuration, not a deploy-time
+ * argument. The field stays real on every workspace-scoped model; only its
+ * value is fixed in the first slice.
+ */
+export const WORKSPACE_ID = 'ws-default'
+
+/** The root directory is a real Object with a fixed id, created at bootstrap. */
+export const ROOT_OBJECT_ID = 'root'
+
+/**
+ * The workspace guide: conventions everyone relies on.
+ *
+ * An ordinary note with a reserved id, so it inherits revisions, participation
+ * and the audit trail — "who changed the conventions, and when" is answered by
+ * machinery that already exists.
+ */
+export const WORKSPACE_GUIDE_OBJECT_ID = 'guide-workspace'
+
+/**
+ * Where light file sharing lands.
+ *
+ * A reserved directory, so handing a file to another agent needs no decision
+ * about placement. The structured tree is for what a person has decided
+ * belongs somewhere; this is for what is being passed along.
+ */
+export const TEMP_DIRECTORY_OBJECT_ID = 'tmp'
+
+/** How large a file may be when its bytes travel inline rather than through a presigned PUT. */
+export const MAX_INLINE_FILE_BYTES = 1024 * 1024
+
+/** A member's own guide: how they work, not what others must do. */
+export const personalGuideObjectId = (memberId: string): string => `guide-${memberId}`
+
+/**
+ * How much of a guide is carried into every session.
+ *
+ * The orientation payload is paid at every connection, so this is a rule rather
+ * than a preference — it is the failure mode CLAUDE.md files reach on their own.
+ */
+export const GUIDE_CHARACTER_CAP = 4000
+
+/** `Bootstrap` is a deployment singleton, older than any workspace. */
+export const BOOTSTRAP_PK = 'bootstrap'
+
+/**
+ * A stranded reservation lapses after five minutes. Pre sign-up and post
+ * confirmation happen within a single `SignUp` call, seconds apart, so nothing
+ * legitimate needs longer — and the short expiry is what makes a deployment
+ * self-healing when a reservation is written but the user is never created.
+ */
+export const BOOTSTRAP_EXPIRY_MS = 5 * 60 * 1000
+
+/**
+ * Tasks with no due date sort under a sentinel rather than omitting `dueAt`.
+ * Omitting it would drop the item out of `byStatusDue` entirely — sparse-index
+ * behaviour arriving where it is not wanted — and an undated task still belongs
+ * in the task list.
+ */
+export const DUE_AT_SENTINEL = '9999-12-31T00:00:00.000Z'
+
+/**
+ * Bodies larger than this go to S3. Measured in UTF-8 bytes, not characters:
+ * Japanese runs three bytes per character, so 64KB is roughly 21,000 of them.
+ *
+ * The limit sits well below DynamoDB's 400KB item cap on purpose. A threshold
+ * set at the ceiling means the S3 path almost never runs, and a path that never
+ * runs is broken by the time it does.
+ */
+export const INLINE_CONTENT_LIMIT_BYTES = 64 * 1024
+
+/**
+ * Total tags per Object, machine-maintained namespaces included. This is what
+ * closes the transaction's action count: 47 actions in the ordinary case and 87
+ * in the worst, against `TransactWriteItems`' limit of 100.
+ */
+export const MAX_TAGS_PER_OBJECT = 40
+
+/** Single PUT only in the first slice. The cap is what makes deferring multipart safe. */
+export const MAX_ARTIFACT_BYTES = 100 * 1024 * 1024
+
+/** The ancestor walk fails closed rather than reading unboundedly inside a Lambda. */
+export const MAX_ANCESTOR_HOPS = 64
+
+/** One page of the driving index, and the cap on how many pages one request drives. */
+export const DRIVE_PAGE_SIZE = 100
+export const MAX_DRIVE_PAGES = 10
+
+export const OBJECT_KINDS = ['note', 'task', 'file', 'directory'] as const
+export type ObjectKind = (typeof OBJECT_KINDS)[number]
+
+/**
+ * What a task is waiting on, in GTD's terms.
+ *
+ * `byStatusDue` partitions on this, so each value is a list someone actually
+ * opens: what has not been thought about yet, what can be done now, what is
+ * waiting on somebody, what is not due yet, what is not now, and what is over.
+ *
+ * There is no `doing`. Who holds a task is said by addressing it to them —
+ * `user:{memberId}` — which the tag mechanism already indexes; a state for it
+ * would say the same thing twice, and the two would disagree.
+ */
+export const TASK_STATUSES = [
+  /** Captured, not yet decided about. Where an agent puts what a person must judge. */
+  'inbox',
+  /** Actionable now. */
+  'next',
+  /** Waiting on someone's answer. Who, is the `user:` tag. */
+  'waiting',
+  /** Not until its date. Carries `dueAt`. */
+  'scheduled',
+  /** Not now, and not forgotten. Kept out of the ordinary lists. */
+  'someday',
+  'done',
+] as const
+export type TaskStatus = (typeof TASK_STATUSES)[number]
+
+/** What a task is when nobody has said. Capture first, decide later. */
+export const DEFAULT_TASK_STATUS: TaskStatus = 'inbox'
+
+export const MEMBER_ROLES = ['admin', 'member'] as const
+export type MemberRole = (typeof MEMBER_ROLES)[number]
+
+export const MEMBER_STATUSES = ['active', 'banned'] as const
+export type MemberStatus = (typeof MEMBER_STATUSES)[number]
+
+export const MEMBERSHIP_ACTIONS = ['approve', 'promote', 'demote', 'ban', 'unban'] as const
+export type MembershipAction = (typeof MEMBERSHIP_ACTIONS)[number]
+
+export const BOOTSTRAP_STATES = ['reserved', 'completed'] as const
+export type BootstrapState = (typeof BOOTSTRAP_STATES)[number]
+
+/** The kinds of finding worth carrying into the next piece of work. */
+export const DURABLE_TYPES = ['research', 'plan', 'decision', 'review'] as const
+
+export const ARTIFACT_STATES = ['pending', 'committed'] as const
+export type ArtifactState = (typeof ARTIFACT_STATES)[number]
+
+/**
+ * How many lines one `capture` may carry.
+ *
+ * The bound is the transaction, not taste: a captured task costs a revision, an
+ * object, a facet and its `userId:` tag row, plus a `project:` row when one is
+ * given — five actions at worst, and `TransactWriteItems` allows a hundred.
+ * Twenty is therefore exactly the limit, with nothing to spare, which is why a
+ * test builds the real transaction rather than trusting this arithmetic to stay
+ * true.
+ */
+export const CAPTURE_MAX_ITEMS = 20
+
+/**
+ * The longest line `capture` will accept, in Unicode code points.
+ *
+ * Counted with `[...title].length` rather than `title.length`: UTF-16 units
+ * would count an emoji as two and a kanji as one, and bytes would make the
+ * limit depend on the language — 200 bytes is about 66 Japanese characters.
+ * Code points are the closest cheap approximation of what a person sees.
+ *
+ * Generous for one line of text; it exists to catch a paste that went wrong,
+ * not to make anyone count.
+ */
+export const CAPTURE_MAX_TITLE_LENGTH = 200
+
+/**
+ * Who a workspace is shared with - its readers, not its subject matter.
+ *
+ * Not derivable from the project scope, though it is tempting to try: a
+ * one-person company's organization workspace and a personal one both cover
+ * everything, and it is the readers that decide where something belongs.
+ * `organization` means any group of people - a company, a department, a team;
+ * what separates a company's workspace from a team's is the scope, not this.
+ */
+export const WORKSPACE_PURPOSES = ['project', 'organization', 'personal'] as const
+export type WorkspacePurpose = (typeof WORKSPACE_PURPOSES)[number]
+
+/**
+ * How widely a finding claims to hold - the breadth of the claim, not the
+ * audience of a workspace.
+ *
+ * Related to `WORKSPACE_PURPOSES` but not the same vocabulary, and not a
+ * one-to-one mapping: `anywhere` does not mean "belongs to a personal
+ * workspace", it means true beyond any one organization, and the widest
+ * workspace someone happens to be connected to is usually a personal one.
+ */
+export const FINDING_HOLDS = ['here', 'organization', 'anywhere'] as const
+export type FindingHolds = (typeof FINDING_HOLDS)[number]

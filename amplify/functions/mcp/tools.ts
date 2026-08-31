@@ -1,0 +1,832 @@
+import { namespaceOf, similarTags, suggestTags } from '../../shared/vocabulary'
+import { STATUSES, TYPES } from '../../shared/vocabulary'
+import type { KnownTag } from '../../shared/vocabulary'
+import { FINDING_HOLDS, TASK_STATUSES } from '../../shared/constants'
+import { callAppSync } from './appsync'
+
+export type ToolContext = { actorId: string; agent: string }
+
+export type Tool = {
+  name: string
+  description: string
+  inputSchema: Record<string, unknown>
+  readOnly: boolean
+  handler: (args: Record<string, unknown>, ctx: ToolContext) => Promise<unknown>
+}
+
+/**
+ * What every write tool tells the agent before it writes.
+ *
+ * An agent cannot infer these from a schema, and each one changes what a
+ * careful writer would put in an object.
+ */
+const STORAGE_RULES =
+  'Everything stored here is visible to every member of this workspace and to their agents. ' +
+  'History is immutable: a revision cannot be withdrawn or edited, and deletion leaves a tombstone ' +
+  'with the revisions intact. Never store credentials, tokens or keys — use a secret manager. ' +
+  'This holds for a workspace with a single member too: whatever an agent reads is sent to its model provider.'
+
+const initiateUpload = `mutation Init($objectId: String!, $size: Int!, $checksumSha256: String!,
+  $declaredMimeType: String, $actorId: String) {
+  initiateUpload(objectId: $objectId, size: $size, checksumSha256: $checksumSha256,
+    declaredMimeType: $declaredMimeType, actorId: $actorId) { artifactId url requiredHeaders }
+}`
+
+const completeUpload = `mutation Complete($artifactId: String!, $objectId: String!,
+  $expectedRevisionId: String!, $actorId: String, $agent: String) {
+  completeUpload(artifactId: $artifactId, objectId: $objectId,
+    expectedRevisionId: $expectedRevisionId, actorId: $actorId, agent: $agent) {
+    objectId revisionId updatedAt artifactId
+  }
+}`
+
+const getDownloadUrl = `query Download($objectId: String!, $revisionId: String, $actorId: String) {
+  getDownloadUrl(objectId: $objectId, revisionId: $revisionId, actorId: $actorId) {
+    url expiresInSeconds size checksumSha256 declaredMimeType
+  }
+}`
+
+const putFile = `mutation Put($name: String!, $contentBase64: String!, $tags: [String],
+  $bucket: String, $declaredMimeType: String, $actorId: String, $agent: String) {
+  putFile(name: $name, contentBase64: $contentBase64, tags: $tags, bucket: $bucket,
+    declaredMimeType: $declaredMimeType, actorId: $actorId, agent: $agent) {
+    objectId revisionId updatedAt bucket
+  }
+}`
+
+const taskTransition = (field: string, extra = '') =>
+  `mutation Transition($objectId: String!, $note: String, ${extra ? '$waitingOn: String, ' : ''}$actorId: String, $agent: String) {
+  ${field}(objectId: $objectId, note: $note, ${extra ? 'waitingOn: $waitingOn, ' : ''}actorId: $actorId, agent: $agent) {
+    objectId revisionId updatedAt status
+  }
+}`
+
+const claimTask = taskTransition('claimTask')
+const completeTask = taskTransition('completeTask')
+const blockTask = taskTransition('blockTask', 'waitingOn')
+
+const listTasksByTag = `query TaggedTasks($tags: [String], $mine: Boolean, $status: String,
+  $limit: Int, $cursor: String, $actorId: String) {
+  listTasksByTag(tags: $tags, mine: $mine, status: $status, limit: $limit, cursor: $cursor,
+    actorId: $actorId) {
+    items { objectId title snippet tags status dueAt priority currentRevisionId updatedAt }
+    cursor
+  }
+}`
+
+const listTasksByStatus = `query StatusTasks($status: String!, $limit: Int, $cursor: String,
+  $actorId: String) {
+  listTasks(status: $status, limit: $limit, cursor: $cursor, actorId: $actorId) {
+    items { objectId title snippet tags status dueAt priority currentRevisionId updatedAt }
+    cursor
+  }
+}`
+
+const captureMutation = `mutation Capture($items: [String]!, $project: String, $actorId: String,
+  $agent: String) {
+  capture(items: $items, project: $project, actorId: $actorId, agent: $agent) {
+    items { objectId title }
+  }
+}`
+
+const listDirectory = `query Dir($parentObjectId: String!, $limit: Int, $cursor: String, $actorId: String) {
+  listDirectory(parentObjectId: $parentObjectId, limit: $limit, cursor: $cursor, actorId: $actorId) {
+    items { objectId kind title currentRevisionId updatedAt tags }
+    cursor
+  }
+}`
+
+const createNode = `mutation Create($kind: String!, $parentObjectId: String!, $title: String!,
+  $content: String, $tags: [String], $actorId: String, $agent: String) {
+  createNode(kind: $kind, parentObjectId: $parentObjectId, title: $title, content: $content,
+    tags: $tags, actorId: $actorId, agent: $agent) { objectId revisionId updatedAt }
+}`
+
+const renameNode = `mutation Rename($objectId: String!, $expectedRevisionId: String!, $title: String!,
+  $actorId: String, $agent: String) {
+  renameNode(objectId: $objectId, expectedRevisionId: $expectedRevisionId, title: $title,
+    actorId: $actorId, agent: $agent) { objectId revisionId updatedAt }
+}`
+
+const moveNode = `mutation Move($objectId: String!, $expectedRevisionId: String!,
+  $newParentObjectId: String!, $actorId: String, $agent: String) {
+  moveNode(objectId: $objectId, expectedRevisionId: $expectedRevisionId,
+    newParentObjectId: $newParentObjectId, actorId: $actorId, agent: $agent) {
+    objectId revisionId updatedAt
+  }
+}`
+
+const deleteNode = `mutation DeleteNode($objectId: String!, $expectedRevisionId: String!,
+  $actorId: String, $agent: String) {
+  deleteNode(objectId: $objectId, expectedRevisionId: $expectedRevisionId,
+    actorId: $actorId, agent: $agent) { objectId revisionId updatedAt }
+}`
+
+const findContext = `query Context($anchors: [String]!, $types: [String], $limit: Int, $actorId: String) {
+  findContext(anchors: $anchors, types: $types, limit: $limit, actorId: $actorId) {
+    items { objectId kind title snippet tags updatedAt status lastEditedByActorId }
+  }
+}`
+
+const recordFinding = `mutation Finding($anchors: [String]!, $type: String!, $title: String!,
+  $content: String!, $holds: String!, $originRef: String, $originObjectId: String,
+  $actorId: String, $agent: String) {
+  recordFinding(anchors: $anchors, type: $type, title: $title, content: $content,
+    holds: $holds, originRef: $originRef, originObjectId: $originObjectId,
+    actorId: $actorId, agent: $agent) {
+    objectId revisionId updatedAt supersededObjectIds
+    placement { advice canonicalIn copyTo determined }
+  }
+}`
+
+export const identityQuery = `query Identity($actorId: String) {
+  readWorkspaceIdentity(actorId: $actorId) {
+    workspaceRef relyingPartyId label purpose projectScope describedBy describedAt
+  }
+}`
+
+export const orientQuery = `query Orient($limit: Int, $actorId: String) {
+  orient(limit: $limit, actorId: $actorId) {
+    identity { workspaceRef label purpose projectScope describedAt }
+    workspaceGuide { objectId title content truncated updatedAt }
+    personalGuide { objectId title content truncated updatedAt }
+    myTasks { hasMore items { objectId title status dueAt } }
+    inbox { hasMore items { objectId title status dueAt } }
+    myRecent { objectId kind title snippet tags updatedAt lastEditedByActorId }
+    recentElsewhere { objectId kind title snippet tags updatedAt lastEditedByActorId }
+    vocabulary { namespace tags { tag count } }
+  }
+}`
+
+const listTags = `query Tags($prefix: String, $limit: Int, $actorId: String) {
+  listTags(prefix: $prefix, limit: $limit, actorId: $actorId) {
+    items { tag count recentCount lastUsedAt }
+  }
+}`
+
+const listChanges = `query Changes($since: String, $limit: Int, $actorId: String) {
+  listChanges(since: $since, limit: $limit, actorId: $actorId) {
+    items { objectId kind title snippet tags updatedAt lastEditedByActorId deleted }
+    cursor
+  }
+}`
+
+const recordProgress = `mutation Progress($project: String!, $summary: String!, $detail: String,
+  $actorId: String, $agent: String) {
+  recordProgress(project: $project, summary: $summary, detail: $detail,
+    actorId: $actorId, agent: $agent) { objectId revisionId updatedAt }
+}`
+
+const listObjects = `query List($kind: String!, $limit: Int, $cursor: String, $actorId: String) {
+  listObjectsByKind(kind: $kind, limit: $limit, cursor: $cursor, actorId: $actorId) {
+    items { objectId kind title snippet currentRevisionId updatedAt lastEditedByActorId }
+    cursor
+  }
+}`
+
+const getObject = `query Get($objectId: String!, $actorId: String) {
+  readObject(objectId: $objectId, actorId: $actorId) {
+    objectId kind title content currentRevisionId createdAt updatedAt
+    createdByActorId lastEditedByActorId tags status dueAt priority
+  }
+}`
+
+const createObject = `mutation Create($kind: String!, $title: String!, $content: String, $tags: [String],
+  $status: String, $dueAt: String, $actorId: String, $agent: String) {
+  createObject(kind: $kind, title: $title, content: $content, tags: $tags, status: $status,
+    dueAt: $dueAt, actorId: $actorId, agent: $agent) { objectId revisionId updatedAt }
+}`
+
+const updateObject = `mutation Update($objectId: String!, $expectedRevisionId: String!, $title: String,
+  $content: String, $tags: [String], $status: String, $dueAt: String, $actorId: String, $agent: String) {
+  updateObject(objectId: $objectId, expectedRevisionId: $expectedRevisionId, title: $title,
+    content: $content, tags: $tags, status: $status, dueAt: $dueAt, actorId: $actorId, agent: $agent) {
+    objectId revisionId updatedAt
+  }
+}`
+
+const deleteObject = `mutation Delete($objectId: String!, $expectedRevisionId: String!,
+  $actorId: String, $agent: String) {
+  deleteObject(objectId: $objectId, expectedRevisionId: $expectedRevisionId,
+    actorId: $actorId, agent: $agent) { objectId revisionId updatedAt }
+}`
+
+export const tools: Tool[] = [
+  {
+    name: 'suggest_tags',
+    description:
+      'Turn raw material into the tags this workspace uses, for the specific things you name. Send ' +
+      'the output of `git remote get-url origin` if you are in a repository, the URLs you are ' +
+      'working from, what a person calls this body of work, what kind of act this was, and whether ' +
+      'it is still current — not tags you have already written. One repository lands on one tag ' +
+      'whichever remote form you hold; one document lands on one tag however you reached it, and ' +
+      'anything it could not use comes back with the reason. For each result it says whether the ' +
+      'workspace already uses it and, when it does not, the established names closest to it, so ' +
+      'the same work does not end up under two names. For the vocabulary in use, call orient — ' +
+      'this answers only about the tags you asked about. Tags passed to create_object or ' +
+      'record_progress are normalised the same way regardless.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        gitRemote: { type: 'string', description: 'Verbatim output of `git remote get-url origin`.' },
+        urls: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'What this work is about: the document, ticket, dashboard or page you are working from.',
+        },
+        project: { type: 'string', description: 'What a person calls this body of work.' },
+        type: {
+          type: 'string',
+          description: `What kind of act this was. Recognised: ${TYPES.join(', ')}. Common synonyms are mapped.`,
+        },
+        status: {
+          type: 'string',
+          description: `Whether this is still meant to be believed. Recognised: ${STATUSES.join(', ')}.`,
+        },
+        extra: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Anything else worth finding this by, as namespace:value (e.g. client:acme).',
+        },
+      },
+    },
+    readOnly: true,
+    handler: async (args, ctx) => {
+      const suggestion = suggestTags(args as Parameters<typeof suggestTags>[0])
+
+      // Every namespace the candidates touch, looked up in one query each. This
+      // is what turns normalisation into naming: the caller learns that a name
+      // already exists before minting a second one for the same thing.
+      const namespaces = Array.from(new Set(suggestion.tags.map(namespaceOf)))
+      const known: KnownTag[] = (
+        await Promise.all(
+          namespaces.map(async (namespace) => {
+            const data = await callAppSync<{ listTags: { items: KnownTag[] } }>(listTags, {
+              prefix: `${namespace}:`,
+              limit: 200,
+              actorId: ctx.actorId,
+            })
+            return data.listTags.items
+          }),
+        )
+      ).flat()
+
+      const byTag = new Map(known.map((entry) => [entry.tag, entry]))
+      // Scoped to what the caller named. Returning the workspace vocabulary
+      // here as well would make this and `orient` a confusable pair answering
+      // the same question, which is the overlap the design refuses.
+      return {
+        tags: suggestion.tags,
+        candidates: suggestion.tags.map((tag) => {
+          const entry = byTag.get(tag)
+          return {
+            tag,
+            established: Boolean(entry),
+            count: entry?.count ?? 0,
+            recentCount: entry?.recentCount ?? 0,
+            lastUsedAt: entry?.lastUsedAt ?? null,
+            // Names already in use for the same kind of thing. Prefer one of
+            // these over a new name unless this really is something else.
+            alternatives: entry ? [] : similarTags(tag, known),
+          }
+        }),
+        dropped: suggestion.dropped,
+      }
+    },
+  },
+  {
+    name: 'put_file',
+    description:
+      'Hand a small file to whoever else is working here, without deciding where it goes. It lands ' +
+      'in a dated directory under tmp/ and comes back with that directory, which you can pass as ' +
+      'bucket to keep a set of files together. Use it for what is being passed along — a ' +
+      'screenshot, an export, something too small for a repository. Files that belong somewhere in ' +
+      'the structure go through create_node instead, and anything over a megabyte through ' +
+      'initiate_upload. What you write yourself — research, plans, progress — is a note, not a file: ' +
+      'a file is not searched, and does not appear in the feed with its contents.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'The display name, extension included.' },
+        contentBase64: { type: 'string', description: 'The bytes, base64-encoded. Up to 1MB.' },
+        tags: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'How this will be found again — agents read by tag, not by walking the tree.',
+        },
+        bucket: { type: 'string', description: 'From a previous put_file, to group a set together.' },
+        declaredMimeType: { type: 'string', description: 'Recorded as claimed; it decides nothing.' },
+      },
+      required: ['name', 'contentBase64'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(putFile, { ...args, ...ctx }),
+  },
+  {
+    name: 'claim_task',
+    description:
+      'Take a task, in one call. It moves to next and is addressed to you, so nobody else starts ' +
+      'the same work — claim before you begin, not after. Refused if somebody else already holds ' +
+      'it, or if it was never offered to agents (context:agent); silence is not an invitation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        objectId: { type: 'string' },
+        note: { type: 'string', description: 'What you intend to do, if it is not obvious.' },
+      },
+      required: ['objectId'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(claimTask, { ...args, ...ctx }),
+  },
+  {
+    name: 'complete_task',
+    description:
+      'Finish a task, in one call. It moves to done and stops being held by anyone. Say in the ' +
+      'note what actually came of it, so the next reader need not reconstruct it. If you cannot ' +
+      'tell whether it is finished, it did not say what finished meant — block_task instead and ' +
+      'ask.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        objectId: { type: 'string' },
+        note: { type: 'string', description: 'What came of it, in a sentence or two.' },
+      },
+      required: ['objectId'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(completeTask, { ...args, ...ctx }),
+  },
+  {
+    name: 'block_task',
+    description:
+      'Stop, and hand the task to whoever can unblock it. It moves to waiting and is addressed to ' +
+      'them. This is how you escalate: ask the question here rather than guessing, and rather than ' +
+      'leaving the task looking as though it is still moving. Without waitingOn it simply waits.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        objectId: { type: 'string' },
+        waitingOn: { type: 'string', description: 'The memberId who can answer.' },
+        note: { type: 'string', description: 'The question, stated so it can be answered.' },
+      },
+      required: ['objectId'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(blockTask, { ...args, ...ctx }),
+  },
+  {
+    name: 'capture',
+    description:
+      'Write several things down at once, deciding nothing about any of them. One line per task, ' +
+      'and an item containing newlines becomes several. Everything lands in inbox with an empty ' +
+      'body: capture is not the moment to decide who does it or what finished means — that is ' +
+      'clarify, and it happens when the task leaves inbox. Reach for this when you are about to ' +
+      'tell someone what is left: that list is the list that belongs here, and it belongs here ' +
+      'before the message, not after. All or nothing, at most 20 lines.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        items: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'One line per task. A short phrase is enough; this is not the write-up.',
+        },
+        project: {
+          type: 'string',
+          description:
+            'A bare project name, e.g. "alayashiki". Adds project: so these can be found again. ' +
+            'Leave it out when the work does not belong to one yet.',
+        },
+      },
+      required: ['items'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(captureMutation, { ...args, ...ctx }),
+  },
+  {
+    name: 'list_tasks',
+    description:
+      'Tasks, either by tag or by status. With tags (or mine), the most recently touched come ' +
+      'first — what is next *here*: in a context, on a project, addressed to you. With status ' +
+      'alone it is the whole workspace in that status, due first and undated last; this is how ' +
+      'you read a whole inbox. Pass mine to mean "addressed to me" without needing to know your ' +
+      'own member id. Pass back the cursor to continue.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tags: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Every one must be present. E.g. ["context:agent", "project:alayashiki"].',
+        },
+        mine: { type: 'boolean', description: 'Only tasks addressed to you.' },
+        status: {
+          type: 'string',
+          enum: [...TASK_STATUSES],
+          description: 'One status. Required when you give neither tags nor mine.',
+        },
+        limit: { type: 'integer' },
+        cursor: { type: 'string', description: 'From a previous call, to read on.' },
+      },
+    },
+    readOnly: true,
+    handler: async (args, ctx) => {
+      const { tags, mine } = args as { tags?: string[]; mine?: boolean }
+      // Two drives, one tool: a second listing tool would only make the caller
+      // choose between them, and choosing wrong is silent.
+      if ((tags && tags.length > 0) || mine) {
+        return callAppSync(listTasksByTag, { ...args, actorId: ctx.actorId })
+      }
+      if (!(args as { status?: string }).status) {
+        throw new Error('give tags, or mine: true, or a status')
+      }
+      return callAppSync(listTasksByStatus, { ...args, actorId: ctx.actorId })
+    },
+  },
+  {
+    name: 'list_directory',
+    description:
+      'What is directly inside a directory. Returns each entry\'s display name paired with the ' +
+      'objectId that is its identity — names are not unique within a directory, so every other ' +
+      'operation takes the id, never a path. The root directory\'s id is "root".',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        parentObjectId: { type: 'string', description: 'The directory to list. "root" for the top.' },
+        limit: { type: 'integer' },
+        cursor: { type: 'string' },
+      },
+      required: ['parentObjectId'],
+    },
+    readOnly: true,
+    handler: async (args, ctx) => callAppSync(listDirectory, { ...args, actorId: ctx.actorId }),
+  },
+  {
+    name: 'create_node',
+    description:
+      `Create a file or a directory inside an existing directory. ${STORAGE_RULES}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['file', 'directory'] },
+        parentObjectId: { type: 'string', description: 'The directory to create it in. "root" for the top.' },
+        title: { type: 'string', description: 'The display name. Unicode is kept as written.' },
+        content: { type: 'string', description: 'For files: the body, up to 64KB of UTF-8.' },
+        tags: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['kind', 'parentObjectId', 'title'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(createNode, { ...args, ...ctx }),
+  },
+  {
+    name: 'rename_node',
+    description:
+      'Rename a file or directory. The display name and the key it is found by change together. ' +
+      'The root cannot be renamed.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        objectId: { type: 'string' },
+        expectedRevisionId: { type: 'string' },
+        title: { type: 'string' },
+      },
+      required: ['objectId', 'expectedRevisionId', 'title'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(renameNode, { ...args, ...ctx }),
+  },
+  {
+    name: 'move_node',
+    description:
+      'Move a file or directory into another directory. A directory cannot be moved inside itself ' +
+      'or its own descendants, and the check holds even if another agent is moving something at ' +
+      'the same time. The root cannot be moved.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        objectId: { type: 'string' },
+        expectedRevisionId: { type: 'string' },
+        newParentObjectId: { type: 'string' },
+      },
+      required: ['objectId', 'expectedRevisionId', 'newParentObjectId'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(moveNode, { ...args, ...ctx }),
+  },
+  {
+    name: 'delete_node',
+    description:
+      'Delete a file, or an empty directory. A directory with anything in it is refused — empty it ' +
+      'first. Deletion leaves a tombstone: the revisions remain readable.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        objectId: { type: 'string' },
+        expectedRevisionId: { type: 'string' },
+      },
+      required: ['objectId', 'expectedRevisionId'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(deleteNode, { ...args, ...ctx }),
+  },
+  {
+    name: 'initiate_upload',
+    description:
+      'Reserve an upload for an existing file node, and get a URL to PUT the bytes to. Send the ' +
+      'base64 SHA-256 of the exact bytes: the signature covers it, so S3 rejects anything else, ' +
+      'and it is checked again when you commit. Send the headers in requiredHeaders with the PUT ' +
+      'or the signature will not match. Up to 100MB, one request — no multipart yet. Then call ' +
+      'complete_upload: until you do, nothing points at the bytes and they are cleaned up.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        objectId: { type: 'string', description: 'A node of kind "file" — create_node makes one.' },
+        size: { type: 'integer', description: 'Exact byte length.' },
+        checksumSha256: { type: 'string', description: 'Base64-encoded SHA-256 of the bytes.' },
+        declaredMimeType: {
+          type: 'string',
+          description: 'Recorded as claimed and never verified; it decides nothing.',
+        },
+      },
+      required: ['objectId', 'size', 'checksumSha256'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(initiateUpload, { ...args, actorId: ctx.actorId }),
+  },
+  {
+    name: 'complete_upload',
+    description:
+      'Commit an upload once the bytes are in place. Verifies what was actually stored against ' +
+      'what you declared, then writes a revision naming that exact version — so this revision ' +
+      'keeps resolving to these bytes even after the file is replaced later.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        artifactId: { type: 'string', description: 'From initiate_upload.' },
+        objectId: { type: 'string' },
+        expectedRevisionId: { type: 'string', description: 'The file\'s currentRevisionId.' },
+      },
+      required: ['artifactId', 'objectId', 'expectedRevisionId'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(completeUpload, { ...args, ...ctx }),
+  },
+  {
+    name: 'get_download_url',
+    description:
+      'A short-lived link to a file\'s bytes. Defaults to the current revision; pass a revisionId ' +
+      'to read what an earlier one recorded, which still resolves to the bytes of its own time.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        objectId: { type: 'string' },
+        revisionId: { type: 'string' },
+      },
+      required: ['objectId'],
+    },
+    readOnly: true,
+    handler: async (args, ctx) => callAppSync(getDownloadUrl, { ...args, actorId: ctx.actorId }),
+  },
+  {
+    name: 'find_context',
+    description:
+      'What this workspace already knows about something, before you plan work on it again. ' +
+      'Pass anchors — repo:, url: or project: tags, the ones suggest_tags returns — and it comes ' +
+      'back with the research, plans, decisions and reviews recorded against them, newest first, ' +
+      'each marked current or superseded. Call it when you pick up a non-trivial task, before ' +
+      'investigating or planning: the work may already have been done. Titles and snippets only; ' +
+      'use get_object for the ones that matter.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        anchors: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'repo:, url: or project: tags identifying what the work is about.',
+        },
+        types: {
+          type: 'array',
+          items: { type: 'string', enum: ['research', 'plan', 'decision', 'review'] },
+          description: 'Defaults to all four.',
+        },
+        limit: { type: 'integer', description: 'Up to 100. Defaults to 20.' },
+      },
+      required: ['anchors'],
+    },
+    readOnly: true,
+    handler: async (args, ctx) => callAppSync(findContext, { ...args, actorId: ctx.actorId }),
+  },
+  {
+    name: 'record_finding',
+    description:
+      'Record what an investigation or a plan concluded, so the next piece of work on the same ' +
+      'thing starts from it rather than repeating it. Call it when a phase ends — the research is ' +
+      'done, the plan is settled, the decision is made, the review is written — not while still ' +
+      'working; use record_progress for that. Anything previously recorded as current for the same ' +
+      'anchors and type is marked superseded automatically, and the new entry links back to it, so ' +
+      'nobody has to remember to retire the old one. ' +
+      'Keep one living document per subject and record a new version when it changes, rather than ' +
+      'adding a second document beside it — every earlier version stays readable in the revision ' +
+      'history, so consolidating loses nothing. Open with a paragraph that stands on its own: that ' +
+      'is what find_context shows, and what another agent judges before spending a read on the ' +
+      'rest. If it grows past one sitting, split it by a narrower anchor rather than letting it ' +
+      'sprawl. ' +
+      `${STORAGE_RULES}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        anchors: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'repo:, url: or project: tags. At least one — without it nothing can find this again.',
+        },
+        type: { type: 'string', enum: ['research', 'plan', 'decision', 'review'] },
+        title: { type: 'string' },
+        content: {
+          type: 'string',
+          description:
+            'What was concluded and why, in enough detail that someone else could act on it without ' +
+            'redoing the work. Open with a self-contained paragraph: it becomes the snippet others see.',
+        },
+        holds: {
+          type: 'string',
+          enum: [...FINDING_HOLDS],
+          description:
+            'How widely this holds. "here" is specific to this project; "organization" is how this ' +
+            'organization does it and could differ elsewhere; "anywhere" is true beyond any one ' +
+            'organization. The answer decides which connected workspaces should also have it, and ' +
+            'the reply tells you which — a claim nobody is asked to make is one nobody makes.',
+        },
+        originRef: {
+          type: 'string',
+          description:
+            'When writing a copy of something first recorded elsewhere: the workspaceRef it was ' +
+            'FIRST recorded in, not the one you copied from. Pass originObjectId with it.',
+        },
+        originObjectId: { type: 'string', description: 'Its objectId in that workspace.' },
+      },
+      required: ['anchors', 'type', 'title', 'content', 'holds'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(recordFinding, { ...args, ...ctx }),
+  },
+  {
+    name: 'orient',
+    description:
+      'How this workspace is actually being used: the workspace guide, your own guide, what you ' +
+      'have worked on recently, what others have, and the tag vocabulary in use with counts. The ' +
+      'same payload arrives in the server instructions when a session connects, so call this to ' +
+      'refresh it after long work — or use get_updates for just what is new. Nothing here is ' +
+      'summarised: read the guides before writing, and take tags from the vocabulary rather than ' +
+      'inventing near-duplicates.',
+    inputSchema: {
+      type: 'object',
+      properties: { limit: { type: 'integer', description: 'Rows per section. Defaults to 15.' } },
+    },
+    readOnly: true,
+    handler: async (args, ctx) => callAppSync(orientQuery, { ...args, actorId: ctx.actorId }),
+  },
+  {
+    name: 'get_updates',
+    description:
+      'What has changed in this workspace since a cursor, oldest first — including what other ' +
+      'people and their agents have written. Returns titles, snippets and tags only, so it is cheap ' +
+      'to call: scan it, and read in full only what touches your own work. Deletions appear with ' +
+      'deleted=true. Call it when you start a piece of work, and again during long work — others ' +
+      'write while you do. Pass back the cursor you received to see only what is new since then.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        since: { type: 'string', description: 'Cursor from a previous call. Omit for the oldest changes.' },
+        limit: { type: 'integer', description: 'Up to 100. Defaults to 50.' },
+      },
+    },
+    readOnly: true,
+    handler: async (args, ctx) => callAppSync(listChanges, { ...args, actorId: ctx.actorId }),
+  },
+  {
+    name: 'record_progress',
+    description:
+      'Append what you just did to a project\'s work log, so other agents working on the same ' +
+      'project can pick it up. One call — no revision id to carry, and a concurrent write by ' +
+      'another agent is resolved for you. Write it when you finish a meaningful step, not every ' +
+      'turn: a summary another agent could act on, rather than a transcript. Entries are events: ' +
+      'keep them short and never revise them. What is true rather than what happened belongs in ' +
+      'record_finding instead. ' +
+      `${STORAGE_RULES}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project: { type: 'string', description: 'Which project this belongs to. Reused across sessions and agents.' },
+        summary: { type: 'string', description: 'One or two sentences another agent could act on.' },
+        detail: { type: 'string', description: 'Optional specifics: decisions made, what is left, what to avoid.' },
+      },
+      required: ['project', 'summary'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(recordProgress, { ...args, ...ctx }),
+  },
+  {
+    name: 'list_objects',
+    // Narrow by default, widened on request: a listing returns metadata and a
+    // snippet, never bodies, which keeps an agent's context from filling up
+    // with text it did not ask for.
+    description:
+      'List notes or tasks, newest first. Returns titles and snippets only — call get_object for a body. ' +
+      'Pass the returned cursor to continue; a short page is normal, and only a missing cursor means there is no more.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['note', 'task'], description: 'Which kind to list.' },
+        limit: { type: 'integer', description: 'Up to 100. Defaults to 25.' },
+        cursor: { type: 'string', description: 'Cursor from a previous call.' },
+      },
+      required: ['kind'],
+    },
+    readOnly: true,
+    handler: async (args, ctx) => callAppSync(listObjects, { ...args, actorId: ctx.actorId }),
+  },
+  {
+    name: 'get_object',
+    description:
+      'Read one note or task in full, with its tags and its current revision id. ' +
+      'The revision id is what an update must pass back as expected_revision_id.',
+    inputSchema: {
+      type: 'object',
+      properties: { objectId: { type: 'string' } },
+      required: ['objectId'],
+    },
+    readOnly: true,
+    handler: async (args, ctx) => callAppSync(getObject, { ...args, actorId: ctx.actorId }),
+  },
+  {
+    name: 'create_object',
+    description:
+      'Create a note or a task. Writing a task, open the body with what would make it finished, ' +
+      'concretely enough that someone else could tell — a task whose completion only its author ' +
+      'can judge is one only its author can do. Tag it context:agent to offer it to agents; ' +
+      `without that it reads as someone's own. ${STORAGE_RULES}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['note', 'task'] },
+        title: { type: 'string' },
+        content: { type: 'string', description: 'Body text. Up to 64KB of UTF-8.' },
+        tags: { type: 'array', items: { type: 'string' } },
+        status: {
+          type: 'string',
+          enum: [...TASK_STATUSES],
+          description:
+            'Tasks only. Defaults to inbox — captured, not yet decided on. Use next only for what ' +
+            'is actionable now.',
+        },
+        dueAt: { type: 'string', description: 'Tasks only. ISO 8601.' },
+      },
+      required: ['kind', 'title'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(createObject, { ...args, ...ctx }),
+  },
+  {
+    name: 'update_object',
+    description:
+      `Write a new revision of a note or task. Pass the currentRevisionId you last read as ` +
+      `expectedRevisionId: if someone else changed it since, the call fails as a conflict instead ` +
+      `of overwriting their work. ${STORAGE_RULES}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        objectId: { type: 'string' },
+        expectedRevisionId: { type: 'string', description: 'The revision you read.' },
+        title: { type: 'string' },
+        content: { type: 'string' },
+        tags: { type: 'array', items: { type: 'string' } },
+        status: { type: 'string', enum: [...TASK_STATUSES] },
+        dueAt: { type: 'string' },
+      },
+      required: ['objectId', 'expectedRevisionId'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(updateObject, { ...args, ...ctx }),
+  },
+  {
+    name: 'delete_object',
+    description:
+      'Mark a note or task deleted. It leaves the listings but its revisions remain readable — ' +
+      'nothing here erases history.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        objectId: { type: 'string' },
+        expectedRevisionId: { type: 'string' },
+      },
+      required: ['objectId', 'expectedRevisionId'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(deleteObject, { ...args, ...ctx }),
+  },
+]
+
+export const toolByName = new Map(tools.map((tool) => [tool.name, tool]))

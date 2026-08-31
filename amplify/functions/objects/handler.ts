@@ -1,0 +1,2920 @@
+import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
+import {
+  DynamoDBDocumentClient,
+  GetCommand,
+  BatchGetCommand,
+  QueryCommand,
+  TransactWriteCommand,
+  UpdateCommand,
+} from '@aws-sdk/lib-dynamodb'
+import type { TransactWriteCommandInput } from '@aws-sdk/lib-dynamodb'
+
+import { createHash } from 'node:crypto'
+
+import {
+  CAPTURE_MAX_ITEMS,
+  CAPTURE_MAX_TITLE_LENGTH,
+  DEFAULT_TASK_STATUS,
+  DRIVE_PAGE_SIZE,
+  DURABLE_TYPES,
+  FINDING_HOLDS,
+  GUIDE_CHARACTER_CAP,
+  MAX_ANCESTOR_HOPS,
+  MAX_INLINE_FILE_BYTES,
+  ROOT_OBJECT_ID,
+  TEMP_DIRECTORY_OBJECT_ID,
+  WORKSPACE_GUIDE_OBJECT_ID,
+  WORKSPACE_ID,
+  personalGuideObjectId,
+} from '../../shared/constants'
+import type { ObjectKind, TaskStatus } from '../../shared/constants'
+import { storesInline, utf8ByteLength } from '../../shared/content'
+import { ensureWorkspaceRef } from '../shared/workspace'
+import { newId, snippetOf } from '../../shared/ids'
+import {
+  actorPk,
+  actorSk,
+  addressedTag,
+  kindTitlePk,
+  kindUpdatedPk,
+  kindUpdatedSk,
+  normalizeName,
+  parentNamePk,
+  parentNameSk,
+  statusDuePk,
+  statusDueSk,
+  tagPk,
+  tagSk,
+  workspaceObjectId,
+  wsUpdatedPk,
+  wsUpdatedSk,
+} from '../../shared/keys'
+import {
+  attributedActor,
+  attributedAgent,
+  findingsToSupersede,
+  mergedTaskFacet,
+  validateFinding,
+} from '../../shared/decisions'
+import {
+  addressedTo,
+  captureLines,
+  placementAdvice,
+  openCursor,
+  sealCursor,
+  captureProjectTag,
+  claimableByAgent,
+  holdersOf,
+} from '../../shared/decisions'
+import { diffTags, mergeMachineTags } from '../../shared/tags'
+import {
+  RECENT_WEEKS,
+  WEEKS_KEPT,
+  isoWeek,
+  namespaceOf,
+  weekAttribute,
+} from '../../shared/vocabulary'
+
+const client = DynamoDBDocumentClient.from(new DynamoDBClient({}))
+const s3 = new S3Client({})
+
+const bucket = (): string => {
+  const name = process.env.ARTIFACT_BUCKET
+  if (!name) throw new Error('ARTIFACT_BUCKET is not set')
+  return name
+}
+
+const table = (variable: string): string => {
+  const name = process.env[variable]
+  if (!name) throw new Error(`${variable} is not set`)
+  return name
+}
+
+type ResolverEvent<Args> = {
+  fieldName: string
+  arguments: Args
+  // A Cognito caller carries `sub`; an IAM caller carries `userArn`. Only the
+  // MCP handler's role is granted IAM access to these operations, so the second
+  // case is that function and nothing else.
+  identity?: { sub?: string; userArn?: string } | null
+}
+
+type Member = { memberId: string; role: string; status: string }
+
+type ObjectRow = {
+  objectId: string
+  kind: ObjectKind
+  title: string
+  snippet?: string
+  currentRevisionId: string
+  createdAt: string
+  updatedAt: string
+  deletedAt?: string
+  createdByActorId?: string
+  lastEditedByActorId?: string
+}
+
+/**
+ * Who this request acts as.
+ *
+ * A signed-in person is their own token's subject, and any `actorId` argument
+ * they send is discarded — otherwise anyone could write history in somebody
+ * else's name. The MCP handler is the one caller allowed to name an actor,
+ * because it has already verified an API key and read the member off that row;
+ * it reaches this API under an IAM identity no browser can obtain.
+ */
+/**
+ * Which agent this write is attributed to.
+ *
+ * A signed-in person is the web UI, always, whatever the request says. Only the
+ * MCP handler may name an agent, because it takes the label from the `ApiKey`
+ * row it verified — an argument from a browser is a claim about somebody else's
+ * identity.
+ */
+const agentOf = (event: ResolverEvent<unknown>): string | undefined =>
+  attributedAgent(event.identity, (event.arguments as { agent?: string | null } | undefined)?.agent)
+
+const actorOf = (event: ResolverEvent<unknown>): string => {
+  const actor = attributedActor(
+    event.identity,
+    (event.arguments as { actorId?: string } | undefined)?.actorId,
+  )
+  if (!actor) throw new Error('unauthenticated')
+  return actor
+}
+
+/**
+ * Authorization happens here, once, for every operation.
+ *
+ * The row is read strongly consistent and by primary key — `memberId` is the
+ * Cognito subject, so identity and key are the same value. The token's claims
+ * are never the authority: a demotion or a ban has to bite immediately, not
+ * when the token happens to expire.
+ */
+const requireMember = async (event: ResolverEvent<unknown>): Promise<Member> => {
+  const memberId = actorOf(event)
+
+  const { Item } = await client.send(
+    new GetCommand({
+      TableName: table('MEMBER_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, memberId },
+      ConsistentRead: true,
+    }),
+  )
+  // The row decides for an agent exactly as it does for a person: a banned
+  // member's key authorizes nothing, without waiting for revocation to sweep.
+  if (!Item || Item.status !== 'active') {
+    console.log(JSON.stringify({ event: 'authz.denied', memberId, status: Item?.status ?? 'none' }))
+    throw new Error('not an active member of this workspace')
+  }
+  return { memberId, role: String(Item.role), status: String(Item.status) }
+}
+
+const loadObject = async (objectId: string): Promise<ObjectRow> => {
+  const { Item } = await client.send(
+    new GetCommand({
+      TableName: table('OBJECT_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, objectId },
+      ConsistentRead: true,
+    }),
+  )
+  if (!Item || Item.deletedAt) throw new Error('object not found')
+  return Item as ObjectRow
+}
+
+const loadTags = async (objectId: string): Promise<string[]> => {
+  const { Items } = await client.send(
+    new QueryCommand({
+      TableName: table('OBJECT_TAG_TABLE'),
+      KeyConditionExpression: 'workspaceObjectId = :k',
+      ExpressionAttributeValues: { ':k': workspaceObjectId(WORKSPACE_ID, objectId) },
+      ConsistentRead: true,
+    }),
+  )
+  return (Items ?? []).map((item) => String(item.tag))
+}
+
+const loadRevision = async (objectId: string, revisionId: string) => {
+  const { Item } = await client.send(
+    new GetCommand({
+      TableName: table('REVISION_TABLE'),
+      Key: { workspaceObjectId: workspaceObjectId(WORKSPACE_ID, objectId), revisionId },
+    }),
+  )
+  return Item
+}
+
+/**
+ * Keeps the tag usage counts roughly right.
+ *
+ * Deliberately outside the write transaction. These counts feed suggestions —
+ * "`project:alayashiki` already exists, with forty objects in it" — and a
+ * suggestion does not need to be provable. Inside the transaction, two actions
+ * per changed tag would push a forty-tag object past the hundred-action limit
+ * the tag budget exists to respect.
+ *
+ * A failure here is logged and swallowed: a write that succeeded must not be
+ * reported as failed because a counter could not be nudged.
+ */
+const updateTagStats = async (
+  added: readonly string[],
+  removed: readonly string[],
+  now: string,
+): Promise<void> => {
+  const at = new Date(now)
+  const thisWeek = weekAttribute(isoWeek(at))
+  // The bucket that falls out of the window as this one enters it. REMOVE on an
+  // absent attribute is a no-op, so pruning needs no read.
+  const expired = weekAttribute(
+    isoWeek(new Date(at.getTime() - WEEKS_KEPT * 7 * 86_400_000)),
+  )
+
+  const bump = async (tag: string, delta: number) => {
+    await client.send(
+      new UpdateCommand({
+        TableName: table('TAG_STAT_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, tag },
+        // Weekly counts are flat attributes rather than a map: `ADD` creates one
+        // that does not exist yet, while a nested path would need the map
+        // initialised in a separate write first.
+        UpdateExpression:
+          'ADD #count :delta, #week :delta SET lastUsedAt = :now, #namespace = :ns,' +
+          ' tagNamespacePk = :nsPk, tagNamespaceSk = :nsSk, #typename = :type' +
+          (expired === thisWeek ? '' : ' REMOVE #expired'),
+        // `__typename` cannot appear in an expression directly: an identifier
+        // there has to start with a letter, so it needs a name alias like the
+        // reserved words beside it.
+        ExpressionAttributeNames: {
+          '#count': 'count',
+          '#namespace': 'namespace',
+          '#typename': '__typename',
+          '#week': thisWeek,
+          ...(expired === thisWeek ? {} : { '#expired': expired }),
+        },
+        ExpressionAttributeValues: {
+          ':delta': delta,
+          ':now': now,
+          ':ns': namespaceOf(tag),
+          ':nsPk': `WS#${WORKSPACE_ID}#NS#${namespaceOf(tag)}`,
+          ':nsSk': `${now}#${tag}`,
+          ':type': 'TagStat',
+        },
+      }),
+    )
+  }
+
+  const results = await Promise.allSettled([
+    ...added.map((tag) => bump(tag, 1)),
+    ...removed.map((tag) => bump(tag, -1)),
+  ])
+  const rejected = results.filter((r) => r.status === 'rejected')
+  if (rejected.length > 0) {
+    // The reason matters more than the count: these failures are swallowed, so
+    // the log is the only place the cause survives.
+    console.error(
+      JSON.stringify({
+        event: 'tagstats.partial',
+        failed: rejected.length,
+        added: added.length,
+        removed: removed.length,
+        reasons: rejected.slice(0, 3).map((r) => {
+          const error = (r as PromiseRejectedResult).reason
+          return error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+        }),
+      }),
+    )
+  }
+}
+
+/** Tag rows the transaction writes: new ones, dead ones, and survivors whose sort key moves. */
+const tagActions = (
+  objectId: string,
+  updatedAt: string,
+  before: readonly string[],
+  after: readonly string[],
+): NonNullable<TransactWriteCommandInput['TransactItems']> => {
+  const { added, removed, kept } = diffTags(before, after)
+  const key = workspaceObjectId(WORKSPACE_ID, objectId)
+
+  const write = (tag: string) => ({
+    Put: {
+      TableName: table('OBJECT_TAG_TABLE'),
+      Item: {
+        workspaceObjectId: key,
+        tag,
+        workspaceId: WORKSPACE_ID,
+        objectId,
+        tagPk: tagPk(WORKSPACE_ID, tag),
+        // Every surviving row is rewritten on every write. `byTag` orders by it,
+        // so a stale one would page a tagged object into the wrong position.
+        tagSk: tagSk(updatedAt, objectId),
+        updatedAt,
+        __typename: 'ObjectTag',
+      },
+    },
+  })
+
+  return [
+    ...added.map(write),
+    ...kept.map(write),
+    ...removed.map((tag) => ({
+      Delete: { TableName: table('OBJECT_TAG_TABLE'), Key: { workspaceObjectId: key, tag } },
+    })),
+  ]
+}
+
+const revisionItem = (args: {
+  objectId: string
+  revisionId: string
+  parentRevisionId?: string
+  content?: string
+  contentS3Key?: string
+  contentBytes: number
+  actorId: string
+  agent?: string | null
+  createdAt: string
+}) => ({
+  Put: {
+    TableName: table('REVISION_TABLE'),
+    Item: {
+      workspaceObjectId: workspaceObjectId(WORKSPACE_ID, args.objectId),
+      revisionId: args.revisionId,
+      workspaceId: WORKSPACE_ID,
+      objectId: args.objectId,
+      parentRevisionId: args.parentRevisionId,
+      content: args.content,
+      contentS3Key: args.contentS3Key,
+      contentBytes: args.contentBytes,
+      // Derived from the caller's identity, never from an argument: an argument
+      // would let a caller write history in somebody else's name.
+      createdByActorId: args.actorId,
+      createdByAgent: args.agent ?? undefined,
+      createdAt: args.createdAt,
+      actorPk: actorPk(WORKSPACE_ID, args.actorId),
+      actorSk: actorSk(args.createdAt, args.revisionId),
+      __typename: 'ObjectRevision',
+    },
+    ConditionExpression: 'attribute_not_exists(revisionId)',
+  },
+})
+
+const taskFacetItem = (
+  objectId: string,
+  status: TaskStatus,
+  dueAt: string | null | undefined,
+  priority: number | null | undefined,
+  /** When the task was created, which is what orders undated ones. */
+  createdAt: string,
+  /**
+   * The item's position in the write that created it. Only `capture` writes
+   * several at once; everything else is the first and only item.
+   */
+  seq = 0,
+) => ({
+  Put: {
+    TableName: table('TASK_FACET_TABLE'),
+    Item: {
+      workspaceId: WORKSPACE_ID,
+      objectId,
+      status,
+      dueAt: dueAt ?? undefined,
+      priority: priority ?? undefined,
+      completedAt: status === 'done' ? new Date().toISOString() : undefined,
+      statusDuePk: statusDuePk(WORKSPACE_ID, status),
+      statusDueSk: statusDueSk(dueAt, createdAt, seq, objectId),
+      __typename: 'TaskFacet',
+    },
+  },
+})
+
+type WritableKind = 'note' | 'task'
+
+function assertWritableKind(kind: string): asserts kind is WritableKind {
+  if (kind !== 'note' && kind !== 'task') {
+    // Files and directories are part of the first slice, but their transaction
+    // carries parent checks, a child counter and the tree version CAS. Refusing
+    // here is honest; a half-built tree write is not.
+    throw new Error(`kind ${kind} is not writable through this operation yet`)
+  }
+}
+
+/**
+ * Where a revision's body goes.
+ *
+ * Under the limit it rides in the item; over it, it goes to S3 and the item
+ * keeps a key. The threshold sits far below DynamoDB's own so that the S3 path
+ * runs often enough to work — a path taken only at the ceiling is broken by the
+ * time it is needed.
+ *
+ * The key includes the revision id, so nothing is ever overwritten: a revision
+ * that existed keeps resolving to the bytes it was written with.
+ */
+const storeBody = async (
+  objectId: string,
+  revisionId: string,
+  content: string,
+): Promise<{ content?: string; contentS3Key?: string }> => {
+  if (storesInline(content)) return { content }
+
+  const key = `content/${objectId}/${revisionId}`
+  await s3.send(
+    new PutObjectCommand({
+      Bucket: bucket(),
+      Key: key,
+      Body: content,
+      ContentType: 'text/plain; charset=utf-8',
+    }),
+  )
+  return { contentS3Key: key }
+}
+
+/** Reads a revision's body from wherever it was put. */
+const readBody = async (revision: Record<string, unknown> | undefined): Promise<string> => {
+  if (!revision) return ''
+  if (!revision.contentS3Key) return String(revision.content ?? '')
+  const object = await s3.send(
+    new GetObjectCommand({ Bucket: bucket(), Key: String(revision.contentS3Key) }),
+  )
+  return (await object.Body?.transformToString('utf-8')) ?? ''
+}
+
+type CreateArgs = {
+  agent?: string | null
+  kind: string
+  title: string
+  content?: string | null
+  tags?: string[] | null
+  status?: string | null
+  dueAt?: string | null
+  priority?: number | null
+}
+
+const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?: string) => {
+  const member = await requireMember(event)
+  const { kind, title } = event.arguments
+  assertWritableKind(kind)
+  const content = event.arguments.content ?? ''
+
+  // Callers that must find the object again without a lookup — the per-project
+  // work log — supply the id; everything else gets a fresh one.
+  const objectId = explicitObjectId ?? newId()
+  const revisionId = newId()
+  const body = await storeBody(objectId, revisionId, content)
+  const now = new Date().toISOString()
+  const tags = mergeMachineTags(event.arguments.tags ?? [], member.memberId)
+  const status = (event.arguments.status ?? DEFAULT_TASK_STATUS) as TaskStatus
+
+  const items: NonNullable<TransactWriteCommandInput['TransactItems']> = [
+    revisionItem({
+      objectId,
+      revisionId,
+      ...body,
+      contentBytes: utf8ByteLength(content),
+      actorId: member.memberId,
+      agent: agentOf(event),
+      createdAt: now,
+    }),
+    {
+      Put: {
+        TableName: table('OBJECT_TABLE'),
+        Item: {
+          workspaceId: WORKSPACE_ID,
+          objectId,
+          kind,
+          title,
+          normalizedTitle: normalizeName(title),
+          currentRevisionId: revisionId,
+          snippet: snippetOf(content),
+          createdByActorId: member.memberId,
+          lastEditedByActorId: member.memberId,
+          // The same tags the ObjectTag rows carry, copied for the feed.
+          tags,
+          createdAt: now,
+          updatedAt: now,
+          wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
+          wsUpdatedSk: wsUpdatedSk(now, objectId),
+          kindUpdatedPk: kindUpdatedPk(WORKSPACE_ID, kind),
+          kindUpdatedSk: kindUpdatedSk(now, objectId),
+          kindTitlePk: kindTitlePk(WORKSPACE_ID, kind),
+          __typename: 'Object',
+        },
+        ConditionExpression: 'attribute_not_exists(objectId)',
+      },
+    },
+    ...(kind === 'task'
+      ? [taskFacetItem(objectId, status, event.arguments.dueAt, event.arguments.priority, now)]
+      : []),
+    ...tagActions(objectId, now, [], tags),
+  ]
+
+  await client.send(new TransactWriteCommand({ TransactItems: items }))
+  await updateTagStats(tags, [], now)
+  console.log(JSON.stringify({ event: 'object.created', objectId, kind, actorId: member.memberId }))
+  return { objectId, revisionId, updatedAt: now }
+}
+
+type UpdateArgs = {
+  agent?: string | null
+  objectId: string
+  expectedRevisionId: string
+  title?: string | null
+  content?: string | null
+  tags?: string[] | null
+  status?: string | null
+  dueAt?: string | null
+  priority?: number | null
+}
+
+/**
+ * The update transaction, without the argument handling around it.
+ *
+ * One `TransactWriteItems`: the new revision, the `Object` with a
+ * compare-and-swap on the revision the caller last saw, and every tag row —
+ * including the survivors, whose sort key moves on each write.
+ */
+const writeRevision = async (args: {
+  objectId: string
+  expectedRevisionId: string
+  title: string
+  content: string
+  actorId: string
+  agent?: string | null
+  beforeTags: readonly string[]
+  afterTags: readonly string[]
+  now: string
+  kind: ObjectKind
+  facet?: NonNullable<TransactWriteCommandInput['TransactItems']>
+}): Promise<{ objectId: string; revisionId: string; updatedAt: string }> => {
+  const revisionId = newId()
+  const { objectId, now } = args
+  const body = await storeBody(objectId, revisionId, args.content)
+
+  const items: NonNullable<TransactWriteCommandInput['TransactItems']> = [
+    revisionItem({
+      objectId,
+      revisionId,
+      parentRevisionId: args.expectedRevisionId,
+      ...body,
+      contentBytes: utf8ByteLength(args.content),
+      actorId: args.actorId,
+      agent: args.agent,
+      createdAt: now,
+    }),
+    {
+      Update: {
+        TableName: table('OBJECT_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+        UpdateExpression:
+          'SET currentRevisionId = :rev, title = :title, normalizedTitle = :norm, snippet = :snip,' +
+          ' updatedAt = :now, lastEditedByActorId = :actor, wsUpdatedSk = :wsSk, kindUpdatedSk = :kindSk,' +
+          ' tags = :tags',
+        // Compare-and-swap on the revision the caller last saw. A mismatch is a
+        // conflict, not a lost write.
+        ConditionExpression: 'currentRevisionId = :expected AND attribute_not_exists(deletedAt)',
+        ExpressionAttributeValues: {
+          ':rev': revisionId,
+          ':title': args.title,
+          ':norm': normalizeName(args.title),
+          ':snip': snippetOf(args.content),
+          ':now': now,
+          ':actor': args.actorId,
+          ':wsSk': wsUpdatedSk(now, objectId),
+          ':kindSk': kindUpdatedSk(now, objectId),
+          ':expected': args.expectedRevisionId,
+          ':tags': args.afterTags,
+        },
+      },
+    },
+    ...(args.facet ?? []),
+    ...tagActions(objectId, now, args.beforeTags, args.afterTags),
+  ]
+
+  await client.send(new TransactWriteCommand({ TransactItems: items }))
+  const changed = diffTags(args.beforeTags, args.afterTags)
+  await updateTagStats(changed.added, changed.removed, now)
+  return { objectId, revisionId, updatedAt: now }
+}
+
+const updateObject = async (event: ResolverEvent<UpdateArgs>) => {
+  const member = await requireMember(event)
+  const { objectId, expectedRevisionId } = event.arguments
+  const current = await loadObject(objectId)
+  assertWritableKind(current.kind)
+
+  const previous = await loadRevision(objectId, current.currentRevisionId)
+  const content = event.arguments.content ?? (await readBody(previous))
+  const title = event.arguments.title ?? current.title
+
+  const now = new Date().toISOString()
+  const before = await loadTags(objectId)
+  const after = mergeMachineTags(
+    event.arguments.tags ?? before.filter((tag) => !tag.startsWith('userId:')),
+    member.memberId,
+  )
+  // Read the facet before writing it: an update that only changes the title
+  // must not send a `done` task back to `todo`, and an omitted due date means
+  // "unchanged", not "cleared".
+  const facet =
+    current.kind === 'task'
+      ? (
+          await client.send(
+            new GetCommand({
+              TableName: table('TASK_FACET_TABLE'),
+              Key: { workspaceId: WORKSPACE_ID, objectId },
+              ConsistentRead: true,
+            }),
+          )
+        ).Item
+      : undefined
+  const merged = mergedTaskFacet(facet, event.arguments)
+  const status = merged.status as TaskStatus
+  const { dueAt, priority } = merged
+
+  let written
+  try {
+    written = await writeRevision({
+      objectId,
+      expectedRevisionId,
+      kind: current.kind,
+      title,
+      content,
+      actorId: member.memberId,
+      agent: agentOf(event),
+      beforeTags: before,
+      afterTags: after,
+      now,
+      facet:
+        current.kind === 'task'
+          ? [taskFacetItem(objectId, status, dueAt, priority, String(current.createdAt))]
+          : undefined,
+    })
+  } catch (error) {
+    if (isConflict(error)) {
+      console.log(JSON.stringify({ event: 'object.conflict', objectId, expectedRevisionId }))
+      throw new Error('conflict: this object changed since you loaded it')
+    }
+    throw error
+  }
+
+  console.log(JSON.stringify({ event: 'object.updated', objectId, actorId: member.memberId }))
+  return written
+}
+
+type DeleteArgs = { objectId: string; expectedRevisionId: string; agent?: string | null }
+
+/**
+ * A tombstone, not a removal.
+ *
+ * `deletedAt` is set and the listing index keys are stripped, so the object
+ * leaves every listing because *those* indexes no longer key it — no filter
+ * expression appears in any read path. `wsUpdatedPk/Sk` deliberately survive:
+ * that index is the change feed, and a feed that omits deletions forces every
+ * agent to reconcile against a full listing to notice one.
+ *
+ * The revisions are untouched. There is no path that erases history.
+ */
+const deleteObject = async (event: ResolverEvent<DeleteArgs>) => {
+  const member = await requireMember(event)
+  const { objectId, expectedRevisionId } = event.arguments
+  const current = await loadObject(objectId)
+  assertWritableKind(current.kind)
+
+  const revisionId = newId()
+  const now = new Date().toISOString()
+  const before = await loadTags(objectId)
+  const previous = await loadRevision(objectId, current.currentRevisionId)
+
+  const items: NonNullable<TransactWriteCommandInput['TransactItems']> = [
+    revisionItem({
+      objectId,
+      revisionId,
+      parentRevisionId: current.currentRevisionId,
+      content: await readBody(previous),
+      contentBytes: Number(previous?.contentBytes ?? 0),
+      actorId: member.memberId,
+      agent: agentOf(event),
+      createdAt: now,
+    }),
+    {
+      Update: {
+        TableName: table('OBJECT_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+        UpdateExpression:
+          'SET deletedAt = :now, updatedAt = :now, currentRevisionId = :rev,' +
+          ' lastEditedByActorId = :actor, wsUpdatedSk = :wsSk, tags = :tags' +
+          ' REMOVE kindUpdatedPk, kindUpdatedSk, kindTitlePk',
+        ConditionExpression: 'currentRevisionId = :expected AND attribute_not_exists(deletedAt)',
+        ExpressionAttributeValues: {
+          ':now': now,
+          ':rev': revisionId,
+          ':actor': member.memberId,
+          ':wsSk': wsUpdatedSk(now, objectId),
+          ':expected': expectedRevisionId,
+          // The tag rows are deleted outright, so the cache goes with them.
+          ':tags': [],
+        },
+      },
+    },
+    ...(current.kind === 'task'
+      ? [
+          {
+            Update: {
+              TableName: table('TASK_FACET_TABLE'),
+              Key: { workspaceId: WORKSPACE_ID, objectId },
+              UpdateExpression: 'REMOVE statusDuePk, statusDueSk',
+            },
+          },
+        ]
+      : []),
+    ...tagActions(objectId, now, before, []),
+  ]
+
+  try {
+    await client.send(new TransactWriteCommand({ TransactItems: items }))
+  } catch (error) {
+    if (isConflict(error)) {
+      throw new Error('conflict: this object changed since you loaded it')
+    }
+    throw error
+  }
+
+  await updateTagStats([], before, now)
+  console.log(JSON.stringify({ event: 'object.deleted', objectId, actorId: member.memberId }))
+  return { objectId, revisionId, updatedAt: now }
+}
+
+const isConflict = (error: unknown): boolean =>
+  error instanceof Error &&
+  (error.name === 'ConditionalCheckFailedException' ||
+    (error.name === 'TransactionCanceledException' &&
+      /ConditionalCheckFailed/.test(
+        JSON.stringify((error as { CancellationReasons?: unknown }).CancellationReasons ?? []),
+      )))
+
+type ListArgs = { kind: string; limit?: number | null; cursor?: string | null; actorId?: string | null }
+
+/**
+ * One page of a listing, driven by `byKindUpdated`.
+ *
+ * The index's own keys are gone from a tombstoned object, so deletions leave
+ * the listing without any filter expression in this path. A short page is
+ * normal; only a missing cursor means there is nothing more.
+ */
+const listObjects = async (event: ResolverEvent<ListArgs>) => {
+  await requireMember(event)
+  const { kind } = event.arguments
+  const limit = Math.min(event.arguments.limit ?? 25, DRIVE_PAGE_SIZE)
+
+  const ref = await workspaceRef()
+  const opened = openCursor(ref, event.arguments.cursor)
+  const startKey = opened.kind === 'ours' ? (opened.k as Record<string, unknown>) : undefined
+
+  const { Items, LastEvaluatedKey } = await client.send(
+    new QueryCommand({
+      TableName: table('OBJECT_TABLE'),
+      IndexName: 'byKindUpdated',
+      KeyConditionExpression: 'kindUpdatedPk = :pk',
+      ExpressionAttributeValues: { ':pk': kindUpdatedPk(WORKSPACE_ID, kind as ObjectKind) },
+      ScanIndexForward: false,
+      Limit: limit,
+      ExclusiveStartKey: startKey,
+    }),
+  )
+
+  return {
+    items: (Items ?? []).map((item) => ({
+      objectId: String(item.objectId),
+      kind: String(item.kind),
+      title: String(item.title),
+      snippet: item.snippet ? String(item.snippet) : undefined,
+      tags: (item.tags ?? []) as string[],
+      currentRevisionId: String(item.currentRevisionId),
+      updatedAt: String(item.updatedAt),
+      lastEditedByActorId: item.lastEditedByActorId ? String(item.lastEditedByActorId) : undefined,
+    })),
+    cursor: LastEvaluatedKey ? sealCursor(ref, LastEvaluatedKey) : undefined,
+  }
+}
+
+type TagsArgs = { prefix?: string | null; limit?: number | null; actorId?: string | null }
+
+/**
+ * The tags in use, in order, optionally within one namespace.
+ *
+ * One Query over one partition. Rows whose count has fallen to zero are left
+ * out rather than deleted: a tag that was used and then removed everywhere is
+ * still a name someone chose, and re-suggesting it is better than inventing a
+ * near-duplicate.
+ */
+const listTags = async (event: ResolverEvent<TagsArgs>) => {
+  await requireMember(event)
+  const prefix = event.arguments.prefix
+  const limit = Math.min(event.arguments.limit ?? 200, 500)
+
+  const { Items } = await client.send(
+    new QueryCommand({
+      TableName: table('TAG_STAT_TABLE'),
+      KeyConditionExpression: prefix
+        ? 'workspaceId = :ws AND begins_with(tag, :prefix)'
+        : 'workspaceId = :ws',
+      ExpressionAttributeValues: prefix
+        ? { ':ws': WORKSPACE_ID, ':prefix': prefix }
+        : { ':ws': WORKSPACE_ID },
+      Limit: limit,
+    }),
+  )
+
+  // "Recent" is summed on read, so the window can change without rewriting
+  // anything: the buckets are the record, the window is a question about them.
+  const recentWeeks = new Set(
+    Array.from({ length: RECENT_WEEKS }, (_, i) =>
+      weekAttribute(isoWeek(new Date(Date.now() - i * 7 * 86_400_000))),
+    ),
+  )
+
+  return {
+    items: (Items ?? [])
+      .filter((item) => Number(item.count ?? 0) > 0)
+      .map((item) => ({
+        tag: String(item.tag),
+        count: Number(item.count ?? 0),
+        recentCount: Object.entries(item)
+          .filter(([key]) => recentWeeks.has(key))
+          .reduce((total, [, value]) => total + Number(value ?? 0), 0),
+        lastUsedAt: item.lastUsedAt ? String(item.lastUsedAt) : undefined,
+      })),
+  }
+}
+
+type TasksArgs = {
+  status: string
+  limit?: number | null
+  cursor?: string | null
+  actorId?: string | null
+}
+
+/**
+ * One page of tasks in a status, by due date.
+ *
+ * Driven by `byStatusDue`, which is the index the screen exists to consume:
+ * anything that cannot be paged this way does not belong on this screen. Tasks
+ * with no due date sort under the sentinel rather than dropping out of the
+ * index, so "undated" still appears — at the end, where it belongs.
+ */
+const listTasks = async (event: ResolverEvent<TasksArgs>) => {
+  await requireMember(event)
+  const status = event.arguments.status as TaskStatus
+  const limit = Math.min(event.arguments.limit ?? 50, DRIVE_PAGE_SIZE)
+
+  const ref = await workspaceRef()
+  const opened = openCursor(ref, event.arguments.cursor)
+  const startKey = opened.kind === 'ours' ? (opened.k as Record<string, unknown>) : undefined
+
+  const { Items, LastEvaluatedKey } = await client.send(
+    new QueryCommand({
+      TableName: table('TASK_FACET_TABLE'),
+      IndexName: 'byStatusDue',
+      KeyConditionExpression: 'statusDuePk = :pk',
+      ExpressionAttributeValues: { ':pk': statusDuePk(WORKSPACE_ID, status) },
+      Limit: limit,
+      ExclusiveStartKey: startKey,
+    }),
+  )
+
+  const facets = Items ?? []
+  const objects = facets.length > 0 ? await batchGetObjects(facets.map((f) => String(f.objectId))) : []
+  const byId = new Map(objects.map((object) => [String(object.objectId), object]))
+
+  return {
+    items: facets
+      // Hydrate, then filter: the driving index knows nothing about tombstones,
+      // and a listing must not show one.
+      .map((facet) => ({ facet, object: byId.get(String(facet.objectId)) }))
+      .filter((row) => row.object && !row.object.deletedAt)
+      .map(({ facet, object }) => ({
+        objectId: String(facet.objectId),
+        title: String(object!.title),
+        snippet: object!.snippet ? String(object!.snippet) : undefined,
+        tags: (object!.tags ?? []) as string[],
+        status: String(facet.status),
+        dueAt: facet.dueAt ? String(facet.dueAt) : undefined,
+        priority: facet.priority !== undefined ? Number(facet.priority) : undefined,
+        currentRevisionId: String(object!.currentRevisionId),
+        updatedAt: String(object!.updatedAt),
+      })),
+    cursor: LastEvaluatedKey ? sealCursor(ref, LastEvaluatedKey) : undefined,
+  }
+}
+
+type CaptureArgs = {
+  items: string[]
+  project?: string | null
+  actorId?: string | null
+  agent?: string | null
+}
+
+/**
+ * Everything one `capture` writes, built without touching AWS.
+ *
+ * Exported so a test can build the real transaction for a full batch and count
+ * its actions. Two hand-written constants multiplied together would not notice
+ * a new machine tag; this does, because it is the same code production runs.
+ */
+export const captureTransactItems = (args: {
+  lines: readonly string[]
+  objectIds: readonly string[]
+  projectTag?: string
+  memberId: string
+  agent?: string | null
+  now: string
+}): NonNullable<TransactWriteCommandInput['TransactItems']> => {
+  const { lines, objectIds, memberId, now } = args
+  const routing = args.projectTag ? [args.projectTag] : []
+
+  return lines.flatMap((title, index) => {
+    const objectId = objectIds[index]!
+    const revisionId = `${objectId}-initial`
+    // `userId:` is machine-maintained and always present; what capture leaves
+    // out is routing — no context:, no user:. Deciding who does it is triage,
+    // and triage is not capture.
+    const tags = mergeMachineTags(routing, memberId)
+
+    return [
+      revisionItem({
+        objectId,
+        revisionId,
+        content: '',
+        contentBytes: 0,
+        actorId: memberId,
+        agent: args.agent,
+        createdAt: now,
+      }),
+      {
+        Put: {
+          TableName: table('OBJECT_TABLE'),
+          Item: {
+            workspaceId: WORKSPACE_ID,
+            objectId,
+            kind: 'task',
+            title,
+            normalizedTitle: normalizeName(title),
+            currentRevisionId: revisionId,
+            snippet: '',
+            createdByActorId: memberId,
+            lastEditedByActorId: memberId,
+            tags,
+            createdAt: now,
+            updatedAt: now,
+            wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
+            wsUpdatedSk: wsUpdatedSk(now, objectId),
+            kindUpdatedPk: kindUpdatedPk(WORKSPACE_ID, 'task'),
+            kindUpdatedSk: kindUpdatedSk(now, objectId),
+            kindTitlePk: kindTitlePk(WORKSPACE_ID, 'task'),
+            __typename: 'Object',
+          },
+          ConditionExpression: 'attribute_not_exists(objectId)',
+        },
+      },
+      // One capture is one transaction and therefore one `createdAt`, so the
+      // position is what keeps the batch in the order it was written in.
+      taskFacetItem(objectId, 'inbox', undefined, undefined, now, index),
+      ...tagActions(objectId, now, [], tags),
+    ]
+  })
+}
+
+/**
+ * Write down several things at once, deciding nothing about any of them.
+ *
+ * The cost of capture is what determines whether it happens at all: an agent
+ * that must choose a kind, a status and a set of tags for each line will end a
+ * turn having named its remaining work only in a sentence to the user, where
+ * the next session cannot find it. So this asks for lines and nothing else,
+ * and everything it writes lands in `inbox` — captured, not yet decided on.
+ *
+ * All or nothing. With a return value that says only what was written, a
+ * partial success would leave the caller unable to tell what to retry, and a
+ * retry would duplicate.
+ */
+const capture = async (event: ResolverEvent<CaptureArgs>) => {
+  const member = await requireMember(event)
+  const lines = captureLines(event.arguments.items ?? [], {
+    maxItems: CAPTURE_MAX_ITEMS,
+    maxTitleLength: CAPTURE_MAX_TITLE_LENGTH,
+  })
+  const projectTag = captureProjectTag(event.arguments.project)
+  const now = new Date().toISOString()
+  const objectIds = lines.map(() => newId())
+
+  await client.send(
+    new TransactWriteCommand({
+      TransactItems: captureTransactItems({
+        lines,
+        objectIds,
+        projectTag,
+        memberId: member.memberId,
+        agent: agentOf(event),
+        now,
+      }),
+    }),
+  )
+
+  // Once, for the whole batch, and after the transaction: statistics are not
+  // worth failing a write over.
+  await updateTagStats(mergeMachineTags(projectTag ? [projectTag] : [], member.memberId), [], now)
+  console.log(
+    JSON.stringify({
+      event: 'objects.captured',
+      count: lines.length,
+      project: projectTag,
+      actorId: member.memberId,
+    }),
+  )
+
+  return { items: lines.map((title, index) => ({ objectId: objectIds[index]!, title })) }
+}
+
+type TaskActionArgs = {
+  objectId: string
+  note?: string | null
+  waitingOn?: string | null
+  actorId?: string | null
+  agent?: string | null
+}
+
+/**
+ * Moving a task through its states, as an action rather than an edit.
+ *
+ * Taking a task, finishing it and getting stuck are things that happen, not
+ * revisions someone composes. Making the caller carry a revision id for them —
+ * read, keep, send, handle the conflict — is the friction that stops an agent
+ * doing it at all, and a task nobody claimed is a task two agents start.
+ *
+ * The compare-and-swap is still there; it is just resolved here, by re-reading
+ * and re-applying, which is what a caller would have had to do anyway.
+ */
+const transitionTask = async (
+  event: ResolverEvent<TaskActionArgs>,
+  intent: {
+    status: TaskStatus
+    address?: 'self' | 'argument' | 'release'
+    requireClaimable?: boolean
+    line?: (actor: string) => string
+  },
+) => {
+  const member = await requireMember(event)
+  const { objectId } = event.arguments
+
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const current = await loadObject(objectId)
+    if (current.kind !== 'task') throw new Error('this is not a task')
+
+    const before = await loadTags(objectId)
+    if (intent.requireClaimable && !claimableByAgent(before, member.memberId)) {
+      // Either it was not offered to agents, or somebody else is holding it.
+      // Both are refusals a caller can act on, and neither is a conflict.
+      const holders = holdersOf(before)
+      throw new Error(
+        holders.length > 0 && !holders.includes(member.memberId)
+          ? `this task is held by ${holders.join(', ')}`
+          : 'this task is not marked for agents (context:agent)',
+      )
+    }
+
+    const previous = await loadRevision(objectId, current.currentRevisionId)
+    const body = await readBody(previous)
+    const now = new Date().toISOString()
+    const note = event.arguments.note?.trim()
+    const content = intent.line
+      ? [body, `${intent.line(member.memberId)}${note ? `: ${note}` : ''} (${now})`]
+          .filter(Boolean)
+          .join('\n\n')
+      : body
+
+    // Who the task is addressed to is the whole of who holds it, so a transition
+    // that changes hands must replace the address rather than add to it.
+    const addressed =
+      intent.address === 'self'
+        ? member.memberId
+        : intent.address === 'argument'
+          ? (event.arguments.waitingOn?.trim() || undefined)
+          : undefined
+    const after = mergeMachineTags(
+      addressedTo(
+        before.filter((tag) => !tag.startsWith('userId:')),
+        addressed,
+        intent.address !== undefined,
+      ),
+      member.memberId,
+    )
+
+    const facet = (
+      await client.send(
+        new GetCommand({
+          TableName: table('TASK_FACET_TABLE'),
+          Key: { workspaceId: WORKSPACE_ID, objectId },
+          ConsistentRead: true,
+        }),
+      )
+    ).Item
+
+    try {
+      const written = await writeRevision({
+        objectId,
+        expectedRevisionId: current.currentRevisionId,
+        kind: 'task',
+        title: current.title,
+        content,
+        actorId: member.memberId,
+        agent: agentOf(event),
+        beforeTags: before,
+        afterTags: after,
+        now,
+        facet: [
+          taskFacetItem(
+            objectId,
+            intent.status,
+            facet?.dueAt as string | undefined,
+            facet?.priority as number | undefined,
+            String(current.createdAt),
+          ),
+        ],
+      })
+      console.log(
+        JSON.stringify({
+          event: 'task.transition',
+          objectId,
+          status: intent.status,
+          actorId: member.memberId,
+        }),
+      )
+      return { ...written, status: intent.status }
+    } catch (error) {
+      if (isConflict(error) && attempt < 3) continue
+      throw error
+    }
+  }
+
+  throw new Error('this task is being changed faster than this can retry')
+}
+
+type PutFileArgs = {
+  name: string
+  contentBase64: string
+  tags?: string[] | null
+  bucket?: string | null
+  declaredMimeType?: string | null
+  actorId?: string | null
+  agent?: string | null
+}
+
+/** A directory that exists because something needs a place, not because someone chose one. */
+const ensureDirectory = async (
+  objectId: string,
+  parentObjectId: string,
+  title: string,
+  actorId: string,
+): Promise<string> => {
+  const { Item } = await client.send(
+    new GetCommand({
+      TableName: table('OBJECT_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, objectId },
+      ConsistentRead: true,
+    }),
+  )
+  if (Item && !Item.deletedAt) return objectId
+
+  const now = new Date().toISOString()
+  const revisionId = newId()
+  const normalizedName = normalizeName(title)
+  const workspace = await loadWorkspace()
+
+  try {
+    await client.send(
+      new TransactWriteCommand({
+        TransactItems: [
+          revisionItem({
+            objectId,
+            revisionId,
+            content: '',
+            contentBytes: 0,
+            actorId,
+            createdAt: now,
+          }),
+          {
+            Put: {
+              TableName: table('OBJECT_TABLE'),
+              Item: {
+                workspaceId: WORKSPACE_ID,
+                objectId,
+                kind: 'directory',
+                title,
+                normalizedTitle: normalizedName,
+                currentRevisionId: revisionId,
+                snippet: '',
+                createdByActorId: actorId,
+                lastEditedByActorId: actorId,
+                tags: [],
+                createdAt: now,
+                updatedAt: now,
+                wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
+                wsUpdatedSk: wsUpdatedSk(now, objectId),
+                kindUpdatedPk: kindUpdatedPk(WORKSPACE_ID, 'directory'),
+                kindUpdatedSk: kindUpdatedSk(now, objectId),
+                kindTitlePk: kindTitlePk(WORKSPACE_ID, 'directory'),
+                __typename: 'Object',
+              },
+              ConditionExpression: 'attribute_not_exists(objectId)',
+            },
+          },
+          {
+            Put: {
+              TableName: table('FILE_FACET_TABLE'),
+              Item: {
+                workspaceId: WORKSPACE_ID,
+                objectId,
+                parentObjectId,
+                normalizedName,
+                childCount: 0,
+                parentNamePk: parentNamePk(WORKSPACE_ID, parentObjectId),
+                parentNameSk: parentNameSk(normalizedName, objectId),
+                __typename: 'FileFacet',
+              },
+              ConditionExpression: 'attribute_not_exists(objectId)',
+            },
+          },
+          parentCheck(parentObjectId),
+          childCountDelta(parentObjectId, 1),
+          treeVersionCas(Number(workspace.treeVersion ?? 0)),
+        ],
+      }),
+    )
+  } catch (error) {
+    // Another agent created it a moment earlier, or the tree moved. Either way
+    // the directory this needed now exists.
+    if (!isConflict(error)) throw error
+  }
+  return objectId
+}
+
+/**
+ * Hands a small file to whoever else is working here, without asking where it goes.
+ *
+ * The structured tree is for what someone decided belongs somewhere. This is
+ * for what is being passed along — a screenshot, an export, a file too small to
+ * put in a repository. Choosing a directory for that is a decision nobody
+ * wants to make, and the cost of making them make it is that they use something
+ * else instead.
+ *
+ * Bytes travel inline, which is what makes it one call. Past a megabyte the
+ * presigned route is the right one: it exists so that large files do not pass
+ * through this API at all.
+ */
+const putFile = async (event: ResolverEvent<PutFileArgs>) => {
+  const member = await requireMember(event)
+  const { name, contentBase64 } = event.arguments
+
+  const bytes = Buffer.from(contentBase64, 'base64')
+  if (bytes.length === 0) throw new Error('the file is empty')
+  if (bytes.length > MAX_INLINE_FILE_BYTES) {
+    throw new Error(
+      `this file is larger than ${MAX_INLINE_FILE_BYTES} bytes; use initiate_upload for it`,
+    )
+  }
+
+  await ensureDirectory(TEMP_DIRECTORY_OBJECT_ID, ROOT_OBJECT_ID, 'tmp', member.memberId)
+
+  // One drop, one directory. Dated so it is obvious when it happened, with a
+  // suffix so two drops on the same day stay apart.
+  const bucketId =
+    event.arguments.bucket ??
+    `${TEMP_DIRECTORY_OBJECT_ID}-${new Date().toISOString().slice(0, 10)}-${newId().slice(0, 4)}`
+  await ensureDirectory(
+    bucketId,
+    TEMP_DIRECTORY_OBJECT_ID,
+    bucketId.replace(`${TEMP_DIRECTORY_OBJECT_ID}-`, ''),
+    member.memberId,
+  )
+
+  const created = await createNode({
+    ...event,
+    arguments: {
+      kind: 'file',
+      parentObjectId: bucketId,
+      title: name,
+      tags: event.arguments.tags ?? [],
+      actorId: event.arguments.actorId,
+      agent: event.arguments.agent,
+    },
+  } as unknown as ResolverEvent<CreateNodeArgs>)
+
+  const artifactId = newId()
+  const checksum = createHash('sha256').update(bytes).digest('base64')
+  const key = `committed/${artifactId}`
+  const stored = await s3.send(
+    new PutObjectCommand({
+      Bucket: bucket(),
+      Key: key,
+      Body: bytes,
+      ChecksumSHA256: checksum,
+      ContentType: event.arguments.declaredMimeType ?? undefined,
+    }),
+  )
+  if (!stored.VersionId) throw new Error('the bucket is not versioned; refusing to record this file')
+
+  const now = new Date().toISOString()
+  const revisionId = newId()
+  await client.send(
+    new TransactWriteCommand({
+      TransactItems: [
+        {
+          Put: {
+            TableName: table('ARTIFACT_TABLE'),
+            Item: {
+              artifactId,
+              workspaceId: WORKSPACE_ID,
+              objectId: created.objectId,
+              memberId: member.memberId,
+              s3Key: key,
+              versionId: stored.VersionId,
+              size: bytes.length,
+              checksumSha256: checksum,
+              declaredMimeType: event.arguments.declaredMimeType ?? undefined,
+              state: 'committed',
+              createdAt: now,
+              __typename: 'Artifact',
+            },
+            ConditionExpression: 'attribute_not_exists(artifactId)',
+          },
+        },
+        {
+          Put: {
+            TableName: table('REVISION_TABLE'),
+            Item: {
+              workspaceObjectId: workspaceObjectId(WORKSPACE_ID, created.objectId),
+              revisionId,
+              workspaceId: WORKSPACE_ID,
+              objectId: created.objectId,
+              parentRevisionId: created.revisionId,
+              content: '',
+              createdByActorId: member.memberId,
+              createdByAgent: agentOf(event),
+              createdAt: now,
+              actorPk: actorPk(WORKSPACE_ID, member.memberId),
+              actorSk: actorSk(now, revisionId),
+              // The revision names the version, as every other path does: this
+              // one keeps resolving to these bytes whatever happens later.
+              artifactId,
+              artifactVersionId: stored.VersionId,
+              artifactChecksumSha256: checksum,
+              artifactSize: bytes.length,
+              artifactDeclaredMimeType: event.arguments.declaredMimeType ?? undefined,
+              __typename: 'ObjectRevision',
+            },
+            ConditionExpression: 'attribute_not_exists(revisionId)',
+          },
+        },
+        {
+          Update: {
+            TableName: table('OBJECT_TABLE'),
+            Key: { workspaceId: WORKSPACE_ID, objectId: created.objectId },
+            UpdateExpression:
+              'SET currentRevisionId = :rev, updatedAt = :now, wsUpdatedSk = :wsSk,' +
+              ' kindUpdatedSk = :kindSk',
+            ConditionExpression: 'currentRevisionId = :expected',
+            ExpressionAttributeValues: {
+              ':rev': revisionId,
+              ':now': now,
+              ':wsSk': wsUpdatedSk(now, created.objectId),
+              ':kindSk': kindUpdatedSk(now, created.objectId),
+              ':expected': created.revisionId,
+            },
+          },
+        },
+        {
+          Update: {
+            TableName: table('FILE_FACET_TABLE'),
+            Key: { workspaceId: WORKSPACE_ID, objectId: created.objectId },
+            UpdateExpression: 'SET currentArtifactId = :a, size = :size, declaredMimeType = :mime',
+            ExpressionAttributeValues: {
+              ':a': artifactId,
+              ':size': bytes.length,
+              ':mime': event.arguments.declaredMimeType ?? null,
+            },
+          },
+        },
+      ],
+    }),
+  )
+
+  console.log(
+    JSON.stringify({
+      event: 'file.put',
+      objectId: created.objectId,
+      bucket: bucketId,
+      bytes: bytes.length,
+      actorId: member.memberId,
+    }),
+  )
+  return { objectId: created.objectId, revisionId, updatedAt: now, bucket: bucketId }
+}
+
+type TaggedTasksArgs = {
+  tags?: string[] | null
+  mine?: boolean | null
+  status?: string | null
+  limit?: number | null
+  cursor?: string | null
+  actorId?: string | null
+}
+
+/**
+ * Tasks carrying every tag given, optionally in one status.
+ *
+ * Drives on `byTag` rather than `byStatusDue`, because this answers a different
+ * question: not "what is next" but "what is next *here*" — a context, a
+ * project, work meant for an agent rather than a person. A tag row carries
+ * neither the kind nor the status, so both are evaluated after hydrating, and a
+ * `FilterExpression` could not have done it: it cannot span models.
+ */
+/** How many pages of the driving index one tag-driven listing may walk. */
+const TAG_DRIVE_MAX_PAGES = 4
+
+/**
+ * Tasks carrying every one of these tags, in the order the driving index holds
+ * them: most recently touched first.
+ *
+ * The page is *not* re-sorted by due date. Sorting one truncated page that way
+ * produces a list that looks like "what is most urgent" and is not — it is the
+ * most urgent of an arbitrary handful. Date-ordered work is `listTasks`, which
+ * is driven by `byStatusDue` and really is in that order.
+ *
+ * Keeping drive order is also what makes `orient`'s first few and the caller's
+ * continuation the same list rather than two different ones.
+ */
+const queryTasksByTag = async (args: {
+  driveTags: readonly string[]
+  statuses?: readonly string[]
+  limit: number
+  cursor?: string | null
+  workspaceRef: string
+}): Promise<{ items: Record<string, unknown>[]; cursor?: string; hasMore: boolean }> => {
+  const { driveTags, limit } = args
+  const rows: { objectId: string }[] = []
+  const seen = new Set<string>()
+  const opened = openCursor(args.workspaceRef, args.cursor)
+  let startKey = opened.kind === 'ours' ? (opened.k as Record<string, unknown>) : undefined
+  let exhausted = false
+
+  // One page of the index rarely survives hydrating and filtering: rows may be
+  // tombstones, other kinds, or the wrong status. Walking on until enough
+  // eligible rows are in hand is what keeps `hasMore` honest — otherwise a page
+  // of `done` tasks would report an empty list with nothing after it.
+  for (let page = 0; page < TAG_DRIVE_MAX_PAGES && rows.length <= limit; page += 1) {
+    const { Items, LastEvaluatedKey } = await client.send(
+      new QueryCommand({
+        TableName: table('OBJECT_TAG_TABLE'),
+        IndexName: 'byTag',
+        KeyConditionExpression: 'tagPk = :pk',
+        ExpressionAttributeValues: { ':pk': tagPk(WORKSPACE_ID, driveTags[0]!) },
+        ScanIndexForward: false,
+        Limit: DRIVE_PAGE_SIZE,
+        ExclusiveStartKey: startKey,
+      }),
+    )
+
+    const candidates = (Items ?? [])
+      .map((item) => String(item.objectId))
+      .filter((objectId) => !seen.has(objectId))
+    candidates.forEach((objectId) => seen.add(objectId))
+
+    if (candidates.length > 0) {
+      const objects = await batchGetObjects(candidates)
+      const byId = new Map(objects.map((object) => [String(object.objectId), object]))
+      // Back into the order the index gave them: `BatchGetItem` does not
+      // promise to answer in the order it was asked.
+      const ordered = candidates
+        .map((objectId) => byId.get(objectId))
+        .filter(
+          (object): object is Record<string, unknown> =>
+            object !== undefined &&
+            !object.deletedAt &&
+            object.kind === 'task' &&
+            driveTags.every((tag) => ((object.tags ?? []) as string[]).includes(tag)),
+        )
+
+      for (const object of ordered) {
+        const { Item: facet } = await client.send(
+          new GetCommand({
+            TableName: table('TASK_FACET_TABLE'),
+            Key: { workspaceId: WORKSPACE_ID, objectId: String(object.objectId) },
+          }),
+        )
+        const status = String(facet?.status ?? DEFAULT_TASK_STATUS)
+        if (args.statuses && !args.statuses.includes(status)) continue
+        rows.push({
+          objectId: String(object.objectId),
+          title: String(object.title),
+          snippet: object.snippet ? String(object.snippet) : undefined,
+          tags: (object.tags ?? []) as string[],
+          status,
+          dueAt: facet?.dueAt ? String(facet.dueAt) : undefined,
+          priority: facet?.priority !== undefined ? Number(facet.priority) : undefined,
+          currentRevisionId: String(object.currentRevisionId),
+          updatedAt: String(object.updatedAt),
+        } as unknown as { objectId: string })
+        if (rows.length > limit) break
+      }
+    }
+
+    startKey = LastEvaluatedKey as Record<string, unknown> | undefined
+    if (!startKey) {
+      exhausted = true
+      break
+    }
+  }
+
+  // One row past the limit is fetched only to answer "is there more?", and is
+  // not returned. Running out of drive pages with the index still going also
+  // means more, even if this page came up short.
+  const hasMore = rows.length > limit || !exhausted
+  return {
+    items: (rows.slice(0, limit) as unknown as Record<string, unknown>[]),
+    cursor: startKey ? sealCursor(args.workspaceRef, startKey) : undefined,
+    hasMore,
+  }
+}
+
+const listTasksByTag = async (event: ResolverEvent<TaggedTasksArgs>) => {
+  const member = await requireMember(event)
+  const asked = event.arguments.tags ?? []
+  // `mine` is how a caller says "addressed to me" without being told its own
+  // member id: the address stays a fact the server holds.
+  const driveTags = event.arguments.mine ? [addressedTag(member.memberId), ...asked] : asked
+  if (driveTags.length === 0) throw new Error('at least one tag is required, or mine: true')
+  const limit = Math.min(event.arguments.limit ?? 25, DRIVE_PAGE_SIZE)
+  const wantedStatus = event.arguments.status
+
+  const { items, cursor } = await queryTasksByTag({
+    driveTags,
+    statuses: wantedStatus ? [wantedStatus] : undefined,
+    limit,
+    cursor: event.arguments.cursor,
+    workspaceRef: await workspaceRef(),
+  })
+  return { items, cursor }
+}
+
+type GuideArgs = {
+  scope: string
+  title?: string | null
+  content: string
+  actorId?: string | null
+  agent?: string | null
+}
+
+/**
+ * Writes one of the two guides, creating it the first time.
+ *
+ * A guide is the living-document case in its purest form: one per subject,
+ * replaced rather than appended to, and read by every session. The
+ * compare-and-swap is resolved here for the same reason `record_progress`
+ * resolves it — the alternative is a person losing an edit to a race with an
+ * agent, which is not a trade a conventions document should make.
+ */
+const saveGuide = async (event: ResolverEvent<GuideArgs>) => {
+  const member = await requireMember(event)
+  const { scope, content } = event.arguments
+  if (scope !== 'workspace' && scope !== 'personal') {
+    throw new Error('scope must be workspace or personal')
+  }
+
+  const objectId =
+    scope === 'workspace' ? WORKSPACE_GUIDE_OBJECT_ID : personalGuideObjectId(member.memberId)
+  const title =
+    event.arguments.title ??
+    (scope === 'workspace' ? 'Workspace guide' : `Guide: ${member.memberId}`)
+
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const { Item } = await client.send(
+      new GetCommand({
+        TableName: table('OBJECT_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+        ConsistentRead: true,
+      }),
+    )
+
+    if (!Item) {
+      try {
+        return await createObject(
+          {
+            ...event,
+            arguments: {
+              kind: 'note',
+              title,
+              content,
+              // A guide is findable as itself, and as a guide.
+              tags: [`type:runbook`, `guide:${scope}`],
+              actorId: event.arguments.actorId,
+              agent: event.arguments.agent,
+            },
+          } as unknown as ResolverEvent<CreateArgs>,
+          objectId,
+        )
+      } catch (error) {
+        if (!isConflict(error)) throw error
+        continue
+      }
+    }
+
+    const before = await loadTags(objectId)
+    try {
+      return await writeRevision({
+        objectId,
+        expectedRevisionId: String(Item.currentRevisionId),
+        kind: 'note',
+        title,
+        content,
+        actorId: member.memberId,
+        agent: agentOf(event),
+        beforeTags: before,
+        afterTags: mergeMachineTags(
+          before.filter((tag) => !tag.startsWith('userId:')),
+          member.memberId,
+        ),
+        now: new Date().toISOString(),
+      })
+    } catch (error) {
+      if (isConflict(error) && attempt < 3) continue
+      throw error
+    }
+  }
+
+  throw new Error('the guide is being written to faster than this can retry')
+}
+
+type HistoryArgs = { objectId: string; limit?: number | null; actorId?: string | null }
+
+/**
+ * An object's revisions, newest first.
+ *
+ * The immutable history is the property that stands in place of access control,
+ * and it only means something if it is visible. Bodies are left out: this is a
+ * list of what happened, and reading one back is `readObject` with a revision.
+ */
+const listRevisions = async (event: ResolverEvent<HistoryArgs>) => {
+  await requireMember(event)
+  const { objectId } = event.arguments
+  const limit = Math.min(event.arguments.limit ?? 50, DRIVE_PAGE_SIZE)
+
+  const { Items } = await client.send(
+    new QueryCommand({
+      TableName: table('REVISION_TABLE'),
+      KeyConditionExpression: 'workspaceObjectId = :k',
+      ExpressionAttributeValues: { ':k': workspaceObjectId(WORKSPACE_ID, objectId) },
+      Limit: limit,
+    }),
+  )
+
+  return {
+    items: (Items ?? [])
+      .map((item) => ({
+        revisionId: String(item.revisionId),
+        parentRevisionId: item.parentRevisionId ? String(item.parentRevisionId) : undefined,
+        createdAt: String(item.createdAt),
+        createdByActorId: String(item.createdByActorId),
+        createdByAgent: item.createdByAgent ? String(item.createdByAgent) : undefined,
+        contentBytes: Number(item.contentBytes ?? 0),
+        artifactId: item.artifactId ? String(item.artifactId) : undefined,
+      }))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+  }
+}
+
+type OrientArgs = { actorId?: string | null; limit?: number | null }
+
+/**
+ * What this workspace is like, right now.
+ *
+ * Two guides, what the caller has been doing, what everyone else has been
+ * doing, and the tag vocabulary actually in use. Nothing is summarised: an
+ * agent reading this is itself a summariser, and pre-digesting the signal would
+ * buy a model call, a cost and a failure mode to do worse what the reader
+ * already does well.
+ */
+/**
+ * How many owed tasks orientation carries. Deliberately small: this is rendered
+ * into every session's instructions, so its size is the server's problem.
+ */
+const ORIENT_TASK_LIMIT = 5
+
+const orient = async (event: ResolverEvent<OrientArgs>) => {
+  const member = await requireMember(event)
+  const limit = Math.min(event.arguments?.limit ?? 15, 50)
+
+  const guideOf = async (objectId: string) => {
+    const { Item } = await client.send(
+      new GetCommand({
+        TableName: table('OBJECT_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+      }),
+    )
+    if (!Item || Item.deletedAt) return undefined
+    const revision = await loadRevision(objectId, String(Item.currentRevisionId))
+    const content = String(revision?.content ?? '')
+    return {
+      objectId,
+      title: String(Item.title),
+      // Capped rather than trusted to stay short: this is carried into every
+      // session, so its size is the server's problem, not the author's.
+      content: content.slice(0, GUIDE_CHARACTER_CAP),
+      truncated: content.length > GUIDE_CHARACTER_CAP,
+      updatedAt: String(Item.updatedAt),
+    }
+  }
+
+  // What is owed, which is the half of orientation that closes the loop: a
+  // session that is told only what was recently written knows what happened and
+  // not what it is on the hook for.
+  const mineTasks = await queryTasksByTag({
+    driveTags: [addressedTag(member.memberId)],
+    statuses: ['next', 'waiting'],
+    limit: ORIENT_TASK_LIMIT,
+    workspaceRef: await workspaceRef(),
+  })
+
+  // `byStatusDue` holds the inbox in due order, and undated tasks — which is
+  // every captured one — by when they were captured, oldest first. Oldest is
+  // what an inbox should show: the point of an inbox is to empty it, and newest
+  // first hides exactly what has been going stale.
+  const { Items: inboxFacets } = await client.send(
+    new QueryCommand({
+      TableName: table('TASK_FACET_TABLE'),
+      IndexName: 'byStatusDue',
+      KeyConditionExpression: 'statusDuePk = :pk',
+      ExpressionAttributeValues: { ':pk': statusDuePk(WORKSPACE_ID, 'inbox') },
+      Limit: ORIENT_TASK_LIMIT + 1,
+    }),
+  )
+  const inboxIds = (inboxFacets ?? []).map((facet) => String(facet.objectId))
+  const inboxObjects = inboxIds.length > 0 ? await batchGetObjects(inboxIds) : []
+  const inboxById = new Map(inboxObjects.map((object) => [String(object.objectId), object]))
+  const inboxRows = (inboxFacets ?? [])
+    .map((facet) => ({ facet, object: inboxById.get(String(facet.objectId)) }))
+    // Hydrate, then filter: the index knows nothing about tombstones.
+    .filter((row) => row.object && !row.object.deletedAt)
+    .map(({ facet, object }) => ({
+      objectId: String(facet.objectId),
+      title: String(object!.title),
+      snippet: object!.snippet ? String(object!.snippet) : undefined,
+      tags: (object!.tags ?? []) as string[],
+      status: String(facet.status),
+      dueAt: facet.dueAt ? String(facet.dueAt) : undefined,
+      priority: facet.priority !== undefined ? Number(facet.priority) : undefined,
+      currentRevisionId: String(object!.currentRevisionId),
+      updatedAt: String(object!.updatedAt),
+    }))
+
+  // Mine leads: a member reads mostly what they themselves changed.
+  const { Items: mine } = await client.send(
+    new QueryCommand({
+      TableName: table('REVISION_TABLE'),
+      IndexName: 'byActor',
+      KeyConditionExpression: 'actorPk = :pk',
+      ExpressionAttributeValues: { ':pk': actorPk(WORKSPACE_ID, member.memberId) },
+      ScanIndexForward: false,
+      Limit: DRIVE_PAGE_SIZE,
+    }),
+  )
+  // `byActor` returns revisions, so the same object appears once per edit.
+  const mineIds = Array.from(new Set((mine ?? []).map((row) => String(row.objectId)))).slice(0, limit)
+  const mineObjects = mineIds.length > 0 ? await batchGetObjects(mineIds) : []
+
+  const { Items: elsewhere } = await client.send(
+    new QueryCommand({
+      TableName: table('OBJECT_TABLE'),
+      IndexName: 'byWorkspaceUpdated',
+      KeyConditionExpression: 'wsUpdatedPk = :pk',
+      ExpressionAttributeValues: { ':pk': wsUpdatedPk(WORKSPACE_ID) },
+      ScanIndexForward: false,
+      Limit: limit * 2,
+    }),
+  )
+
+  const summarise = (object: Record<string, unknown>) => ({
+    objectId: String(object.objectId),
+    kind: String(object.kind),
+    title: String(object.title),
+    snippet: object.snippet ? String(object.snippet) : undefined,
+    tags: (object.tags ?? []) as string[],
+    updatedAt: String(object.updatedAt),
+    lastEditedByActorId: object.lastEditedByActorId ? String(object.lastEditedByActorId) : undefined,
+  })
+
+  const { Items: tagRows } = await client.send(
+    new QueryCommand({
+      TableName: table('TAG_STAT_TABLE'),
+      KeyConditionExpression: 'workspaceId = :ws',
+      ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+      Limit: 500,
+    }),
+  )
+
+  // Workspace-wide, never per-member: tags exist for cross-agent retrieval, and
+  // a vocabulary that differed by member would encourage the divergence they
+  // are there to prevent.
+  const grouped = new Map<string, { tag: string; count: number }[]>()
+  for (const row of tagRows ?? []) {
+    if (Number(row.count ?? 0) <= 0) continue
+    const tag = String(row.tag)
+    // Machine-maintained namespaces name people and objects rather than
+    // vocabulary; listing them would drown the part an agent has to choose from.
+    if (/^(userId|objectId|user):/.test(tag)) continue
+    const namespace = namespaceOf(tag)
+    const bucket = grouped.get(namespace) ?? []
+    bucket.push({ tag, count: Number(row.count ?? 0) })
+    grouped.set(namespace, bucket)
+  }
+
+  const workspace = await loadWorkspace()
+  return {
+    identity: {
+      // Through the same path as everything else: a row that predates the field
+      // is backfilled here rather than reported as having no identity.
+      workspaceRef: await workspaceRef(),
+      label: workspace.label as string | undefined,
+      purpose: workspace.purpose as string | undefined,
+      projectScope: (workspace.projectScope ?? []) as string[],
+      describedBy: workspace.describedBy as string | undefined,
+      describedAt: workspace.describedAt as string | undefined,
+    },
+    workspaceGuide: await guideOf(WORKSPACE_GUIDE_OBJECT_ID),
+    personalGuide: await guideOf(personalGuideObjectId(member.memberId)),
+    // Neither list claims to be complete, and neither carries a total: a single
+    // page's `Count` is not the workspace's, and a true count would mean walking
+    // every page on every session.
+    myTasks: { items: mineTasks.items, hasMore: mineTasks.hasMore },
+    inbox: {
+      items: inboxRows.slice(0, ORIENT_TASK_LIMIT),
+      hasMore: inboxRows.length > ORIENT_TASK_LIMIT,
+    },
+    myRecent: mineIds
+      .map((objectId) => mineObjects.find((object) => String(object.objectId) === objectId))
+      .filter((object): object is Record<string, unknown> => Boolean(object) && !object?.deletedAt)
+      .map(summarise),
+    recentElsewhere: (elsewhere ?? [])
+      .filter((object) => !object.deletedAt && String(object.lastEditedByActorId) !== member.memberId)
+      .slice(0, limit)
+      .map(summarise),
+    vocabulary: Array.from(grouped.entries())
+      .map(([namespace, tags]) => ({
+        namespace,
+        tags: tags.sort((a, b) => b.count - a.count).slice(0, 25),
+      }))
+      .sort((a, b) => a.namespace.localeCompare(b.namespace)),
+  }
+}
+
+type ContextArgs = {
+  anchors: string[]
+  types?: string[] | null
+  limit?: number | null
+  actorId?: string | null
+}
+
+
+
+/**
+ * What is already known about something, before planning it again.
+ *
+ * Drive, hydrate, filter — the pattern the whole schema is built for. `byTag`
+ * drives on each anchor and returns tag rows, which carry neither the type nor
+ * the status, so the objects are fetched and the remaining conditions
+ * evaluated here. A `FilterExpression` could not do it: it cannot span models.
+ */
+const findContext = async (event: ResolverEvent<ContextArgs>) => {
+  await requireMember(event)
+  const anchors = event.arguments.anchors ?? []
+  const wanted = new Set(
+    (event.arguments.types?.length ? event.arguments.types : [...DURABLE_TYPES]).map(
+      (type) => `type:${type}`,
+    ),
+  )
+  const limit = Math.min(event.arguments.limit ?? 20, DRIVE_PAGE_SIZE)
+
+  const driven = await Promise.all(
+    anchors.map(async (anchor) => {
+      const { Items } = await client.send(
+        new QueryCommand({
+          TableName: table('OBJECT_TAG_TABLE'),
+          IndexName: 'byTag',
+          KeyConditionExpression: 'tagPk = :pk',
+          ExpressionAttributeValues: { ':pk': tagPk(WORKSPACE_ID, anchor) },
+          ScanIndexForward: false,
+          Limit: DRIVE_PAGE_SIZE,
+        }),
+      )
+      return (Items ?? []).map((item) => String(item.objectId))
+    }),
+  )
+
+  const objectIds = Array.from(new Set(driven.flat())).slice(0, DRIVE_PAGE_SIZE)
+  if (objectIds.length === 0) return { items: [] }
+
+  const hydrated = await batchGetObjects(objectIds)
+
+  const items = hydrated
+    .filter((object) => !object.deletedAt)
+    .filter((object) => ((object.tags ?? []) as string[]).some((tag) => wanted.has(tag)))
+    .map((object) => ({
+      objectId: String(object.objectId),
+      kind: String(object.kind),
+      title: String(object.title),
+      snippet: object.snippet ? String(object.snippet) : undefined,
+      tags: (object.tags ?? []) as string[],
+      updatedAt: String(object.updatedAt),
+      status:
+        ((object.tags ?? []) as string[])
+          .find((tag) => tag.startsWith('status:'))
+          ?.replace('status:', '') ?? 'current',
+      lastEditedByActorId: object.lastEditedByActorId ? String(object.lastEditedByActorId) : undefined,
+    }))
+    // Newest first: what was decided most recently is what is most likely to
+    // still hold.
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, limit)
+
+  return { items }
+}
+
+/**
+ * Fetches objects by id, in batches, retrying what DynamoDB could not do.
+ *
+ * `UnprocessedKeys` are retried before anything is filtered: treating them as
+ * absent would silently drop matching results, which is worse than being slow.
+ */
+const batchGetObjects = async (objectIds: readonly string[]) => {
+  const found: Record<string, unknown>[] = []
+  const chunks: string[][] = []
+  for (let i = 0; i < objectIds.length; i += 100) chunks.push(objectIds.slice(i, i + 100))
+
+  for (const chunk of chunks) {
+    let keys = chunk.map((objectId) => ({ workspaceId: WORKSPACE_ID, objectId }))
+    for (let attempt = 0; attempt < 4 && keys.length > 0; attempt += 1) {
+      const response = await client.send(
+        new BatchGetCommand({ RequestItems: { [table('OBJECT_TABLE')]: { Keys: keys } } }),
+      )
+      found.push(...((response.Responses?.[table('OBJECT_TABLE')] ?? []) as Record<string, unknown>[]))
+      keys = (response.UnprocessedKeys?.[table('OBJECT_TABLE')]?.Keys ?? []) as typeof keys
+    }
+    if (keys.length > 0) {
+      console.error(JSON.stringify({ event: 'hydrate.incomplete', missing: keys.length }))
+    }
+  }
+  return found
+}
+
+type ChangesArgs = { since?: string | null; limit?: number | null; actorId?: string | null }
+
+/**
+ * The change feed: what moved in this workspace since a cursor, oldest first.
+ *
+ * Tombstones are included — an object whose `deletedAt` is set appears as an
+ * ordinary change carrying `deleted: true`, which is how an agent learns of a
+ * removal without re-listing everything.
+ *
+ * The rows are thin on purpose. Titles, snippets and tags are what an agent
+ * needs to decide whether something touches its own work; bodies come from
+ * `readObject`, one at a time, for the few that do.
+ */
+const listChanges = async (event: ResolverEvent<ChangesArgs>) => {
+  await requireMember(event)
+  const limit = Math.min(event.arguments.limit ?? 50, DRIVE_PAGE_SIZE)
+  const ref = await workspaceRef()
+  const opened = openCursor(ref, event.arguments.since)
+  const since = opened.kind === 'ours' ? (opened.k as string) : undefined
+
+  const { Items, LastEvaluatedKey } = await client.send(
+    new QueryCommand({
+      TableName: table('OBJECT_TABLE'),
+      IndexName: 'byWorkspaceUpdated',
+      // `> :since` needs no overlap: the sort key ends in the object id, so two
+      // objects written in the same millisecond stay distinguishable.
+      KeyConditionExpression: since
+        ? 'wsUpdatedPk = :pk AND wsUpdatedSk > :since'
+        : 'wsUpdatedPk = :pk',
+      ExpressionAttributeValues: since
+        ? { ':pk': wsUpdatedPk(WORKSPACE_ID), ':since': since }
+        : { ':pk': wsUpdatedPk(WORKSPACE_ID) },
+      ScanIndexForward: true,
+      Limit: limit,
+    }),
+  )
+
+  const items = (Items ?? []).map((item) => ({
+    objectId: String(item.objectId),
+    kind: String(item.kind),
+    title: String(item.title),
+    snippet: item.snippet ? String(item.snippet) : undefined,
+    tags: (item.tags ?? []) as string[],
+    updatedAt: String(item.updatedAt),
+    lastEditedByActorId: item.lastEditedByActorId ? String(item.lastEditedByActorId) : undefined,
+    deleted: Boolean(item.deletedAt),
+  }))
+
+  // The cursor is the last row's own sort key, not the query's LastEvaluatedKey:
+  // the caller resumes from what it has actually consumed.
+  const last = (Items ?? [])[Items?.length ? Items.length - 1 : 0]
+  return {
+    items,
+    cursor:
+      items.length > 0 && last
+        ? sealCursor(ref, String(last.wsUpdatedSk))
+        : LastEvaluatedKey && since
+          ? sealCursor(ref, since)
+          : undefined,
+  }
+}
+
+type GetArgs = { objectId: string; actorId?: string | null }
+
+const getObject = async (event: ResolverEvent<GetArgs>) => {
+  await requireMember(event)
+  const object = await loadObject(event.arguments.objectId)
+  const revision = await loadRevision(object.objectId, object.currentRevisionId)
+  const tags = await loadTags(object.objectId)
+  // A task's state lives on its facet, and a caller that has just read the task
+  // in full should not have to make a second call to learn whether it is done.
+  const facet =
+    object.kind === 'task'
+      ? (
+          await client.send(
+            new GetCommand({
+              TableName: table('TASK_FACET_TABLE'),
+              Key: { workspaceId: WORKSPACE_ID, objectId: object.objectId },
+            }),
+          )
+        ).Item
+      : undefined
+
+  return {
+    objectId: object.objectId,
+    kind: object.kind,
+    title: object.title,
+    content: await readBody(revision),
+    currentRevisionId: object.currentRevisionId,
+    updatedAt: object.updatedAt,
+    createdAt: object.createdAt,
+    createdByActorId: object.createdByActorId,
+    lastEditedByActorId: object.lastEditedByActorId,
+    tags,
+    status: facet?.status as string | undefined,
+    dueAt: facet?.dueAt as string | undefined,
+    priority: facet?.priority as number | undefined,
+  }
+}
+
+type ProgressArgs = {
+  project: string
+  summary: string
+  detail?: string | null
+  actorId?: string | null
+  agent?: string | null
+}
+
+/** How much of a log's history stays in the current snapshot. The rest lives in revisions. */
+const LOG_TRIM_BYTES = 48 * 1024
+
+/**
+ * Append to a project's work log, creating it on first use.
+ *
+ * One object per project rather than one per entry: another agent reads a
+ * single object and has the thread of what happened, which is the point of
+ * writing it down at all.
+ *
+ * The compare-and-swap is resolved here rather than pushed onto the caller. An
+ * agent recording what it just did will not carry a revision id around, and a
+ * record that is never written is worth nothing. A conflict means another agent
+ * wrote first, so the entry is re-applied on top of theirs.
+ */
+const recordProgress = async (event: ResolverEvent<ProgressArgs>): Promise<{ objectId: string; revisionId: string; updatedAt: string }> => {
+  const member = await requireMember(event)
+  const { project, summary } = event.arguments
+  const agent = event.arguments.agent ?? 'unknown-agent'
+  // Deterministic, so every agent working on a project finds the same log
+  // without a lookup by name — names are not identity anywhere else here.
+  const objectId = `log-${normalizeName(project)}`
+
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const now = new Date().toISOString()
+    const entry = [
+      `## ${now} — ${agent}`,
+      summary,
+      event.arguments.detail ? `\n${event.arguments.detail}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n')
+
+    const { Item } = await client.send(
+      new GetCommand({
+        TableName: table('OBJECT_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+        ConsistentRead: true,
+      }),
+    )
+
+    if (!Item) {
+      try {
+        return await createObject({
+          ...event,
+          arguments: {
+            kind: 'note',
+            title: `Work log: ${project}`,
+            content: entry,
+            tags: [`project:${normalizeName(project)}`, `agent:${agent}`],
+            actorId: event.arguments.actorId,
+            agent,
+          },
+        } as unknown as ResolverEvent<CreateArgs>, objectId)
+      } catch (error) {
+        // Another agent created it between the read and the write.
+        if (!isConflict(error)) throw error
+        continue
+      }
+    }
+
+    const previous = await loadRevision(objectId, String(Item.currentRevisionId))
+    const existing = String(previous?.content ?? '')
+    let content = existing ? `${existing}\n\n${entry}` : entry
+    if (utf8ByteLength(content) > LOG_TRIM_BYTES) {
+      // The current snapshot keeps recent entries; older ones stay readable in
+      // the revisions that carried them. Nothing is erased.
+      const entries = content.split('\n\n## ')
+      while (entries.length > 1 && utf8ByteLength(entries.join('\n\n## ')) > LOG_TRIM_BYTES) {
+        entries.shift()
+      }
+      content = entries.join('\n\n## ')
+      if (!content.startsWith('## ')) content = `## ${content}`
+    }
+
+    const tags = mergeMachineTags(
+      Array.from(
+        new Set([...((Item.tags ?? []) as string[]), `project:${normalizeName(project)}`, `agent:${agent}`]),
+      ).filter((tag) => !tag.startsWith('userId:')),
+      member.memberId,
+    )
+
+    try {
+      return await writeRevision({
+        objectId,
+        expectedRevisionId: String(Item.currentRevisionId),
+        kind: 'note' as const,
+        title: String(Item.title),
+        content,
+        actorId: member.memberId,
+        agent,
+        beforeTags: (Item.tags ?? []) as string[],
+        afterTags: tags,
+        now,
+      })
+    } catch (error) {
+      if (isConflict(error) && attempt < 3) continue
+      throw error
+    }
+  }
+
+  throw new Error('could not append to the log: it is being written to faster than this can retry')
+}
+
+type FindingArgs = {
+  anchors: string[]
+  type: string
+  title: string
+  content: string
+  holds: string
+  originRef?: string | null
+  originObjectId?: string | null
+  actorId?: string | null
+  agent?: string | null
+}
+
+/** Workspace refs are UUIDs. Whether one exists elsewhere is unknowable here. */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/**
+ * Record what an investigation or a plan concluded, and retire what it replaces.
+ *
+ * The reason this is not just `create_object` with tags is the retiring. The
+ * failure a store of plans invites is an old one being read as current, and no
+ * convention survives contact with an agent that has finished its work and
+ * moved on. So superseding is done here, mechanically: anything carrying the
+ * same anchors and the same type, still marked current, is marked superseded,
+ * and the new object links back to it.
+ */
+const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
+  const member = await requireMember(event)
+  const { anchors, type, title, content, holds } = event.arguments
+  const valid = validateFinding(type, anchors)
+  if (!valid.ok) throw new Error(valid.reason)
+  if (!(FINDING_HOLDS as readonly string[]).includes(holds)) {
+    throw new Error(`holds must be one of ${FINDING_HOLDS.join(', ')}`)
+  }
+
+  // Where a copy came from, as a pair. Half a pair is a mistake worth naming
+  // rather than storing: a ref with no object points nowhere, and an object id
+  // with no ref names a row in a workspace nobody said.
+  const originRef = event.arguments.originRef?.trim() || undefined
+  const originObjectId = event.arguments.originObjectId?.trim() || undefined
+  if (Boolean(originRef) !== Boolean(originObjectId)) {
+    throw new Error('give both originRef and originObjectId, or neither')
+  }
+  if (originRef && !UUID.test(originRef)) throw new Error('originRef is not a workspace ref')
+
+  // Read what is current before writing, so the new object can link to it.
+  const previous = await findContext({
+    ...event,
+    arguments: { anchors, types: [type], limit: 50, actorId: event.arguments.actorId },
+  } as unknown as ResolverEvent<ContextArgs>)
+  // `findContext` unions its anchors, which is right for reading and wrong for
+  // retiring — see `findingsToSupersede`.
+  const superseded = findingsToSupersede(previous.items, anchors)
+
+  const created = await createObject({
+    ...event,
+    arguments: {
+      kind: 'note',
+      title,
+      content,
+      tags: [
+        ...anchors,
+        `type:${type}`,
+        'status:current',
+        // How widely this claims to hold, kept rather than only answered with:
+        // a later reader, and any workspace this is copied into, has no other
+        // way to know what breadth was claimed.
+        `holds:${holds}`,
+        // Provenance as one tag, not two. `objectId:` already carries the
+        // supersession backlinks, so a bare `objectId:<origin>` beside them
+        // could not be told apart from one of those — the pair has to travel
+        // together. `at:` is the projection that makes "what did I learn in
+        // that workspace" answerable, since a tag index matches exactly and
+        // cannot search a prefix.
+        ...(originRef && originObjectId ? [`origin:${originRef}:${originObjectId}`, `at:${originRef}`] : []),
+        ...superseded.map((item) => `objectId:${item.objectId}`),
+      ],
+      actorId: event.arguments.actorId,
+      agent: agentOf(event),
+    },
+  } as unknown as ResolverEvent<CreateArgs>)
+
+  const retired: string[] = []
+  for (const item of superseded) {
+    try {
+      const current = await loadObject(item.objectId)
+      const tags = ((await loadTags(item.objectId)) ?? []).filter(
+        (tag) => tag !== 'status:current' && !tag.startsWith('userId:'),
+      )
+      const revision = await loadRevision(item.objectId, current.currentRevisionId)
+      await writeRevision({
+        objectId: item.objectId,
+        expectedRevisionId: current.currentRevisionId,
+        kind: 'note' as const,
+        title: current.title,
+        content: await readBody(revision),
+        actorId: member.memberId,
+        agent: agentOf(event),
+        beforeTags: await loadTags(item.objectId),
+        afterTags: mergeMachineTags(
+          [...tags, 'status:superseded', `objectId:${created.objectId}`],
+          member.memberId,
+        ),
+        now: new Date().toISOString(),
+      })
+      retired.push(item.objectId)
+    } catch (error) {
+      // A finding that was written but whose predecessor was not retired leaves
+      // two things marked current — visible, and fixable — which is a better
+      // failure than losing the finding.
+      console.error(
+        JSON.stringify({
+          event: 'finding.supersede_failed',
+          objectId: item.objectId,
+          message: error instanceof Error ? error.message : String(error),
+        }),
+      )
+    }
+  }
+
+  console.log(
+    JSON.stringify({
+      event: 'finding.recorded',
+      objectId: created.objectId,
+      type,
+      anchors,
+      superseded: retired,
+      actorId: member.memberId,
+    }),
+  )
+  const workspace = await loadWorkspace()
+  return {
+    ...created,
+    supersededObjectIds: retired,
+    placement: placementAdvice({
+      purpose: workspace.describedAt ? (workspace.purpose as string | undefined) : undefined,
+      holds,
+      isCopy: Boolean(originRef),
+      originRef,
+    }),
+  }
+}
+
+type TreeKind = 'file' | 'directory'
+
+type CreateNodeArgs = {
+  kind: string
+  parentObjectId: string
+  title: string
+  content?: string | null
+  tags?: string[] | null
+  actorId?: string | null
+  agent?: string | null
+}
+
+type RenameNodeArgs = {
+  objectId: string
+  expectedRevisionId: string
+  title: string
+  actorId?: string | null
+  agent?: string | null
+}
+
+type MoveNodeArgs = {
+  objectId: string
+  expectedRevisionId: string
+  newParentObjectId: string
+  actorId?: string | null
+  agent?: string | null
+}
+
+type DeleteNodeArgs = {
+  objectId: string
+  expectedRevisionId: string
+  actorId?: string | null
+  agent?: string | null
+}
+
+type ListDirectoryArgs = {
+  parentObjectId: string
+  limit?: number | null
+  cursor?: string | null
+  actorId?: string | null
+}
+
+function assertTreeKind(kind: string): asserts kind is TreeKind {
+  if (kind !== 'file' && kind !== 'directory') {
+    throw new Error('kind must be file or directory')
+  }
+}
+
+/**
+ * The root exists, and cannot be renamed, moved or deleted.
+ *
+ * Refused here rather than by a condition inside a transaction: an empty root
+ * satisfies `childCount = 0` and would otherwise delete cleanly, taking the
+ * basis of the tree with it.
+ */
+const refuseRoot = (objectId: string, operation: string): void => {
+  if (objectId === ROOT_OBJECT_ID) throw new Error(`the root directory cannot be ${operation}`)
+}
+
+const loadFacet = async (objectId: string) => {
+  const { Item } = await client.send(
+    new GetCommand({
+      TableName: table('FILE_FACET_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, objectId },
+      ConsistentRead: true,
+    }),
+  )
+  if (!Item) throw new Error('this object is not part of the tree')
+  return Item
+}
+
+/**
+ * This deployment's ref, resolved once per container.
+ *
+ * It never changes after the first write, so re-reading it per request would
+ * buy nothing. Cached at module scope, which is per warm Lambda.
+ */
+let cachedRef: string | undefined
+const workspaceRef = async (): Promise<string> => {
+  cachedRef ??= await ensureWorkspaceRef(client, table('WORKSPACE_TABLE'))
+  return cachedRef
+}
+
+const loadWorkspace = async () => {
+  const { Item } = await client.send(
+    new GetCommand({
+      TableName: table('WORKSPACE_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID },
+      ConsistentRead: true,
+    }),
+  )
+  if (!Item) throw new Error('workspace not found')
+  return Item
+}
+
+/** Serialises structural change. Every create, move and delete carries it. */
+const treeVersionCas = (current: number) => ({
+  Update: {
+    TableName: table('WORKSPACE_TABLE'),
+    Key: { workspaceId: WORKSPACE_ID },
+    UpdateExpression: 'SET treeVersion = :next',
+    // Walking the ancestors is not enough on its own: two moves that each read
+    // the old tree can both pass and leave a cycle. Committing against the
+    // version that walk saw is what closes that window.
+    ConditionExpression: 'treeVersion = :current',
+    ExpressionAttributeValues: { ':next': current + 1, ':current': current },
+  },
+})
+
+/** The parent must exist, be undeleted, and be a directory. Checked on the Object. */
+const parentCheck = (parentObjectId: string) => ({
+  ConditionCheck: {
+    TableName: table('OBJECT_TABLE'),
+    Key: { workspaceId: WORKSPACE_ID, objectId: parentObjectId },
+    ConditionExpression:
+      'attribute_exists(objectId) AND kind = :directory AND attribute_not_exists(deletedAt)',
+    ExpressionAttributeValues: { ':directory': 'directory' },
+  },
+})
+
+/** The counter lives on the parent's FileFacet — a different item, so a different action. */
+const childCountDelta = (parentObjectId: string, delta: number) => ({
+  Update: {
+    TableName: table('FILE_FACET_TABLE'),
+    Key: { workspaceId: WORKSPACE_ID, objectId: parentObjectId },
+    UpdateExpression: 'ADD childCount :delta',
+    ConditionExpression: 'attribute_exists(objectId)',
+    ExpressionAttributeValues: { ':delta': delta },
+  },
+})
+
+/**
+ * Walks up from a directory, refusing to enter its own descendant.
+ *
+ * Bounded twice — a visited set and a hop limit — and fails closed on either.
+ * Pre-existing corruption or an unexpected depth must not become an unbounded
+ * read inside a Lambda.
+ */
+const assertNotDescendant = async (movingObjectId: string, newParentObjectId: string) => {
+  const visited = new Set<string>()
+  let cursor: string | undefined = newParentObjectId
+
+  for (let hop = 0; hop < MAX_ANCESTOR_HOPS && cursor; hop += 1) {
+    if (cursor === movingObjectId) throw new Error('a directory cannot be moved inside itself')
+    if (visited.has(cursor)) throw new Error('the tree above this point contains a cycle')
+    visited.add(cursor)
+    const facet = await loadFacet(cursor)
+    // The root has no parent, and only the root: the walk ends there.
+    cursor = facet.parentObjectId ? String(facet.parentObjectId) : undefined
+  }
+
+  if (cursor) throw new Error(`the tree is deeper than ${MAX_ANCESTOR_HOPS} levels above this point`)
+}
+
+const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
+  const member = await requireMember(event)
+  const { kind, parentObjectId, title } = event.arguments
+  assertTreeKind(kind)
+  const content = event.arguments.content ?? ''
+
+  const workspace = await loadWorkspace()
+  const objectId = newId()
+  const revisionId = newId()
+  const body = await storeBody(objectId, revisionId, content)
+  const now = new Date().toISOString()
+  const tags = mergeMachineTags(event.arguments.tags ?? [], member.memberId)
+  const normalizedName = normalizeName(title)
+
+  const items: NonNullable<TransactWriteCommandInput['TransactItems']> = [
+    revisionItem({
+      objectId,
+      revisionId,
+      ...body,
+      contentBytes: utf8ByteLength(content),
+      actorId: member.memberId,
+      agent: agentOf(event),
+      createdAt: now,
+    }),
+    {
+      Put: {
+        TableName: table('OBJECT_TABLE'),
+        Item: {
+          workspaceId: WORKSPACE_ID,
+          objectId,
+          kind,
+          title,
+          normalizedTitle: normalizedName,
+          currentRevisionId: revisionId,
+          snippet: snippetOf(content),
+          createdByActorId: member.memberId,
+          lastEditedByActorId: member.memberId,
+          tags,
+          createdAt: now,
+          updatedAt: now,
+          wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
+          wsUpdatedSk: wsUpdatedSk(now, objectId),
+          kindUpdatedPk: kindUpdatedPk(WORKSPACE_ID, kind),
+          kindUpdatedSk: kindUpdatedSk(now, objectId),
+          kindTitlePk: kindTitlePk(WORKSPACE_ID, kind),
+          __typename: 'Object',
+        },
+        ConditionExpression: 'attribute_not_exists(objectId)',
+      },
+    },
+    {
+      Put: {
+        TableName: table('FILE_FACET_TABLE'),
+        Item: {
+          workspaceId: WORKSPACE_ID,
+          objectId,
+          parentObjectId,
+          normalizedName,
+          // Directories count their children; files carry no such attribute, and
+          // requiring one would make every file deletion fail.
+          ...(kind === 'directory' ? { childCount: 0 } : {}),
+          parentNamePk: parentNamePk(WORKSPACE_ID, parentObjectId),
+          parentNameSk: parentNameSk(normalizedName, objectId),
+          __typename: 'FileFacet',
+        },
+        ConditionExpression: 'attribute_not_exists(objectId)',
+      },
+    },
+    parentCheck(parentObjectId),
+    childCountDelta(parentObjectId, 1),
+    treeVersionCas(Number(workspace.treeVersion ?? 0)),
+    ...tagActions(objectId, now, [], tags),
+  ]
+
+  try {
+    await client.send(new TransactWriteCommand({ TransactItems: items }))
+  } catch (error) {
+    if (isConflict(error)) {
+      // Either the parent is gone, is not a directory, or the tree moved while
+      // this was being built. All of them mean: look again.
+      throw new Error('the parent changed while this was being created; re-read and retry')
+    }
+    throw error
+  }
+
+  await updateTagStats(tags, [], now)
+  console.log(JSON.stringify({ event: 'node.created', objectId, kind, parentObjectId, actorId: member.memberId }))
+  return { objectId, revisionId, updatedAt: now }
+}
+
+/**
+ * A rename touches the display name and its index key together.
+ *
+ * They are a value and the key derived from it; letting them drift means a file
+ * that cannot be found by its own name.
+ */
+const renameNode = async (event: ResolverEvent<RenameNodeArgs>) => {
+  const member = await requireMember(event)
+  const { objectId, expectedRevisionId, title } = event.arguments
+  refuseRoot(objectId, 'renamed')
+
+  const current = await loadObject(objectId)
+  const previous = await loadRevision(objectId, current.currentRevisionId)
+  const now = new Date().toISOString()
+  const normalizedName = normalizeName(title)
+  const before = await loadTags(objectId)
+  const after = mergeMachineTags(
+    before.filter((tag) => !tag.startsWith('userId:')),
+    member.memberId,
+  )
+
+  const items: NonNullable<TransactWriteCommandInput['TransactItems']> = [
+    {
+      Update: {
+        TableName: table('FILE_FACET_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+        UpdateExpression: 'SET normalizedName = :name, parentNameSk = :sk',
+        ExpressionAttributeValues: {
+          ':name': normalizedName,
+          ':sk': parentNameSk(normalizedName, objectId),
+        },
+      },
+    },
+  ]
+
+  try {
+    const written = await writeRevision({
+      objectId,
+      expectedRevisionId,
+      kind: current.kind,
+      title,
+      content: String(previous?.content ?? ''),
+      actorId: member.memberId,
+      agent: agentOf(event),
+      beforeTags: before,
+      afterTags: after,
+      now,
+      facet: items,
+    })
+    console.log(JSON.stringify({ event: 'node.renamed', objectId, actorId: member.memberId }))
+    return written
+  } catch (error) {
+    if (isConflict(error)) throw new Error('conflict: this object changed since you loaded it')
+    throw error
+  }
+}
+
+const moveNode = async (event: ResolverEvent<MoveNodeArgs>) => {
+  const member = await requireMember(event)
+  const { objectId, expectedRevisionId, newParentObjectId } = event.arguments
+  refuseRoot(objectId, 'moved')
+
+  const current = await loadObject(objectId)
+  const facet = await loadFacet(objectId)
+  const oldParentObjectId = facet.parentObjectId ? String(facet.parentObjectId) : undefined
+  if (!oldParentObjectId) throw new Error('this object has no parent and cannot be moved')
+  if (oldParentObjectId === newParentObjectId) {
+    // Both counters would address the same item, which TransactWriteItems
+    // rejects. Refusing here says what happened; the transaction would not.
+    throw new Error('this object is already in that directory')
+  }
+
+  const workspace = await loadWorkspace()
+  // Read the version, walk, then commit against that version: between the walk
+  // and the write, the tree cannot have moved.
+  await assertNotDescendant(objectId, newParentObjectId)
+
+  const previous = await loadRevision(objectId, current.currentRevisionId)
+  const now = new Date().toISOString()
+  const normalizedName = String(facet.normalizedName ?? normalizeName(current.title))
+  const before = await loadTags(objectId)
+  const after = mergeMachineTags(
+    before.filter((tag) => !tag.startsWith('userId:')),
+    member.memberId,
+  )
+
+  const structural: NonNullable<TransactWriteCommandInput['TransactItems']> = [
+    {
+      Update: {
+        TableName: table('FILE_FACET_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+        UpdateExpression: 'SET parentObjectId = :parent, parentNamePk = :pk, parentNameSk = :sk',
+        ExpressionAttributeValues: {
+          ':parent': newParentObjectId,
+          ':pk': parentNamePk(WORKSPACE_ID, newParentObjectId),
+          ':sk': parentNameSk(normalizedName, objectId),
+        },
+      },
+    },
+    parentCheck(newParentObjectId),
+    childCountDelta(newParentObjectId, 1),
+    childCountDelta(oldParentObjectId, -1),
+    treeVersionCas(Number(workspace.treeVersion ?? 0)),
+  ]
+
+  try {
+    const written = await writeRevision({
+      objectId,
+      expectedRevisionId,
+      kind: current.kind,
+      title: current.title,
+      content: String(previous?.content ?? ''),
+      actorId: member.memberId,
+      agent: agentOf(event),
+      beforeTags: before,
+      afterTags: after,
+      now,
+      facet: structural,
+    })
+    console.log(
+      JSON.stringify({ event: 'node.moved', objectId, from: oldParentObjectId, to: newParentObjectId }),
+    )
+    return written
+  } catch (error) {
+    if (isConflict(error)) {
+      throw new Error('the tree changed while this move was being prepared; re-read and retry')
+    }
+    throw error
+  }
+}
+
+/**
+ * Deleting a node leaves a tombstone and takes it out of its parent's listing.
+ *
+ * The listing keys live on the FileFacet, so stripping them is a FileFacet
+ * update. Leaving them would keep a deleted file in its parent's directory —
+ * exactly the failure the sparse-index scheme exists to prevent.
+ */
+const deleteNode = async (event: ResolverEvent<DeleteNodeArgs>) => {
+  const member = await requireMember(event)
+  const { objectId, expectedRevisionId } = event.arguments
+  refuseRoot(objectId, 'deleted')
+
+  const current = await loadObject(objectId)
+  const facet = await loadFacet(objectId)
+  const parentObjectId = facet.parentObjectId ? String(facet.parentObjectId) : undefined
+  if (!parentObjectId) throw new Error('this object has no parent and cannot be deleted')
+
+  const workspace = await loadWorkspace()
+  const previous = await loadRevision(objectId, current.currentRevisionId)
+  const now = new Date().toISOString()
+  const before = await loadTags(objectId)
+
+  const deleteRevisionId = newId()
+  const items: NonNullable<TransactWriteCommandInput['TransactItems']> = [
+    revisionItem({
+      objectId,
+      revisionId: deleteRevisionId,
+      parentRevisionId: current.currentRevisionId,
+      content: await readBody(previous),
+      contentBytes: Number(previous?.contentBytes ?? 0),
+      actorId: member.memberId,
+      agent: agentOf(event),
+      createdAt: now,
+    }),
+    {
+      Update: {
+        TableName: table('OBJECT_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+        UpdateExpression:
+          'SET deletedAt = :now, updatedAt = :now, currentRevisionId = :rev,' +
+          ' lastEditedByActorId = :actor, wsUpdatedSk = :wsSk, tags = :tags' +
+          ' REMOVE kindUpdatedPk, kindUpdatedSk, kindTitlePk',
+        ConditionExpression: 'currentRevisionId = :expected AND attribute_not_exists(deletedAt)',
+        ExpressionAttributeValues: {
+          ':now': now,
+          // The tombstone is a revision like any other, and the object has to
+          // point at it: leaving `currentRevisionId` behind would make the
+          // deletion invisible to anything that reads the current revision.
+          ':rev': deleteRevisionId,
+          ':actor': member.memberId,
+          ':wsSk': wsUpdatedSk(now, objectId),
+          ':expected': expectedRevisionId,
+          ':tags': [],
+        },
+      },
+    },
+    {
+      Update: {
+        TableName: table('FILE_FACET_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+        UpdateExpression: 'REMOVE parentNamePk, parentNameSk',
+        // A directory has to be empty. `byParentName` is a GSI and cannot be
+        // read consistently, so querying it for zero children proves nothing;
+        // the counter, maintained in these same transactions, does.
+        ...(current.kind === 'directory'
+          ? {
+              ConditionExpression: 'childCount = :zero',
+              ExpressionAttributeValues: { ':zero': 0 },
+            }
+          : {}),
+      },
+    },
+    childCountDelta(parentObjectId, -1),
+    treeVersionCas(Number(workspace.treeVersion ?? 0)),
+    ...tagActions(objectId, now, before, []),
+  ]
+
+  try {
+    await client.send(new TransactWriteCommand({ TransactItems: items }))
+  } catch (error) {
+    if (isConflict(error)) {
+      throw new Error(
+        current.kind === 'directory'
+          ? 'this directory is not empty, or the tree changed while this was being prepared'
+          : 'conflict: this object changed since you loaded it',
+      )
+    }
+    throw error
+  }
+
+  await updateTagStats([], before, now)
+  console.log(JSON.stringify({ event: 'node.deleted', objectId, kind: current.kind, actorId: member.memberId }))
+  return { objectId, revisionId: deleteRevisionId, updatedAt: now }
+}
+
+/**
+ * What is directly inside a directory, by display name.
+ *
+ * Names are not unique here, so every row pairs a name with the id that is the
+ * actual identity — nothing addresses a node by path.
+ */
+const listDirectory = async (event: ResolverEvent<ListDirectoryArgs>) => {
+  await requireMember(event)
+  const { parentObjectId } = event.arguments
+  const limit = Math.min(event.arguments.limit ?? 50, DRIVE_PAGE_SIZE)
+
+  const ref = await workspaceRef()
+  const opened = openCursor(ref, event.arguments.cursor)
+  const startKey = opened.kind === 'ours' ? (opened.k as Record<string, unknown>) : undefined
+
+  const { Items, LastEvaluatedKey } = await client.send(
+    new QueryCommand({
+      TableName: table('FILE_FACET_TABLE'),
+      IndexName: 'byParentName',
+      KeyConditionExpression: 'parentNamePk = :pk',
+      ExpressionAttributeValues: { ':pk': parentNamePk(WORKSPACE_ID, parentObjectId) },
+      Limit: limit,
+      ExclusiveStartKey: startKey,
+    }),
+  )
+
+  const objectIds = (Items ?? []).map((item) => String(item.objectId))
+  const objects = objectIds.length > 0 ? await batchGetObjects(objectIds) : []
+  const byId = new Map(objects.map((object) => [String(object.objectId), object]))
+
+  return {
+    items: objectIds
+      .map((objectId) => byId.get(objectId))
+      .filter((object): object is Record<string, unknown> => Boolean(object) && !object?.deletedAt)
+      .map((object) => ({
+        objectId: String(object.objectId),
+        kind: String(object.kind),
+        title: String(object.title),
+        currentRevisionId: String(object.currentRevisionId),
+        updatedAt: String(object.updatedAt),
+        tags: (object.tags ?? []) as string[],
+      })),
+    cursor: LastEvaluatedKey ? sealCursor(ref, LastEvaluatedKey) : undefined,
+  }
+}
+
+export const handler = async (event: ResolverEvent<never>) => {
+  switch (event.fieldName) {
+    case 'createObject':
+      return createObject(event as unknown as ResolverEvent<CreateArgs>)
+    case 'updateObject':
+      return updateObject(event as unknown as ResolverEvent<UpdateArgs>)
+    case 'deleteObject':
+      return deleteObject(event as unknown as ResolverEvent<DeleteArgs>)
+    case 'createNode':
+      return createNode(event as unknown as ResolverEvent<CreateNodeArgs>)
+    case 'renameNode':
+      return renameNode(event as unknown as ResolverEvent<RenameNodeArgs>)
+    case 'moveNode':
+      return moveNode(event as unknown as ResolverEvent<MoveNodeArgs>)
+    case 'deleteNode':
+      return deleteNode(event as unknown as ResolverEvent<DeleteNodeArgs>)
+    case 'listDirectory':
+      return listDirectory(event as unknown as ResolverEvent<ListDirectoryArgs>)
+    case 'findContext':
+      return findContext(event as unknown as ResolverEvent<ContextArgs>)
+    case 'recordFinding':
+      return recordFinding(event as unknown as ResolverEvent<FindingArgs>)
+    case 'listTags':
+      return listTags(event as unknown as ResolverEvent<TagsArgs>)
+    case 'capture':
+      return capture(event as unknown as ResolverEvent<CaptureArgs>)
+    case 'claimTask':
+      return transitionTask(event as unknown as ResolverEvent<TaskActionArgs>, {
+        status: 'next',
+        address: 'self',
+        requireClaimable: true,
+        line: (actor) => `Taken by ${actor}`,
+      })
+    case 'completeTask':
+      return transitionTask(event as unknown as ResolverEvent<TaskActionArgs>, {
+        status: 'done',
+        // Nobody holds a finished task. Leaving the address on would keep it in
+        // the holder's own queries forever.
+        address: 'release',
+        line: (actor) => `Finished by ${actor}`,
+      })
+    case 'blockTask':
+      return transitionTask(event as unknown as ResolverEvent<TaskActionArgs>, {
+        status: 'waiting',
+        // Handing it to whoever can unblock it — an agent escalating to a person
+        // is exactly this call.
+        address: 'argument',
+        line: (actor) => `Blocked, raised by ${actor}`,
+      })
+    case 'putFile':
+      return putFile(event as unknown as ResolverEvent<PutFileArgs>)
+    case 'listTasksByTag':
+      return listTasksByTag(event as unknown as ResolverEvent<TaggedTasksArgs>)
+    case 'saveGuide':
+      return saveGuide(event as unknown as ResolverEvent<GuideArgs>)
+    case 'listRevisions':
+      return listRevisions(event as unknown as ResolverEvent<HistoryArgs>)
+    case 'orient':
+      return orient(event as unknown as ResolverEvent<OrientArgs>)
+    case 'listTasks':
+      return listTasks(event as unknown as ResolverEvent<TasksArgs>)
+    case 'listChanges':
+      return listChanges(event as unknown as ResolverEvent<ChangesArgs>)
+    case 'recordProgress':
+      return recordProgress(event as unknown as ResolverEvent<ProgressArgs>)
+    case 'listObjectsByKind':
+      return listObjects(event as unknown as ResolverEvent<ListArgs>)
+    case 'readObject':
+      return getObject(event as unknown as ResolverEvent<GetArgs>)
+    default:
+      throw new Error(`unsupported field ${event.fieldName}`)
+  }
+}

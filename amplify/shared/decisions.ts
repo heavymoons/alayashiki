@@ -1,0 +1,507 @@
+/**
+ * The decisions the handlers make before they touch the database.
+ *
+ * They live here rather than inline because they are the parts most worth
+ * testing: each one is a rule a review found broken at least once, and none of
+ * them needs AWS to be exercised.
+ */
+
+import { WORKSPACE_PURPOSES } from './constants'
+import { normalizeTagValue } from './vocabulary'
+import { DEFAULT_TASK_STATUS, DURABLE_TYPES, TASK_STATUSES } from './constants'
+
+/**
+ * Which agent a write is attributed to.
+ *
+ * A signed-in person is the web UI whatever the request says. Only a caller
+ * that reached the API with an IAM identity — the MCP handler, which has
+ * already verified an API key — may name an agent.
+ */
+export const attributedAgent = (
+  identity: { sub?: string; userArn?: string } | null | undefined,
+  declared: string | null | undefined,
+): string | undefined => {
+  if (identity?.sub) return 'web'
+  if (identity?.userArn && declared) return declared
+  return undefined
+}
+
+/**
+ * Which actor a write is attributed to.
+ *
+ * Same rule, and the reason is the same: an argument from a browser is a claim
+ * about somebody else's identity.
+ */
+export const attributedActor = (
+  identity: { sub?: string; userArn?: string } | null | undefined,
+  declared: string | null | undefined,
+): string | null => {
+  if (identity?.sub) return identity.sub
+  if (identity?.userArn && declared) return declared
+  return null
+}
+
+/**
+ * What a task's facet becomes after a partial update.
+ *
+ * An omitted field means unchanged. Treating it as "reset to the default" sent
+ * finished tasks back to `todo` when someone edited only the title.
+ */
+export const isTaskStatus = (value: string): boolean =>
+  (TASK_STATUSES as readonly string[]).includes(value)
+
+export const mergedTaskFacet = (
+  existing: { status?: unknown; dueAt?: unknown; priority?: unknown } | undefined,
+  update: { status?: string | null; dueAt?: string | null; priority?: number | null },
+): { status: string; dueAt?: string; priority?: number } => ({
+  status: update.status ?? (existing?.status as string | undefined) ?? DEFAULT_TASK_STATUS,
+  dueAt: update.dueAt ?? (existing?.dueAt as string | undefined),
+  priority: update.priority ?? (existing?.priority as number | undefined),
+})
+
+/**
+ * Which existing findings a new one replaces.
+ *
+ * The lookup unions its anchors, which is right for reading and wrong here: a
+ * finding about one anchor is not replaced by one about that anchor and
+ * another. Only something covering every anchor is the same subject.
+ */
+export const findingsToSupersede = <T extends { status: string; tags: string[] }>(
+  candidates: readonly T[],
+  anchors: readonly string[],
+): T[] =>
+  candidates.filter(
+    (item) => item.status === 'current' && anchors.every((anchor) => item.tags.includes(anchor)),
+  )
+
+/**
+ * Whether an uploaded object may be committed.
+ *
+ * A missing checksum fails: treating absent as acceptable would admit bytes S3
+ * never verified, which is the case the declared checksum exists to catch.
+ */
+export const uploadMatchesDeclaration = (
+  head: { ContentLength?: number; ChecksumSHA256?: string; VersionId?: string },
+  declared: { size: number; checksumSha256: string },
+): { ok: true } | { ok: false; reason: string } => {
+  if (!head.VersionId) return { ok: false, reason: 'the bucket is not versioned' }
+  if (Number(head.ContentLength) !== declared.size) {
+    return { ok: false, reason: 'the uploaded size does not match what was declared' }
+  }
+  if (!head.ChecksumSHA256) return { ok: false, reason: 'S3 returned no checksum for these bytes' }
+  if (head.ChecksumSHA256 !== declared.checksumSha256) {
+    return { ok: false, reason: 'the uploaded checksum does not match what was declared' }
+  }
+  return { ok: true }
+}
+
+/** A finding has to be one of the kinds worth carrying forward, and has to be findable. */
+export const validateFinding = (
+  type: string,
+  anchors: readonly string[],
+): { ok: true } | { ok: false; reason: string } => {
+  if (!(DURABLE_TYPES as readonly string[]).includes(type)) {
+    return { ok: false, reason: `type must be one of: ${DURABLE_TYPES.join(', ')}` }
+  }
+  if (anchors.length === 0) {
+    return { ok: false, reason: 'at least one anchor is required (repo:, url: or project:)' }
+  }
+  return { ok: true }
+}
+
+/**
+ * Who is holding a task, if anyone.
+ *
+ * Addressing is how that is said — `user:{memberId}` — rather than a state on
+ * the facet. A task addressed to nobody is unclaimed; addressed to two people
+ * it is shared, which is a thing that happens and which a single field could
+ * not have expressed.
+ */
+export const holdersOf = (tags: readonly string[]): string[] =>
+  tags.filter((tag) => tag.startsWith('user:')).map((tag) => tag.slice('user:'.length))
+
+/**
+ * Whether an agent should pick this up.
+ *
+ * Explicitly for agents, and not already held by someone else. Silence is not
+ * consent: a task that says nothing about who does it is a task a person wrote
+ * for themselves.
+ */
+export const claimableByAgent = (
+  tags: readonly string[],
+  memberId: string,
+): boolean => {
+  if (!tags.includes('context:agent')) return false
+  const holders = holdersOf(tags)
+  return holders.length === 0 || holders.includes(memberId)
+}
+
+/**
+ * The tags a task carries after it changes hands.
+ *
+ * Holding is said by addressing, so a transition that changes who holds a task
+ * must *replace* the address rather than add to it — otherwise finishing a
+ * task leaves it in its old holder's queries forever, and handing one on leaves
+ * two people believing it is theirs. `undefined` releases it.
+ *
+ * A transition that says nothing about holding (`rewrite` false) leaves every
+ * existing address alone: only the state moved.
+ */
+export const addressedTo = (
+  tags: readonly string[],
+  holder: string | undefined,
+  rewrite: boolean,
+): string[] => {
+  const kept = tags.filter((tag) => !(rewrite && tag.startsWith('user:')))
+  return holder && !kept.includes(`user:${holder}`) ? [...kept, `user:${holder}`] : kept
+}
+
+/**
+ * The lines a `capture` request actually becomes.
+ *
+ * Capture has to be cheap or it does not happen, so this forgives what a person
+ * or an agent will really send: trailing blank lines, a list pasted as one
+ * string, the same list pasted twice. What it does not forgive is a request
+ * that would leave nothing behind, or a line long enough that it was plainly
+ * not meant as a title — those are reported, because unlike a blank line they
+ * leave the caller believing something was written when it was not.
+ *
+ * A line is a task, so an item containing newlines becomes several. That means
+ * the result is not one-to-one with the input, which is why the caller is told
+ * what was written rather than handed a bare list of ids.
+ */
+export const captureLines = (
+  items: readonly string[],
+  limits: { maxItems: number; maxTitleLength: number },
+): string[] => {
+  const lines: string[] = []
+  const seen = new Set<string>()
+
+  for (const item of items) {
+    for (const line of item.split('\n')) {
+      const trimmed = line.trim()
+      // A blank line is not a mistake worth refusing a whole batch over.
+      if (trimmed === '') continue
+      // Counted in code points: UTF-16 units would count an emoji as two, and
+      // bytes would make the limit depend on the language.
+      if ([...trimmed].length > limits.maxTitleLength) {
+        throw new Error(
+          `a captured line may be at most ${limits.maxTitleLength} characters; one is ${[...trimmed].length}`,
+        )
+      }
+      // First occurrence wins. Pasting the same list twice is likelier than
+      // wanting two identical entries in an inbox.
+      if (seen.has(trimmed)) continue
+      seen.add(trimmed)
+      lines.push(trimmed)
+    }
+  }
+
+  if (lines.length === 0) throw new Error('there is nothing to capture')
+  if (lines.length > limits.maxItems) {
+    throw new Error(`at most ${limits.maxItems} lines can be captured at once; this is ${lines.length}`)
+  }
+  return lines
+}
+
+/**
+ * The `project:` tag a capture carries, from a name given either way round.
+ *
+ * Callers pass a bare name, but one that has read the vocabulary will pass the
+ * finished tag; accepting both costs a line and removes a whole class of
+ * `project:project:x`.
+ */
+export const captureProjectTag = (project: string | null | undefined): string | undefined => {
+  const trimmed = project?.trim()
+  if (!trimmed) return undefined
+  const name = trimmed.startsWith('project:') ? trimmed.slice('project:'.length).trim() : trimmed
+  return name === '' ? undefined : `project:${name}`
+}
+
+/**
+ * A cursor, sealed with the deployment that issued it.
+ *
+ * Every deployment calls its workspace `ws-default` and its cursors are plain
+ * index positions, so one handed to a different alayashiki is accepted as a
+ * valid bound and silently skips whatever lies between. An agent connected to
+ * two of them is one mixed-up variable away from losing history without an
+ * error anywhere.
+ */
+/**
+ * Marks a sealed cursor, and makes an *older* deployment fail safely.
+ *
+ * The prefix is not decoration. During a rollout the deployments cannot be
+ * updated at once, so a sealed cursor will reach a server that has never heard
+ * of the envelope and will use it raw as a `wsUpdatedSk > :since` bound. Bare
+ * base64 begins with `ey`, which sorts after every real key (`2026-...`), so
+ * that server would answer with nothing and skip history — exactly the silent
+ * skip this was written to stop, back again for the length of the rollout.
+ *
+ * `!` sorts before every key a feed can hold, so an old server reads it as
+ * "from the beginning" and re-sends. Repeats are safe; gaps are not. It is
+ * outside the base64 alphabet, so it cannot occur by accident.
+ *
+ * It does not, however, break an old decoder: Node's base64 decoder skips
+ * characters outside the alphabet, so an old *listing* still recovers the
+ * envelope. What stops that one is the envelope's shape — `{ref, k}` is not a
+ * table key, so DynamoDB refuses it as an `ExclusiveStartKey`. Loudly wrong
+ * rather than quietly wrong, which is the property that matters; the mark is
+ * what saves the change feed, and the shape is what saves the listings.
+ */
+const SEAL = '!'
+
+export const sealCursor = (workspaceRef: string, k: unknown): string =>
+  SEAL + Buffer.from(JSON.stringify({ ref: workspaceRef, k })).toString('base64')
+
+export type OpenedCursor =
+  | { kind: 'none' }
+  /** Issued before cursors were sealed. Restart rather than refuse. */
+  | { kind: 'legacy' }
+  | { kind: 'ours'; k: unknown }
+
+/**
+ * Reads a cursor back, refusing one issued by a different deployment.
+ *
+ * Two shapes predate sealing — a bare sort key from the change feed, and a
+ * base64'd `LastEvaluatedKey` — and both are indistinguishable from a corrupt
+ * value. Neither is refused: a caller holding one has done nothing wrong, and
+ * restarting a listing costs a page where an error costs the call.
+ */
+export const openCursor = (
+  workspaceRef: string,
+  cursor: string | null | undefined,
+): OpenedCursor => {
+  if (!cursor) return { kind: 'none' }
+
+  // Anything without the mark predates sealing: a bare sort key, or a base64'd
+  // `LastEvaluatedKey`.
+  if (!cursor.startsWith(SEAL)) return { kind: 'legacy' }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(Buffer.from(cursor.slice(SEAL.length), 'base64').toString('utf8'))
+  } catch {
+    return { kind: 'legacy' }
+  }
+
+  if (typeof parsed !== 'object' || parsed === null) return { kind: 'legacy' }
+  const envelope = parsed as { ref?: unknown; k?: unknown }
+  if (typeof envelope.ref !== 'string' || !('k' in envelope)) return { kind: 'legacy' }
+
+  if (envelope.ref !== workspaceRef) {
+    throw new Error(
+      'this cursor was issued by a different alayashiki; pass back the one this workspace gave you',
+    )
+  }
+  return { kind: 'ours', k: envelope.k }
+}
+
+/** How many projects one workspace may name, after normalising and deduping. */
+export const MAX_PROJECT_SCOPE = 50
+const MAX_PROJECT_NAME_LENGTH = 64
+
+/**
+ * The projects a workspace declares it covers.
+ *
+ * Deliberately stricter than `normalizeTags`, which drops anything that trims
+ * to nothing. That leniency is right for tags a caller writes freely and wrong
+ * here, where **an empty list means "everything"**: `[""]` normalising to `[]`
+ * would silently widen a workspace's scope to all work because an admin left a
+ * blank row in a form. Only an empty list on the way in means everything;
+ * anything that arrives non-empty and normalises to nothing is refused.
+ */
+export const normalizeProjectScope = (scope: readonly string[]): string[] => {
+  if (scope.length === 0) return []
+
+  const projects: string[] = []
+  for (const raw of scope) {
+    const trimmed = raw.trim()
+    const bare = trimmed.startsWith('project:') ? trimmed.slice('project:'.length).trim() : trimmed
+
+    // The argument is a project scope, so a tag from another namespace is not
+    // something to quietly store under a name that would misdescribe it.
+    if (bare.includes(':')) {
+      throw new Error(`a project scope names projects, not ${bare.split(':')[0]}: tags`)
+    }
+
+    const normalized = normalizeTagValue(bare)
+    if (normalized === '') {
+      throw new Error('a project scope may not contain an empty name; leave the list empty to cover all work')
+    }
+    if (normalized.length > MAX_PROJECT_NAME_LENGTH) {
+      throw new Error(`a project name may be at most ${MAX_PROJECT_NAME_LENGTH} characters`)
+    }
+    if (!projects.includes(normalized)) projects.push(normalized)
+  }
+
+  if (projects.length > MAX_PROJECT_SCOPE) {
+    throw new Error(`a workspace may name at most ${MAX_PROJECT_SCOPE} projects`)
+  }
+  return projects
+}
+
+export type PlacementAdvice = {
+  advice: string
+  /** Purposes where the authoritative version belongs. Empty means "here". */
+  canonicalIn: string[]
+  /** Purposes whose readers may need their own copy. Candidates, not orders. */
+  copyTo: string[]
+  determined: boolean
+}
+
+/**
+ * Where a finding belongs, given what it claims and who reads this workspace.
+ *
+ * Two lists rather than one, because they answer different questions. The
+ * canonical home is where the authoritative version lives; a copy exists
+ * because **a different set of people read a different workspace**, and a
+ * pointer is worth nothing to someone who cannot follow it. Collapsing them
+ * loses the second: an organization's convention recorded in the organization
+ * workspace is canonical there and still never reaches the project teams.
+ *
+ * `copyTo` is a candidate list, not an instruction. Copied unconditionally,
+ * every general lesson ends up in every workspace, which is the duplication
+ * this exists to avoid.
+ *
+ * A call carrying an origin is a copy of something already placed, and returns
+ * nothing to do: without that, following the advice from one workspace to the
+ * next would bounce back and forth forever.
+ */
+export const placementAdvice = (args: {
+  purpose?: string | null
+  holds: string
+  isCopy: boolean
+  originRef?: string | null
+}): PlacementAdvice => {
+  if (args.isCopy) {
+    return {
+      advice: `Recorded as a copy of what was first written in ${args.originRef ?? 'another workspace'}. Nothing further to place.`,
+      canonicalIn: [],
+      copyTo: [],
+      determined: true,
+    }
+  }
+
+  if (!args.purpose) {
+    return {
+      advice:
+        'This workspace has not been described, so where else this belongs cannot be worked out. An admin should say who it is shared with, at /admin/settings.',
+      canonicalIn: [],
+      copyTo: [],
+      determined: false,
+    }
+  }
+
+  const table: Record<string, Record<string, { canonicalIn: string[]; copyTo: string[]; advice: string }>> = {
+    project: {
+      here: { canonicalIn: [], copyTo: [], advice: 'Specific to this project, and this is that project. It belongs here and nowhere else.' },
+      organization: {
+        canonicalIn: ['organization'],
+        copyTo: [],
+        advice: 'Declared to hold across the organization. The authoritative version belongs in the organization workspace; this one stays as this project\'s copy.',
+      },
+      anywhere: {
+        canonicalIn: ['personal'],
+        copyTo: ['organization'],
+        advice: 'Declared to hold beyond any organization. The authoritative version belongs in the widest workspace you are on; the organization workspace wants its own copy if its readers would use it.',
+      },
+    },
+    organization: {
+      here: {
+        canonicalIn: ['project'],
+        copyTo: [],
+        advice: 'Declared specific to one project. If a workspace for that project is connected, the authoritative version belongs there.',
+      },
+      organization: {
+        canonicalIn: [],
+        copyTo: ['project'],
+        advice: 'This is the organization it holds for, so it is canonical here. The project workspaces want their own copies where their readers would use it - they cannot see this one.',
+      },
+      anywhere: {
+        canonicalIn: ['personal'],
+        copyTo: ['project'],
+        advice: 'Declared to hold beyond this organization. The authoritative version belongs in the widest workspace you are on; project workspaces want copies where their readers would use it.',
+      },
+    },
+    personal: {
+      here: {
+        canonicalIn: ['project'],
+        copyTo: [],
+        advice: 'Declared specific to one project. If a workspace for that project is connected, the authoritative version belongs there and what stays here is your own trace of it.',
+      },
+      organization: {
+        canonicalIn: ['organization'],
+        copyTo: ['project'],
+        advice: 'Declared to hold across an organization. The authoritative version belongs in that organization\'s workspace; its project workspaces want copies where their readers would use it.',
+      },
+      anywhere: {
+        canonicalIn: [],
+        copyTo: ['organization', 'project'],
+        advice: 'Holds anywhere, and this is the widest workspace you are on, so it is canonical here. Narrower workspaces want their own copies where their readers would use it - the people who read them cannot see this one.',
+      },
+    },
+  }
+
+  const row = table[args.purpose]?.[args.holds]
+  if (!row) {
+    return {
+      advice: `Unrecognised combination of purpose ${args.purpose} and holds ${args.holds}.`,
+      canonicalIn: [],
+      copyTo: [],
+      determined: false,
+    }
+  }
+  return { ...row, determined: true }
+}
+
+const MAX_LABEL_LENGTH = 64
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/
+
+/**
+ * What an admin is allowed to say this workspace is.
+ *
+ * Kept whole rather than validated field by field, because the three are read
+ * as a set: the placement advice asks purpose and scope together, and a
+ * half-applied description would answer with something nobody meant.
+ */
+export const validateWorkspaceDescription = (input: {
+  label: string
+  purpose: string
+  projectScope: readonly string[]
+}): { label: string; purpose: string; projectScope: string[] } => {
+  const label = input.label.trim()
+  if (label === '' || label.length > MAX_LABEL_LENGTH) {
+    throw new Error(`a label is 1 to ${MAX_LABEL_LENGTH} characters`)
+  }
+  if (CONTROL_CHARACTERS.test(label)) throw new Error('a label may not contain control characters')
+
+  if (!(WORKSPACE_PURPOSES as readonly string[]).includes(input.purpose)) {
+    throw new Error(`purpose must be one of ${WORKSPACE_PURPOSES.join(', ')}`)
+  }
+
+  return { label, purpose: input.purpose, projectScope: normalizeProjectScope(input.projectScope) }
+}
+
+/**
+ * The scope a settings form means, from the text somebody typed.
+ *
+ * An empty scope means "all work", so this must never turn typed characters
+ * into one: a box holding only spaces means somebody meant to type a name, and
+ * silently reading it as "everything" is the widening this whole path exists to
+ * prevent. Only a box with nothing in it is empty.
+ *
+ * Trailing *empty* lines are dropped, because a newline at the end of a
+ * textarea produces one nobody typed. Whitespace is not empty: a line of
+ * spaces is characters somebody put there, and it goes to the server to be
+ * refused, as does a blank line between two names.
+ */
+export const scopeFromForm = (text: string): string[] => {
+  if (text === '') return []
+  const lines = text.split('\n')
+  // Only a genuinely empty last line is dropped, and only because a newline at
+  // the end of a textarea produces one that nobody typed. A line of spaces is
+  // characters somebody put there, so it travels and is refused — dropping it
+  // would be the same silent correction, one step smaller.
+  while (lines.length > 1 && lines[lines.length - 1] === '') lines.pop()
+  return lines
+}
