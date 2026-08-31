@@ -29,8 +29,9 @@ There is no deploy script yet — the one described in
 [#1](https://github.com/heavymoons/alayashiki/issues/1) section 5 will automate exactly what follows.
 Until then, this is the whole of it, done by hand. It works; it is just not one command.
 
-**Read "Serving from your own domain" below before step 5.** One setting cannot be changed after the
-first deploy, and it is the only step here that is not reversible.
+**If you are going to serve this from your own domain, decide the domain now**, before you start.
+It has to be set inside the wizard in step 3, and it cannot be changed afterwards — the one step
+here that is not reversible. "Serving from your own domain" below is the whole of that decision.
 
 1. **Create an empty private repository** on GitHub — no README, no licence, nothing. It has to be
    one you have admin rights on: the Amplify GitHub App can only be installed on those.
@@ -64,25 +65,47 @@ first deploy, and it is the only step here that is not reversible.
    Connecting from the console is what creates the IAM service role and runs the CDK bootstrap for
    you. Doing it any other way means writing those by hand.
 
-4. **Check the build settings.** The repository carries `amplify.yml`, so the console should show it
-   rather than asking you to write one. It deploys the backend before building the site, which
-   matters: the backend writes `amplify_outputs.json` and the site reads it at build time.
+   **Do not finish the wizard yet.** Two things belong in it, and finishing it starts the first
+   build.
 
-5. **Set environment variables**, if you are going to serve this from your own domain — see below.
-   `ALAYASHIKI_WEBAUTHN_RP_ID` has to be set now, not later.
+   **a. Check the build settings it shows you.** The repository carries `amplify.yml`, so the console
+   should display that rather than ask you to write one. It deploys the backend before building the
+   site, which matters: the backend writes `amplify_outputs.json` and the site reads it at build
+   time. If the console offers to write its own build spec instead, stop and say so — a site built
+   before its backend points at nothing.
 
-6. **Deploy**, and wait. The first build is slower than the rest: it bootstraps CDK in this account
-   and region.
+   **b. Set the environment variable, under Advanced settings**, if you will serve this from your own
+   domain:
 
-7. **Open the site** at the address Amplify gives the branch, and register — see "Claiming the
+   ```text
+   ALAYASHIKI_WEBAUTHN_RP_ID    alayashiki.example.com
+   ```
+
+   That is the domain passkeys are bound to — a bare domain, no scheme and no path, the one you will
+   actually serve the site from. Leave it unset if you are staying on the `amplifyapp.com` address
+   Amplify gives the branch; the backend works that out on its own.
+
+   **It has to be here, in this wizard.** Finishing the wizard starts a build, that build creates the
+   Cognito user pool, and the relying party is fixed from that moment: setting the variable
+   afterwards makes the *next* deploy fail, with recreating the pool — and losing every account — as
+   the only way forward. See "Serving from your own domain" below.
+
+4. **Finish the wizard and wait for the build.** The first one is slower than the rest: it bootstraps
+   CDK in this account and region.
+
+   **If you have already finished the wizard without the variable**, and nobody has registered an
+   account yet, delete the app and start this step again. Right now that costs nothing. It stops
+   being free the moment there are accounts.
+
+5. **Open the site** at the address Amplify gives the branch, and register — see "Claiming the
    workspace".
 
-8. **Attach your domain**, if you have one, and wait for it to validate.
+6. **Attach your domain**, if you have one, and wait for it to validate.
 
-9. **Say what the workspace is for** at `/admin/settings`, and check what it reports about passkeys
+7. **Say what the workspace is for** at `/admin/settings`, and check what it reports about passkeys
    before adding one.
 
-10. **Issue an API key** at `/account/keys` and point an MCP client at the Function URL shown there.
+8. **Issue an API key** at `/account/keys` and point an MCP client at the Function URL shown there.
 
 **If a build fails**, the console shows the frontend log; a backend failure is in CloudFormation.
 Find the nested stack that failed and read its events, not the parent's — the parent only says which
@@ -136,10 +159,10 @@ refused are a worse failure than credentials that are not offered. Deployments u
 parents — `alayashiki.you.example` and `alayashiki.yourcompany.example` — never collide, and this
 does not arise.
 
-**Once you have decided, the deploy above already has this in the right order** — set the variable
-at step 5, before deploying at step 6. The user pool is created with that relying party and it is
-fixed from then on. Step 9 is where you check what it actually became, and step 9 comes before
-adding any passkey on purpose.
+**Once you have decided, the deploy above already has this in the right order** — the variable goes
+into the wizard at step 3b, and the build that step 4 starts is what creates the user pool with it.
+Step 7 is where you check what it actually became, and it comes before adding any passkey on
+purpose.
 
 **If you have already deployed without it**, the fix is to recreate the user pool, which deletes
 every account. On day one, with only your own account and no data, that costs nothing — do it now
