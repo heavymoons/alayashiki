@@ -105,24 +105,6 @@ here that is not reversible. "Serving from your own domain" below is the whole o
    aws amplify start-job --app-id <appId> --branch-name main --job-type RELEASE
    ```
 
-5. **Set the hosting platform to static**, while that build runs. This app is a static export, and
-   Amplify defaults a Next.js repository to server-side hosting.
-
-   ```sh
-   aws amplify update-app    --app-id <appId> --platform WEB
-   aws amplify update-branch --app-id <appId> --branch-name main --framework "Web"
-   ```
-
-6. **Deploy again**, so the build lands on the right platform.
-
-   ```sh
-   aws amplify start-job --app-id <appId> --branch-name main --job-type RELEASE
-   ```
-
-   **If you have already finished the wizard without the variable**, and nobody has registered an
-   account yet, delete the app and start this step again. Right now that costs nothing. It stops
-   being free the moment there are accounts.
-
 7. **Open the site** at the address Amplify gives the branch, and register — see "Claiming the
    workspace".
 
