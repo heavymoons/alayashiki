@@ -29,10 +29,17 @@ There is no deploy script yet — the one described in
 [#1](https://github.com/heavymoons/alayashiki/issues/1) section 5 will automate exactly what follows.
 Until then, this is the whole of it, done by hand. It works; it is just not one command.
 
-**Read "Serving from your own domain" below before step 4.** One setting cannot be changed after the
+**Read "Serving from your own domain" below before step 5.** One setting cannot be changed after the
 first deploy, and it is the only step here that is not reversible.
 
-1. **Make your own private copy of this repository — by cloning and pushing.**
+1. **Create an empty private repository** on GitHub — no README, no licence, nothing. It has to be
+   one you have admin rights on: the Amplify GitHub App can only be installed on those.
+
+   ```sh
+   gh repo create <your-copy> --private        # or use the web UI
+   ```
+
+2. **Fill it by cloning this one and pushing.**
 
    ```sh
    git clone https://github.com/heavymoons/alayashiki.git
@@ -42,8 +49,8 @@ first deploy, and it is the only step here that is not reversible.
    git push -u origin main
    ```
 
-   It must be a repository you have admin rights on: the Amplify GitHub App can only be installed on
-   those.
+   `upstream` is set up here so that upgrading later is `git fetch upstream && git merge
+   upstream/main && git push`.
 
    **Not GitHub's *Use this template*.** That makes a repository with no history, which leaves it
    with no ancestor in common with this one — and then upgrading is not a merge at all, but git
@@ -51,31 +58,31 @@ first deploy, and it is the only step here that is not reversible.
    upgrade a fast-forward. A fork is no good either: a fork of a public repository cannot be made
    private.
 
-2. **Amplify console → Create new app → GitHub**, and authorise it if you have not before. Pick your
+3. **Amplify console → Create new app → GitHub**, and authorise it if you have not before. Pick your
    copy and the branch you want deployed.
 
    Connecting from the console is what creates the IAM service role and runs the CDK bootstrap for
    you. Doing it any other way means writing those by hand.
 
-3. **Check the build settings.** The repository carries `amplify.yml`, so the console should show it
+4. **Check the build settings.** The repository carries `amplify.yml`, so the console should show it
    rather than asking you to write one. It deploys the backend before building the site, which
    matters: the backend writes `amplify_outputs.json` and the site reads it at build time.
 
-4. **Set environment variables**, if you are going to serve this from your own domain — see below.
+5. **Set environment variables**, if you are going to serve this from your own domain — see below.
    `ALAYASHIKI_WEBAUTHN_RP_ID` has to be set now, not later.
 
-5. **Deploy**, and wait. The first build is slower than the rest: it bootstraps CDK in this account
+6. **Deploy**, and wait. The first build is slower than the rest: it bootstraps CDK in this account
    and region.
 
-6. **Open the site** at the address Amplify gives the branch, and register — see "Claiming the
+7. **Open the site** at the address Amplify gives the branch, and register — see "Claiming the
    workspace".
 
-7. **Attach your domain**, if you have one, and wait for it to validate.
+8. **Attach your domain**, if you have one, and wait for it to validate.
 
-8. **Say what the workspace is for** at `/admin/settings`, and check what it reports about passkeys
+9. **Say what the workspace is for** at `/admin/settings`, and check what it reports about passkeys
    before adding one.
 
-9. **Issue an API key** at `/account/keys` and point an MCP client at the Function URL shown there.
+10. **Issue an API key** at `/account/keys` and point an MCP client at the Function URL shown there.
 
 **If a build fails**, the console shows the frontend log; a backend failure is in CloudFormation.
 Find the nested stack that failed and read its events, not the parent's — the parent only says which
@@ -129,17 +136,10 @@ refused are a worse failure than credentials that are not offered. Deployments u
 parents — `alayashiki.you.example` and `alayashiki.yourcompany.example` — never collide, and this
 does not arise.
 
-Then, in this order:
-
-1. **Create the Amplify app** and connect the repository, but **do not deploy yet**. If the first
-   build has already run, that is fine — as long as nobody has registered an account, see below.
-2. **Set `ALAYASHIKI_WEBAUTHN_RP_ID`** in the Amplify app's environment variables to the domain you
-   decided on.
-3. **Deploy.** The user pool is created with that relying party, and it is now fixed.
-4. **Attach the domain** in the Amplify console and wait for it to validate.
-5. **Check `/admin/settings`** once you are signed in. It reports the domain passkeys bind to and
-   says so plainly if the site is served from a different one.
-6. **Register accounts and add passkeys**, from the site on its own domain.
+**Once you have decided, the deploy above already has this in the right order** — set the variable
+at step 5, before deploying at step 6. The user pool is created with that relying party and it is
+fixed from then on. Step 9 is where you check what it actually became, and step 9 comes before
+adding any passkey on purpose.
 
 **If you have already deployed without it**, the fix is to recreate the user pool, which deletes
 every account. On day one, with only your own account and no data, that costs nothing — do it now
