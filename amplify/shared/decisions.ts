@@ -211,6 +211,23 @@ export const captureLines = (
  * finished tag; accepting both costs a line and removes a whole class of
  * `project:project:x`.
  */
+/**
+ * The tag a work log is filed under, from whatever the caller called the work.
+ *
+ * Callers pass what they have: `alayashiki`, `project:alayashiki`, or the repo
+ * tag `repo:github.com/owner/name` that `suggest_tags` hands them and that
+ * every finding about that repository already carries. Prefixing all three with
+ * `project:` produces `project:repo:github.com/owner/name`, which matches
+ * nothing anybody will ever search for — the log is written, and then it is
+ * lost.
+ *
+ * So a value that already names a namespace is kept as it is.
+ */
+export const workLogTag = (project: string): string => {
+  const trimmed = project.trim()
+  return /^[a-z][a-z0-9-]*:/i.test(trimmed) ? normalizeTagValue(trimmed) : `project:${normalizeTagValue(trimmed)}`
+}
+
 export const captureProjectTag = (project: string | null | undefined): string | undefined => {
   const trimmed = project?.trim()
   if (!trimmed) return undefined

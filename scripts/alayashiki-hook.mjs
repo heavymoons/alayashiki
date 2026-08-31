@@ -1,0 +1,227 @@
+#!/usr/bin/env node
+/**
+ * Brings what alayashiki already knows into a session, without being asked.
+ *
+ * The server's instructions have said "call find_context before investigating"
+ * from the beginning, and sessions still start by investigating. Instructions
+ * are read and followed or not; a hook's output is simply in the context. That
+ * difference is the whole point of this file.
+ *
+ * Two modes, both fed the hook payload on stdin:
+ *
+ *   start   what this workspace already knows about the repository you are in
+ *   prompt  what has changed since the last time this session looked
+ *
+ * Failure is silent. Not reaching alayashiki should cost you its knowledge and
+ * nothing else — never the turn, never the session.
+ */
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+/** Long enough for a cold Lambda, short enough to give up rather than hang. */
+const TIMEOUT_MS = 5000
+const CURSORS = join(tmpdir(), 'alayashiki-hook')
+
+const mode = process.argv[2] === 'start' ? 'start' : 'prompt'
+
+const payload = await new Promise((resolve) => {
+  let raw = ''
+  process.stdin.on('data', (chunk) => (raw += chunk))
+  process.stdin.on('end', () => {
+    try {
+      resolve(JSON.parse(raw))
+    } catch {
+      resolve({})
+    }
+  })
+  // A hook run by hand has no stdin to close.
+  setTimeout(() => resolve({}), 200)
+})
+
+/**
+ * Every alayashiki this machine is configured to reach.
+ *
+ * Read from the MCP configuration rather than from settings of its own: a key
+ * is already there, and asking somebody to put a second copy somewhere else is
+ * asking for one of them to go stale.
+ */
+const workspaces = () => {
+  const found = new Map()
+  let config
+  try {
+    config = JSON.parse(readFileSync(join(homedir(), '.claude.json'), 'utf8'))
+  } catch {
+    return []
+  }
+
+  const collect = (servers) => {
+    for (const [name, server] of Object.entries(servers ?? {})) {
+      if (!name.toLowerCase().includes('alayashiki')) continue
+      const url = server?.url
+      const authorization = server?.headers?.Authorization
+      if (url && authorization && !found.has(url)) found.set(url, { name, url, authorization })
+    }
+  }
+
+  collect(config.mcpServers)
+  for (const project of Object.values(config.projects ?? {})) collect(project?.mcpServers)
+  return [...found.values()]
+}
+
+const call = async (workspace, tool, args) => {
+  const response = await fetch(workspace.url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: workspace.authorization },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: tool, arguments: args },
+    }),
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  })
+  const body = await response.json()
+  if (body?.result?.isError) return null
+  const text = body?.result?.content?.[0]?.text
+  return text ? JSON.parse(text) : null
+}
+
+/** The repository this session is in, as the tag alayashiki files things under. */
+const repoAnchor = (cwd) => {
+  try {
+    const remote = execFileSync('git', ['remote', 'get-url', 'origin'], {
+      cwd: cwd || process.cwd(),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+    const ssh = /^[\w.-]+@([\w.-]+):(.+?)(?:\.git)?$/.exec(remote)
+    if (ssh) return `repo:${ssh[1].toLowerCase()}/${ssh[2].toLowerCase()}`
+    const url = new URL(remote)
+    return `repo:${url.host.toLowerCase()}${url.pathname.replace(/\.git$/, '').toLowerCase()}`
+  } catch {
+    return null
+  }
+}
+
+const cursorPath = (workspace) =>
+  join(CURSORS, `${encodeURIComponent(workspace.url)}-${payload.session_id ?? 'default'}`)
+
+const readCursor = (workspace) => {
+  try {
+    return readFileSync(cursorPath(workspace), 'utf8').trim() || undefined
+  } catch {
+    return undefined
+  }
+}
+
+const writeCursor = (workspace, cursor) => {
+  if (!cursor) return
+  try {
+    mkdirSync(CURSORS, { recursive: true })
+    writeFileSync(cursorPath(workspace), cursor)
+  } catch {
+    // A cursor that cannot be kept means repeats, which is the harmless failure.
+  }
+}
+
+const line = (row) => {
+  const tags = (row.tags ?? []).filter((tag) => !tag.startsWith('userId:')).join(' ')
+  return `- ${row.title}${tags ? ` [${tags}]` : ''}\n  ${(row.snippet ?? '').slice(0, 200)}`
+}
+
+/**
+ * A cursor meaning "everything up to now".
+ *
+ * The feed is oldest first, so one page does not reach the end — asking for a
+ * single row and keeping its cursor marks the *beginning* of history, and the
+ * next call then reports the entire workspace as news. Walk to the end instead.
+ * It costs a few calls once per session, on a path that is already waiting on
+ * a cold Lambda.
+ */
+const cursorForNow = async (workspace) => {
+  let cursor
+  for (let page = 0; page < 20; page += 1) {
+    const updates = await call(workspace, 'get_updates', cursor ? { since: cursor, limit: 100 } : { limit: 100 })
+    const feed = updates?.listChanges
+    if (!feed) return cursor
+    cursor = feed.cursor ?? cursor
+    if ((feed.items ?? []).length < 100) return cursor
+  }
+  return cursor
+}
+
+const start = async (workspace) => {
+  const anchor = repoAnchor(payload.cwd)
+  const out = []
+
+  if (anchor) {
+    const found = await call(workspace, 'find_context', { anchors: [anchor], limit: 10 })
+    const items = found?.findContext?.items ?? []
+    const current = items.filter((item) => item.status !== 'superseded')
+    if (current.length > 0) {
+      out.push(
+        `### ${workspace.name} already knows about ${anchor}`,
+        ...current.map(line),
+        '',
+        'Read any of these in full with get_object before planning work they touch.',
+      )
+    }
+  }
+
+  // Take a cursor even when nothing was found, so this session's first prompt
+  // reports changes rather than history.
+  writeCursor(workspace, await cursorForNow(workspace))
+  return out
+}
+
+const prompt = async (workspace) => {
+  const since = readCursor(workspace)
+  // No cursor yet — this session started before the hook did. Establish one and
+  // say nothing, rather than reporting a workspace's whole history as news.
+  if (!since) {
+    writeCursor(workspace, await cursorForNow(workspace))
+    return []
+  }
+
+  const updates = await call(workspace, 'get_updates', { since, limit: 50 })
+  const feed = updates?.listChanges
+  if (!feed) return []
+  writeCursor(workspace, feed.cursor)
+
+  const anchor = repoAnchor(payload.cwd)
+  const rows = (feed.items ?? [])
+    .filter((row) => !row.deleted)
+    // Only what belongs to the repository this session is in. Everything else
+    // written anywhere in the workspace would arrive too — another project's
+    // research, somebody's notes — and a hook that interrupts with noise is one
+    // that gets switched off.
+    .filter((row) => !anchor || (row.tags ?? []).includes(anchor))
+  if (rows.length === 0) return []
+
+  return [
+    `### Written in ${workspace.name} since this session last looked`,
+    ...rows.map(line),
+    '',
+    'Another agent may be working on the same thing. Read what touches yours.',
+  ]
+}
+
+const run = async () => {
+  const sections = await Promise.all(
+    workspaces().map(async (workspace) => {
+      try {
+        return mode === 'start' ? await start(workspace) : await prompt(workspace)
+      } catch {
+        // Unreachable, unauthorized, timed out: this session goes on without it.
+        return []
+      }
+    }),
+  )
+
+  const out = sections.flat()
+  if (out.length > 0) process.stdout.write(out.join('\n') + '\n')
+}
+
+await run()

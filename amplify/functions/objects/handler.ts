@@ -60,6 +60,7 @@ import {
 import {
   addressedTo,
   captureLines,
+  workLogTag,
   placementAdvice,
   openCursor,
   sealCursor,
@@ -2136,7 +2137,7 @@ const recordProgress = async (event: ResolverEvent<ProgressArgs>): Promise<{ obj
             kind: 'note',
             title: `Work log: ${project}`,
             content: entry,
-            tags: [`project:${normalizeName(project)}`, `agent:${agent}`],
+            tags: [workLogTag(project), `agent:${agent}`],
             actorId: event.arguments.actorId,
             agent,
           },

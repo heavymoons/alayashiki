@@ -17,6 +17,7 @@ import {
   uploadMatchesDeclaration,
   validateFinding,
   validateWorkspaceDescription,
+  workLogTag,
 } from './decisions'
 import { FINDING_HOLDS, WORKSPACE_PURPOSES } from './constants'
 
@@ -457,5 +458,25 @@ describe('scopeFromForm', () => {
 
   it('keeps a blank line between names, for the server to refuse', () => {
     expect(scopeFromForm('acme-a\n\nacme-b')).toEqual(['acme-a', '', 'acme-b'])
+  })
+})
+
+describe('workLogTag', () => {
+  it('files a bare name under the project namespace', () => {
+    expect(workLogTag('alayashiki')).toBe('project:alayashiki')
+  })
+
+  it('keeps a tag that already names its namespace', () => {
+    // `project:repo:github.com/...` matches nothing anyone will search for, so
+    // the log would be written and then lost.
+    expect(workLogTag('repo:github.com/heavymoons/alayashiki')).toBe(
+      'repo:github.com/heavymoons/alayashiki',
+    )
+    expect(workLogTag('project:alayashiki')).toBe('project:alayashiki')
+    expect(workLogTag('url:example.com/x')).toBe('url:example.com/x')
+  })
+
+  it('normalises what it stores', () => {
+    expect(workLogTag('  Alayashiki  ')).toBe('project:alayashiki')
   })
 })
