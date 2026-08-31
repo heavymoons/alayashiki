@@ -3,21 +3,16 @@
 owner として、自分の AWS アカウントで Alayashiki を起動する手順です。英語版は [SETUP.md](SETUP.md)。
 Alayashiki 自体を開発する場合は [DEVELOPMENT.ja.md](DEVELOPMENT.ja.md) を見てください。
 
-> **現状**: 以下の deploy コマンドはまだ存在しません（配布方式を確定する
-> [#2](https://github.com/heavymoons/alayashiki/issues/2) 待ち）。Web UI も未実装のため、サインアップと
-> 承認は AWS CLI で行います。deploy コマンドが来るまで、デプロイを立ち上げる唯一の方法は
-> [DEVELOPMENT.ja.md](DEVELOPMENT.ja.md) の sandbox です。workspace の取得とメンバーの受け入れに
-> ついては実装済みで、どのデプロイでも同じように動きます。
-
 ## 必要なもの
 
 - 課金が有効な AWS アカウント
 - GitHub アカウント（このリポジトリの private なコピーを持つため）
+- `git` と GitHub CLI（手順1と手順2で使います）
 
 メンバー側に必要なのはブラウザだけです。デプロイされたサイトで登録・サインインします。
 
-自分のマシンには何もインストールする必要がありません。ドキュメントの主経路は AWS CloudShell です。
-コンソール内のブラウザターミナルで、サインインした認証情報がそのまま使え、`aws configure` の手順自体が
+それ以降は Amplify コンソールとブラウザだけです。何もインストールしたくないなら、AWS CloudShell に
+どちらも入っており、サインインした認証情報がそのまま使え、`aws configure` の手順自体が
 ありません。
 
 ## デプロイ
@@ -70,8 +65,7 @@ deploy スクリプトはまだありません。[Distribution](https://github.c
    書こうとしたら、そこで止めて報告してください** — バックエンドより先にビルドされたサイトは、どこも
    指していません
 
-   検出されたフレームワークも表示されますが、**ここで変更するものはありません**。ホスティングの
-   プラットフォームは手順5で設定します
+   検出されたフレームワークも表示されますが、**ここで変更するものはありません**
 
    **b. 詳細設定（Advanced settings）で環境変数を設定する** — 独自ドメインで公開するなら:
 
@@ -202,10 +196,15 @@ Cognito は auto-verified attribute を持ちません。確認コードがメ�
 確認でき、上の承認を素通りできてしまいます。
 
 代償は実在するので把握しておいてください。承認された人のメールアドレスは未検証で始まり、**未検証
-アドレスではパスワードリセットが使えません。** 検証前にパスワードを忘れた人は締め出されます。Web UI
-では承認後に検証へ誘導しますが、それまでは admin が直接パスワードを設定できます。
+アドレスではパスワードリセットが使えません。** サインインするとトップページが検証を促すので、
+そこから抜けられます。
+
+既に締め出されている人には、admin が直接パスワードを設定できます。
 
 ```sh
+POOL_ID=$(aws cognito-idp list-user-pools --max-results 60 \
+  --query "UserPools[?starts_with(Name, 'amplify')].Id" --output text)
+
 aws cognito-idp admin-set-user-password \
   --user-pool-id "$POOL_ID" --username teammate@example.com --password 'An0therPassw0rd!' --permanent
 ```

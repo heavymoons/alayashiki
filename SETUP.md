@@ -4,23 +4,16 @@ Bringing Alayashiki up in your own AWS account, as its owner. Its Japanese count
 [SETUP.ja.md](SETUP.ja.md). If you are working *on* Alayashiki rather than running it, see
 [DEVELOPMENT.md](DEVELOPMENT.md).
 
-> **Status.** The deploy command described below does not exist yet — it waits on
-> [#2](https://github.com/heavymoons/alayashiki/issues/2), which settles how Alayashiki is
-> distributed. Neither does the web UI, so the sign-up and approval steps here are run with the AWS
-> CLI. Until the deploy command lands, the only way to stand a deployment up is the sandbox in
-> [DEVELOPMENT.md](DEVELOPMENT.md). Everything below about claiming the workspace and admitting
-> members is implemented and applies to any deployment.
-
 ## What you need
 
 - An AWS account with billing enabled.
 - A GitHub account, for your own private copy of this repository.
+- `git` and the GitHub CLI, for steps 1 and 2.
 
 Members need nothing but a browser: they register and sign in on the deployed site.
 
-Nothing needs to be installed on your machine. AWS CloudShell is the documented route: it is a
-browser terminal inside the AWS console, the credentials you signed in with are already present,
-and there is no `aws configure` step at all.
+Everything after step 2 is the Amplify console and a browser. If you would rather install nothing,
+AWS CloudShell has both and already holds the credentials you signed in with.
 
 ## Deploy
 
@@ -74,8 +67,7 @@ here that is not reversible. "Serving from your own domain" below is the whole o
    time. If the console offers to write its own build spec instead, stop and say so — a site built
    before its backend points at nothing.
 
-   The console also shows the framework it detected. There is nothing to change there; the hosting
-   platform is set in step 5.
+   The console also shows the framework it detected. There is nothing to change there.
 
    **b. Set the environment variable, under Advanced settings**, if you will serve this from your own
    domain:
@@ -214,11 +206,15 @@ Cognito has no auto-verified attributes. If it mailed a confirmation code, anyon
 could confirm themselves and walk straight past the approval above.
 
 The cost is real and worth knowing: an approved member's address starts out unverified, and
-**password reset does not work for an unverified address**. Someone who forgets their password
-before verifying is locked out. The web UI will offer verification after approval; until then an
-admin can set a password directly:
+**password reset does not work for an unverified address**. The front page offers to verify an
+address once you are signed in, and that is the way out of it.
+
+An admin can also set a password directly, for somebody already locked out:
 
 ```sh
+POOL_ID=$(aws cognito-idp list-user-pools --max-results 60 \
+  --query "UserPools[?starts_with(Name, 'amplify')].Id" --output text)
+
 aws cognito-idp admin-set-user-password \
   --user-pool-id "$POOL_ID" --username teammate@example.com --password 'An0therPassw0rd!' --permanent
 ```
