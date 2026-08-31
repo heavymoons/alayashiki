@@ -70,6 +70,21 @@ deploy スクリプトはまだありません。[Distribution](https://github.c
    書こうとしたら、そこで止めて報告してください** — バックエンドより先にビルドされたサイトは、どこも
    指していません
 
+   **アプリは静的サイトであって、Next.js サーバーではありません。** Amplify はリポジトリに Next.js を
+   見つけると **SSR ホスティング（`WEB_COMPUTE`）を既定にします**が、ここではそれが誤りです。
+   `next.config.ts` が `output: 'export'` なので、ビルドは `out/` に素のファイルを吐き、サーバーは
+   1つも動きません。コンソールが選ばせてくれるなら静的ホスティングを選びます。**たいてい聞いてこない**ので、
+   アプリができた時点で確認して直します:
+
+   ```sh
+   aws amplify get-app --app-id <appId> --query 'app.platform' --output text   # 期待値: WEB
+   aws amplify update-app --app-id <appId> --platform WEB
+   ```
+
+   `WEB_COMPUTE` のままだと、**ビルドは成功してデプロイだけが失敗**します。
+   `CustomerError: Can't find required-server-files.json in build output directory` — SSR ビルドしか
+   作らないファイルです。**platform を直して再デプロイすればそれで終わり**で、他は何も壊れていません
+
    **b. 詳細設定（Advanced settings）で環境変数を設定する** — 独自ドメインで公開するなら:
 
    ```text
@@ -99,6 +114,9 @@ deploy スクリプトはまだありません。[Distribution](https://github.c
    確認してから追加します
 
 8. **`/account/keys` で API キーを発行**し、そこに表示される Function URL に MCP クライアントを向けます
+
+**ビルドは成功したのにデプロイが `Can't find required-server-files.json` で失敗したら**、アプリが SSR
+プラットフォームになっています。手順3a を参照してください。
 
 **ビルドが失敗したら**、フロントエンドのログはコンソールに、バックエンドの失敗は CloudFormation にあります。
 **失敗した nested stack を見つけてそのイベントを読んでください。親スタックはどの子が失敗したかしか言いません。**

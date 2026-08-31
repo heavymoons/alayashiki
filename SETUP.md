@@ -74,6 +74,21 @@ here that is not reversible. "Serving from your own domain" below is the whole o
    time. If the console offers to write its own build spec instead, stop and say so — a site built
    before its backend points at nothing.
 
+   **The app has to be a static site, not a Next.js server.** Amplify sees Next.js in the repository
+   and defaults to SSR hosting (`WEB_COMPUTE`), which is the wrong guess here: `next.config.ts` sets
+   `output: 'export'`, so the build produces plain files in `out/` and no server. If the console
+   lets you choose, choose static hosting. It usually does not ask, so check once the app exists and
+   fix it there:
+
+   ```sh
+   aws amplify get-app --app-id <appId> --query 'app.platform' --output text   # want: WEB
+   aws amplify update-app --app-id <appId> --platform WEB
+   ```
+
+   Left as `WEB_COMPUTE`, **the build succeeds and the deployment fails** with
+   `CustomerError: Can't find required-server-files.json in build output directory` — a file only an
+   SSR build produces. Setting the platform and redeploying is the whole fix; nothing else is wrong.
+
    **b. Set the environment variable, under Advanced settings**, if you will serve this from your own
    domain:
 
@@ -106,6 +121,9 @@ here that is not reversible. "Serving from your own domain" below is the whole o
    before adding one.
 
 8. **Issue an API key** at `/account/keys` and point an MCP client at the Function URL shown there.
+
+**If the build succeeds and the deployment fails** with `Can't find required-server-files.json`, the
+app is on the SSR platform — see step 3a.
 
 **If a build fails**, the console shows the frontend log; a backend failure is in CloudFormation.
 Find the nested stack that failed and read its events, not the parent's — the parent only says which
