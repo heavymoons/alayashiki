@@ -74,6 +74,9 @@ here that is not reversible. "Serving from your own domain" below is the whole o
    time. If the console offers to write its own build spec instead, stop and say so — a site built
    before its backend points at nothing.
 
+   The console also shows the framework it detected. There is nothing to change there; the hosting
+   platform is set in step 5.
+
    **b. Set the environment variable, under Advanced settings**, if you will serve this from your own
    domain:
 
