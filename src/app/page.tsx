@@ -323,7 +323,13 @@ export default function Home() {
           <Link href="/search">{t('nav.search')}</Link>
           <Link href="/guides">Guides</Link>
           <Link href="/account/keys">{t('nav.keys')}</Link>
-          {status.viewer?.role === 'admin' ? <Link href="/admin/members">{t('nav.members')}</Link> : null}
+          {status.viewer?.role === 'admin' ? (
+            <>
+              <Link href="/admin/members">{t('nav.members')}</Link>
+              <Link href="/admin/settings">This workspace</Link>
+              <Link href="/admin/audit">Audit</Link>
+            </>
+          ) : null}
         </nav>
 
         {emailVerified === false ? (
