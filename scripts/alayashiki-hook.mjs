@@ -43,29 +43,29 @@ const payload = await new Promise((resolve) => {
 /**
  * Every alayashiki this machine is configured to reach.
  *
- * Read from the MCP configuration rather than from settings of its own: a key
- * is already there, and asking somebody to put a second copy somewhere else is
- * asking for one of them to go stale.
+ * Read from whichever agent's MCP configuration is present rather than from
+ * settings of its own: the keys are already there, and a second copy somewhere
+ * else is a copy that goes stale.
+ *
+ * Recognised by the key format, not by the name. Somebody running a personal
+ * and a team workspace side by side calls them whatever suits them, and a name
+ * nobody promised is not something to depend on.
  */
-const workspaces = () => {
-  const found = new Map()
+const KEY = /Bearer\s+alk_/
+
+const fromClaude = (found) => {
   let config
   try {
     config = JSON.parse(readFileSync(join(homedir(), '.claude.json'), 'utf8'))
   } catch {
-    return []
+    return
   }
 
   const collect = (servers) => {
     for (const [name, server] of Object.entries(servers ?? {})) {
-      const url = server?.url
       const authorization = server?.headers?.Authorization
-      // Recognised by the key it is reached with, not by what it was named.
-      // Somebody running a personal and a team workspace side by side will call
-      // them whatever suits them, and a name nobody promised is not something
-      // to depend on. `alk_` is alayashiki's own key format.
-      if (!url || !/Bearer\s+alk_/.test(authorization ?? '')) continue
-      if (!found.has(url)) found.set(url, { name, url, authorization })
+      if (!server?.url || !KEY.test(authorization ?? '')) continue
+      if (!found.has(server.url)) found.set(server.url, { name, url: server.url, authorization })
     }
   }
 
@@ -74,6 +74,50 @@ const workspaces = () => {
   // sandbox about work in an unrelated repository.
   collect(config.mcpServers)
   collect(config.projects?.[payload.cwd ?? process.cwd()]?.mcpServers)
+}
+
+/**
+ * The same, from Codex's TOML.
+ *
+ * Matched with a regular expression rather than parsed: the two lines this
+ * needs — a url and an Authorization header — have one shape each, and a TOML
+ * parser is a dependency for a hook that must not fail.
+ */
+const fromCodex = (found) => {
+  let text
+  try {
+    text = readFileSync(join(homedir(), '.codex', 'config.toml'), 'utf8')
+  } catch {
+    return
+  }
+
+  const section = /^\[mcp_servers\.([^\]]+)\]$/
+  let name
+  let url
+  for (const line of text.split('\n')) {
+    const heading = section.exec(line.trim())
+    if (heading) {
+      name = heading[1].replace(/^"|"$/g, '')
+      url = undefined
+      continue
+    }
+    if (line.startsWith('[')) name = undefined
+    if (!name) continue
+
+    const isUrl = /^url\s*=\s*"([^"]+)"/.exec(line)
+    if (isUrl) url = isUrl[1]
+
+    const authorization = /Authorization\s*=\s*"([^"]+)"/.exec(line)?.[1]
+    if (url && authorization && KEY.test(authorization) && !found.has(url)) {
+      found.set(url, { name, url, authorization })
+    }
+  }
+}
+
+const workspaces = () => {
+  const found = new Map()
+  fromClaude(found)
+  fromCodex(found)
   return [...found.values()]
 }
 

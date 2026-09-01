@@ -78,14 +78,16 @@ which. Replace the example rows with your own.
 
 ### Stop depending on the agent remembering
 
-Everything above is read and followed, or it is not. On Claude Code there is a
-stronger option: a hook's output goes into the context without the model
-choosing to look.
+Everything above is read and followed, or it is not. Claude Code and Codex both
+have hooks, and a hook's output goes into the context without the model choosing
+to look.
 
 ```sh
-cp scripts/alayashiki-hook.mjs ~/.claude/alayashiki-hook.mjs
-pnpm hook:install     # adds the two hooks to ~/.claude/settings.json
+pnpm hook:install     # installs into whichever of the two are on this machine
 ```
+
+Codex needs the hooks trusted before they run: `/hooks` inside Codex, again
+after any change to them.
 
 `SessionStart` brings back what each connected workspace already holds about
 the repository you are in. `UserPromptSubmit` reports what has been written
@@ -93,11 +95,14 @@ since this session last looked, which is what matters when the same question is
 being worked in two agents at once — the feed is cursor-based, so nothing new
 means no output.
 
-It reads the endpoints and keys from your MCP configuration, so there is no
-second copy to keep in step, and it fails silently: not reaching a workspace
-costs you its knowledge and never the turn.
+It fails silently: not reaching a workspace costs you its knowledge and never
+the turn.
 
-**Agents without hooks have only the instructions**, which is a real difference
+It reads the endpoints and keys from whichever agent's MCP configuration is
+present — `~/.claude.json`, `~/.codex/config.toml` — so there is no second copy
+to keep in step.
+
+**An agent without hooks has only the instructions**, which is a real difference
 rather than two ways of saying the same thing. Put the block in a user-level
 `AGENTS.md` there, and expect to have to ask.
 
