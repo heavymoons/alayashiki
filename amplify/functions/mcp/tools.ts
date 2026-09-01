@@ -158,6 +158,20 @@ export const orientQuery = `query Orient($limit: Int, $actorId: String) {
   }
 }`
 
+const reviewVocabulary = `query Review($limit: Int, $actorId: String) {
+  reviewVocabulary(limit: $limit, actorId: $actorId) {
+    totalObjects
+    signals { kind tags detail }
+  }
+}`
+
+const retagMutation = `mutation Retag($from: String!, $to: String, $objectIds: [String],
+  $actorId: String, $agent: String) {
+  retag(from: $from, to: $to, objectIds: $objectIds, actorId: $actorId, agent: $agent) {
+    changed skipped more
+  }
+}`
+
 const listTags = `query Tags($prefix: String, $limit: Int, $actorId: String) {
   listTags(prefix: $prefix, limit: $limit, actorId: $actorId) {
     items { tag count recentCount lastUsedAt }
@@ -212,6 +226,49 @@ const deleteObject = `mutation Delete($objectId: String!, $expectedRevisionId: S
 }`
 
 export const tools: Tool[] = [
+  {
+    name: 'review_vocabulary',
+    description:
+      'Where the tag vocabulary needs a hand. Returns evidence, never verdicts: two tags spelt ' +
+      'alike that never appear together, a tag on so much of the workspace that it excludes ' +
+      'almost nothing, a tag that has never appeared without another, a tag used once. Whether ' +
+      'any of those mean what they look like is your judgement — the server cannot know whether ' +
+      'two names mean one thing. Run it when the vocabulary has grown, or when asked to tidy up, ' +
+      'and act on it with retag.',
+    inputSchema: {
+      type: 'object',
+      properties: { limit: { type: 'integer', description: 'Signals to return. Defaults to 50.' } },
+    },
+    readOnly: true,
+    handler: async (args, ctx) => callAppSync(reviewVocabulary, { ...args, actorId: ctx.actorId }),
+  },
+  {
+    name: 'retag',
+    description:
+      'Rename a tag everywhere it appears, or remove it by leaving `to` out. This is how a tidy ' +
+      'pass acts: merging two spellings of one concept, or clearing a tag so general it brought ' +
+      'nothing to mind. Pass objectIds to change only some of them, which is how an over-broad ' +
+      'tag gets split — read what carries it, decide which subset is which, and call this once ' +
+      'per subset. Every object touched gets a revision: tidying is work, and it belongs in the ' +
+      'history like any other. An object somebody changed mid-pass is skipped and reported, not ' +
+      'forced. One pass rewrites a bounded number and tells you when more carry the tag, so a ' +
+      'large merge is several calls — run it again and what was missed is still there.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        from: { type: 'string', description: 'The tag as it is now.' },
+        to: { type: 'string', description: 'What it becomes. Leave it out to remove the tag.' },
+        objectIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Only these. Omit to change every object carrying the tag.',
+        },
+      },
+      required: ['from'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(retagMutation, { ...args, ...ctx }),
+  },
   {
     name: 'suggest_tags',
     description:

@@ -809,6 +809,32 @@ const schema = a
       describedAt: a.string(),
     }),
 
+    VocabularySignal: a.customType({
+      /** `near-duplicate` | `over-broad` | `redundant` | `orphan`. */
+      kind: a.string().required(),
+      tags: a.string().array().required(),
+      /** What was observed, in words. Never a conclusion. */
+      detail: a.string().required(),
+    }),
+
+    VocabularyReview: a.customType({
+      signals: a.ref('VocabularySignal').array().required(),
+      /** What the shares above were measured against. */
+      totalObjects: a.integer().required(),
+    }),
+
+    RetagResult: a.customType({
+      /** How many objects were rewritten. Each has a new revision. */
+      changed: a.integer().required(),
+      /** Objects the rewrite could not touch, with why. */
+      skipped: a.string().array().required(),
+      /**
+       * More carry the tag than one pass rewrites. Call it again — the pass is
+       * resumable, and what was missed is still there.
+       */
+      more: a.boolean().required(),
+    }),
+
     /** A freshly issued key. The plaintext appears here once and is never stored. */
     IssuedApiKey: a.customType({
       keyId: a.string().required(),
@@ -1176,6 +1202,42 @@ const schema = a
         agent: a.string(),
       })
       .returns(a.ref('FindingResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Where the vocabulary needs a hand, as evidence rather than verdicts.
+     *
+     * The server can see that two tags are spelt alike, that one excludes
+     * almost nothing, that two never appear apart. Whether they mean the same
+     * thing is judgement, and it belongs to whoever is tidying.
+     */
+    reviewVocabulary: a
+      .query()
+      .arguments({ limit: a.integer(), actorId: a.string() })
+      .returns(a.ref('VocabularyReview'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Rename a tag everywhere it appears, or remove it.
+     *
+     * Tidying without this means one compare-and-swap per object carrying the
+     * tag, which is why nobody would tidy. Each object still gets a revision:
+     * the tidying is work, and work belongs in the history like any other.
+     */
+    retag: a
+      .mutation()
+      .arguments({
+        from: a.string().required(),
+        /** Absent removes the tag rather than renaming it. */
+        to: a.string(),
+        /** Only these objects, when a tag is being split rather than merged. */
+        objectIds: a.string().array(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('RetagResult'))
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),
 

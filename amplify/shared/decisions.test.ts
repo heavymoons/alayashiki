@@ -548,3 +548,16 @@ describe('vocabularySignals', () => {
     expect(out.some((s) => s.startsWith('near-duplicate:'))).toBe(false)
   })
 })
+
+describe('vocabularySignals leaves machine namespaces alone', () => {
+  it('does not report what the transaction maintains', () => {
+    // userId: is on everything by construction, so it would be the loudest
+    // signal and the one nothing can act on — retag refuses to touch it.
+    const out = vocabularySignals({
+      tags: [{ tag: 'userId:someone', count: 48 }],
+      pairs: [],
+      totalObjects: 50,
+    })
+    expect(out).toEqual([])
+  })
+})

@@ -553,7 +553,13 @@ export const vocabularySignals = (input: {
   const topics = input.tags.filter((entry) => entry.tag.startsWith(`${TOPIC_NAMESPACE}:`))
   const countOf = new Map(input.tags.map((entry) => [entry.tag, entry.count]))
 
+  // What the transaction maintains is not somebody's vocabulary to tidy, and
+  // `retag` refuses to touch it — reporting it would be advice nobody can act
+  // on. `userId:` in particular is on everything by construction, so it would
+  // otherwise be the loudest signal here and the least useful.
+  const MACHINE = /^(userId|objectId|origin|at|holds|status|user|agent):/
   for (const entry of input.tags) {
+    if (MACHINE.test(entry.tag)) continue
     if (isOverBroad(entry.count, input.totalObjects)) {
       signals.push({
         kind: 'over-broad',

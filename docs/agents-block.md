@@ -17,6 +17,8 @@ MCP endpoint: `https://<your deployment>.lambda-url.<region>.on.aws/` with `Auth
 - Working with a personal workspace connected alongside a narrower one: the detail goes to the narrower one as it happens, and the personal one gets one line at the end of a phase. It is your own trace of having done the work, not a second copy of it.
 - About to tell someone what is left: that list is the list that belongs in the inbox, and it belongs there before the message rather than after. Call capture with one line each. Work named only in a sentence to a person is work the next session cannot find.
 - Long stretches of work: call get_updates again as you go, passing back the cursor it returned. Others write while you do.
+- Tag what a record is *about* with topic:, which is the only namespace that says so — every other one says where it is filed. A record with no topic: can be found by the project it came from and by nothing else.
+- A topic is worth tagging when "not about it" describes a real set. Not about complexity is most of a workspace; not about technology is nothing at all, which is why technology is not a tag. Two other tests say the same thing: would two people who have never met agree whether this record is about it, and does it still mean that outside this project. Being common is not the fault — being general is.
 - Unsure what to tag something: call suggest_tags with the raw material — a git remote, the URLs you are working from — rather than inventing a name. For the vocabulary already in use, call orient.
 - Handing a file to whoever works here next: put_file, which needs no decision about where it goes. What you wrote yourself is a note, not a file — a file is not searched and its contents do not appear in the feed.
 

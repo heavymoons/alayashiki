@@ -67,6 +67,7 @@ import {
   captureProjectTag,
   claimableByAgent,
   holdersOf,
+  vocabularySignals,
 } from '../../shared/decisions'
 import { diffTags, mergeMachineTags } from '../../shared/tags'
 import {
@@ -197,11 +198,21 @@ const loadTags = async (objectId: string): Promise<string[]> => {
   return (Items ?? []).map((item) => String(item.tag))
 }
 
+/**
+ * A revision, read strongly.
+ *
+ * The object row is read consistently and names its current revision, so an
+ * eventually consistent read here can miss a revision that certainly exists —
+ * and every caller that rewrites an object reads the body this way and writes
+ * it back. A stale miss there is not a slow read; it is the body being replaced
+ * with nothing.
+ */
 const loadRevision = async (objectId: string, revisionId: string) => {
   const { Item } = await client.send(
     new GetCommand({
       TableName: table('REVISION_TABLE'),
       Key: { workspaceObjectId: workspaceObjectId(WORKSPACE_ID, objectId), revisionId },
+      ConsistentRead: true,
     }),
   )
   return Item
@@ -227,7 +238,13 @@ const loadRevision = async (objectId: string, revisionId: string) => {
  * the one with no drift to reconcile. Relatedness is what was experienced
  * together, not a structure somebody declared and stopped maintaining.
  */
-const bumpTagPairs = async (tags: readonly string[], now: string): Promise<void> => {
+const bumpTagPairs = async (
+  tags: readonly string[],
+  now: string,
+  /** Only on the write where these first came together on this object. */
+  firstTime: boolean,
+): Promise<void> => {
+  if (!firstTime) return
   const pairs = topicPairs(tags)
   if (pairs.length === 0) return
 
@@ -464,8 +481,16 @@ const storeBody = async (
 }
 
 /** Reads a revision's body from wherever it was put. */
+/**
+ * The text of a revision.
+ *
+ * A missing revision throws rather than reading as empty. The two are not the
+ * same thing, and treating them as the same turns a failed read into a write
+ * that empties the object — every rewrite path reads the body and writes it
+ * back, so this is the difference between a retry and losing what was there.
+ */
 const readBody = async (revision: Record<string, unknown> | undefined): Promise<string> => {
-  if (!revision) return ''
+  if (!revision) throw new Error('the revision this object names could not be read')
   if (!revision.contentS3Key) return String(revision.content ?? '')
   const object = await s3.send(
     new GetObjectCommand({ Bucket: bucket(), Key: String(revision.contentS3Key) }),
@@ -544,7 +569,7 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
 
   await client.send(new TransactWriteCommand({ TransactItems: items }))
   await updateTagStats(tags, [], now)
-  await bumpTagPairs(tags, now)
+  await bumpTagPairs(tags, now, true)
   console.log(JSON.stringify({ event: 'object.created', objectId, kind, actorId: member.memberId }))
   return { objectId, revisionId, updatedAt: now }
 }
@@ -628,7 +653,10 @@ const writeRevision = async (args: {
   await client.send(new TransactWriteCommand({ TransactItems: items }))
   const changed = diffTags(args.beforeTags, args.afterTags)
   await updateTagStats(changed.added, changed.removed, now)
-  await bumpTagPairs(args.afterTags, now)
+  // Only when a topic joined. Counting on every revision would make a pair rise
+  // with edits rather than with occasions, and redundancy divides a pair count
+  // by an object count — two different things unless this holds.
+  await bumpTagPairs(args.afterTags, now, changed.added.some((tag) => tag.startsWith('topic:')))
   return { objectId, revisionId, updatedAt: now }
 }
 
@@ -843,6 +871,198 @@ type TagsArgs = { prefix?: string | null; limit?: number | null; actorId?: strin
  * still a name someone chose, and re-suggesting it is better than inventing a
  * near-duplicate.
  */
+/**
+ * How many objects one pass will rewrite.
+ *
+ * Each is a read and a transaction, inside a thirty-second Lambda. Doing as
+ * many as exist would time out partway and return nothing, leaving the caller
+ * unable to tell what had already changed — so it stops while it can still
+ * answer, and says there is more.
+ */
+const RETAG_MAX_OBJECTS = 60
+
+type RetagArgs = {
+  from: string
+  to?: string | null
+  objectIds?: string[] | null
+  actorId?: string | null
+  agent?: string | null
+}
+
+/**
+ * Everything the tag statistics know, for a pass over the vocabulary.
+ *
+ * Read whole rather than paged: tidying is about the shape of the vocabulary,
+ * and a page of it has no shape. It runs when somebody asks, not on a path
+ * anything waits behind.
+ */
+/** How many objects there are, for the shares that judge a tag too broad. */
+const countObjects = async (): Promise<number> => {
+  let total = 0
+  let startKey: Record<string, unknown> | undefined
+  for (let page = 0; page < 20; page += 1) {
+    const { Count, LastEvaluatedKey } = await client.send(
+      new QueryCommand({
+        TableName: table('OBJECT_TABLE'),
+        IndexName: 'byWorkspaceUpdated',
+        KeyConditionExpression: 'wsUpdatedPk = :pk',
+        ExpressionAttributeValues: { ':pk': wsUpdatedPk(WORKSPACE_ID) },
+        Select: 'COUNT',
+        ExclusiveStartKey: startKey,
+      }),
+    )
+    total += Count ?? 0
+    startKey = LastEvaluatedKey as Record<string, unknown> | undefined
+    if (!startKey) break
+  }
+  return total
+}
+
+const reviewVocabulary = async (event: ResolverEvent<{ limit?: number | null; actorId?: string | null }>) => {
+  await requireMember(event)
+
+  const { Items: tagRows } = await client.send(
+    new QueryCommand({
+      TableName: table('TAG_STAT_TABLE'),
+      KeyConditionExpression: 'workspaceId = :ws',
+      ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+      Limit: 1000,
+    }),
+  )
+  const { Items: pairRows } = await client.send(
+    new QueryCommand({
+      TableName: table('TAG_PAIR_TABLE'),
+      KeyConditionExpression: 'workspaceId = :ws',
+      ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+      Limit: 1000,
+    }),
+  )
+
+  const tags = (tagRows ?? []).map((row) => ({ tag: String(row.tag), count: Number(row.count ?? 0) }))
+  // What the shares are measured against. The `userId:` counts were a tempting
+  // stand-in and a wrong one: with more than one member each counts a share of
+  // the objects, not the whole, and a share against the wrong denominator is
+  // not a share. This counts, over an index that already exists.
+  const totalObjects = await countObjects()
+
+  const signals = vocabularySignals({
+    tags,
+    pairs: (pairRows ?? []).map((row) => ({ pair: String(row.pair), count: Number(row.count ?? 0) })),
+    totalObjects,
+  })
+
+  return { signals: signals.slice(0, Math.min(event.arguments?.limit ?? 50, 200)), totalObjects }
+}
+
+/**
+ * Rename or remove a tag wherever it appears.
+ *
+ * One object at a time, each with its own compare-and-swap, because a tag
+ * rewrite is an ordinary edit and gets an ordinary revision. What this saves is
+ * not the writes but the caller: thirty round trips and thirty revision ids to
+ * carry is why nobody tidies a vocabulary by hand.
+ *
+ * A conflict skips that object rather than failing the pass. Tidying is
+ * resumable — run it again and what was missed is still there — and a pass that
+ * abandons twenty-nine good rewrites over one conflict is worse than one that
+ * reports it.
+ */
+const retag = async (event: ResolverEvent<RetagArgs>) => {
+  const member = await requireMember(event)
+  const from = event.arguments.from.trim()
+  if (!from) throw new Error('which tag to change is required')
+  const to = event.arguments.to?.trim() || undefined
+  if (to === from) throw new Error('the tag is already that')
+  if (from.startsWith('userId:') || to?.startsWith('userId:')) {
+    // The participation index is derived from the revision history and rebuilt
+    // by writes. Editing it by hand puts it out of step with what it indexes.
+    throw new Error('userId: tags are maintained by the transaction, not by hand')
+  }
+
+  const only = event.arguments.objectIds ? new Set(event.arguments.objectIds) : undefined
+
+  // Named objects are addressed directly. Filtering a page of the index would
+  // find nothing whenever they sit past its first page, and report that as
+  // having changed nothing.
+  const objectIds: string[] = []
+  let more = false
+  if (only) {
+    objectIds.push(...only)
+  } else {
+    let startKey: Record<string, unknown> | undefined
+    const seen = new Set<string>()
+    for (let page = 0; page < 5 && objectIds.length < RETAG_MAX_OBJECTS; page += 1) {
+      const { Items, LastEvaluatedKey } = await client.send(
+        new QueryCommand({
+          TableName: table('OBJECT_TAG_TABLE'),
+          IndexName: 'byTag',
+          KeyConditionExpression: 'tagPk = :pk',
+          ExpressionAttributeValues: { ':pk': tagPk(WORKSPACE_ID, from) },
+          Limit: DRIVE_PAGE_SIZE,
+          ExclusiveStartKey: startKey,
+        }),
+      )
+      for (const item of Items ?? []) {
+        const objectId = String(item.objectId)
+        if (seen.has(objectId)) continue
+        seen.add(objectId)
+        if (objectIds.length < RETAG_MAX_OBJECTS) objectIds.push(objectId)
+        else more = true
+      }
+      startKey = LastEvaluatedKey as Record<string, unknown> | undefined
+      if (!startKey) break
+      if (objectIds.length >= RETAG_MAX_OBJECTS) more = true
+    }
+  }
+
+  const skipped: string[] = []
+  let changed = 0
+
+  for (const objectId of objectIds) {
+    try {
+      const current = await loadObject(objectId)
+      if (current.deletedAt) continue
+      // Files and directories carry tags too, and their writes need the parent
+      // checks and the tree version that this path does not perform. Saying so
+      // beats a silent skip that leaves the tag behind on half the workspace.
+      if (current.kind !== 'note' && current.kind !== 'task') {
+        skipped.push(`${objectId}: ${current.kind} — retag only rewrites notes and tasks`)
+        continue
+      }
+
+      const before = await loadTags(objectId)
+      if (!before.includes(from)) continue
+      const after = mergeMachineTags(
+        [...before.filter((tag) => tag !== from && tag !== 'userId:' + member.memberId), ...(to ? [to] : [])],
+        member.memberId,
+      )
+
+      const revision = await loadRevision(objectId, String(current.currentRevisionId))
+      const now = new Date().toISOString()
+      await writeRevision({
+        objectId,
+        expectedRevisionId: String(current.currentRevisionId),
+        kind: current.kind as WritableKind,
+        title: String(current.title),
+        content: await readBody(revision),
+        actorId: member.memberId,
+        agent: agentOf(event),
+        beforeTags: before,
+        afterTags: after,
+        now,
+      })
+      changed += 1
+    } catch (error) {
+      skipped.push(`${objectId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  console.log(
+    JSON.stringify({ event: 'vocabulary.retagged', from, to, changed, skipped: skipped.length, more }),
+  )
+  return { changed, skipped, more }
+}
+
 const listTags = async (event: ResolverEvent<TagsArgs>) => {
   await requireMember(event)
   const prefix = event.arguments.prefix
@@ -2909,6 +3129,10 @@ export const handler = async (event: ResolverEvent<never>) => {
       return recordFinding(event as unknown as ResolverEvent<FindingArgs>)
     case 'listTags':
       return listTags(event as unknown as ResolverEvent<TagsArgs>)
+    case 'reviewVocabulary':
+      return reviewVocabulary(event as unknown as ResolverEvent<{ limit?: number | null }>)
+    case 'retag':
+      return retag(event as unknown as ResolverEvent<RetagArgs>)
     case 'capture':
       return capture(event as unknown as ResolverEvent<CaptureArgs>)
     case 'claimTask':
