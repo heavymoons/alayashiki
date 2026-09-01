@@ -19,7 +19,8 @@
     "start": "next start",
     "test": "vitest run --exclude \"**/*.integration.test.ts\"",
     "test:integration": "vitest run integration.test.ts",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "hook:install": "node scripts/install-hook.mjs"
   },
   "dependencies": {
     "@aws-amplify/adapter-nextjs": "^1.7.3",

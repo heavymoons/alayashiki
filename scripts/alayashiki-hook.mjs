@@ -124,12 +124,13 @@ const readCursor = (workspace) => {
 }
 
 const writeCursor = (workspace, cursor) => {
-  if (!cursor) return
+  if (!cursor) return true
   try {
     mkdirSync(CURSORS, { recursive: true })
     writeFileSync(cursorPath(workspace), cursor)
+    return true
   } catch {
-    // A cursor that cannot be kept means repeats, which is the harmless failure.
+    return false
   }
 }
 
@@ -215,11 +216,31 @@ const start = async (workspace) => {
 
 const prompt = async (workspace) => {
   const since = readCursor(workspace)
-  // No cursor yet — this session started before the hook did. Establish one and
-  // say nothing, rather than reporting a workspace's whole history as news.
+
+  // No cursor: either this session started before the hook, or the last one
+  // could not be saved. Jumping to "now" would silently drop whatever was
+  // written in between, so show the last few instead — repeating something
+  // already in the context costs nothing, and missing it costs the point of
+  // this. Bounded, because with no cursor there is no other way to stop.
   if (!since) {
-    writeCursor(workspace, await cursorForNow(workspace))
-    return []
+    const recent = await call(workspace, 'get_updates', { limit: 100 })
+    const feed = recent?.listChanges
+    if (!feed) return []
+    if (!writeCursor(workspace, feed.cursor)) {
+      // Still cannot persist. Say so once rather than repeating the same rows
+      // at every prompt for the rest of the session.
+      return [`### ${await labelFor(workspace)}: updates cannot be tracked (no writable cursor)`]
+    }
+    const anchor = repoAnchor(payload.cwd)
+    const rows = (feed.items ?? [])
+      .filter((row) => !row.deleted)
+      .filter((row) => !anchor || (row.tags ?? []).includes(anchor))
+      .slice(-5)
+    if (rows.length === 0) return []
+    return [
+      `### Recently in ${await labelFor(workspace)} (no cursor yet, so this is the last few)`,
+      ...rows.map(line),
+    ]
   }
 
   const updates = await call(workspace, 'get_updates', { since, limit: 50 })

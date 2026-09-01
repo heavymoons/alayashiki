@@ -912,6 +912,34 @@ type RetagArgs = {
  * anything waits behind.
  */
 /**
+ * Every row of a workspace-keyed table.
+ *
+ * Paged rather than capped at one query. A partial read of the pairs is worse
+ * than no read: a pair that was not fetched looks like two tags that have
+ * never been recorded together, which is exactly the signal this reports.
+ */
+const readAll = async (
+  tableName: string,
+): Promise<{ rows: Record<string, unknown>[]; complete: boolean }> => {
+  const rows: Record<string, unknown>[] = []
+  let startKey: Record<string, unknown> | undefined
+  for (let page = 0; page < 20; page += 1) {
+    const { Items, LastEvaluatedKey } = await client.send(
+      new QueryCommand({
+        TableName: tableName,
+        KeyConditionExpression: 'workspaceId = :ws',
+        ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+        ExclusiveStartKey: startKey,
+      }),
+    )
+    rows.push(...((Items ?? []) as Record<string, unknown>[]))
+    startKey = LastEvaluatedKey as Record<string, unknown> | undefined
+    if (!startKey) return { rows, complete: true }
+  }
+  return { rows, complete: false }
+}
+
+/**
  * How many objects exist now, for the shares that judge a tag too broad.
  *
  * Counted over `byKindUpdated`, not the change feed. The feed keeps tombstones
@@ -956,24 +984,12 @@ const countObjects = async (): Promise<{ total: number; complete: boolean }> => 
 const reviewVocabulary = async (event: ResolverEvent<{ limit?: number | null; actorId?: string | null }>) => {
   await requireMember(event)
 
-  const { Items: tagRows } = await client.send(
-    new QueryCommand({
-      TableName: table('TAG_STAT_TABLE'),
-      KeyConditionExpression: 'workspaceId = :ws',
-      ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
-      Limit: 1000,
-    }),
-  )
-  const { Items: pairRows } = await client.send(
-    new QueryCommand({
-      TableName: table('TAG_PAIR_TABLE'),
-      KeyConditionExpression: 'workspaceId = :ws',
-      ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
-      Limit: 1000,
-    }),
-  )
+  const [tagRows, pairRows] = await Promise.all([
+    readAll(table('TAG_STAT_TABLE')),
+    readAll(table('TAG_PAIR_TABLE')),
+  ])
 
-  const tags = (tagRows ?? []).map((row) => ({ tag: String(row.tag), count: Number(row.count ?? 0) }))
+  const tags = tagRows.rows.map((row) => ({ tag: String(row.tag), count: Number(row.count ?? 0) }))
   // What the shares are measured against. The `userId:` counts were a tempting
   // stand-in and a wrong one: with more than one member each counts a share of
   // the objects, not the whole, and a share against the wrong denominator is
@@ -982,16 +998,23 @@ const reviewVocabulary = async (event: ResolverEvent<{ limit?: number | null; ac
 
   // Shares mean nothing against a partial count, so a count that stopped early
   // reports no over-broad tags rather than reporting the wrong ones.
-  const signals = vocabularySignals({
-    tags,
-    pairs: (pairRows ?? []).map((row) => ({ pair: String(row.pair), count: Number(row.count ?? 0) })),
-    totalObjects: counted.complete ? counted.total : 0,
-  })
+  // Every signal here depends on having seen the whole vocabulary: a pair not
+  // fetched reads as two tags never recorded together, and a share against a
+  // partial count is not a share. An incomplete read reports nothing and says
+  // so, rather than reporting what it half-saw.
+  const complete = counted.complete && tagRows.complete && pairRows.complete
+  const signals = complete
+    ? vocabularySignals({
+        tags,
+        pairs: pairRows.rows.map((row) => ({ pair: String(row.pair), count: Number(row.count ?? 0) })),
+        totalObjects: counted.total,
+      })
+    : []
 
   return {
     signals: signals.slice(0, Math.min(event.arguments?.limit ?? 50, 200)),
     totalObjects: counted.total,
-    complete: counted.complete,
+    complete,
   }
 }
 
@@ -1098,7 +1121,12 @@ const retag = async (event: ResolverEvent<RetagArgs>) => {
       })
       changed += 1
     } catch (error) {
-      skipped.push(`${objectId}: ${error instanceof Error ? error.message : String(error)}`)
+      const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+      // The caller gets a line it can read; the log gets the object and the
+      // kind of failure, because "some were skipped" is not something anybody
+      // can act on a week later.
+      console.error(JSON.stringify({ event: 'vocabulary.retag.skipped', objectId, from, to, reason }))
+      skipped.push(`${objectId}: ${reason}`)
     }
   }
 

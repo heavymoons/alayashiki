@@ -70,6 +70,28 @@ claude mcp add --scope local --transport http alayashiki \
 purpose の語で書かれているので、どの接続がどれなのかが読み手に見えるまで使えません。**
 例の行を自分のものに置き換えてください。
 
+### エージェントが憶えていることに頼らない
+
+ここまでは**読んで従うもの**です。Claude Code にはもう一段強い手があります。**hook の出力は、モデルが
+見ようと決めなくてもコンテキストに入ります。**
+
+```sh
+cp scripts/alayashiki-hook.mjs ~/.claude/alayashiki-hook.mjs
+pnpm hook:install     # ~/.claude/settings.json に2つの hook を追加します
+```
+
+`SessionStart` が、いるリポジトリについて各 workspace が既に持っているものを持ち込みます。
+`UserPromptSubmit` が、このセッションが最後に見て以降に書かれたものを報告します。**同じ問いを2つの
+エージェントで同時に進めているときに効くのはこちら**です。cursor 方式なので、新しいものが無ければ
+何も出ません。
+
+エンドポイントと鍵は MCP の設定から読むので**二重管理になりません**。失敗しても黙って諦めます —
+workspace に届かないことで失うのはその知識だけで、ターンではありません。
+
+**hook を持たないエージェントには instructions しかありません。** これは同じものの言い換えではなく、
+実際の差です。そちらではユーザーレベルの `AGENTS.md` にブロックを置き、**それでも聞かれることを
+見込んでおいてください。**
+
 Claude Code は `AGENTS.md` ではなく `CLAUDE.md` を読むので、インポートします。
 
 ```markdown
