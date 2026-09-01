@@ -819,8 +819,13 @@ const schema = a
 
     VocabularyReview: a.customType({
       signals: a.ref('VocabularySignal').array().required(),
-      /** What the shares above were measured against. */
+      /** Live objects, which is what the shares above were measured against. */
       totalObjects: a.integer().required(),
+      /**
+       * False when counting stopped early. The shares depend on the whole, so
+       * over-broad is not reported at all rather than reported from a part.
+       */
+      complete: a.boolean().required(),
     }),
 
     RetagResult: a.customType({

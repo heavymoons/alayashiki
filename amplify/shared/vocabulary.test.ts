@@ -210,3 +210,42 @@ describe('topicPairs', () => {
     expect(topicPairs(['topic:a', 'topic:b', 'topic:c'])).toHaveLength(3)
   })
 })
+
+describe('topicPairs as a difference', () => {
+  const delta = (before: string[], after: string[]) => {
+    const from = new Set(topicPairs(before))
+    const to = new Set(topicPairs(after))
+    return {
+      added: [...to].filter((p) => !from.has(p)),
+      removed: [...from].filter((p) => !to.has(p)),
+    }
+  }
+
+  it('does not re-count a pair that already existed', () => {
+    // Adding a third topic must not make a|b rise again. A tally would, and
+    // then redundancy — which divides a pair by an object count — compares two
+    // different things.
+    expect(delta(['topic:a', 'topic:b'], ['topic:a', 'topic:b', 'topic:c'])).toEqual({
+      added: ['topic:a|topic:c', 'topic:b|topic:c'],
+      removed: [],
+    })
+  })
+
+  it('falls when a write breaks the pair', () => {
+    expect(delta(['topic:a', 'topic:b'], ['topic:a'])).toEqual({
+      added: [],
+      removed: ['topic:a|topic:b'],
+    })
+  })
+
+  it('breaks every pair when an object goes', () => {
+    expect(delta(['topic:a', 'topic:b'], []).removed).toEqual(['topic:a|topic:b'])
+  })
+
+  it('moves nothing when only filing tags change', () => {
+    expect(delta(['topic:a', 'project:x'], ['topic:a', 'project:y'])).toEqual({
+      added: [],
+      removed: [],
+    })
+  })
+})

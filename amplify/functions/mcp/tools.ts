@@ -160,7 +160,7 @@ export const orientQuery = `query Orient($limit: Int, $actorId: String) {
 
 const reviewVocabulary = `query Review($limit: Int, $actorId: String) {
   reviewVocabulary(limit: $limit, actorId: $actorId) {
-    totalObjects
+    totalObjects complete
     signals { kind tags detail }
   }
 }`
@@ -245,7 +245,7 @@ export const tools: Tool[] = [
   {
     name: 'retag',
     description:
-      'Rename a tag everywhere it appears, or remove it by leaving `to` out. This is how a tidy ' +
+      'Rename a tag across the notes and tasks carrying it, or remove it by leaving `to` out. Files and directories are reported as skipped: their writes need the tree checks this does not make. This is how a tidy ' +
       'pass acts: merging two spellings of one concept, or clearing a tag so general it brought ' +
       'nothing to mind. Pass objectIds to change only some of them, which is how an over-broad ' +
       'tag gets split — read what carries it, decide which subset is which, and call this once ' +

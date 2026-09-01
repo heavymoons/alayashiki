@@ -231,40 +231,57 @@ const loadRevision = async (objectId: string, revisionId: string) => {
  * reported as failed because a counter could not be nudged.
  */
 /**
- * Records that these subjects were seen together.
+ * How many objects currently carry both of these subjects.
  *
- * Only rises. A pair says two topics shared a record once, and removing a tag
- * later does not unmake the occasion — which is both the honest reading and
- * the one with no drift to reconcile. Relatedness is what was experienced
- * together, not a structure somebody declared and stopped maintaining.
+ * Counted as a difference, not an occurrence. The alternative — a tally of
+ * times two topics were seen together — reads well until something divides it
+ * by a tag count, which is a number of objects: adding a third topic would
+ * re-count a pair that already existed, removing one would leave it standing,
+ * and redundancy would find tags that "never appear alone" because the
+ * numerator had been counting something else.
+ *
+ * So a pair rises when a write forms it and falls when a write breaks it, and
+ * every path that changes tags goes through here — including deletion, which
+ * breaks every pair an object held.
  */
 const bumpTagPairs = async (
-  tags: readonly string[],
+  beforeTags: readonly string[],
+  afterTags: readonly string[],
   now: string,
-  /** Only on the write where these first came together on this object. */
-  firstTime: boolean,
 ): Promise<void> => {
-  if (!firstTime) return
-  const pairs = topicPairs(tags)
-  if (pairs.length === 0) return
+  const before = new Set(topicPairs(beforeTags))
+  const after = new Set(topicPairs(afterTags))
+  const added = [...after].filter((pair) => !before.has(pair))
+  const removed = [...before].filter((pair) => !after.has(pair))
+  if (added.length === 0 && removed.length === 0) return
 
-  const results = await Promise.allSettled(
-    pairs.map((pair) =>
-      client.send(
-        new UpdateCommand({
-          TableName: table('TAG_PAIR_TABLE'),
-          Key: { workspaceId: WORKSPACE_ID, pair },
-          UpdateExpression: 'ADD #count :one SET lastSeenAt = :now, #typename = :type',
-          ExpressionAttributeNames: { '#count': 'count', '#typename': '__typename' },
-          ExpressionAttributeValues: { ':one': 1, ':now': now, ':type': 'TagPair' },
-        }),
-      ),
-    ),
-  )
+  const bump = (pair: string, delta: number) =>
+    client.send(
+      new UpdateCommand({
+        TableName: table('TAG_PAIR_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, pair },
+        UpdateExpression: 'ADD #count :delta SET lastSeenAt = :now, #typename = :type',
+        ExpressionAttributeNames: { '#count': 'count', '#typename': '__typename' },
+        ExpressionAttributeValues: { ':delta': delta, ':now': now, ':type': 'TagPair' },
+      }),
+    )
 
+  const results = await Promise.allSettled([
+    ...added.map((pair) => bump(pair, 1)),
+    ...removed.map((pair) => bump(pair, -1)),
+  ])
   const rejected = results.filter((r) => r.status === 'rejected')
   if (rejected.length > 0) {
-    console.error(JSON.stringify({ event: 'tagpairs.partial', failed: rejected.length }))
+    console.error(
+      JSON.stringify({
+        event: 'tagpairs.partial',
+        failed: rejected.length,
+        reasons: rejected.slice(0, 3).map((r) => {
+          const error = (r as PromiseRejectedResult).reason
+          return error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+        }),
+      }),
+    )
   }
 }
 
@@ -569,7 +586,7 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
 
   await client.send(new TransactWriteCommand({ TransactItems: items }))
   await updateTagStats(tags, [], now)
-  await bumpTagPairs(tags, now, true)
+  await bumpTagPairs([], tags, now)
   console.log(JSON.stringify({ event: 'object.created', objectId, kind, actorId: member.memberId }))
   return { objectId, revisionId, updatedAt: now }
 }
@@ -653,10 +670,7 @@ const writeRevision = async (args: {
   await client.send(new TransactWriteCommand({ TransactItems: items }))
   const changed = diffTags(args.beforeTags, args.afterTags)
   await updateTagStats(changed.added, changed.removed, now)
-  // Only when a topic joined. Counting on every revision would make a pair rise
-  // with edits rather than with occasions, and redundancy divides a pair count
-  // by an object count — two different things unless this holds.
-  await bumpTagPairs(args.afterTags, now, changed.added.some((tag) => tag.startsWith('topic:')))
+  await bumpTagPairs(args.beforeTags, args.afterTags, now)
   return { objectId, revisionId, updatedAt: now }
 }
 
@@ -804,6 +818,7 @@ const deleteObject = async (event: ResolverEvent<DeleteArgs>) => {
   }
 
   await updateTagStats([], before, now)
+  await bumpTagPairs(before, [], now)
   console.log(JSON.stringify({ event: 'object.deleted', objectId, actorId: member.memberId }))
   return { objectId, revisionId, updatedAt: now }
 }
@@ -896,26 +911,46 @@ type RetagArgs = {
  * and a page of it has no shape. It runs when somebody asks, not on a path
  * anything waits behind.
  */
-/** How many objects there are, for the shares that judge a tag too broad. */
-const countObjects = async (): Promise<number> => {
+/**
+ * How many objects exist now, for the shares that judge a tag too broad.
+ *
+ * Counted over `byKindUpdated`, not the change feed. The feed keeps tombstones
+ * on purpose — that is how a deletion reaches other agents — so counting there
+ * puts deleted objects in the denominator while the tag counts, which fall on
+ * deletion, are only of live ones. A share between those two is not a share.
+ *
+ * Returns what it counted and whether it reached the end, because a number
+ * that quietly stopped early would judge every tag too broad.
+ */
+const countObjects = async (): Promise<{ total: number; complete: boolean }> => {
   let total = 0
-  let startKey: Record<string, unknown> | undefined
-  for (let page = 0; page < 20; page += 1) {
-    const { Count, LastEvaluatedKey } = await client.send(
-      new QueryCommand({
-        TableName: table('OBJECT_TABLE'),
-        IndexName: 'byWorkspaceUpdated',
-        KeyConditionExpression: 'wsUpdatedPk = :pk',
-        ExpressionAttributeValues: { ':pk': wsUpdatedPk(WORKSPACE_ID) },
-        Select: 'COUNT',
-        ExclusiveStartKey: startKey,
-      }),
-    )
-    total += Count ?? 0
-    startKey = LastEvaluatedKey as Record<string, unknown> | undefined
-    if (!startKey) break
+  let complete = true
+
+  for (const kind of ['note', 'task', 'file', 'directory'] as const) {
+    let startKey: Record<string, unknown> | undefined
+    let pages = 0
+    do {
+      const { Count, LastEvaluatedKey } = await client.send(
+        new QueryCommand({
+          TableName: table('OBJECT_TABLE'),
+          IndexName: 'byKindUpdated',
+          KeyConditionExpression: 'kindUpdatedPk = :pk',
+          ExpressionAttributeValues: { ':pk': kindUpdatedPk(WORKSPACE_ID, kind) },
+          Select: 'COUNT',
+          ExclusiveStartKey: startKey,
+        }),
+      )
+      total += Count ?? 0
+      startKey = LastEvaluatedKey as Record<string, unknown> | undefined
+      pages += 1
+      if (pages >= 20 && startKey) {
+        complete = false
+        break
+      }
+    } while (startKey)
   }
-  return total
+
+  return { total, complete }
 }
 
 const reviewVocabulary = async (event: ResolverEvent<{ limit?: number | null; actorId?: string | null }>) => {
@@ -943,15 +978,21 @@ const reviewVocabulary = async (event: ResolverEvent<{ limit?: number | null; ac
   // stand-in and a wrong one: with more than one member each counts a share of
   // the objects, not the whole, and a share against the wrong denominator is
   // not a share. This counts, over an index that already exists.
-  const totalObjects = await countObjects()
+  const counted = await countObjects()
 
+  // Shares mean nothing against a partial count, so a count that stopped early
+  // reports no over-broad tags rather than reporting the wrong ones.
   const signals = vocabularySignals({
     tags,
     pairs: (pairRows ?? []).map((row) => ({ pair: String(row.pair), count: Number(row.count ?? 0) })),
-    totalObjects,
+    totalObjects: counted.complete ? counted.total : 0,
   })
 
-  return { signals: signals.slice(0, Math.min(event.arguments?.limit ?? 50, 200)), totalObjects }
+  return {
+    signals: signals.slice(0, Math.min(event.arguments?.limit ?? 50, 200)),
+    totalObjects: counted.total,
+    complete: counted.complete,
+  }
 }
 
 /**
@@ -987,7 +1028,11 @@ const retag = async (event: ResolverEvent<RetagArgs>) => {
   const objectIds: string[] = []
   let more = false
   if (only) {
-    objectIds.push(...only)
+    // The bound is about what one invocation can finish, so naming the objects
+    // does not lift it. Without this, a caller passing a thousand ids gets a
+    // timeout partway with no result and no way to know where it stopped.
+    objectIds.push(...[...only].slice(0, RETAG_MAX_OBJECTS))
+    more = only.size > RETAG_MAX_OBJECTS
   } else {
     let startKey: Record<string, unknown> | undefined
     const seen = new Set<string>()
@@ -2829,6 +2874,7 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
   }
 
   await updateTagStats(tags, [], now)
+  await bumpTagPairs([], tags, now)
   console.log(JSON.stringify({ event: 'node.created', objectId, kind, parentObjectId, actorId: member.memberId }))
   return { objectId, revisionId, updatedAt: now }
 }
@@ -3055,6 +3101,7 @@ const deleteNode = async (event: ResolverEvent<DeleteNodeArgs>) => {
   }
 
   await updateTagStats([], before, now)
+  await bumpTagPairs(before, [], now)
   console.log(JSON.stringify({ event: 'node.deleted', objectId, kind: current.kind, actorId: member.memberId }))
   return { objectId, revisionId: deleteRevisionId, updatedAt: now }
 }
