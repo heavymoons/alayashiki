@@ -365,6 +365,34 @@ const schema = a
      * forty-tag object past the hundred-action limit that budget exists to
      * respect.
      */
+    /**
+     * How often two subjects have been recorded together.
+     *
+     * This is what relatedness is built from, and it is built from use rather
+     * than declared: a parent/child structure over tags has to be maintained by
+     * somebody, and nobody maintains one. Two topics that keep appearing on the
+     * same records are related because they kept appearing together, which is
+     * also how a person's associations form.
+     *
+     * Only `topic:` tags pair. Every other namespace says where a record is
+     * filed, and two records sharing a project are not thereby related.
+     *
+     * Counts only ever rise. A pair records that things were seen together,
+     * and removing a tag later does not unmake the occasion — keeping it
+     * monotonic also means no drift to reconcile.
+     */
+    TagPair: a
+      .model({
+        workspaceId: a.id().required(),
+        /** The two tags, sorted and joined, so one pair has one row. */
+        pair: a.id().required(),
+        count: a.integer(),
+        lastSeenAt: a.string(),
+      })
+      .identifier(['workspaceId', 'pair'])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
     TagStat: a
       .model({
         workspaceId: a.id().required(),

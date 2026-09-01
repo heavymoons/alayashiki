@@ -74,6 +74,7 @@ import {
   WEEKS_KEPT,
   isoWeek,
   namespaceOf,
+  topicPairs,
   weekAttribute,
 } from '../../shared/vocabulary'
 
@@ -218,6 +219,38 @@ const loadRevision = async (objectId: string, revisionId: string) => {
  * A failure here is logged and swallowed: a write that succeeded must not be
  * reported as failed because a counter could not be nudged.
  */
+/**
+ * Records that these subjects were seen together.
+ *
+ * Only rises. A pair says two topics shared a record once, and removing a tag
+ * later does not unmake the occasion — which is both the honest reading and
+ * the one with no drift to reconcile. Relatedness is what was experienced
+ * together, not a structure somebody declared and stopped maintaining.
+ */
+const bumpTagPairs = async (tags: readonly string[], now: string): Promise<void> => {
+  const pairs = topicPairs(tags)
+  if (pairs.length === 0) return
+
+  const results = await Promise.allSettled(
+    pairs.map((pair) =>
+      client.send(
+        new UpdateCommand({
+          TableName: table('TAG_PAIR_TABLE'),
+          Key: { workspaceId: WORKSPACE_ID, pair },
+          UpdateExpression: 'ADD #count :one SET lastSeenAt = :now, #typename = :type',
+          ExpressionAttributeNames: { '#count': 'count', '#typename': '__typename' },
+          ExpressionAttributeValues: { ':one': 1, ':now': now, ':type': 'TagPair' },
+        }),
+      ),
+    ),
+  )
+
+  const rejected = results.filter((r) => r.status === 'rejected')
+  if (rejected.length > 0) {
+    console.error(JSON.stringify({ event: 'tagpairs.partial', failed: rejected.length }))
+  }
+}
+
 const updateTagStats = async (
   added: readonly string[],
   removed: readonly string[],
@@ -511,6 +544,7 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
 
   await client.send(new TransactWriteCommand({ TransactItems: items }))
   await updateTagStats(tags, [], now)
+  await bumpTagPairs(tags, now)
   console.log(JSON.stringify({ event: 'object.created', objectId, kind, actorId: member.memberId }))
   return { objectId, revisionId, updatedAt: now }
 }
@@ -594,6 +628,7 @@ const writeRevision = async (args: {
   await client.send(new TransactWriteCommand({ TransactItems: items }))
   const changed = diffTags(args.beforeTags, args.afterTags)
   await updateTagStats(changed.added, changed.removed, now)
+  await bumpTagPairs(args.afterTags, now)
   return { objectId, revisionId, updatedAt: now }
 }
 

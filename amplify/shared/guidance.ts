@@ -15,7 +15,8 @@ type Section = { heading: string; lines: string[] }
 const OPERATING: Section = {
   heading: 'How to work with it, without being asked',
   lines: [
-    'Picking up anything non-trivial: call find_context with what the work is about (a repo:, url: or project: tag) before investigating or planning. The investigation may already exist, and repeating it is the waste this is here to prevent.',
+    'Picking up a piece of work: call find_context with what it is about (a repo:, url: or project: tag) before investigating or planning. Do this before deciding whether it is worth doing — the deciding is where it goes wrong.',
+    'Looking costs less than not looking, and the arithmetic is not close. A check that finds nothing costs one call. Skipping it and redoing an investigation that was already recorded costs the whole investigation, and you do not find out until it is done. Read what is already known even when reading it is slow; the time is not the waste.',
     'Starting a piece of work: call get_updates to see what others have done since you last looked. It returns titles, snippets and tags only. Read in full — get_object — only what touches what you are about to do.',
     'When a phase ends — research done, plan settled, decision made, review written: call record_finding. It retires whatever it replaces, so nobody has to remember to.',
     'Finishing a meaningful step: call record_progress with a summary another agent could act on. Not every turn, and not a transcript.',

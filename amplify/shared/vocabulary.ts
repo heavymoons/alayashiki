@@ -307,3 +307,60 @@ export const similarTags = (
         b.count - a.count,
     )
     .slice(0, limit)
+
+/**
+ * The namespace for what a record is *about*, as opposed to where it is filed.
+ *
+ * Every other namespace answers a filing question — which repository, which
+ * project, what kind of act, whose it is. None of them says what the thing is
+ * about, so two records as unlike as cursor pagination and a Cognito relying
+ * party are indistinguishable once they carry the same `project:`. Recall works
+ * on subject matter, which is why it could not work here.
+ */
+export const TOPIC_NAMESPACE = 'topic'
+
+/**
+ * How much of the workspace a tag fails to exclude.
+ *
+ * A tag on nearly everything is not a strong tag; it is not a tag at all. The
+ * test worth applying is whether "not X" describes a real set — `not about
+ * complexity` is most of a workspace, `not about technology` is empty — and the
+ * share of objects carrying it is the measurable form of that.
+ *
+ * Frequency is the symptom rather than the fault. A specific concept can be
+ * common and still be a good tag; it is generality that hurts, and generality
+ * is what a tag on 80% of everything is evidence of.
+ */
+export const OVER_BROAD_SHARE = 0.4
+
+export const isOverBroad = (count: number, total: number): boolean =>
+  total >= 20 && count / total >= OVER_BROAD_SHARE
+
+/**
+ * Pairs that always travel together, where one of them is doing no work.
+ *
+ * If every object carrying `topic:cursor` also carries `topic:pagination`, the
+ * second distinguishes nothing the first has not already distinguished. That is
+ * a candidate for merging, not a rule — sometimes two concepts genuinely always
+ * co-occur in one workspace and would stop doing so in another.
+ */
+export const REDUNDANT_SHARE = 0.95
+
+export const isRedundant = (together: number, count: number): boolean =>
+  count >= 5 && together / count >= REDUNDANT_SHARE
+
+/**
+ * The pairs of subjects a set of tags records as having occurred together.
+ *
+ * Sorted and joined so that one pair has one row however it is encountered, and
+ * limited to topics: two records sharing a `project:` are filed together, not
+ * related.
+ */
+export const topicPairs = (tags: readonly string[]): string[] => {
+  const topics = [...new Set(tags.filter((tag) => tag.startsWith(`${TOPIC_NAMESPACE}:`)))].sort()
+  const pairs: string[] = []
+  for (let i = 0; i < topics.length; i += 1) {
+    for (let j = i + 1; j < topics.length; j += 1) pairs.push(`${topics[i]}|${topics[j]}`)
+  }
+  return pairs
+}

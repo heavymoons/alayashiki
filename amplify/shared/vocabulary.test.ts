@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  isOverBroad,
+  isRedundant,
   isoWeek,
   normalizeTags,
   repoTag,
   similarTags,
   suggestTags,
+  topicPairs,
   urlTag,
   weekAttribute,
 } from './vocabulary'
@@ -152,5 +155,58 @@ describe('similarTags ranking', () => {
   it('prefers the name in active use over the one that used to be busy', () => {
     const [best] = similarTags('project:alayashiki-nows', known, { threshold: 0.5 })
     expect(best?.tag).toBe('project:alayashiki-now')
+  })
+})
+
+describe('isOverBroad', () => {
+  it('is about what a tag fails to exclude, not how often it appears', () => {
+    // 40 uses out of 50 objects: "not this" is almost nothing.
+    expect(isOverBroad(40, 50)).toBe(true)
+    // The same 40 uses across a larger workspace still excludes most of it.
+    expect(isOverBroad(40, 500)).toBe(false)
+  })
+
+  it('says nothing about a workspace too small to judge', () => {
+    // Everything looks over-broad when there are five objects.
+    expect(isOverBroad(5, 5)).toBe(false)
+    expect(isOverBroad(19, 19)).toBe(false)
+  })
+})
+
+describe('isRedundant', () => {
+  it('flags a tag that never appears without another', () => {
+    expect(isRedundant(20, 20)).toBe(true)
+    expect(isRedundant(19, 20)).toBe(true)
+  })
+
+  it('leaves a tag that stands on its own sometimes', () => {
+    expect(isRedundant(15, 20)).toBe(false)
+  })
+
+  it('will not judge a pair it has barely seen', () => {
+    // Two objects agreeing proves nothing.
+    expect(isRedundant(2, 2)).toBe(false)
+  })
+})
+
+describe('topicPairs', () => {
+  it('pairs subjects with each other', () => {
+    expect(topicPairs(['topic:cursor', 'topic:pagination'])).toEqual(['topic:cursor|topic:pagination'])
+  })
+
+  it('gives one pair one name however it arrives', () => {
+    expect(topicPairs(['topic:pagination', 'topic:cursor'])).toEqual(
+      topicPairs(['topic:cursor', 'topic:pagination']),
+    )
+  })
+
+  it('ignores namespaces that say where a record is filed', () => {
+    // Sharing a project is not being related.
+    expect(topicPairs(['project:alayashiki', 'repo:github.com/x/y', 'type:decision'])).toEqual([])
+    expect(topicPairs(['project:alayashiki', 'topic:cursor'])).toEqual([])
+  })
+
+  it('grows with the square, which is why only topics pair', () => {
+    expect(topicPairs(['topic:a', 'topic:b', 'topic:c'])).toHaveLength(3)
   })
 })

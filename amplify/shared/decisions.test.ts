@@ -17,6 +17,7 @@ import {
   uploadMatchesDeclaration,
   validateFinding,
   validateWorkspaceDescription,
+  vocabularySignals,
   workLogTag,
 } from './decisions'
 import { FINDING_HOLDS, WORKSPACE_PURPOSES } from './constants'
@@ -478,5 +479,72 @@ describe('workLogTag', () => {
 
   it('normalises what it stores', () => {
     expect(workLogTag('  Alayashiki  ')).toBe('project:alayashiki')
+  })
+})
+
+describe('vocabularySignals', () => {
+  const signals = (input: Parameters<typeof vocabularySignals>[0]) =>
+    vocabularySignals(input).map((s) => `${s.kind}:${s.tags.join('+')}`)
+
+  it('reports a tag that excludes almost nothing', () => {
+    expect(
+      signals({ tags: [{ tag: 'topic:技術', count: 40 }], pairs: [], totalObjects: 50 }),
+    ).toContain('over-broad:topic:技術')
+  })
+
+  it('leaves a specific concept alone however often it is used', () => {
+    // Frequency is the symptom; generality is the fault.
+    expect(
+      signals({ tags: [{ tag: 'topic:計算量', count: 40 }], pairs: [], totalObjects: 500 }),
+    ).not.toContain('over-broad:topic:計算量')
+  })
+
+  it('reports two spellings that never travel together', () => {
+    const out = signals({
+      tags: [
+        { tag: 'topic:dynamodb', count: 8 },
+        { tag: 'topic:dynamo-db', count: 3 },
+      ],
+      pairs: [],
+      totalObjects: 100,
+    })
+    expect(out.some((s) => s.startsWith('near-duplicate:'))).toBe(true)
+  })
+
+  it('does not call two tags duplicates when they are used together', () => {
+    // A writer who meant both used both, so they are not two names for one thing.
+    const out = signals({
+      tags: [
+        { tag: 'topic:dynamodb', count: 8 },
+        { tag: 'topic:dynamo-db', count: 3 },
+      ],
+      pairs: [{ pair: 'topic:dynamo-db|topic:dynamodb', count: 3 }],
+      totalObjects: 100,
+    })
+    expect(out.some((s) => s.startsWith('near-duplicate:'))).toBe(false)
+  })
+
+  it('reports a tag that has never appeared alone', () => {
+    const out = signals({
+      tags: [
+        { tag: 'topic:cursor', count: 10 },
+        { tag: 'topic:pagination', count: 10 },
+      ],
+      pairs: [{ pair: 'topic:cursor|topic:pagination', count: 10 }],
+      totalObjects: 100,
+    })
+    expect(out.some((s) => s.startsWith('redundant:'))).toBe(true)
+  })
+
+  it('ignores namespaces that only say where a record is filed', () => {
+    const out = signals({
+      tags: [
+        { tag: 'project:alayashiki', count: 4 },
+        { tag: 'project:alayashiki-web', count: 3 },
+      ],
+      pairs: [],
+      totalObjects: 100,
+    })
+    expect(out.some((s) => s.startsWith('near-duplicate:'))).toBe(false)
   })
 })

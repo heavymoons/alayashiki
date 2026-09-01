@@ -205,6 +205,8 @@ const objectTables = {
   FILE_FACET_TABLE: 'FileFacet',
   OBJECT_TAG_TABLE: 'ObjectTag',
   TAG_STAT_TABLE: 'TagStat',
+  // Co-occurrence between subjects, which is where relatedness comes from.
+  TAG_PAIR_TABLE: 'TagPair',
   // Light file drops record their bytes here without a separate round trip.
   ARTIFACT_TABLE: 'Artifact',
 } as const

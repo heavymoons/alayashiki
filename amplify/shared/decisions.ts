@@ -6,9 +6,14 @@
  * them needs AWS to be exercised.
  */
 
-import { WORKSPACE_PURPOSES } from './constants'
-import { normalizeTagValue } from './vocabulary'
-import { DEFAULT_TASK_STATUS, DURABLE_TYPES, TASK_STATUSES } from './constants'
+import { DEFAULT_TASK_STATUS, DURABLE_TYPES, TASK_STATUSES, WORKSPACE_PURPOSES } from './constants'
+import {
+  TOPIC_NAMESPACE,
+  isOverBroad,
+  isRedundant,
+  normalizeTagValue,
+  similarity,
+} from './vocabulary'
 
 /**
  * Which agent a write is attributed to.
@@ -521,4 +526,86 @@ export const scopeFromForm = (text: string): string[] => {
   // would be the same silent correction, one step smaller.
   while (lines.length > 1 && lines[lines.length - 1] === '') lines.pop()
   return lines
+}
+
+export type VocabularySignal = {
+  kind: 'near-duplicate' | 'over-broad' | 'redundant' | 'orphan'
+  tags: string[]
+  detail: string
+}
+
+/**
+ * Where the vocabulary needs a hand, stated as evidence rather than as verdicts.
+ *
+ * The server can see that two tags are spelt alike, that one excludes almost
+ * nothing, that two never appear apart. It cannot see whether they mean the
+ * same thing — that is the judgement, and it belongs to whoever is doing the
+ * tidying, not to a threshold in a comparison.
+ *
+ * So every signal here says what was observed and leaves the conclusion open.
+ */
+export const vocabularySignals = (input: {
+  tags: readonly { tag: string; count: number }[]
+  pairs: readonly { pair: string; count: number }[]
+  totalObjects: number
+}): VocabularySignal[] => {
+  const signals: VocabularySignal[] = []
+  const topics = input.tags.filter((entry) => entry.tag.startsWith(`${TOPIC_NAMESPACE}:`))
+  const countOf = new Map(input.tags.map((entry) => [entry.tag, entry.count]))
+
+  for (const entry of input.tags) {
+    if (isOverBroad(entry.count, input.totalObjects)) {
+      signals.push({
+        kind: 'over-broad',
+        tags: [entry.tag],
+        detail: `on ${entry.count} of ${input.totalObjects} — excludes almost nothing, so it cannot bring anything to mind`,
+      })
+    }
+  }
+
+  // Spelt alike and never used together: two names for one thing is the
+  // ordinary explanation, since a writer who meant both would have used both.
+  const together = new Set(input.pairs.filter((p) => p.count > 0).map((p) => p.pair))
+  for (let i = 0; i < topics.length; i += 1) {
+    for (let j = i + 1; j < topics.length; j += 1) {
+      const [a, b] = [topics[i]!.tag, topics[j]!.tag]
+      const pair = [a, b].sort().join('|')
+      if (together.has(pair)) continue
+      if (similarity(a, b) < 0.6) continue
+      signals.push({
+        kind: 'near-duplicate',
+        tags: [a, b],
+        detail: 'spelt alike and never recorded together',
+      })
+    }
+  }
+
+  for (const { pair, count } of input.pairs) {
+    const [a, b] = pair.split('|')
+    if (!a || !b) continue
+    for (const [tag, other] of [
+      [a, b],
+      [b, a],
+    ] as const) {
+      if (isRedundant(count, countOf.get(tag) ?? 0)) {
+        signals.push({
+          kind: 'redundant',
+          tags: [tag, other],
+          detail: `${tag} has never appeared without ${other} — one of them may be doing no work`,
+        })
+      }
+    }
+  }
+
+  for (const entry of topics) {
+    if (entry.count === 1) {
+      signals.push({
+        kind: 'orphan',
+        tags: [entry.tag],
+        detail: 'used once — either it is precise and will grow, or it belongs with something else',
+      })
+    }
+  }
+
+  return signals
 }
