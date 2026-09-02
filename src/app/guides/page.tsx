@@ -3,6 +3,7 @@
 import Link from 'next/link'
 import { useEffect, useState } from 'react'
 
+import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { t } from '@/lib/i18n'
 import { Markdown } from '@/lib/markdown'
@@ -72,7 +73,7 @@ await load()
 
   if (!viewer) {
     return (
-      <main className="page">
+      <main className="shell">
         <p>
           Your account exists but has not been admitted to this workspace yet. An administrator
           approves it from the members screen; nothing here answers until then.
@@ -83,12 +84,7 @@ await load()
   }
 
   return (
-    <main className="shell wide">
-      <header className="bar">
-        <h1>Guides</h1>
-        <Link href="/">{viewer.email || viewer.memberId}</Link>
-      </header>
-
+    <Chrome title="Guides" wide>
       <p className="lede">
         Every session that connects is given these before it does anything. Describe conventions —
         where things live, how titles are formed, what a research note contains — not content.
@@ -137,6 +133,6 @@ await load()
         <h2>Preview</h2>
         <Markdown text={content} />
       </section>
-    </main>
+    </Chrome>
   )
 }

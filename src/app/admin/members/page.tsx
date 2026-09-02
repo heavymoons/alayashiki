@@ -3,6 +3,7 @@
 import Link from 'next/link'
 import { useEffect, useState } from 'react'
 
+import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { t } from '@/lib/i18n'
 import { useViewer } from '@/lib/viewer'
@@ -58,7 +59,7 @@ await load()
 
   if (!viewer) {
     return (
-      <main className="page">
+      <main className="shell">
         <p>
           Your account exists but has not been admitted to this workspace yet. An administrator
           approves it from the members screen; nothing here answers until then.
@@ -70,7 +71,7 @@ await load()
 
   if (viewer.role !== 'admin') {
     return (
-      <main className="page">
+      <main className="shell">
         <p>This screen is for administrators.</p>
         <Link href="/">Back</Link>
       </main>
@@ -79,12 +80,7 @@ await load()
 
 
   return (
-    <main className="shell wide">
-      <header className="bar">
-        <h1>{t('nav.members')}</h1>
-        <Link href="/admin/audit">Audit</Link>
-      </header>
-
+    <Chrome title={t('nav.members')} wide>
       <section>
         <h2>Waiting for approval</h2>
         {pending.length === 0 ? (
@@ -163,6 +159,6 @@ await load()
 
       {error ? <p className="error">{error}</p> : null}
       <Link href="/">{t('common.back')}</Link>
-    </main>
+    </Chrome>
   )
 }

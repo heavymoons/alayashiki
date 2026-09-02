@@ -17,6 +17,7 @@ import {
   signUp,
 } from 'aws-amplify/auth'
 
+import { Chrome } from '@/lib/chrome'
 import { client, fetchViewer } from '@/lib/client'
 import { t } from '@/lib/i18n'
 import type { Viewer } from '@/lib/client'
@@ -299,8 +300,7 @@ export default function Home() {
       !servedFrom.endsWith(`.${relyingParty}`)
 
     return (
-      <main className="shell">
-        <h1>Alayashiki</h1>
+      <Chrome title="Home">
         {status.viewer ? (
           <dl className="viewer">
             <dt>member</dt>
@@ -316,21 +316,6 @@ export default function Home() {
             reaches nothing.
           </p>
         )}
-        <nav className="row">
-          <Link href="/notes">{t('nav.notes')}</Link>
-          <Link href="/tasks">{t('nav.tasks')}</Link>
-          <Link href="/files">{t('nav.files')}</Link>
-          <Link href="/search">{t('nav.search')}</Link>
-          <Link href="/guides">Guides</Link>
-          <Link href="/account/keys">{t('nav.keys')}</Link>
-          {status.viewer?.role === 'admin' ? (
-            <>
-              <Link href="/admin/members">{t('nav.members')}</Link>
-              <Link href="/admin/settings">This workspace</Link>
-              <Link href="/admin/audit">Audit</Link>
-            </>
-          ) : null}
-        </nav>
 
         {emailVerified === false ? (
           <section className="passkeys">
@@ -393,7 +378,7 @@ export default function Home() {
         <button type="button" onClick={leave}>
           Sign out
         </button>
-      </main>
+      </Chrome>
     )
   }
 

@@ -3,6 +3,7 @@
 import Link from 'next/link'
 import { useEffect, useState } from 'react'
 
+import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { t } from '@/lib/i18n'
 import { useViewer } from '@/lib/viewer'
@@ -107,7 +108,7 @@ await load(status)
 
   if (!viewer) {
     return (
-      <main className="page">
+      <main className="shell">
         <p>
           Your account exists but has not been admitted to this workspace yet. An administrator
           approves it from the members screen; nothing here answers until then.
@@ -118,12 +119,7 @@ await load(status)
   }
 
   return (
-    <main className="shell wide">
-      <header className="bar">
-        <h1>{t('nav.tasks')}</h1>
-        <Link href="/">{viewer.email || viewer.memberId}</Link>
-      </header>
-
+    <Chrome title={t('nav.tasks')} wide>
       <form onSubmit={create}>
         <label>
           What needs doing
@@ -171,6 +167,6 @@ await load(status)
           </li>
         ))}
       </ul>
-    </main>
+    </Chrome>
   )
 }

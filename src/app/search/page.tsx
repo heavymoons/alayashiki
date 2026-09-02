@@ -3,6 +3,7 @@
 import Link from 'next/link'
 import { useEffect, useState } from 'react'
 
+import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { t } from '@/lib/i18n'
 import { useViewer } from '@/lib/viewer'
@@ -74,7 +75,7 @@ export default function Search() {
 
   if (!viewer) {
     return (
-      <main className="page">
+      <main className="shell">
         <p>
           Your account exists but has not been admitted to this workspace yet. An administrator
           approves it from the members screen; nothing here answers until then.
@@ -85,12 +86,7 @@ export default function Search() {
   }
 
   return (
-    <main className="shell wide">
-      <header className="bar">
-        <h1>{t('nav.search')}</h1>
-        <Link href="/">{viewer.email || viewer.memberId}</Link>
-      </header>
-
+    <Chrome title={t('nav.search')} wide>
       <form
         onSubmit={(e) => {
           e.preventDefault()
@@ -153,6 +149,6 @@ export default function Search() {
         Search is by tag. Body text is not indexed, and a query that scanned every object would cost
         the same whether or not it found anything.
       </p>
-    </main>
+    </Chrome>
   )
 }

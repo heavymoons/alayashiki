@@ -3,6 +3,7 @@
 import Link from 'next/link'
 import { useEffect, useState } from 'react'
 
+import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { t } from '@/lib/i18n'
 import { useViewer } from '@/lib/viewer'
@@ -30,7 +31,7 @@ export default function Audit() {
 
   if (viewer?.role !== 'admin') {
     return (
-      <main className="page">
+      <main className="shell">
         <p>This screen is for administrators.</p>
         <Link href="/">Back</Link>
       </main>
@@ -38,12 +39,7 @@ export default function Audit() {
   }
 
   return (
-    <main className="shell wide">
-      <header className="bar">
-        <h1>Audit</h1>
-        <Link href="/admin/members">Members</Link>
-      </header>
-
+    <Chrome title="Audit" wide>
       {/* Written in the same transaction as the change it describes, so this is
           the record of who did what — not a log that could have been dropped. */}
       <p className="lede">Every membership change, as it happened.</p>
@@ -63,6 +59,6 @@ export default function Audit() {
 
       {error ? <p className="error">{error}</p> : null}
       <Link href="/">{t('common.back')}</Link>
-    </main>
+    </Chrome>
   )
 }

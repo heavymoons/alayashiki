@@ -3,6 +3,7 @@
 import Link from 'next/link'
 import { useEffect, useState } from 'react'
 
+import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { t } from '@/lib/i18n'
 import { useViewer } from '@/lib/viewer'
@@ -97,7 +98,7 @@ await load(ROOT)
 
   if (!viewer) {
     return (
-      <main className="page">
+      <main className="shell">
         <p>
           Your account exists but has not been admitted to this workspace yet. An administrator
           approves it from the members screen; nothing here answers until then.
@@ -108,12 +109,7 @@ await load(ROOT)
   }
 
   return (
-    <main className="shell wide">
-      <header className="bar">
-        <h1>{t('nav.files')}</h1>
-        <Link href="/">{viewer.email || viewer.memberId}</Link>
-      </header>
-
+    <Chrome title={t('nav.files')} wide>
       <nav className="row">
         {trail.map((step, index) => (
           <button key={step.objectId} type="button" className="link" onClick={() => goTo(index)}>
@@ -184,6 +180,6 @@ await load(ROOT)
         A directory has to be empty before it can be deleted, and deleting anything leaves its
         revisions readable.
       </p>
-    </main>
+    </Chrome>
   )
 }

@@ -4,6 +4,7 @@ import Link from 'next/link'
 import { useEffect, useState } from 'react'
 
 import outputs from '../../../../amplify_outputs.json'
+import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { t } from '@/lib/i18n'
 import { useViewer } from '@/lib/viewer'
@@ -73,7 +74,7 @@ await load()
 
   if (!viewer) {
     return (
-      <main className="page">
+      <main className="shell">
         <p>
           Your account exists but has not been admitted to this workspace yet. An administrator
           approves it from the members screen; nothing here answers until then.
@@ -84,12 +85,7 @@ await load()
   }
 
   return (
-    <main className="shell wide">
-      <header className="bar">
-        <h1>{t('nav.keys')}</h1>
-        <Link href="/">{viewer.email || viewer.memberId}</Link>
-      </header>
-
+    <Chrome title={t('nav.keys')} wide>
       <p className="lede">
         A key lets an agent reach this workspace over MCP as you. What it writes carries your name in
         the revision history, so a key is a loan of your identity rather than a role of its own.
@@ -161,6 +157,6 @@ await load()
           </li>
         ))}
       </ul>
-    </main>
+    </Chrome>
   )
 }

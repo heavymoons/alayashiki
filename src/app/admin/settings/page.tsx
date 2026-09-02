@@ -4,6 +4,7 @@ import Link from 'next/link'
 import { useEffect, useState } from 'react'
 
 import { scopeFromForm } from '@/../amplify/shared/decisions'
+import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { useViewer } from '@/lib/viewer'
 
@@ -79,7 +80,7 @@ await load()
 
   if (!viewer) {
     return (
-      <main className="page">
+      <main className="shell">
         <p>
           Your account exists but has not been admitted to this workspace yet. An administrator
           approves it from the members screen; nothing here answers until then.
@@ -103,12 +104,7 @@ await load()
     !servedFrom.endsWith(`.${identity!.relyingPartyId}`)
 
   return (
-    <main className="page">
-      <header className="bar">
-        <h1>This workspace</h1>
-        <Link href="/admin/members">Members</Link>
-      </header>
-
+    <Chrome title="This workspace" wide>
       {undescribed ? (
         <p className="hint">
           Nobody has said what this workspace is for. Until they do, agents connecting to it are
@@ -219,6 +215,6 @@ await load()
       )}
 
       {error ? <p role="alert">{error}</p> : null}
-    </main>
+    </Chrome>
   )
 }

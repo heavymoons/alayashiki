@@ -330,3 +330,163 @@ section h2 {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.9em;
 }
+
+/*
+ * The bar every screen wears.
+ *
+ * What was here before was a row of nine text links on the front page and
+ * nothing anywhere else. Nine labels do not fit a line, so they did not; and a
+ * heading with one arbitrary link next to it is not navigation.
+ *
+ * Icons let the row fit at a width where labels alone would not, and the labels
+ * stay next to them until the window is genuinely too narrow, because an icon
+ * on its own is a guess the reader has to make.
+ */
+.chrome {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.5rem 1.5rem;
+  border-bottom: 1px solid var(--line);
+  /* Opaque: content scrolls underneath it. */
+  background: var(--paper);
+}
+
+.brand {
+  font-weight: 600;
+  text-decoration: none;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.chrome nav {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  /* Takes the slack, so the account menu is pushed to the far end. */
+  flex: 1;
+  min-width: 0;
+}
+
+.tab,
+.menu > summary {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.4rem 0.6rem;
+  border-radius: 6px;
+  text-decoration: none;
+  color: var(--quiet);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.tab:hover,
+.menu > summary:hover {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+}
+
+/* The section you are in, said by weight and colour rather than by an
+   underline that would collide with the bar's own border. */
+.tab[aria-current='page'] {
+  color: var(--ink);
+  font-weight: 600;
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+}
+
+.tab svg,
+.menu summary svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.menu {
+  position: relative;
+  flex: none;
+}
+
+.menu > summary {
+  list-style: none;
+}
+
+/* Safari draws its own triangle unless told twice. */
+.menu > summary::-webkit-details-marker {
+  display: none;
+}
+
+.menu .who {
+  margin: 0;
+  padding: 0.35rem 0.6rem 0.5rem;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 0.35rem;
+  font-size: 0.8rem;
+  color: var(--quiet);
+  overflow-wrap: anywhere;
+}
+
+.menu > div {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 0.35rem);
+  min-width: 12rem;
+  display: flex;
+  flex-direction: column;
+  padding: 0.35rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 12%);
+}
+
+.menu > div a {
+  padding: 0.45rem 0.6rem;
+  border-radius: 5px;
+  text-decoration: none;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.menu > div a:hover {
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+}
+
+.menu > div hr {
+  width: 100%;
+  margin: 0.35rem 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+/* The bar already puts the page in context, so the old 4rem of air above the
+   heading is now a gap between two things that are related. */
+.chrome + .shell {
+  padding-top: 1.5rem;
+}
+
+@media (max-width: 44rem) {
+  /* Labels are the first thing to go: five icons fit a phone, five words and a
+     brand do not. The menu keeps its own label until later, since an account is
+     harder to recognise from an icon than a section is. */
+  .tab span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .chrome {
+    gap: 0.5rem;
+    padding: 0.5rem 0.75rem;
+  }
+}
