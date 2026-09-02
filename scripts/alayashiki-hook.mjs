@@ -121,22 +121,59 @@ const workspaces = () => {
   return [...found.values()]
 }
 
+/**
+ * One call, saying whether it worked.
+ *
+ * Not `null` for both an empty answer and a failed one. A workspace that could
+ * not be reached looks exactly like a workspace with nothing to say, and the
+ * difference is whether you are missing something — which is the whole reason
+ * this runs. The same mistake was in `orient` on the server, where sessions
+ * connected without the workspace's own conventions and nothing said so.
+ */
 const call = async (workspace, tool, args) => {
-  const response = await fetch(workspace.url, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: workspace.authorization },
-    body: JSON.stringify({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'tools/call',
-      params: { name: tool, arguments: args },
-    }),
-    signal: AbortSignal.timeout(TIMEOUT_MS),
-  })
-  const body = await response.json()
-  if (body?.result?.isError) return null
-  const text = body?.result?.content?.[0]?.text
-  return text ? JSON.parse(text) : null
+  try {
+    const response = await fetch(workspace.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: workspace.authorization },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: tool, arguments: args },
+      }),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    })
+
+    if (!response.ok) return { ok: false, reason: `HTTP ${response.status}` }
+    const body = await response.json()
+    if (body?.error) return { ok: false, reason: body.error.message ?? 'call refused' }
+    if (body?.result?.isError) {
+      return { ok: false, reason: body.result.content?.[0]?.text?.slice(0, 120) ?? 'call failed' }
+    }
+    const text = body?.result?.content?.[0]?.text
+    return { ok: true, data: text ? JSON.parse(text) : null }
+  } catch (error) {
+    const reason = error?.name === 'TimeoutError' ? `no answer in ${TIMEOUT_MS / 1000}s` : String(error?.message ?? error)
+    return { ok: false, reason }
+  }
+}
+
+/** Whether this session has already been told a workspace is unreachable. */
+const reportedPath = (workspace) => `${cursorPath(workspace)}.unreachable`
+
+const alreadyReported = (workspace) => {
+  try {
+    readFileSync(reportedPath(workspace), 'utf8')
+    return true
+  } catch {
+    try {
+      mkdirSync(CURSORS, { recursive: true })
+      writeFileSync(reportedPath(workspace), '1')
+    } catch {
+      // Then it is said again next time, which is the harmless direction.
+    }
+    return false
+  }
 }
 
 /** The repository this session is in, as the tag alayashiki files things under. */
@@ -195,7 +232,7 @@ const labelFor = async (workspace) => {
     // Only worth a call at session start; later prompts use what it wrote.
     if (mode !== 'start') return workspace.name
     const oriented = await call(workspace, 'orient', { limit: 1 })
-    const label = oriented?.orient?.identity?.label
+    const label = oriented.ok ? oriented.data?.orient?.identity?.label : undefined
     if (!label) return workspace.name
     try {
       mkdirSync(CURSORS, { recursive: true })
@@ -241,7 +278,7 @@ const cursorForNow = async (workspace) => {
   let cursor
   for (let page = 0; page < 20; page += 1) {
     const updates = await call(workspace, 'get_updates', cursor ? { since: cursor, limit: 100 } : { limit: 100 })
-    const feed = updates?.listChanges
+    const feed = updates.ok ? updates.data?.listChanges : undefined
     if (!feed) return cursor
     cursor = feed.cursor ?? cursor
     if ((feed.items ?? []).length < 100) return cursor
@@ -256,7 +293,12 @@ const start = async (workspace) => {
 
   if (anchor) {
     const found = await call(workspace, 'find_context', { anchors: [anchor], limit: 10 })
-    const items = found?.findContext?.items ?? []
+    if (!found.ok) {
+      // Say it here rather than starting the session as though this workspace
+      // had nothing. Knowing you are missing something is most of the value.
+      return [`### ${label}: could not be read — ${found.reason}`]
+    }
+    const items = found.data?.findContext?.items ?? []
     const current = items.filter((item) => item.status !== 'superseded')
     if (current.length > 0) {
       out.push(
@@ -284,7 +326,12 @@ const prompt = async (workspace) => {
   // this. Bounded, because with no cursor there is no other way to stop.
   if (!since) {
     const recent = await call(workspace, 'get_updates', { limit: 100 })
-    const feed = recent?.listChanges
+    if (!recent.ok) {
+      return alreadyReported(workspace)
+        ? []
+        : [`### ${await labelFor(workspace)}: could not be read — ${recent.reason}`]
+    }
+    const feed = recent.data?.listChanges
     if (!feed) return []
     if (!writeCursor(workspace, feed.cursor)) {
       // Still cannot persist. Say so once rather than repeating the same rows
@@ -304,7 +351,14 @@ const prompt = async (workspace) => {
   }
 
   const updates = await call(workspace, 'get_updates', { since, limit: 50 })
-  const feed = updates?.listChanges
+  if (!updates.ok) {
+    // Once per session: a workspace that stays down would otherwise say so at
+    // every prompt, and a line repeated every prompt stops being read.
+    return alreadyReported(workspace)
+      ? []
+      : [`### ${await labelFor(workspace)}: updates could not be read — ${updates.reason}`]
+  }
+  const feed = updates.data?.listChanges
   if (!feed) return []
   writeCursor(workspace, feed.cursor)
 
