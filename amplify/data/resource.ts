@@ -9,6 +9,7 @@ import { bootstrap } from '../functions/bootstrap/resource'
 import { members } from '../functions/members/resource'
 import { mcp } from '../functions/mcp/resource'
 import { objects } from '../functions/objects/resource'
+import { preferences } from '../functions/preferences/resource'
 import { viewer } from '../functions/viewer/resource'
 import { workspace } from '../functions/workspace/resource'
 import { TASK_STATUSES } from '../shared/constants'
@@ -99,6 +100,8 @@ const schema = a
         status: a.enum(['active', 'banned']),
         email: a.string(),
         displayName: a.string(),
+        /** The reader's own choice of UI language. Absent means they never chose. */
+        locale: a.string(),
         createdAt: a.string().required(),
         updatedAt: a.string().required(),
       })
@@ -886,6 +889,8 @@ const schema = a
       status: a.string().required(),
       displayName: a.string(),
       email: a.string(),
+      /** Absent means they never chose, and the request's own headers decide. */
+      locale: a.string(),
     }),
 
     /**
@@ -899,6 +904,21 @@ const schema = a
       .query()
       .returns(a.ref('ViewerMember'))
       .handler(a.handler.function(viewer))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * The reader's own language, on their own row.
+     *
+     * There is no argument naming whose row to write: the key is the caller's
+     * subject, so nobody can address anybody else. The handler still conditions
+     * the write on an active membership, because a valid token and a live
+     * membership are not the same thing.
+     */
+    setMyLocale: a
+      .mutation()
+      .arguments({ locale: a.string().required() })
+      .returns(a.string())
+      .handler(a.handler.function(preferences))
       .authorization((allow) => [allow.authenticated()]),
 
     /**

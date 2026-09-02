@@ -5,7 +5,8 @@ import { useEffect, useState } from 'react'
 
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
-import { t } from '@/lib/i18n'
+import { formatMoment } from '@/lib/dates'
+import { useLocale, useT } from '@/lib/locale'
 import { useViewer } from '@/lib/viewer'
 
 type MemberRow = {
@@ -20,6 +21,8 @@ type PendingRow = { username: string; email?: string | null; requestedAt?: strin
 
 export default function Members() {
   const viewer = useViewer()
+  const t = useT()
+  const locale = useLocale()
   const [members, setMembers] = useState<MemberRow[]>([])
   const [pending, setPending] = useState<PendingRow[]>([])
   const [error, setError] = useState<string | null>(null)
@@ -91,7 +94,7 @@ await load()
               <li key={person.username}>
                 <span>{person.email || person.username}</span>
                 <span className="hint">
-                  {person.requestedAt ? new Date(person.requestedAt).toLocaleString() : ''}
+                  {person.requestedAt ? formatMoment(person.requestedAt, locale) : ''}
                 </span>
                 <button
                   type="button"

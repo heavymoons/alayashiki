@@ -19,7 +19,7 @@ import {
 
 import { Chrome } from '@/lib/chrome'
 import { client, fetchViewer } from '@/lib/client'
-import { t } from '@/lib/i18n'
+import { useT } from '@/lib/locale'
 import type { Viewer } from '@/lib/client'
 
 type Mode = 'signIn' | 'signUp'
@@ -31,6 +31,7 @@ type Status =
   | { kind: 'signedIn'; viewer: Viewer | null }
 
 export default function Home() {
+  const t = useT()
   const [status, setStatus] = useState<Status>({ kind: 'loading' })
   const [mode, setMode] = useState<Mode>('signIn')
   const [email, setEmail] = useState('')

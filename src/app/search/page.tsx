@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react'
 
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
-import { t } from '@/lib/i18n'
+import { useT } from '@/lib/locale'
 import { useViewer } from '@/lib/viewer'
 
 type Row = {
@@ -20,6 +20,7 @@ type Row = {
 
 export default function Search() {
   const viewer = useViewer()
+  const t = useT()
   const [anchors, setAnchors] = useState('')
   const [rows, setRows] = useState<Row[]>([])
   const [vocabulary, setVocabulary] = useState<{ namespace: string; tags: { tag: string; count: number }[] }[]>([])

@@ -500,6 +500,89 @@ export const placementAdvice = (args: {
   return { ...row, determined: true }
 }
 
+/** The languages the UI is written in. */
+export const SUPPORTED_LOCALES = ['en', 'ja'] as const
+export type Locale = (typeof SUPPORTED_LOCALES)[number]
+
+/** A locale a mutation argument claims, checked against what the UI actually has. */
+export const validateLocale = (value: string): Locale => {
+  if (!(SUPPORTED_LOCALES as readonly string[]).includes(value)) {
+    throw new Error(`locale must be one of ${SUPPORTED_LOCALES.join(', ')}; got ${JSON.stringify(value)}`)
+  }
+  return value as Locale
+}
+
+type AcceptLanguageRange = {
+  /** Lowercased, so `JA-jp` compares equal to `ja-JP`. */
+  raw: string
+  /** The part before the first `-`, lowercased: `ja-JP` has primary subtag `ja`. */
+  primary: string
+  q: number
+  /** Position in the header, for breaking ties toward whichever was named first. */
+  index: number
+}
+
+const parseAcceptLanguage = (header: string): AcceptLanguageRange[] => {
+  const ranges: AcceptLanguageRange[] = []
+  header.split(',').forEach((entry, index) => {
+    const trimmed = entry.trim()
+    if (trimmed === '') return
+
+    const [tag, ...params] = trimmed.split(';').map((part) => part.trim())
+    if (!tag) return
+
+    let q = 1
+    for (const param of params) {
+      const match = /^q=(.*)$/i.exec(param)
+      if (!match) continue
+      const value = match[1]!.trim()
+      // A `q` that does not parse is not a reason to drop the range; RFC 7231
+      // treats a malformed value as if it were absent.
+      const parsed = value === '' ? NaN : Number(value)
+      q = Number.isFinite(parsed) ? parsed : 1
+    }
+
+    const raw = tag.toLowerCase()
+    ranges.push({ raw, primary: raw.split('-')[0]!, q, index })
+  })
+  return ranges
+}
+
+/**
+ * The locale to serve, from a browser's `Accept-Language` header.
+ *
+ * Each supported locale gets a quality: the highest `q` among ranges that name
+ * it directly, or — only when none do — the highest `q` among `*` ranges. An
+ * explicit `en;q=0` therefore excludes English even when a wildcard is present,
+ * because the range named it; a locale nobody mentioned falls through to the
+ * wildcard instead. The winner is the highest quality above zero, ties broken
+ * by whichever range contributed it appearing earliest in the header. Nothing
+ * qualifying — an empty header, none supported, or everything explicitly
+ * zeroed — serves `en`, since the UI has to render something.
+ */
+export const localeFromAcceptLanguage = (header: string | null | undefined): Locale => {
+  if (!header) return 'en'
+  const ranges = parseAcceptLanguage(header)
+
+  let winner: { locale: Locale; quality: number; index: number } | undefined
+
+  for (const locale of SUPPORTED_LOCALES) {
+    const named = ranges.filter((range) => range.primary === locale)
+    const pool = named.length > 0 ? named : ranges.filter((range) => range.raw === '*')
+    if (pool.length === 0) continue
+
+    const quality = Math.max(...pool.map((range) => range.q))
+    if (quality <= 0) continue
+
+    const index = Math.min(...pool.filter((range) => range.q === quality).map((range) => range.index))
+    if (!winner || quality > winner.quality || (quality === winner.quality && index < winner.index)) {
+      winner = { locale, quality, index }
+    }
+  }
+
+  return winner?.locale ?? 'en'
+}
+
 const MAX_LABEL_LENGTH = 64
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/
 

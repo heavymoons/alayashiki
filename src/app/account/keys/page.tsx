@@ -6,7 +6,8 @@ import { useEffect, useState } from 'react'
 import outputs from '../../../../amplify_outputs.json'
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
-import { t } from '@/lib/i18n'
+import { formatMoment } from '@/lib/dates'
+import { useLocale, useT } from '@/lib/locale'
 import { useViewer } from '@/lib/viewer'
 
 type Key = {
@@ -20,6 +21,8 @@ type Key = {
 
 export default function Keys() {
   const viewer = useViewer()
+  const t = useT()
+  const locale = useLocale()
   const [keys, setKeys] = useState<Key[]>([])
   const [label, setLabel] = useState('')
   /** Held only until the page is left. The server cannot show it again. */
@@ -145,9 +148,9 @@ await load()
           <li key={key.keyId}>
             <strong>{key.agentLabel || key.keyId}</strong>
             <p className="hint">
-              issued {new Date(key.createdAt).toLocaleString()}
-              {key.lastUsedAt ? ` · last used ${new Date(key.lastUsedAt).toLocaleString()}` : ' · never used'}
-              {key.revokedAt ? ` · revoked ${new Date(key.revokedAt).toLocaleString()}` : ''}
+              issued {formatMoment(key.createdAt, locale)}
+              {key.lastUsedAt ? ` · last used ${formatMoment(key.lastUsedAt, locale)}` : ' · never used'}
+              {key.revokedAt ? ` · revoked ${formatMoment(key.revokedAt, locale)}` : ''}
             </p>
             {key.revokedAt ? null : (
               <button type="button" onClick={() => revoke(key.keyId)}>

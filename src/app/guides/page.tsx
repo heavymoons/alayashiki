@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react'
 
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
-import { t } from '@/lib/i18n'
+import { useT } from '@/lib/locale'
 import { Markdown } from '@/lib/markdown'
 import { useViewer } from '@/lib/viewer'
 
@@ -20,6 +20,7 @@ type Scope = 'workspace' | 'personal'
  */
 export default function Guides() {
   const viewer = useViewer()
+  const t = useT()
   const [scope, setScope] = useState<Scope>('workspace')
   const [content, setContent] = useState('')
   const [saved, setSaved] = useState<Record<Scope, string>>({ workspace: '', personal: '' })

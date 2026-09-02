@@ -5,7 +5,8 @@ import { useEffect, useState } from 'react'
 
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
-import { t } from '@/lib/i18n'
+import { formatDay } from '@/lib/dates'
+import { useLocale, useT } from '@/lib/locale'
 import { useViewer } from '@/lib/viewer'
 
 type Task = {
@@ -35,6 +36,8 @@ const EXPLANATION: Record<(typeof STATUSES)[number], string> = {
 
 export default function Tasks() {
   const viewer = useViewer()
+  const t = useT()
+  const locale = useLocale()
   const [status, setStatus] = useState<(typeof STATUSES)[number]>('inbox')
   const [tasks, setTasks] = useState<Task[]>([])
   const [title, setTitle] = useState('')
@@ -157,7 +160,7 @@ await load(status)
           <li key={task.objectId}>
             <span>{task.title}</span>
             <span className="hint">
-              {task.dueAt ? new Date(task.dueAt).toLocaleDateString() : 'no date'}
+              {task.dueAt ? formatDay(task.dueAt, locale) : 'no date'}
             </span>
             {STATUSES.filter((which) => which !== task.status).map((which) => (
               <button key={which} type="button" className="link" onClick={() => moveTo(task, which)}>

@@ -16,6 +16,7 @@ type Viewer = {
   status: string
   displayName?: string
   email?: string
+  locale?: string
 }
 
 /**
@@ -63,5 +64,6 @@ export const handler = async (event: ResolverEvent): Promise<Viewer | null> => {
     status: String(member.status),
     displayName: member.displayName ? String(member.displayName) : undefined,
     email: member.email ? String(member.email) : undefined,
+    locale: member.locale ? String(member.locale) : undefined,
   }
 }

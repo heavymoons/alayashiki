@@ -5,7 +5,8 @@ import { useEffect, useState } from 'react'
 
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
-import { t } from '@/lib/i18n'
+import { formatMoment } from '@/lib/dates'
+import { useLocale, useT } from '@/lib/locale'
 import { useViewer } from '@/lib/viewer'
 
 type EventRow = {
@@ -17,6 +18,8 @@ type EventRow = {
 
 export default function Audit() {
   const viewer = useViewer()
+  const t = useT()
+  const locale = useLocale()
   const [events, setEvents] = useState<EventRow[]>([])
   const [error, setError] = useState<string | null>(null)
 
@@ -48,7 +51,7 @@ export default function Audit() {
       <ul className="rows">
         {events.map((entry) => (
           <li key={`${entry.occurredAt}-${entry.targetMemberId}`}>
-            <span className="hint">{new Date(entry.occurredAt).toLocaleString()}</span>
+            <span className="hint">{formatMoment(entry.occurredAt, locale)}</span>
             <span>
               <strong>{entry.action}</strong> {entry.targetMemberId}
             </span>

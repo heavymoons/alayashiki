@@ -15,6 +15,7 @@ import { members } from './functions/members/resource'
 import { reconcile } from './functions/reconcile/resource'
 import { storage } from './storage/resource'
 import { objects } from './functions/objects/resource'
+import { preferences } from './functions/preferences/resource'
 import { viewer } from './functions/viewer/resource'
 import { workspace } from './functions/workspace/resource'
 
@@ -31,6 +32,7 @@ const backend = defineBackend({
   members,
   reconcile,
   objects,
+  preferences,
   viewer,
   workspace,
 })
@@ -370,3 +372,19 @@ bucket.grantReadWrite(backend.artifacts.resources.lambda)
 // The viewer query reads one row and writes nothing.
 backend.viewer.addEnvironment('MEMBER_TABLE', tables['Member']!.tableName)
 tables['Member']!.grantReadData(backend.viewer.resources.lambda)
+
+/*
+ * Preferences writes one attribute on the caller's own row and reads nothing.
+ *
+ * `UpdateItem` alone, rather than `grantReadWriteData`: the membership check is
+ * a condition on the write, so there is nothing to read, and a `PutItem` or a
+ * `DeleteItem` from here would be a bug rather than a feature. The table name
+ * has to be handed over separately — a permission is not an address.
+ */
+backend.preferences.addEnvironment('MEMBER_TABLE', tables['Member']!.tableName)
+backend.preferences.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:UpdateItem'],
+    resources: [tables['Member']!.tableArn],
+  }),
+)

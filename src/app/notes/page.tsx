@@ -6,7 +6,8 @@ import { useEffect, useState } from 'react'
 import { Chrome } from '@/lib/chrome'
 import { Markdown } from '@/lib/markdown'
 import { client } from '@/lib/client'
-import { t } from '@/lib/i18n'
+import { formatMoment } from '@/lib/dates'
+import { useLocale, useT } from '@/lib/locale'
 import { useViewer } from '@/lib/viewer'
 
 type Summary = {
@@ -43,6 +44,8 @@ const MACHINE_TAG = /^(userId|objectId|agent):/
 
 export default function Notes() {
   const viewer = useViewer()
+  const t = useT()
+  const locale = useLocale()
   const [notes, setNotes] = useState<Summary[]>([])
   const [editing, setEditing] = useState<Editing>(null)
   const [title, setTitle] = useState('')
@@ -208,7 +211,7 @@ await load()
           <ul className="rows">
             {history.map((entry) => (
               <li key={entry.revisionId}>
-                <span className="hint">{new Date(entry.createdAt).toLocaleString()}</span>
+                <span className="hint">{formatMoment(entry.createdAt, locale)}</span>
                 <span>{entry.createdByAgent || 'web'}</span>
                 <span className="hint">{entry.contentBytes ?? 0} bytes</span>
               </li>
@@ -238,7 +241,7 @@ await load()
               </ul>
             ) : null}
             <div className="row">
-              <time>{new Date(note.updatedAt).toLocaleString()}</time>
+              <time>{formatMoment(note.updatedAt, locale)}</time>
               <button type="button" onClick={() => remove(note)}>
                 {t('common.delete')}
               </button>

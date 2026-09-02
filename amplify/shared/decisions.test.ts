@@ -8,6 +8,7 @@ import {
   captureLines,
   captureProjectTag,
   findingsToSupersede,
+  localeFromAcceptLanguage,
   mergedTaskFacet,
   normalizeProjectScope,
   openCursor,
@@ -16,6 +17,7 @@ import {
   sealCursor,
   uploadMatchesDeclaration,
   validateFinding,
+  validateLocale,
   validateWorkspaceDescription,
   vocabularySignals,
   workLogTag,
@@ -456,6 +458,67 @@ describe('validateWorkspaceDescription', () => {
 
   it('refuses a blank scope entry rather than widening to all work', () => {
     expect(() => validateWorkspaceDescription({ ...ok, projectScope: ['acme-b', ''] })).toThrow(/empty name/)
+  })
+})
+
+describe('validateLocale', () => {
+  it('accepts every supported locale', () => {
+    expect(validateLocale('en')).toBe('en')
+    expect(validateLocale('ja')).toBe('ja')
+  })
+
+  it('refuses a locale the UI has no strings for', () => {
+    expect(() => validateLocale('fr')).toThrow(/must be one of/)
+  })
+
+  it('refuses an empty string', () => {
+    expect(() => validateLocale('')).toThrow(/must be one of/)
+  })
+})
+
+describe('localeFromAcceptLanguage', () => {
+  const cases: [string | null, string][] = [
+    ['en;q=0,*;q=1', 'ja'],
+    ['ja;q=0,*;q=1', 'en'],
+    ['*;q=0', 'en'],
+    ['en;q=0,ja;q=0,*;q=1', 'en'],
+    ['ja-JP,en;q=0.9', 'ja'],
+    ['ja', 'ja'],
+    ['en', 'en'],
+    ['fr', 'en'],
+    ['', 'en'],
+    [null, 'en'],
+    ['ja;q=0.5,en;q=0.9', 'en'],
+    ['ja;q=0.9,en;q=0.9', 'ja'],
+    ['en;q=0.9,ja;q=0.9', 'en'],
+    ['JA-jp', 'ja'],
+    ['ja-JP;q=0.9,ja;q=0.5', 'ja'],
+  ]
+
+  it.each(cases)('resolves %s to %s', (header, expected) => {
+    expect(localeFromAcceptLanguage(header)).toBe(expected)
+  })
+
+  it('is undecided about English vs Japanese without an explicit q, tied on wildcard', () => {
+    // Neither locale is named, so both fall back to the same wildcard range;
+    // the tie then breaks on declaration order in SUPPORTED_LOCALES, not on
+    // anything the header said — pinning it so a reorder is a visible change.
+    expect(localeFromAcceptLanguage('*')).toBe('en')
+  })
+
+  it('an explicit q on one supported locale does not affect the other, absent one', () => {
+    // Only `ja` is named; `en` has nothing to fall back to since there is no
+    // wildcard, so it never becomes a candidate at all.
+    expect(localeFromAcceptLanguage('ja;q=0.1')).toBe('ja')
+  })
+
+  it('treats a malformed q as 1 rather than refusing the range', () => {
+    expect(localeFromAcceptLanguage('en;q=notanumber')).toBe('en')
+    expect(localeFromAcceptLanguage('ja;q=')).toBe('ja')
+  })
+
+  it('ignores empty entries from stray commas', () => {
+    expect(localeFromAcceptLanguage(',,ja,,')).toBe('ja')
   })
 })
 

@@ -6,6 +6,8 @@ import { useEffect, useState } from 'react'
 import { scopeFromForm } from '@/../amplify/shared/decisions'
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
+import { formatMoment } from '@/lib/dates'
+import { useLocale } from '@/lib/locale'
 import { useViewer } from '@/lib/viewer'
 
 type Identity = {
@@ -34,6 +36,7 @@ const PURPOSES = [
 
 export default function Settings() {
   const viewer = useViewer()
+  const locale = useLocale()
   const [identity, setIdentity] = useState<Identity | null>(null)
   const [label, setLabel] = useState('')
   const [purpose, setPurpose] = useState<string>('personal')
@@ -123,7 +126,7 @@ await load()
             <dt>Described</dt>
             <dd className="hint">
               {identity?.describedAt
-                ? `${new Date(identity.describedAt).toLocaleString()} by ${identity.describedBy ?? 'someone'}`
+                ? `${formatMoment(identity.describedAt, locale)} by ${identity.describedBy ?? 'someone'}`
                 : 'never'}
             </dd>
           </div>

@@ -1,6 +1,8 @@
 import type { Metadata } from 'next'
 import type { ReactNode } from 'react'
 
+import { localeOnServer } from '@/lib/locale-server'
+import { LocaleProvider } from '@/lib/locale'
 import { viewerOnServer } from '@/lib/viewer-server'
 import { ViewerProvider } from '@/lib/viewer'
 
@@ -24,11 +26,14 @@ export const metadata: Metadata = {
  */
 export default async function RootLayout({ children }: { children: ReactNode }) {
   const viewer = await viewerOnServer()
+  const locale = await localeOnServer(viewer)
 
   return (
-    <html lang="en">
+    <html lang={locale}>
       <body>
-        <ViewerProvider viewer={viewer}>{children}</ViewerProvider>
+        <ViewerProvider viewer={viewer}>
+          <LocaleProvider locale={locale}>{children}</LocaleProvider>
+        </ViewerProvider>
       </body>
     </html>
   )

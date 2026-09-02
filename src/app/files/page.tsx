@@ -5,7 +5,8 @@ import { useEffect, useState } from 'react'
 
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
-import { t } from '@/lib/i18n'
+import { formatMoment } from '@/lib/dates'
+import { useLocale, useT } from '@/lib/locale'
 import { useViewer } from '@/lib/viewer'
 
 type Entry = {
@@ -21,6 +22,8 @@ const ROOT = 'root'
 
 export default function Files() {
   const viewer = useViewer()
+  const t = useT()
+  const locale = useLocale()
   // The trail is how a path is shown without one being stored: names are not
   // identity here, so the UI remembers where it walked.
   const [trail, setTrail] = useState<{ objectId: string; title: string }[]>([
@@ -152,7 +155,7 @@ await load(ROOT)
             ) : (
               <span>{entry.title}</span>
             )}
-            <span className="hint">{new Date(entry.updatedAt).toLocaleDateString()}</span>
+            <span className="hint">{formatMoment(entry.updatedAt, locale)}</span>
             {entry.kind === 'file' ? (
               <button type="button" onClick={() => download(entry)}>
                 Download

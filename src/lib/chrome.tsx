@@ -4,7 +4,8 @@ import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import { type ReactNode, useEffect, useRef } from 'react'
 
-import { t } from './i18n'
+import type { MessageKey } from './i18n'
+import { useT } from './locale'
 import { useViewer } from './viewer'
 
 /**
@@ -36,12 +37,16 @@ const PATHS = {
   menu: 'M5 12h14M5 6h14M5 18h14',
 } as const
 
-const PRIMARY = [
-  { href: '/notes', label: () => t('nav.notes'), icon: PATHS.notes },
-  { href: '/tasks', label: () => t('nav.tasks'), icon: PATHS.tasks },
-  { href: '/files', label: () => t('nav.files'), icon: PATHS.files },
-  { href: '/search', label: () => t('nav.search'), icon: PATHS.search },
-  { href: '/guides', label: () => 'Guides', icon: PATHS.guides },
+/*
+ * Keys, not strings: this array is built once when the module loads, and the
+ * language is not known until a request is being answered.
+ */
+const PRIMARY: { href: string; label: MessageKey | null; fallback?: string; icon: string }[] = [
+  { href: '/notes', label: 'nav.notes', icon: PATHS.notes },
+  { href: '/tasks', label: 'nav.tasks', icon: PATHS.tasks },
+  { href: '/files', label: 'nav.files', icon: PATHS.files },
+  { href: '/search', label: 'nav.search', icon: PATHS.search },
+  { href: '/guides', label: null, fallback: 'Guides', icon: PATHS.guides },
 ]
 
 export const Chrome = ({
@@ -55,6 +60,7 @@ export const Chrome = ({
   children: ReactNode
 }) => {
   const viewer = useViewer()
+  const t = useT()
   const path = usePathname()
   const menu = useRef<HTMLDetailsElement>(null)
 
@@ -84,20 +90,23 @@ export const Chrome = ({
         </Link>
 
         <nav aria-label="Sections">
-          {PRIMARY.map((item) => (
-            <Link
-              key={item.href}
-              href={item.href}
-              className="tab"
-              // Marks the current section for a screen reader as well as for the
-              // eye, which weight and colour alone would not.
-              aria-current={path.startsWith(item.href) ? 'page' : undefined}
-              title={item.label()}
-            >
-              <Icon path={item.icon} />
-              <span>{item.label()}</span>
-            </Link>
-          ))}
+          {PRIMARY.map((item) => {
+            const label = item.label ? t(item.label) : (item.fallback ?? item.href)
+            return (
+              <Link
+                key={item.href}
+                href={item.href}
+                className="tab"
+                // Marks the current section for a screen reader as well as for
+                // the eye, which weight and colour alone would not.
+                aria-current={path.startsWith(item.href) ? 'page' : undefined}
+                title={label}
+              >
+                <Icon path={item.icon} />
+                <span>{label}</span>
+              </Link>
+            )
+          })}
         </nav>
 
         <details className="menu" ref={menu}>
@@ -111,6 +120,7 @@ export const Chrome = ({
               it, not on every screen.
             */}
             <p className="who">{viewer?.email || viewer?.memberId || 'Not signed in'}</p>
+            <Link href="/account">{t('nav.account')}</Link>
             <Link href="/account/keys">{t('nav.keys')}</Link>
             {viewer?.role === 'admin' ? (
               <>
