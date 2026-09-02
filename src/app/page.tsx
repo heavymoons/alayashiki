@@ -1,6 +1,7 @@
 'use client'
 
 import Link from 'next/link'
+import { useRouter } from 'next/navigation'
 import { useEffect, useState } from 'react'
 import {
   associateWebAuthnCredential,
@@ -32,6 +33,7 @@ type Status =
 
 export default function Home() {
   const t = useT()
+  const router = useRouter()
   const [status, setStatus] = useState<Status>({ kind: 'loading' })
   const [mode, setMode] = useState<Mode>('signIn')
   const [email, setEmail] = useState('')
@@ -195,6 +197,14 @@ export default function Home() {
         options: { authFlowType: 'USER_AUTH', preferredChallenge: 'WEB_AUTHN' },
       })
       await loadViewer()
+      /*
+       * Who is signed in, and therefore which language, is resolved in the root
+       * layout on the server. Crossing this boundary changes both answers, and
+       * client state cannot reach a layout that has already rendered — without
+       * this the page holds the anonymous viewer and the language the request's
+       * headers asked for until something forces a full load.
+       */
+      router.refresh()
     } catch (cause) {
       const name = cause instanceof Error ? cause.name : ''
       if (name === 'UserNotConfirmedException') {
@@ -245,6 +255,14 @@ export default function Home() {
       await signIn({ username: email, password })
       setPassword('')
       await loadViewer()
+      /*
+       * Who is signed in, and therefore which language, is resolved in the root
+       * layout on the server. Crossing this boundary changes both answers, and
+       * client state cannot reach a layout that has already rendered — without
+       * this the page holds the anonymous viewer and the language the request's
+       * headers asked for until something forces a full load.
+       */
+      router.refresh()
     } catch (cause) {
       const name = cause instanceof Error ? cause.name : ''
       if (name === 'UserNotConfirmedException') {
@@ -259,6 +277,9 @@ export default function Home() {
 
   const leave = async () => {
     await signOut()
+    // The same boundary in the other direction: the root layout still holds the
+    // member and the language they chose.
+    router.refresh()
     setStatus({ kind: 'anonymous' })
     setEmail('')
     setPassword('')
