@@ -102,9 +102,15 @@ It reads the endpoints and keys from whichever agent's MCP configuration is
 present — `~/.claude.json`, `~/.codex/config.toml` — so there is no second copy
 to keep in step.
 
-**An agent without hooks has only the instructions**, which is a real difference
-rather than two ways of saying the same thing. Put the block in a user-level
-`AGENTS.md` there, and expect to have to ask.
+**The hook is not a substitute for the instructions.** Measured on a fresh
+session: it put the current decisions in front of the agent, and the agent still
+worked from titles because nothing told it what to do with them. Put the block
+in a user-level `CLAUDE.md` or `AGENTS.md` as well — the hook decides what is
+worth seeing, and the block says what to do when you see it. Neither half works
+alone.
+
+**An agent without hooks has only the block**, which is a real difference rather
+than two ways of saying the same thing. Expect to have to ask there.
 
 Claude Code reads `CLAUDE.md` rather than `AGENTS.md`, so import it:
 

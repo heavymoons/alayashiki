@@ -207,9 +207,25 @@ const labelFor = async (workspace) => {
   }
 }
 
+/**
+ * One row, with the id that opens it.
+ *
+ * The id is the row's own and is printed on its own line. Leaving it out while
+ * telling the reader to open these in full left them one place to find an id:
+ * the `objectId:` tags, which are supersession backlinks pointing at what this
+ * row *replaced*. Following one reads the version that was retired — the exact
+ * opposite of the intent — so those tags are dropped here rather than shown
+ * beside a row somebody is being told to open.
+ */
 const line = (row) => {
-  const tags = (row.tags ?? []).filter((tag) => !tag.startsWith('userId:')).join(' ')
-  return `- ${row.title}${tags ? ` [${tags}]` : ''}\n  ${(row.snippet ?? '').slice(0, 200)}`
+  const tags = (row.tags ?? [])
+    .filter((tag) => !tag.startsWith('userId:') && !tag.startsWith('objectId:'))
+    .join(' ')
+  return [
+    `- ${row.title}${tags ? ` [${tags}]` : ''}`,
+    `  get_object: ${row.objectId}`,
+    `  ${(row.snippet ?? '').slice(0, 200)}`,
+  ].join('\n')
 }
 
 /**
