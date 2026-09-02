@@ -68,20 +68,43 @@ describe('mergedTaskFacet', () => {
 
 describe('findingsToSupersede', () => {
   const candidates = [
-    { status: 'current', tags: ['repo:x', 'type:plan'] },
-    { status: 'current', tags: ['repo:x', 'url:y', 'type:plan'] },
-    { status: 'superseded', tags: ['repo:x', 'url:y', 'type:plan'] },
+    { status: 'current', tags: ['repo:x', 'type:plan', 'subject:rollout'] },
+    { status: 'current', tags: ['repo:x', 'url:y', 'type:plan', 'subject:rollout'] },
+    { status: 'current', tags: ['repo:x', 'url:y', 'type:plan', 'subject:naming'] },
+    { status: 'superseded', tags: ['repo:x', 'url:y', 'type:plan', 'subject:rollout'] },
   ]
 
   it('retires only what covers every anchor', () => {
     // A finding about one anchor is not replaced by one about two.
-    const retired = findingsToSupersede(candidates, ['repo:x', 'url:y'])
-    expect(retired).toHaveLength(1)
-    expect(retired[0]?.tags).toContain('url:y')
+    const { superseded } = findingsToSupersede(candidates, ['repo:x', 'url:y'], 'rollout')
+    expect(superseded).toHaveLength(1)
+    expect(superseded[0]?.tags).toContain('url:y')
+  })
+
+  it('leaves a different subject alone under the same anchors', () => {
+    // The fault this replaced: one decision about a project retired another
+    // decision about the same project, which was about something else.
+    const { superseded } = findingsToSupersede(candidates, ['repo:x', 'url:y'], 'naming')
+    expect(superseded).toHaveLength(1)
+    expect(superseded[0]?.tags).toContain('subject:naming')
   })
 
   it('never retires something already retired', () => {
-    expect(findingsToSupersede(candidates, ['repo:x']).every((f) => f.status === 'current')).toBe(true)
+    const { superseded } = findingsToSupersede(candidates, ['repo:x'], 'rollout')
+    expect(superseded.every((f) => f.status === 'current')).toBe(true)
+  })
+
+  it('normalises the subject the same way the tag was written', () => {
+    const { superseded } = findingsToSupersede(candidates, ['repo:x', 'url:y'], '  Rollout ')
+    expect(superseded).toHaveLength(1)
+  })
+
+  it('will not guess about findings that predate subjects', () => {
+    const older = [{ status: 'current', tags: ['repo:x', 'type:plan'] }]
+    const { superseded, unclaimed } = findingsToSupersede(older, ['repo:x'], 'rollout')
+    // Retiring it would be guessing at what it was about, which is the fault.
+    expect(superseded).toHaveLength(0)
+    expect(unclaimed).toHaveLength(1)
   })
 })
 

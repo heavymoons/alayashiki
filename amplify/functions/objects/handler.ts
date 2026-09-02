@@ -53,6 +53,7 @@ import {
 import {
   attributedActor,
   attributedAgent,
+  SUBJECT_PREFIX,
   findingsToSupersede,
   mergedTaskFacet,
   validateFinding,
@@ -2526,6 +2527,7 @@ type FindingArgs = {
   title: string
   content: string
   holds: string
+  subject: string
   originRef?: string | null
   originObjectId?: string | null
   actorId?: string | null
@@ -2548,6 +2550,8 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
   const member = await requireMember(event)
   const { anchors, type, title, content, holds } = event.arguments
+  const subject = event.arguments.subject?.trim()
+  if (!subject) throw new Error('a subject is required: what this finding is about, in a word or two')
   const valid = validateFinding(type, anchors)
   if (!valid.ok) throw new Error(valid.reason)
   if (!(FINDING_HOLDS as readonly string[]).includes(holds)) {
@@ -2571,7 +2575,7 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
   } as unknown as ResolverEvent<ContextArgs>)
   // `findContext` unions its anchors, which is right for reading and wrong for
   // retiring — see `findingsToSupersede`.
-  const superseded = findingsToSupersede(previous.items, anchors)
+  const { superseded, unclaimed } = findingsToSupersede(previous.items, anchors, subject)
 
   const created = await createObject({
     ...event,
@@ -2583,6 +2587,10 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
         ...anchors,
         `type:${type}`,
         'status:current',
+        // What this is about, which is what decides whether a later finding
+        // replaces it. Anchors say where it is filed, and two records filed
+        // together are not thereby about the same thing.
+        `${SUBJECT_PREFIX}${subject}`,
         // How widely this claims to hold, kept rather than only answered with:
         // a later reader, and any workspace this is copied into, has no other
         // way to know what breadth was claimed.
@@ -2653,6 +2661,14 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
   return {
     ...created,
     supersededObjectIds: retired,
+    // Named, not just counted: a caller told "two were retired" cannot tell
+    // whether the right two were.
+    supersededTitles: superseded
+      .filter((item) => retired.includes(item.objectId))
+      .map((item) => String(item.title)),
+    // Same anchors, no subject of their own. Possibly the same thing, and not
+    // something to decide on somebody's behalf.
+    mayReplace: unclaimed.map((item) => `${item.objectId}: ${item.title}`),
     placement: placementAdvice({
       purpose: workspace.describedAt ? (workspace.purpose as string | undefined) : undefined,
       holds,

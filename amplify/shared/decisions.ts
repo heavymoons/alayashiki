@@ -67,17 +67,41 @@ export const mergedTaskFacet = (
 /**
  * Which existing findings a new one replaces.
  *
+ * Same anchors, same type and **same subject**. The first two were once the
+ * whole test, and a project with two decisions about different things had one
+ * of them retired the moment the other was written — observed twice, on a
+ * decision nobody was editing. Two records sharing a project are filed
+ * together, which is not the same as being about the same thing.
+ *
+ * A finding carrying no subject is never retired automatically. Those predate
+ * the field, and guessing at what they were about is how the fault happened in
+ * the first place; the reply names them instead, and the caller decides.
+ *
  * The lookup unions its anchors, which is right for reading and wrong here: a
  * finding about one anchor is not replaced by one about that anchor and
- * another. Only something covering every anchor is the same subject.
+ * another. Only something covering every anchor is a candidate at all.
  */
+export const SUBJECT_PREFIX = 'subject:'
+
 export const findingsToSupersede = <T extends { status: string; tags: string[] }>(
   candidates: readonly T[],
   anchors: readonly string[],
-): T[] =>
-  candidates.filter(
+  subject: string,
+): { superseded: T[]; unclaimed: T[] } => {
+  const sameAnchors = candidates.filter(
     (item) => item.status === 'current' && anchors.every((anchor) => item.tags.includes(anchor)),
   )
+  const tag = `${SUBJECT_PREFIX}${normalizeTagValue(subject)}`
+
+  return {
+    superseded: sameAnchors.filter((item) => item.tags.includes(tag)),
+    // Same anchors, no subject of their own: possibly the same thing, and not
+    // something to decide on somebody's behalf.
+    unclaimed: sameAnchors.filter(
+      (item) => !item.tags.some((existing) => existing.startsWith(SUBJECT_PREFIX)),
+    ),
+  }
+}
 
 /**
  * Whether an uploaded object may be committed.

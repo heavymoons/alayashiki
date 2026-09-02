@@ -129,12 +129,12 @@ const findContext = `query Context($anchors: [String]!, $types: [String], $limit
 }`
 
 const recordFinding = `mutation Finding($anchors: [String]!, $type: String!, $title: String!,
-  $content: String!, $holds: String!, $originRef: String, $originObjectId: String,
-  $actorId: String, $agent: String) {
+  $content: String!, $holds: String!, $subject: String!, $originRef: String,
+  $originObjectId: String, $actorId: String, $agent: String) {
   recordFinding(anchors: $anchors, type: $type, title: $title, content: $content,
-    holds: $holds, originRef: $originRef, originObjectId: $originObjectId,
+    holds: $holds, subject: $subject, originRef: $originRef, originObjectId: $originObjectId,
     actorId: $actorId, agent: $agent) {
-    objectId revisionId updatedAt supersededObjectIds
+    objectId revisionId updatedAt supersededObjectIds supersededTitles mayReplace
     placement { advice canonicalIn copyTo determined }
   }
 }`
@@ -682,8 +682,8 @@ export const tools: Tool[] = [
       'thing starts from it rather than repeating it. Call it when a phase ends — the research is ' +
       'done, the plan is settled, the decision is made, the review is written — not while still ' +
       'working; use record_progress for that. Anything previously recorded as current for the same ' +
-      'anchors and type is marked superseded automatically, and the new entry links back to it, so ' +
-      'nobody has to remember to retire the old one. ' +
+      'anchors, type and subject is marked superseded automatically, and the new entry links back ' +
+      'to it, so nobody has to remember to retire the old one. ' +
       'Keep one living document per subject and record a new version when it changes, rather than ' +
       'adding a second document beside it — every earlier version stays readable in the revision ' +
       'history, so consolidating loses nothing. Open with a paragraph that stands on its own: that ' +
@@ -723,8 +723,16 @@ export const tools: Tool[] = [
             'FIRST recorded in, not the one you copied from. Pass originObjectId with it.',
         },
         originObjectId: { type: 'string', description: 'Its objectId in that workspace.' },
+        subject: {
+          type: 'string',
+          description:
+            'What this is about, in a word or two — the same words as last time when it is the ' +
+            'same subject, because that is what retires the previous version. Anchors say where a ' +
+            'record is filed; two decisions about one project are not one subject, and treating ' +
+            'them as one retires the wrong document.',
+        },
       },
-      required: ['anchors', 'type', 'title', 'content', 'holds'],
+      required: ['anchors', 'type', 'title', 'content', 'holds', 'subject'],
     },
     readOnly: false,
     handler: async (args, ctx) => callAppSync(recordFinding, { ...args, ...ctx }),

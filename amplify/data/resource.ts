@@ -730,6 +730,13 @@ const schema = a
       revisionId: a.string().required(),
       updatedAt: a.string().required(),
       supersededObjectIds: a.string().array(),
+      /** What was retired, by name. A count cannot be checked. */
+      supersededTitles: a.string().array(),
+      /**
+       * Findings under the same anchors that carry no subject, so nothing could
+       * tell whether they were about this. Yours to retire or leave.
+       */
+      mayReplace: a.string().array(),
       placement: a.ref('PlacementAdvice'),
     }),
 
@@ -1200,6 +1207,12 @@ const schema = a
          * Required, because a judgement nobody is asked for is one nobody makes.
          */
         holds: a.string().required(),
+        /**
+         * What this is about, in a word or two — and what decides whether a
+         * later finding replaces it. Anchors say where a record is filed, and
+         * two records filed together are not thereby about the same thing.
+         */
+        subject: a.string().required(),
         /** Where this was *first* recorded, when writing a copy of it. */
         originRef: a.string(),
         originObjectId: a.string(),
