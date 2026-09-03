@@ -357,19 +357,65 @@ const rebuildTagStat = async (
   )
 }
 
+/**
+ * Whether a vocabulary row carrying no mark is really nobody's.
+ *
+ * A mark means the marking pass saw a live tag row for it. Missing a mark is
+ * meant to say nothing carries this any more — but it is also true of every row
+ * a writer creates *after* the marking pass has walked past that range, and
+ * those rows are alive. Deleting one takes a tag out of every listing while its
+ * `ObjectTag` rows sit there untouched, and nothing repairs it later: once the
+ * flag is up the backfill does nothing at all.
+ *
+ * Two independent reasons to keep a row, either of which is enough on its own.
+ * Something still carries it, which the index answers. Or it has been touched
+ * since the marking pass began — which is the case where the index has not
+ * caught up and its silence is worth nothing. The generation is the moment that
+ * pass started, so the comparison is exactly "did this arrive behind the
+ * marker's back".
+ *
+ * The bias is deliberate and one-directional. Sparing a row that should have
+ * gone leaves a stale entry until a later rebuild; deleting one that should
+ * have stayed loses a name nobody can find again.
+ */
+const removable = (touchedAt: unknown, carriers: number, generation: string): boolean => {
+  if (carriers > 0) return false
+  return !(typeof touchedAt === 'string' && touchedAt >= generation)
+}
+
 type Visit = (item: Record<string, unknown>, state: PhaseState) => Promise<number>
+
+/** The scanned table's own key, taken from a row so the scan can resume after it. */
+type KeyOf = (item: Record<string, unknown>) => Record<string, unknown>
 
 /**
  * One pass over one table, remembering where it stopped.
  *
- * The cursor is saved after every page rather than only when the budget runs
- * out. A page's worth of rework after an unplanned death is cheap and every
- * write is idempotent, but there is no reason to pay for more than that.
+ * The budget is checked between rows and the place saved is the row just
+ * finished, not the page it came from. `ExclusiveStartKey` accepts any item's
+ * key rather than only a page boundary, which is what makes that possible — and
+ * it is the difference between a run that advances and one that does not. Rows
+ * here cost wildly different amounts: marking an object's topic pairs is up to
+ * 780 writes, so a page of two hundred of them is work no invocation can
+ * finish, and a page-granular place meant every run redid the same page and got
+ * no further.
+ *
+ * What that leaves is a bound on one row rather than on a page, and each pass
+ * has one. A marking row is capped by `MAX_TAGS_PER_OBJECT`, which the write
+ * transactions already enforce: forty tags make 780 pairs, a few seconds of
+ * sequential writes against a budget of minutes. A recounting row pages an
+ * index once per megabyte of tag rows, not once per row. So every row finishes,
+ * and every invocation therefore advances by at least one.
+ *
+ * A page boundary still saves, for the ordinary case where the budget is
+ * nowhere near spent: an unplanned death then costs the page in flight rather
+ * than the pass.
  */
 const scanPhase = async (
   phase: Phase,
   tableVariable: string,
   visit: Visit,
+  keyOf: KeyOf,
   deadline: number,
 ): Promise<{ finished: boolean; written: number }> => {
   const state = await readPhase(phase)
@@ -386,23 +432,34 @@ const scanPhase = async (
         Limit: SCAN_PAGE,
       }),
     )
-    for (const item of page.Items ?? []) written += await visit(item, state)
+
+    for (const item of page.Items ?? []) {
+      written += await visit(item, state)
+      // Checked after the row rather than before it, so a run always moves.
+      // Stopping before doing anything is how a budget too small for one row
+      // would spin forever.
+      if (Date.now() >= deadline) {
+        await savePhase(phase, state.generation, keyOf(item))
+        return { finished: false, written }
+      }
+    }
 
     cursor = page.LastEvaluatedKey
-    if (cursor) {
-      await savePhase(phase, state.generation, cursor)
-      if (Date.now() >= deadline) return { finished: false, written }
-    }
+    if (cursor) await savePhase(phase, state.generation, cursor)
   } while (cursor)
 
   await finishPhase(phase, state.generation)
   return { finished: true, written }
 }
 
-/** What a pass does with one row, by name. */
-const visitors: Record<Phase, { table: string; visit: Visit }> = {
+/** What a pass does with one row, and how to say where that row was. */
+const visitors: Record<Phase, { table: string; visit: Visit; keyOf: KeyOf }> = {
   revisions: {
     table: 'REVISION_TABLE',
+    keyOf: (item) => ({
+      workspaceObjectId: String(item.workspaceObjectId),
+      revisionId: String(item.revisionId),
+    }),
     visit: async (item) => {
       let written = 0
       for (const key of keysOfRevision(item)) {
@@ -420,6 +477,7 @@ const visitors: Record<Phase, { table: string; visit: Visit }> = {
 
   artifacts: {
     table: 'ARTIFACT_TABLE',
+    keyOf: (item) => ({ artifactId: String(item.artifactId) }),
     visit: async (item) => {
       let written = 0
       for (const key of keysOfArtifact(item)) {
@@ -437,6 +495,10 @@ const visitors: Record<Phase, { table: string; visit: Visit }> = {
 
   'tags-seen': {
     table: 'OBJECT_TAG_TABLE',
+    keyOf: (item) => ({
+      workspaceObjectId: String(item.workspaceObjectId),
+      tag: String(item.tag),
+    }),
     // A `SET`, so a row visited twice is marked once. It creates the stat row
     // when there is none, which is itself a repair: a tag in use with no row at
     // all is invisible to every listing that reads the vocabulary.
@@ -455,9 +517,14 @@ const visitors: Record<Phase, { table: string; visit: Visit }> = {
 
   tags: {
     table: 'TAG_STAT_TABLE',
+    keyOf: (item) => ({ workspaceId: String(item.workspaceId), tag: String(item.tag) }),
     visit: async (item, state) => {
       const tag = String(item.tag)
       if (String(item.seenBy ?? '') !== state.generation) {
+        if (!removable(item.lastUsedAt, (await objectsCarrying(tag)).size, state.generation)) {
+          console.log(JSON.stringify({ event: 'backfill.tag_spared', tag }))
+          return 0
+        }
         // Nothing carries this tag. A row that fell to zero and one whose object
         // was deleted are the same thing seen from here, and both are the rows
         // the best-effort updates were never able to remove.
@@ -476,6 +543,7 @@ const visitors: Record<Phase, { table: string; visit: Visit }> = {
 
   'pairs-seen': {
     table: 'OBJECT_TABLE',
+    keyOf: (item) => ({ workspaceId: String(item.workspaceId), objectId: String(item.objectId) }),
     visit: async (item, state) => {
       if (item.deletedAt) return 0
       const objectId = String(item.objectId)
@@ -507,9 +575,26 @@ const visitors: Record<Phase, { table: string; visit: Visit }> = {
 
   pairs: {
     table: 'TAG_PAIR_TABLE',
+    keyOf: (item) => ({ workspaceId: String(item.workspaceId), pair: String(item.pair) }),
     visit: async (item, state) => {
       const pair = String(item.pair)
-      if (String(item.seenBy ?? '') !== state.generation) {
+      const marked = String(item.seenBy ?? '') === state.generation
+
+      // A pair counts the objects carrying both, so it is the size of an
+      // intersection and not a tally anybody kept. It is worked out before the
+      // unmarked branch too, because whether anything still carries both is half
+      // of what decides that a row may go.
+      const [first, second] = pair.split('|')
+      const left = await objectsCarrying(first ?? '')
+      const right = await objectsCarrying(second ?? '')
+      const together = [...left.keys()].filter((objectId) => right.has(objectId))
+      const stamps = together.map((objectId) => left.get(objectId) ?? '').filter(Boolean).sort()
+
+      if (!marked) {
+        if (!removable(item.lastSeenAt, together.length, state.generation)) {
+          console.log(JSON.stringify({ event: 'backfill.pair_spared', pair }))
+          return 0
+        }
         await db.send(
           new DeleteCommand({
             TableName: table('TAG_PAIR_TABLE'),
@@ -518,14 +603,6 @@ const visitors: Record<Phase, { table: string; visit: Visit }> = {
         )
         return 1
       }
-
-      // A pair counts the objects carrying both, so it is the size of an
-      // intersection and not a tally anybody kept.
-      const [first, second] = pair.split('|')
-      const left = await objectsCarrying(first ?? '')
-      const right = await objectsCarrying(second ?? '')
-      const together = [...left.keys()].filter((objectId) => right.has(objectId))
-      const stamps = together.map((objectId) => left.get(objectId) ?? '').filter(Boolean).sort()
 
       if (together.length === 0) {
         // Marked as in use and yet nothing carries both. The marks came from
@@ -557,6 +634,10 @@ const visitors: Record<Phase, { table: string; visit: Visit }> = {
 
   'verify-revisions': {
     table: 'REVISION_TABLE',
+    keyOf: (item) => ({
+      workspaceObjectId: String(item.workspaceObjectId),
+      revisionId: String(item.revisionId),
+    }),
     visit: async (item) => {
       let missing = 0
       for (const key of keysOfRevision(item)) {
@@ -574,6 +655,7 @@ const visitors: Record<Phase, { table: string; visit: Visit }> = {
 
   'verify-artifacts': {
     table: 'ARTIFACT_TABLE',
+    keyOf: (item) => ({ artifactId: String(item.artifactId) }),
     visit: async (item) => {
       let missing = 0
       for (const key of keysOfArtifact(item)) {
@@ -602,9 +684,14 @@ const visitors: Record<Phase, { table: string; visit: Visit }> = {
  * written: something the writing passes should have covered was not, and the
  * fix is to delete the `BackfillState` rows and run the whole thing again
  * rather than to keep going.
+ *
+ * The deadline is a parameter and the function is exported, so a test can hand
+ * it one that has already passed. Running out of budget is the ordinary case on
+ * a workspace with any history, and the property that matters — every
+ * invocation advances, however little time it has — cannot be seen at a size a
+ * test could otherwise build.
  */
-export const handler = async () => {
-  const deadline = Date.now() + BUDGET_MS
+export const runBackfill = async (deadline: number) => {
   const done = await readPhase(BACKFILL_COMPLETE_PHASE)
   if (done.finished) {
     console.log(JSON.stringify({ event: 'backfill.already_complete' }))
@@ -629,7 +716,13 @@ export const handler = async () => {
       }
     }
 
-    const result = await scanPhase(phase, visitors[phase].table, visitors[phase].visit, deadline)
+    const result = await scanPhase(
+      phase,
+      visitors[phase].table,
+      visitors[phase].visit,
+      visitors[phase].keyOf,
+      deadline,
+    )
     written[phase] = result.written
     if (!result.finished) {
       stoppedAt = phase
@@ -654,3 +747,5 @@ export const handler = async () => {
   )
   return { complete: false, phase: stoppedAt, written, missing, remaining }
 }
+
+export const handler = async () => runBackfill(Date.now() + BUDGET_MS)
