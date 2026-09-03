@@ -13,7 +13,7 @@ import {
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb'
 
-import { WORKSPACE_ID } from '../../shared/constants'
+import { BACKFILL_COMPLETE_PHASE, WORKSPACE_ID } from '../../shared/constants'
 import { blobStatePk } from '../../shared/keys'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
@@ -92,6 +92,57 @@ const clearSweepCursor = async (): Promise<void> => {
 }
 
 /**
+ * When the backfill finished, if it has.
+ *
+ * Until it does, a version with no `Artifact` row is indistinguishable from one
+ * whose relation has simply not been written yet, and the only safe reading of
+ * that is to leave it alone. The flag is what turns "I cannot tell" into "there
+ * is nothing that names this", and it is read fresh on every run rather than
+ * cached: a sweeper that had been running for a week would otherwise still be
+ * acting on what was true when it started.
+ *
+ * The moment is returned rather than a yes, because the flag is not usable the
+ * instant it goes up. The backfill verifies against the base table and writes
+ * the flag as soon as that agrees — while the rows it wrote seconds earlier may
+ * not yet be in the index the sweep asks. Its caller waits out the same grace
+ * period it applies to everything else.
+ */
+const backfillFinishedAt = async (): Promise<string | undefined> => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: table('BACKFILL_STATE_TABLE'),
+      Key: { phase: BACKFILL_COMPLETE_PHASE },
+      ConsistentRead: true,
+    }),
+  )
+  return Item?.finishedAt ? String(Item.finishedAt) : undefined
+}
+
+/**
+ * Whether any object claims this key, asked by the key alone.
+ *
+ * `byKey` is an index and its silence proves nothing by itself, which is why
+ * the caller has already established three other things before asking: the
+ * backfill has given every older key a row, the backfill has been finished for
+ * longer than the grace period, and this version is more than a day old. A day
+ * is not a race with an index that lags by milliseconds — it is several orders
+ * of magnitude clear of one — and the pairing is what makes an eventually
+ * consistent read usable for a decision that deletes.
+ */
+const namedByAnyObject = async (s3Key: string): Promise<boolean> => {
+  const { Items } = await db.send(
+    new QueryCommand({
+      TableName: table('OBJECT_BLOB_TABLE'),
+      IndexName: 'byKey',
+      KeyConditionExpression: 's3Key = :key',
+      ExpressionAttributeValues: { ':key': s3Key },
+      Limit: 1,
+    }),
+  )
+  return (Items?.length ?? 0) > 0
+}
+
+/**
  * Reconciles `committed/` against the `Artifact` rows.
  *
  * The check runs from the artifact row, not from the revisions. Committing an
@@ -119,12 +170,21 @@ export const collectUnnamedCommitted = async (
   bucket: string,
   cutoff: string,
   deadline: number,
-): Promise<{ examined: number; deleted: number; resumed: boolean; suspended: boolean }> => {
+  /** The backfill has finished *and* has been finished long enough to be trusted. */
+  backfillSettled: boolean,
+): Promise<{
+  examined: number
+  deleted: number
+  ownerless: number
+  resumed: boolean
+  suspended: boolean
+}> => {
   const start = await readSweepCursor()
   let keyMarker = start.keyMarker
   let versionMarker = start.versionIdMarker
   let examined = 0
   let deleted = 0
+  let ownerless = 0
   let suspended = false
 
   do {
@@ -162,7 +222,51 @@ export const collectUnnamedCommitted = async (
       // Not named by the row, but perhaps mid-commit. Only past expiry plus the
       // grace period can no pending row become committed.
       const expiresAt = Item?.expiresAt ? String(Item.expiresAt) : undefined
-      if (!expiresAt || expiresAt > cutoff) continue
+      if (!expiresAt) {
+        /*
+         * No artifact row at all — which for a long time meant "leave it", since
+         * the row could be missing because nothing had ever written one. That is
+         * the state a `putFile` left behind whenever it put its bytes and then
+         * died before its transaction, and nothing in this system could see it:
+         * not the purge, which works from an object, and not this sweep.
+         *
+         * Once the backfill has given every older key a row, the reading
+         * changes. A version this old with no artifact row and nothing in
+         * `ObjectBlob` naming its key is owned by nobody, and there is no longer
+         * a story in which it becomes owned.
+         *
+         * Three conditions, and all three are load-bearing. Without the flag
+         * the absence means nothing, and the flag counts only once it has stood
+         * for the grace period — a backfill that verified against the base
+         * table a second ago has rows the index has not seen, and the keys it
+         * just wrote are precisely the ones nothing else names. Without the
+         * version's own age an index that lags could answer for a key written a
+         * moment ago. Without the lookup this would delete the bytes of every
+         * revision whose artifact row was expired away.
+         */
+        const born = version.LastModified?.toISOString()
+        if (!backfillSettled || !born || born > cutoff) continue
+        if (await namedByAnyObject(version.Key)) continue
+
+        await s3.send(
+          new DeleteObjectCommand({
+            Bucket: bucket,
+            Key: version.Key,
+            VersionId: version.VersionId,
+          }),
+        )
+        deleted += 1
+        ownerless += 1
+        console.log(
+          JSON.stringify({
+            event: 'reconcile.ownerless_deleted',
+            key: version.Key,
+            versionId: version.VersionId,
+          }),
+        )
+        continue
+      }
+      if (expiresAt > cutoff) continue
 
       const { Item: confirm } = await db.send(
         new GetCommand({
@@ -200,7 +304,7 @@ export const collectUnnamedCommitted = async (
   // next run has to be able to tell them apart.
   else if (start.keyMarker) await clearSweepCursor()
 
-  return { examined, deleted, resumed: Boolean(start.keyMarker), suspended }
+  return { examined, deleted, ownerless, resumed: Boolean(start.keyMarker), suspended }
 }
 
 /** Everything a key has ever been, versions and delete markers alike. */
@@ -397,9 +501,11 @@ const collectLapsedReservations = async (
  *
  * Two passes, because there are two ways for a version to end up unnamed. A
  * reservation left behind is the writer's own record that it meant to write
- * something and did not, and settling it deletes the key it named. The older
- * pass over `committed/` catches what predates reservations entirely, and stays
- * until the backfill has given every one of those a row.
+ * something and did not, and settling it deletes the key it named. The pass over
+ * `committed/` catches what predates reservations entirely — and once the
+ * backfill has given every one of those a row, it also catches the versions that
+ * no object can reach at all, which no purge could ever have collected because a
+ * purge starts from an object and these have none.
  */
 export const handler = async () => {
   const bucket = table('ARTIFACT_BUCKET')
@@ -413,13 +519,24 @@ export const handler = async () => {
   // failed `putFile` or `storeBody` left behind. Bounded work goes first;
   // unbounded work gets what is left.
   const reservations = await collectLapsedReservations(bucket, cutoff)
-  const committed = await collectUnnamedCommitted(bucket, cutoff, Date.now() + LEGACY_BUDGET_MS)
+  // The same cutoff the versions are judged by. The rows the backfill wrote have
+  // to have had as long to reach the index as the bytes have had to sit there.
+  const finishedAt = await backfillFinishedAt()
+  const backfillSettled = finishedAt !== undefined && finishedAt <= cutoff
+  const committed = await collectUnnamedCommitted(
+    bucket,
+    cutoff,
+    Date.now() + LEGACY_BUDGET_MS,
+    backfillSettled,
+  )
 
   console.log(
     JSON.stringify({
       event: 'reconcile.finished',
       examined: committed.examined,
       deleted: committed.deleted,
+      ownerless: committed.ownerless,
+      backfillSettled,
       resumed: committed.resumed,
       suspended: committed.suspended,
       reservationsSettled: reservations.settled,
@@ -429,6 +546,8 @@ export const handler = async () => {
   return {
     examined: committed.examined,
     deleted: committed.deleted,
+    ownerless: committed.ownerless,
+    backfillSettled,
     resumed: committed.resumed,
     suspended: committed.suspended,
     reservationsSettled: reservations.settled,

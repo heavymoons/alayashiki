@@ -169,6 +169,15 @@ export const BLOB_STATES = ['reserved', 'reaping', 'live'] as const
 export type BlobState = (typeof BLOB_STATES)[number]
 
 /**
+ * The phase row that says the backfill finished.
+ *
+ * It is read by anything that may only delete once every key laid down before
+ * `ObjectBlob` existed has a row naming it. Two places name this string, and
+ * they have to be the same string, which is why it is not written twice.
+ */
+export const BACKFILL_COMPLETE_PHASE = 'complete'
+
+/**
  * How many lines one `capture` may carry.
  *
  * The bound is the transaction, not taste: a captured task costs a revision, an

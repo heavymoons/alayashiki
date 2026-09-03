@@ -214,6 +214,51 @@ Two rules are worth keeping in mind while editing
 - **Every index owns its own key fields.** A sparse index drops an item only when *that index's* keys
   are absent, so two indexes cannot share one key field and behave.
 
+## Rolling out the blob relations
+
+`ObjectBlob` holds one row per stretch of S3 bytes an object has ever named, and everything that
+deletes reads it. It arrived after bytes had already been written, so the rows have to catch up
+before anything is allowed to act on their absence. The order below is not a suggestion — each step
+is what makes the next one safe.
+
+1. **Deploy the writers that reserve before they write.** Every path that puts bytes —
+   `initiateUpload`, `completeUpload`, `putFile`, `storeBody` — writes a row naming the key first,
+   so from here on nothing new goes unnamed.
+2. **Wait, and this is the step nobody wants to take.** Two clocks have to run out: the longest a
+   Lambda started under the old code can still be running, and the reservation window the last old
+   `initiateUpload` handed out (`RESERVATION_MS`, an hour) plus the life of the presigned PUT it
+   returned. **Skipping it is what makes the backfill worthless.** The scan finishes, the flag goes
+   up, and an old writer still running at that moment puts bytes nothing names — behind a flag that
+   now says everything is named. The gap does not close by itself, because nothing afterwards ever
+   looks again.
+3. **Run the backfill by hand.** `backfill-blobs` carries no schedule, for exactly this reason: it
+   has to happen at a point somebody can name. It walks the revisions and the artifacts and writes
+   the missing rows, rebuilds `TagStat` and `TagPair` from the tag rows that are actually there, and
+   then re-scans. Only a re-scan finding nothing unnamed writes the `complete` flag. It keeps its
+   place, so invoke it again until it answers `complete: true`:
+
+   ```sh
+   aws lambda invoke --function-name <the function Amplify deployed for backfill-blobs> /dev/stdout
+   ```
+
+   If it ever answers with `missing` above zero, the flag will never go up: something the writing
+   passes should have covered was not. Delete the `BackfillState` rows and run it from the start
+   rather than pressing on.
+4. **The sweep for ownerless versions opens itself, a day later.** `reconcile-artifacts` reads the
+   flag on every run, and acts on it only once the flag has stood for the same grace period it
+   applies to bytes. The backfill verifies against the base table and raises the flag the moment
+   that agrees, while the rows it wrote seconds earlier may not be in the index the sweep asks —
+   and those rows name exactly the keys nothing else does. With the flag settled, a `committed/`
+   version more than a day old with no `Artifact` row and nothing in `ObjectBlob` naming its key is
+   deleted. Those are the bytes a `putFile` left behind when it wrote them and then died before its
+   transaction, and no purge could ever have collected them: a purge starts from an object, and
+   these belong to none.
+5. **Then purge, which does not exist yet.** It will read the same flag.
+
+Steps 3, 4 and 5 are gated on the flag rather than on a deploy, so shipping the sweep before running
+the backfill changes nothing until the backfill says so. The wait in step 2 is the only part that
+cannot be enforced by code, which is why it is written down here.
+
 ## Where the design lives
 
 The [Wiki](https://github.com/heavymoons/alayashiki/wiki) is authoritative, and
