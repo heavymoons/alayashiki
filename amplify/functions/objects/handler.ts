@@ -2110,6 +2110,10 @@ const listRevisions = async (event: ResolverEvent<HistoryArgs>) => {
         createdByAgent: item.createdByAgent ? String(item.createdByAgent) : undefined,
         contentBytes: Number(item.contentBytes ?? 0),
         artifactId: item.artifactId ? String(item.artifactId) : undefined,
+        artifactSize: item.artifactSize !== undefined ? Number(item.artifactSize) : undefined,
+        // Absent means the bytes do not expire, which is a different thing from
+        // an expiry that has passed. A reader has to be able to tell them apart.
+        artifactExpiresAt: item.artifactExpiresAt ? String(item.artifactExpiresAt) : undefined,
       }))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
   }

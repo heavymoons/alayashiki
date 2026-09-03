@@ -820,6 +820,16 @@ const schema = a
       createdByAgent: a.string(),
       contentBytes: a.integer(),
       artifactId: a.string(),
+      /** What the uploaded body of this revision weighs. Absent where there is none. */
+      artifactSize: a.integer(),
+      /**
+       * When this revision's bytes stop being readable, or absent if they do not.
+       *
+       * Carried in the listing because a history is read as a list: without it
+       * a screen showing twenty versions would have to ask about each one to
+       * find out which are still there, and asking is a signed URL apiece.
+       */
+      artifactExpiresAt: a.string(),
     }),
 
     RevisionList: a.customType({
