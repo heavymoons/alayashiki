@@ -74,6 +74,12 @@ export const DEFINITIONS: Definition[] = [
   },
   { model: 'Artifact', pk: 'artifactId' },
   {
+    model: 'ObjectBlob',
+    pk: 'workspaceObjectId',
+    sk: 's3Key',
+    indexes: [{ name: 'byStateReserved', pk: 'blobStatePk', sk: 'reservedUntil' }],
+  },
+  {
     model: 'ApiKey',
     pk: 'tokenHash',
     indexes: [
@@ -82,6 +88,7 @@ export const DEFINITIONS: Definition[] = [
     ],
   },
   { model: 'MembershipEvent', pk: 'workspaceId', sk: 'eventSk' },
+  { model: 'SweepCursor', pk: 'sweep' },
 ]
 
 const attributes = (definition: Definition): CreateTableCommandInput['AttributeDefinitions'] => {
@@ -146,6 +153,8 @@ export const tableEnvironment = (suffix: string): Record<string, string> => ({
   TAG_PAIR_TABLE: tableName('TagPair', suffix),
   TAG_STAT_TABLE: tableName('TagStat', suffix),
   ARTIFACT_TABLE: tableName('Artifact', suffix),
+  OBJECT_BLOB_TABLE: tableName('ObjectBlob', suffix),
   API_KEY_TABLE: tableName('ApiKey', suffix),
   MEMBERSHIP_EVENT_TABLE: tableName('MembershipEvent', suffix),
+  SWEEP_CURSOR_TABLE: tableName('SweepCursor', suffix),
 })

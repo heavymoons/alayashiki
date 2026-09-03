@@ -11,11 +11,26 @@
  * one of them would be silently skipped.
  */
 import { DUE_AT_SENTINEL } from './constants'
-import type { ObjectKind, TaskStatus } from './constants'
+import type { BlobState, ObjectKind, TaskStatus } from './constants'
 
-/** `ObjectRevision` is keyed by workspace and object together: history is workspace-scoped. */
+/**
+ * `ObjectRevision` and `ObjectBlob` are keyed by workspace and object together:
+ * history is workspace-scoped, and so is what history's bytes are called.
+ */
 export const workspaceObjectId = (workspaceId: string, objectId: string): string =>
   `${workspaceId}#${objectId}`
+
+/**
+ * `byStateReserved` — the reservations collection has still to settle.
+ *
+ * Sparse, and that is the point: the key is stripped when a row goes `live`, so
+ * the index holds exactly the rows nobody has finished with. A `reaping` row
+ * keeps its key, because a collection that died halfway has to be found again —
+ * a claim with its bytes still in the bucket is the one state that must not be
+ * forgotten.
+ */
+export const blobStatePk = (workspaceId: string, state: BlobState): string =>
+  `WS#${workspaceId}#BLOB#${state}`
 
 /** `byWorkspaceUpdated` — the change feed. Tombstones stay in it deliberately. */
 export const wsUpdatedPk = (workspaceId: string): string => `WS#${workspaceId}`

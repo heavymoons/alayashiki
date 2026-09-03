@@ -1,0 +1,296 @@
+import { DeleteObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
+import { DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand } from '@aws-sdk/lib-dynamodb'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+
+import { WORKSPACE_ID } from '../../shared/constants'
+import { blobStatePk, workspaceObjectId } from '../../shared/keys'
+import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
+import { startFakeS3 } from '../../testing/s3'
+import type { FakeS3 } from '../../testing/s3'
+import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
+
+/**
+ * Settling reservations nothing went live with.
+ *
+ * The sweeper's whole value is in what it declines to touch, so that is what
+ * these check: a live row is not in its work list at all, a reservation still
+ * inside its window is left alone, and a key that merely starts with another
+ * key's name is a different key.
+ */
+const suffix = `rec${Date.now()}`
+const bucket = 'alayashiki-reconcile-test'
+const available = await localAvailable()
+const client = localClient()
+const db = DynamoDBDocumentClient.from(client)
+const env = tableEnvironment(suffix)
+
+type Handler = () => Promise<Record<string, unknown>>
+type LegacyPass = (
+  bucket: string,
+  cutoff: string,
+  deadline: number,
+) => Promise<{ examined: number; deleted: number; resumed: boolean; suspended: boolean }>
+
+let handler: Handler
+let collectUnnamedCommitted: LegacyPass
+let fake: FakeS3
+let s3: S3Client
+
+const longAgo = '2020-01-01T00:00:00.000Z'
+const wellAhead = '2999-01-01T00:00:00.000Z'
+
+const reserve = async (args: {
+  objectId: string
+  s3Key: string
+  state: 'reserved' | 'reaping' | 'live'
+  reservedUntil?: string
+}) =>
+  db.send(
+    new PutCommand({
+      TableName: tableName('ObjectBlob', suffix),
+      Item: {
+        workspaceObjectId: workspaceObjectId(WORKSPACE_ID, args.objectId),
+        s3Key: args.s3Key,
+        workspaceId: WORKSPACE_ID,
+        objectId: args.objectId,
+        state: args.state,
+        createdAt: longAgo,
+        // A live row carries neither, which is what keeps it out of the index
+        // the sweeper drives on.
+        ...(args.state === 'live'
+          ? {}
+          : {
+              reservedUntil: args.reservedUntil ?? longAgo,
+              blobStatePk: blobStatePk(WORKSPACE_ID, args.state),
+            }),
+      },
+    }),
+  )
+
+const rowExists = async (objectId: string, s3Key: string): Promise<boolean> => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: tableName('ObjectBlob', suffix),
+      Key: { workspaceObjectId: workspaceObjectId(WORKSPACE_ID, objectId), s3Key },
+      ConsistentRead: true,
+    }),
+  )
+  return Boolean(Item)
+}
+
+const write = (key: string) =>
+  s3.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: Buffer.from(key) }))
+
+beforeAll(async () => {
+  if (!available) return
+  await createTables(client, suffix)
+  fake = await startFakeS3(bucket)
+  useLocalEnvironment({ ...env, ARTIFACT_BUCKET: bucket })
+  process.env.AWS_ENDPOINT_URL_S3 = fake.endpoint
+  ;({ handler, collectUnnamedCommitted } = (await import('./handler')) as never)
+  s3 = new S3Client({})
+}, 60_000)
+
+afterAll(async () => {
+  if (!available) return
+  await dropTables(client, suffix)
+  await fake.close()
+})
+
+describe.skipIf(!available)('settling lapsed reservations', () => {
+  it('takes every version and delete marker of a key nothing went live with', async () => {
+    const key = 'content/obj-lapsed/rev-1'
+    await write(key)
+    await write(key)
+    // A delete marker hides the versions under it; leaving one behind leaves
+    // them, which is why they are collected together.
+    await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }))
+    await reserve({ objectId: 'obj-lapsed', s3Key: key, state: 'reserved' })
+
+    await handler()
+
+    expect(fake.versions(key)).toEqual([])
+    // The row goes last, and only after its bytes: deleted first, those bytes
+    // would have nothing left to find them by.
+    expect(await rowExists('obj-lapsed', key)).toBe(false)
+  })
+
+  it('finishes what a run that died halfway had already claimed', async () => {
+    const key = 'content/obj-reaping/rev-1'
+    await write(key)
+    await reserve({ objectId: 'obj-reaping', s3Key: key, state: 'reaping' })
+
+    await handler()
+
+    expect(fake.versions(key)).toEqual([])
+    expect(await rowExists('obj-reaping', key)).toBe(false)
+  })
+
+  it('leaves a reservation whose window is still open', async () => {
+    const key = 'content/obj-open/rev-1'
+    await write(key)
+    await reserve({ objectId: 'obj-open', s3Key: key, state: 'reserved', reservedUntil: wellAhead })
+
+    await handler()
+
+    // An upload in flight looks exactly like an abandoned one; the deadline is
+    // the only thing that tells them apart.
+    expect(fake.versions(key)).toHaveLength(1)
+    expect(await rowExists('obj-open', key)).toBe(true)
+  })
+
+  it('never reads a live row, let alone deletes what it names', async () => {
+    const key = 'content/obj-live/rev-1'
+    await write(key)
+    await reserve({ objectId: 'obj-live', s3Key: key, state: 'live' })
+
+    await handler()
+
+    expect(fake.versions(key)).toHaveLength(1)
+    expect(await rowExists('obj-live', key)).toBe(true)
+  })
+
+  it('does not mistake a longer key for the one it is settling', async () => {
+    // `ListObjectVersions` takes a prefix, and a prefix is not a key.
+    await write('committed/ab')
+    await write('committed/abc')
+    await reserve({ objectId: 'obj-prefix', s3Key: 'committed/ab', state: 'reserved' })
+    await reserve({ objectId: 'obj-prefix', s3Key: 'committed/abc', state: 'live' })
+
+    await handler()
+
+    expect(fake.versions('committed/ab')).toEqual([])
+    expect(fake.versions('committed/abc')).toHaveLength(1)
+  })
+})
+
+describe.skipIf(!available)('two work queues, one invocation', () => {
+  it('settles reservations before walking the prefix that has no end', async () => {
+    const key = 'content/obj-starved/rev-1'
+    await write(key)
+    await reserve({ objectId: 'obj-starved', s3Key: key, state: 'reserved' })
+    // Something for the unbounded pass to walk, so it really does run.
+    await write('committed/starved-decoy')
+
+    const from = fake.events.length
+    await handler()
+    const events = fake.events.slice(from)
+
+    const settled = events.findIndex(
+      (event) => event.operation === 'delete' && event.key === key,
+    )
+    const legacy = events.findIndex(
+      (event) => event.operation === 'list' && event.prefix === 'committed/',
+    )
+
+    // The pass over `committed/` reads every version there and asks DynamoDB
+    // about each. Running it first meant that once the bucket held more than an
+    // invocation's worth, the reservations below it were never reached again —
+    // and they are the only route to bytes a failed `putFile` or `storeBody`
+    // left behind. Bounded work first is the fix, and this is what says so.
+    expect(settled).toBeGreaterThanOrEqual(0)
+    expect(legacy).toBeGreaterThan(settled)
+    expect(await rowExists('obj-starved', key)).toBe(false)
+  })
+
+  it('finishes when another invocation settled the same claim first', async () => {
+    const key = 'content/obj-raced/rev-1'
+    const other = 'content/obj-after/rev-1'
+    await write(key)
+    await write(other)
+    await reserve({ objectId: 'obj-raced', s3Key: key, state: 'reaping' })
+    await reserve({ objectId: 'obj-after', s3Key: other, state: 'reserved' })
+
+    // What a stale index entry looks like from inside: the row is read from
+    // `byStateReserved`, and by the time this run reaches its conditional delete
+    // somebody else has settled and removed it. The hook removes the row at
+    // exactly that point, which is otherwise only reachable by two invocations
+    // overlapping.
+    fake.onRequest = async (event) => {
+      if (event.operation === 'list' && event.prefix === key) {
+        await db.send(
+          new DeleteCommand({
+            TableName: tableName('ObjectBlob', suffix),
+            Key: { workspaceObjectId: workspaceObjectId(WORKSPACE_ID, 'obj-raced'), s3Key: key },
+          }),
+        )
+      }
+    }
+
+    const result = await handler()
+    fake.onRequest = undefined
+
+    // The exception is what mattered: letting it out would end the invocation
+    // and take every row after this one with it, which is the opposite of what
+    // a sweeper is for.
+    expect(fake.versions(key)).toEqual([])
+    expect(await rowExists('obj-after', other)).toBe(false)
+    expect(Number(result.reservationsSettled)).toBe(1)
+  })
+})
+
+describe.skipIf(!available)('walking a prefix too long for one invocation', () => {
+  const keys = ['committed/sweep-1', 'committed/sweep-2', 'committed/sweep-3']
+
+  beforeAll(async () => {
+    if (!available) return
+    // Nothing from the tests above, so what this walks is exactly these three.
+    fake.reset()
+    // One version per page, which is the only way to see paging at a size a
+    // test can build.
+    fake.pageSize = 1
+    for (const key of keys) {
+      await write(key)
+      await db.send(
+        new PutCommand({
+          TableName: tableName('Artifact', suffix),
+          Item: {
+            artifactId: key.slice('committed/'.length),
+            workspaceId: WORKSPACE_ID,
+            objectId: 'obj-swept',
+            state: 'pending',
+            expiresAt: longAgo,
+            createdAt: longAgo,
+          },
+        }),
+      )
+    }
+  })
+
+  const cursor = async () => {
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: tableName('SweepCursor', suffix),
+        Key: { sweep: 'committed' },
+        ConsistentRead: true,
+      }),
+    )
+    return Item
+  }
+
+  it('saves its place, resumes from it, and forgets it at the end', async () => {
+    const cutoff = new Date().toISOString()
+    // A deadline already past. In production this is reached by a prefix large
+    // enough that no test could build it; the behaviour at the boundary is the
+    // same either way.
+    const expired = () => Date.now() - 1
+
+    const first = await collectUnnamedCommitted(bucket, cutoff, expired())
+    expect(first).toMatchObject({ examined: 1, deleted: 1, resumed: false, suspended: true })
+    expect((await cursor())?.keyMarker).toBe(keys[0])
+
+    const second = await collectUnnamedCommitted(bucket, cutoff, expired())
+    // Resumed, not restarted. Starting over is the failure this exists to stop:
+    // it would read the same opening range every day and never the rest.
+    expect(second).toMatchObject({ examined: 1, deleted: 1, resumed: true, suspended: true })
+    expect((await cursor())?.keyMarker).toBe(keys[1])
+
+    const third = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 60_000)
+    expect(third).toMatchObject({ examined: 1, deleted: 1, resumed: true, suspended: false })
+    // Reaching the end is said by having no row: the next run starts at the
+    // beginning, and "at the end" and "at the beginning" stay distinguishable.
+    expect(await cursor()).toBeUndefined()
+
+    expect(fake.keys()).toEqual([])
+  })
+})

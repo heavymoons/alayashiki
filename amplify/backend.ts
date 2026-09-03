@@ -211,6 +211,8 @@ const objectTables = {
   TAG_PAIR_TABLE: 'TagPair',
   // Light file drops record their bytes here without a separate round trip.
   ARTIFACT_TABLE: 'Artifact',
+  // Every key this writer puts bytes under is reserved here first.
+  OBJECT_BLOB_TABLE: 'ObjectBlob',
 } as const
 
 for (const [variable, model] of Object.entries(objectTables)) {
@@ -348,6 +350,8 @@ const artifactTables = {
   REVISION_TABLE: 'ObjectRevision',
   FILE_FACET_TABLE: 'FileFacet',
   ARTIFACT_TABLE: 'Artifact',
+  // An upload reserves both of its keys before a URL for either is handed out.
+  OBJECT_BLOB_TABLE: 'ObjectBlob',
 } as const
 
 for (const [variable, model] of Object.entries(artifactTables)) {
@@ -366,6 +370,23 @@ bucket.grantReadWrite(backend.objects.resources.lambda)
 backend.reconcile.addEnvironment('ARTIFACT_TABLE', tables['Artifact']!.tableName)
 backend.reconcile.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
 tables['Artifact']!.grantReadData(backend.reconcile.resources.lambda)
+
+/**
+ * Settling reservations is a write, not a read.
+ *
+ * The sweeper claims a lapsed row before touching its bytes and deletes the row
+ * afterwards, which is what makes it and a writer unable to both win. `Query`
+ * on the index is granted separately, as everywhere: `byStateReserved` is the
+ * work list it drives on.
+ */
+backend.reconcile.addEnvironment('OBJECT_BLOB_TABLE', tables['ObjectBlob']!.tableName)
+tables['ObjectBlob']!.grantReadWriteData(backend.reconcile.resources.lambda)
+grantIndexQuery(backend.reconcile.resources.lambda, 'ObjectBlob')
+
+// And the place the unbounded pass over `committed/` starts again from, which
+// is what stops it reading the same opening range every day and never the rest.
+backend.reconcile.addEnvironment('SWEEP_CURSOR_TABLE', tables['SweepCursor']!.tableName)
+tables['SweepCursor']!.grantReadWriteData(backend.reconcile.resources.lambda)
 bucket.grantReadWrite(backend.reconcile.resources.lambda)
 bucket.grantReadWrite(backend.artifacts.resources.lambda)
 
