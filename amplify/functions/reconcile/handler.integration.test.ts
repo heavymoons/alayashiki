@@ -364,40 +364,6 @@ describe.skipIf(!available)('versions no object can reach', () => {
   })
 })
 
-describe.skipIf(!available)('walking a prefix too long for one invocation', () => {
-  // Enough that no small budget finishes them, and padded so the order they
-  // sort in is the order they are listed in.
-  const keys = Array.from(
-    { length: 60 },
-    (_, i) => `committed/sweep-${String(i).padStart(3, '0')}`,
-  )
-
-  beforeAll(async () => {
-    if (!available) return
-    // Nothing from the tests above, so what this walks is exactly these.
-    fake.reset()
-    // One version per page, which is the only way to see paging at a size a
-    // test can build.
-    fake.pageSize = 1
-    for (const key of keys) {
-      await write(key)
-      await db.send(
-        new PutCommand({
-          TableName: tableName('Artifact', suffix),
-          Item: {
-            artifactId: key.slice('committed/'.length),
-            workspaceId: WORKSPACE_ID,
-            objectId: 'obj-swept',
-            state: 'pending',
-            expiresAt: longAgo,
-            createdAt: longAgo,
-          },
-        }),
-      )
-    }
-  }, 120_000)
-})
-
 describe.skipIf(!available)('bytes whose week is up', () => {
   /** A live row for bytes that expire, as `blobLive` leaves one. */
   const living = (objectId: string, s3Key: string, expiresAt?: string) =>

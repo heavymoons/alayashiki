@@ -396,6 +396,13 @@ export const collectUnnamedCommitted = async (
      * opened with. Going back a little is free — the entries this run deleted
      * are gone, and the ones it kept are recognised and skipped — and it cannot
      * loop, because falling back at all means something was deleted.
+     *
+     * No test holds this. The one that did asked for a budget in milliseconds
+     * and asserted the sweep had stopped, which a fast enough machine makes
+     * false, and stating it exactly would mean an injected clock through every
+     * pass here. The suite still checks that markers are only ever the pairs
+     * S3 returned — but against a fixture where nothing is deleted, so the case
+     * this paragraph is about is reasoned rather than pinned down.
      */
     const carryOn = () => {
       if (!truncated) return
