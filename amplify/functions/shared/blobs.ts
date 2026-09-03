@@ -10,7 +10,7 @@
 import type { TransactWriteCommandInput } from '@aws-sdk/lib-dynamodb'
 
 import { RESERVATION_MS, WORKSPACE_ID } from '../../shared/constants'
-import { blobStatePk, workspaceObjectId } from '../../shared/keys'
+import { blobExpiryPk, blobStatePk, workspaceObjectId } from '../../shared/keys'
 
 type Action = NonNullable<TransactWriteCommandInput['TransactItems']>[number]
 
@@ -73,16 +73,36 @@ export const reserveBlob = (args: Reservation): Action => ({ Put: blobReservatio
  * half — past it the collector is entitled to the key, so a writer arriving
  * late must not be able to say those bytes are live.
  *
- * The index keys go with the change. What is settled is not the collector's
- * work, and leaving it in the work list would make every sweep read it again.
+ * The reservation's index keys go with the change. What is settled is not the
+ * collector's work, and leaving it in that work list would make every sweep
+ * read it again.
+ *
+ * Bytes that expire join a second work list on their way through, because going
+ * live is when their clock starts. Permanent bytes are given no deadline and no
+ * key, which keeps them out of that list rather than merely unselected by it —
+ * the difference between a sweep that cannot take them and one that is trusted
+ * not to.
  */
-export const blobLive = (objectId: string, s3Key: string, now: string): Action => ({
+export const blobLive = (
+  objectId: string,
+  s3Key: string,
+  now: string,
+  expiresAt?: string,
+): Action => ({
   Update: {
     TableName: blobTable(),
     Key: { workspaceObjectId: workspaceObjectId(WORKSPACE_ID, objectId), s3Key },
-    UpdateExpression: 'SET #state = :live REMOVE blobStatePk, reservedUntil',
+    UpdateExpression:
+      'SET #state = :live' +
+      (expiresAt ? ', expiresAt = :expiresAt, blobExpiryPk = :expiryPk' : '') +
+      ' REMOVE blobStatePk, reservedUntil',
     ConditionExpression: '#state = :reserved AND reservedUntil > :now',
     ExpressionAttributeNames: { '#state': 'state' },
-    ExpressionAttributeValues: { ':live': 'live', ':reserved': 'reserved', ':now': now },
+    ExpressionAttributeValues: {
+      ':live': 'live',
+      ':reserved': 'reserved',
+      ':now': now,
+      ...(expiresAt ? { ':expiresAt': expiresAt, ':expiryPk': blobExpiryPk(WORKSPACE_ID) } : {}),
+    },
   },
 })

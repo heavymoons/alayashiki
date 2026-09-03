@@ -14,7 +14,7 @@ import {
 } from '@aws-sdk/lib-dynamodb'
 
 import { BACKFILL_COMPLETE_PHASE, WORKSPACE_ID } from '../../shared/constants'
-import { blobStatePk } from '../../shared/keys'
+import { blobExpiryPk, blobStatePk } from '../../shared/keys'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
 const s3 = new S3Client({})
@@ -31,6 +31,16 @@ const GRACE_MS = 24 * 60 * 60 * 1000
  * the rows are the work list, and they do not go anywhere.
  */
 const MAX_RESERVATIONS_PER_RUN = 500
+
+/**
+ * How many expired ephemeral keys one run takes.
+ *
+ * The same shape of work as a lapsed reservation — a claim, a listing, a delete
+ * per version, a delete of the row — so it gets the same allowance. Anything
+ * left over is found in the same place tomorrow, a day later than promised and
+ * still gone.
+ */
+const MAX_EXPIRED_PER_RUN = 500
 
 /**
  * How long the pass over `committed/` may run before saving its place.
@@ -496,16 +506,130 @@ const collectLapsedReservations = async (
   return { settled, versionsDeleted }
 }
 
+/** Rows past their deadline, oldest first, up to the run's allowance. */
+const expired = async (
+  now: string,
+  budget: number,
+): Promise<{ workspaceObjectId: string; s3Key: string }[]> => {
+  const { Items } = await db.send(
+    new QueryCommand({
+      TableName: table('OBJECT_BLOB_TABLE'),
+      IndexName: 'byExpiry',
+      KeyConditionExpression: 'blobExpiryPk = :pk AND expiresAt <= :now',
+      ExpressionAttributeValues: { ':pk': blobExpiryPk(WORKSPACE_ID), ':now': now },
+      Limit: budget,
+    }),
+  )
+  return (Items ?? []).map((item) => ({
+    workspaceObjectId: String(item.workspaceObjectId),
+    s3Key: String(item.s3Key),
+  }))
+}
+
+/**
+ * Takes an expired row, whether or not a previous run had already taken it.
+ *
+ * `live` is the ordinary case and `reaping` is a run that died between claiming
+ * and finishing — its bytes are still there, and re-claiming has to be allowed
+ * or they would never go. Nothing else may reach this state: a `live` row
+ * carries no reservation key, so the collector for lapsed reservations cannot
+ * see it, and this is the only writer that moves one.
+ */
+const claimExpired = async (workspaceObjectId: string, s3Key: string): Promise<boolean> => {
+  try {
+    await db.send(
+      new UpdateCommand({
+        TableName: table('OBJECT_BLOB_TABLE'),
+        Key: { workspaceObjectId, s3Key },
+        UpdateExpression: 'SET #state = :reaping',
+        ConditionExpression: '#state = :live OR #state = :reaping',
+        ExpressionAttributeNames: { '#state': 'state' },
+        ExpressionAttributeValues: { ':reaping': 'reaping', ':live': 'live' },
+      }),
+    )
+    return true
+  } catch (error) {
+    if (error instanceof Error && error.name === 'ConditionalCheckFailedException') return false
+    throw error
+  }
+}
+
+/**
+ * Deletes the bytes of ephemeral uploads whose week is up.
+ *
+ * The lifecycle rule on the bucket cannot do this, and the reason is worth
+ * stating because the rule looks as though it should. On a versioned bucket an
+ * expiration does not delete the current version — it writes a delete marker
+ * over it and makes it noncurrent, at which point a *second* clock starts. A
+ * rule of seven days and seven noncurrent days therefore keeps the bytes for
+ * fourteen, and shortening the second number is not safe either: a destination
+ * key can take more than one version, since a `completeUpload` whose
+ * transaction failed can be retried and copies again, and the version a
+ * revision ends up naming is the one whose transaction won rather than the one
+ * written last. A named version can be noncurrent from the moment it lands.
+ *
+ * So the promise is kept here instead, by deleting every version of the key
+ * outright — which is the operation the relation was built to make possible,
+ * and the same one that settles a lapsed reservation. The rule stays on the
+ * bucket as a backstop, deliberately generous: if this function stops running,
+ * bytes go late rather than early.
+ *
+ * The row goes last and only on the claim it still holds, for the reason it
+ * always does: a row deleted before its bytes would take them out of reach.
+ */
+const collectExpiredEphemeral = async (
+  bucket: string,
+  now: string,
+): Promise<{ collected: number; versionsDeleted: number }> => {
+  let collected = 0
+  let versionsDeleted = 0
+
+  for (const row of await expired(now, MAX_EXPIRED_PER_RUN)) {
+    if (!(await claimExpired(row.workspaceObjectId, row.s3Key))) continue
+
+    versionsDeleted += await deleteEveryVersion(bucket, row.s3Key)
+
+    try {
+      await db.send(
+        new DeleteCommand({
+          TableName: table('OBJECT_BLOB_TABLE'),
+          Key: { workspaceObjectId: row.workspaceObjectId, s3Key: row.s3Key },
+          ConditionExpression: '#state = :reaping',
+          ExpressionAttributeNames: { '#state': 'state' },
+          ExpressionAttributeValues: { ':reaping': 'reaping' },
+        }),
+      )
+    } catch (error) {
+      if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
+        // Another run finished it. The index that found this row lags the
+        // table, so a row already collected still comes back from it, and
+        // letting the exception out would end the invocation with every row
+        // after this one unprocessed.
+        console.log(JSON.stringify({ event: 'reconcile.expiry_already_collected', s3Key: row.s3Key }))
+        continue
+      }
+      throw error
+    }
+
+    collected += 1
+    console.log(JSON.stringify({ event: 'reconcile.expired_collected', s3Key: row.s3Key }))
+  }
+
+  return { collected, versionsDeleted }
+}
+
 /**
  * The daily sweep: bytes nothing names, from both directions.
  *
- * Two passes, because there are two ways for a version to end up unnamed. A
+ * Three passes, because bytes stop being wanted in three different ways. A
  * reservation left behind is the writer's own record that it meant to write
- * something and did not, and settling it deletes the key it named. The pass over
- * `committed/` catches what predates reservations entirely — and once the
- * backfill has given every one of those a row, it also catches the versions that
- * no object can reach at all, which no purge could ever have collected because a
- * purge starts from an object and these have none.
+ * something and did not, and settling it deletes the key it named. An expired
+ * ephemeral upload was wanted and its week is up — that one is a promise being
+ * kept rather than a mess being cleaned. And the pass over `committed/` catches
+ * what predates reservations entirely; once the backfill has given every one of
+ * those a row, it also catches the versions no object can reach at all, which
+ * no purge could ever have collected, since a purge starts from an object and
+ * these have none.
  */
 export const handler = async () => {
   const bucket = table('ARTIFACT_BUCKET')
@@ -519,6 +643,11 @@ export const handler = async () => {
   // failed `putFile` or `storeBody` left behind. Bounded work goes first;
   // unbounded work gets what is left.
   const reservations = await collectLapsedReservations(bucket, cutoff)
+  // No grace period on this one, and none is wanted: the deadline is what every
+  // read path already refuses at, and a link issued before it was capped at the
+  // seconds it had left. There is no window for these bytes to still be owed to
+  // anybody.
+  const ephemeral = await collectExpiredEphemeral(bucket, new Date().toISOString())
   // The same cutoff the versions are judged by. The rows the backfill wrote have
   // to have had as long to reach the index as the bytes have had to sit there.
   const finishedAt = await backfillFinishedAt()
@@ -541,6 +670,8 @@ export const handler = async () => {
       suspended: committed.suspended,
       reservationsSettled: reservations.settled,
       reservationVersionsDeleted: reservations.versionsDeleted,
+      expiredCollected: ephemeral.collected,
+      expiredVersionsDeleted: ephemeral.versionsDeleted,
     }),
   )
   return {
@@ -552,5 +683,7 @@ export const handler = async () => {
     suspended: committed.suspended,
     reservationsSettled: reservations.settled,
     reservationVersionsDeleted: reservations.versionsDeleted,
+    expiredCollected: ephemeral.collected,
+    expiredVersionsDeleted: ephemeral.versionsDeleted,
   }
 }

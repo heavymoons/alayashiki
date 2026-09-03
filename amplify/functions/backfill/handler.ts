@@ -10,6 +10,7 @@ import {
 } from '@aws-sdk/lib-dynamodb'
 
 import { BACKFILL_COMPLETE_PHASE, WORKSPACE_ID } from '../../shared/constants'
+import { artifactKey, asRetention } from '../../shared/retention'
 import { blobStatePk, tagPk, workspaceObjectId } from '../../shared/keys'
 import { WEEKS_KEPT, isoWeek, namespaceOf, topicPairs, weekAttribute } from '../../shared/vocabulary'
 
@@ -299,7 +300,12 @@ const keysOfArtifact = (
   item: Record<string, unknown>,
 ): { s3Key: string; state: 'live' | 'reserved'; reservedUntil?: string }[] => {
   const artifactId = String(item.artifactId)
-  const committedKey = `committed/${artifactId}`
+  // The retention settles the destination prefix. Everything this pass was
+  // written for predates retention and is therefore permanent, but deriving the
+  // key rather than reading it would name bytes that were never written and
+  // miss the ones that were, if this were ever run again after.
+  const retention = asRetention(item.retention ? String(item.retention) : null, 'permanent')
+  const committedKey = artifactKey(retention, artifactId)
   const deadline = String(item.expiresAt ?? item.createdAt ?? new Date(0).toISOString())
   const committed = item.state === 'committed' && String(item.s3Key) === committedKey
 

@@ -80,6 +80,7 @@ export const DEFINITIONS: Definition[] = [
     indexes: [
       { name: 'byStateReserved', pk: 'blobStatePk', sk: 'reservedUntil' },
       { name: 'byKey', pk: 's3Key' },
+      { name: 'byExpiry', pk: 'blobExpiryPk', sk: 'expiresAt' },
     ],
   },
   {

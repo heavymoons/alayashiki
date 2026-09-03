@@ -476,7 +476,7 @@ const completeUpload = async (event: ResolverEvent<CompleteArgs>) => {
          * writer commits against a reservation nobody made, and the windows
          * already handed out are waited out rather than worked around.
          */
-        blobLive(objectId, committedKey, now),
+        blobLive(objectId, committedKey, now, artifactExpiresAt),
       ],
     }),
   )

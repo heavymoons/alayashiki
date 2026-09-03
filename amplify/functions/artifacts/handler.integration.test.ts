@@ -313,6 +313,14 @@ describe.skipIf(!available)('how long the bytes are kept', () => {
     )
     expect(link.expiresAt).toBe(revision?.artifactExpiresAt)
 
+    // And the relation row now carries the deadline too, which is what puts it
+    // in front of the sweep that actually deletes the bytes. Without it the
+    // bucket's lifecycle rule is the only thing left, and on a versioned bucket
+    // that keeps them for a fortnight rather than a week.
+    const live = await blobRow(objectId, `ephemeral/${artifactId}`)
+    expect(live?.expiresAt).toBe(revision?.artifactExpiresAt)
+    expect(live?.blobExpiryPk).toBeTruthy()
+
     // Epoch seconds in a Number, which is the only thing a TTL understands.
     const artifact = await artifactOf(artifactId)
     expect(artifact?.retention).toBe('ephemeral')
@@ -336,6 +344,12 @@ describe.skipIf(!available)('how long the bytes are kept', () => {
     // has to know to disbelieve — and the TTL would sweep the row.
     expect(revision?.artifactExpiresAt).toBeUndefined()
     expect((await artifactOf(artifactId))?.expiresAtEpoch).toBeUndefined()
+
+    // No key in the expiry index either, so the sweep is not trusted to skip
+    // these — it cannot see them.
+    const live = await blobRow(objectId, `committed/${artifactId}`)
+    expect(live?.blobExpiryPk).toBeUndefined()
+    expect(live?.expiresAt).toBeUndefined()
 
     const link = await call('getDownloadUrl', { objectId })
     expect(link.expiresInSeconds).toBe(300)

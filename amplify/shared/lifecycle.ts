@@ -35,6 +35,21 @@ export type LifecycleRule = {
  * be temporary. `committed/` appears nowhere here, and its absence is the
  * promise: a rule that could reach it would eventually take away what a
  * revision points at, and history would start lying about what it names.
+ *
+ * **These rules are a backstop, not the mechanism.** On a versioned bucket an
+ * expiration writes a delete marker over the current version rather than
+ * deleting it, and only then does the noncurrent clock start — so seven and
+ * seven means the bytes are kept for fourteen days, not seven. What makes the
+ * deadline exact is the sweep in `reconcile`, which deletes every version of an
+ * expired key outright.
+ *
+ * The numbers here stay generous on purpose, and shortening the noncurrent one
+ * would be wrong rather than merely unnecessary: a destination key can take
+ * more than one version — a `completeUpload` whose transaction failed can be
+ * retried and copies again — and the version a revision names is the one whose
+ * transaction won, not the one written last. A named version can be noncurrent
+ * from the moment it lands. Erring late costs storage; erring early costs the
+ * bytes a revision points at.
  */
 export const lifecycleRules = (): LifecycleRule[] => [
   {

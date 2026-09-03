@@ -365,10 +365,10 @@ export const tools: Tool[] = [
       'the structure go through create_node instead, and anything over a megabyte through ' +
       'initiate_upload. What you write yourself — research, plans, progress — is a note, not a file: ' +
       'a file is not searched, and does not appear in the feed with its contents. ' +
-      'The bytes go away after a week unless you pass retention: permanent — the file itself does ' +
-      'not: its name, its tags and its revisions stay. That is what makes dropping something here ' +
-      'cost no thought, and it is also why it is no place to put a secret, since what is written ' +
-      'about a file outlives the file.',
+      'The bytes stop being readable after a week unless you pass retention: permanent, and are ' +
+      'deleted on the sweep after that. The file itself does not go: its name, its tags and its ' +
+      'revisions stay. That is what makes dropping something here cost no thought, and it is also ' +
+      'why it is no place to put a secret, since what is written about a file outlives the file.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -385,9 +385,9 @@ export const tools: Tool[] = [
           type: 'string',
           enum: ['ephemeral', 'permanent'],
           description:
-            'How long the bytes are kept. Defaults to ephemeral, which is a week — pass permanent ' +
-            'for something meant to be kept. The period is not yours to choose; only which of the ' +
-            'two this is.',
+            'How long the bytes are readable. Defaults to ephemeral, which is a week — pass ' +
+            'permanent for something meant to be kept. The period is not yours to choose; only ' +
+            'which of the two this is.',
         },
       },
       required: ['name', 'contentBase64'],
@@ -612,8 +612,8 @@ export const tools: Tool[] = [
       'and it is checked again when you commit. Send the headers in requiredHeaders with the PUT ' +
       'or the signature will not match. Up to 100MB, one request — no multipart yet. Then call ' +
       'complete_upload: until you do, nothing points at the bytes and they are cleaned up. ' +
-      'The bytes are kept indefinitely unless you pass retention: ephemeral, which drops them ' +
-      'after a week and leaves the file, its name and its revisions behind.',
+      'The bytes are kept indefinitely unless you pass retention: ephemeral, which stops them ' +
+      'being readable after a week and leaves the file, its name and its revisions behind.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -628,7 +628,7 @@ export const tools: Tool[] = [
           type: 'string',
           enum: ['ephemeral', 'permanent'],
           description:
-            'How long the bytes are kept. Defaults to permanent here, because a node somebody ' +
+            'How long the bytes are readable. Defaults to permanent here, because a node somebody ' +
             'placed in the tree is one they decided to keep. Pass ephemeral for a week.',
         },
       },

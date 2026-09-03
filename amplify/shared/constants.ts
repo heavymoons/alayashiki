@@ -40,6 +40,12 @@ export const MAX_INLINE_FILE_BYTES = 1024 * 1024
  * about it is the cost that "just drop it here" exists to remove — a choice
  * offered is a choice that has to be made. Seven days is long enough to hand
  * something over and short enough that nobody treats it as storage.
+ *
+ * It is exact in the direction that matters. At seven days every read path
+ * refuses, and a link handed out before then was already capped at the seconds
+ * it had left — so nothing can read the bytes after this. The bytes themselves
+ * go on the next daily sweep, which is a promise about storage rather than
+ * about access, and is stated that way wherever it is stated at all.
  */
 export const EPHEMERAL_RETENTION_DAYS = 7
 

@@ -104,14 +104,17 @@ describe('whether a link may be issued, and for how long', () => {
   })
 })
 
-describe('what the bucket collects on its own', () => {
+describe('what the bucket collects on its own, if nothing else does', () => {
   const rules = lifecycleRules()
   const ephemeral = rules.find((rule) => rule.prefix === ARTIFACT_PREFIX.ephemeral)
 
   it('expires ephemeral bytes on both the current version and the ones under it', () => {
-    // Versioning is on, so expiring only the current version writes a delete
-    // marker and leaves every earlier version — and a revision names a version
-    // id, which reads straight past a delete marker.
+    // A backstop rather than the mechanism: on a versioned bucket an expiration
+    // writes a delete marker and only then starts the noncurrent clock, so
+    // seven and seven keeps the bytes for fourteen days. What makes the deadline
+    // exact is the sweep in `reconcile`. Both numbers still have to be here —
+    // without the second, the versions under the marker would never go at all,
+    // and a revision names a version id, which reads straight past a marker.
     expect(ephemeral).toMatchObject({
       status: 'Enabled',
       expirationInDays: EPHEMERAL_RETENTION_DAYS,

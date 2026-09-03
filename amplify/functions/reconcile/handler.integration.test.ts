@@ -1,9 +1,15 @@
 import { DeleteObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
-import { DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand } from '@aws-sdk/lib-dynamodb'
+import {
+  DeleteCommand,
+  DynamoDBDocumentClient,
+  GetCommand,
+  PutCommand,
+  UpdateCommand,
+} from '@aws-sdk/lib-dynamodb'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { BACKFILL_COMPLETE_PHASE, WORKSPACE_ID } from '../../shared/constants'
-import { blobStatePk, workspaceObjectId } from '../../shared/keys'
+import { blobExpiryPk, blobStatePk, workspaceObjectId } from '../../shared/keys'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { startFakeS3 } from '../../testing/s3'
 import type { FakeS3 } from '../../testing/s3'
@@ -402,5 +408,92 @@ describe.skipIf(!available)('walking a prefix too long for one invocation', () =
     expect(await cursor()).toBeUndefined()
 
     expect(fake.keys()).toEqual([])
+  })
+})
+
+describe.skipIf(!available)('bytes whose week is up', () => {
+  /** A live row for bytes that expire, as `blobLive` leaves one. */
+  const living = (objectId: string, s3Key: string, expiresAt?: string) =>
+    db.send(
+      new PutCommand({
+        TableName: tableName('ObjectBlob', suffix),
+        Item: {
+          workspaceObjectId: workspaceObjectId(WORKSPACE_ID, objectId),
+          s3Key,
+          workspaceId: WORKSPACE_ID,
+          objectId,
+          state: 'live',
+          createdAt: longAgo,
+          // Permanent bytes carry neither, which is what keeps them out of the
+          // index rather than merely unselected by it.
+          ...(expiresAt ? { expiresAt, blobExpiryPk: blobExpiryPk(WORKSPACE_ID) } : {}),
+        },
+      }),
+    )
+
+  it('deletes every version of an expired key, and the row after them', async () => {
+    const key = 'ephemeral/gone'
+    await write(key)
+    await write(key)
+    // A delete marker over the top, which is what a lifecycle expiration would
+    // have left — and what would have kept the bytes underneath alive for
+    // another week.
+    await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }))
+    await living('obj-expired', key, longAgo)
+
+    const result = await handler()
+
+    expect(fake.versions(key)).toEqual([])
+    expect(await rowExists('obj-expired', key)).toBe(false)
+    expect(Number(result.expiredCollected)).toBeGreaterThan(0)
+  })
+
+  it('leaves bytes whose week is not up', async () => {
+    const key = 'ephemeral/still-here'
+    await write(key)
+    await living('obj-unexpired', key, wellAhead)
+
+    await handler()
+
+    expect(fake.versions(key)).toHaveLength(1)
+    expect(await rowExists('obj-unexpired', key)).toBe(true)
+  })
+
+  it('cannot reach bytes that were never given a deadline', async () => {
+    const key = 'committed/kept'
+    await write(key)
+    await living('obj-permanent', key)
+
+    await handler()
+
+    // Not skipped by the sweep — absent from the list it reads. Permanent bytes
+    // carry no index key, so there is no value the sweep could compare wrongly.
+    expect(fake.versions(key)).toHaveLength(1)
+    expect(await rowExists('obj-permanent', key)).toBe(true)
+  })
+
+  it('finishes what a run that died halfway had already claimed', async () => {
+    const key = 'ephemeral/half-done'
+    await write(key)
+    await living('obj-half', key, longAgo)
+    await db.send(
+      new UpdateCommand({
+        TableName: tableName('ObjectBlob', suffix),
+        Key: {
+          workspaceObjectId: workspaceObjectId(WORKSPACE_ID, 'obj-half'),
+          s3Key: key,
+        },
+        UpdateExpression: 'SET #state = :reaping',
+        ExpressionAttributeNames: { '#state': 'state' },
+        ExpressionAttributeValues: { ':reaping': 'reaping' },
+      }),
+    )
+
+    await handler()
+
+    // A claim that was made and not finished has to be claimable again, or its
+    // bytes would sit there with nothing willing to take them.
+    expect(fake.versions(key)).toEqual([])
+    expect(await rowExists('obj-half', key)).toBe(false)
   })
 })

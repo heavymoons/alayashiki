@@ -349,6 +349,15 @@ const schema = a
         state: a.enum(['reserved', 'reaping', 'live']),
         /** When collection may take a reservation. Stripped, with the index key, on `live`. */
         reservedUntil: a.string(),
+        /**
+         * When these bytes may be collected, on the rows that expire.
+         *
+         * Written as the row goes `live`, because that is when the retention
+         * clock starts. Absent on permanent bytes and on revision bodies, which
+         * is what keeps them out of `byExpiry` entirely rather than merely
+         * unselected by it.
+         */
+        expiresAt: a.string(),
         createdAt: a.string().required(),
         /**
          * `byStateReserved`'s partition, written while the row is `reserved` or
@@ -356,6 +365,8 @@ const schema = a
          * collector's work list, and what is settled is not work.
          */
         blobStatePk: a.string(),
+        /** `byExpiry`'s partition. Written with `expiresAt`, and removed when the bytes are taken. */
+        blobExpiryPk: a.string(),
       })
       .identifier(['workspaceObjectId', 's3Key'])
       .secondaryIndexes((index) => [
@@ -375,6 +386,18 @@ const schema = a
          * backfill has given every older key a row to propagate.
          */
         index('s3Key').name('byKey').queryField(null),
+        /*
+         * What is due to be collected, in the order it comes due.
+         *
+         * The bucket's lifecycle rule cannot make "seven days" exact on a
+         * versioned bucket: expiring a current version writes a delete marker
+         * and starts a *second* clock on the bytes underneath, so a rule of
+         * seven and seven keeps them for fourteen. This index is what makes the
+         * promise true — the sweep reads it and deletes every version of the
+         * key outright, which is the operation `ObjectBlob` was built to make
+         * possible in the first place.
+         */
+        index('blobExpiryPk').sortKeys(['expiresAt']).name('byExpiry').queryField(null),
       ])
       .disableOperations(['queries', 'mutations', 'subscriptions'])
       .authorization((allow) => [allow.authenticated()]),
