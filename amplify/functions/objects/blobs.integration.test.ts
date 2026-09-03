@@ -60,6 +60,14 @@ const allBlobRows = async (): Promise<Record<string, string>[]> => {
   }))
 }
 
+/** Everything in one table, for the cases that are about what does *not* exist. */
+const allRows = async (model: string): Promise<Record<string, unknown>[]> => {
+  const { Items } = await client.send(
+    new ScanCommand({ TableName: tableName(model, suffix), ConsistentRead: true }),
+  )
+  return Items ?? []
+}
+
 const blobRow = async (objectId: string, s3Key: string) => {
   const { Item } = await db.send(
     new GetCommand({
@@ -243,6 +251,29 @@ describe.skipIf(!available)('how long a dropped file\'s bytes are kept', () => {
     )
     expect(object?.title).toBe('passing-through.txt')
     expect(revision?.artifactSize).toBe(5)
+  })
+
+  it('creates nothing at all when the retention makes no sense', async () => {
+    const before = {
+      objects: (await allRows('Object')).length,
+      facets: (await allRows('FileFacet')).length,
+    }
+
+    await expect(
+      call('putFile', {
+        name: 'never-existed.txt',
+        contentBase64: Buffer.from('bytes').toString('base64'),
+        retention: 'for ever',
+      }),
+    ).rejects.toThrow(/ephemeral, permanent/)
+
+    // The directories and the file node are separate transactions that nothing
+    // rolls back, so an argument refused after them leaves a visible, empty file
+    // nobody asked for. The MCP schema constrains this to two values and
+    // constrains it only for callers arriving that way — the GraphQL argument
+    // is a string.
+    expect((await allRows('Object')).length).toBe(before.objects)
+    expect((await allRows('FileFacet')).length).toBe(before.facets)
   })
 
   it('keeps them when the caller says to keep them', async () => {

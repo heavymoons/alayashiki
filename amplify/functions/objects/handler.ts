@@ -1641,6 +1641,27 @@ const putFile = async (event: ResolverEvent<PutFileArgs>) => {
     )
   }
 
+  /*
+   * Ephemeral unless the caller says otherwise, and this is the one place the
+   * default goes that way.
+   *
+   * The whole point of this path is that handing something over costs no
+   * decision — no directory, no thought about whether it is worth keeping. That
+   * only holds if what is dropped goes away on its own; a drop that lived
+   * forever would make the absent decision a decision after all, taken by
+   * default and in the direction nobody chose. What stays is the file: its
+   * name, its tags, its revisions and anything written about it. Only the bytes
+   * go, which is also why this is no place to put a secret.
+   *
+   * Read here, before anything is written. Every argument this call will refuse
+   * has to be refused before the first row exists, because the directories and
+   * the file node below are separate transactions that nothing rolls back — a
+   * throw after them leaves a visible, empty file nobody asked for. The MCP
+   * schema constrains this to two values, and constrains it only for callers
+   * arriving that way: the GraphQL argument is a string.
+   */
+  const retention = asRetention(event.arguments.retention, 'ephemeral')
+
   await ensureDirectory(TEMP_DIRECTORY_OBJECT_ID, ROOT_OBJECT_ID, 'tmp', member.memberId)
 
   // One drop, one directory. Dated so it is obvious when it happened, with a
@@ -1669,19 +1690,6 @@ const putFile = async (event: ResolverEvent<PutFileArgs>) => {
 
   const artifactId = newId()
   const checksum = createHash('sha256').update(bytes).digest('base64')
-  /*
-   * Ephemeral unless the caller says otherwise, and this is the one place the
-   * default goes that way.
-   *
-   * The whole point of this path is that handing something over costs no
-   * decision — no directory, no thought about whether it is worth keeping. That
-   * only holds if what is dropped goes away on its own; a drop that lived
-   * forever would make the absent decision a decision after all, taken by
-   * default and in the direction nobody chose. What stays is the file: its
-   * name, its tags, its revisions and anything written about it. Only the bytes
-   * go, which is also why this is no place to put a secret.
-   */
-  const retention = asRetention(event.arguments.retention, 'ephemeral')
   const key = artifactKey(retention, artifactId)
 
   // Reserve the key, then write it. Reversed — which is how this read until
@@ -1815,8 +1823,9 @@ const putFile = async (event: ResolverEvent<PutFileArgs>) => {
           },
         },
         // The bytes stop being collectable in the same transaction that makes
-        // them history. Either both happen or neither does.
-        blobLive(created.objectId, key, now),
+        // them history — and, when they expire, join the list of what is due to
+        // be collected later. Either both happen or neither does.
+        blobLive(created.objectId, key, now, artifactExpiresAt),
       ],
     }),
   )
