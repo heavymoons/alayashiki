@@ -407,34 +407,40 @@ describe.skipIf(!available)('walking a prefix too long for one invocation', () =
     return Item
   }
 
-  it('saves its place, resumes from it, and forgets it at the end', async () => {
+  it('never writes down a version it has just deleted', async () => {
     const cutoff = new Date().toISOString()
-    // Barely any budget, but not none: a deadline already past means something
-    // else now — the pass declines to begin at all — so what is exercised here
-    // is the boundary *inside* the walk.
-    const sliver = () => Date.now() + 5
 
-    const first = await collectUnnamedCommitted(bucket, cutoff, sliver(), false)
-    expect(first.resumed).toBe(false)
+    // One entry per page, and every one of them deletable — so the entry S3
+    // names as the place to carry on from is always one this run removed. That
+    // pair must not be written down: an opaque version id has a position in a
+    // listing and no meaning without one, and a deleted version has neither.
+    const first = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 5, false)
     expect(first.suspended).toBe(true)
-    expect(first.examined).toBeGreaterThan(0)
-    expect(first.examined).toBeLessThan(keys.length)
-    expect(first.deleted).toBe(first.examined)
-    // The place is the last version it finished, whatever number that was.
-    expect((await cursor())?.keyMarker).toBe(keys[first.examined - 1])
+    expect(first.deleted).toBeGreaterThan(0)
 
-    // Resumed, not restarted. Starting over is the failure this exists to stop:
-    // it would read the same opening range every run and never the rest.
-    const second = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 60_000, false)
-    expect(second.resumed).toBe(true)
-    expect(second.examined).toBe(keys.length - first.examined)
-    expect(second.suspended).toBe(false)
+    // Asserted on the request rather than on the outcome. Asking for a version
+    // that is not there is a bug whether or not the caller survives the answer,
+    // and this one does survive it — it starts the prefix again — so an outcome
+    // could never tell the two apart.
+    expect(fake.invalidMarkers).toEqual([])
+
+    // Falling back to an earlier place costs a little re-reading and nothing
+    // else: what this run deleted is gone, and what it kept is recognised and
+    // skipped. It cannot stall, because falling back at all means something
+    // was deleted.
+    let runs = 1
+    let result = first
+    while (result.suspended && runs < 200) {
+      result = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 60_000, false)
+      runs += 1
+    }
+    expect(result.suspended).toBe(false)
+    expect(fake.invalidMarkers).toEqual([])
     // Reaching the end is said by having no row: the next run starts at the
     // beginning, and "at the end" and "at the beginning" stay distinguishable.
     expect(await cursor()).toBeUndefined()
-
     expect(fake.keys()).toEqual([])
-  })
+  }, 120_000)
 })
 
 describe.skipIf(!available)('bytes whose week is up', () => {
@@ -683,32 +689,158 @@ describe.skipIf(!available)('a page it cannot finish', () => {
     expect(await cursor()).toBeUndefined()
   })
 
-  it('resumes after the version it stopped on, not at the page it stopped in', async () => {
+  it('resumes after the key it stopped on, not at the page it stopped in', async () => {
     const cutoff = new Date().toISOString()
 
-    // One page holds all five — no truncation anywhere — so a place kept per
+    // One page holds all of them — no truncation anywhere — so a place kept per
     // page has nowhere to point and the run would simply finish. Only a place
-    // kept per version can stop here at all.
+    // kept inside the page can stop here at all.
     const first = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 5, false)
     expect(first.skipped).toBe(false)
     expect(first.suspended).toBe(true)
-    // Fewer than all of them, which a place kept per page could not produce
-    // here: one page holds all five, so there is no page boundary to stop on.
     expect(first.examined).toBeGreaterThan(0)
     expect(first.examined).toBeLessThan(keys.length)
 
-    const stoppedOn = keys[first.examined - 1]!
     const saved = await cursor()
-    expect(saved?.keyMarker).toBe(stoppedOn)
-    expect(saved?.versionIdMarker).toBe(fake.versions(stoppedOn)[0]?.versionId)
+    expect(saved?.keyMarker).toBe(keys[first.examined - 1])
+    // A key and nothing else. It is defined for any string, so it keeps meaning
+    // something whatever happens to what it named — which is exactly what a
+    // version id does not do.
+    expect(saved?.versionIdMarker).toBeUndefined()
 
     // The assertion that matters, and the one a weaker test would miss: how
     // many are left. Claiming only that it suspended and left a cursor passes
-    // just as well against a run that read all five and then stopped.
+    // just as well against a run that read them all and then stopped.
     const second = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 60_000, false)
     expect(second.resumed).toBe(true)
     expect(second.examined).toBe(keys.length - first.examined)
     expect(second.suspended).toBe(false)
     expect(await cursor()).toBeUndefined()
   })
+})
+
+describe.skipIf(!available)('pages holding nothing but delete markers', () => {
+  /**
+   * Keys whose only listing entries are delete markers, spread over several
+   * pages. The version loop never runs for any of them, so a clock read only
+   * after a version is a clock never read — the pass would open page after page
+   * on the Next markers and let the runtime end the invocation with nothing
+   * written down. Delete markers are listing entries and have to be able to
+   * stop it.
+   */
+  const keys = Array.from(
+    { length: 40 },
+    (_, i) => `committed/marker-only-${String(i).padStart(3, '0')}`,
+  )
+
+  const cursor = async () => {
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: tableName('SweepCursor', suffix),
+        Key: { sweep: 'committed' },
+        ConsistentRead: true,
+      }),
+    )
+    return Item
+  }
+
+  beforeAll(async () => {
+    if (!available) return
+    fake.reset()
+    await db.send(
+      new DeleteCommand({
+        TableName: tableName('SweepCursor', suffix),
+        Key: { sweep: 'committed' },
+      }),
+    )
+    for (const key of keys) {
+      await write(key)
+      // Hide it, then take the version away: what is left under this key is a
+      // delete marker and nothing else.
+      await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }))
+      const [version] = fake.versions(key)
+      await s3.send(
+        new DeleteObjectCommand({ Bucket: bucket, Key: key, VersionId: version!.versionId }),
+      )
+    }
+    fake.pageSize = 3
+  }, 120_000)
+
+  it('stops on them, writes a place down, and carries on from it', async () => {
+    const cutoff = new Date().toISOString()
+
+    // Every listing costs something, so what the budget buys is pages rather
+    // than whatever the machine managed this time. There is no per-key work
+    // here to spend it on — that is the whole point of the fixture — so without
+    // this the run finishes on a fast machine and the case goes untested.
+    fake.onRequest = async (event) => {
+      if (event.operation === 'list') await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+
+    const first = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 12, false)
+    fake.onRequest = undefined
+    // Nothing to examine — every entry here is a delete marker — and yet it
+    // must have stopped and recorded where.
+    expect(first.examined).toBe(0)
+    expect(first.suspended).toBe(true)
+    const saved = await cursor()
+    expect(saved?.keyMarker).toBeTruthy()
+
+    // And carry on from there rather than from the top.
+    const second = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 60_000, false)
+    expect(second.resumed).toBe(true)
+    expect(second.suspended).toBe(false)
+    expect(await cursor()).toBeUndefined()
+  }, 120_000)
+})
+
+describe.skipIf(!available)('a place that has stopped naming anything', () => {
+  const keys = ['committed/stale-a', 'committed/stale-b', 'committed/stale-c']
+
+  const cursor = async () => {
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: tableName('SweepCursor', suffix),
+        Key: { sweep: 'committed' },
+        ConsistentRead: true,
+      }),
+    )
+    return Item
+  }
+
+  beforeAll(async () => {
+    if (!available) return
+    fake.reset()
+    for (const key of keys) await write(key)
+  }, 120_000)
+
+  it('starts the prefix again rather than guessing what a lost marker meant', async () => {
+    // A pair saved by an earlier run whose version has since gone. This is not
+    // hypothetical: the pass that settles lapsed reservations deletes keys under
+    // `committed/` too, and it runs between one of these and the next.
+    await db.send(
+      new PutCommand({
+        TableName: tableName('SweepCursor', suffix),
+        Item: {
+          sweep: 'committed',
+          keyMarker: keys[0],
+          versionIdMarker: 'a-version-that-was-collected',
+          updatedAt: new Date().toISOString(),
+        },
+      }),
+    )
+
+    const result = await collectUnnamedCommitted(
+      bucket,
+      new Date().toISOString(),
+      Date.now() + 60_000,
+      false,
+    )
+
+    // Every key, from the top — not the two after the marker, and not an
+    // exception out of the invocation.
+    expect(result.examined).toBe(keys.length)
+    expect(result.suspended).toBe(false)
+    expect(await cursor()).toBeUndefined()
+  }, 120_000)
 })

@@ -310,78 +310,167 @@ export const collectUnnamedCommitted = async (
     return { examined: 0, deleted: 0, ownerless: 0, resumed, suspended: resumed, skipped: true }
   }
 
-  let keyMarker = start.keyMarker
-  let versionMarker = start.versionIdMarker
+  /*
+   * Where the next request starts, and what a suspension writes down.
+   *
+   * Only two kinds of value are ever put here, and the difference between them
+   * is the difference between a documented contract and a guess.
+   *
+   * A **key on its own** is defined for any string: listing begins after it in
+   * lexicographic order, whether or not such a key exists. Nothing has to
+   * survive for it to mean something, which is what makes it safe to save
+   * across runs while this very function deletes things.
+   *
+   * A **key and a version id** is the pair S3 hands back as `NextKeyMarker` and
+   * `NextVersionIdMarker`, and it is used only when this run did not delete the
+   * entry it names. A version id is opaque; its position is a fact about the
+   * listing and not something derivable from its characters, so a marker naming
+   * a version that has been deleted is a request AWS documents no answer for.
+   * This used to save exactly that — the version it had just removed.
+   */
+  let resume: Markers = { keyMarker: start.keyMarker, versionIdMarker: start.versionIdMarker }
   let examined = 0
   let deleted = 0
   let ownerless = 0
   let suspended = false
+  let more = true
 
-  do {
-    const page = await s3.send(
-      new ListObjectVersionsCommand({
-        Bucket: bucket,
-        Prefix: 'committed/',
-        KeyMarker: keyMarker,
-        VersionIdMarker: versionMarker,
-        MaxKeys: 500,
-      }),
-    )
+  while (more) {
+    let page
+    try {
+      page = await s3.send(
+        new ListObjectVersionsCommand({
+          Bucket: bucket,
+          Prefix: 'committed/',
+          KeyMarker: resume.keyMarker,
+          VersionIdMarker: resume.versionIdMarker,
+          MaxKeys: 500,
+        }),
+      )
+    } catch (error) {
+      // A saved pair can stop naming anything between runs: another pass
+      // settles a lapsed reservation under `committed/` and takes the version
+      // this one meant to carry on from. Rather than guess at what a stale
+      // marker means, start the prefix again — the sweep is a full pass over it
+      // in any case, and re-reading is cheap beside reading wrongly.
+      if (!resume.versionIdMarker) throw error
+      console.error(
+        JSON.stringify({
+          event: 'reconcile.marker_stale',
+          keyMarker: resume.keyMarker,
+          message: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+        }),
+      )
+      await clearSweepCursor()
+      resume = {}
+      continue
+    }
 
-    for (const version of page.Versions ?? []) {
-      if (!version.Key || !version.VersionId) continue
-      examined += 1
-      const outcome = await settleCommittedVersion(bucket, cutoff, backfillSettled, {
-        Key: version.Key,
-        VersionId: version.VersionId,
-        LastModified: version.LastModified,
-      })
-      if (outcome.deleted) deleted += 1
-      if (outcome.ownerless) ownerless += 1
+    const versions = (page.Versions ?? []).filter((v) => v.Key && v.VersionId)
+    const markers = (page.DeleteMarkers ?? []).filter((m) => m.Key)
+    const truncated = Boolean(page.IsTruncated)
+    // The key S3 would carry on from. A page can end in the middle of one
+    // key's versions, so that key has not been seen whole and is not a place to
+    // stop on its own.
+    const partialKey = truncated ? page.NextKeyMarker : undefined
+    const removed = new Set<string>()
+
+    // Delete markers are listing entries too, and a page can hold nothing else.
+    // Taking the keys from both is what lets such a page advance the place and
+    // reach the clock at all, rather than opening page after page until the
+    // runtime ends the invocation with nothing written down.
+    const keys = [...new Set([...versions, ...markers].map((entry) => String(entry.Key)))].sort()
+
+    for (const key of keys) {
+      for (const version of versions) {
+        if (version.Key !== key) continue
+        examined += 1
+        const outcome = await settleCommittedVersion(bucket, cutoff, backfillSettled, {
+          Key: key,
+          VersionId: String(version.VersionId),
+          LastModified: version.LastModified,
+        })
+        if (outcome.deleted) {
+          deleted += 1
+          removed.add(`${key}\u0000${String(version.VersionId)}`)
+        }
+        if (outcome.ownerless) ownerless += 1
+      }
+
+      // A key seen whole is a place, and a key on its own outlives whatever it
+      // named. The one key that may be half-read is the one a truncated page
+      // ended inside.
+      if (key !== partialKey) resume = { keyMarker: key }
 
       /*
-       * The clock, after every version rather than after every page.
+       * The clock, after every key rather than after every page.
        *
-       * A page is five hundred versions and most of them are named, so nothing
-       * about them changes — which meant a run that could not finish a page
-       * saved nothing and the next one read the same five hundred from the
-       * start, for ever. What the markers name is a position in the listing and
-       * not a page boundary, so the version just finished is itself a place to
-       * resume from: `ListObjectVersions` carries on strictly after the pair it
-       * is given.
+       * A page is five hundred entries and most are named, so nothing about
+       * them changes by being read — which meant a run that could not finish a
+       * page saved nothing, and the next read the same five hundred from the
+       * start, for ever. A key is the unit because a key is what can be written
+       * down safely; keys here hold one version and occasionally a few, so the
+       * granularity costs nothing.
        *
        * Checked after the work rather than before it, so a run with any budget
-       * at all advances by at least one version. Together with refusing to
-       * start on no budget, that is what makes every invocation move.
+       * at all advances by at least one key. Together with refusing to start on
+       * no budget, that is what makes every invocation move.
        */
       if (Date.now() >= deadline) {
-        keyMarker = version.Key
-        versionMarker = version.VersionId
         suspended = true
         break
       }
     }
     if (suspended) break
 
-    keyMarker = page.IsTruncated ? page.NextKeyMarker : undefined
-    versionMarker = page.IsTruncated ? page.NextVersionIdMarker : undefined
-  } while (keyMarker)
+    more = truncated
+    if (more) {
+      const nextKey = page.NextKeyMarker
+      const nextVersion = page.NextVersionIdMarker
+      if (nextKey && nextVersion && !removed.has(`${nextKey}\u0000${nextVersion}`)) {
+        // The pair S3 asked to be given back, and the entry is still there.
+        resume = { keyMarker: nextKey, versionIdMarker: nextVersion }
+      }
+      // Otherwise `resume` keeps the last whole key, or the place this page was
+      // opened with. Going back a little is free: the entries this run deleted
+      // are gone, and the ones it kept are recognised and skipped. It also
+      // cannot loop, because falling back at all means something was deleted.
 
-  if (suspended) await saveSweepCursor({ keyMarker, versionIdMarker: versionMarker })
+      // And the clock again, because a page whose every entry was skipped
+      // reaches here without the loop above ever having run.
+      if (Date.now() >= deadline) {
+        suspended = true
+        break
+      }
+    }
+  }
+
+  // A suspension with no place to name is a suspension at the beginning, and
+  // the beginning is said by having no row. Writing one with empty markers
+  // would mean the same thing while looking like a resumption.
+  if (suspended && resume.keyMarker) await saveSweepCursor(resume)
   // Reaching the end and starting from the end are not the same thing, and the
   // next run has to be able to tell them apart.
-  else if (resumed) await clearSweepCursor()
+  else if (resumed || suspended) await clearSweepCursor()
 
   return { examined, deleted, ownerless, resumed, suspended, skipped: false }
 }
 
-/** Everything a key has ever been, versions and delete markers alike. */
+/**
+ * Everything a key has ever been, versions and delete markers alike.
+ *
+ * It never pages. Each round asks for the listing from the beginning of the
+ * prefix and deletes what comes back, which terminates because what comes back
+ * is smaller every time. Paging would mean carrying a `VersionIdMarker` naming
+ * an entry this function had just deleted, and S3 promises nothing about a
+ * marker that no longer names anything — it is a position in a listing, not a
+ * value with an order of its own. Re-asking costs one listing per page's worth
+ * of versions, which is what paging would have cost anyway.
+ */
 const deleteEveryVersion = async (bucket: string, key: string): Promise<number> => {
-  let keyMarker: string | undefined
-  let versionMarker: string | undefined
   let deleted = 0
 
-  do {
+  for (;;) {
     const page = await s3.send(
       new ListObjectVersionsCommand({
         Bucket: bucket,
@@ -389,27 +478,24 @@ const deleteEveryVersion = async (bucket: string, key: string): Promise<number> 
         // are filtered to an exact match below: `committed/ab` is a prefix of
         // `committed/abc`, and those are different bytes.
         Prefix: key,
-        KeyMarker: keyMarker,
-        VersionIdMarker: versionMarker,
         MaxKeys: 500,
       }),
     )
 
     // Delete markers count. In a versioned bucket the versions live *under* one,
     // and leaving it behind leaves them.
-    for (const entry of [...(page.Versions ?? []), ...(page.DeleteMarkers ?? [])]) {
-      if (entry.Key !== key || !entry.VersionId) continue
+    const entries = [...(page.Versions ?? []), ...(page.DeleteMarkers ?? [])].filter(
+      (entry) => entry.Key === key && entry.VersionId,
+    )
+    if (entries.length === 0) return deleted
+
+    for (const entry of entries) {
       await s3.send(
-        new DeleteObjectCommand({ Bucket: bucket, Key: key, VersionId: entry.VersionId }),
+        new DeleteObjectCommand({ Bucket: bucket, Key: key, VersionId: entry.VersionId! }),
       )
       deleted += 1
     }
-
-    keyMarker = page.IsTruncated ? page.NextKeyMarker : undefined
-    versionMarker = page.IsTruncated ? page.NextVersionIdMarker : undefined
-  } while (keyMarker)
-
-  return deleted
+  }
 }
 
 /**

@@ -49,6 +49,15 @@ export type FakeS3 = {
   pageSize: number | undefined
   /** Ages a key's versions, for the sweeps that will only act on old ones. */
   backdate: (key: string, at: string) => void
+  /**
+   * Every listing asked to start from a version that is not there.
+   *
+   * S3 documents no answer for one, so a caller that asks has a bug whether or
+   * not it survives the reply. Recording them is what lets a test say "this
+   * never asks", which is the claim — outcomes cannot say it, because a caller
+   * that recovers from the refusal looks exactly like one that never asked.
+   */
+  invalidMarkers: { key: string; versionId: string }[]
   reset: () => void
   close: () => Promise<void>
 }
@@ -65,6 +74,7 @@ const readBody = async (request: IncomingMessage): Promise<Buffer> => {
 export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
   const store = new Map<string, Version[]>()
   const events: S3Event[] = []
+  const invalidMarkers: { key: string; versionId: string }[] = []
   const fake = { onRequest: undefined, pageSize: undefined } as {
     onRequest: FakeS3['onRequest']
     pageSize: number | undefined
@@ -81,10 +91,20 @@ export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
   /**
    * One page of the listing, and the markers to ask for the next.
    *
-   * A total order over (key, version) and a marker that means "everything after
-   * this pair" is what S3 offers, and it is why resuming is safe while versions
-   * are being deleted underneath: the marker is a position, not a handle on a
-   * listing somebody is holding open.
+   * Deliberately no more generous than S3's published contract, because a fake
+   * that is more generous is a fake that passes the tests and lets production
+   * break. Two rules, and the difference between them is the whole point:
+   *
+   * - **`key-marker` alone is defined for any string.** Listing begins after
+   *   that key in lexicographic order, whether or not such a key exists. That
+   *   is what makes it usable as a saved place: nothing has to survive.
+   * - **`version-id-marker` has to name an entry that is actually there.** It
+   *   is an opaque id and its position is a fact about the listing, not
+   *   something that can be computed from its characters. This fake used to
+   *   compare version ids lexicographically, which invented an ordering S3 does
+   *   not promise and quietly excused a caller that resumed from a version it
+   *   had just deleted. It now refuses, which is the loudest thing it can
+   *   honestly do about behaviour AWS leaves unspecified.
    */
   const listVersions = (
     prefix: string,
@@ -97,23 +117,23 @@ export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
       if (!key.startsWith(prefix)) continue
       for (const version of versions) all.push({ key, version })
     }
-    all.sort((a, b) =>
-      a.key === b.key
-        ? a.version.versionId < b.version.versionId
-          ? -1
-          : 1
-        : a.key < b.key
-          ? -1
-          : 1,
-    )
+    // Keys sort; versions within a key keep the order they were written, as
+    // S3's own order within a key is by recency and not by the id's characters.
+    all.sort((a, b) => (a.key === b.key ? 0 : a.key < b.key ? -1 : 1))
 
-    const after = keyMarker
-      ? all.filter(
-          ({ key, version }) =>
-            key > keyMarker ||
-            (key === keyMarker && (!versionIdMarker || version.versionId > versionIdMarker)),
-        )
-      : all
+    let after = all
+    if (keyMarker && versionIdMarker) {
+      const at = all.findIndex(
+        ({ key, version }) => key === keyMarker && version.versionId === versionIdMarker,
+      )
+      if (at < 0) {
+        invalidMarkers.push({ key: keyMarker, versionId: versionIdMarker })
+        throw new Error(`InvalidArgument: no such version to start from: ${keyMarker}`)
+      }
+      after = all.slice(at + 1)
+    } else if (keyMarker) {
+      after = all.filter(({ key }) => key > keyMarker)
+    }
     const page = after.slice(0, maxKeys)
     const truncated = after.length > page.length
     const last = page.at(-1)
@@ -266,6 +286,7 @@ export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
     versions: (key) => [...(store.get(key) ?? [])],
     keys: () => [...store.keys()],
     events,
+    invalidMarkers,
     get onRequest() {
       return fake.onRequest
     },
@@ -284,6 +305,7 @@ export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
     reset: () => {
       store.clear()
       events.length = 0
+      invalidMarkers.length = 0
       fake.onRequest = undefined
       fake.pageSize = undefined
     },
