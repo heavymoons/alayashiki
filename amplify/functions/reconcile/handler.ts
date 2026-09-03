@@ -4,13 +4,32 @@ import {
   S3Client,
 } from '@aws-sdk/client-s3'
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
-import { DynamoDBDocumentClient, GetCommand } from '@aws-sdk/lib-dynamodb'
+import {
+  DeleteCommand,
+  DynamoDBDocumentClient,
+  GetCommand,
+  QueryCommand,
+  UpdateCommand,
+} from '@aws-sdk/lib-dynamodb'
+
+import { WORKSPACE_ID } from '../../shared/constants'
+import { blobStatePk } from '../../shared/keys'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
 const s3 = new S3Client({})
 
 /** How long after an upload lapses before its leftovers are collected. */
 const GRACE_MS = 24 * 60 * 60 * 1000
+
+/**
+ * How many lapsed reservations one run settles.
+ *
+ * Each costs a claim, a listing, a delete per version and a delete of the row,
+ * inside a five-minute Lambda. Stopping while there is still time leaves the
+ * rest for tomorrow's run, which finds them exactly where this one left them —
+ * the rows are the work list, and they do not go anywhere.
+ */
+const MAX_RESERVATIONS_PER_RUN = 500
 
 const table = (variable: string): string => {
   const name = process.env[variable]
@@ -33,10 +52,10 @@ const table = (variable: string): string => {
  * an unexpired row, so past `expiresAt` plus a grace period, no pending row can
  * still become committed.
  */
-export const handler = async () => {
-  const bucket = table('ARTIFACT_BUCKET')
-  const cutoff = new Date(Date.now() - GRACE_MS).toISOString()
-
+const collectUnnamedCommitted = async (
+  bucket: string,
+  cutoff: string,
+): Promise<{ examined: number; deleted: number }> => {
   let keyMarker: string | undefined
   let versionMarker: string | undefined
   let examined = 0
@@ -101,6 +120,208 @@ export const handler = async () => {
     versionMarker = page.IsTruncated ? page.NextVersionIdMarker : undefined
   } while (keyMarker)
 
-  console.log(JSON.stringify({ event: 'reconcile.finished', examined, deleted }))
   return { examined, deleted }
+}
+
+/** Everything a key has ever been, versions and delete markers alike. */
+const deleteEveryVersion = async (bucket: string, key: string): Promise<number> => {
+  let keyMarker: string | undefined
+  let versionMarker: string | undefined
+  let deleted = 0
+
+  do {
+    const page = await s3.send(
+      new ListObjectVersionsCommand({
+        Bucket: bucket,
+        // A prefix is the nearest S3 offers to "this one key", so the entries
+        // are filtered to an exact match below: `committed/ab` is a prefix of
+        // `committed/abc`, and those are different bytes.
+        Prefix: key,
+        KeyMarker: keyMarker,
+        VersionIdMarker: versionMarker,
+        MaxKeys: 500,
+      }),
+    )
+
+    // Delete markers count. In a versioned bucket the versions live *under* one,
+    // and leaving it behind leaves them.
+    for (const entry of [...(page.Versions ?? []), ...(page.DeleteMarkers ?? [])]) {
+      if (entry.Key !== key || !entry.VersionId) continue
+      await s3.send(
+        new DeleteObjectCommand({ Bucket: bucket, Key: key, VersionId: entry.VersionId }),
+      )
+      deleted += 1
+    }
+
+    keyMarker = page.IsTruncated ? page.NextKeyMarker : undefined
+    versionMarker = page.IsTruncated ? page.NextVersionIdMarker : undefined
+  } while (keyMarker)
+
+  return deleted
+}
+
+/**
+ * Takes a lapsed reservation, so that nothing else can.
+ *
+ * The claim is a conditional update on the base table, never on the index that
+ * found the row: a secondary index is eventually consistent, so what it said
+ * about the row is at best what was true a moment ago. Whether this is still a
+ * reservation is a question only the item answers, and the answer has to be the
+ * same act as taking it — otherwise a writer going live between the read and
+ * the delete loses bytes it believes it committed.
+ */
+const claim = async (workspaceObjectId: string, s3Key: string): Promise<boolean> => {
+  try {
+    await db.send(
+      new UpdateCommand({
+        TableName: table('OBJECT_BLOB_TABLE'),
+        Key: { workspaceObjectId, s3Key },
+        UpdateExpression: 'SET #state = :reaping, blobStatePk = :pk',
+        ConditionExpression: '#state = :reserved',
+        ExpressionAttributeNames: { '#state': 'state' },
+        ExpressionAttributeValues: {
+          ':reaping': 'reaping',
+          ':reserved': 'reserved',
+          ':pk': blobStatePk(WORKSPACE_ID, 'reaping'),
+        },
+      }),
+    )
+    return true
+  } catch (error) {
+    if (error instanceof Error && error.name === 'ConditionalCheckFailedException') return false
+    throw error
+  }
+}
+
+/** One page at a time, up to the run's budget. */
+const lapsed = async (
+  state: 'reserved' | 'reaping',
+  cutoff: string,
+  budget: number,
+): Promise<{ workspaceObjectId: string; s3Key: string }[]> => {
+  const rows: { workspaceObjectId: string; s3Key: string }[] = []
+  let startKey: Record<string, unknown> | undefined
+
+  do {
+    const page = await db.send(
+      new QueryCommand({
+        TableName: table('OBJECT_BLOB_TABLE'),
+        IndexName: 'byStateReserved',
+        KeyConditionExpression: 'blobStatePk = :pk AND reservedUntil <= :cutoff',
+        ExpressionAttributeValues: {
+          ':pk': blobStatePk(WORKSPACE_ID, state),
+          ':cutoff': cutoff,
+        },
+        ExclusiveStartKey: startKey,
+      }),
+    )
+    for (const item of page.Items ?? []) {
+      rows.push({
+        workspaceObjectId: String(item.workspaceObjectId),
+        s3Key: String(item.s3Key),
+      })
+      if (rows.length >= budget) return rows
+    }
+    startKey = page.LastEvaluatedKey
+  } while (startKey)
+
+  return rows
+}
+
+/**
+ * Settles reservations nothing ever went live with.
+ *
+ * A reservation is written before its bytes and stays behind whenever the
+ * transaction that would have named them did not commit — a PUT that never
+ * came, a compare-and-swap that lost, a Lambda that died mid-way. Ordinary
+ * operation produces them, which is why collecting them is ordinary work rather
+ * than repair.
+ *
+ * `live` rows are not read at all: they carry no index key, so they are not in
+ * the work list to begin with. That is the safety property, and it is
+ * structural rather than a condition somebody has to remember to write.
+ *
+ * The whole listing is gathered before anything is claimed. Claiming moves a
+ * row into another partition of the same index, and paging through an index
+ * whose rows are leaving underneath the cursor skips whatever slid past it.
+ */
+const collectLapsedReservations = async (
+  bucket: string,
+  cutoff: string,
+): Promise<{ settled: number; versionsDeleted: number }> => {
+  let settled = 0
+  let versionsDeleted = 0
+
+  // `reaping` first: those are claims an earlier run took and did not finish,
+  // and they cannot be claimed again — the claim is what made the writer lose,
+  // and it has already been made. Their bytes are still in the bucket, which is
+  // the one state that must not be left alone.
+  for (const state of ['reaping', 'reserved'] as const) {
+    const budget = MAX_RESERVATIONS_PER_RUN - settled
+    if (budget <= 0) break
+
+    for (const row of await lapsed(state, cutoff, budget)) {
+      if (state === 'reserved' && !(await claim(row.workspaceObjectId, row.s3Key))) {
+        // Somebody went live, or another run took it. Either way it is not this
+        // run's to delete.
+        continue
+      }
+
+      versionsDeleted += await deleteEveryVersion(bucket, row.s3Key)
+
+      // The row goes last, and only on the claim it still holds. Between the
+      // two, a crash leaves a `reaping` row whose bytes may or may not be gone,
+      // and the next run finishes the job — deleting a version that is already
+      // deleted costs nothing, while a row deleted first would take its own
+      // bytes out of reach for good.
+      await db.send(
+        new DeleteCommand({
+          TableName: table('OBJECT_BLOB_TABLE'),
+          Key: { workspaceObjectId: row.workspaceObjectId, s3Key: row.s3Key },
+          ConditionExpression: '#state = :reaping',
+          ExpressionAttributeNames: { '#state': 'state' },
+          ExpressionAttributeValues: { ':reaping': 'reaping' },
+        }),
+      )
+      settled += 1
+      console.log(
+        JSON.stringify({ event: 'reconcile.reservation_settled', s3Key: row.s3Key, from: state }),
+      )
+    }
+  }
+
+  return { settled, versionsDeleted }
+}
+
+/**
+ * The daily sweep: bytes nothing names, from both directions.
+ *
+ * Two passes, because there are two ways for a version to end up unnamed. A
+ * reservation left behind is the writer's own record that it meant to write
+ * something and did not, and settling it deletes the key it named. The older
+ * pass over `committed/` catches what predates reservations entirely, and stays
+ * until the backfill has given every one of those a row.
+ */
+export const handler = async () => {
+  const bucket = table('ARTIFACT_BUCKET')
+  const cutoff = new Date(Date.now() - GRACE_MS).toISOString()
+
+  const committed = await collectUnnamedCommitted(bucket, cutoff)
+  const reservations = await collectLapsedReservations(bucket, cutoff)
+
+  console.log(
+    JSON.stringify({
+      event: 'reconcile.finished',
+      examined: committed.examined,
+      deleted: committed.deleted,
+      reservationsSettled: reservations.settled,
+      reservationVersionsDeleted: reservations.versionsDeleted,
+    }),
+  )
+  return {
+    examined: committed.examined,
+    deleted: committed.deleted,
+    reservationsSettled: reservations.settled,
+    reservationVersionsDeleted: reservations.versionsDeleted,
+  }
 }
