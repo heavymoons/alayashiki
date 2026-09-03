@@ -24,6 +24,8 @@ type Version = {
   /** A delete marker is a version with no bytes. */
   deleteMarker: boolean
   body: Buffer
+  /** When these bytes appeared. A sweep that deletes reads it, so it is not decoration. */
+  lastModified: string
   contentType?: string
   checksumSha256?: string
 }
@@ -45,6 +47,8 @@ export type FakeS3 = {
   onRequest: ((event: S3Event) => Promise<void> | void) | undefined
   /** Forces the listing to truncate, so paging and resuming can be seen at all. */
   pageSize: number | undefined
+  /** Ages a key's versions, for the sweeps that will only act on old ones. */
+  backdate: (key: string, at: string) => void
   reset: () => void
   close: () => Promise<void>
 }
@@ -66,10 +70,10 @@ export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
     pageSize: number | undefined
   }
 
-  const put = (key: string, version: Omit<Version, 'versionId'>): string => {
+  const put = (key: string, version: Omit<Version, 'versionId' | 'lastModified'>): string => {
     const versionId = randomUUID()
     const versions = store.get(key) ?? []
-    versions.push({ ...version, versionId })
+    versions.push({ ...version, versionId, lastModified: new Date().toISOString() })
     store.set(key, versions)
     return versionId
   }
@@ -118,7 +122,7 @@ export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
       const tag = version.deleteMarker ? 'DeleteMarker' : 'Version'
       return (
         `<${tag}><Key>${escapeXml(key)}</Key><VersionId>${version.versionId}</VersionId>` +
-        `<IsLatest>false</IsLatest><LastModified>2026-01-01T00:00:00.000Z</LastModified>` +
+        `<IsLatest>false</IsLatest><LastModified>${version.lastModified}</LastModified>` +
         (version.deleteMarker ? '' : `<ETag>&quot;x&quot;</ETag><Size>${version.body.length}</Size>`) +
         `</${tag}>`
       )
@@ -273,6 +277,9 @@ export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
     },
     set pageSize(size: number | undefined) {
       fake.pageSize = size
+    },
+    backdate: (key, at) => {
+      for (const version of store.get(key) ?? []) version.lastModified = at
     },
     reset: () => {
       store.clear()

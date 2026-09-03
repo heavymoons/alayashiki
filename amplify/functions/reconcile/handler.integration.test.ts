@@ -2,7 +2,7 @@ import { DeleteObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client
 import { DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand } from '@aws-sdk/lib-dynamodb'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-import { WORKSPACE_ID } from '../../shared/constants'
+import { BACKFILL_COMPLETE_PHASE, WORKSPACE_ID } from '../../shared/constants'
 import { blobStatePk, workspaceObjectId } from '../../shared/keys'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { startFakeS3 } from '../../testing/s3'
@@ -29,7 +29,14 @@ type LegacyPass = (
   bucket: string,
   cutoff: string,
   deadline: number,
-) => Promise<{ examined: number; deleted: number; resumed: boolean; suspended: boolean }>
+  backfilled: boolean,
+) => Promise<{
+  examined: number
+  deleted: number
+  ownerless: number
+  resumed: boolean
+  suspended: boolean
+}>
 
 let handler: Handler
 let collectUnnamedCommitted: LegacyPass
@@ -229,6 +236,84 @@ describe.skipIf(!available)('two work queues, one invocation', () => {
   })
 })
 
+describe.skipIf(!available)('versions no object can reach', () => {
+  const raise = (up: boolean) =>
+    up
+      ? db.send(
+          new PutCommand({
+            TableName: tableName('BackfillState', suffix),
+            Item: {
+              phase: BACKFILL_COMPLETE_PHASE,
+              finishedAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            },
+          }),
+        )
+      : db.send(
+          new DeleteCommand({
+            TableName: tableName('BackfillState', suffix),
+            Key: { phase: BACKFILL_COMPLETE_PHASE },
+          }),
+        )
+
+  it('leaves an orphan alone while the backfill flag is down', async () => {
+    const key = 'committed/orphan-early'
+    await write(key)
+    fake.backdate(key, longAgo)
+    await raise(false)
+
+    await handler()
+
+    // No artifact row and no blob row — but with the backfill unfinished, that
+    // is also what a key whose relation has simply not been written yet looks
+    // like. The two are indistinguishable, and only one of them is safe to act
+    // on.
+    expect(fake.versions(key)).toHaveLength(1)
+  })
+
+  it('deletes it once the flag says every older key has a row', async () => {
+    const key = 'committed/orphan-early'
+    await raise(true)
+
+    const result = await handler()
+
+    // These are the bytes a `putFile` left when it wrote them and then died
+    // before its transaction. No purge could ever have collected them: a purge
+    // starts from an object, and this belongs to none.
+    expect(fake.versions(key)).toEqual([])
+    expect(Number(result.ownerless)).toBeGreaterThan(0)
+  })
+
+  it('spares a key an object still names', async () => {
+    const key = 'committed/orphan-owned'
+    await write(key)
+    fake.backdate(key, longAgo)
+    await reserve({ objectId: 'obj-owner', s3Key: key, state: 'live' })
+    await raise(true)
+
+    await handler()
+
+    // There is no artifact row for it — the case the backfill exists to cover,
+    // where the row expired and the revision's snapshot is all that is left.
+    // Deleting on the artifact row's absence alone would take those bytes.
+    expect(fake.versions(key)).toHaveLength(1)
+  })
+
+  it('spares one too young for an index to have caught up on', async () => {
+    const key = 'committed/orphan-fresh'
+    await write(key)
+    await raise(true)
+
+    await handler()
+
+    // The lookup that says nobody owns this is an index, and an index proves
+    // nothing about a row written a moment ago. A day of age is what makes its
+    // silence mean something, and this version does not have it.
+    expect(fake.versions(key)).toHaveLength(1)
+    await raise(false)
+  })
+})
+
 describe.skipIf(!available)('walking a prefix too long for one invocation', () => {
   const keys = ['committed/sweep-1', 'committed/sweep-2', 'committed/sweep-3']
 
@@ -275,17 +360,17 @@ describe.skipIf(!available)('walking a prefix too long for one invocation', () =
     // same either way.
     const expired = () => Date.now() - 1
 
-    const first = await collectUnnamedCommitted(bucket, cutoff, expired())
+    const first = await collectUnnamedCommitted(bucket, cutoff, expired(), false)
     expect(first).toMatchObject({ examined: 1, deleted: 1, resumed: false, suspended: true })
     expect((await cursor())?.keyMarker).toBe(keys[0])
 
-    const second = await collectUnnamedCommitted(bucket, cutoff, expired())
+    const second = await collectUnnamedCommitted(bucket, cutoff, expired(), false)
     // Resumed, not restarted. Starting over is the failure this exists to stop:
     // it would read the same opening range every day and never the rest.
     expect(second).toMatchObject({ examined: 1, deleted: 1, resumed: true, suspended: true })
     expect((await cursor())?.keyMarker).toBe(keys[1])
 
-    const third = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 60_000)
+    const third = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 60_000, false)
     expect(third).toMatchObject({ examined: 1, deleted: 1, resumed: true, suspended: false })
     // Reaching the end is said by having no row: the next run starts at the
     // beginning, and "at the end" and "at the beginning" stay distinguishable.
