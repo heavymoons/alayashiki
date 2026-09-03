@@ -5,7 +5,7 @@ import { DynamoDBDocumentClient, GetCommand, PutCommand, UpdateCommand } from '@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { EPHEMERAL_RETENTION_DAYS, WORKSPACE_ID } from '../../shared/constants'
-import { blobStatePk, workspaceObjectId } from '../../shared/keys'
+import { blobStatePk, parentNamePk, parentNameSk, workspaceObjectId } from '../../shared/keys'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { startFakeS3 } from '../../testing/s3'
 import type { FakeS3 } from '../../testing/s3'
@@ -69,7 +69,17 @@ const makeFile = async (objectId: string): Promise<string> => {
   await db.send(
     new PutCommand({
       TableName: tableName('FileFacet', suffix),
-      Item: { workspaceId: WORKSPACE_ID, objectId, parentObjectId: 'root', normalizedName: objectId },
+      Item: {
+        workspaceId: WORKSPACE_ID,
+        objectId,
+        parentObjectId: 'root',
+        normalizedName: objectId,
+        // A file somebody can already see carries the keys of its parent's
+        // listing. Leaving them off made this a file waiting for its first
+        // bytes, which is a different thing and now behaves differently.
+        parentNamePk: parentNamePk(WORKSPACE_ID, 'root'),
+        parentNameSk: parentNameSk(objectId, objectId),
+      },
     }),
   )
   return revisionId
@@ -445,5 +455,121 @@ describe.skipIf(!available)('how long the bytes are kept', () => {
     const link = await call('getDownloadUrl', { objectId, revisionId: older.revisionId })
     expect(link.expiresAt).toBeUndefined()
     expect(link.expiresInSeconds).toBe(300)
+  })
+})
+
+describe.skipIf(!available)('a file that appears when its bytes do', () => {
+  const facetOf = async (objectId: string) => {
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: tableName('FileFacet', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+        ConsistentRead: true,
+      }),
+    )
+    return Item
+  }
+
+  /** A file node made the way an upload makes one: real, and not yet shown. */
+  const makeUnlisted = async (objectId: string, parentObjectId: string): Promise<string> => {
+    const revisionId = `${objectId}-initial`
+    await db.send(
+      new PutCommand({
+        TableName: tableName('Object', suffix),
+        Item: {
+          workspaceId: WORKSPACE_ID,
+          objectId,
+          kind: 'file',
+          title: `${objectId}.bin`,
+          currentRevisionId: revisionId,
+          createdAt: 'now',
+          updatedAt: 'now',
+        },
+      }),
+    )
+    await db.send(
+      new PutCommand({
+        TableName: tableName('FileFacet', suffix),
+        Item: {
+          workspaceId: WORKSPACE_ID,
+          objectId,
+          parentObjectId,
+          normalizedName: objectId,
+          // No `parentNamePk` / `parentNameSk`: that absence is what unlisted is.
+        },
+      }),
+    )
+    return revisionId
+  }
+
+  beforeAll(async () => {
+    if (!available) return
+    await db.send(
+      new PutCommand({
+        TableName: tableName('Object', suffix),
+        Item: {
+          workspaceId: WORKSPACE_ID,
+          objectId: 'holder',
+          kind: 'directory',
+          title: 'holder',
+          currentRevisionId: 'holder-initial',
+          createdAt: 'now',
+          updatedAt: 'now',
+        },
+      }),
+    )
+    await db.send(
+      new PutCommand({
+        TableName: tableName('FileFacet', suffix),
+        Item: {
+          workspaceId: WORKSPACE_ID,
+          objectId: 'holder',
+          normalizedName: 'holder',
+          childCount: 0,
+        },
+      }),
+    )
+  })
+
+  it('publishes it in the transaction that records the bytes, and counts it then', async () => {
+    const objectId = 'file-unlisted'
+    const revisionId = await makeUnlisted(objectId, 'holder')
+    const artifactId = await initiate(objectId, Buffer.from('hello'))
+
+    // Still nothing to see: the reservation exists and the bytes are in the
+    // bucket, and neither of those is a file anybody was shown.
+    expect((await facetOf(objectId))?.parentNamePk).toBeUndefined()
+    expect((await facetOf('holder'))?.childCount).toBe(0)
+
+    await call('completeUpload', { artifactId, objectId, expectedRevisionId: revisionId })
+
+    // The commit is what shows it. Nothing between the two depended on whoever
+    // was uploading still being there.
+    const facet = await facetOf(objectId)
+    expect(facet?.parentNamePk).toBeTruthy()
+    expect(String(facet?.parentNameSk)).toContain(objectId)
+    expect((await facetOf('holder'))?.childCount).toBe(1)
+  })
+
+  it('does not count a file that was already shown a second time', async () => {
+    const objectId = 'file-replaced'
+    let revisionId = await makeUnlisted(objectId, 'holder')
+
+    const first = await initiate(objectId, Buffer.from('one'))
+    const committed = await call('completeUpload', {
+      artifactId: first,
+      objectId,
+      expectedRevisionId: revisionId,
+    })
+    revisionId = String(committed.revisionId)
+    const counted = Number((await facetOf('holder'))?.childCount)
+
+    const second = await initiate(objectId, Buffer.from('two'))
+    await call('completeUpload', { artifactId: second, objectId, expectedRevisionId: revisionId })
+
+    // A replacement is not a new child. The counter decides whether a directory
+    // may be deleted, and one that climbed with every upload would refuse for
+    // ever.
+    expect(Number((await facetOf('holder'))?.childCount)).toBe(counted)
   })
 })

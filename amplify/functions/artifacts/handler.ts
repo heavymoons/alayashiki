@@ -28,6 +28,8 @@ import {
   actorPk,
   actorSk,
   kindUpdatedSk,
+  parentNamePk,
+  parentNameSk,
   tagSk,
   workspaceObjectId,
   wsUpdatedSk,
@@ -342,6 +344,27 @@ const completeUpload = async (event: ResolverEvent<CompleteArgs>) => {
   )
   if (!object) throw new Error('no such file')
 
+  /*
+   * Whether this file has ever been shown.
+   *
+   * A node created for an upload is deliberately kept out of its parent's
+   * listing until the bytes are here: it has to exist before an upload can be
+   * reserved against it, and one that is listed in between is a file that can
+   * be seen and cannot be opened. Whoever was uploading may never come back —
+   * the tab closes, the machine sleeps — so the publishing cannot be theirs to
+   * do. It is this transaction's, which is the one that makes the file mean
+   * something.
+   */
+  const { Item: facet } = await db.send(
+    new GetCommand({
+      TableName: table('FILE_FACET_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, objectId },
+      ConsistentRead: true,
+    }),
+  )
+  const publishing = Boolean(facet) && !facet!.parentNamePk
+  const parentObjectId = facet?.parentObjectId ? String(facet.parentObjectId) : undefined
+
   // Every tag row's sort key carries the object's update time, so a write that
   // leaves them behind puts this file in the wrong place in every tag listing.
   const { Items: tagRows } = await db.send(
@@ -420,14 +443,47 @@ const completeUpload = async (event: ResolverEvent<CompleteArgs>) => {
             TableName: table('FILE_FACET_TABLE'),
             Key: { workspaceId: WORKSPACE_ID, objectId },
             UpdateExpression:
-              'SET currentArtifactId = :artifact, size = :size, declaredMimeType = :mime',
+              'SET currentArtifactId = :artifact, size = :size, declaredMimeType = :mime' +
+              (publishing ? ', parentNamePk = :parentPk, parentNameSk = :parentSk' : ''),
             ExpressionAttributeValues: {
               ':artifact': artifactId,
               ':size': Number(artifact.size),
               ':mime': artifact.declaredMimeType ? String(artifact.declaredMimeType) : null,
+              ...(publishing
+                ? {
+                    ':parentPk': parentNamePk(WORKSPACE_ID, String(parentObjectId)),
+                    ':parentSk': parentNameSk(String(facet!.normalizedName ?? ''), objectId),
+                  }
+                : {}),
             },
           },
         },
+        // A file appearing in a directory is a child of it, and the counter is
+        // what decides whether that directory may be deleted. It was not
+        // incremented while the file was unlisted, for the same reason.
+        ...(publishing && parentObjectId
+          ? [
+              {
+                ConditionCheck: {
+                  TableName: table('OBJECT_TABLE'),
+                  Key: { workspaceId: WORKSPACE_ID, objectId: parentObjectId },
+                  ConditionExpression:
+                    'attribute_exists(objectId) AND kind = :directory AND' +
+                    ' attribute_not_exists(deletedAt)',
+                  ExpressionAttributeValues: { ':directory': 'directory' },
+                },
+              },
+              {
+                Update: {
+                  TableName: table('FILE_FACET_TABLE'),
+                  Key: { workspaceId: WORKSPACE_ID, objectId: parentObjectId },
+                  UpdateExpression: 'ADD childCount :one',
+                  ConditionExpression: 'attribute_exists(objectId)',
+                  ExpressionAttributeValues: { ':one': 1 },
+                },
+              },
+            ]
+          : []),
         ...(tagRows ?? []).map((row) => ({
           Update: {
             TableName: table('OBJECT_TAG_TABLE'),
