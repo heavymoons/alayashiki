@@ -84,14 +84,39 @@ const BUDGET_MS = 13 * 60 * 1000
 /** Small enough that a page's worth of per-row writes fits comfortably inside the budget check. */
 const SCAN_PAGE = 200
 
+/**
+ * How many carriers of one tag are read between two chances to stop.
+ *
+ * Recounting a tag walks every object carrying it, and nothing bounds how many
+ * that is — a tag on a million objects is a legal tag. So the walk is what has
+ * to be interruptible, and this is the work it commits to before looking at the
+ * clock again. A hundred is one query, and for a pair a hundred point reads
+ * beside it: a fraction of a second, whatever the tag.
+ */
+const CARRIER_PAGE = 100
+
 const table = (variable: string): string => {
   const name = process.env[variable]
   if (!name) throw new Error(`${variable} is not set`)
   return name
 }
 
+/**
+ * Where a row that could not be finished in one invocation had got to.
+ *
+ * `key` names the row it belongs to — the tag, or the pair — so a resumed run
+ * that finds itself somewhere else discards it rather than counting one row's
+ * progress against another.
+ */
+type RowProgress = {
+  key: string
+  cursor?: Record<string, unknown>
+  tally: Record<string, unknown>
+}
+
 type PhaseState = {
   cursor?: Record<string, unknown>
+  row?: RowProgress
   generation: string
   finished: boolean
   missing: number
@@ -107,6 +132,7 @@ const readPhase = async (phase: string): Promise<PhaseState> => {
   )
   return {
     cursor: (Item?.cursor as Record<string, unknown> | undefined) ?? undefined,
+    row: (Item?.row as RowProgress | undefined) ?? undefined,
     // A resumed phase keeps the generation it started with. Minting a new one
     // would orphan the marks already written under the old one.
     generation: Item?.generation ? String(Item.generation) : new Date().toISOString(),
@@ -119,19 +145,26 @@ const savePhase = async (
   phase: string,
   generation: string,
   cursor: Record<string, unknown> | undefined,
+  row: RowProgress | undefined,
 ): Promise<void> => {
   await db.send(
     new UpdateCommand({
       TableName: table('BACKFILL_STATE_TABLE'),
       Key: { phase },
       UpdateExpression:
-        'SET generation = :gen, #cursor = :cursor, updatedAt = :now, #typename = :type',
-      // `cursor` is a reserved word in an expression, as is `__typename` by
-      // virtue of starting with an underscore.
-      ExpressionAttributeNames: { '#cursor': 'cursor', '#typename': '__typename' },
+        'SET generation = :gen, #cursor = :cursor, #row = :row, updatedAt = :now,' +
+        ' #typename = :type',
+      // `cursor` and `row` are reserved words in an expression, as is
+      // `__typename` by virtue of starting with an underscore.
+      ExpressionAttributeNames: {
+        '#cursor': 'cursor',
+        '#row': 'row',
+        '#typename': '__typename',
+      },
       ExpressionAttributeValues: {
         ':gen': generation,
         ':cursor': cursor ?? null,
+        ':row': row ?? null,
         ':now': new Date().toISOString(),
         ':type': 'BackfillState',
       },
@@ -146,8 +179,12 @@ const finishPhase = async (phase: string, generation: string): Promise<void> => 
       Key: { phase },
       UpdateExpression:
         'SET generation = :gen, finishedAt = :now, updatedAt = :now, #typename = :type' +
-        ' REMOVE #cursor',
-      ExpressionAttributeNames: { '#cursor': 'cursor', '#typename': '__typename' },
+        ' REMOVE #cursor, #row',
+      ExpressionAttributeNames: {
+        '#cursor': 'cursor',
+        '#row': 'row',
+        '#typename': '__typename',
+      },
       ExpressionAttributeValues: {
         ':gen': generation,
         ':now': new Date().toISOString(),
@@ -274,29 +311,139 @@ const keysOfArtifact = (
   ]
 }
 
-/** Which objects carry a tag, and when each was last written. */
-const objectsCarrying = async (tag: string): Promise<Map<string, string>> => {
-  const carriers = new Map<string, string>()
-  let startKey: Record<string, unknown> | undefined
+/**
+ * What a recount needs to know about a tag, and all it needs to know.
+ *
+ * Never the carriers themselves. Nothing bounds how many objects carry a tag,
+ * so a set of them is a set with no ceiling, and holding one is how a recount
+ * runs a Lambda out of memory on the very tag most worth counting. What the row
+ * is rebuilt from is a running count, the latest stamp seen, and one bucket per
+ * week kept — at most eight numbers, whatever the tag.
+ */
+type TagTally = { count: number; lastUsedAt: string; weeks: Record<string, number> }
+
+const emptyTagTally = (): TagTally => ({ count: 0, lastUsedAt: '', weeks: {} })
+
+/** What a pair needs: how many objects carry both, and when that was last true. */
+type PairTally = { count: number; lastSeenAt: string }
+
+const emptyPairTally = (): PairTally => ({ count: 0, lastSeenAt: '' })
+
+type Walk<Tally> = {
+  done: boolean
+  cursor?: Record<string, unknown>
+  tally: Tally
+}
+
+/** One page of a tag's carriers, from the index that answers "who carries this". */
+const carrierPage = async (tag: string, cursor: Record<string, unknown> | undefined) =>
+  db.send(
+    new QueryCommand({
+      TableName: table('OBJECT_TAG_TABLE'),
+      IndexName: 'byTag',
+      KeyConditionExpression: 'tagPk = :pk',
+      ExpressionAttributeValues: { ':pk': tagPk(WORKSPACE_ID, tag) },
+      ExclusiveStartKey: cursor,
+      Limit: CARRIER_PAGE,
+    }),
+  )
+
+/**
+ * Counts a tag's carriers, stopping wherever the clock says to.
+ *
+ * The walk itself is the unbounded thing, so the walk is what is interruptible:
+ * it folds each page into the tally and gives back both the tally and the place
+ * to carry on from. Its caller writes those to the phase row, and the next
+ * invocation hands them back.
+ *
+ * The week the horizon is measured from is the run's own, not the tag's last
+ * use. That is what the live writers do — `updateTagStats` prunes relative to
+ * the moment it writes — and it is also what keeps the tally finite: a horizon
+ * that moved with the data would let one bucket exist per week the workspace
+ * has ever seen.
+ */
+const countCarriers = async (
+  tag: string,
+  start: Walk<TagTally>,
+  horizon: Date,
+  deadline: number,
+): Promise<Walk<TagTally>> => {
+  let cursor = start.cursor
+  const tally: TagTally = { ...start.tally, weeks: { ...start.tally.weeks } }
 
   do {
-    const page = await db.send(
-      new QueryCommand({
-        TableName: table('OBJECT_TAG_TABLE'),
-        IndexName: 'byTag',
-        KeyConditionExpression: 'tagPk = :pk',
-        ExpressionAttributeValues: { ':pk': tagPk(WORKSPACE_ID, tag) },
-        ExclusiveStartKey: startKey,
-      }),
-    )
+    const page = await carrierPage(tag, cursor)
     for (const item of page.Items ?? []) {
-      carriers.set(String(item.objectId), String(item.updatedAt ?? ''))
+      tally.count += 1
+      const stamp = String(item.updatedAt ?? '')
+      if (stamp > tally.lastUsedAt) tally.lastUsedAt = stamp
+      const at = new Date(stamp)
+      if (Number.isNaN(at.getTime()) || at < horizon) continue
+      const attribute = weekAttribute(isoWeek(at))
+      tally.weeks[attribute] = (tally.weeks[attribute] ?? 0) + 1
     }
-    startKey = page.LastEvaluatedKey
-  } while (startKey)
 
-  return carriers
+    cursor = page.LastEvaluatedKey
+    if (cursor && Date.now() >= deadline) return { done: false, cursor, tally }
+  } while (cursor)
+
+  return { done: true, tally }
 }
+
+/**
+ * Counts the objects carrying both of a pair's tags, stopping where told.
+ *
+ * One side drives and the other is asked per object, rather than both sides
+ * being gathered and intersected. Two sets in memory is two ceilings nobody
+ * set; a point read per carrier is a fixed cost per row and needs nothing kept
+ * but a number and a place. The read goes to the base table, where the answer
+ * is strongly consistent — the driving side is an index because only an index
+ * can answer "who carries this", but "does this object also carry that" is a
+ * key, and a key deserves the certain answer.
+ *
+ * Which side drives is fixed by the pair's own spelling, because a resumed run
+ * has to walk the side its saved place refers to.
+ */
+const countBothCarriers = async (
+  driving: string,
+  other: string,
+  start: Walk<PairTally>,
+  deadline: number,
+): Promise<Walk<PairTally>> => {
+  let cursor = start.cursor
+  const tally: PairTally = { ...start.tally }
+
+  do {
+    const page = await carrierPage(driving, cursor)
+    for (const item of page.Items ?? []) {
+      const { Item } = await db.send(
+        new GetCommand({
+          TableName: table('OBJECT_TAG_TABLE'),
+          Key: {
+            workspaceObjectId: workspaceObjectId(WORKSPACE_ID, String(item.objectId)),
+            tag: other,
+          },
+          ConsistentRead: true,
+        }),
+      )
+      if (!Item) continue
+      tally.count += 1
+      const stamp = String(item.updatedAt ?? '')
+      if (stamp > tally.lastSeenAt) tally.lastSeenAt = stamp
+    }
+
+    cursor = page.LastEvaluatedKey
+    if (cursor && Date.now() >= deadline) return { done: false, cursor, tally }
+  } while (cursor)
+
+  return { done: true, tally }
+}
+
+/** Whether a saved place belongs to the row about to be worked on. */
+const resumeOf = <Tally>(row: RowProgress | undefined, key: string, empty: Tally): Walk<Tally> =>
+  row?.key === key
+    ? { done: false, cursor: row.cursor, tally: row.tally as Tally }
+    : { done: false, tally: empty }
 
 /**
  * A tag's row, rebuilt rather than corrected.
@@ -315,22 +462,9 @@ const objectsCarrying = async (tag: string): Promise<Map<string, string>> => {
  * against a drift that has been accumulating for as long as the workspace has
  * existed.
  */
-const rebuildTagStat = async (
-  tag: string,
-  carriers: Map<string, string>,
-  seenBy: string,
-): Promise<void> => {
-  const stamps = [...carriers.values()].filter(Boolean).sort()
-  const lastUsedAt = stamps.at(-1) ?? new Date().toISOString()
-  const horizon = new Date(Date.parse(lastUsedAt) - WEEKS_KEPT * 7 * 86_400_000)
-
-  const weeks: Record<string, number> = {}
-  for (const stamp of stamps) {
-    const at = new Date(stamp)
-    if (Number.isNaN(at.getTime()) || at < horizon) continue
-    const attribute = weekAttribute(isoWeek(at))
-    weeks[attribute] = (weeks[attribute] ?? 0) + 1
-  }
+const rebuildTagStat = async (tag: string, tally: TagTally, seenBy: string): Promise<void> => {
+  const lastUsedAt = tally.lastUsedAt || new Date().toISOString()
+  const weeks = tally.weeks
 
   await db.send(
     new PutCommand({
@@ -339,7 +473,7 @@ const rebuildTagStat = async (
         workspaceId: WORKSPACE_ID,
         tag,
         namespace: namespaceOf(tag),
-        count: carriers.size,
+        count: tally.count,
         lastUsedAt,
         tagNamespacePk: `WS#${WORKSPACE_ID}#NS#${namespaceOf(tag)}`,
         // Recency is what this index orders by, so it is keyed on when the tag
@@ -383,29 +517,42 @@ const removable = (touchedAt: unknown, carriers: number, generation: string): bo
   return !(typeof touchedAt === 'string' && touchedAt >= generation)
 }
 
-type Visit = (item: Record<string, unknown>, state: PhaseState) => Promise<number>
+/**
+ * What one row's work came to.
+ *
+ * `done: false` means the clock ran out inside the row, and `row` is where to
+ * pick it up. Only the recounting passes can answer that way; everything else
+ * finishes a row or throws.
+ */
+type VisitResult = { done: boolean; written: number; row?: RowProgress }
+
+type Visit = (
+  item: Record<string, unknown>,
+  state: PhaseState,
+  deadline: number,
+) => Promise<VisitResult>
 
 /** The scanned table's own key, taken from a row so the scan can resume after it. */
 type KeyOf = (item: Record<string, unknown>) => Record<string, unknown>
 
 /**
- * One pass over one table, remembering where it stopped.
+ * One pass over one table, remembering where it stopped — at two depths.
  *
- * The budget is checked between rows and the place saved is the row just
- * finished, not the page it came from. `ExclusiveStartKey` accepts any item's
- * key rather than only a page boundary, which is what makes that possible — and
- * it is the difference between a run that advances and one that does not. Rows
- * here cost wildly different amounts: marking an object's topic pairs is up to
- * 780 writes, so a page of two hundred of them is work no invocation can
- * finish, and a page-granular place meant every run redid the same page and got
- * no further.
+ * Between rows, the place saved is the row just finished, not the page it came
+ * from. `ExclusiveStartKey` takes any item's key and not only a page boundary,
+ * which is what makes that possible, and it is the difference between a run
+ * that advances and one that does not: rows here cost wildly different amounts,
+ * and a page of two hundred expensive ones is work no invocation can finish.
  *
- * What that leaves is a bound on one row rather than on a page, and each pass
- * has one. A marking row is capped by `MAX_TAGS_PER_OBJECT`, which the write
- * transactions already enforce: forty tags make 780 pairs, a few seconds of
- * sequential writes against a budget of minutes. A recounting row pages an
- * index once per megabyte of tag rows, not once per row. So every row finishes,
- * and every invocation therefore advances by at least one.
+ * Inside a row, for the passes where one row is itself unbounded. A recount
+ * walks every object carrying a tag and nothing caps how many that is, so the
+ * row hands back where it got to and the place recorded stays *before* it —
+ * the next invocation is given the same row again, along with what it had
+ * already counted. Saving the row's own key there instead would skip it.
+ *
+ * Between them the two guarantee the pass advances. Every invocation either
+ * finishes a row or carries one further along, and neither can be undone by
+ * the next.
  *
  * A page boundary still saves, for the ordinary case where the budget is
  * nowhere near spent: an unplanned death then costs the page in flight rather
@@ -422,6 +569,9 @@ const scanPhase = async (
   if (state.finished) return { finished: true, written: 0 }
 
   let cursor = state.cursor
+  // Where a suspension records itself: after the last row actually finished,
+  // which is not where the scan is reading from once a page is under way.
+  let resumeFrom = state.cursor
   let written = 0
 
   do {
@@ -434,18 +584,32 @@ const scanPhase = async (
     )
 
     for (const item of page.Items ?? []) {
-      written += await visit(item, state)
+      const outcome = await visit(item, state, deadline)
+      written += outcome.written
+
+      if (!outcome.done) {
+        await savePhase(phase, state.generation, resumeFrom, outcome.row)
+        return { finished: false, written }
+      }
+
+      // A finished row invalidates whatever progress was carried into it.
+      state.row = undefined
+      resumeFrom = keyOf(item)
+
       // Checked after the row rather than before it, so a run always moves.
       // Stopping before doing anything is how a budget too small for one row
       // would spin forever.
       if (Date.now() >= deadline) {
-        await savePhase(phase, state.generation, keyOf(item))
+        await savePhase(phase, state.generation, resumeFrom, undefined)
         return { finished: false, written }
       }
     }
 
     cursor = page.LastEvaluatedKey
-    if (cursor) await savePhase(phase, state.generation, cursor)
+    if (cursor) {
+      resumeFrom = cursor
+      await savePhase(phase, state.generation, cursor, undefined)
+    }
   } while (cursor)
 
   await finishPhase(phase, state.generation)
@@ -471,7 +635,7 @@ const visitors: Record<Phase, { table: string; visit: Visit; keyOf: KeyOf }> = {
         })
         if (created) written += 1
       }
-      return written
+      return { done: true, written }
     },
   },
 
@@ -489,7 +653,7 @@ const visitors: Record<Phase, { table: string; visit: Visit; keyOf: KeyOf }> = {
         })
         if (created) written += 1
       }
-      return written
+      return { done: true, written }
     },
   },
 
@@ -511,19 +675,34 @@ const visitors: Record<Phase, { table: string; visit: Visit; keyOf: KeyOf }> = {
           ExpressionAttributeValues: { ':gen': state.generation },
         }),
       )
-      return 1
+      return { done: true, written: 1 }
     },
   },
 
   tags: {
     table: 'TAG_STAT_TABLE',
     keyOf: (item) => ({ workspaceId: String(item.workspaceId), tag: String(item.tag) }),
-    visit: async (item, state) => {
+    visit: async (item, state, deadline) => {
       const tag = String(item.tag)
+      const horizon = new Date(Date.now() - WEEKS_KEPT * 7 * 86_400_000)
+
+      // One walk, whichever branch follows. Both need the same answer — how
+      // many objects carry this — and asking twice would double the only
+      // expensive thing this pass does.
+      const walk = await countCarriers(
+        tag,
+        resumeOf(state.row, tag, emptyTagTally()),
+        horizon,
+        deadline,
+      )
+      if (!walk.done) {
+        return { done: false, written: 0, row: { key: tag, cursor: walk.cursor, tally: walk.tally } }
+      }
+
       if (String(item.seenBy ?? '') !== state.generation) {
-        if (!removable(item.lastUsedAt, (await objectsCarrying(tag)).size, state.generation)) {
+        if (!removable(item.lastUsedAt, walk.tally.count, state.generation)) {
           console.log(JSON.stringify({ event: 'backfill.tag_spared', tag }))
-          return 0
+          return { done: true, written: 0 }
         }
         // Nothing carries this tag. A row that fell to zero and one whose object
         // was deleted are the same thing seen from here, and both are the rows
@@ -534,10 +713,11 @@ const visitors: Record<Phase, { table: string; visit: Visit; keyOf: KeyOf }> = {
             Key: { workspaceId: WORKSPACE_ID, tag },
           }),
         )
-        return 1
+        return { done: true, written: 1 }
       }
-      await rebuildTagStat(tag, await objectsCarrying(tag), state.generation)
-      return 1
+
+      await rebuildTagStat(tag, walk.tally, state.generation)
+      return { done: true, written: 1 }
     },
   },
 
@@ -545,7 +725,7 @@ const visitors: Record<Phase, { table: string; visit: Visit; keyOf: KeyOf }> = {
     table: 'OBJECT_TABLE',
     keyOf: (item) => ({ workspaceId: String(item.workspaceId), objectId: String(item.objectId) }),
     visit: async (item, state) => {
-      if (item.deletedAt) return 0
+      if (item.deletedAt) return { done: true, written: 0 }
       const objectId = String(item.objectId)
       // Read from `ObjectTag` rather than from the copy on the object. The copy
       // is a cache the feed reads, and a cache that has drifted is exactly what
@@ -569,31 +749,39 @@ const visitors: Record<Phase, { table: string; visit: Visit; keyOf: KeyOf }> = {
           }),
         )
       }
-      return pairs.length
+      return { done: true, written: pairs.length }
     },
   },
 
   pairs: {
     table: 'TAG_PAIR_TABLE',
     keyOf: (item) => ({ workspaceId: String(item.workspaceId), pair: String(item.pair) }),
-    visit: async (item, state) => {
+    visit: async (item, state, deadline) => {
       const pair = String(item.pair)
       const marked = String(item.seenBy ?? '') === state.generation
 
-      // A pair counts the objects carrying both, so it is the size of an
-      // intersection and not a tally anybody kept. It is worked out before the
-      // unmarked branch too, because whether anything still carries both is half
-      // of what decides that a row may go.
+      // How many objects carry both, worked out before the unmarked branch as
+      // well: whether anything still carries them is half of what decides a row
+      // may go, and it is the same walk either way.
       const [first, second] = pair.split('|')
-      const left = await objectsCarrying(first ?? '')
-      const right = await objectsCarrying(second ?? '')
-      const together = [...left.keys()].filter((objectId) => right.has(objectId))
-      const stamps = together.map((objectId) => left.get(objectId) ?? '').filter(Boolean).sort()
+      const walk = await countBothCarriers(
+        first ?? '',
+        second ?? '',
+        resumeOf(state.row, pair, emptyPairTally()),
+        deadline,
+      )
+      if (!walk.done) {
+        return {
+          done: false,
+          written: 0,
+          row: { key: pair, cursor: walk.cursor, tally: walk.tally },
+        }
+      }
 
       if (!marked) {
-        if (!removable(item.lastSeenAt, together.length, state.generation)) {
+        if (!removable(item.lastSeenAt, walk.tally.count, state.generation)) {
           console.log(JSON.stringify({ event: 'backfill.pair_spared', pair }))
-          return 0
+          return { done: true, written: 0 }
         }
         await db.send(
           new DeleteCommand({
@@ -601,15 +789,16 @@ const visitors: Record<Phase, { table: string; visit: Visit; keyOf: KeyOf }> = {
             Key: { workspaceId: WORKSPACE_ID, pair },
           }),
         )
-        return 1
+        return { done: true, written: 1 }
       }
 
-      if (together.length === 0) {
+      if (walk.tally.count === 0) {
         // Marked as in use and yet nothing carries both. The marks came from
-        // the base table and this count from an index, so the index is behind;
-        // leaving the row is the safe answer, and the next run settles it.
+        // the base table and the driving side of this walk from an index, so
+        // the index is behind; leaving the row is the safe answer, and the next
+        // run settles it.
         console.log(JSON.stringify({ event: 'backfill.pair_unresolved', pair }))
-        return 0
+        return { done: true, written: 0 }
       }
 
       await db.send(
@@ -618,8 +807,8 @@ const visitors: Record<Phase, { table: string; visit: Visit; keyOf: KeyOf }> = {
           Item: {
             workspaceId: WORKSPACE_ID,
             pair,
-            count: together.length,
-            lastSeenAt: stamps.at(-1) ?? new Date().toISOString(),
+            count: walk.tally.count,
+            lastSeenAt: walk.tally.lastSeenAt || new Date().toISOString(),
             // Kept for the same reason the tag rows keep theirs: this is a
             // replacement, and a mark that vanishes when acted on is evidence
             // the next run would read backwards.
@@ -628,7 +817,7 @@ const visitors: Record<Phase, { table: string; visit: Visit; keyOf: KeyOf }> = {
           },
         }),
       )
-      return 1
+      return { done: true, written: 1 }
     },
   },
 
@@ -649,7 +838,7 @@ const visitors: Record<Phase, { table: string; visit: Visit; keyOf: KeyOf }> = {
         }
       }
       await countMissing('verify-revisions', missing)
-      return missing
+      return { done: true, written: missing }
     },
   },
 
@@ -667,7 +856,7 @@ const visitors: Record<Phase, { table: string; visit: Visit; keyOf: KeyOf }> = {
         }
       }
       await countMissing('verify-artifacts', missing)
-      return missing
+      return { done: true, written: missing }
     },
   },
 }
@@ -712,7 +901,7 @@ export const runBackfill = async (deadline: number) => {
       const source = await readPhase(marker)
       const state = await readPhase(phase)
       if (!state.finished && state.generation !== source.generation) {
-        await savePhase(phase, source.generation, undefined)
+        await savePhase(phase, source.generation, undefined, undefined)
       }
     }
 

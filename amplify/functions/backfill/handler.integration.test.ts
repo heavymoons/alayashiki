@@ -58,6 +58,18 @@ const rows = async (model: string): Promise<Record<string, unknown>[]> => {
   )
 }
 
+/** Through the document client, so the nested row progress is a plain object. */
+const stateOf = async (phase: string) => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: tableName('BackfillState', suffix),
+      Key: { phase },
+      ConsistentRead: true,
+    }),
+  )
+  return Item
+}
+
 const statOf = async (tag: string) => {
   const { Item } = await db.send(
     new GetCommand({
@@ -489,4 +501,67 @@ describe.skipIf(!available)('a tag written while the backfill is walking', () =>
     expect(await statOf('topic:latecomer')).toBeTruthy()
     expect(Number((await statOf('topic:latecomer'))?.count)).toBe(1)
   }, 120_000)
+})
+
+describe.skipIf(!available)('a tag many objects carry', () => {
+  /**
+   * More carriers than one page of them, which is what it takes to see the
+   * inside of a row at all. Nothing caps how many objects carry a tag, so this
+   * is the shape that has no ceiling in production — the forty-tag fixture
+   * fixes the *width* of one object and leaves every tag on exactly one.
+   */
+  const crowd = 120
+  const objectIds = Array.from({ length: crowd }, (_, i) => `obj-crowd-${String(i).padStart(3, '0')}`)
+
+  beforeAll(async () => {
+    if (!available) return
+    for (const objectId of objectIds) {
+      await put('Object', {
+        workspaceId: WORKSPACE_ID,
+        objectId,
+        kind: 'note',
+        title: objectId,
+        currentRevisionId: `${objectId}-rev-1`,
+        createdAt: past,
+        updatedAt: past,
+      })
+      await tagRow(objectId, 'topic:crowd-a', '2026-08-27T00:00:00.000Z')
+      await tagRow(objectId, 'topic:crowd-b', '2026-08-27T00:00:00.000Z')
+    }
+  }, 120_000)
+
+  beforeEach(async () => {
+    if (available) await forgetProgress()
+  })
+
+  it('stops inside the row, carries the count across, and lands on the right number', async () => {
+    const paused: string[] = []
+    let result: Record<string, unknown> = { complete: false }
+    let invocations = 0
+
+    while (!result.complete && invocations < 8000) {
+      result = await runBackfill(Date.now() - 1)
+      invocations += 1
+      const phase = String(result.phase ?? '')
+      if (phase === 'tags' || phase === 'pairs') {
+        const row = (await stateOf(phase))?.row as { key?: string; cursor?: unknown } | undefined
+        if (row?.key && row.cursor && !paused.includes(String(row.key))) paused.push(String(row.key))
+      }
+    }
+    expect(result.complete).toBe(true)
+
+    // The walk over a tag's carriers reads to exhaustion or it does not. Read to
+    // exhaustion, a popular enough tag never reaches the point where its place
+    // could be written, and every invocation starts that row again from nothing.
+    expect(paused).toContain('topic:crowd-a')
+    expect(paused).toContain('topic:crowd-b')
+    expect(paused).toContain('topic:crowd-a|topic:crowd-b')
+
+    // Restarted from nothing the count would be short by every page but the
+    // last; carried twice it would be long. Exactly the carriers is what says
+    // the tally crossed the invocations intact.
+    expect(Number((await statOf('topic:crowd-a'))?.count)).toBe(crowd)
+    expect(Number((await statOf('topic:crowd-b'))?.count)).toBe(crowd)
+    expect(Number((await pairOf('topic:crowd-a|topic:crowd-b'))?.count)).toBe(crowd)
+  }, 300_000)
 })

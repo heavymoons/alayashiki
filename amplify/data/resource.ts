@@ -530,6 +530,16 @@ const schema = a
         phase: a.id().required(),
         /** DynamoDB's own `LastEvaluatedKey`, handed back to it verbatim. */
         cursor: a.json(),
+        /**
+         * Progress inside a single row, for the passes where one row is itself
+         * unbounded work.
+         *
+         * Recounting a tag walks every object carrying it, and nothing caps how
+         * many that is. A place kept only between rows would leave the popular
+         * tag restarted from nothing on every invocation, which is the same
+         * failure as a place kept only between pages, one level further in.
+         */
+        row: a.json(),
         generation: a.string(),
         /**
          * Keys a verifying phase expected to find a row for and did not.
