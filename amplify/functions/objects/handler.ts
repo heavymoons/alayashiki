@@ -23,6 +23,7 @@ import {
   GUIDE_CHARACTER_CAP,
   MAX_ANCESTOR_HOPS,
   MAX_INLINE_FILE_BYTES,
+  RESERVATION_MS,
   ROOT_OBJECT_ID,
   TEMP_DIRECTORY_OBJECT_ID,
   WORKSPACE_GUIDE_OBJECT_ID,
@@ -46,6 +47,7 @@ import {
   normalizeName,
   parentNamePk,
   parentNameSk,
+  pendingPk,
   statusDuePk,
   statusDueSk,
   tagPk,
@@ -2907,6 +2909,15 @@ const treeVersionCas = (current: number) => ({
   },
 })
 
+/**
+ * How long a file made for an upload is waited for.
+ *
+ * The same window a reservation gets, because it is the same wait seen from one
+ * level up — the upload it is waiting for holds an `ObjectBlob` reservation for
+ * exactly that long, and past it `completeUpload` cannot commit anyway.
+ */
+const pendingDeadline = (): string => new Date(Date.now() + RESERVATION_MS).toISOString()
+
 /** The parent must exist, be undeleted, and be a directory. Checked on the Object. */
 const parentCheck = (parentObjectId: string) => ({
   ConditionCheck: {
@@ -2994,11 +3005,31 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
           tags,
           createdAt: now,
           updatedAt: now,
+          // The change feed keeps its keys whatever else is withheld. A feed
+          // that omitted a creation would force every reader to reconcile
+          // against a full listing to notice one, and when this is collected it
+          // appears there as a deletion, which is what happened.
           wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
           wsUpdatedSk: wsUpdatedSk(now, objectId),
-          kindUpdatedPk: kindUpdatedPk(WORKSPACE_ID, kind),
-          kindUpdatedSk: kindUpdatedSk(now, objectId),
-          kindTitlePk: kindTitlePk(WORKSPACE_ID, kind),
+          /*
+           * Every key that puts this in front of somebody is withheld until the
+           * bytes arrive — the kind listing, the title index, and on the facet
+           * below the directory listing. Hiding it from one of them and not the
+           * others would have left an empty file in `list_objects` and in
+           * `orient` for anyone who looked.
+           *
+           * `pendingUntil` is when it stops being worth waiting for. Nothing
+           * about this depends on whoever started the upload coming back:
+           * `completeUpload` publishes it, and a sweep collects it if that
+           * never happens.
+           */
+          ...(unlisted
+            ? { pendingUntil: pendingDeadline(), pendingPk: pendingPk(WORKSPACE_ID) }
+            : {
+                kindUpdatedPk: kindUpdatedPk(WORKSPACE_ID, kind),
+                kindUpdatedSk: kindUpdatedSk(now, objectId),
+                kindTitlePk: kindTitlePk(WORKSPACE_ID, kind),
+              }),
           __typename: 'Object',
         },
         ConditionExpression: 'attribute_not_exists(objectId)',

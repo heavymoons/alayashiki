@@ -46,6 +46,15 @@ export const blobStatePk = (workspaceId: string, state: BlobState): string =>
  */
 export const blobExpiryPk = (workspaceId: string): string => `WS#${workspaceId}#BLOB#EXPIRING`
 
+/**
+ * `byPending` — files made for an upload that has not arrived.
+ *
+ * One partition for the workspace, sorted by the moment each stops being worth
+ * waiting for. Sparse, and small by nature: a row leaves it the moment the
+ * upload commits, and the ones that stay are collected.
+ */
+export const pendingPk = (workspaceId: string): string => `WS#${workspaceId}#PENDING`
+
 /** `byWorkspaceUpdated` — the change feed. Tombstones stay in it deliberately. */
 export const wsUpdatedPk = (workspaceId: string): string => `WS#${workspaceId}`
 export const wsUpdatedSk = (updatedAt: string, objectId: string): string =>

@@ -153,12 +153,35 @@ const schema = a
         kindUpdatedPk: a.string(),
         kindUpdatedSk: a.string(),
         kindTitlePk: a.string(),
+        /**
+         * A file made for an upload that has not arrived, and when it stops
+         * being worth waiting for.
+         *
+         * The node has to exist before an upload can be reserved against it,
+         * and whoever started that upload may never come back — a tab closes, a
+         * laptop sleeps, a hundred megabytes takes minutes. Until it arrives
+         * the node carries none of the keys that put it in a listing, so
+         * nothing can be seen that cannot be opened; past this moment it is
+         * collected. It is the same shape as an `ObjectBlob` reservation, one
+         * level up: that one holds a place for bytes, this one for the record
+         * that would name them.
+         */
+        pendingUntil: a.string(),
+        /** `byPending`'s partition. Written with `pendingUntil` and removed when it is. */
+        pendingPk: a.string(),
       })
       .identifier(['workspaceId', 'objectId'])
       .secondaryIndexes((index) => [
         index('wsUpdatedPk').sortKeys(['wsUpdatedSk']).name('byWorkspaceUpdated').queryField(null),
         index('kindUpdatedPk').sortKeys(['kindUpdatedSk']).name('byKindUpdated').queryField(null),
         index('kindTitlePk').sortKeys(['normalizedTitle']).name('byKindTitle').queryField(null),
+        /*
+         * Uploads that were begun and never finished, in the order they gave
+         * up. Sparse, like every other work list here: a node that has been
+         * published carries neither key, so it is not skipped by the sweep —
+         * it is not in front of it.
+         */
+        index('pendingPk').sortKeys(['pendingUntil']).name('byPending').queryField(null),
       ])
       .disableOperations(['queries', 'mutations', 'subscriptions'])
       .authorization((allow) => [allow.authenticated()]),
@@ -774,12 +797,22 @@ const schema = a
       requiredHeaders: a.string().required(),
     }),
 
-    /** A committed upload, and the revision that now names it. */
+    /**
+     * A committed upload, and the revision that now names it.
+     *
+     * Enough of that revision to show it without asking again. The listings it
+     * belongs in are secondary indexes, which are not readable the instant a
+     * write returns — so a caller that rendered by re-reading them would
+     * sometimes not find what it had just been told succeeded.
+     */
     UploadResult: a.customType({
       objectId: a.string().required(),
       revisionId: a.string().required(),
       updatedAt: a.string().required(),
       artifactId: a.string().required(),
+      artifactSize: a.integer(),
+      /** When these bytes stop being readable, or absent if they do not. */
+      artifactExpiresAt: a.string(),
     }),
 
     /** A short-lived link to exactly the bytes a revision names. */

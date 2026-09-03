@@ -416,6 +416,21 @@ backend.reconcile.addEnvironment('BACKFILL_STATE_TABLE', tables['BackfillState']
 tables['BackfillState']!.grantReadData(backend.reconcile.resources.lambda)
 
 /**
+ * And the rows for the fourth pass, which is not about bytes at all.
+ *
+ * A file made so that an upload had something to be reserved against, and then
+ * abandoned, is a record nothing shows and nothing removes. Burying it is a
+ * write to the object and a delete of its tag rows, and `byPending` is the work
+ * list it is found on.
+ */
+for (const model of ['Object', 'ObjectTag'] as const) {
+  const table = tables[model]!
+  backend.reconcile.addEnvironment(`${model === 'Object' ? 'OBJECT' : 'OBJECT_TAG'}_TABLE`, table.tableName)
+  table.grantReadWriteData(backend.reconcile.resources.lambda)
+  grantIndexQuery(backend.reconcile.resources.lambda, model)
+}
+
+/**
  * The backfill reaches almost everything, because its question is "every row".
  *
  * It walks the revisions and the artifacts to write the `ObjectBlob` rows that

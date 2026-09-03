@@ -39,6 +39,7 @@ export const DEFINITIONS: Definition[] = [
       { name: 'byWorkspaceUpdated', pk: 'wsUpdatedPk', sk: 'wsUpdatedSk' },
       { name: 'byKindUpdated', pk: 'kindUpdatedPk', sk: 'kindUpdatedSk' },
       { name: 'byKindTitle', pk: 'kindTitlePk', sk: 'normalizedTitle' },
+      { name: 'byPending', pk: 'pendingPk', sk: 'pendingUntil' },
     ],
   },
   {

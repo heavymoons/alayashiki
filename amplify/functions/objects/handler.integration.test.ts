@@ -308,10 +308,31 @@ describe.skipIf(!available)('a file whose bytes have not arrived', () => {
       unlisted: true,
     })
 
-    // Nothing shown that cannot be opened. Whoever was uploading may never come
-    // back, so this has to hold without them.
+    // Nothing shown that cannot be opened, and not only in the tree. Hiding it
+    // from the directory and leaving it in the kind listing would put an empty
+    // file in front of everyone who reads files any other way.
     const listing = await call('listDirectory', { parentObjectId: dir.objectId })
     expect(listing.items).toEqual([])
+
+    const byKind = await call('listObjectsByKind', { kind: 'file', limit: 100 })
+    expect(
+      (byKind.items as { objectId: string }[]).map((item) => item.objectId),
+    ).not.toContain(pending.objectId)
+
+    // `kindTitlePk` is withheld too. Nothing queries that index yet, so this is
+    // asserted on the row rather than through a reader that does not exist.
+
+    const { Item: row } = await db.send(
+      new GetCommand({
+        TableName: tableName('Object', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: pending.objectId },
+      }),
+    )
+    expect(row?.kindUpdatedPk).toBeUndefined()
+    expect(row?.kindTitlePk).toBeUndefined()
+    // It is waited for, and the sweep knows until when.
+    expect(row?.pendingUntil).toBeTruthy()
+    expect(row?.pendingPk).toBeTruthy()
 
     // And the counter counts what is shown, so the directory can still be
     // tidied away — a node nobody can see is not a reason to refuse.
