@@ -237,15 +237,16 @@ describe.skipIf(!available)('two work queues, one invocation', () => {
 })
 
 describe.skipIf(!available)('versions no object can reach', () => {
-  const raise = (up: boolean) =>
-    up
+  /** The flag, finished at whatever moment the case is about. */
+  const raise = (finishedAt: string | null) =>
+    finishedAt
       ? db.send(
           new PutCommand({
             TableName: tableName('BackfillState', suffix),
             Item: {
               phase: BACKFILL_COMPLETE_PHASE,
-              finishedAt: new Date().toISOString(),
-              updatedAt: new Date().toISOString(),
+              finishedAt,
+              updatedAt: finishedAt,
             },
           }),
         )
@@ -260,7 +261,7 @@ describe.skipIf(!available)('versions no object can reach', () => {
     const key = 'committed/orphan-early'
     await write(key)
     fake.backdate(key, longAgo)
-    await raise(false)
+    await raise(null)
 
     await handler()
 
@@ -273,7 +274,7 @@ describe.skipIf(!available)('versions no object can reach', () => {
 
   it('deletes it once the flag says every older key has a row', async () => {
     const key = 'committed/orphan-early'
-    await raise(true)
+    await raise(longAgo)
 
     const result = await handler()
 
@@ -289,7 +290,7 @@ describe.skipIf(!available)('versions no object can reach', () => {
     await write(key)
     fake.backdate(key, longAgo)
     await reserve({ objectId: 'obj-owner', s3Key: key, state: 'live' })
-    await raise(true)
+    await raise(longAgo)
 
     await handler()
 
@@ -302,7 +303,7 @@ describe.skipIf(!available)('versions no object can reach', () => {
   it('spares one too young for an index to have caught up on', async () => {
     const key = 'committed/orphan-fresh'
     await write(key)
-    await raise(true)
+    await raise(longAgo)
 
     await handler()
 
@@ -310,7 +311,31 @@ describe.skipIf(!available)('versions no object can reach', () => {
     // nothing about a row written a moment ago. A day of age is what makes its
     // silence mean something, and this version does not have it.
     expect(fake.versions(key)).toHaveLength(1)
-    await raise(false)
+  })
+
+  it('waits out the grace period on the flag itself, not only on the bytes', async () => {
+    const key = 'committed/orphan-just-backfilled'
+    await write(key)
+    fake.backdate(key, longAgo)
+    // Finished this instant, which is exactly the dangerous moment. The backfill
+    // verifies against the base table and raises the flag as soon as that
+    // agrees, while the rows it wrote seconds earlier may not be in `byKey`
+    // yet — and the keys it just wrote are precisely the ones nothing else
+    // names. Old bytes plus a young flag has to mean wait.
+    await raise(new Date().toISOString())
+
+    const result = await handler()
+
+    expect(fake.versions(key)).toHaveLength(1)
+    expect(result.backfillSettled).toBe(false)
+
+    // And once the flag has stood as long as everything else here waits, the
+    // same version goes.
+    await raise(longAgo)
+    await handler()
+    expect(fake.versions(key)).toEqual([])
+
+    await raise(null)
   })
 })
 

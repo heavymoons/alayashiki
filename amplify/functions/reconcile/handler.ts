@@ -92,7 +92,7 @@ const clearSweepCursor = async (): Promise<void> => {
 }
 
 /**
- * Whether every key laid down before `ObjectBlob` existed now has a row.
+ * When the backfill finished, if it has.
  *
  * Until it does, a version with no `Artifact` row is indistinguishable from one
  * whose relation has simply not been written yet, and the only safe reading of
@@ -100,8 +100,14 @@ const clearSweepCursor = async (): Promise<void> => {
  * is nothing that names this", and it is read fresh on every run rather than
  * cached: a sweeper that had been running for a week would otherwise still be
  * acting on what was true when it started.
+ *
+ * The moment is returned rather than a yes, because the flag is not usable the
+ * instant it goes up. The backfill verifies against the base table and writes
+ * the flag as soon as that agrees — while the rows it wrote seconds earlier may
+ * not yet be in the index the sweep asks. Its caller waits out the same grace
+ * period it applies to everything else.
  */
-const backfillComplete = async (): Promise<boolean> => {
+const backfillFinishedAt = async (): Promise<string | undefined> => {
   const { Item } = await db.send(
     new GetCommand({
       TableName: table('BACKFILL_STATE_TABLE'),
@@ -109,18 +115,19 @@ const backfillComplete = async (): Promise<boolean> => {
       ConsistentRead: true,
     }),
   )
-  return Boolean(Item?.finishedAt)
+  return Item?.finishedAt ? String(Item.finishedAt) : undefined
 }
 
 /**
  * Whether any object claims this key, asked by the key alone.
  *
  * `byKey` is an index and its silence proves nothing by itself, which is why
- * the caller has already established two other things before asking: the
- * backfill has given every older key a row, and this version is more than a day
- * old. A day is not a race with an index that lags by milliseconds — it is
- * several orders of magnitude clear of one — and the pairing is what makes an
- * eventually consistent read usable for a decision that deletes.
+ * the caller has already established three other things before asking: the
+ * backfill has given every older key a row, the backfill has been finished for
+ * longer than the grace period, and this version is more than a day old. A day
+ * is not a race with an index that lags by milliseconds — it is several orders
+ * of magnitude clear of one — and the pairing is what makes an eventually
+ * consistent read usable for a decision that deletes.
  */
 const namedByAnyObject = async (s3Key: string): Promise<boolean> => {
   const { Items } = await db.send(
@@ -163,7 +170,8 @@ export const collectUnnamedCommitted = async (
   bucket: string,
   cutoff: string,
   deadline: number,
-  backfilled: boolean,
+  /** The backfill has finished *and* has been finished long enough to be trusted. */
+  backfillSettled: boolean,
 ): Promise<{
   examined: number
   deleted: number
@@ -227,14 +235,17 @@ export const collectUnnamedCommitted = async (
          * `ObjectBlob` naming its key is owned by nobody, and there is no longer
          * a story in which it becomes owned.
          *
-         * Three conditions, and all three are load-bearing. Without the flag the
-         * absence means nothing. Without the version's own age an index that
-         * lags could answer for a key written a moment ago. Without the lookup
-         * this would delete the bytes of every revision whose artifact row was
-         * expired away.
+         * Three conditions, and all three are load-bearing. Without the flag
+         * the absence means nothing, and the flag counts only once it has stood
+         * for the grace period — a backfill that verified against the base
+         * table a second ago has rows the index has not seen, and the keys it
+         * just wrote are precisely the ones nothing else names. Without the
+         * version's own age an index that lags could answer for a key written a
+         * moment ago. Without the lookup this would delete the bytes of every
+         * revision whose artifact row was expired away.
          */
         const born = version.LastModified?.toISOString()
-        if (!backfilled || !born || born > cutoff) continue
+        if (!backfillSettled || !born || born > cutoff) continue
         if (await namedByAnyObject(version.Key)) continue
 
         await s3.send(
@@ -508,12 +519,15 @@ export const handler = async () => {
   // failed `putFile` or `storeBody` left behind. Bounded work goes first;
   // unbounded work gets what is left.
   const reservations = await collectLapsedReservations(bucket, cutoff)
-  const backfilled = await backfillComplete()
+  // The same cutoff the versions are judged by. The rows the backfill wrote have
+  // to have had as long to reach the index as the bytes have had to sit there.
+  const finishedAt = await backfillFinishedAt()
+  const backfillSettled = finishedAt !== undefined && finishedAt <= cutoff
   const committed = await collectUnnamedCommitted(
     bucket,
     cutoff,
     Date.now() + LEGACY_BUDGET_MS,
-    backfilled,
+    backfillSettled,
   )
 
   console.log(
@@ -522,7 +536,7 @@ export const handler = async () => {
       examined: committed.examined,
       deleted: committed.deleted,
       ownerless: committed.ownerless,
-      backfilled,
+      backfillSettled,
       resumed: committed.resumed,
       suspended: committed.suspended,
       reservationsSettled: reservations.settled,
@@ -533,7 +547,7 @@ export const handler = async () => {
     examined: committed.examined,
     deleted: committed.deleted,
     ownerless: committed.ownerless,
-    backfilled,
+    backfillSettled,
     resumed: committed.resumed,
     suspended: committed.suspended,
     reservationsSettled: reservations.settled,
