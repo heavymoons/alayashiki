@@ -31,6 +31,7 @@ import {
 } from '../../shared/constants'
 import type { ObjectKind, TaskStatus } from '../../shared/constants'
 import { storesInline, utf8ByteLength } from '../../shared/content'
+import { artifactKey, asRetention, epochSeconds, retentionExpiry } from '../../shared/retention'
 import { blobLive, blobReservation, reserveBlob } from '../shared/blobs'
 import { isConflict } from '../shared/conflict'
 import { ensureWorkspaceRef } from '../shared/workspace'
@@ -1521,6 +1522,7 @@ type PutFileArgs = {
   tags?: string[] | null
   bucket?: string | null
   declaredMimeType?: string | null
+  retention?: string | null
   actorId?: string | null
   agent?: string | null
 }
@@ -1667,12 +1669,25 @@ const putFile = async (event: ResolverEvent<PutFileArgs>) => {
 
   const artifactId = newId()
   const checksum = createHash('sha256').update(bytes).digest('base64')
-  const key = `committed/${artifactId}`
+  /*
+   * Ephemeral unless the caller says otherwise, and this is the one place the
+   * default goes that way.
+   *
+   * The whole point of this path is that handing something over costs no
+   * decision — no directory, no thought about whether it is worth keeping. That
+   * only holds if what is dropped goes away on its own; a drop that lived
+   * forever would make the absent decision a decision after all, taken by
+   * default and in the direction nobody chose. What stays is the file: its
+   * name, its tags, its revisions and anything written about it. Only the bytes
+   * go, which is also why this is no place to put a secret.
+   */
+  const retention = asRetention(event.arguments.retention, 'ephemeral')
+  const key = artifactKey(retention, artifactId)
 
   // Reserve the key, then write it. Reversed — which is how this read until
-  // now — a failure of the transaction below leaves a version of `committed/`
-  // that no row names, in the one prefix the lifecycle rule deliberately
-  // cannot reach.
+  // now — a failure of the transaction below leaves a version that no row
+  // names; under `committed/` that is the one prefix the lifecycle rule
+  // deliberately cannot reach, so nothing would ever collect it.
   //
   // The condition is on the file, not on the reservation: `createNode` above
   // just made it, and a reservation for something already deleted would be a
@@ -1705,7 +1720,12 @@ const putFile = async (event: ResolverEvent<PutFileArgs>) => {
   )
   if (!stored.VersionId) throw new Error('the bucket is not versioned; refusing to record this file')
 
-  const now = new Date().toISOString()
+  const at = new Date()
+  const now = at.toISOString()
+  // The bytes are already there, so the clock starts here. There is no
+  // reservation window to wait out on this path: it puts and records in one
+  // call.
+  const artifactExpiresAt = retentionExpiry(retention, at)
   const revisionId = newId()
   await client.send(
     new TransactWriteCommand({
@@ -1724,6 +1744,10 @@ const putFile = async (event: ResolverEvent<PutFileArgs>) => {
               checksumSha256: checksum,
               declaredMimeType: event.arguments.declaredMimeType ?? undefined,
               state: 'committed',
+              retention,
+              // Epoch seconds, and only where there is an expiry to keep. The
+              // TTL reclaims the row; it is not what refuses a read.
+              expiresAtEpoch: artifactExpiresAt ? epochSeconds(artifactExpiresAt) : undefined,
               createdAt: now,
               __typename: 'Artifact',
             },
@@ -1752,6 +1776,10 @@ const putFile = async (event: ResolverEvent<PutFileArgs>) => {
               artifactChecksumSha256: checksum,
               artifactSize: bytes.length,
               artifactDeclaredMimeType: event.arguments.declaredMimeType ?? undefined,
+              // The revision carries the key and the deadline, because it has
+              // to keep meaning what it means after the artifact row is gone.
+              artifactS3Key: key,
+              artifactExpiresAt,
               __typename: 'ObjectRevision',
             },
             ConditionExpression: 'attribute_not_exists(revisionId)',
@@ -1799,6 +1827,7 @@ const putFile = async (event: ResolverEvent<PutFileArgs>) => {
       objectId: created.objectId,
       bucket: bucketId,
       bytes: bytes.length,
+      retention,
       actorId: member.memberId,
     }),
   )

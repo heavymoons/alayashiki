@@ -16,6 +16,13 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 
 import { MAX_ARTIFACT_BYTES, RESERVATION_MS, WORKSPACE_ID } from '../../shared/constants'
 import { uploadMatchesDeclaration } from '../../shared/decisions'
+import {
+  artifactKey,
+  asRetention,
+  epochSeconds,
+  readWindow,
+  retentionExpiry,
+} from '../../shared/retention'
 import { newId } from '../../shared/ids'
 import {
   actorPk,
@@ -78,6 +85,7 @@ type InitiateArgs = {
   size: number
   checksumSha256: string
   declaredMimeType?: string | null
+  retention?: string | null
   actorId?: string | null
 }
 
@@ -116,7 +124,15 @@ const initiateUpload = async (event: ResolverEvent<InitiateArgs>) => {
   const artifactId = newId()
   const now = new Date()
   const s3Key = `pending/${artifactId}`
-  const committedKey = `committed/${artifactId}`
+  /*
+   * Permanent unless the caller says otherwise.
+   *
+   * This path uploads against a node somebody already placed in the tree, and
+   * placing it was the decision to keep it. `put_file`, which asks for no
+   * placement at all, defaults the other way.
+   */
+  const retention = asRetention(event.arguments.retention, 'permanent')
+  const destinationKey = artifactKey(retention, artifactId)
 
   // One transaction, because checking the file and writing the rows have to be
   // a single event. Read and then write, which is how this ran until now, leaves
@@ -126,9 +142,10 @@ const initiateUpload = async (event: ResolverEvent<InitiateArgs>) => {
   // that answer still true when the rows are written.
   //
   // Both keys are reserved, not only the one being uploaded to. The destination
-  // is already decided here, and `completeUpload` copies to it *before* its own
-  // transaction — so reserving `pending/` alone would leave the copy's bytes
-  // named by nothing every time that transaction failed.
+  // is already decided here — the retention settles which prefix it is — and
+  // `completeUpload` copies to it *before* its own transaction, so reserving
+  // `pending/` alone would leave the copy's bytes named by nothing every time
+  // that transaction failed.
   try {
     await db.send(
       new TransactWriteCommand({
@@ -159,6 +176,9 @@ const initiateUpload = async (event: ResolverEvent<InitiateArgs>) => {
                 declaredMimeType: event.arguments.declaredMimeType ?? undefined,
                 state: 'pending',
                 expiresAt: new Date(now.getTime() + RESERVATION_MS).toISOString(),
+                // Recorded now because it decides where the commit copies to,
+                // but the clock only starts when it gets there.
+                retention,
                 createdAt: now.toISOString(),
                 __typename: 'Artifact',
               },
@@ -166,7 +186,7 @@ const initiateUpload = async (event: ResolverEvent<InitiateArgs>) => {
             },
           },
           reserveBlob({ objectId, s3Key, artifactId, now }),
-          reserveBlob({ objectId, s3Key: committedKey, artifactId, now }),
+          reserveBlob({ objectId, s3Key: destinationKey, artifactId, now }),
         ],
       }),
     )
@@ -203,7 +223,9 @@ const initiateUpload = async (event: ResolverEvent<InitiateArgs>) => {
     },
   )
 
-  console.log(JSON.stringify({ event: 'artifact.initiated', artifactId, objectId, size }))
+  console.log(
+    JSON.stringify({ event: 'artifact.initiated', artifactId, objectId, size, retention }),
+  )
   return {
     artifactId,
     url,
@@ -287,8 +309,11 @@ const completeUpload = async (event: ResolverEvent<CompleteArgs>) => {
   if (!verdict.ok) throw new Error(`${verdict.reason}; refusing to commit`)
   const sourceVersionId = head.VersionId!
 
-  // 2. Copy that exact version.
-  const committedKey = `committed/${artifactId}`
+  // 2. Copy that exact version, to whichever prefix the reservation chose. It
+  // is read from the row rather than recomputed, because the row is what the
+  // `ObjectBlob` reservation was written against.
+  const retention = asRetention(artifact.retention ? String(artifact.retention) : null, 'permanent')
+  const committedKey = artifactKey(retention, artifactId)
   const copy = await s3.send(
     new CopyObjectCommand({
       Bucket: bucket(),
@@ -301,7 +326,12 @@ const completeUpload = async (event: ResolverEvent<CompleteArgs>) => {
   const versionId = copy.VersionId
   if (!versionId) throw new Error('the copy produced no version; refusing to commit')
 
-  const now = new Date().toISOString()
+  const at = new Date()
+  const now = at.toISOString()
+  // The clock starts at the commit and not at the reservation. Until now there
+  // was nothing anybody could read, and an upload that took its full hour to
+  // arrive should not arrive with an hour of its life already spent.
+  const artifactExpiresAt = retentionExpiry(retention, at)
   const revisionId = newId()
   const { Item: object } = await db.send(
     new GetCommand({
@@ -353,6 +383,12 @@ const completeUpload = async (event: ResolverEvent<CompleteArgs>) => {
               artifactDeclaredMimeType: artifact.declaredMimeType
                 ? String(artifact.declaredMimeType)
                 : undefined,
+              // Both belong to the revision rather than to a lookup. The
+              // artifact row expires and the prefix is no longer derivable from
+              // the id, so a revision that did not record them would stop being
+              // able to say what it names.
+              artifactS3Key: committedKey,
+              artifactExpiresAt,
               __typename: 'ObjectRevision',
             },
             ConditionExpression: 'attribute_not_exists(revisionId)',
@@ -404,7 +440,9 @@ const completeUpload = async (event: ResolverEvent<CompleteArgs>) => {
           Update: {
             TableName: table('ARTIFACT_TABLE'),
             Key: { artifactId },
-            UpdateExpression: 'SET #state = :committed, s3Key = :key, versionId = :version',
+            UpdateExpression:
+              'SET #state = :committed, s3Key = :key, versionId = :version' +
+              (artifactExpiresAt ? ', expiresAtEpoch = :ttl' : ''),
             // `versionId` must still be unset: the destination version is a
             // value produced in step 3, not something to compare against.
             ConditionExpression:
@@ -416,6 +454,11 @@ const completeUpload = async (event: ResolverEvent<CompleteArgs>) => {
               ':version': versionId,
               ':key': committedKey,
               ':now': now,
+              // Epoch seconds, and only on an artifact that expires. DynamoDB
+              // deletes the row some time after this — within a couple of days,
+              // not at the instant — which is why nothing reads it to decide
+              // whether the bytes may still be handed out.
+              ...(artifactExpiresAt ? { ':ttl': epochSeconds(artifactExpiresAt) } : {}),
             },
           },
         },
@@ -439,7 +482,14 @@ const completeUpload = async (event: ResolverEvent<CompleteArgs>) => {
   )
 
   console.log(
-    JSON.stringify({ event: 'artifact.committed', artifactId, objectId, versionId, actorId: memberId }),
+    JSON.stringify({
+      event: 'artifact.committed',
+      artifactId,
+      objectId,
+      versionId,
+      retention,
+      actorId: memberId,
+    }),
   )
   return { objectId, revisionId, updatedAt: now, artifactId }
 }
@@ -447,11 +497,17 @@ const completeUpload = async (event: ResolverEvent<CompleteArgs>) => {
 type DownloadArgs = { objectId: string; revisionId?: string | null; actorId?: string | null }
 
 /**
- * A short-lived link to the bytes a revision names.
+ * A short-lived link to the bytes a revision names, while they still exist.
  *
  * Always the version that revision recorded, never "whatever is current": a
  * presigned PUT can replace a key while its window is open, so a key alone does
  * not identify bytes.
+ *
+ * The expiry check is `readWindow` and lives nowhere else. Neither the TTL on
+ * the artifact row nor the lifecycle rule on the bucket makes anything
+ * unreadable when it should become unreadable — they reclaim space on their own
+ * schedules — so refusing is this function's job, and it must stay one
+ * function as more read paths arrive.
  */
 const getDownloadUrl = async (event: ResolverEvent<DownloadArgs>) => {
   await requireMember(event)
@@ -475,19 +531,34 @@ const getDownloadUrl = async (event: ResolverEvent<DownloadArgs>) => {
   )
   if (!revision?.artifactId) throw new Error('this revision has no uploaded body')
 
+  const artifactExpiresAt = revision.artifactExpiresAt
+    ? String(revision.artifactExpiresAt)
+    : undefined
+  const window = readWindow(artifactExpiresAt, new Date(), DOWNLOAD_TTL_SECONDS)
+  if (!window.ok) throw new Error(window.reason)
+
   const url = await getSignedUrl(
     s3,
     new GetObjectCommand({
       Bucket: bucket(),
-      Key: `committed/${String(revision.artifactId)}`,
+      // What the revision recorded. There are two prefixes now, so the id no
+      // longer says which one — and revisions written before there were two
+      // carry no key, which is exactly the set that is all under `committed/`.
+      Key: revision.artifactS3Key
+        ? String(revision.artifactS3Key)
+        : `committed/${String(revision.artifactId)}`,
       VersionId: String(revision.artifactVersionId),
     }),
-    { expiresIn: DOWNLOAD_TTL_SECONDS },
+    // Capped by the deadline rather than merely checked against it. A
+    // five-minute link issued a second before expiry would otherwise outlive
+    // the bytes by five minutes.
+    { expiresIn: window.expiresInSeconds },
   )
 
   return {
     url,
-    expiresInSeconds: DOWNLOAD_TTL_SECONDS,
+    expiresInSeconds: window.expiresInSeconds,
+    expiresAt: artifactExpiresAt,
     size: Number(revision.artifactSize ?? 0),
     checksumSha256: revision.artifactChecksumSha256 ? String(revision.artifactChecksumSha256) : undefined,
     declaredMimeType: revision.artifactDeclaredMimeType

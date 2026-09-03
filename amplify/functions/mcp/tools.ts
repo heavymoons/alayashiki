@@ -27,9 +27,11 @@ const STORAGE_RULES =
   'This holds for a workspace with a single member too: whatever an agent reads is sent to its model provider.'
 
 const initiateUpload = `mutation Init($objectId: String!, $size: Int!, $checksumSha256: String!,
-  $declaredMimeType: String, $actorId: String) {
+  $declaredMimeType: String, $retention: String, $actorId: String) {
   initiateUpload(objectId: $objectId, size: $size, checksumSha256: $checksumSha256,
-    declaredMimeType: $declaredMimeType, actorId: $actorId) { artifactId url requiredHeaders }
+    declaredMimeType: $declaredMimeType, retention: $retention, actorId: $actorId) {
+    artifactId url requiredHeaders
+  }
 }`
 
 const completeUpload = `mutation Complete($artifactId: String!, $objectId: String!,
@@ -42,14 +44,16 @@ const completeUpload = `mutation Complete($artifactId: String!, $objectId: Strin
 
 const getDownloadUrl = `query Download($objectId: String!, $revisionId: String, $actorId: String) {
   getDownloadUrl(objectId: $objectId, revisionId: $revisionId, actorId: $actorId) {
-    url expiresInSeconds size checksumSha256 declaredMimeType
+    url expiresInSeconds expiresAt size checksumSha256 declaredMimeType
   }
 }`
 
 const putFile = `mutation Put($name: String!, $contentBase64: String!, $tags: [String],
-  $bucket: String, $declaredMimeType: String, $actorId: String, $agent: String) {
+  $bucket: String, $declaredMimeType: String, $retention: String, $actorId: String,
+  $agent: String) {
   putFile(name: $name, contentBase64: $contentBase64, tags: $tags, bucket: $bucket,
-    declaredMimeType: $declaredMimeType, actorId: $actorId, agent: $agent) {
+    declaredMimeType: $declaredMimeType, retention: $retention, actorId: $actorId,
+    agent: $agent) {
     objectId revisionId updatedAt bucket
   }
 }`
@@ -360,7 +364,11 @@ export const tools: Tool[] = [
       'screenshot, an export, something too small for a repository. Files that belong somewhere in ' +
       'the structure go through create_node instead, and anything over a megabyte through ' +
       'initiate_upload. What you write yourself — research, plans, progress — is a note, not a file: ' +
-      'a file is not searched, and does not appear in the feed with its contents.',
+      'a file is not searched, and does not appear in the feed with its contents. ' +
+      'The bytes go away after a week unless you pass retention: permanent — the file itself does ' +
+      'not: its name, its tags and its revisions stay. That is what makes dropping something here ' +
+      'cost no thought, and it is also why it is no place to put a secret, since what is written ' +
+      'about a file outlives the file.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -373,6 +381,14 @@ export const tools: Tool[] = [
         },
         bucket: { type: 'string', description: 'From a previous put_file, to group a set together.' },
         declaredMimeType: { type: 'string', description: 'Recorded as claimed; it decides nothing.' },
+        retention: {
+          type: 'string',
+          enum: ['ephemeral', 'permanent'],
+          description:
+            'How long the bytes are kept. Defaults to ephemeral, which is a week — pass permanent ' +
+            'for something meant to be kept. The period is not yours to choose; only which of the ' +
+            'two this is.',
+        },
       },
       required: ['name', 'contentBase64'],
     },
@@ -595,7 +611,9 @@ export const tools: Tool[] = [
       'base64 SHA-256 of the exact bytes: the signature covers it, so S3 rejects anything else, ' +
       'and it is checked again when you commit. Send the headers in requiredHeaders with the PUT ' +
       'or the signature will not match. Up to 100MB, one request — no multipart yet. Then call ' +
-      'complete_upload: until you do, nothing points at the bytes and they are cleaned up.',
+      'complete_upload: until you do, nothing points at the bytes and they are cleaned up. ' +
+      'The bytes are kept indefinitely unless you pass retention: ephemeral, which drops them ' +
+      'after a week and leaves the file, its name and its revisions behind.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -605,6 +623,13 @@ export const tools: Tool[] = [
         declaredMimeType: {
           type: 'string',
           description: 'Recorded as claimed and never verified; it decides nothing.',
+        },
+        retention: {
+          type: 'string',
+          enum: ['ephemeral', 'permanent'],
+          description:
+            'How long the bytes are kept. Defaults to permanent here, because a node somebody ' +
+            'placed in the tree is one they decided to keep. Pass ephemeral for a week.',
         },
       },
       required: ['objectId', 'size', 'checksumSha256'],
@@ -634,7 +659,9 @@ export const tools: Tool[] = [
     name: 'get_download_url',
     description:
       'A short-lived link to a file\'s bytes. Defaults to the current revision; pass a revisionId ' +
-      'to read what an earlier one recorded, which still resolves to the bytes of its own time.',
+      'to read what an earlier one recorded, which still resolves to the bytes of its own time. ' +
+      'A revision whose bytes were ephemeral and have expired is refused rather than returned ' +
+      'empty; the file and everything written about it are still there to read.',
     inputSchema: {
       type: 'object',
       properties: {
