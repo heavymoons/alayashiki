@@ -165,6 +165,82 @@ describe.skipIf(!available)('writing an object', () => {
   })
 })
 
+describe.skipIf(!available)('a file whose bytes are still coming', () => {
+  it('carries no key that would show it to anybody', async () => {
+    const dir = await call('createNode', {
+      kind: 'directory',
+      parentObjectId: 'root',
+      title: 'awaiting',
+    })
+    const pending = await call('createNode', {
+      kind: 'file',
+      parentObjectId: dir.objectId,
+      title: 'coming.bin',
+      tags: ['topic:pending-probe'],
+      unlisted: true,
+    })
+
+    const { Item: object } = await db.send(
+      new GetCommand({
+        TableName: tableName('Object', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: pending.objectId },
+        ConsistentRead: true,
+      }),
+    )
+    // The change feed among them. An empty record announced there is a file a
+    // reader can see, ask for, and not open — for as long as it takes a sweep
+    // to bury it.
+    expect(object?.wsUpdatedPk).toBeUndefined()
+    expect(object?.wsUpdatedSk).toBeUndefined()
+    expect(object?.kindUpdatedPk).toBeUndefined()
+    expect(object?.kindTitlePk).toBeUndefined()
+    expect(object?.pendingUntil).toBeTruthy()
+
+    // And its first revision is not somebody's recent work either: `orient`
+    // reaches objects through `byActor` on revisions, so a row kept out of
+    // every object index would arrive there by that route instead.
+    const { Item: revision } = await db.send(
+      new GetCommand({
+        TableName: tableName('ObjectRevision', suffix),
+        Key: {
+          workspaceObjectId: `${WORKSPACE_ID}#${pending.objectId}`,
+          revisionId: pending.revisionId,
+        },
+        ConsistentRead: true,
+      }),
+    )
+    expect(revision?.createdByActorId).toBeTruthy()
+    expect(revision?.actorPk).toBeUndefined()
+    expect(revision?.actorSk).toBeUndefined()
+  })
+
+  it('is not what a tag knows about', async () => {
+    const dir = await call('createNode', {
+      kind: 'directory',
+      parentObjectId: 'root',
+      title: 'awaiting-tagged',
+    })
+    await call('createNode', {
+      kind: 'file',
+      parentObjectId: dir.objectId,
+      title: 'tagged.bin',
+      // A `type:` tag as well, because that is what `find_context` asks for.
+      // Without one this file would be filtered out for the ordinary reason
+      // and the test would pass whatever the pending rule did.
+      tags: ['repo:pending-probe', 'type:research'],
+      unlisted: true,
+    })
+
+    // The tag rows are written with the node, so `byTag` is the one index a
+    // pending file is still in. What it must not do is come back as something
+    // the workspace knows.
+    const found = (await call('findContext', { anchors: ['repo:pending-probe'] })) as {
+      items?: { objectId: string }[]
+    }
+    expect((found.items ?? []).map((item) => item.objectId)).toEqual([])
+  })
+})
+
 describe.skipIf(!available)('the tree', () => {
   it('keeps a directory alive while anything is inside it', async () => {
     const dir = await call('createNode', {

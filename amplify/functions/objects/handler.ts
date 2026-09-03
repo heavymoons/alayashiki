@@ -409,6 +409,8 @@ const revisionItem = (args: {
   actorId: string
   agent?: string | null
   createdAt: string
+  /** Written, but not yet somebody's recent work: a file whose bytes are still coming. */
+  unattributed?: boolean
 }) => ({
   Put: {
     TableName: table('REVISION_TABLE'),
@@ -426,8 +428,14 @@ const revisionItem = (args: {
       createdByActorId: args.actorId,
       createdByAgent: args.agent ?? undefined,
       createdAt: args.createdAt,
-      actorPk: actorPk(WORKSPACE_ID, args.actorId),
-      actorSk: actorSk(args.createdAt, args.revisionId),
+      // `byActor` is sparse, so withholding the keys keeps this revision out of
+      // it entirely rather than leaving a reader to exclude it.
+      ...(args.unattributed
+        ? {}
+        : {
+            actorPk: actorPk(WORKSPACE_ID, args.actorId),
+            actorSk: actorSk(args.createdAt, args.revisionId),
+          }),
       __typename: 'ObjectRevision',
     },
     ConditionExpression: 'attribute_not_exists(revisionId)',
@@ -2316,7 +2324,10 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
     },
     myRecent: mineIds
       .map((objectId) => mineObjects.find((object) => String(object.objectId) === objectId))
-      .filter((object): object is Record<string, unknown> => Boolean(object) && !object?.deletedAt)
+      .filter(
+        (object): object is Record<string, unknown> =>
+          Boolean(object) && !object?.deletedAt && !object?.pendingUntil,
+      )
       .map(summarise),
     recentElsewhere: (elsewhere ?? [])
       .filter((object) => !object.deletedAt && String(object.lastEditedByActorId) !== member.memberId)
@@ -2380,7 +2391,11 @@ const findContext = async (event: ResolverEvent<ContextArgs>) => {
   const hydrated = await batchGetObjects(objectIds)
 
   const items = hydrated
-    .filter((object) => !object.deletedAt)
+    // Tombstones, and files whose bytes never arrived. `byTag` reaches both: a
+    // pending file has no listing key anywhere else, but its tag rows are
+    // written with it, and an agent asking what a tag knows about should not be
+    // handed a record it cannot open.
+    .filter((object) => !object.deletedAt && !object.pendingUntil)
     .filter((object) => ((object.tags ?? []) as string[]).some((tag) => wanted.has(tag)))
     .map((object) => ({
       objectId: String(object.objectId),
@@ -2988,6 +3003,13 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
       actorId: member.memberId,
       agent: agentOf(event),
       createdAt: now,
+      // `orient` finds what somebody worked on through `byActor` on revisions,
+      // so a pending file kept out of every object index would still arrive
+      // there by way of its first revision. The revision stays — history
+      // records that this was begun — it is simply not yet somebody's recent
+      // work. The revision `completeUpload` writes carries the keys, which is
+      // the moment there is something to show.
+      unattributed: unlisted,
     }),
     {
       Put: {
@@ -3005,18 +3027,18 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
           tags,
           createdAt: now,
           updatedAt: now,
-          // The change feed keeps its keys whatever else is withheld. A feed
-          // that omitted a creation would force every reader to reconcile
-          // against a full listing to notice one, and when this is collected it
-          // appears there as a deletion, which is what happened.
-          wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
-          wsUpdatedSk: wsUpdatedSk(now, objectId),
           /*
            * Every key that puts this in front of somebody is withheld until the
-           * bytes arrive — the kind listing, the title index, and on the facet
-           * below the directory listing. Hiding it from one of them and not the
-           * others would have left an empty file in `list_objects` and in
-           * `orient` for anyone who looked.
+           * bytes arrive — the change feed, the kind listing, the title index,
+           * and on the facet below the directory listing. Hiding it from one of
+           * them and not the others left an empty file in `list_changes` and in
+           * `orient` for about a day, which is how long a reader had to wonder
+           * about a file they could not open.
+           *
+           * The feed keys go too, and nothing puts them back. A creation the
+           * feed never carried needs no deletion to balance it: the promise
+           * that a reader who saw something appear will see it go is kept by
+           * their never having seen it. What is announced is what committed.
            *
            * `pendingUntil` is when it stops being worth waiting for. Nothing
            * about this depends on whoever started the upload coming back:
@@ -3026,6 +3048,8 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
           ...(unlisted
             ? { pendingUntil: pendingDeadline(), pendingPk: pendingPk(WORKSPACE_ID) }
             : {
+                wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
+                wsUpdatedSk: wsUpdatedSk(now, objectId),
                 kindUpdatedPk: kindUpdatedPk(WORKSPACE_ID, kind),
                 kindUpdatedSk: kindUpdatedSk(now, objectId),
                 kindTitlePk: kindTitlePk(WORKSPACE_ID, kind),

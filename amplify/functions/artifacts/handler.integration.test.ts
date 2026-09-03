@@ -554,6 +554,18 @@ describe.skipIf(!available)('a file that appears when its bytes do', () => {
     // bucket, and neither of those is a file anybody was shown.
     expect((await facetOf(objectId))?.parentNamePk).toBeUndefined()
     expect((await facetOf('holder'))?.childCount).toBe(0)
+    // Not in the feed either, which is the reader an agent watches. Asserted
+    // before the commit because afterwards it is there, and the two together
+    // are the claim: invisible until it is a file, visible once it is.
+    const { Item: waiting } = await db.send(
+      new GetCommand({
+        TableName: tableName('Object', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+        ConsistentRead: true,
+      }),
+    )
+    expect(waiting?.wsUpdatedPk).toBeUndefined()
+    expect(waiting?.wsUpdatedSk).toBeUndefined()
 
     await call('completeUpload', { artifactId, objectId, expectedRevisionId: revisionId })
 
@@ -569,6 +581,11 @@ describe.skipIf(!available)('a file that appears when its bytes do', () => {
     )
     expect(object?.kindUpdatedPk).toBeTruthy()
     expect(object?.kindTitlePk).toBeTruthy()
+    // The change feed among them. A pending file is not announced there, so
+    // this commit is where it enters the feed at all, and it enters as a file
+    // with bytes rather than as an empty record somebody would have to ask
+    // about.
+    expect(object?.wsUpdatedPk).toBeTruthy()
     // And it is no longer being waited for, so the sweep will not bury it.
     expect(object?.pendingUntil).toBeUndefined()
     expect(object?.pendingPk).toBeUndefined()

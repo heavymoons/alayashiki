@@ -34,6 +34,7 @@ import {
   parentNameSk,
   tagSk,
   workspaceObjectId,
+  wsUpdatedPk,
   wsUpdatedSk,
 } from '../../shared/keys'
 import { blobLive, reserveBlob } from '../shared/blobs'
@@ -431,7 +432,7 @@ const initiateUpload = async (event: ResolverEvent<InitiateArgs>) => {
                 // write that makes it a file: the kind listing, the title index,
                 // and the deadline it was being waited on by.
                 (publishing
-                  ? ', kindUpdatedPk = :kindPk, kindTitlePk = :titlePk' +
+                  ? ', wsUpdatedPk = :wsPk, kindUpdatedPk = :kindPk, kindTitlePk = :titlePk' +
                     ' REMOVE pendingUntil, pendingPk'
                   : ''),
               ConditionExpression: 'currentRevisionId = :expected AND attribute_not_exists(deletedAt)',
@@ -442,6 +443,11 @@ const initiateUpload = async (event: ResolverEvent<InitiateArgs>) => {
                 ':wsSk': wsUpdatedSk(now, objectId),
                 ...(publishing
                   ? {
+                      // The feed key too. A pending file was never announced,
+                      // so this is where it enters the feed at all, and it
+                      // enters as what it now is rather than as an empty record
+                      // somebody would have had to ask about.
+                      ':wsPk': wsUpdatedPk(WORKSPACE_ID),
                       ':kindPk': kindUpdatedPk(WORKSPACE_ID, 'file'),
                       ':titlePk': kindTitlePk(WORKSPACE_ID, 'file'),
                     }
@@ -620,6 +626,11 @@ const getDownloadUrl = async (event: ResolverEvent<DownloadArgs>) => {
     new GetCommand({
       TableName: table('REVISION_TABLE'),
       Key: { workspaceObjectId: workspaceObjectId(WORKSPACE_ID, objectId), revisionId },
+      // Strong, like the object above it. The screen asks for this link within
+      // a moment of the commit that wrote the revision, and an eventual read
+      // that has not caught up says the revision carries no bytes — which is
+      // the same answer as a file nobody has uploaded to yet.
+      ConsistentRead: true,
     }),
   )
   if (!revision?.artifactId) throw new Error('this revision has no uploaded body')

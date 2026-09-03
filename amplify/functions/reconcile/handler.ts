@@ -19,7 +19,6 @@ import {
   blobExpiryPk,
   blobStatePk,
   pendingPk,
-  wsUpdatedSk,
 } from '../../shared/keys'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
@@ -867,7 +866,12 @@ const abandoned = async (cutoff: string): Promise<{ objectId: string }[]> => {
  * path in this system erases history, and one that appeared for the convenience
  * of a sweeper would be the weakest place to break that. What it becomes is
  * what it would have become had somebody deleted it — gone from the listings,
- * present in the feed as a deletion, its revisions intact.
+ * its revisions intact.
+ *
+ * Not in the feed, though, and that is deliberate: a pending file was never
+ * announced there, so there is nothing for a deletion to balance. Adding the
+ * feed key here would tell every reader that something they never saw had
+ * gone, which is a worse answer than silence.
  *
  * The condition is the claim. Unlike the byte sweeps there is nothing outside
  * DynamoDB to do in between, so the one transaction both takes the row and
@@ -893,7 +897,7 @@ const buryAbandoned = async (objectId: string, now: string): Promise<boolean> =>
               TableName: table('OBJECT_TABLE'),
               Key: { workspaceId: WORKSPACE_ID, objectId },
               UpdateExpression:
-                'SET deletedAt = :now, updatedAt = :now, wsUpdatedSk = :wsSk, tags = :none' +
+                'SET deletedAt = :now, updatedAt = :now, tags = :none' +
                 ' REMOVE pendingUntil, pendingPk, kindUpdatedPk, kindUpdatedSk, kindTitlePk',
               // Still pending, and not already gone. Whichever of the two is
               // false, this row is not this run's to bury.
@@ -901,7 +905,6 @@ const buryAbandoned = async (objectId: string, now: string): Promise<boolean> =>
                 'attribute_exists(pendingUntil) AND attribute_not_exists(deletedAt)',
               ExpressionAttributeValues: {
                 ':now': now,
-                ':wsSk': wsUpdatedSk(now, objectId),
                 ':none': [],
               },
             },

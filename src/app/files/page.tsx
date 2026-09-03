@@ -165,13 +165,18 @@ export default function Files() {
   const act = async (run: () => Promise<{ errors?: readonly { message: string }[] }>) => {
     setError(null)
     setBusy(true)
+    // Both halves of where this began: the directory, and the count that says
+    // nobody has walked away from it since. Reading the count when the write
+    // returns would compare the current place against itself and always agree.
+    const startedAt = here
+    const startedWalk = walkedTo.current
     try {
       const { errors } = await run()
       if (errors?.length) {
         setError(errors[0]?.message ?? 'the operation failed')
         return
       }
-      await load(here, walkedTo.current)
+      await load(startedAt, startedWalk)
     } finally {
       setBusy(false)
     }
@@ -253,6 +258,7 @@ export default function Files() {
     // when it ends, and the listing that follows belongs to the one they are
     // standing in.
     const startedAt = here
+    const startedWalk = walkedTo.current
     try {
       setProgress({ phase: 'Reading' })
       const bytes = await file.arrayBuffer()
@@ -310,7 +316,7 @@ export default function Files() {
         // A compare-and-swap that lost was lost against a revision this screen
         // does not have. Without going back for it, every retry sends the whole
         // file again and fails on the same stale id.
-        if (isStaleWrite(message)) await load(startedAt, walkedTo.current)
+        if (isStaleWrite(message)) await load(startedAt, startedWalk)
         return
       }
 
@@ -343,7 +349,7 @@ export default function Files() {
 
       // The token as it stands: if the reader walked elsewhere while this was
       // sending, the listing they are looking at is not this one.
-      await load(startedAt, walkedTo.current, entry)
+      await load(startedAt, startedWalk, entry)
 
       // Reopened so the new revision is on screen beside the ones it did not
       // replace. That a replacement is a version rather than an overwrite is
