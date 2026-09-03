@@ -277,6 +277,55 @@ const schema = a
       .authorization((allow) => [allow.authenticated()]),
 
     /**
+     * Every stretch of S3 bytes an object has ever named, one row per key.
+     *
+     * It exists to make one rule true: nothing is written to the bucket that a
+     * strongly consistent row does not already name. Nothing else could carry
+     * that. A secondary index is eventually consistent, so reading no rows from
+     * one proves nothing; `Artifact` is keyed by artifact rather than by object,
+     * expires, and never hears about a revision body at all. This is a
+     * base-table partition per object, read with `ConsistentRead`.
+     *
+     * The sort key is the S3 key itself, which is why `pending/{artifactId}` and
+     * `committed/{artifactId}` are two rows and not one. They are two stretches
+     * of bytes: an upload that copied to the second and then failed its
+     * transaction left something the first does not name.
+     *
+     * Rows outlive what they describe on purpose. There is no TTL here, because
+     * a row that expired before its bytes were deleted would leave those bytes
+     * with nothing to find them by.
+     */
+    ObjectBlob: a
+      .model({
+        /** `{workspaceId}#{objectId}` — the same partition shape the revisions use. */
+        workspaceObjectId: a.id().required(),
+        /** The exact key, prefix included. Never a prefix and never a pattern. */
+        s3Key: a.id().required(),
+        workspaceId: a.string().required(),
+        objectId: a.string().required(),
+        /** Set on an artifact's rows. A revision body has no artifact. */
+        artifactId: a.string(),
+        /** Set on a revision body's row. An artifact is named by many revisions, not one. */
+        revisionId: a.string(),
+        state: a.enum(['reserved', 'reaping', 'live']),
+        /** When collection may take a reservation. Stripped, with the index key, on `live`. */
+        reservedUntil: a.string(),
+        createdAt: a.string().required(),
+        /**
+         * `byStateReserved`'s partition, written while the row is `reserved` or
+         * `reaping` and removed when it goes `live`. The index is the
+         * collector's work list, and what is settled is not work.
+         */
+        blobStatePk: a.string(),
+      })
+      .identifier(['workspaceObjectId', 's3Key'])
+      .secondaryIndexes((index) => [
+        index('blobStatePk').sortKeys(['reservedUntil']).name('byStateReserved').queryField(null),
+      ])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
      * One row per (workspace, object, tag). The last hand-maintained
      * projection: a set-valued attribute cannot be a GSI key. Machine
      * namespaces — `user:`, `userId:`, `objectId:` — ride the same mechanism

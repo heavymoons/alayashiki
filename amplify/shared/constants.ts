@@ -32,6 +32,17 @@ export const TEMP_DIRECTORY_OBJECT_ID = 'tmp'
 /** How large a file may be when its bytes travel inline rather than through a presigned PUT. */
 export const MAX_INLINE_FILE_BYTES = 1024 * 1024
 
+/**
+ * How long a reservation holds a key before its bytes may be collected.
+ *
+ * It bounds an upload: `initiateUpload` hands out a PUT URL good for 900
+ * seconds, and the commit that follows it is one round trip. An hour is
+ * generous on purpose — a window too tight would let collection take bytes a
+ * slow but honest writer was still about to name, and there is nothing to gain
+ * by cutting it fine.
+ */
+export const RESERVATION_MS = 60 * 60 * 1000
+
 /** A member's own guide: how they work, not what others must do. */
 export const personalGuideObjectId = (memberId: string): string => `guide-${memberId}`
 
@@ -75,7 +86,9 @@ export const INLINE_CONTENT_LIMIT_BYTES = 64 * 1024
 /**
  * Total tags per Object, machine-maintained namespaces included. This is what
  * closes the transaction's action count: 47 actions in the ordinary case and 87
- * in the worst, against `TransactWriteItems`' limit of 100.
+ * in the worst, against `TransactWriteItems`' limit of 100. One more than that
+ * whenever the body went to S3, since its reservation is confirmed in the same
+ * transaction.
  */
 export const MAX_TAGS_PER_OBJECT = 40
 
@@ -138,6 +151,22 @@ export const DURABLE_TYPES = ['research', 'plan', 'decision', 'review'] as const
 
 export const ARTIFACT_STATES = ['pending', 'committed'] as const
 export type ArtifactState = (typeof ARTIFACT_STATES)[number]
+
+/**
+ * What a row in `ObjectBlob` says about the bytes it names.
+ *
+ * `reserved` is written before anything reaches S3, which is what makes "no
+ * bytes without a strongly consistent row naming them" a fact rather than a
+ * hope. `live` is what the transaction that made those bytes matter leaves
+ * behind. `reaping` is a claim: collection took the row, and any writer still
+ * holding that reservation has already lost.
+ *
+ * The middle state exists because collection and commitment race. Without it a
+ * collector that read a lapsed reservation could delete bytes a writer went
+ * live with a millisecond later, and both would believe they had won.
+ */
+export const BLOB_STATES = ['reserved', 'reaping', 'live'] as const
+export type BlobState = (typeof BLOB_STATES)[number]
 
 /**
  * How many lines one `capture` may carry.
