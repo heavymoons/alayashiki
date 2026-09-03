@@ -2077,7 +2077,12 @@ const saveGuide = async (event: ResolverEvent<GuideArgs>) => {
   throw new Error('the guide is being written to faster than this can retry')
 }
 
-type HistoryArgs = { objectId: string; limit?: number | null; actorId?: string | null }
+type HistoryArgs = {
+  objectId: string
+  limit?: number | null
+  cursor?: string | null
+  actorId?: string | null
+}
 
 /**
  * An object's revisions, newest first.
@@ -2091,12 +2096,29 @@ const listRevisions = async (event: ResolverEvent<HistoryArgs>) => {
   const { objectId } = event.arguments
   const limit = Math.min(event.arguments.limit ?? 50, DRIVE_PAGE_SIZE)
 
-  const { Items } = await client.send(
+  const ref = await workspaceRef()
+  const opened = openCursor(ref, event.arguments.cursor)
+  const startKey = opened.kind === 'ours' ? (opened.k as Record<string, unknown>) : undefined
+
+  /*
+   * Driven on `byObjectTime`, newest first, because a `Limit` is applied before
+   * anything is sorted.
+   *
+   * The table sorts on `revisionId`, which is a random UUID, so asking the
+   * table for fifty and ordering them afterwards returns fifty arbitrary
+   * revisions — and past fifty, the current one may not be among them. A
+   * history that omits the version somebody just wrote is worse than no
+   * history, and there was no way to page to what it had dropped either.
+   */
+  const { Items, LastEvaluatedKey } = await client.send(
     new QueryCommand({
       TableName: table('REVISION_TABLE'),
+      IndexName: 'byObjectTime',
       KeyConditionExpression: 'workspaceObjectId = :k',
       ExpressionAttributeValues: { ':k': workspaceObjectId(WORKSPACE_ID, objectId) },
+      ScanIndexForward: false,
       Limit: limit,
+      ExclusiveStartKey: startKey,
     }),
   )
 
@@ -2114,8 +2136,8 @@ const listRevisions = async (event: ResolverEvent<HistoryArgs>) => {
         // Absent means the bytes do not expire, which is a different thing from
         // an expiry that has passed. A reader has to be able to tell them apart.
         artifactExpiresAt: item.artifactExpiresAt ? String(item.artifactExpiresAt) : undefined,
-      }))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+      })),
+    cursor: LastEvaluatedKey ? sealCursor(ref, LastEvaluatedKey) : undefined,
   }
 }
 
@@ -2783,6 +2805,7 @@ type CreateNodeArgs = {
   title: string
   content?: string | null
   tags?: string[] | null
+  unlisted?: boolean | null
   actorId?: string | null
   agent?: string | null
 }
@@ -2934,6 +2957,8 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
   const { kind, parentObjectId, title } = event.arguments
   assertTreeKind(kind)
   const content = event.arguments.content ?? ''
+  // Only a file can be waiting for bytes; a directory has nothing to wait for.
+  const unlisted = Boolean(event.arguments.unlisted) && kind === 'file'
 
   const workspace = await loadWorkspace()
   const objectId = newId()
@@ -2990,15 +3015,31 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
           // Directories count their children; files carry no such attribute, and
           // requiring one would make every file deletion fail.
           ...(kind === 'directory' ? { childCount: 0 } : {}),
-          parentNamePk: parentNamePk(WORKSPACE_ID, parentObjectId),
-          parentNameSk: parentNameSk(normalizedName, objectId),
+          /*
+           * The keys of the directory listing, and the whole of what "shown"
+           * means. Withheld when the caller says this node is not ready to be
+           * seen — a file whose bytes are still on their way — because a node
+           * that has to exist before an upload can be reserved against it would
+           * otherwise be a file that can be seen and cannot be opened. This is
+           * the same sparse-index trick `deleteNode` uses to take a tombstone
+           * out of a listing, run the other way round.
+           */
+          ...(unlisted
+            ? {}
+            : {
+                parentNamePk: parentNamePk(WORKSPACE_ID, parentObjectId),
+                parentNameSk: parentNameSk(normalizedName, objectId),
+              }),
           __typename: 'FileFacet',
         },
         ConditionExpression: 'attribute_not_exists(objectId)',
       },
     },
     parentCheck(parentObjectId),
-    childCountDelta(parentObjectId, 1),
+    // The counter counts what is shown, which is what it guards: a directory
+    // has to be empty before it can be deleted, and a node nobody can see is
+    // not something a person is being stopped from tidying away.
+    ...(unlisted ? [] : [childCountDelta(parentObjectId, 1)]),
     treeVersionCas(Number(workspace.treeVersion ?? 0)),
     ...bodyLiveActions(objectId, body, now),
     ...tagActions(objectId, now, [], tags),
@@ -3017,7 +3058,16 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
 
   await updateTagStats(tags, [], now)
   await bumpTagPairs([], tags, now)
-  console.log(JSON.stringify({ event: 'node.created', objectId, kind, parentObjectId, actorId: member.memberId }))
+  console.log(
+    JSON.stringify({
+      event: 'node.created',
+      objectId,
+      kind,
+      parentObjectId,
+      unlisted,
+      actorId: member.memberId,
+    }),
+  )
   return { objectId, revisionId, updatedAt: now }
 }
 
@@ -3224,7 +3274,12 @@ const deleteNode = async (event: ResolverEvent<DeleteNodeArgs>) => {
           : {}),
       },
     },
-    childCountDelta(parentObjectId, -1),
+    // Only what was counted is discounted. A node created for an upload that
+    // never arrived was never in its parent's listing and never in the count,
+    // and taking one off for it would make the counter say a directory holds
+    // fewer children than it does — which is the number that decides whether it
+    // may be deleted.
+    ...(facet.parentNamePk ? [childCountDelta(parentObjectId, -1)] : []),
     treeVersionCas(Number(workspace.treeVersion ?? 0)),
     ...tagActions(objectId, now, before, []),
   ]

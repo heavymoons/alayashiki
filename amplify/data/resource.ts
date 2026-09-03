@@ -216,6 +216,28 @@ const schema = a
       .identifier(['workspaceObjectId', 'revisionId'])
       .secondaryIndexes((index) => [
         index('actorPk').sortKeys(['actorSk']).name('byActor').queryField(null),
+        /*
+         * A history, in the order a history is read.
+         *
+         * The table sorts revisions by their id, which is a random UUID, and a
+         * `Limit` is applied before anything is sorted — so asking for fifty
+         * and ordering them afterwards returns fifty arbitrary revisions, and
+         * past fifty the current one may not be among them. Nothing could page
+         * past that either, since the position it would carry is a position in
+         * id order.
+         *
+         * The sort key is `createdAt` alone, against the usual rule that a
+         * time-ordered key ends in the item id. That rule exists because two
+         * *different objects* can be written in the same millisecond, and this
+         * partition holds one object: every revision after the first is written
+         * by a transaction that compares and swaps `Object.currentRevisionId`,
+         * so two of them cannot commit without a round trip between. It also
+         * means every revision ever written is already in this index, because
+         * `createdAt` has always been required — an index needing a new
+         * attribute would have shown an empty history for everything older
+         * than itself.
+         */
+        index('workspaceObjectId').sortKeys(['createdAt']).name('byObjectTime').queryField(null),
       ])
       .disableOperations(['queries', 'mutations', 'subscriptions'])
       .authorization((allow) => [allow.authenticated()]),
@@ -834,6 +856,8 @@ const schema = a
 
     RevisionList: a.customType({
       items: a.ref('RevisionEntry').array().required(),
+      /** Where the next page of older revisions starts. Absent at the end of the history. */
+      cursor: a.string(),
     }),
 
     /** One of the two guides, capped to what a session can afford to carry. */
@@ -1363,6 +1387,17 @@ const schema = a
         title: a.string().required(),
         content: a.string(),
         tags: a.string().array(),
+        /**
+         * Make it, but keep it out of its parent's listing until something
+         * publishes it.
+         *
+         * For a file whose bytes are still on their way. The node has to exist
+         * before an upload can be reserved against it, and a node that is
+         * listed before its bytes arrive is a file that can be seen and cannot
+         * be opened — which is what stays behind when the browser doing the
+         * uploading is closed. `completeUpload` publishes it.
+         */
+        unlisted: a.boolean(),
         actorId: a.string(),
         agent: a.string(),
       })
@@ -1548,7 +1583,12 @@ const schema = a
 
     listRevisions: a
       .query()
-      .arguments({ objectId: a.string().required(), limit: a.integer(), actorId: a.string() })
+      .arguments({
+        objectId: a.string().required(),
+        limit: a.integer(),
+        cursor: a.string(),
+        actorId: a.string(),
+      })
       .returns(a.ref('RevisionList'))
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),

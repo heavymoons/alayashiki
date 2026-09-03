@@ -45,7 +45,10 @@ export const DEFINITIONS: Definition[] = [
     model: 'ObjectRevision',
     pk: 'workspaceObjectId',
     sk: 'revisionId',
-    indexes: [{ name: 'byActor', pk: 'actorPk', sk: 'actorSk' }],
+    indexes: [
+      { name: 'byActor', pk: 'actorPk', sk: 'actorSk' },
+      { name: 'byObjectTime', pk: 'workspaceObjectId', sk: 'createdAt' },
+    ],
   },
   {
     model: 'TaskFacet',

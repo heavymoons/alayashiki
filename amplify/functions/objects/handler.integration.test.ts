@@ -250,3 +250,107 @@ describe.skipIf(!available)('the tree', () => {
     ).rejects.toThrow(/root/)
   })
 })
+
+describe.skipIf(!available)('a history longer than one page', () => {
+  /**
+   * More versions than one page holds, which is where the table's own order
+   * stops being any use: it sorts on `revisionId`, a random UUID, and a `Limit`
+   * is applied before anything is sorted. Fifty asked for and ordered
+   * afterwards is fifty arbitrary revisions — and the one somebody just wrote
+   * need not be among them.
+   */
+  it('puts the newest first and lets the older ones be reached', async () => {
+    const created = await call('createObject', { kind: 'note', title: 'much revised', content: '0' })
+    const objectId = String(created.objectId)
+
+    let revisionId = String(created.revisionId)
+    const order: string[] = [revisionId]
+    for (let i = 1; i <= 60; i += 1) {
+      const written = await call('updateObject', {
+        objectId,
+        expectedRevisionId: revisionId,
+        content: String(i),
+      })
+      revisionId = String(written.revisionId)
+      order.push(revisionId)
+    }
+
+    const first = await call('listRevisions', { objectId, limit: 50 })
+    const page = (first.items as { revisionId: string }[]).map((item) => item.revisionId)
+
+    // The version this object is, at the top. Sixty-one revisions in, the old
+    // query could return a page without it at all.
+    expect(page[0]).toBe(revisionId)
+    expect(page).toHaveLength(50)
+    expect(page).toEqual(order.slice().reverse().slice(0, 50))
+
+    // And the rest are reachable, which they were not: the position a cursor
+    // would have carried was a position in id order.
+    expect(first.cursor).toBeTruthy()
+    const second = await call('listRevisions', { objectId, limit: 50, cursor: first.cursor })
+    const rest = (second.items as { revisionId: string }[]).map((item) => item.revisionId)
+    expect(rest).toEqual(order.slice().reverse().slice(50))
+    expect(second.cursor).toBeFalsy()
+  }, 120_000)
+})
+
+describe.skipIf(!available)('a file whose bytes have not arrived', () => {
+  it('is not in its parent listing, and does not count against emptying it', async () => {
+    const dir = await call('createNode', {
+      kind: 'directory',
+      parentObjectId: 'root',
+      title: 'awaiting',
+    })
+    const pending = await call('createNode', {
+      kind: 'file',
+      parentObjectId: dir.objectId,
+      title: 'half-uploaded.bin',
+      unlisted: true,
+    })
+
+    // Nothing shown that cannot be opened. Whoever was uploading may never come
+    // back, so this has to hold without them.
+    const listing = await call('listDirectory', { parentObjectId: dir.objectId })
+    expect(listing.items).toEqual([])
+
+    // And the counter counts what is shown, so the directory can still be
+    // tidied away — a node nobody can see is not a reason to refuse.
+    const { Item: facet } = await db.send(
+      new GetCommand({
+        TableName: tableName('FileFacet', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: dir.objectId },
+      }),
+    )
+    expect(facet?.childCount).toBe(0)
+
+    // Deleting it takes nothing off a count it was never in.
+    await call('deleteNode', {
+      objectId: pending.objectId,
+      expectedRevisionId: pending.revisionId,
+    })
+    const { Item: after } = await db.send(
+      new GetCommand({
+        TableName: tableName('FileFacet', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: dir.objectId },
+      }),
+    )
+    expect(after?.childCount).toBe(0)
+  })
+
+  it('is shown as usual when the caller did not ask to withhold it', async () => {
+    const dir = await call('createNode', {
+      kind: 'directory',
+      parentObjectId: 'root',
+      title: 'ordinary',
+    })
+    await call('createNode', {
+      kind: 'file',
+      parentObjectId: dir.objectId,
+      title: 'plain.txt',
+      content: 'x',
+    })
+
+    const listing = await call('listDirectory', { parentObjectId: dir.objectId })
+    expect((listing.items as { title: string }[]).map((item) => item.title)).toEqual(['plain.txt'])
+  })
+})
