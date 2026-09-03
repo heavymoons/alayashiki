@@ -381,6 +381,23 @@ export const collectUnnamedCommitted = async (
     // runtime ends the invocation with nothing written down.
     const keys = [...new Set([...versions, ...markers].map((entry) => String(entry.Key)))].sort()
 
+    /**
+     * Take the pair S3 handed back, unless this run deleted what it names.
+     *
+     * When it did, `resume` keeps the last whole key or the place this page was
+     * opened with. Going back a little is free — the entries this run deleted
+     * are gone, and the ones it kept are recognised and skipped — and it cannot
+     * loop, because falling back at all means something was deleted.
+     */
+    const carryOn = () => {
+      if (!truncated) return
+      const nextKey = page.NextKeyMarker
+      const nextVersion = page.NextVersionIdMarker
+      if (nextKey && nextVersion && !removed.has(`${nextKey}\u0000${nextVersion}`)) {
+        resume = { keyMarker: nextKey, versionIdMarker: nextVersion }
+      }
+    }
+
     for (const key of keys) {
       for (const version of versions) {
         if (version.Key !== key) continue
@@ -397,10 +414,24 @@ export const collectUnnamedCommitted = async (
         if (outcome.ownerless) ownerless += 1
       }
 
-      // A key seen whole is a place, and a key on its own outlives whatever it
-      // named. The one key that may be half-read is the one a truncated page
-      // ended inside.
+      /*
+       * Where this run could resume, updated before the clock is consulted.
+       *
+       * A key seen whole is a place, and a key on its own outlives whatever it
+       * named. The one key that may be half-read is the one a truncated page
+       * ended inside — and for that one the place is the pair S3 asked to be
+       * given back, which is the documented way to carry on through a key.
+       *
+       * Both cases have to be settled *here*, not after the loop. Nothing says
+       * a key is smaller than a page: one key with more delete markers than the
+       * page holds fills every page by itself, is the partial key every time,
+       * and leaves no whole key behind it. Updating only after the loop meant
+       * the deadline broke out first and the place stayed where the page was
+       * opened, so the next run read the same page and stopped in the same
+       * spot, for ever.
+       */
       if (key !== partialKey) resume = { keyMarker: key }
+      else carryOn()
 
       /*
        * The clock, after every key rather than after every page.
@@ -408,9 +439,7 @@ export const collectUnnamedCommitted = async (
        * A page is five hundred entries and most are named, so nothing about
        * them changes by being read — which meant a run that could not finish a
        * page saved nothing, and the next read the same five hundred from the
-       * start, for ever. A key is the unit because a key is what can be written
-       * down safely; keys here hold one version and occasionally a few, so the
-       * granularity costs nothing.
+       * start, for ever.
        *
        * Checked after the work rather than before it, so a run with any budget
        * at all advances by at least one key. Together with refusing to start on
@@ -425,19 +454,9 @@ export const collectUnnamedCommitted = async (
 
     more = truncated
     if (more) {
-      const nextKey = page.NextKeyMarker
-      const nextVersion = page.NextVersionIdMarker
-      if (nextKey && nextVersion && !removed.has(`${nextKey}\u0000${nextVersion}`)) {
-        // The pair S3 asked to be given back, and the entry is still there.
-        resume = { keyMarker: nextKey, versionIdMarker: nextVersion }
-      }
-      // Otherwise `resume` keeps the last whole key, or the place this page was
-      // opened with. Going back a little is free: the entries this run deleted
-      // are gone, and the ones it kept are recognised and skipped. It also
-      // cannot loop, because falling back at all means something was deleted.
-
-      // And the clock again, because a page whose every entry was skipped
-      // reaches here without the loop above ever having run.
+      // Again for the page that held no keys at all, where the loop above never
+      // ran and so never reached either the place or the clock.
+      carryOn()
       if (Date.now() >= deadline) {
         suspended = true
         break

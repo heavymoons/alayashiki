@@ -844,3 +844,97 @@ describe.skipIf(!available)('a place that has stopped naming anything', () => {
     expect(await cursor()).toBeUndefined()
   }, 120_000)
 })
+
+describe.skipIf(!available)('one key wider than a page', () => {
+  /**
+   * A single key with far more listing entries than a page holds, none of them
+   * deletable, and no artifact row to name any of them.
+   *
+   * Nothing bounds how many versions a key has — this pass says so itself — and
+   * the delete-marker fixture above does not reach the case: forty separate
+   * keys at three to a page always leave a whole key behind to stop on. Here
+   * there is never one. The key is the last entry of every page, so it is
+   * always the partial key, and the only place to carry on from is the pair S3
+   * hands back.
+   */
+  const key = 'committed/one-wide-key'
+
+  const cursor = async () => {
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: tableName('SweepCursor', suffix),
+        Key: { sweep: 'committed' },
+        ConsistentRead: true,
+      }),
+    )
+    return Item
+  }
+
+  beforeAll(async () => {
+    if (!available) return
+    fake.reset()
+    await db.send(
+      new DeleteCommand({
+        TableName: tableName('SweepCursor', suffix),
+        Key: { sweep: 'committed' },
+      }),
+    )
+    // Versions rather than only delete markers, and that is what makes the case
+    // visible. A key of nothing but markers gives the loop no work to do, so
+    // its clock and the page boundary's are read microseconds apart and a run
+    // slips through to the boundary whatever the loop did. Versions cost a read
+    // apiece, so the budget runs out *inside* the key — which is the moment the
+    // place has to have been written down already.
+    for (let i = 0; i < 24; i += 1) await write(key)
+    for (let i = 0; i < 6; i += 1) {
+      await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }))
+    }
+    fake.pageSize = 3
+  }, 120_000)
+
+  it('carries on through the key instead of reopening the same page', async () => {
+    const cutoff = new Date().toISOString()
+    // Every listing costs something, so the budget is spent before the key loop
+    // reaches its clock — which is the moment the place has to have been
+    // written down already.
+    fake.onRequest = async (event) => {
+      if (event.operation === 'list') await new Promise((resolve) => setTimeout(resolve, 30))
+    }
+    /*
+     * Enough to open the pass, and gone by the time the first page is in hand.
+     *
+     * The budget has to run out inside the *first* page of every run. Later
+     * pages are not the case: reaching one at all means the page before it
+     * passed its boundary, and the boundary sets a place of its own — so a run
+     * that stopped on its second page would appear to advance however the key
+     * loop behaved. A budget already spent is a third thing again, declined at
+     * the door, and tested elsewhere.
+     */
+    const budget = () => Date.now() + 15
+
+    const places: string[] = []
+    let result = await collectUnnamedCommitted(bucket, cutoff, budget(), false)
+    let runs = 1
+    places.push(JSON.stringify(await cursor()))
+
+    // The failure this replaces is not a wrong answer but no answer: the run
+    // stops in the same spot every time and the sweep never reaches the keys
+    // after this one. So what is asserted is that it ends at all.
+    while (result.suspended && runs < 30) {
+      result = await collectUnnamedCommitted(bucket, cutoff, budget(), false)
+      runs += 1
+      places.push(JSON.stringify(await cursor()))
+    }
+    fake.onRequest = undefined
+
+    expect(result.suspended).toBe(false)
+    expect(runs).toBeGreaterThan(1)
+    expect(places.length).toBeGreaterThan(2)
+    // And every stop was somewhere new, which is the same statement made about
+    // each step rather than about the end.
+    expect(new Set(places).size).toBe(places.length)
+    // Never a version that is not there: the markers used here are the pairs S3
+    // returned, and nothing in this fixture is deleted.
+    expect(fake.invalidMarkers).toEqual([])
+  }, 120_000)
+})
