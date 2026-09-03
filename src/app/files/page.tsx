@@ -17,6 +17,7 @@ import {
   sendableHeaders,
   versionState,
   withinUploadLimit,
+  withLatest,
 } from '@/lib/uploads'
 import { useViewer } from '@/lib/viewer'
 
@@ -75,6 +76,7 @@ export default function Files() {
   const [history, setHistory] = useState<Revision[]>([])
   const [preview, setPreview] = useState<{ url: string; label: string } | null>(null)
   const [more, setMore] = useState<string | null>(null)
+  const [fetchingMore, setFetchingMore] = useState(false)
   const chooser = useRef<HTMLInputElement>(null)
   // Which file the next chosen bytes replace. Null means a new one goes here.
   const replacing = useRef<Entry | null>(null)
@@ -82,38 +84,61 @@ export default function Files() {
    * What the screen is waiting for, so that an answer to something else can be
    * recognised and dropped.
    *
+   * Counters rather than ids, and **only a person's choice advances one**. An
+   * id cannot tell two requests for the same thing apart, so a slow preview of
+   * a file could still overwrite the fresh one taken after it was replaced. And
+   * a refresh that set the token would defeat the whole thing: a listing
+   * arriving for a directory left behind would announce itself as the one being
+   * waited for and overwrite the one on screen.
+   *
    * Kept in refs rather than in state because they are read inside promises
    * that started before the render this is comparing against — state would give
    * them the value they closed over, which is the value being checked for.
    */
-  const wantedDirectory = useRef(ROOT)
-  const wantedFile = useRef<string | null>(null)
+  const walkedTo = useRef(0)
+  const chose = useRef(0)
+  /** Which file the detail is showing, for deciding whether a refresh still belongs. */
+  const showing = useRef<string | null>(null)
+  /** The page of history in flight, so a second click on the same one does nothing. */
+  const paging = useRef<string | null>(null)
 
   const here = trail[trail.length - 1]?.objectId ?? ROOT
 
   useEffect(() => {
     if (!viewer) return
     void (async () => {
-      await load(ROOT)
+      await load(ROOT, walkedTo.current)
     })()
   }, [viewer])
 
-  const load = async (parentObjectId: string) => {
-    wantedDirectory.current = parentObjectId
+  /**
+   * One directory's contents, discarded if the reader has walked on.
+   *
+   * The token is handed in rather than taken here. A refresh borrows whatever
+   * is current — so an upload that finishes after the reader walked away is
+   * dropped — while walking somewhere new advances it, which is what makes the
+   * answer to the place they left stale.
+   */
+  const load = async (parentObjectId: string, token: number, latest?: Entry) => {
     const { data, errors } = await client.queries.listDirectory({ parentObjectId, limit: 100 })
-    // An upload begun in one directory finishes after the reader has walked to
-    // another, and a listing that arrives then would fill the screen with the
-    // contents of somewhere the breadcrumb no longer names.
-    if (!applies(parentObjectId, wantedDirectory.current)) return
+    if (!applies(token, walkedTo.current)) return
     if (errors?.length) {
       setError(errors[0]?.message ?? 'listDirectory failed')
       return
     }
-    setEntries((data?.items ?? []) as Entry[])
+    const items = (data?.items ?? []) as Entry[]
+    // `byParentName` is an index, and an index is not readable the instant the
+    // write that fills it returns. A file that was just committed is folded in
+    // from what the commit said, so the moment somebody is watching for it is
+    // not the moment it is missing.
+    setEntries(latest ? withLatest(items, latest, (entry) => entry.objectId) : items)
   }
 
   const closeDetail = () => {
-    wantedFile.current = null
+    chose.current += 1
+    showing.current = null
+    paging.current = null
+    setFetchingMore(false)
     setOpened(null)
     setHistory([])
     setPreview(null)
@@ -125,7 +150,8 @@ export default function Files() {
     closeDetail()
     setTrail([...trail, { objectId: entry.objectId, title: entry.title }])
     setError(null)
-    await load(entry.objectId)
+    // Walking somewhere is a choice, and a choice is what advances the token.
+    await load(entry.objectId, (walkedTo.current += 1))
   }
 
   const goTo = async (index: number) => {
@@ -133,7 +159,7 @@ export default function Files() {
     closeDetail()
     setTrail(next)
     setError(null)
-    await load(next[next.length - 1]!.objectId)
+    await load(next[next.length - 1]!.objectId, (walkedTo.current += 1))
   }
 
   const act = async (run: () => Promise<{ errors?: readonly { message: string }[] }>) => {
@@ -145,7 +171,7 @@ export default function Files() {
         setError(errors[0]?.message ?? 'the operation failed')
         return
       }
-      await load(here)
+      await load(here, walkedTo.current)
     } finally {
       setBusy(false)
     }
@@ -284,21 +310,51 @@ export default function Files() {
         // A compare-and-swap that lost was lost against a revision this screen
         // does not have. Without going back for it, every retry sends the whole
         // file again and fails on the same stale id.
-        if (isStaleWrite(message)) await load(startedAt)
+        if (isStaleWrite(message)) await load(startedAt, walkedTo.current)
         return
       }
 
-      await load(startedAt)
+      /*
+       * What the commit said, in the shape the screen shows.
+       *
+       * The listings this file now belongs to are secondary indexes, and an
+       * index is not readable the instant the write that fills it returns. So
+       * the result is folded into what the index gives back rather than the
+       * screen re-reading and hoping — the moment somebody is watching for
+       * their upload to appear is exactly the moment it would be missing.
+       */
+      const revisionId = String(committed.data?.revisionId ?? '')
+      const entry: Entry = {
+        objectId,
+        kind: 'file',
+        title: target?.title ?? file.name,
+        currentRevisionId: revisionId,
+        updatedAt: String(committed.data?.updatedAt ?? new Date().toISOString()),
+      }
+      const revision: Revision = {
+        revisionId,
+        createdAt: entry.updatedAt,
+        createdByActorId: viewer?.memberId ?? '',
+        createdByAgent: 'web',
+        artifactId: committed.data?.artifactId,
+        artifactSize: committed.data?.artifactSize,
+        artifactExpiresAt: committed.data?.artifactExpiresAt,
+      }
+
+      // The token as it stands: if the reader walked elsewhere while this was
+      // sending, the listing they are looking at is not this one.
+      await load(startedAt, walkedTo.current, entry)
+
       // Reopened so the new revision is on screen beside the ones it did not
       // replace. That a replacement is a version rather than an overwrite is
       // the claim this screen makes, and it is only made where it can be seen.
       //
-      // With the id the commit returned, not the one this started from: what
-      // the file *is* now is the revision just written, and reopening on the
-      // old one would preview the bytes it replaced as though they were still
-      // the file.
-      if (target && committed.data) {
-        await openFile({ ...target, currentRevisionId: committed.data.revisionId })
+      // Only if the detail is still showing this file, and on the id the commit
+      // returned rather than the one this started from: what the file *is* now
+      // is the revision just written, and reopening on the old one would
+      // preview the bytes it replaced as though they were still the file.
+      if (target && committed.data && showing.current === target.objectId) {
+        await openFile({ ...target, currentRevisionId: revisionId }, revision)
       }
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure))
@@ -315,8 +371,11 @@ export default function Files() {
    * revision rather than an overwrite, and that is only true in a way anybody
    * can use if the earlier ones are on screen and can still be fetched.
    */
-  const openFile = async (entry: Entry) => {
-    wantedFile.current = entry.objectId
+  const openFile = async (entry: Entry, latest?: Revision) => {
+    const token = (chose.current += 1)
+    showing.current = entry.objectId
+    paging.current = null
+    setFetchingMore(false)
     setError(null)
     setOpened(entry)
     setPreview(null)
@@ -327,15 +386,22 @@ export default function Files() {
       objectId: entry.objectId,
       limit: 50,
     })
-    // Open one file, open another, and the first answers last: the heading
-    // would say the second while the history said the first, and a download
-    // from that pairs one file's id with the other's version.
-    if (!applies(entry.objectId, wantedFile.current)) return
+    /*
+     * Open one file, open another, and the first answers last: the heading
+     * would say the second while the history said the first, and a download
+     * from that pairs one file's id with the other's version. The same file
+     * twice is the same problem — a preview taken before a replacement, back
+     * after it — which is why this counts rather than compares ids.
+     */
+    if (!applies(token, chose.current)) return
     if (errors?.length) {
       setError(errors[0]?.message ?? 'listRevisions failed')
       return
     }
-    const revisions = (data?.items ?? []) as Revision[]
+    const fetched = (data?.items ?? []) as Revision[]
+    // `byObjectTime` is an index, so the version just committed may not be in
+    // it yet. What the commit said is folded in rather than waited for.
+    const revisions = latest ? withLatest(fetched, latest, (item) => item.revisionId) : fetched
     setHistory(revisions)
     setMore(data?.cursor ?? null)
 
@@ -343,24 +409,36 @@ export default function Files() {
     // readable. An expired current version leaves no preview, and the history
     // beneath says which versions have gone.
     const current = currentVersion(revisions, entry.currentRevisionId, new Date())
-    if (current) await showPreview(entry, current.revisionId)
+    if (current) await showPreview(entry, current.revisionId, token)
   }
 
   /** Older revisions, a page at a time. A history is not bounded by a screenful. */
   const loadMore = async () => {
-    if (!opened || !more) return
-    const { data, errors } = await client.queries.listRevisions({
-      objectId: opened.objectId,
-      limit: 50,
-      cursor: more,
-    })
-    if (!applies(opened.objectId, wantedFile.current)) return
-    if (errors?.length) {
-      setError(errors[0]?.message ?? 'listRevisions failed')
-      return
+    // The same page twice adds the same versions twice. A click while one is in
+    // flight is the ordinary way that happens.
+    if (!opened || !more || paging.current === more) return
+    const token = chose.current
+    paging.current = more
+    setFetchingMore(true)
+    try {
+      const { data, errors } = await client.queries.listRevisions({
+        objectId: opened.objectId,
+        limit: 50,
+        cursor: more,
+      })
+      if (!applies(token, chose.current)) return
+      if (errors?.length) {
+        setError(errors[0]?.message ?? 'listRevisions failed')
+        return
+      }
+      setHistory((shown) => [...shown, ...((data?.items ?? []) as Revision[])])
+      setMore(data?.cursor ?? null)
+    } finally {
+      if (applies(token, chose.current)) {
+        paging.current = null
+        setFetchingMore(false)
+      }
     }
-    setHistory((shown) => [...shown, ...((data?.items ?? []) as Revision[])])
-    setMore(data?.cursor ?? null)
   }
 
   /**
@@ -372,13 +450,13 @@ export default function Files() {
    * markup that never executes. So a file that lied about its type shows a
    * broken preview and nothing else happens.
    */
-  const showPreview = async (entry: Entry, revisionId: string) => {
+  const showPreview = async (entry: Entry, revisionId: string, token: number) => {
     const { data, errors } = await client.queries.getDownloadUrl({
       objectId: entry.objectId,
       revisionId,
     })
     if (errors?.length || !data) return
-    if (!applies(entry.objectId, wantedFile.current)) return
+    if (!applies(token, chose.current)) return
     if (previewKind(data.declaredMimeType) !== 'image') return
     setPreview({ url: data.url, label: entry.title })
   }
@@ -574,7 +652,10 @@ export default function Files() {
             })}
           </ul>
           {more ? (
-            <button type="button" onClick={() => void loadMore()}>
+            /* Disabled while a page is on its way, and guarded by the cursor in
+               flight besides: a click landing before this re-renders would
+               otherwise ask for the same page and add the same versions again. */
+            <button type="button" disabled={fetchingMore} onClick={() => void loadMore()}>
               Older versions
             </button>
           ) : null}

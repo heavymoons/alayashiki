@@ -172,3 +172,21 @@ export const isStaleWrite = (message: string): boolean =>
   // "conflict", "changed since you loaded it", "changed while this was being
   // prepared", and the "re-read and retry" that ends most of them.
   /conflict|re-read|changed/i.test(message)
+
+/**
+ * A list with a known-good entry put at the front, in place of any older copy.
+ *
+ * A write returns before the indexes that list what it wrote are readable.
+ * Rendering by re-reading them therefore sometimes fails to find what the
+ * caller has just been told succeeded — the file missing from its directory,
+ * the version missing from its history. Neither is wrong for long, and both
+ * look exactly like a failure at the moment somebody is watching for one.
+ *
+ * So what came back from the write is folded into what came back from the
+ * index. Nothing here waits or retries: the write is the authority on itself.
+ */
+export const withLatest = <T>(
+  items: readonly T[],
+  latest: T,
+  id: (item: T) => string,
+): T[] => [latest, ...items.filter((item) => id(item) !== id(latest))]

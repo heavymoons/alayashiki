@@ -10,6 +10,7 @@ import {
   sendableHeaders,
   versionState,
   withinUploadLimit,
+  withLatest,
 } from './uploads'
 
 describe('what may be uploaded at all', () => {
@@ -177,5 +178,30 @@ describe('whether a failure means the screen is out of date', () => {
   it('leaves everything else alone', () => {
     expect(isStaleWrite('the bytes could not be sent')).toBe(false)
     expect(isStaleWrite('this file is larger than 100MB')).toBe(false)
+  })
+})
+
+describe('showing what a write said, without waiting for an index to agree', () => {
+  const id = (item: { id: string }) => item.id
+
+  it('puts it first when the listing has not caught up', () => {
+    expect(withLatest([{ id: 'b' }, { id: 'c' }], { id: 'a' }, id)).toEqual([
+      { id: 'a' },
+      { id: 'b' },
+      { id: 'c' },
+    ])
+  })
+
+  it('replaces the older copy rather than showing it twice', () => {
+    // The index may well have caught up. Both outcomes have to render the same,
+    // or the screen would flicker between them.
+    expect(withLatest([{ id: 'b' }, { id: 'a' }], { id: 'a' }, id)).toEqual([
+      { id: 'a' },
+      { id: 'b' },
+    ])
+  })
+
+  it('leaves the order of everything else alone', () => {
+    expect(withLatest([{ id: 'c' }, { id: 'b' }], { id: 'a' }, id).map(id)).toEqual(['a', 'c', 'b'])
   })
 })
