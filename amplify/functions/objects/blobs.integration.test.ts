@@ -1,0 +1,199 @@
+import { ScanCommand } from '@aws-sdk/client-dynamodb'
+import { DynamoDBDocumentClient, GetCommand, PutCommand } from '@aws-sdk/lib-dynamodb'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+
+import { INLINE_CONTENT_LIMIT_BYTES, WORKSPACE_ID } from '../../shared/constants'
+import { workspaceObjectId } from '../../shared/keys'
+import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
+import { startFakeS3 } from '../../testing/s3'
+import type { FakeS3 } from '../../testing/s3'
+import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
+
+/**
+ * The order in which this writer touches the bucket and the tables.
+ *
+ * The rule is that no bytes reach S3 that a strongly consistent row does not
+ * already name, and the only way to check it is to look at the database at the
+ * moment the bytes arrive — which is what the fake bucket's request hook is
+ * for. Asserting afterwards would pass just as happily against the old order,
+ * because afterwards both rows and bytes exist either way.
+ */
+const suffix = `blob${Date.now()}`
+const bucket = 'alayashiki-bodies-test'
+const available = await localAvailable()
+const client = localClient()
+const db = DynamoDBDocumentClient.from(client)
+const env = tableEnvironment(suffix)
+
+type Handler = (event: unknown) => Promise<Record<string, unknown>>
+let handler: Handler
+let fake: FakeS3
+
+const member = 'member-1'
+const identity = { sub: member }
+
+/** Bigger than the inline limit, so the body has to go to the bucket. */
+const large = 'あ'.repeat(INLINE_CONTENT_LIMIT_BYTES)
+
+const call = (fieldName: string, args: Record<string, unknown>) =>
+  handler({ typeName: 'Mutation', fieldName, arguments: args, identity })
+
+/**
+ * Every blob row there is.
+ *
+ * A `Scan`, which nothing in production does: this asks "what exists right
+ * now", and the answer has to be complete rather than answerable from an index
+ * whose keys the question does not know.
+ */
+const allBlobRows = async (): Promise<Record<string, string>[]> => {
+  const { Items } = await client.send(
+    new ScanCommand({ TableName: tableName('ObjectBlob', suffix), ConsistentRead: true }),
+  )
+  return (Items ?? []).map((item) => ({
+    s3Key: String(item.s3Key?.S),
+    state: String(item.state?.S),
+    objectId: String(item.objectId?.S),
+  }))
+}
+
+const blobRow = async (objectId: string, s3Key: string) => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: tableName('ObjectBlob', suffix),
+      Key: { workspaceObjectId: workspaceObjectId(WORKSPACE_ID, objectId), s3Key },
+      ConsistentRead: true,
+    }),
+  )
+  return Item
+}
+
+beforeAll(async () => {
+  if (!available) return
+  await createTables(client, suffix)
+  fake = await startFakeS3(bucket)
+  useLocalEnvironment({ ...env, ARTIFACT_BUCKET: bucket })
+  process.env.AWS_ENDPOINT_URL_S3 = fake.endpoint
+  ;({ handler } = (await import('./handler')) as never)
+
+  await db.send(
+    new PutCommand({
+      TableName: tableName('Member', suffix),
+      Item: {
+        workspaceId: WORKSPACE_ID,
+        memberId: member,
+        role: 'admin',
+        status: 'active',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    }),
+  )
+  await db.send(
+    new PutCommand({
+      TableName: tableName('Workspace', suffix),
+      Item: { workspaceId: WORKSPACE_ID, adminCount: 1, treeVersion: 0, createdAt: 'now' },
+    }),
+  )
+  await db.send(
+    new PutCommand({
+      TableName: tableName('Object', suffix),
+      Item: {
+        workspaceId: WORKSPACE_ID,
+        objectId: 'root',
+        kind: 'directory',
+        title: 'root',
+        currentRevisionId: 'root-initial',
+        createdAt: 'now',
+        updatedAt: 'now',
+      },
+    }),
+  )
+  await db.send(
+    new PutCommand({
+      TableName: tableName('FileFacet', suffix),
+      Item: { workspaceId: WORKSPACE_ID, objectId: 'root', normalizedName: 'root', childCount: 0 },
+    }),
+  )
+}, 60_000)
+
+afterAll(async () => {
+  if (!available) return
+  await dropTables(client, suffix)
+  await fake.close()
+})
+
+describe.skipIf(!available)('dropping a file', () => {
+  it('has the row in place before the bytes arrive, and live once they matter', async () => {
+    const seen: Record<string, string>[] = []
+    fake.onRequest = async (event) => {
+      if (event.operation === 'put' && event.key.startsWith('committed/')) {
+        seen.push(...(await allBlobRows()).filter((row) => row.s3Key === event.key))
+      }
+    }
+
+    const dropped = await call('putFile', {
+      name: 'drop.txt',
+      contentBase64: Buffer.from('bytes').toString('base64'),
+    })
+    fake.onRequest = undefined
+
+    // Reversed, a failure between the two leaves a version of `committed/` that
+    // no row names, in the one prefix the lifecycle rule cannot reach.
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toMatchObject({ state: 'reserved', objectId: String(dropped.objectId) })
+
+    const key = seen[0]!.s3Key!
+    expect(await blobRow(String(dropped.objectId), key)).toMatchObject({ state: 'live' })
+  })
+})
+
+describe.skipIf(!available)('a body too large to ride in the item', () => {
+  it('reserves the content key before writing it, and confirms it with the revision', async () => {
+    const seen: Record<string, string>[] = []
+    fake.onRequest = async (event) => {
+      if (event.operation === 'put' && event.key.startsWith('content/')) {
+        seen.push(...(await allBlobRows()).filter((row) => row.s3Key === event.key))
+      }
+    }
+
+    const created = await call('createObject', { kind: 'note', title: 'long', content: large })
+    fake.onRequest = undefined
+
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toMatchObject({ state: 'reserved' })
+
+    const key = `content/${String(created.objectId)}/${String(created.revisionId)}`
+    expect(seen[0]!.s3Key).toBe(key)
+    expect(await blobRow(String(created.objectId), key)).toMatchObject({ state: 'live' })
+  })
+
+  it('leaves the reservation behind when the write it was for loses a conflict', async () => {
+    const created = await call('createObject', { kind: 'note', title: 'contested', content: 'x' })
+
+    await expect(
+      call('updateObject', {
+        objectId: created.objectId,
+        expectedRevisionId: 'somebody-elses',
+        content: large,
+      }),
+    ).rejects.toThrow(/conflict/)
+
+    // The bytes are already in the bucket and no revision names them. This is
+    // the ordinary outcome of a lost compare-and-swap, not a fault — and the row
+    // is what lets the sweeper find those bytes later.
+    const orphaned = (await allBlobRows()).filter(
+      (row) => row.objectId === String(created.objectId) && row.state === 'reserved',
+    )
+    expect(orphaned).toHaveLength(1)
+    expect(fake.versions(orphaned[0]!.s3Key!)).toHaveLength(1)
+  })
+
+  it('writes no row at all for a body that rides inline', async () => {
+    const created = await call('createObject', { kind: 'note', title: 'short', content: 'small' })
+
+    // A row per key, and an inline body has no key. Writing one anyway would put
+    // work in the collector's list that has nothing to collect.
+    const rows = (await allBlobRows()).filter((row) => row.objectId === String(created.objectId))
+    expect(rows).toEqual([])
+  })
+})

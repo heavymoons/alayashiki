@@ -9,13 +9,12 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
 import {
   DynamoDBDocumentClient,
   GetCommand,
-  PutCommand,
   QueryCommand,
   TransactWriteCommand,
 } from '@aws-sdk/lib-dynamodb'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 
-import { MAX_ARTIFACT_BYTES, WORKSPACE_ID } from '../../shared/constants'
+import { MAX_ARTIFACT_BYTES, RESERVATION_MS, WORKSPACE_ID } from '../../shared/constants'
 import { uploadMatchesDeclaration } from '../../shared/decisions'
 import { newId } from '../../shared/ids'
 import {
@@ -26,6 +25,8 @@ import {
   workspaceObjectId,
   wsUpdatedSk,
 } from '../../shared/keys'
+import { blobLive, reserveBlob } from '../shared/blobs'
+import { isConflict } from '../shared/conflict'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
 const s3 = new S3Client({})
@@ -47,9 +48,6 @@ type ResolverEvent<Args> = {
   arguments: Args
   identity?: { sub?: string; userArn?: string } | null
 }
-
-/** An upload reservation lapses after an hour; nothing legitimate takes longer. */
-const RESERVATION_MS = 60 * 60 * 1000
 
 /** How long a download link lives. Long enough to follow, short enough not to be a credential. */
 const DOWNLOAD_TTL_SECONDS = 300
@@ -90,6 +88,10 @@ type InitiateArgs = {
  * does not match — a checksum the client merely states and nobody reads back
  * proves nothing. It is checked twice: here by S3 at PUT time, and again at
  * commit against what was declared now.
+ *
+ * Two keys are reserved before the URL exists, because two keys will hold bytes
+ * before anything names them: the one this URL writes to, and the one the
+ * commit copies to.
  */
 const initiateUpload = async (event: ResolverEvent<InitiateArgs>) => {
   const memberId = await requireMember(event)
@@ -114,29 +116,66 @@ const initiateUpload = async (event: ResolverEvent<InitiateArgs>) => {
   const artifactId = newId()
   const now = new Date()
   const s3Key = `pending/${artifactId}`
+  const committedKey = `committed/${artifactId}`
 
-  await db.send(
-    new PutCommand({
-      TableName: table('ARTIFACT_TABLE'),
-      Item: {
-        artifactId,
-        workspaceId: WORKSPACE_ID,
-        objectId,
-        memberId,
-        s3Key,
-        size,
-        checksumSha256,
-        // Read back from S3 later, but never verified: S3 returns what the
-        // uploader set. It is a hint for display and no basis for a decision.
-        declaredMimeType: event.arguments.declaredMimeType ?? undefined,
-        state: 'pending',
-        expiresAt: new Date(now.getTime() + RESERVATION_MS).toISOString(),
-        createdAt: now.toISOString(),
-        __typename: 'Artifact',
-      },
-      ConditionExpression: 'attribute_not_exists(artifactId)',
-    }),
-  )
+  // One transaction, because checking the file and writing the rows have to be
+  // a single event. Read and then write, which is how this ran until now, leaves
+  // a window in which the file goes away between the two and the upload outlives
+  // it. The read above stays for its error messages — it can say whether the
+  // file is missing or merely not a file — and the condition here is what makes
+  // that answer still true when the rows are written.
+  //
+  // Both keys are reserved, not only the one being uploaded to. The destination
+  // is already decided here, and `completeUpload` copies to it *before* its own
+  // transaction — so reserving `pending/` alone would leave the copy's bytes
+  // named by nothing every time that transaction failed.
+  try {
+    await db.send(
+      new TransactWriteCommand({
+        TransactItems: [
+          {
+            ConditionCheck: {
+              TableName: table('OBJECT_TABLE'),
+              Key: { workspaceId: WORKSPACE_ID, objectId },
+              ConditionExpression:
+                'attribute_exists(objectId) AND kind = :file AND attribute_not_exists(deletedAt)',
+              ExpressionAttributeValues: { ':file': 'file' },
+            },
+          },
+          {
+            Put: {
+              TableName: table('ARTIFACT_TABLE'),
+              Item: {
+                artifactId,
+                workspaceId: WORKSPACE_ID,
+                objectId,
+                memberId,
+                s3Key,
+                size,
+                checksumSha256,
+                // Read back from S3 later, but never verified: S3 returns what
+                // the uploader set. It is a hint for display and no basis for a
+                // decision.
+                declaredMimeType: event.arguments.declaredMimeType ?? undefined,
+                state: 'pending',
+                expiresAt: new Date(now.getTime() + RESERVATION_MS).toISOString(),
+                createdAt: now.toISOString(),
+                __typename: 'Artifact',
+              },
+              ConditionExpression: 'attribute_not_exists(artifactId)',
+            },
+          },
+          reserveBlob({ objectId, s3Key, artifactId, now }),
+          reserveBlob({ objectId, s3Key: committedKey, artifactId, now }),
+        ],
+      }),
+    )
+  } catch (error) {
+    if (isConflict(error)) {
+      throw new Error('this file changed while the upload was being reserved; re-read and retry')
+    }
+    throw error
+  }
 
   const url = await getSignedUrl(
     s3,
@@ -380,6 +419,21 @@ const completeUpload = async (event: ResolverEvent<CompleteArgs>) => {
             },
           },
         },
+        /*
+         * The destination stops being collectable here, and only here.
+         *
+         * Its `pending/` row is deliberately left `reserved`. The PUT URL handed
+         * out at initiate is good for its whole window and can put those bytes
+         * back after this commit, so the row has to outlive the upload it
+         * belongs to; collection takes both the row and every version of the key
+         * once the window has closed.
+         *
+         * An upload initiated before this reservation existed has no row, and
+         * this condition refuses it. That is what the rollout order is for: no
+         * writer commits against a reservation nobody made, and the windows
+         * already handed out are waited out rather than worked around.
+         */
+        blobLive(objectId, committedKey, now),
       ],
     }),
   )

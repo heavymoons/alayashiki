@@ -4,6 +4,7 @@ import {
   DynamoDBDocumentClient,
   GetCommand,
   BatchGetCommand,
+  PutCommand,
   QueryCommand,
   TransactWriteCommand,
   UpdateCommand,
@@ -30,6 +31,8 @@ import {
 } from '../../shared/constants'
 import type { ObjectKind, TaskStatus } from '../../shared/constants'
 import { storesInline, utf8ByteLength } from '../../shared/content'
+import { blobLive, blobReservation, reserveBlob } from '../shared/blobs'
+import { isConflict } from '../shared/conflict'
 import { ensureWorkspaceRef } from '../shared/workspace'
 import { newId, snippetOf } from '../../shared/ids'
 import {
@@ -468,6 +471,9 @@ function assertWritableKind(kind: string): asserts kind is WritableKind {
   }
 }
 
+/** Where a body ended up: inline in the item, or under a key in the bucket. */
+type StoredBody = { content?: string; contentS3Key?: string }
+
 /**
  * Where a revision's body goes.
  *
@@ -483,10 +489,21 @@ const storeBody = async (
   objectId: string,
   revisionId: string,
   content: string,
-): Promise<{ content?: string; contentS3Key?: string }> => {
+): Promise<StoredBody> => {
   if (storesInline(content)) return { content }
 
   const key = `content/${objectId}/${revisionId}`
+  // The row before the bytes. A crash between the two leaves a reservation the
+  // sweeper settles; the other order leaves a version in a versioned bucket
+  // that no strongly consistent read can reach.
+  //
+  // On its own, and with nothing else conditioned on it: the object this body
+  // belongs to may not exist yet — `createObject` and `createNode` write it in
+  // the very transaction this reservation is preparing for — so the only thing
+  // to assert is that the key is fresh.
+  await client.send(
+    new PutCommand(blobReservation({ objectId, s3Key: key, revisionId, now: new Date() })),
+  )
   await s3.send(
     new PutObjectCommand({
       Bucket: bucket(),
@@ -497,6 +514,21 @@ const storeBody = async (
   )
   return { contentS3Key: key }
 }
+
+/**
+ * The action confirming a body's bytes, where there are bytes to confirm.
+ *
+ * A body that rode inline named nothing in S3, so there is no row and nothing
+ * to move. Every caller of `storeBody` spreads this into its own transaction,
+ * so that going live and the revision that makes those bytes matter commit
+ * together or not at all.
+ */
+const bodyLiveActions = (
+  objectId: string,
+  body: StoredBody,
+  now: string,
+): NonNullable<TransactWriteCommandInput['TransactItems']> =>
+  body.contentS3Key ? [blobLive(objectId, body.contentS3Key, now)] : []
 
 /** Reads a revision's body from wherever it was put. */
 /**
@@ -582,6 +614,7 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
     ...(kind === 'task'
       ? [taskFacetItem(objectId, status, event.arguments.dueAt, event.arguments.priority, now)]
       : []),
+    ...bodyLiveActions(objectId, body, now),
     ...tagActions(objectId, now, [], tags),
   ]
 
@@ -665,6 +698,7 @@ const writeRevision = async (args: {
       },
     },
     ...(args.facet ?? []),
+    ...bodyLiveActions(objectId, body, now),
     ...tagActions(objectId, now, args.beforeTags, args.afterTags),
   ]
 
@@ -823,14 +857,6 @@ const deleteObject = async (event: ResolverEvent<DeleteArgs>) => {
   console.log(JSON.stringify({ event: 'object.deleted', objectId, actorId: member.memberId }))
   return { objectId, revisionId, updatedAt: now }
 }
-
-const isConflict = (error: unknown): boolean =>
-  error instanceof Error &&
-  (error.name === 'ConditionalCheckFailedException' ||
-    (error.name === 'TransactionCanceledException' &&
-      /ConditionalCheckFailed/.test(
-        JSON.stringify((error as { CancellationReasons?: unknown }).CancellationReasons ?? []),
-      )))
 
 type ListArgs = { kind: string; limit?: number | null; cursor?: string | null; actorId?: string | null }
 
@@ -1642,6 +1668,32 @@ const putFile = async (event: ResolverEvent<PutFileArgs>) => {
   const artifactId = newId()
   const checksum = createHash('sha256').update(bytes).digest('base64')
   const key = `committed/${artifactId}`
+
+  // Reserve the key, then write it. Reversed — which is how this read until
+  // now — a failure of the transaction below leaves a version of `committed/`
+  // that no row names, in the one prefix the lifecycle rule deliberately
+  // cannot reach.
+  //
+  // The condition is on the file, not on the reservation: `createNode` above
+  // just made it, and a reservation for something already deleted would be a
+  // promise about bytes nobody may name.
+  await client.send(
+    new TransactWriteCommand({
+      TransactItems: [
+        {
+          ConditionCheck: {
+            TableName: table('OBJECT_TABLE'),
+            Key: { workspaceId: WORKSPACE_ID, objectId: created.objectId },
+            ConditionExpression:
+              'attribute_exists(objectId) AND kind = :file AND attribute_not_exists(deletedAt)',
+            ExpressionAttributeValues: { ':file': 'file' },
+          },
+        },
+        reserveBlob({ objectId: created.objectId, s3Key: key, artifactId, now: new Date() }),
+      ],
+    }),
+  )
+
   const stored = await s3.send(
     new PutObjectCommand({
       Bucket: bucket(),
@@ -1734,6 +1786,9 @@ const putFile = async (event: ResolverEvent<PutFileArgs>) => {
             },
           },
         },
+        // The bytes stop being collectable in the same transaction that makes
+        // them history. Either both happen or neither does.
+        blobLive(created.objectId, key, now),
       ],
     }),
   )
@@ -2903,6 +2958,7 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
     parentCheck(parentObjectId),
     childCountDelta(parentObjectId, 1),
     treeVersionCas(Number(workspace.treeVersion ?? 0)),
+    ...bodyLiveActions(objectId, body, now),
     ...tagActions(objectId, now, [], tags),
   ]
 
