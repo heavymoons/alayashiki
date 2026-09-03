@@ -1,9 +1,15 @@
 import { DeleteObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
-import { DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand } from '@aws-sdk/lib-dynamodb'
+import {
+  DeleteCommand,
+  DynamoDBDocumentClient,
+  GetCommand,
+  PutCommand,
+  UpdateCommand,
+} from '@aws-sdk/lib-dynamodb'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { BACKFILL_COMPLETE_PHASE, WORKSPACE_ID } from '../../shared/constants'
-import { blobStatePk, workspaceObjectId } from '../../shared/keys'
+import { blobExpiryPk, blobStatePk, workspaceObjectId } from '../../shared/keys'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { startFakeS3 } from '../../testing/s3'
 import type { FakeS3 } from '../../testing/s3'
@@ -25,6 +31,16 @@ const db = DynamoDBDocumentClient.from(client)
 const env = tableEnvironment(suffix)
 
 type Handler = () => Promise<Record<string, unknown>>
+type ReservationSweep = (
+  bucket: string,
+  cutoff: string,
+  deadline: number,
+) => Promise<{ settled: number; versionsDeleted: number; drained: boolean }>
+type ExpirySweep = (
+  bucket: string,
+  now: string,
+  deadline: number,
+) => Promise<{ collected: number; versionsDeleted: number; drained: boolean }>
 type LegacyPass = (
   bucket: string,
   cutoff: string,
@@ -36,10 +52,13 @@ type LegacyPass = (
   ownerless: number
   resumed: boolean
   suspended: boolean
+  skipped: boolean
 }>
 
 let handler: Handler
 let collectUnnamedCommitted: LegacyPass
+let collectExpiredEphemeral: ExpirySweep
+let collectLapsedReservations: ReservationSweep
 let fake: FakeS3
 let s3: S3Client
 
@@ -94,7 +113,12 @@ beforeAll(async () => {
   fake = await startFakeS3(bucket)
   useLocalEnvironment({ ...env, ARTIFACT_BUCKET: bucket })
   process.env.AWS_ENDPOINT_URL_S3 = fake.endpoint
-  ;({ handler, collectUnnamedCommitted } = (await import('./handler')) as never)
+  ;({
+    handler,
+    collectUnnamedCommitted,
+    collectExpiredEphemeral,
+    collectLapsedReservations,
+  } = (await import('./handler')) as never)
   s3 = new S3Client({})
 }, 60_000)
 
@@ -340,11 +364,16 @@ describe.skipIf(!available)('versions no object can reach', () => {
 })
 
 describe.skipIf(!available)('walking a prefix too long for one invocation', () => {
-  const keys = ['committed/sweep-1', 'committed/sweep-2', 'committed/sweep-3']
+  // Enough that no small budget finishes them, and padded so the order they
+  // sort in is the order they are listed in.
+  const keys = Array.from(
+    { length: 60 },
+    (_, i) => `committed/sweep-${String(i).padStart(3, '0')}`,
+  )
 
   beforeAll(async () => {
     if (!available) return
-    // Nothing from the tests above, so what this walks is exactly these three.
+    // Nothing from the tests above, so what this walks is exactly these.
     fake.reset()
     // One version per page, which is the only way to see paging at a size a
     // test can build.
@@ -365,7 +394,7 @@ describe.skipIf(!available)('walking a prefix too long for one invocation', () =
         }),
       )
     }
-  })
+  }, 120_000)
 
   const cursor = async () => {
     const { Item } = await db.send(
@@ -378,29 +407,534 @@ describe.skipIf(!available)('walking a prefix too long for one invocation', () =
     return Item
   }
 
-  it('saves its place, resumes from it, and forgets it at the end', async () => {
+  it('never writes down a version it has just deleted', async () => {
     const cutoff = new Date().toISOString()
-    // A deadline already past. In production this is reached by a prefix large
-    // enough that no test could build it; the behaviour at the boundary is the
-    // same either way.
-    const expired = () => Date.now() - 1
 
-    const first = await collectUnnamedCommitted(bucket, cutoff, expired(), false)
-    expect(first).toMatchObject({ examined: 1, deleted: 1, resumed: false, suspended: true })
-    expect((await cursor())?.keyMarker).toBe(keys[0])
+    // One entry per page, and every one of them deletable — so the entry S3
+    // names as the place to carry on from is always one this run removed. That
+    // pair must not be written down: an opaque version id has a position in a
+    // listing and no meaning without one, and a deleted version has neither.
+    const first = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 5, false)
+    expect(first.suspended).toBe(true)
+    expect(first.deleted).toBeGreaterThan(0)
 
-    const second = await collectUnnamedCommitted(bucket, cutoff, expired(), false)
-    // Resumed, not restarted. Starting over is the failure this exists to stop:
-    // it would read the same opening range every day and never the rest.
-    expect(second).toMatchObject({ examined: 1, deleted: 1, resumed: true, suspended: true })
-    expect((await cursor())?.keyMarker).toBe(keys[1])
+    // Asserted on the request rather than on the outcome. Asking for a version
+    // that is not there is a bug whether or not the caller survives the answer,
+    // and this one does survive it — it starts the prefix again — so an outcome
+    // could never tell the two apart.
+    expect(fake.invalidMarkers).toEqual([])
 
-    const third = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 60_000, false)
-    expect(third).toMatchObject({ examined: 1, deleted: 1, resumed: true, suspended: false })
+    // Falling back to an earlier place costs a little re-reading and nothing
+    // else: what this run deleted is gone, and what it kept is recognised and
+    // skipped. It cannot stall, because falling back at all means something
+    // was deleted.
+    let runs = 1
+    let result = first
+    while (result.suspended && runs < 200) {
+      result = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 60_000, false)
+      runs += 1
+    }
+    expect(result.suspended).toBe(false)
+    expect(fake.invalidMarkers).toEqual([])
     // Reaching the end is said by having no row: the next run starts at the
     // beginning, and "at the end" and "at the beginning" stay distinguishable.
     expect(await cursor()).toBeUndefined()
-
     expect(fake.keys()).toEqual([])
+  }, 120_000)
+})
+
+describe.skipIf(!available)('bytes whose week is up', () => {
+  /** A live row for bytes that expire, as `blobLive` leaves one. */
+  const living = (objectId: string, s3Key: string, expiresAt?: string) =>
+    db.send(
+      new PutCommand({
+        TableName: tableName('ObjectBlob', suffix),
+        Item: {
+          workspaceObjectId: workspaceObjectId(WORKSPACE_ID, objectId),
+          s3Key,
+          workspaceId: WORKSPACE_ID,
+          objectId,
+          state: 'live',
+          createdAt: longAgo,
+          // Permanent bytes carry neither, which is what keeps them out of the
+          // index rather than merely unselected by it.
+          ...(expiresAt ? { expiresAt, blobExpiryPk: blobExpiryPk(WORKSPACE_ID) } : {}),
+        },
+      }),
+    )
+
+  it('deletes every version of an expired key, and the row after them', async () => {
+    const key = 'ephemeral/gone'
+    await write(key)
+    await write(key)
+    // A delete marker over the top, which is what a lifecycle expiration would
+    // have left — and what would have kept the bytes underneath alive for
+    // another week.
+    await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }))
+    await living('obj-expired', key, longAgo)
+
+    const result = await handler()
+
+    expect(fake.versions(key)).toEqual([])
+    expect(await rowExists('obj-expired', key)).toBe(false)
+    expect(Number(result.expiredCollected)).toBeGreaterThan(0)
   })
+
+  it('leaves bytes whose week is not up', async () => {
+    const key = 'ephemeral/still-here'
+    await write(key)
+    await living('obj-unexpired', key, wellAhead)
+
+    await handler()
+
+    expect(fake.versions(key)).toHaveLength(1)
+    expect(await rowExists('obj-unexpired', key)).toBe(true)
+  })
+
+  it('cannot reach bytes that were never given a deadline', async () => {
+    const key = 'committed/kept'
+    await write(key)
+    await living('obj-permanent', key)
+
+    await handler()
+
+    // Not skipped by the sweep — absent from the list it reads. Permanent bytes
+    // carry no index key, so there is no value the sweep could compare wrongly.
+    expect(fake.versions(key)).toHaveLength(1)
+    expect(await rowExists('obj-permanent', key)).toBe(true)
+  })
+
+  it('finishes what a run that died halfway had already claimed', async () => {
+    const key = 'ephemeral/half-done'
+    await write(key)
+    await living('obj-half', key, longAgo)
+    await db.send(
+      new UpdateCommand({
+        TableName: tableName('ObjectBlob', suffix),
+        Key: {
+          workspaceObjectId: workspaceObjectId(WORKSPACE_ID, 'obj-half'),
+          s3Key: key,
+        },
+        UpdateExpression: 'SET #state = :reaping',
+        ExpressionAttributeNames: { '#state': 'state' },
+        ExpressionAttributeValues: { ':reaping': 'reaping' },
+      }),
+    )
+
+    await handler()
+
+    // A claim that was made and not finished has to be claimable again, or its
+    // bytes would sit there with nothing willing to take them.
+    expect(fake.versions(key)).toEqual([])
+    expect(await rowExists('obj-half', key)).toBe(false)
+  })
+})
+
+describe.skipIf(!available)('a backlog larger than one run', () => {
+  /**
+   * More than the page the sweep reads at a time, and more than any one run
+   * with a small budget will take. What is being checked is that "the rest goes
+   * next time" is a fact about the code rather than a hope: the work list is
+   * the rows, and a collected row is a deleted one, so what is left is exactly
+   * what the next query returns.
+   */
+  const backlog = 600
+  const keyOf = (i: number) => `ephemeral/backlog-${String(i).padStart(4, '0')}`
+  // Staggered deadlines, all past, so "oldest first" is a thing that can be
+  // observed rather than asserted.
+  const dueAt = (i: number) => new Date(Date.parse(longAgo) + i * 1_000).toISOString()
+
+  beforeAll(async () => {
+    if (!available) return
+    fake.reset()
+    for (let i = 0; i < backlog; i += 1) {
+      await write(keyOf(i))
+      await db.send(
+        new PutCommand({
+          TableName: tableName('ObjectBlob', suffix),
+          Item: {
+            workspaceObjectId: workspaceObjectId(WORKSPACE_ID, 'obj-backlog'),
+            s3Key: keyOf(i),
+            workspaceId: WORKSPACE_ID,
+            objectId: 'obj-backlog',
+            state: 'live',
+            createdAt: longAgo,
+            expiresAt: dueAt(i),
+            blobExpiryPk: blobExpiryPk(WORKSPACE_ID),
+          },
+        }),
+      )
+    }
+  }, 300_000)
+
+  it('takes the oldest first and drains the rest on the runs after', async () => {
+    const now = new Date().toISOString()
+
+    // A budget far too small for the whole backlog, which is the case a fixed
+    // count of rows per run could never describe: five hundred rows is not a
+    // bound on time, and six hundred expiries is not an unusual day.
+    const first = await collectExpiredEphemeral(bucket, now, Date.now() + 50)
+    expect(first.drained).toBe(false)
+    expect(first.collected).toBeGreaterThan(0)
+    expect(first.collected).toBeLessThan(backlog)
+
+    // Whatever it took, it took from the front. Nothing waits behind something
+    // that has been waiting less long.
+    expect(fake.versions(keyOf(0))).toEqual([])
+    expect(fake.versions(keyOf(backlog - 1))).toHaveLength(1)
+
+    let runs = 1
+    let result = first
+    while (!result.drained && runs < 200) {
+      result = await collectExpiredEphemeral(bucket, now, Date.now() + 50)
+      runs += 1
+    }
+
+    // The point of the whole change: more than one run was needed, and the runs
+    // after the first finished what the first could not.
+    expect(runs).toBeGreaterThan(1)
+    expect(result.drained).toBe(true)
+    expect(fake.keys().filter((key) => key.startsWith('ephemeral/backlog-'))).toEqual([])
+  }, 300_000)
+})
+
+describe.skipIf(!available)('no pass may spend another pass\'s share', () => {
+  const keyOf = (i: number) => `content/obj-crowd/rev-${String(i).padStart(4, '0')}`
+
+  beforeAll(async () => {
+    if (!available) return
+    fake.reset()
+    for (let i = 0; i < 400; i += 1) {
+      await write(keyOf(i))
+      await reserve({ objectId: 'obj-crowd', s3Key: keyOf(i), state: 'reserved' })
+    }
+  }, 300_000)
+
+  it('leaves the reservations half-done rather than running past its deadline', async () => {
+    const cutoff = new Date().toISOString()
+
+    // The reservation pass runs first, and until now nothing stopped it before
+    // it had emptied its list. A count of rows was not a stop: rows cost
+    // different amounts, and the two passes behind this one only ever get what
+    // it does not want.
+    const first = await collectLapsedReservations(bucket, cutoff, Date.now() + 50)
+    expect(first.drained).toBe(false)
+    expect(first.settled).toBeGreaterThan(0)
+
+    let runs = 1
+    let result = first
+    while (!result.drained && runs < 200) {
+      result = await collectLapsedReservations(bucket, cutoff, Date.now() + 50)
+      runs += 1
+    }
+
+    expect(runs).toBeGreaterThan(1)
+    expect(result.drained).toBe(true)
+    expect(fake.keys().filter((key) => key.startsWith('content/obj-crowd/'))).toEqual([])
+  }, 300_000)
+})
+
+describe.skipIf(!available)('a page it cannot finish', () => {
+  /**
+   * Five ordinary versions that nothing will delete: no artifact row, and the
+   * backfill flag down, so every one of them is read and left alone. That is
+   * the case the old shape could never escape — reading them changed nothing,
+   * so a run that ran out of time in the middle left the bucket and the cursor
+   * exactly as it found them, and the next run read the same five from the
+   * start.
+   */
+  const keys = Array.from(
+    { length: 200 },
+    // Padded so that the order they sort in is the order they are listed in,
+    // which is what lets a test name the version a run stopped on.
+    (_, i) => `committed/unfinishable-${String(i).padStart(3, '0')}`,
+  )
+
+  const cursor = async () => {
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: tableName('SweepCursor', suffix),
+        Key: { sweep: 'committed' },
+        ConsistentRead: true,
+      }),
+    )
+    return Item
+  }
+
+  beforeAll(async () => {
+    if (!available) return
+    fake.reset()
+    await db.send(
+      new DeleteCommand({
+        TableName: tableName('SweepCursor', suffix),
+        Key: { sweep: 'committed' },
+      }),
+    )
+    for (const key of keys) await write(key)
+  }, 120_000)
+
+  it('does not begin on a budget the passes before it already spent', async () => {
+    const result = await collectUnnamedCommitted(
+      bucket,
+      new Date().toISOString(),
+      Date.now() - 1,
+      false,
+    )
+
+    // A page opened with nothing left to spend is read and never recorded, so
+    // the whole of it is done again next time. Declining is not a lost pass:
+    // the two passes ahead of this one have already moved.
+    expect(result.skipped).toBe(true)
+    expect(result.examined).toBe(0)
+    expect(await cursor()).toBeUndefined()
+  })
+
+  it('resumes after the key it stopped on, not at the page it stopped in', async () => {
+    const cutoff = new Date().toISOString()
+
+    // One page holds all of them — no truncation anywhere — so a place kept per
+    // page has nowhere to point and the run would simply finish. Only a place
+    // kept inside the page can stop here at all.
+    const first = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 5, false)
+    expect(first.skipped).toBe(false)
+    expect(first.suspended).toBe(true)
+    expect(first.examined).toBeGreaterThan(0)
+    expect(first.examined).toBeLessThan(keys.length)
+
+    const saved = await cursor()
+    expect(saved?.keyMarker).toBe(keys[first.examined - 1])
+    // A key and nothing else. It is defined for any string, so it keeps meaning
+    // something whatever happens to what it named — which is exactly what a
+    // version id does not do.
+    expect(saved?.versionIdMarker).toBeUndefined()
+
+    // The assertion that matters, and the one a weaker test would miss: how
+    // many are left. Claiming only that it suspended and left a cursor passes
+    // just as well against a run that read them all and then stopped.
+    const second = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 60_000, false)
+    expect(second.resumed).toBe(true)
+    expect(second.examined).toBe(keys.length - first.examined)
+    expect(second.suspended).toBe(false)
+    expect(await cursor()).toBeUndefined()
+  })
+})
+
+describe.skipIf(!available)('pages holding nothing but delete markers', () => {
+  /**
+   * Keys whose only listing entries are delete markers, spread over several
+   * pages. The version loop never runs for any of them, so a clock read only
+   * after a version is a clock never read — the pass would open page after page
+   * on the Next markers and let the runtime end the invocation with nothing
+   * written down. Delete markers are listing entries and have to be able to
+   * stop it.
+   */
+  const keys = Array.from(
+    { length: 40 },
+    (_, i) => `committed/marker-only-${String(i).padStart(3, '0')}`,
+  )
+
+  const cursor = async () => {
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: tableName('SweepCursor', suffix),
+        Key: { sweep: 'committed' },
+        ConsistentRead: true,
+      }),
+    )
+    return Item
+  }
+
+  beforeAll(async () => {
+    if (!available) return
+    fake.reset()
+    await db.send(
+      new DeleteCommand({
+        TableName: tableName('SweepCursor', suffix),
+        Key: { sweep: 'committed' },
+      }),
+    )
+    for (const key of keys) {
+      await write(key)
+      // Hide it, then take the version away: what is left under this key is a
+      // delete marker and nothing else.
+      await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }))
+      const [version] = fake.versions(key)
+      await s3.send(
+        new DeleteObjectCommand({ Bucket: bucket, Key: key, VersionId: version!.versionId }),
+      )
+    }
+    fake.pageSize = 3
+  }, 120_000)
+
+  it('stops on them, writes a place down, and carries on from it', async () => {
+    const cutoff = new Date().toISOString()
+
+    // Every listing costs something, so what the budget buys is pages rather
+    // than whatever the machine managed this time. There is no per-key work
+    // here to spend it on — that is the whole point of the fixture — so without
+    // this the run finishes on a fast machine and the case goes untested.
+    fake.onRequest = async (event) => {
+      if (event.operation === 'list') await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+
+    const first = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 12, false)
+    fake.onRequest = undefined
+    // Nothing to examine — every entry here is a delete marker — and yet it
+    // must have stopped and recorded where.
+    expect(first.examined).toBe(0)
+    expect(first.suspended).toBe(true)
+    const saved = await cursor()
+    expect(saved?.keyMarker).toBeTruthy()
+
+    // And carry on from there rather than from the top.
+    const second = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 60_000, false)
+    expect(second.resumed).toBe(true)
+    expect(second.suspended).toBe(false)
+    expect(await cursor()).toBeUndefined()
+  }, 120_000)
+})
+
+describe.skipIf(!available)('a place that has stopped naming anything', () => {
+  const keys = ['committed/stale-a', 'committed/stale-b', 'committed/stale-c']
+
+  const cursor = async () => {
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: tableName('SweepCursor', suffix),
+        Key: { sweep: 'committed' },
+        ConsistentRead: true,
+      }),
+    )
+    return Item
+  }
+
+  beforeAll(async () => {
+    if (!available) return
+    fake.reset()
+    for (const key of keys) await write(key)
+  }, 120_000)
+
+  it('starts the prefix again rather than guessing what a lost marker meant', async () => {
+    // A pair saved by an earlier run whose version has since gone. This is not
+    // hypothetical: the pass that settles lapsed reservations deletes keys under
+    // `committed/` too, and it runs between one of these and the next.
+    await db.send(
+      new PutCommand({
+        TableName: tableName('SweepCursor', suffix),
+        Item: {
+          sweep: 'committed',
+          keyMarker: keys[0],
+          versionIdMarker: 'a-version-that-was-collected',
+          updatedAt: new Date().toISOString(),
+        },
+      }),
+    )
+
+    const result = await collectUnnamedCommitted(
+      bucket,
+      new Date().toISOString(),
+      Date.now() + 60_000,
+      false,
+    )
+
+    // Every key, from the top — not the two after the marker, and not an
+    // exception out of the invocation.
+    expect(result.examined).toBe(keys.length)
+    expect(result.suspended).toBe(false)
+    expect(await cursor()).toBeUndefined()
+  }, 120_000)
+})
+
+describe.skipIf(!available)('one key wider than a page', () => {
+  /**
+   * A single key with far more listing entries than a page holds, none of them
+   * deletable, and no artifact row to name any of them.
+   *
+   * Nothing bounds how many versions a key has — this pass says so itself — and
+   * the delete-marker fixture above does not reach the case: forty separate
+   * keys at three to a page always leave a whole key behind to stop on. Here
+   * there is never one. The key is the last entry of every page, so it is
+   * always the partial key, and the only place to carry on from is the pair S3
+   * hands back.
+   */
+  const key = 'committed/one-wide-key'
+
+  const cursor = async () => {
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: tableName('SweepCursor', suffix),
+        Key: { sweep: 'committed' },
+        ConsistentRead: true,
+      }),
+    )
+    return Item
+  }
+
+  beforeAll(async () => {
+    if (!available) return
+    fake.reset()
+    await db.send(
+      new DeleteCommand({
+        TableName: tableName('SweepCursor', suffix),
+        Key: { sweep: 'committed' },
+      }),
+    )
+    // Versions rather than only delete markers, and that is what makes the case
+    // visible. A key of nothing but markers gives the loop no work to do, so
+    // its clock and the page boundary's are read microseconds apart and a run
+    // slips through to the boundary whatever the loop did. Versions cost a read
+    // apiece, so the budget runs out *inside* the key — which is the moment the
+    // place has to have been written down already.
+    for (let i = 0; i < 24; i += 1) await write(key)
+    for (let i = 0; i < 6; i += 1) {
+      await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }))
+    }
+    fake.pageSize = 3
+  }, 120_000)
+
+  it('carries on through the key instead of reopening the same page', async () => {
+    const cutoff = new Date().toISOString()
+    // Every listing costs something, so the budget is spent before the key loop
+    // reaches its clock — which is the moment the place has to have been
+    // written down already.
+    fake.onRequest = async (event) => {
+      if (event.operation === 'list') await new Promise((resolve) => setTimeout(resolve, 30))
+    }
+    /*
+     * Enough to open the pass, and gone by the time the first page is in hand.
+     *
+     * The budget has to run out inside the *first* page of every run. Later
+     * pages are not the case: reaching one at all means the page before it
+     * passed its boundary, and the boundary sets a place of its own — so a run
+     * that stopped on its second page would appear to advance however the key
+     * loop behaved. A budget already spent is a third thing again, declined at
+     * the door, and tested elsewhere.
+     */
+    const budget = () => Date.now() + 15
+
+    const places: string[] = []
+    let result = await collectUnnamedCommitted(bucket, cutoff, budget(), false)
+    let runs = 1
+    places.push(JSON.stringify(await cursor()))
+
+    // The failure this replaces is not a wrong answer but no answer: the run
+    // stops in the same spot every time and the sweep never reaches the keys
+    // after this one. So what is asserted is that it ends at all.
+    while (result.suspended && runs < 30) {
+      result = await collectUnnamedCommitted(bucket, cutoff, budget(), false)
+      runs += 1
+      places.push(JSON.stringify(await cursor()))
+    }
+    fake.onRequest = undefined
+
+    expect(result.suspended).toBe(false)
+    expect(runs).toBeGreaterThan(1)
+    expect(places.length).toBeGreaterThan(2)
+    // And every stop was somewhere new, which is the same statement made about
+    // each step rather than about the end.
+    expect(new Set(places).size).toBe(places.length)
+    // Never a version that is not there: the markers used here are the pairs S3
+    // returned, and nothing in this fixture is deleted.
+    expect(fake.invalidMarkers).toEqual([])
+  }, 120_000)
 })

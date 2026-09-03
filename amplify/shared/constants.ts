@@ -33,6 +33,41 @@ export const TEMP_DIRECTORY_OBJECT_ID = 'tmp'
 export const MAX_INLINE_FILE_BYTES = 1024 * 1024
 
 /**
+ * How long ephemeral bytes are readable, and it is not negotiable.
+ *
+ * One constant rather than an argument. Letting the uploader choose a lifetime
+ * means the uploader thinks about a lifetime on every upload, and thinking
+ * about it is the cost that "just drop it here" exists to remove — a choice
+ * offered is a choice that has to be made. Seven days is long enough to hand
+ * something over and short enough that nobody treats it as storage.
+ *
+ * It is exact in the direction that matters, and only there. At seven days
+ * every read path refuses, and a link handed out before then was already capped
+ * at the seconds it had left — so nothing reads the bytes after this, whatever
+ * else is true.
+ *
+ * Deleting them is a separate and weaker claim, and worth stating as the weaker
+ * one. The sweep takes them oldest deadline first, as far as its share of an
+ * hourly run allows. Should more come due in an hour than a run can take, the
+ * backlog drains in that same order — and nothing waiting in it is readable,
+ * because that stopped at the deadline and does not resume.
+ */
+export const EPHEMERAL_RETENTION_DAYS = 7
+
+/**
+ * How long a file's bytes are kept — a property of the bytes, not of the file.
+ *
+ * Uploading with an expiry does not make the file temporary. Its name, its
+ * tags, its revisions and whatever an agent wrote about it stay forever; only
+ * the bytes go. That is worth being exact about in both directions: it is why
+ * dropping a screenshot here is nothing to think about, and it is why this is
+ * not a place to throw a secret — a description of the contents outlives the
+ * contents.
+ */
+export const RETENTIONS = ['ephemeral', 'permanent'] as const
+export type Retention = (typeof RETENTIONS)[number]
+
+/**
  * How long a reservation holds a key before its bytes may be collected.
  *
  * It bounds an upload: `initiateUpload` hands out a PUT URL good for 900

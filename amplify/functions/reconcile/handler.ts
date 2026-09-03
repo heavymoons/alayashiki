@@ -14,7 +14,7 @@ import {
 } from '@aws-sdk/lib-dynamodb'
 
 import { BACKFILL_COMPLETE_PHASE, WORKSPACE_ID } from '../../shared/constants'
-import { blobStatePk } from '../../shared/keys'
+import { blobExpiryPk, blobStatePk } from '../../shared/keys'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
 const s3 = new S3Client({})
@@ -23,25 +23,37 @@ const s3 = new S3Client({})
 const GRACE_MS = 24 * 60 * 60 * 1000
 
 /**
- * How many lapsed reservations one run settles.
+ * How the invocation is divided, and why it is divided by time.
  *
- * Each costs a claim, a listing, a delete per version and a delete of the row,
- * inside a five-minute Lambda. Stopping while there is still time leaves the
- * rest for tomorrow's run, which finds them exactly where this one left them —
- * the rows are the work list, and they do not go anywhere.
+ * All three passes here are unbounded. Each drains a work list, and nothing
+ * caps how long a list is: a day can bring more expiries than a run can take,
+ * and one key can hold any number of versions. A cap counted in rows looks like
+ * a bound and is not one — it bounds neither the time a run spends nor the
+ * backlog it leaves, and stating "the rest goes tomorrow" on the strength of it
+ * is a promise about arithmetic nobody did.
+ *
+ * So each pass gets a share of the clock, and the shares are named here rather
+ * than left to fall out of the order they run in. The lesson is the one from
+ * the backfill: when bounded and unbounded work share an invocation, every pass
+ * needs its own budget or the first one to grow starves the rest.
+ *
+ * The shares sum to less than the run's, so a pass can never eat the share of
+ * one behind it — an earlier pass stops at its own deadline whatever it has
+ * left to do. The last pass gets whatever the others did not use, which is
+ * usually nearly all of it, because in the ordinary case there is nothing to
+ * collect at all.
+ *
+ * What is *not* guaranteed is the boundary to the millisecond: a pass checks
+ * the clock between rows, and one row — a key with a great many versions — can
+ * run past it. The overshoot is one row, and the headroom below is what absorbs
+ * it.
  */
-const MAX_RESERVATIONS_PER_RUN = 500
+const RUN_BUDGET_MS = 240 * 1000
+const RESERVATION_BUDGET_MS = 90 * 1000
+const EPHEMERAL_BUDGET_MS = 90 * 1000
 
-/**
- * How long the pass over `committed/` may run before saving its place.
- *
- * It is the one piece of work here with no bound of its own — every version in
- * the prefix, and a DynamoDB read for each — so it is given a slice of the
- * five-minute invocation rather than the remainder of it. Stopping early costs
- * a day's delay on bytes that have already waited a day; not stopping costs the
- * pass after it, forever.
- */
-const LEGACY_BUDGET_MS = 120 * 1000
+/** One query's worth of work list. Not a cap on the run — the run is capped by the clock. */
+const WORK_PAGE = 200
 
 /** The one sweep with a place to save. */
 const COMMITTED_SWEEP = 'committed'
@@ -143,6 +155,107 @@ const namedByAnyObject = async (s3Key: string): Promise<boolean> => {
 }
 
 /**
+ * What one version under `committed/` is, and taking it if it is nobody's.
+ *
+ * Lifted out of the loop so that the clock can be read after every version.
+ * Inside the loop it could not be: most versions leave early — named, too
+ * young, still within an artifact's window — and each of those exits skipped
+ * the check, so the only place left to put it was after a whole page.
+ */
+const settleCommittedVersion = async (
+  bucket: string,
+  cutoff: string,
+  backfillSettled: boolean,
+  version: { Key: string; VersionId: string; LastModified?: Date },
+): Promise<{ deleted: boolean; ownerless: boolean }> => {
+  const nothing = { deleted: false, ownerless: false }
+  const artifactId = version.Key.slice('committed/'.length)
+
+  // Strongly consistent, and read again immediately before the delete: a
+  // commit finishing between the two would otherwise lose its bytes.
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: table('ARTIFACT_TABLE'),
+      Key: { artifactId },
+      ConsistentRead: true,
+    }),
+  )
+
+  const isNamed =
+    Item?.state === 'committed' &&
+    String(Item.versionId) === version.VersionId &&
+    String(Item.s3Key) === version.Key
+  if (isNamed) return nothing
+
+  // Not named by the row, but perhaps mid-commit. Only past expiry plus the
+  // grace period can no pending row become committed.
+  const expiresAt = Item?.expiresAt ? String(Item.expiresAt) : undefined
+  if (!expiresAt) {
+    /*
+     * No artifact row at all — which for a long time meant "leave it", since
+     * the row could be missing because nothing had ever written one. That is
+     * the state a `putFile` left behind whenever it put its bytes and then
+     * died before its transaction, and nothing in this system could see it:
+     * not the purge, which works from an object, and not this sweep.
+     *
+     * Once the backfill has given every older key a row, the reading changes.
+     * A version this old with no artifact row and nothing in `ObjectBlob`
+     * naming its key is owned by nobody, and there is no longer a story in
+     * which it becomes owned.
+     *
+     * Three conditions, and all three are load-bearing. Without the flag the
+     * absence means nothing, and the flag counts only once it has stood for the
+     * grace period — a backfill that verified against the base table a second
+     * ago has rows the index has not seen, and the keys it just wrote are
+     * precisely the ones nothing else names. Without the version's own age an
+     * index that lags could answer for a key written a moment ago. Without the
+     * lookup this would delete the bytes of every revision whose artifact row
+     * was expired away.
+     */
+    const born = version.LastModified?.toISOString()
+    if (!backfillSettled || !born || born > cutoff) return nothing
+    if (await namedByAnyObject(version.Key)) return nothing
+
+    await s3.send(
+      new DeleteObjectCommand({
+        Bucket: bucket,
+        Key: version.Key,
+        VersionId: version.VersionId,
+      }),
+    )
+    console.log(
+      JSON.stringify({
+        event: 'reconcile.ownerless_deleted',
+        key: version.Key,
+        versionId: version.VersionId,
+      }),
+    )
+    return { deleted: true, ownerless: true }
+  }
+
+  if (expiresAt > cutoff) return nothing
+
+  const { Item: confirm } = await db.send(
+    new GetCommand({
+      TableName: table('ARTIFACT_TABLE'),
+      Key: { artifactId },
+      ConsistentRead: true,
+    }),
+  )
+  if (confirm?.state === 'committed' && String(confirm.versionId) === version.VersionId) {
+    return nothing
+  }
+
+  await s3.send(
+    new DeleteObjectCommand({ Bucket: bucket, Key: version.Key, VersionId: version.VersionId }),
+  )
+  console.log(
+    JSON.stringify({ event: 'reconcile.deleted', artifactId, versionId: version.VersionId }),
+  )
+  return { deleted: true, ownerless: false }
+}
+
+/**
  * Reconciles `committed/` against the `Artifact` rows.
  *
  * The check runs from the artifact row, not from the revisions. Committing an
@@ -157,14 +270,19 @@ const namedByAnyObject = async (s3Key: string): Promise<boolean> => {
  * an unexpired row, so past `expiresAt` plus a grace period, no pending row can
  * still become committed.
  *
- * This is the only unbounded work in the function, so it runs against a
- * deadline and remembers where it stopped. Without both it would eventually
- * spend every invocation on the same opening range of a growing prefix: never
- * finishing, never advancing, and never letting anything after it run.
+ * It walks every version in a growing prefix, so it runs against a deadline and
+ * remembers where it stopped — and it remembers to the version, not to the page
+ * the version came in. The two are not the same thing: a page is five hundred
+ * versions, almost all of them named and therefore unchanged by being read, so
+ * a run that could not finish one saved nothing and the next read the same five
+ * hundred from the start. It is the third pass to have had this fault and the
+ * last to lose it.
  *
- * Exported so a test can hand it a deadline that has already passed. That
- * boundary is otherwise only reached on a bucket too large to build in a test,
- * and it is exactly the behaviour worth pinning down.
+ * Exported so a test can hand it a deadline that has already passed, and one
+ * that expires partway. Both boundaries are otherwise only reached on a bucket
+ * too large to build in a test, and both are the behaviour worth pinning down —
+ * particularly *where* the next run resumes, which is the only thing that tells
+ * a place kept per version from a place kept per page.
  */
 export const collectUnnamedCommitted = async (
   bucket: string,
@@ -178,142 +296,200 @@ export const collectUnnamedCommitted = async (
   ownerless: number
   resumed: boolean
   suspended: boolean
+  skipped: boolean
 }> => {
   const start = await readSweepCursor()
-  let keyMarker = start.keyMarker
-  let versionMarker = start.versionIdMarker
+  const resumed = Boolean(start.keyMarker)
+
+  // Nothing left of the run, so nothing is begun. A page opened with no time to
+  // spend on it is the worst of both: the versions in it are read and the place
+  // is never saved, so the next run opens the same page and gets no further. It
+  // is not a lost pass either — the two before this one have already moved, and
+  // this one is the only one that keeps a cursor.
+  if (Date.now() >= deadline) {
+    return { examined: 0, deleted: 0, ownerless: 0, resumed, suspended: resumed, skipped: true }
+  }
+
+  /*
+   * Where the next request starts, and what a suspension writes down.
+   *
+   * Only two kinds of value are ever put here, and the difference between them
+   * is the difference between a documented contract and a guess.
+   *
+   * A **key on its own** is defined for any string: listing begins after it in
+   * lexicographic order, whether or not such a key exists. Nothing has to
+   * survive for it to mean something, which is what makes it safe to save
+   * across runs while this very function deletes things.
+   *
+   * A **key and a version id** is the pair S3 hands back as `NextKeyMarker` and
+   * `NextVersionIdMarker`, and it is used only when this run did not delete the
+   * entry it names. A version id is opaque; its position is a fact about the
+   * listing and not something derivable from its characters, so a marker naming
+   * a version that has been deleted is a request AWS documents no answer for.
+   * This used to save exactly that — the version it had just removed.
+   */
+  let resume: Markers = { keyMarker: start.keyMarker, versionIdMarker: start.versionIdMarker }
   let examined = 0
   let deleted = 0
   let ownerless = 0
   let suspended = false
+  let more = true
 
-  do {
-    const page = await s3.send(
-      new ListObjectVersionsCommand({
-        Bucket: bucket,
-        Prefix: 'committed/',
-        KeyMarker: keyMarker,
-        VersionIdMarker: versionMarker,
-        MaxKeys: 500,
-      }),
-    )
-
-    for (const version of page.Versions ?? []) {
-      if (!version.Key || !version.VersionId) continue
-      examined += 1
-      const artifactId = version.Key.slice('committed/'.length)
-
-      // Strongly consistent, and read again immediately before the delete: a
-      // commit finishing between the two would otherwise lose its bytes.
-      const { Item } = await db.send(
-        new GetCommand({
-          TableName: table('ARTIFACT_TABLE'),
-          Key: { artifactId },
-          ConsistentRead: true,
+  while (more) {
+    let page
+    try {
+      page = await s3.send(
+        new ListObjectVersionsCommand({
+          Bucket: bucket,
+          Prefix: 'committed/',
+          KeyMarker: resume.keyMarker,
+          VersionIdMarker: resume.versionIdMarker,
+          MaxKeys: 500,
         }),
       )
+    } catch (error) {
+      // A saved pair can stop naming anything between runs: another pass
+      // settles a lapsed reservation under `committed/` and takes the version
+      // this one meant to carry on from. Rather than guess at what a stale
+      // marker means, start the prefix again — the sweep is a full pass over it
+      // in any case, and re-reading is cheap beside reading wrongly.
+      if (!resume.versionIdMarker) throw error
+      console.error(
+        JSON.stringify({
+          event: 'reconcile.marker_stale',
+          keyMarker: resume.keyMarker,
+          message: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+        }),
+      )
+      await clearSweepCursor()
+      resume = {}
+      continue
+    }
 
-      const isNamed =
-        Item?.state === 'committed' &&
-        String(Item.versionId) === version.VersionId &&
-        String(Item.s3Key) === version.Key
-      if (isNamed) continue
+    const versions = (page.Versions ?? []).filter((v) => v.Key && v.VersionId)
+    const markers = (page.DeleteMarkers ?? []).filter((m) => m.Key)
+    const truncated = Boolean(page.IsTruncated)
+    // The key S3 would carry on from. A page can end in the middle of one
+    // key's versions, so that key has not been seen whole and is not a place to
+    // stop on its own.
+    const partialKey = truncated ? page.NextKeyMarker : undefined
+    const removed = new Set<string>()
 
-      // Not named by the row, but perhaps mid-commit. Only past expiry plus the
-      // grace period can no pending row become committed.
-      const expiresAt = Item?.expiresAt ? String(Item.expiresAt) : undefined
-      if (!expiresAt) {
-        /*
-         * No artifact row at all — which for a long time meant "leave it", since
-         * the row could be missing because nothing had ever written one. That is
-         * the state a `putFile` left behind whenever it put its bytes and then
-         * died before its transaction, and nothing in this system could see it:
-         * not the purge, which works from an object, and not this sweep.
-         *
-         * Once the backfill has given every older key a row, the reading
-         * changes. A version this old with no artifact row and nothing in
-         * `ObjectBlob` naming its key is owned by nobody, and there is no longer
-         * a story in which it becomes owned.
-         *
-         * Three conditions, and all three are load-bearing. Without the flag
-         * the absence means nothing, and the flag counts only once it has stood
-         * for the grace period — a backfill that verified against the base
-         * table a second ago has rows the index has not seen, and the keys it
-         * just wrote are precisely the ones nothing else names. Without the
-         * version's own age an index that lags could answer for a key written a
-         * moment ago. Without the lookup this would delete the bytes of every
-         * revision whose artifact row was expired away.
-         */
-        const born = version.LastModified?.toISOString()
-        if (!backfillSettled || !born || born > cutoff) continue
-        if (await namedByAnyObject(version.Key)) continue
+    // Delete markers are listing entries too, and a page can hold nothing else.
+    // Taking the keys from both is what lets such a page advance the place and
+    // reach the clock at all, rather than opening page after page until the
+    // runtime ends the invocation with nothing written down.
+    const keys = [...new Set([...versions, ...markers].map((entry) => String(entry.Key)))].sort()
 
-        await s3.send(
-          new DeleteObjectCommand({
-            Bucket: bucket,
-            Key: version.Key,
-            VersionId: version.VersionId,
-          }),
-        )
-        deleted += 1
-        ownerless += 1
-        console.log(
-          JSON.stringify({
-            event: 'reconcile.ownerless_deleted',
-            key: version.Key,
-            versionId: version.VersionId,
-          }),
-        )
-        continue
+    /**
+     * Take the pair S3 handed back, unless this run deleted what it names.
+     *
+     * When it did, `resume` keeps the last whole key or the place this page was
+     * opened with. Going back a little is free — the entries this run deleted
+     * are gone, and the ones it kept are recognised and skipped — and it cannot
+     * loop, because falling back at all means something was deleted.
+     */
+    const carryOn = () => {
+      if (!truncated) return
+      const nextKey = page.NextKeyMarker
+      const nextVersion = page.NextVersionIdMarker
+      if (nextKey && nextVersion && !removed.has(`${nextKey}\u0000${nextVersion}`)) {
+        resume = { keyMarker: nextKey, versionIdMarker: nextVersion }
       }
-      if (expiresAt > cutoff) continue
-
-      const { Item: confirm } = await db.send(
-        new GetCommand({
-          TableName: table('ARTIFACT_TABLE'),
-          Key: { artifactId },
-          ConsistentRead: true,
-        }),
-      )
-      if (confirm?.state === 'committed' && String(confirm.versionId) === version.VersionId) continue
-
-      await s3.send(
-        new DeleteObjectCommand({ Bucket: bucket, Key: version.Key, VersionId: version.VersionId }),
-      )
-      deleted += 1
-      console.log(
-        JSON.stringify({ event: 'reconcile.deleted', artifactId, versionId: version.VersionId }),
-      )
     }
 
-    keyMarker = page.IsTruncated ? page.NextKeyMarker : undefined
-    versionMarker = page.IsTruncated ? page.NextVersionIdMarker : undefined
+    for (const key of keys) {
+      for (const version of versions) {
+        if (version.Key !== key) continue
+        examined += 1
+        const outcome = await settleCommittedVersion(bucket, cutoff, backfillSettled, {
+          Key: key,
+          VersionId: String(version.VersionId),
+          LastModified: version.LastModified,
+        })
+        if (outcome.deleted) {
+          deleted += 1
+          removed.add(`${key}\u0000${String(version.VersionId)}`)
+        }
+        if (outcome.ownerless) ownerless += 1
+      }
 
-    // Checked after a page rather than inside one, because a marker names a
-    // position in the listing and a page is where positions exist. The overshoot
-    // is bounded by `MaxKeys`, and a run always finishes at least one page: a
-    // run that saved its place without moving would never finish at all.
-    if (keyMarker && Date.now() >= deadline) {
-      suspended = true
-      break
+      /*
+       * Where this run could resume, updated before the clock is consulted.
+       *
+       * A key seen whole is a place, and a key on its own outlives whatever it
+       * named. The one key that may be half-read is the one a truncated page
+       * ended inside — and for that one the place is the pair S3 asked to be
+       * given back, which is the documented way to carry on through a key.
+       *
+       * Both cases have to be settled *here*, not after the loop. Nothing says
+       * a key is smaller than a page: one key with more delete markers than the
+       * page holds fills every page by itself, is the partial key every time,
+       * and leaves no whole key behind it. Updating only after the loop meant
+       * the deadline broke out first and the place stayed where the page was
+       * opened, so the next run read the same page and stopped in the same
+       * spot, for ever.
+       */
+      if (key !== partialKey) resume = { keyMarker: key }
+      else carryOn()
+
+      /*
+       * The clock, after every key rather than after every page.
+       *
+       * A page is five hundred entries and most are named, so nothing about
+       * them changes by being read — which meant a run that could not finish a
+       * page saved nothing, and the next read the same five hundred from the
+       * start, for ever.
+       *
+       * Checked after the work rather than before it, so a run with any budget
+       * at all advances by at least one key. Together with refusing to start on
+       * no budget, that is what makes every invocation move.
+       */
+      if (Date.now() >= deadline) {
+        suspended = true
+        break
+      }
     }
-  } while (keyMarker)
+    if (suspended) break
 
-  if (suspended) await saveSweepCursor({ keyMarker, versionIdMarker: versionMarker })
+    more = truncated
+    if (more) {
+      // Again for the page that held no keys at all, where the loop above never
+      // ran and so never reached either the place or the clock.
+      carryOn()
+      if (Date.now() >= deadline) {
+        suspended = true
+        break
+      }
+    }
+  }
+
+  // A suspension with no place to name is a suspension at the beginning, and
+  // the beginning is said by having no row. Writing one with empty markers
+  // would mean the same thing while looking like a resumption.
+  if (suspended && resume.keyMarker) await saveSweepCursor(resume)
   // Reaching the end and starting from the end are not the same thing, and the
   // next run has to be able to tell them apart.
-  else if (start.keyMarker) await clearSweepCursor()
+  else if (resumed || suspended) await clearSweepCursor()
 
-  return { examined, deleted, ownerless, resumed: Boolean(start.keyMarker), suspended }
+  return { examined, deleted, ownerless, resumed, suspended, skipped: false }
 }
 
-/** Everything a key has ever been, versions and delete markers alike. */
+/**
+ * Everything a key has ever been, versions and delete markers alike.
+ *
+ * It never pages. Each round asks for the listing from the beginning of the
+ * prefix and deletes what comes back, which terminates because what comes back
+ * is smaller every time. Paging would mean carrying a `VersionIdMarker` naming
+ * an entry this function had just deleted, and S3 promises nothing about a
+ * marker that no longer names anything — it is a position in a listing, not a
+ * value with an order of its own. Re-asking costs one listing per page's worth
+ * of versions, which is what paging would have cost anyway.
+ */
 const deleteEveryVersion = async (bucket: string, key: string): Promise<number> => {
-  let keyMarker: string | undefined
-  let versionMarker: string | undefined
   let deleted = 0
 
-  do {
+  for (;;) {
     const page = await s3.send(
       new ListObjectVersionsCommand({
         Bucket: bucket,
@@ -321,27 +497,24 @@ const deleteEveryVersion = async (bucket: string, key: string): Promise<number> 
         // are filtered to an exact match below: `committed/ab` is a prefix of
         // `committed/abc`, and those are different bytes.
         Prefix: key,
-        KeyMarker: keyMarker,
-        VersionIdMarker: versionMarker,
         MaxKeys: 500,
       }),
     )
 
     // Delete markers count. In a versioned bucket the versions live *under* one,
     // and leaving it behind leaves them.
-    for (const entry of [...(page.Versions ?? []), ...(page.DeleteMarkers ?? [])]) {
-      if (entry.Key !== key || !entry.VersionId) continue
+    const entries = [...(page.Versions ?? []), ...(page.DeleteMarkers ?? [])].filter(
+      (entry) => entry.Key === key && entry.VersionId,
+    )
+    if (entries.length === 0) return deleted
+
+    for (const entry of entries) {
       await s3.send(
-        new DeleteObjectCommand({ Bucket: bucket, Key: key, VersionId: entry.VersionId }),
+        new DeleteObjectCommand({ Bucket: bucket, Key: key, VersionId: entry.VersionId! }),
       )
       deleted += 1
     }
-
-    keyMarker = page.IsTruncated ? page.NextKeyMarker : undefined
-    versionMarker = page.IsTruncated ? page.NextVersionIdMarker : undefined
-  } while (keyMarker)
-
-  return deleted
+  }
 }
 
 /**
@@ -377,39 +550,35 @@ const claim = async (workspaceObjectId: string, s3Key: string): Promise<boolean>
   }
 }
 
-/** One page at a time, up to the run's budget. */
+/**
+ * One page of the work list, oldest deadline first.
+ *
+ * A page and not the whole list: the rows are read, then claimed, and claiming
+ * moves a row into another partition of the same index — so a listing held open
+ * across the claims would skip whatever slid past its cursor. Reading a bounded
+ * page and settling it whole avoids the question, and progress needs no cursor
+ * because a settled row is deleted. The next page is simply what is left.
+ */
 const lapsed = async (
   state: 'reserved' | 'reaping',
   cutoff: string,
-  budget: number,
 ): Promise<{ workspaceObjectId: string; s3Key: string }[]> => {
-  const rows: { workspaceObjectId: string; s3Key: string }[] = []
-  let startKey: Record<string, unknown> | undefined
-
-  do {
-    const page = await db.send(
-      new QueryCommand({
-        TableName: table('OBJECT_BLOB_TABLE'),
-        IndexName: 'byStateReserved',
-        KeyConditionExpression: 'blobStatePk = :pk AND reservedUntil <= :cutoff',
-        ExpressionAttributeValues: {
-          ':pk': blobStatePk(WORKSPACE_ID, state),
-          ':cutoff': cutoff,
-        },
-        ExclusiveStartKey: startKey,
-      }),
-    )
-    for (const item of page.Items ?? []) {
-      rows.push({
-        workspaceObjectId: String(item.workspaceObjectId),
-        s3Key: String(item.s3Key),
-      })
-      if (rows.length >= budget) return rows
-    }
-    startKey = page.LastEvaluatedKey
-  } while (startKey)
-
-  return rows
+  const { Items } = await db.send(
+    new QueryCommand({
+      TableName: table('OBJECT_BLOB_TABLE'),
+      IndexName: 'byStateReserved',
+      KeyConditionExpression: 'blobStatePk = :pk AND reservedUntil <= :cutoff',
+      ExpressionAttributeValues: {
+        ':pk': blobStatePk(WORKSPACE_ID, state),
+        ':cutoff': cutoff,
+      },
+      Limit: WORK_PAGE,
+    }),
+  )
+  return (Items ?? []).map((item) => ({
+    workspaceObjectId: String(item.workspaceObjectId),
+    s3Key: String(item.s3Key),
+  }))
 }
 
 /**
@@ -429,10 +598,11 @@ const lapsed = async (
  * row into another partition of the same index, and paging through an index
  * whose rows are leaving underneath the cursor skips whatever slid past it.
  */
-const collectLapsedReservations = async (
+export const collectLapsedReservations = async (
   bucket: string,
   cutoff: string,
-): Promise<{ settled: number; versionsDeleted: number }> => {
+  deadline: number,
+): Promise<{ settled: number; versionsDeleted: number; drained: boolean }> => {
   let settled = 0
   let versionsDeleted = 0
 
@@ -441,23 +611,179 @@ const collectLapsedReservations = async (
   // and it has already been made. Their bytes are still in the bucket, which is
   // the one state that must not be left alone.
   for (const state of ['reaping', 'reserved'] as const) {
-    const budget = MAX_RESERVATIONS_PER_RUN - settled
-    if (budget <= 0) break
+    for (;;) {
+      const page = await lapsed(state, cutoff)
+      if (page.length === 0) break
+      let taken = 0
 
-    for (const row of await lapsed(state, cutoff, budget)) {
-      if (state === 'reserved' && !(await claim(row.workspaceObjectId, row.s3Key))) {
-        // Somebody went live, or another run took it. Either way it is not this
-        // run's to delete.
-        continue
+      for (const row of page) {
+        if (state === 'reserved' && !(await claim(row.workspaceObjectId, row.s3Key))) {
+          // Somebody went live, or another run took it. Either way it is not
+          // this run's to delete.
+          continue
+        }
+
+        versionsDeleted += await deleteEveryVersion(bucket, row.s3Key)
+
+        // The row goes last, and only on the claim it still holds. Between the
+        // two, a crash leaves a `reaping` row whose bytes may or may not be
+        // gone, and the next run finishes the job — deleting a version that is
+        // already deleted costs nothing, while a row deleted first would take
+        // its own bytes out of reach for good.
+        try {
+          await db.send(
+            new DeleteCommand({
+              TableName: table('OBJECT_BLOB_TABLE'),
+              Key: { workspaceObjectId: row.workspaceObjectId, s3Key: row.s3Key },
+              ConditionExpression: '#state = :reaping',
+              ExpressionAttributeNames: { '#state': 'state' },
+              ExpressionAttributeValues: { ':reaping': 'reaping' },
+            }),
+          )
+        } catch (error) {
+          if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
+            // Somebody else finished this row. The index that found it is a GSI
+            // and lags behind the table, so a claim another invocation has
+            // already settled and deleted still comes back from it — and a
+            // retry of this function overlapping the schedule is enough to see
+            // it twice.
+            //
+            // Both runs deleted the same versions, which costs nothing, and
+            // this one has no row left to remove. Letting the exception out
+            // would end the invocation and take every row after this one with
+            // it, which is the opposite of what a sweeper is for.
+            console.log(
+              JSON.stringify({ event: 'reconcile.reservation_already_settled', s3Key: row.s3Key }),
+            )
+            continue
+          }
+          throw error
+        }
+
+        settled += 1
+        taken += 1
+        console.log(
+          JSON.stringify({ event: 'reconcile.reservation_settled', s3Key: row.s3Key, from: state }),
+        )
+
+        // Between rows, and after the row rather than before it, so a run with
+        // almost no time left still moves. A settled row is a deleted row, so
+        // stopping here leaves the rest exactly where the next run will look
+        // for it — the work list needs no cursor because it shortens.
+        if (Date.now() >= deadline) return { settled, versionsDeleted, drained: false }
       }
+
+      // A page nothing could be taken from would come back identical for ever.
+      // Every row in it belongs to somebody else or is already gone, which is
+      // not this run's problem and not a reason to spin.
+      if (taken === 0) break
+    }
+  }
+
+  return { settled, versionsDeleted, drained: true }
+}
+
+/**
+ * One page of what is due, oldest deadline first.
+ *
+ * The index sorts on the deadline itself, so a run that cannot finish leaves
+ * behind exactly the ones that came due last. That is the order the backlog has
+ * to drain in if it ever grows: whatever waits, waits behind something that has
+ * been waiting longer.
+ */
+const expired = async (now: string): Promise<{ workspaceObjectId: string; s3Key: string }[]> => {
+  const { Items } = await db.send(
+    new QueryCommand({
+      TableName: table('OBJECT_BLOB_TABLE'),
+      IndexName: 'byExpiry',
+      KeyConditionExpression: 'blobExpiryPk = :pk AND expiresAt <= :now',
+      ExpressionAttributeValues: { ':pk': blobExpiryPk(WORKSPACE_ID), ':now': now },
+      Limit: WORK_PAGE,
+    }),
+  )
+  return (Items ?? []).map((item) => ({
+    workspaceObjectId: String(item.workspaceObjectId),
+    s3Key: String(item.s3Key),
+  }))
+}
+
+/**
+ * Takes an expired row, whether or not a previous run had already taken it.
+ *
+ * `live` is the ordinary case and `reaping` is a run that died between claiming
+ * and finishing — its bytes are still there, and re-claiming has to be allowed
+ * or they would never go. Nothing else may reach this state: a `live` row
+ * carries no reservation key, so the collector for lapsed reservations cannot
+ * see it, and this is the only writer that moves one.
+ */
+const claimExpired = async (workspaceObjectId: string, s3Key: string): Promise<boolean> => {
+  try {
+    await db.send(
+      new UpdateCommand({
+        TableName: table('OBJECT_BLOB_TABLE'),
+        Key: { workspaceObjectId, s3Key },
+        UpdateExpression: 'SET #state = :reaping',
+        ConditionExpression: '#state = :live OR #state = :reaping',
+        ExpressionAttributeNames: { '#state': 'state' },
+        ExpressionAttributeValues: { ':reaping': 'reaping', ':live': 'live' },
+      }),
+    )
+    return true
+  } catch (error) {
+    if (error instanceof Error && error.name === 'ConditionalCheckFailedException') return false
+    throw error
+  }
+}
+
+/**
+ * Deletes the bytes of ephemeral uploads whose week is up.
+ *
+ * The lifecycle rule on the bucket cannot do this, and the reason is worth
+ * stating because the rule looks as though it should. On a versioned bucket an
+ * expiration does not delete the current version — it writes a delete marker
+ * over it and makes it noncurrent, at which point a *second* clock starts. A
+ * rule of seven days and seven noncurrent days therefore keeps the bytes for
+ * fourteen, and shortening the second number is not safe either: a destination
+ * key can take more than one version, since a `completeUpload` whose
+ * transaction failed can be retried and copies again, and the version a
+ * revision ends up naming is the one whose transaction won rather than the one
+ * written last. A named version can be noncurrent from the moment it lands.
+ *
+ * So the promise is kept here instead, by deleting every version of the key
+ * outright — which is the operation the relation was built to make possible,
+ * and the same one that settles a lapsed reservation. The rule stays on the
+ * bucket as a backstop, deliberately generous: if this function stops running,
+ * bytes go late rather than early.
+ *
+ * The row goes last and only on the claim it still holds, for the reason it
+ * always does: a row deleted before its bytes would take them out of reach.
+ *
+ * What this guarantees, exactly. Nothing here decides when bytes stop being
+ * *readable* — `readWindow` does that, at the deadline, on every read path.
+ * This decides when they stop taking up room, and the honest statement is:
+ * oldest deadline first, as far as the clock allows, on every run. If more
+ * expire in an hour than a run can take, the backlog grows and drains in
+ * deadline order, and nothing that became unreadable becomes readable again
+ * while it waits.
+ */
+export const collectExpiredEphemeral = async (
+  bucket: string,
+  now: string,
+  deadline: number,
+): Promise<{ collected: number; versionsDeleted: number; drained: boolean }> => {
+  let collected = 0
+  let versionsDeleted = 0
+
+  for (;;) {
+    const page = await expired(now)
+    if (page.length === 0) break
+    let taken = 0
+
+    for (const row of page) {
+      if (!(await claimExpired(row.workspaceObjectId, row.s3Key))) continue
 
       versionsDeleted += await deleteEveryVersion(bucket, row.s3Key)
 
-      // The row goes last, and only on the claim it still holds. Between the
-      // two, a crash leaves a `reaping` row whose bytes may or may not be gone,
-      // and the next run finishes the job — deleting a version that is already
-      // deleted costs nothing, while a row deleted first would take its own
-      // bytes out of reach for good.
       try {
         await db.send(
           new DeleteCommand({
@@ -470,65 +796,95 @@ const collectLapsedReservations = async (
         )
       } catch (error) {
         if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
-          // Somebody else finished this row. The index that found it is a GSI
-          // and lags behind the table, so a claim another invocation has already
-          // settled and deleted still comes back from it — and a retry of this
-          // function overlapping the schedule is enough to see it twice.
-          //
-          // Both runs deleted the same versions, which costs nothing, and this
-          // one has no row left to remove. Letting the exception out would end
-          // the invocation and take every row after this one with it, which is
-          // the opposite of what a sweeper is for.
+          // Another run finished it. The index that found this row lags the
+          // table, so a row already collected still comes back from it, and
+          // letting the exception out would end the invocation with every row
+          // after this one unprocessed.
           console.log(
-            JSON.stringify({ event: 'reconcile.reservation_already_settled', s3Key: row.s3Key }),
+            JSON.stringify({ event: 'reconcile.expiry_already_collected', s3Key: row.s3Key }),
           )
           continue
         }
         throw error
       }
-      settled += 1
-      console.log(
-        JSON.stringify({ event: 'reconcile.reservation_settled', s3Key: row.s3Key, from: state }),
-      )
+
+      collected += 1
+      taken += 1
+      console.log(JSON.stringify({ event: 'reconcile.expired_collected', s3Key: row.s3Key }))
+
+      // The clock, between rows. A collected row is a deleted row, so what is
+      // left is what the next query returns — still oldest first, which is the
+      // order a backlog has to shrink in.
+      if (Date.now() >= deadline) return { collected, versionsDeleted, drained: false }
     }
+
+    // A page nothing could be taken from would come back identical for ever.
+    if (taken === 0) break
   }
 
-  return { settled, versionsDeleted }
+  return { collected, versionsDeleted, drained: true }
 }
 
 /**
  * The daily sweep: bytes nothing names, from both directions.
  *
- * Two passes, because there are two ways for a version to end up unnamed. A
+ * Three passes, because bytes stop being wanted in three different ways. A
  * reservation left behind is the writer's own record that it meant to write
- * something and did not, and settling it deletes the key it named. The pass over
- * `committed/` catches what predates reservations entirely — and once the
- * backfill has given every one of those a row, it also catches the versions that
- * no object can reach at all, which no purge could ever have collected because a
- * purge starts from an object and these have none.
+ * something and did not, and settling it deletes the key it named. An expired
+ * ephemeral upload was wanted and its week is up — that one is a promise being
+ * kept rather than a mess being cleaned. And the pass over `committed/` catches
+ * what predates reservations entirely; once the backfill has given every one of
+ * those a row, it also catches the versions no object can reach at all, which
+ * no purge could ever have collected, since a purge starts from an object and
+ * these have none.
  */
 export const handler = async () => {
   const bucket = table('ARTIFACT_BUCKET')
   const cutoff = new Date(Date.now() - GRACE_MS).toISOString()
+  const runDeadline = Date.now() + RUN_BUDGET_MS
 
-  // Reservations first, and this order is the point. The pass below reads every
-  // version under `committed/` and asks DynamoDB about each; with enough
-  // history in that prefix it fills an invocation on its own. Running it first
-  // meant that once the bucket grew past a day's work, the reservations were
-  // never reached again — and they are the only route that collects what a
-  // failed `putFile` or `storeBody` left behind. Bounded work goes first;
-  // unbounded work gets what is left.
-  const reservations = await collectLapsedReservations(bucket, cutoff)
+  /*
+   * Each pass gets its own slice, and the slices are declared rather than
+   * implied by the order.
+   *
+   * Order still matters — the last pass is the one that inherits whatever the
+   * others left, so the pass with no natural end goes last. But order alone was
+   * never a share: a pass ahead of another that simply had more to do would
+   * take the whole invocation, and the one behind it would never run again. A
+   * deadline of its own is what stops that, and the shares sum to less than the
+   * run so an earlier pass cannot spend a later one's.
+   */
+  const share = (ms: number) => Math.min(Date.now() + ms, runDeadline)
+
+  // Bytes nobody names, from writes that died before their transaction.
+  const reservations = await collectLapsedReservations(
+    bucket,
+    cutoff,
+    share(RESERVATION_BUDGET_MS),
+  )
+
+  // No grace period on this one, and none is wanted: the deadline is what every
+  // read path already refuses at, and a link issued before it was capped at the
+  // seconds it had left. There is no window for these bytes to still be owed to
+  // anybody.
+  const ephemeral = await collectExpiredEphemeral(
+    bucket,
+    new Date().toISOString(),
+    share(EPHEMERAL_BUDGET_MS),
+  )
+
   // The same cutoff the versions are judged by. The rows the backfill wrote have
   // to have had as long to reach the index as the bytes have had to sit there.
   const finishedAt = await backfillFinishedAt()
   const backfillSettled = finishedAt !== undefined && finishedAt <= cutoff
-  const committed = await collectUnnamedCommitted(
-    bucket,
-    cutoff,
-    Date.now() + LEGACY_BUDGET_MS,
-    backfillSettled,
-  )
+
+  // Last, and given the rest of the run. It reads every version under
+  // `committed/` and asks DynamoDB about each, so it has no end of its own —
+  // and it is the one pass that keeps a cursor, so time spent on it is never
+  // time lost. If the two before it overran their shares there may be nothing
+  // left, and then it does not begin: an opened page with no time to spend is
+  // read and never recorded.
+  const committed = await collectUnnamedCommitted(bucket, cutoff, runDeadline, backfillSettled)
 
   console.log(
     JSON.stringify({
@@ -539,8 +895,13 @@ export const handler = async () => {
       backfillSettled,
       resumed: committed.resumed,
       suspended: committed.suspended,
+      skipped: committed.skipped,
       reservationsSettled: reservations.settled,
       reservationVersionsDeleted: reservations.versionsDeleted,
+      reservationsDrained: reservations.drained,
+      expiredCollected: ephemeral.collected,
+      expiredVersionsDeleted: ephemeral.versionsDeleted,
+      expiredDrained: ephemeral.drained,
     }),
   )
   return {
@@ -550,7 +911,12 @@ export const handler = async () => {
     backfillSettled,
     resumed: committed.resumed,
     suspended: committed.suspended,
+    skipped: committed.skipped,
     reservationsSettled: reservations.settled,
     reservationVersionsDeleted: reservations.versionsDeleted,
+    reservationsDrained: reservations.drained,
+    expiredCollected: ephemeral.collected,
+    expiredVersionsDeleted: ephemeral.versionsDeleted,
+    expiredDrained: ephemeral.drained,
   }
 }

@@ -32,6 +32,20 @@ export const workspaceObjectId = (workspaceId: string, objectId: string): string
 export const blobStatePk = (workspaceId: string, state: BlobState): string =>
   `WS#${workspaceId}#BLOB#${state}`
 
+/**
+ * `byExpiry` — the bytes that have a day to go away on.
+ *
+ * One partition for the whole workspace, sorted by the deadline itself, so the
+ * sweep asks "what is due" and reads only that. Sparse like its neighbour:
+ * permanent bytes never carry the key, so they are not merely skipped by the
+ * sweep — they are not in front of it.
+ *
+ * A single partition is right here precisely because it is small. What it holds
+ * is one row per unexpired ephemeral upload, which is a working set rather than
+ * a history: rows leave it as they are collected.
+ */
+export const blobExpiryPk = (workspaceId: string): string => `WS#${workspaceId}#BLOB#EXPIRING`
+
 /** `byWorkspaceUpdated` — the change feed. Tombstones stay in it deliberately. */
 export const wsUpdatedPk = (workspaceId: string): string => `WS#${workspaceId}`
 export const wsUpdatedSk = (updatedAt: string, objectId: string): string =>

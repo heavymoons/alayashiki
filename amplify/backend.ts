@@ -4,6 +4,7 @@ import { FunctionUrlAuthType } from 'aws-cdk-lib/aws-lambda'
 
 import { auth } from './auth/resource'
 import { relyingPartyId } from './shared/deployment'
+import { lifecycleRules } from './shared/lifecycle'
 import { artifacts } from './functions/artifacts/resource'
 import { backfill } from './functions/backfill/resource'
 import { postConfirmation } from './auth/post-confirmation/resource'
@@ -325,25 +326,39 @@ backend.members.resources.lambda.addToRolePolicy(
  * open, so a key alone does not identify bytes — the revision names a version,
  * and reads always ask for that version.
  *
- * **`pending/` expires; `committed/` does not.** The lifecycle rule cannot read
- * an artifact's state, so anything it can reach must be something no revision
- * names. Committed bytes are copied out of its reach precisely so that a rule
- * meant for abandoned uploads cannot take away what history points at.
+ * **`pending/` and `ephemeral/` expire; `committed/` does not.** A lifecycle
+ * rule cannot read an artifact's state, only a prefix — which is the whole
+ * reason retention is declared at upload time and lands the bytes somewhere
+ * different. Committed bytes are copied out of every rule's reach precisely so
+ * that nothing meant for abandoned or temporary uploads can take away what
+ * history points at.
+ *
+ * The rules themselves are in `shared/lifecycle.ts`, where a test can read
+ * them. They delete bytes without asking anybody, and the only way to check
+ * that kind of rule before it runs is to look at the value being deployed.
  */
 const bucket = backend.storage.resources.bucket
 const cfnBucket = backend.storage.resources.cfnResources.cfnBucket
 cfnBucket.versioningConfiguration = { status: 'Enabled' }
-cfnBucket.lifecycleConfiguration = {
-  rules: [
-    {
-      id: 'expire-abandoned-uploads',
-      status: 'Enabled',
-      prefix: 'pending/',
-      expirationInDays: 1,
-      noncurrentVersionExpiration: { noncurrentDays: 1 },
-      abortIncompleteMultipartUpload: { daysAfterInitiation: 1 },
-    },
-  ],
+cfnBucket.lifecycleConfiguration = { rules: lifecycleRules() }
+
+/**
+ * The artifact row goes when its bytes do.
+ *
+ * Epoch seconds in a Number, which is the only thing a TTL understands —
+ * against a string, or against milliseconds, it is accepted and then silently
+ * never fires. `expiresAt` beside it is an ISO string meaning something else
+ * entirely (the hour a reservation has to commit in), which is why this is a
+ * second attribute and not a reuse of that one.
+ *
+ * Permanent artifacts carry no such attribute and so are never swept. Nothing
+ * reads this to decide whether bytes may be handed out: DynamoDB deletes within
+ * a couple of days of the moment named, and "within a couple of days" is not a
+ * deadline anybody can be told.
+ */
+backend.data.resources.cfnResources.amplifyDynamoDbTables['Artifact']!.timeToLiveAttribute = {
+  attributeName: 'expiresAtEpoch',
+  enabled: true,
 }
 
 const artifactTables = {

@@ -4,7 +4,7 @@ import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import { DynamoDBDocumentClient, GetCommand, PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-import { WORKSPACE_ID } from '../../shared/constants'
+import { EPHEMERAL_RETENTION_DAYS, WORKSPACE_ID } from '../../shared/constants'
 import { blobStatePk, workspaceObjectId } from '../../shared/keys'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { startFakeS3 } from '../../testing/s3'
@@ -76,12 +76,13 @@ const makeFile = async (objectId: string): Promise<string> => {
 }
 
 /** Reserves an upload and puts the bytes where the presigned PUT would have. */
-const initiate = async (objectId: string, body: Buffer) => {
+const initiate = async (objectId: string, body: Buffer, retention?: string) => {
   const checksumSha256 = createHash('sha256').update(body).digest('base64')
   const initiated = await call('initiateUpload', {
     objectId,
     size: body.length,
     checksumSha256,
+    retention,
   })
   const artifactId = String(initiated.artifactId)
   await s3.send(
@@ -251,5 +252,198 @@ describe.skipIf(!available)('committing an upload', () => {
     await expect(
       call('completeUpload', { artifactId, objectId, expectedRevisionId: revisionId }),
     ).rejects.toThrow()
+  })
+})
+
+describe.skipIf(!available)('how long the bytes are kept', () => {
+  const revisionOf = async (objectId: string, revisionId: string) => {
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: tableName('ObjectRevision', suffix),
+        Key: { workspaceObjectId: workspaceObjectId(WORKSPACE_ID, objectId), revisionId },
+        ConsistentRead: true,
+      }),
+    )
+    return Item
+  }
+
+  const artifactOf = async (artifactId: string) => {
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: tableName('Artifact', suffix),
+        Key: { artifactId },
+        ConsistentRead: true,
+      }),
+    )
+    return Item
+  }
+
+  it('reserves an ephemeral upload under its own prefix, from the moment it is asked for', async () => {
+    const objectId = 'file-ephemeral'
+    const revisionId = await makeFile(objectId)
+    const artifactId = await initiate(objectId, Buffer.from('hello'), 'ephemeral')
+
+    // The prefix is settled at the reservation, because a lifecycle rule can
+    // read nothing else — and the destination is reserved before any byte of it
+    // exists, exactly as the permanent path does.
+    expect(await blobRow(objectId, `ephemeral/${artifactId}`)).toMatchObject({ state: 'reserved' })
+    expect(await blobRow(objectId, `committed/${artifactId}`)).toBeUndefined()
+
+    const committed = await call('completeUpload', {
+      artifactId,
+      objectId,
+      expectedRevisionId: revisionId,
+    })
+    expect(await blobRow(objectId, `ephemeral/${artifactId}`)).toMatchObject({ state: 'live' })
+
+    const revision = await revisionOf(objectId, String(committed.revisionId))
+    // On the revision, not looked up: the artifact row expires, and a revision
+    // has to keep meaning what it meant.
+    expect(revision?.artifactS3Key).toBe(`ephemeral/${artifactId}`)
+    const deadline = Date.parse(String(revision?.artifactExpiresAt))
+    expect(deadline - Date.now()).toBeGreaterThan((EPHEMERAL_RETENTION_DAYS - 1) * 86_400_000)
+    expect(deadline - Date.now()).toBeLessThanOrEqual(EPHEMERAL_RETENTION_DAYS * 86_400_000)
+
+    // The link has to point at the key the revision recorded. Deriving one from
+    // the artifact id was fine while there was a single prefix and is now a way
+    // to sign a URL for bytes that were never written there.
+    const link = await call('getDownloadUrl', { objectId })
+    expect(decodeURIComponent(new URL(String(link.url)).pathname)).toContain(
+      `ephemeral/${artifactId}`,
+    )
+    expect(link.expiresAt).toBe(revision?.artifactExpiresAt)
+
+    // And the relation row now carries the deadline too, which is what puts it
+    // in front of the sweep that actually deletes the bytes. Without it the
+    // bucket's lifecycle rule is the only thing left, and on a versioned bucket
+    // that keeps them for a fortnight rather than a week.
+    const live = await blobRow(objectId, `ephemeral/${artifactId}`)
+    expect(live?.expiresAt).toBe(revision?.artifactExpiresAt)
+    expect(live?.blobExpiryPk).toBeTruthy()
+
+    // Epoch seconds in a Number, which is the only thing a TTL understands.
+    const artifact = await artifactOf(artifactId)
+    expect(artifact?.retention).toBe('ephemeral')
+    expect(artifact?.expiresAtEpoch).toBe(Math.floor(deadline / 1000))
+  })
+
+  it('leaves a permanent upload with no deadline to carry', async () => {
+    const objectId = 'file-permanent'
+    const revisionId = await makeFile(objectId)
+    const artifactId = await initiate(objectId, Buffer.from('hello'))
+
+    const committed = await call('completeUpload', {
+      artifactId,
+      objectId,
+      expectedRevisionId: revisionId,
+    })
+    const revision = await revisionOf(objectId, String(committed.revisionId))
+
+    expect(revision?.artifactS3Key).toBe(`committed/${artifactId}`)
+    // Absent rather than distant. A sentinel would be a deadline every reader
+    // has to know to disbelieve — and the TTL would sweep the row.
+    expect(revision?.artifactExpiresAt).toBeUndefined()
+    expect((await artifactOf(artifactId))?.expiresAtEpoch).toBeUndefined()
+
+    // No key in the expiry index either, so the sweep is not trusted to skip
+    // these — it cannot see them.
+    const live = await blobRow(objectId, `committed/${artifactId}`)
+    expect(live?.blobExpiryPk).toBeUndefined()
+    expect(live?.expiresAt).toBeUndefined()
+
+    const link = await call('getDownloadUrl', { objectId })
+    expect(link.expiresInSeconds).toBe(300)
+    expect(link.expiresAt).toBeUndefined()
+  })
+
+  it('refuses a value it does not recognise rather than picking one', async () => {
+    const objectId = 'file-nonsense'
+    await makeFile(objectId)
+    await expect(
+      call('initiateUpload', {
+        objectId,
+        size: 3,
+        checksumSha256: 'x',
+        retention: 'for ever',
+      }),
+    ).rejects.toThrow(/ephemeral, permanent/)
+  })
+
+  it('caps the link at what is left, and refuses once nothing is', async () => {
+    const objectId = 'file-expiring'
+    const revisionId = await makeFile(objectId)
+    const artifactId = await initiate(objectId, Buffer.from('hello'), 'ephemeral')
+    const committed = await call('completeUpload', {
+      artifactId,
+      objectId,
+      expectedRevisionId: revisionId,
+    })
+
+    // Time is moved by rewriting the deadline the revision recorded, which is
+    // the value every read path is supposed to consult. Anything else would be
+    // testing a different question.
+    const moveDeadlineTo = (deadline: string) =>
+      db.send(
+        new UpdateCommand({
+          TableName: tableName('ObjectRevision', suffix),
+          Key: {
+            workspaceObjectId: workspaceObjectId(WORKSPACE_ID, objectId),
+            revisionId: String(committed.revisionId),
+          },
+          UpdateExpression: 'SET artifactExpiresAt = :at',
+          ExpressionAttributeValues: { ':at': deadline },
+        }),
+      )
+
+    await moveDeadlineTo(new Date(Date.now() + 2_000).toISOString())
+    const nearly = await call('getDownloadUrl', { objectId })
+    // A five-minute link issued two seconds before the bytes go would outlive
+    // them by nearly five minutes.
+    expect(Number(nearly.expiresInSeconds)).toBeLessThanOrEqual(2)
+    expect(Number(nearly.expiresInSeconds)).toBeGreaterThan(0)
+
+    await moveDeadlineTo(new Date(Date.now() - 1_000).toISOString())
+    await expect(call('getDownloadUrl', { objectId })).rejects.toThrow(/expired/)
+
+    // What the contract actually promises: the bytes stop being reachable, and
+    // everything said about the file stays.
+    const revision = await revisionOf(objectId, String(committed.revisionId))
+    expect(revision?.artifactId).toBe(artifactId)
+    expect(revision?.artifactSize).toBe(5)
+    const { Item: object } = await db.send(
+      new GetCommand({
+        TableName: tableName('Object', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+        ConsistentRead: true,
+      }),
+    )
+    expect(object?.title).toBeTruthy()
+    expect(object?.deletedAt).toBeUndefined()
+  })
+
+  it('still reads an older revision that never had a deadline', async () => {
+    const objectId = 'file-two-versions'
+    const first = await makeFile(objectId)
+
+    const oldArtifact = await initiate(objectId, Buffer.from('one'))
+    const older = await call('completeUpload', {
+      artifactId: oldArtifact,
+      objectId,
+      expectedRevisionId: first,
+    })
+
+    const newArtifact = await initiate(objectId, Buffer.from('two'), 'ephemeral')
+    await call('completeUpload', {
+      artifactId: newArtifact,
+      objectId,
+      expectedRevisionId: String(older.revisionId),
+    })
+
+    // Replacing a file with an ephemeral upload does not put a deadline on what
+    // it replaced. Retention belongs to the bytes, and those are different
+    // bytes.
+    const link = await call('getDownloadUrl', { objectId, revisionId: older.revisionId })
+    expect(link.expiresAt).toBeUndefined()
+    expect(link.expiresInSeconds).toBe(300)
   })
 })

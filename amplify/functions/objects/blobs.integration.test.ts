@@ -2,7 +2,11 @@ import { ScanCommand } from '@aws-sdk/client-dynamodb'
 import { DynamoDBDocumentClient, GetCommand, PutCommand } from '@aws-sdk/lib-dynamodb'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-import { INLINE_CONTENT_LIMIT_BYTES, WORKSPACE_ID } from '../../shared/constants'
+import {
+  EPHEMERAL_RETENTION_DAYS,
+  INLINE_CONTENT_LIMIT_BYTES,
+  WORKSPACE_ID,
+} from '../../shared/constants'
 import { workspaceObjectId } from '../../shared/keys'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { startFakeS3 } from '../../testing/s3'
@@ -54,6 +58,14 @@ const allBlobRows = async (): Promise<Record<string, string>[]> => {
     state: String(item.state?.S),
     objectId: String(item.objectId?.S),
   }))
+}
+
+/** Everything in one table, for the cases that are about what does *not* exist. */
+const allRows = async (model: string): Promise<Record<string, unknown>[]> => {
+  const { Items } = await client.send(
+    new ScanCommand({ TableName: tableName(model, suffix), ConsistentRead: true }),
+  )
+  return Items ?? []
 }
 
 const blobRow = async (objectId: string, s3Key: string) => {
@@ -132,6 +144,10 @@ describe.skipIf(!available)('dropping a file', () => {
     }
 
     const dropped = await call('putFile', {
+      // Permanent, so this watches the prefix nothing collects — the one where
+      // a version no row names would stay forever. The ephemeral default is
+      // covered separately, and the ordering rule is the same for both.
+      retention: 'permanent',
       name: 'drop.txt',
       contentBase64: Buffer.from('bytes').toString('base64'),
     })
@@ -195,5 +211,103 @@ describe.skipIf(!available)('a body too large to ride in the item', () => {
     // work in the collector's list that has nothing to collect.
     const rows = (await allBlobRows()).filter((row) => row.objectId === String(created.objectId))
     expect(rows).toEqual([])
+  })
+})
+
+describe.skipIf(!available)('how long a dropped file\'s bytes are kept', () => {
+  const revisionOf = async (objectId: string, revisionId: string) => {
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: tableName('ObjectRevision', suffix),
+        Key: { workspaceObjectId: workspaceObjectId(WORKSPACE_ID, objectId), revisionId },
+        ConsistentRead: true,
+      }),
+    )
+    return Item
+  }
+
+  it('drops them under the expiring prefix by default', async () => {
+    const dropped = await call('putFile', {
+      name: 'passing-through.txt',
+      contentBase64: Buffer.from('bytes').toString('base64'),
+    })
+    const revision = await revisionOf(String(dropped.objectId), String(dropped.revisionId))
+
+    // This path asks for no placement, and that only costs nothing to use if
+    // what is dropped goes away on its own. A drop that lived forever would
+    // make the absent decision a decision after all, taken by default.
+    expect(String(revision?.artifactS3Key)).toMatch(/^ephemeral\//)
+    const deadline = Date.parse(String(revision?.artifactExpiresAt))
+    expect(deadline - Date.now()).toBeGreaterThan((EPHEMERAL_RETENTION_DAYS - 1) * 86_400_000)
+
+    // What stays: the file, its name, its revision, and everything that will
+    // later be written about it. Only the bytes go.
+    const { Item: object } = await db.send(
+      new GetCommand({
+        TableName: tableName('Object', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: dropped.objectId },
+        ConsistentRead: true,
+      }),
+    )
+    expect(object?.title).toBe('passing-through.txt')
+    expect(revision?.artifactSize).toBe(5)
+  })
+
+  it('creates nothing at all when the retention makes no sense', async () => {
+    const before = {
+      objects: (await allRows('Object')).length,
+      facets: (await allRows('FileFacet')).length,
+    }
+
+    await expect(
+      call('putFile', {
+        name: 'never-existed.txt',
+        contentBase64: Buffer.from('bytes').toString('base64'),
+        retention: 'for ever',
+      }),
+    ).rejects.toThrow(/ephemeral, permanent/)
+
+    // The directories and the file node are separate transactions that nothing
+    // rolls back, so an argument refused after them leaves a visible, empty file
+    // nobody asked for. The MCP schema constrains this to two values and
+    // constrains it only for callers arriving that way — the GraphQL argument
+    // is a string.
+    expect((await allRows('Object')).length).toBe(before.objects)
+    expect((await allRows('FileFacet')).length).toBe(before.facets)
+  })
+
+  it('keeps them when the caller says to keep them', async () => {
+    const dropped = await call('putFile', {
+      name: 'worth-keeping.txt',
+      contentBase64: Buffer.from('bytes').toString('base64'),
+      retention: 'permanent',
+    })
+    const revision = await revisionOf(String(dropped.objectId), String(dropped.revisionId))
+
+    expect(String(revision?.artifactS3Key)).toMatch(/^committed\//)
+    expect(revision?.artifactExpiresAt).toBeUndefined()
+  })
+
+  it('names the key it wrote in the row it reserved beforehand', async () => {
+    const seen: Record<string, string>[] = []
+    fake.onRequest = async (event) => {
+      if (event.operation === 'put' && event.key.startsWith('ephemeral/')) {
+        seen.push(...(await allBlobRows()).filter((row) => row.s3Key === event.key))
+      }
+    }
+
+    const dropped = await call('putFile', {
+      name: 'reserved-first.txt',
+      contentBase64: Buffer.from('bytes').toString('base64'),
+    })
+    fake.onRequest = undefined
+
+    // The reservation follows the retention, because the rule is about the key
+    // and the key is what the retention chose.
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toMatchObject({ state: 'reserved', objectId: String(dropped.objectId) })
+    expect(await blobRow(String(dropped.objectId), seen[0]!.s3Key!)).toMatchObject({
+      state: 'live',
+    })
   })
 })
