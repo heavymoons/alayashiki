@@ -52,6 +52,7 @@ type LegacyPass = (
   ownerless: number
   resumed: boolean
   suspended: boolean
+  skipped: boolean
 }>
 
 let handler: Handler
@@ -363,11 +364,16 @@ describe.skipIf(!available)('versions no object can reach', () => {
 })
 
 describe.skipIf(!available)('walking a prefix too long for one invocation', () => {
-  const keys = ['committed/sweep-1', 'committed/sweep-2', 'committed/sweep-3']
+  // Enough that no small budget finishes them, and padded so the order they
+  // sort in is the order they are listed in.
+  const keys = Array.from(
+    { length: 60 },
+    (_, i) => `committed/sweep-${String(i).padStart(3, '0')}`,
+  )
 
   beforeAll(async () => {
     if (!available) return
-    // Nothing from the tests above, so what this walks is exactly these three.
+    // Nothing from the tests above, so what this walks is exactly these.
     fake.reset()
     // One version per page, which is the only way to see paging at a size a
     // test can build.
@@ -388,7 +394,7 @@ describe.skipIf(!available)('walking a prefix too long for one invocation', () =
         }),
       )
     }
-  })
+  }, 120_000)
 
   const cursor = async () => {
     const { Item } = await db.send(
@@ -403,23 +409,26 @@ describe.skipIf(!available)('walking a prefix too long for one invocation', () =
 
   it('saves its place, resumes from it, and forgets it at the end', async () => {
     const cutoff = new Date().toISOString()
-    // A deadline already past. In production this is reached by a prefix large
-    // enough that no test could build it; the behaviour at the boundary is the
-    // same either way.
-    const expired = () => Date.now() - 1
+    // Barely any budget, but not none: a deadline already past means something
+    // else now — the pass declines to begin at all — so what is exercised here
+    // is the boundary *inside* the walk.
+    const sliver = () => Date.now() + 5
 
-    const first = await collectUnnamedCommitted(bucket, cutoff, expired(), false)
-    expect(first).toMatchObject({ examined: 1, deleted: 1, resumed: false, suspended: true })
-    expect((await cursor())?.keyMarker).toBe(keys[0])
+    const first = await collectUnnamedCommitted(bucket, cutoff, sliver(), false)
+    expect(first.resumed).toBe(false)
+    expect(first.suspended).toBe(true)
+    expect(first.examined).toBeGreaterThan(0)
+    expect(first.examined).toBeLessThan(keys.length)
+    expect(first.deleted).toBe(first.examined)
+    // The place is the last version it finished, whatever number that was.
+    expect((await cursor())?.keyMarker).toBe(keys[first.examined - 1])
 
-    const second = await collectUnnamedCommitted(bucket, cutoff, expired(), false)
     // Resumed, not restarted. Starting over is the failure this exists to stop:
-    // it would read the same opening range every day and never the rest.
-    expect(second).toMatchObject({ examined: 1, deleted: 1, resumed: true, suspended: true })
-    expect((await cursor())?.keyMarker).toBe(keys[1])
-
-    const third = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 60_000, false)
-    expect(third).toMatchObject({ examined: 1, deleted: 1, resumed: true, suspended: false })
+    // it would read the same opening range every run and never the rest.
+    const second = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 60_000, false)
+    expect(second.resumed).toBe(true)
+    expect(second.examined).toBe(keys.length - first.examined)
+    expect(second.suspended).toBe(false)
     // Reaching the end is said by having no row: the next run starts at the
     // beginning, and "at the end" and "at the beginning" stay distinguishable.
     expect(await cursor()).toBeUndefined()
@@ -617,4 +626,89 @@ describe.skipIf(!available)('no pass may spend another pass\'s share', () => {
     expect(result.drained).toBe(true)
     expect(fake.keys().filter((key) => key.startsWith('content/obj-crowd/'))).toEqual([])
   }, 300_000)
+})
+
+describe.skipIf(!available)('a page it cannot finish', () => {
+  /**
+   * Five ordinary versions that nothing will delete: no artifact row, and the
+   * backfill flag down, so every one of them is read and left alone. That is
+   * the case the old shape could never escape — reading them changed nothing,
+   * so a run that ran out of time in the middle left the bucket and the cursor
+   * exactly as it found them, and the next run read the same five from the
+   * start.
+   */
+  const keys = Array.from(
+    { length: 200 },
+    // Padded so that the order they sort in is the order they are listed in,
+    // which is what lets a test name the version a run stopped on.
+    (_, i) => `committed/unfinishable-${String(i).padStart(3, '0')}`,
+  )
+
+  const cursor = async () => {
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: tableName('SweepCursor', suffix),
+        Key: { sweep: 'committed' },
+        ConsistentRead: true,
+      }),
+    )
+    return Item
+  }
+
+  beforeAll(async () => {
+    if (!available) return
+    fake.reset()
+    await db.send(
+      new DeleteCommand({
+        TableName: tableName('SweepCursor', suffix),
+        Key: { sweep: 'committed' },
+      }),
+    )
+    for (const key of keys) await write(key)
+  }, 120_000)
+
+  it('does not begin on a budget the passes before it already spent', async () => {
+    const result = await collectUnnamedCommitted(
+      bucket,
+      new Date().toISOString(),
+      Date.now() - 1,
+      false,
+    )
+
+    // A page opened with nothing left to spend is read and never recorded, so
+    // the whole of it is done again next time. Declining is not a lost pass:
+    // the two passes ahead of this one have already moved.
+    expect(result.skipped).toBe(true)
+    expect(result.examined).toBe(0)
+    expect(await cursor()).toBeUndefined()
+  })
+
+  it('resumes after the version it stopped on, not at the page it stopped in', async () => {
+    const cutoff = new Date().toISOString()
+
+    // One page holds all five — no truncation anywhere — so a place kept per
+    // page has nowhere to point and the run would simply finish. Only a place
+    // kept per version can stop here at all.
+    const first = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 5, false)
+    expect(first.skipped).toBe(false)
+    expect(first.suspended).toBe(true)
+    // Fewer than all of them, which a place kept per page could not produce
+    // here: one page holds all five, so there is no page boundary to stop on.
+    expect(first.examined).toBeGreaterThan(0)
+    expect(first.examined).toBeLessThan(keys.length)
+
+    const stoppedOn = keys[first.examined - 1]!
+    const saved = await cursor()
+    expect(saved?.keyMarker).toBe(stoppedOn)
+    expect(saved?.versionIdMarker).toBe(fake.versions(stoppedOn)[0]?.versionId)
+
+    // The assertion that matters, and the one a weaker test would miss: how
+    // many are left. Claiming only that it suspended and left a cursor passes
+    // just as well against a run that read all five and then stopped.
+    const second = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 60_000, false)
+    expect(second.resumed).toBe(true)
+    expect(second.examined).toBe(keys.length - first.examined)
+    expect(second.suspended).toBe(false)
+    expect(await cursor()).toBeUndefined()
+  })
 })
