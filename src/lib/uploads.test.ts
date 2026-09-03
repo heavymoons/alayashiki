@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest'
 
 import { MAX_ARTIFACT_BYTES } from '../../amplify/shared/constants'
 import {
+  applies,
+  currentVersion,
   formatBytes,
+  isStaleWrite,
   previewKind,
   sendableHeaders,
   versionState,
@@ -117,5 +120,62 @@ describe('sizes as a person reads them', () => {
     expect(formatBytes(512)).toBe('512 B')
     expect(formatBytes(2048)).toBe('2 KB')
     expect(formatBytes(5 * 1024 * 1024)).toBe('5.0 MB')
+  })
+})
+
+describe('whether a response is still the one being waited for', () => {
+  it('applies what was asked for where it was asked from', () => {
+    expect(applies('dir-a', 'dir-a')).toBe(true)
+    expect(applies(3, 3)).toBe(true)
+  })
+
+  it('drops an answer to a question nobody is asking any more', () => {
+    // Open A, open B, and A answers last. Without this the heading says B and
+    // the list underneath is A's, and a download from that pairs B's file with
+    // A's version.
+    expect(applies('dir-a', 'dir-b')).toBe(false)
+    expect(applies(2, 3)).toBe(false)
+  })
+})
+
+describe('which version is the file as it stands', () => {
+  const now = new Date('2026-09-03T00:00:00.000Z')
+  const revisions = [
+    { revisionId: 'r3', artifactId: 'a3', artifactExpiresAt: '2026-09-01T00:00:00Z' },
+    { revisionId: 'r2', artifactId: 'a2' },
+    { revisionId: 'r1' },
+  ]
+
+  it('is the current revision, when its bytes are still there', () => {
+    expect(currentVersion(revisions, 'r2', now)?.revisionId).toBe('r2')
+  })
+
+  it('is nothing when the current version has expired, rather than an older one', () => {
+    // `r2` is permanent and still downloadable, but it is not what this file is
+    // now. Showing it unlabelled would say the file is something it stopped
+    // being when it was replaced.
+    expect(currentVersion(revisions, 'r3', now)).toBeNull()
+  })
+
+  it('is nothing for a revision that never carried bytes', () => {
+    expect(currentVersion(revisions, 'r1', now)).toBeNull()
+  })
+
+  it('is nothing when the current revision is not in the page that was read', () => {
+    expect(currentVersion(revisions, 'r9', now)).toBeNull()
+  })
+})
+
+describe('whether a failure means the screen is out of date', () => {
+  it('recognises a compare-and-swap that lost', () => {
+    expect(isStaleWrite('conflict: this object changed since you loaded it')).toBe(true)
+    expect(isStaleWrite('the parent changed while this was being created; re-read and retry')).toBe(
+      true,
+    )
+  })
+
+  it('leaves everything else alone', () => {
+    expect(isStaleWrite('the bytes could not be sent')).toBe(false)
+    expect(isStaleWrite('this file is larger than 100MB')).toBe(false)
   })
 })

@@ -8,8 +8,11 @@ import { client } from '@/lib/client'
 import { formatMoment } from '@/lib/dates'
 import { useLocale, useT } from '@/lib/locale'
 import {
+  applies,
   checksumOf,
+  currentVersion,
   formatBytes,
+  isStaleWrite,
   previewKind,
   sendableHeaders,
   versionState,
@@ -71,9 +74,20 @@ export default function Files() {
   const [opened, setOpened] = useState<Entry | null>(null)
   const [history, setHistory] = useState<Revision[]>([])
   const [preview, setPreview] = useState<{ url: string; label: string } | null>(null)
+  const [more, setMore] = useState<string | null>(null)
   const chooser = useRef<HTMLInputElement>(null)
   // Which file the next chosen bytes replace. Null means a new one goes here.
   const replacing = useRef<Entry | null>(null)
+  /*
+   * What the screen is waiting for, so that an answer to something else can be
+   * recognised and dropped.
+   *
+   * Kept in refs rather than in state because they are read inside promises
+   * that started before the render this is comparing against — state would give
+   * them the value they closed over, which is the value being checked for.
+   */
+  const wantedDirectory = useRef(ROOT)
+  const wantedFile = useRef<string | null>(null)
 
   const here = trail[trail.length - 1]?.objectId ?? ROOT
 
@@ -85,7 +99,12 @@ export default function Files() {
   }, [viewer])
 
   const load = async (parentObjectId: string) => {
+    wantedDirectory.current = parentObjectId
     const { data, errors } = await client.queries.listDirectory({ parentObjectId, limit: 100 })
+    // An upload begun in one directory finishes after the reader has walked to
+    // another, and a listing that arrives then would fill the screen with the
+    // contents of somewhere the breadcrumb no longer names.
+    if (!applies(parentObjectId, wantedDirectory.current)) return
     if (errors?.length) {
       setError(errors[0]?.message ?? 'listDirectory failed')
       return
@@ -94,9 +113,11 @@ export default function Files() {
   }
 
   const closeDetail = () => {
+    wantedFile.current = null
     setOpened(null)
     setHistory([])
     setPreview(null)
+    setMore(null)
   }
 
   const open = async (entry: Entry) => {
@@ -179,9 +200,16 @@ export default function Files() {
    * using it would mean two upload paths with two sets of failure to get right.
    *
    * A new file needs a node before an upload can be reserved against it, and
-   * that node is written by its own transaction. If the bytes then fail to
-   * arrive, the node is taken away again — an empty file nobody asked for is
-   * worse than no file, because it looks like something that can be opened.
+   * that node is written by its own transaction. It is created **unlisted**:
+   * it exists, and its parent's listing does not mention it until
+   * `completeUpload` publishes it in the transaction that records the bytes.
+   *
+   * That is the only version of this that holds. Undoing it here would depend
+   * on this page still running — and a hundred megabytes is minutes, in which
+   * a tab is closed, a laptop sleeps, a network drops. Whatever happens to the
+   * browser, nothing was ever shown that could not be opened; what is left is
+   * a row nothing in the tree points at, which is the same thing a tombstone
+   * is and is treated the same way.
    */
   const upload = async (file: File) => {
     const target = replacing.current
@@ -195,7 +223,10 @@ export default function Files() {
 
     setError(null)
     setBusy(true)
-    let created: { objectId: string; revisionId: string } | null = null
+    // Where this upload was begun. It may not be where the reader is standing
+    // when it ends, and the listing that follows belongs to the one they are
+    // standing in.
+    const startedAt = here
     try {
       setProgress({ phase: 'Reading' })
       const bytes = await file.arrayBuffer()
@@ -210,16 +241,17 @@ export default function Files() {
         setProgress({ phase: 'Creating' })
         const made = await client.mutations.createNode({
           kind: 'file',
-          parentObjectId: here,
+          parentObjectId: startedAt,
           title: file.name,
+          // Nothing appears in the directory until the bytes are recorded.
+          unlisted: true,
         })
         if (made.errors?.length || !made.data) {
           setError(made.errors?.[0]?.message ?? 'the file could not be created')
           return
         }
-        created = { objectId: made.data.objectId, revisionId: made.data.revisionId }
-        objectId = created.objectId
-        expectedRevisionId = created.revisionId
+        objectId = made.data.objectId
+        expectedRevisionId = made.data.revisionId
       }
 
       setProgress({ phase: 'Reserving' })
@@ -247,27 +279,30 @@ export default function Files() {
         expectedRevisionId,
       })
       if (committed.errors?.length) {
-        setError(committed.errors[0]?.message ?? 'the upload could not be recorded')
+        const message = committed.errors[0]?.message ?? 'the upload could not be recorded'
+        setError(message)
+        // A compare-and-swap that lost was lost against a revision this screen
+        // does not have. Without going back for it, every retry sends the whole
+        // file again and fails on the same stale id.
+        if (isStaleWrite(message)) await load(startedAt)
         return
       }
 
-      created = null
-      await load(here)
+      await load(startedAt)
       // Reopened so the new revision is on screen beside the ones it did not
       // replace. That a replacement is a version rather than an overwrite is
       // the claim this screen makes, and it is only made where it can be seen.
-      if (target) await openFile(target)
+      //
+      // With the id the commit returned, not the one this started from: what
+      // the file *is* now is the revision just written, and reopening on the
+      // old one would preview the bytes it replaced as though they were still
+      // the file.
+      if (target && committed.data) {
+        await openFile({ ...target, currentRevisionId: committed.data.revisionId })
+      }
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure))
     } finally {
-      // Whatever went wrong, the node this attempt made does not survive it.
-      if (created) {
-        await client.mutations.deleteNode({
-          objectId: created.objectId,
-          expectedRevisionId: created.revisionId,
-        })
-        await load(here)
-      }
       setProgress(null)
       setBusy(false)
     }
@@ -281,23 +316,51 @@ export default function Files() {
    * can use if the earlier ones are on screen and can still be fetched.
    */
   const openFile = async (entry: Entry) => {
+    wantedFile.current = entry.objectId
     setError(null)
     setOpened(entry)
     setPreview(null)
+    setHistory([])
+    setMore(null)
+
     const { data, errors } = await client.queries.listRevisions({
       objectId: entry.objectId,
       limit: 50,
     })
+    // Open one file, open another, and the first answers last: the heading
+    // would say the second while the history said the first, and a download
+    // from that pairs one file's id with the other's version.
+    if (!applies(entry.objectId, wantedFile.current)) return
     if (errors?.length) {
       setError(errors[0]?.message ?? 'listRevisions failed')
-      setHistory([])
       return
     }
     const revisions = (data?.items ?? []) as Revision[]
     setHistory(revisions)
+    setMore(data?.cursor ?? null)
 
-    const current = revisions.find((revision) => versionState(revision, new Date()) === 'available')
+    // The version this file *is*, not the newest one that happens to still be
+    // readable. An expired current version leaves no preview, and the history
+    // beneath says which versions have gone.
+    const current = currentVersion(revisions, entry.currentRevisionId, new Date())
     if (current) await showPreview(entry, current.revisionId)
+  }
+
+  /** Older revisions, a page at a time. A history is not bounded by a screenful. */
+  const loadMore = async () => {
+    if (!opened || !more) return
+    const { data, errors } = await client.queries.listRevisions({
+      objectId: opened.objectId,
+      limit: 50,
+      cursor: more,
+    })
+    if (!applies(opened.objectId, wantedFile.current)) return
+    if (errors?.length) {
+      setError(errors[0]?.message ?? 'listRevisions failed')
+      return
+    }
+    setHistory((shown) => [...shown, ...((data?.items ?? []) as Revision[])])
+    setMore(data?.cursor ?? null)
   }
 
   /**
@@ -315,6 +378,7 @@ export default function Files() {
       revisionId,
     })
     if (errors?.length || !data) return
+    if (!applies(entry.objectId, wantedFile.current)) return
     if (previewKind(data.declaredMimeType) !== 'image') return
     setPreview({ url: data.url, label: entry.title })
   }
@@ -509,6 +573,11 @@ export default function Files() {
               )
             })}
           </ul>
+          {more ? (
+            <button type="button" onClick={() => void loadMore()}>
+              Older versions
+            </button>
+          ) : null}
           <p className="hint">
             Uploading again adds a revision rather than replacing one. An expired version is still
             history — who made it and when are still here; only its bytes have gone.

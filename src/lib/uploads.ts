@@ -122,3 +122,53 @@ export const checksumOf = async (bytes: ArrayBuffer): Promise<string> => {
   for (const byte of new Uint8Array(digest)) binary += String.fromCharCode(byte)
   return btoa(binary)
 }
+
+/**
+ * Whether a response that has come back is still the one being waited for.
+ *
+ * Every fetch on this screen is started by something a person did, and people
+ * do the next thing before the last one answers: open a directory, open
+ * another; open a file, open another. The answers come back in whatever order
+ * the network gives them, and the slow one overwrites the quick one. What is
+ * on screen then belongs to two different things at once — a heading from the
+ * second and a history from the first — and acting on it combines them.
+ *
+ * A token settled when the request went out, compared with what is wanted now.
+ * Trivial to read, which is the point: the rule has to be visible at every
+ * place a response is applied, and a shared helper is how it stays the same
+ * rule in all of them.
+ */
+export const applies = <T>(startedFor: T, wantedNow: T): boolean => startedFor === wantedNow
+
+/**
+ * The revision whose bytes are this file's bytes now, if they can still be had.
+ *
+ * Not "the newest one that can be downloaded". A file whose current version was
+ * uploaded for a week and has expired still has older permanent versions in its
+ * history, and showing one of those unlabelled would say the file is something
+ * it is no longer. Either the current version is here, or the screen shows no
+ * preview and the history says which versions are gone.
+ */
+export const currentVersion = <T extends { revisionId: string; artifactId?: string | null; artifactExpiresAt?: string | null }>(
+  revisions: readonly T[],
+  currentRevisionId: string,
+  now: Date,
+): T | null => {
+  const current = revisions.find((revision) => revision.revisionId === currentRevisionId)
+  if (!current) return null
+  return versionState(current, now) === 'available' ? current : null
+}
+
+/**
+ * Whether a failed write means what is on screen is out of date.
+ *
+ * A compare-and-swap that lost says so, and the revision the screen is holding
+ * is the one it lost against. Retrying with it fails the same way — after
+ * sending the whole file again, which is the part that makes this worth
+ * detecting rather than leaving to the reader to work out.
+ */
+export const isStaleWrite = (message: string): boolean =>
+  // The words the server actually uses when a condition refused a write:
+  // "conflict", "changed since you loaded it", "changed while this was being
+  // prepared", and the "re-read and retry" that ends most of them.
+  /conflict|re-read|changed/i.test(message)
