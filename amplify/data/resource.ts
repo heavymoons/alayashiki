@@ -193,6 +193,25 @@ const schema = a
         artifactChecksumSha256: a.string(),
         artifactSize: a.integer(),
         artifactDeclaredMimeType: a.string(),
+        /**
+         * The exact key, prefix included.
+         *
+         * There are two prefixes now, so a reader can no longer work one out
+         * from the artifact id. Absent on revisions written before there were
+         * two, which is why every reader falls back to `committed/` — that is
+         * where all of them are.
+         */
+        artifactS3Key: a.string(),
+        /**
+         * When these bytes stop being readable, or absent if they never do.
+         *
+         * On the revision and not looked up from the artifact row, for the same
+         * reason as everything beside it: the artifact row expires, and a
+         * revision has to keep meaning what it meant. It is also what every
+         * read path checks — the TTL and the lifecycle rule reclaim space, and
+         * reclaiming is not refusing.
+         */
+        artifactExpiresAt: a.string(),
       })
       .identifier(['workspaceObjectId', 'revisionId'])
       .secondaryIndexes((index) => [
@@ -270,6 +289,26 @@ const schema = a
         state: a.enum(['pending', 'committed']),
         /** What makes reconciliation safe: past it, a pending row can no longer commit. */
         expiresAt: a.string(),
+        /**
+         * How long these bytes are kept, decided when the upload was reserved.
+         *
+         * It settles the prefix, and the prefix is what a lifecycle rule can
+         * read. Nothing about the file changes with it: an ephemeral upload
+         * keeps its name, its tags and every revision naming it, and only the
+         * bytes go.
+         */
+        retention: a.enum(['ephemeral', 'permanent']),
+        /**
+         * When the bytes stop being readable, as Unix epoch **seconds**.
+         *
+         * A second field rather than a reuse of `expiresAt`, which is an ISO
+         * string and means something else entirely — the hour a reservation has
+         * to commit in. A DynamoDB TTL only understands epoch seconds in a
+         * Number, and configured against anything else it silently never fires.
+         *
+         * Absent on permanent artifacts, which is what keeps their rows.
+         */
+        expiresAtEpoch: a.integer(),
         createdAt: a.string().required(),
       })
       .identifier(['artifactId'])
@@ -701,7 +740,10 @@ const schema = a
     /** A short-lived link to exactly the bytes a revision names. */
     DownloadLink: a.customType({
       url: a.string().required(),
+      /** How long the link lives, which is never longer than the bytes do. */
       expiresInSeconds: a.integer().required(),
+      /** When the bytes themselves go, or absent if they do not. Not the link's own life. */
+      expiresAt: a.string(),
       size: a.integer(),
       checksumSha256: a.string(),
       /** Read back from S3, never verified. A hint for display, not a safety decision. */
@@ -1208,6 +1250,13 @@ const schema = a
         /** Base64 SHA-256, as S3 expects it. Signed into the URL and checked again at commit. */
         checksumSha256: a.string().required(),
         declaredMimeType: a.string(),
+        /**
+         * `ephemeral` or `permanent`, and permanent by default here: an upload
+         * against a node somebody placed in the tree is something they decided
+         * to keep. The period is not an argument — it is a constant, because a
+         * lifetime offered is a lifetime that has to be chosen every time.
+         */
+        retention: a.string(),
         actorId: a.string(),
       })
       .returns(a.ref('UploadReservation'))
@@ -1494,6 +1543,13 @@ const schema = a
         /** From a previous call, to keep a set of files together. */
         bucket: a.string(),
         declaredMimeType: a.string(),
+        /**
+         * `ephemeral` or `permanent`, and **ephemeral by default here**. This
+         * path exists so that handing something over costs no decision, and
+         * bytes that go away on their own are what makes that true. Pass
+         * `permanent` for something meant to be kept.
+         */
+        retention: a.string(),
         actorId: a.string(),
         agent: a.string(),
       })
