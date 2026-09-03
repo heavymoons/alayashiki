@@ -41,11 +41,16 @@ export const MAX_INLINE_FILE_BYTES = 1024 * 1024
  * offered is a choice that has to be made. Seven days is long enough to hand
  * something over and short enough that nobody treats it as storage.
  *
- * It is exact in the direction that matters. At seven days every read path
- * refuses, and a link handed out before then was already capped at the seconds
- * it had left — so nothing can read the bytes after this. The bytes themselves
- * go on the next daily sweep, which is a promise about storage rather than
- * about access, and is stated that way wherever it is stated at all.
+ * It is exact in the direction that matters, and only there. At seven days
+ * every read path refuses, and a link handed out before then was already capped
+ * at the seconds it had left — so nothing reads the bytes after this, whatever
+ * else is true.
+ *
+ * Deleting them is a separate and weaker claim, and worth stating as the weaker
+ * one. The sweep takes them oldest deadline first, as far as its share of an
+ * hourly run allows. Should more come due in an hour than a run can take, the
+ * backlog drains in that same order — and nothing waiting in it is readable,
+ * because that stopped at the deadline and does not resume.
  */
 export const EPHEMERAL_RETENTION_DAYS = 7
 

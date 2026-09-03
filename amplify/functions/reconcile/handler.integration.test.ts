@@ -31,6 +31,16 @@ const db = DynamoDBDocumentClient.from(client)
 const env = tableEnvironment(suffix)
 
 type Handler = () => Promise<Record<string, unknown>>
+type ReservationSweep = (
+  bucket: string,
+  cutoff: string,
+  deadline: number,
+) => Promise<{ settled: number; versionsDeleted: number; drained: boolean }>
+type ExpirySweep = (
+  bucket: string,
+  now: string,
+  deadline: number,
+) => Promise<{ collected: number; versionsDeleted: number; drained: boolean }>
 type LegacyPass = (
   bucket: string,
   cutoff: string,
@@ -46,6 +56,8 @@ type LegacyPass = (
 
 let handler: Handler
 let collectUnnamedCommitted: LegacyPass
+let collectExpiredEphemeral: ExpirySweep
+let collectLapsedReservations: ReservationSweep
 let fake: FakeS3
 let s3: S3Client
 
@@ -100,7 +112,12 @@ beforeAll(async () => {
   fake = await startFakeS3(bucket)
   useLocalEnvironment({ ...env, ARTIFACT_BUCKET: bucket })
   process.env.AWS_ENDPOINT_URL_S3 = fake.endpoint
-  ;({ handler, collectUnnamedCommitted } = (await import('./handler')) as never)
+  ;({
+    handler,
+    collectUnnamedCommitted,
+    collectExpiredEphemeral,
+    collectLapsedReservations,
+  } = (await import('./handler')) as never)
   s3 = new S3Client({})
 }, 60_000)
 
@@ -496,4 +513,108 @@ describe.skipIf(!available)('bytes whose week is up', () => {
     expect(fake.versions(key)).toEqual([])
     expect(await rowExists('obj-half', key)).toBe(false)
   })
+})
+
+describe.skipIf(!available)('a backlog larger than one run', () => {
+  /**
+   * More than the page the sweep reads at a time, and more than any one run
+   * with a small budget will take. What is being checked is that "the rest goes
+   * next time" is a fact about the code rather than a hope: the work list is
+   * the rows, and a collected row is a deleted one, so what is left is exactly
+   * what the next query returns.
+   */
+  const backlog = 600
+  const keyOf = (i: number) => `ephemeral/backlog-${String(i).padStart(4, '0')}`
+  // Staggered deadlines, all past, so "oldest first" is a thing that can be
+  // observed rather than asserted.
+  const dueAt = (i: number) => new Date(Date.parse(longAgo) + i * 1_000).toISOString()
+
+  beforeAll(async () => {
+    if (!available) return
+    fake.reset()
+    for (let i = 0; i < backlog; i += 1) {
+      await write(keyOf(i))
+      await db.send(
+        new PutCommand({
+          TableName: tableName('ObjectBlob', suffix),
+          Item: {
+            workspaceObjectId: workspaceObjectId(WORKSPACE_ID, 'obj-backlog'),
+            s3Key: keyOf(i),
+            workspaceId: WORKSPACE_ID,
+            objectId: 'obj-backlog',
+            state: 'live',
+            createdAt: longAgo,
+            expiresAt: dueAt(i),
+            blobExpiryPk: blobExpiryPk(WORKSPACE_ID),
+          },
+        }),
+      )
+    }
+  }, 300_000)
+
+  it('takes the oldest first and drains the rest on the runs after', async () => {
+    const now = new Date().toISOString()
+
+    // A budget far too small for the whole backlog, which is the case a fixed
+    // count of rows per run could never describe: five hundred rows is not a
+    // bound on time, and six hundred expiries is not an unusual day.
+    const first = await collectExpiredEphemeral(bucket, now, Date.now() + 50)
+    expect(first.drained).toBe(false)
+    expect(first.collected).toBeGreaterThan(0)
+    expect(first.collected).toBeLessThan(backlog)
+
+    // Whatever it took, it took from the front. Nothing waits behind something
+    // that has been waiting less long.
+    expect(fake.versions(keyOf(0))).toEqual([])
+    expect(fake.versions(keyOf(backlog - 1))).toHaveLength(1)
+
+    let runs = 1
+    let result = first
+    while (!result.drained && runs < 200) {
+      result = await collectExpiredEphemeral(bucket, now, Date.now() + 50)
+      runs += 1
+    }
+
+    // The point of the whole change: more than one run was needed, and the runs
+    // after the first finished what the first could not.
+    expect(runs).toBeGreaterThan(1)
+    expect(result.drained).toBe(true)
+    expect(fake.keys().filter((key) => key.startsWith('ephemeral/backlog-'))).toEqual([])
+  }, 300_000)
+})
+
+describe.skipIf(!available)('no pass may spend another pass\'s share', () => {
+  const keyOf = (i: number) => `content/obj-crowd/rev-${String(i).padStart(4, '0')}`
+
+  beforeAll(async () => {
+    if (!available) return
+    fake.reset()
+    for (let i = 0; i < 400; i += 1) {
+      await write(keyOf(i))
+      await reserve({ objectId: 'obj-crowd', s3Key: keyOf(i), state: 'reserved' })
+    }
+  }, 300_000)
+
+  it('leaves the reservations half-done rather than running past its deadline', async () => {
+    const cutoff = new Date().toISOString()
+
+    // The reservation pass runs first, and until now nothing stopped it before
+    // it had emptied its list. A count of rows was not a stop: rows cost
+    // different amounts, and the two passes behind this one only ever get what
+    // it does not want.
+    const first = await collectLapsedReservations(bucket, cutoff, Date.now() + 50)
+    expect(first.drained).toBe(false)
+    expect(first.settled).toBeGreaterThan(0)
+
+    let runs = 1
+    let result = first
+    while (!result.drained && runs < 200) {
+      result = await collectLapsedReservations(bucket, cutoff, Date.now() + 50)
+      runs += 1
+    }
+
+    expect(runs).toBeGreaterThan(1)
+    expect(result.drained).toBe(true)
+    expect(fake.keys().filter((key) => key.startsWith('content/obj-crowd/'))).toEqual([])
+  }, 300_000)
 })

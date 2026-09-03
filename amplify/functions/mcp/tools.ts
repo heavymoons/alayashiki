@@ -365,8 +365,8 @@ export const tools: Tool[] = [
       'the structure go through create_node instead, and anything over a megabyte through ' +
       'initiate_upload. What you write yourself — research, plans, progress — is a note, not a file: ' +
       'a file is not searched, and does not appear in the feed with its contents. ' +
-      'The bytes stop being readable after a week unless you pass retention: permanent, and are ' +
-      'deleted on the sweep after that. The file itself does not go: its name, its tags and its ' +
+      'The bytes stop being readable exactly a week later unless you pass retention: permanent, ' +
+      'and are deleted soon after. The file itself does not go: its name, its tags and its ' +
       'revisions stay. That is what makes dropping something here cost no thought, and it is also ' +
       'why it is no place to put a secret, since what is written about a file outlives the file.',
     inputSchema: {
@@ -613,7 +613,7 @@ export const tools: Tool[] = [
       'or the signature will not match. Up to 100MB, one request — no multipart yet. Then call ' +
       'complete_upload: until you do, nothing points at the bytes and they are cleaned up. ' +
       'The bytes are kept indefinitely unless you pass retention: ephemeral, which stops them ' +
-      'being readable after a week and leaves the file, its name and its revisions behind.',
+      'being readable exactly a week later and leaves the file, its name and its revisions behind.',
     inputSchema: {
       type: 'object',
       properties: {
