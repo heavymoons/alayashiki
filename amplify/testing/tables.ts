@@ -88,6 +88,7 @@ export const DEFINITIONS: Definition[] = [
     ],
   },
   { model: 'MembershipEvent', pk: 'workspaceId', sk: 'eventSk' },
+  { model: 'SweepCursor', pk: 'sweep' },
 ]
 
 const attributes = (definition: Definition): CreateTableCommandInput['AttributeDefinitions'] => {
@@ -155,4 +156,5 @@ export const tableEnvironment = (suffix: string): Record<string, string> => ({
   OBJECT_BLOB_TABLE: tableName('ObjectBlob', suffix),
   API_KEY_TABLE: tableName('ApiKey', suffix),
   MEMBERSHIP_EVENT_TABLE: tableName('MembershipEvent', suffix),
+  SWEEP_CURSOR_TABLE: tableName('SweepCursor', suffix),
 })

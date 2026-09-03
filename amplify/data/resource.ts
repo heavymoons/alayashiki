@@ -490,6 +490,33 @@ const schema = a
       .authorization((allow) => [allow.authenticated()]),
 
     /** Where "who banned whom" is recorded, written in the same transaction as the change it describes. */
+    /**
+     * Where a sweep that could not finish will start again.
+     *
+     * One row per sweep, and only the sweeps that walk something unbounded. The
+     * `committed/` pass reads every version in the prefix and asks DynamoDB
+     * about each, so a bucket with enough history spends a whole invocation
+     * without reaching the end — and a pass that always starts at the beginning
+     * would then read the same opening range forever and never see the rest.
+     *
+     * S3 pages by a pair of markers rather than by a token, and those markers
+     * are positions in a listing rather than a promise about it: resuming from
+     * one is safe even though versions were deleted underneath it. The row is
+     * deleted when a pass reaches the end, because "no row" is the honest way to
+     * say "start from the beginning".
+     */
+    SweepCursor: a
+      .model({
+        /** Which sweep this is the place of. */
+        sweep: a.id().required(),
+        keyMarker: a.string(),
+        versionIdMarker: a.string(),
+        updatedAt: a.string().required(),
+      })
+      .identifier(['sweep'])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
     MembershipEvent: a
       .model({
         workspaceId: a.id().required(),

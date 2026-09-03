@@ -8,6 +8,7 @@ import {
   DeleteCommand,
   DynamoDBDocumentClient,
   GetCommand,
+  PutCommand,
   QueryCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb'
@@ -31,10 +32,63 @@ const GRACE_MS = 24 * 60 * 60 * 1000
  */
 const MAX_RESERVATIONS_PER_RUN = 500
 
+/**
+ * How long the pass over `committed/` may run before saving its place.
+ *
+ * It is the one piece of work here with no bound of its own — every version in
+ * the prefix, and a DynamoDB read for each — so it is given a slice of the
+ * five-minute invocation rather than the remainder of it. Stopping early costs
+ * a day's delay on bytes that have already waited a day; not stopping costs the
+ * pass after it, forever.
+ */
+const LEGACY_BUDGET_MS = 120 * 1000
+
+/** The one sweep with a place to save. */
+const COMMITTED_SWEEP = 'committed'
+
 const table = (variable: string): string => {
   const name = process.env[variable]
   if (!name) throw new Error(`${variable} is not set`)
   return name
+}
+
+type Markers = { keyMarker?: string; versionIdMarker?: string }
+
+/** Where the last run stopped, or the beginning if it finished. */
+const readSweepCursor = async (): Promise<Markers> => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: table('SWEEP_CURSOR_TABLE'),
+      Key: { sweep: COMMITTED_SWEEP },
+      ConsistentRead: true,
+    }),
+  )
+  return {
+    keyMarker: Item?.keyMarker ? String(Item.keyMarker) : undefined,
+    versionIdMarker: Item?.versionIdMarker ? String(Item.versionIdMarker) : undefined,
+  }
+}
+
+const saveSweepCursor = async (markers: Markers): Promise<void> => {
+  await db.send(
+    new PutCommand({
+      TableName: table('SWEEP_CURSOR_TABLE'),
+      Item: {
+        sweep: COMMITTED_SWEEP,
+        keyMarker: markers.keyMarker,
+        versionIdMarker: markers.versionIdMarker,
+        updatedAt: new Date().toISOString(),
+        __typename: 'SweepCursor',
+      },
+    }),
+  )
+}
+
+/** Reaching the end is said by having no row, not by storing one that means it. */
+const clearSweepCursor = async (): Promise<void> => {
+  await db.send(
+    new DeleteCommand({ TableName: table('SWEEP_CURSOR_TABLE'), Key: { sweep: COMMITTED_SWEEP } }),
+  )
 }
 
 /**
@@ -51,15 +105,27 @@ const table = (variable: string): string => {
  * yet be needed. Expiry is what makes deletion safe — `completeUpload` requires
  * an unexpired row, so past `expiresAt` plus a grace period, no pending row can
  * still become committed.
+ *
+ * This is the only unbounded work in the function, so it runs against a
+ * deadline and remembers where it stopped. Without both it would eventually
+ * spend every invocation on the same opening range of a growing prefix: never
+ * finishing, never advancing, and never letting anything after it run.
+ *
+ * Exported so a test can hand it a deadline that has already passed. That
+ * boundary is otherwise only reached on a bucket too large to build in a test,
+ * and it is exactly the behaviour worth pinning down.
  */
-const collectUnnamedCommitted = async (
+export const collectUnnamedCommitted = async (
   bucket: string,
   cutoff: string,
-): Promise<{ examined: number; deleted: number }> => {
-  let keyMarker: string | undefined
-  let versionMarker: string | undefined
+  deadline: number,
+): Promise<{ examined: number; deleted: number; resumed: boolean; suspended: boolean }> => {
+  const start = await readSweepCursor()
+  let keyMarker = start.keyMarker
+  let versionMarker = start.versionIdMarker
   let examined = 0
   let deleted = 0
+  let suspended = false
 
   do {
     const page = await s3.send(
@@ -118,9 +184,23 @@ const collectUnnamedCommitted = async (
 
     keyMarker = page.IsTruncated ? page.NextKeyMarker : undefined
     versionMarker = page.IsTruncated ? page.NextVersionIdMarker : undefined
+
+    // Checked after a page rather than inside one, because a marker names a
+    // position in the listing and a page is where positions exist. The overshoot
+    // is bounded by `MaxKeys`, and a run always finishes at least one page: a
+    // run that saved its place without moving would never finish at all.
+    if (keyMarker && Date.now() >= deadline) {
+      suspended = true
+      break
+    }
   } while (keyMarker)
 
-  return { examined, deleted }
+  if (suspended) await saveSweepCursor({ keyMarker, versionIdMarker: versionMarker })
+  // Reaching the end and starting from the end are not the same thing, and the
+  // next run has to be able to tell them apart.
+  else if (start.keyMarker) await clearSweepCursor()
+
+  return { examined, deleted, resumed: Boolean(start.keyMarker), suspended }
 }
 
 /** Everything a key has ever been, versions and delete markers alike. */
@@ -274,15 +354,34 @@ const collectLapsedReservations = async (
       // and the next run finishes the job — deleting a version that is already
       // deleted costs nothing, while a row deleted first would take its own
       // bytes out of reach for good.
-      await db.send(
-        new DeleteCommand({
-          TableName: table('OBJECT_BLOB_TABLE'),
-          Key: { workspaceObjectId: row.workspaceObjectId, s3Key: row.s3Key },
-          ConditionExpression: '#state = :reaping',
-          ExpressionAttributeNames: { '#state': 'state' },
-          ExpressionAttributeValues: { ':reaping': 'reaping' },
-        }),
-      )
+      try {
+        await db.send(
+          new DeleteCommand({
+            TableName: table('OBJECT_BLOB_TABLE'),
+            Key: { workspaceObjectId: row.workspaceObjectId, s3Key: row.s3Key },
+            ConditionExpression: '#state = :reaping',
+            ExpressionAttributeNames: { '#state': 'state' },
+            ExpressionAttributeValues: { ':reaping': 'reaping' },
+          }),
+        )
+      } catch (error) {
+        if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
+          // Somebody else finished this row. The index that found it is a GSI
+          // and lags behind the table, so a claim another invocation has already
+          // settled and deleted still comes back from it — and a retry of this
+          // function overlapping the schedule is enough to see it twice.
+          //
+          // Both runs deleted the same versions, which costs nothing, and this
+          // one has no row left to remove. Letting the exception out would end
+          // the invocation and take every row after this one with it, which is
+          // the opposite of what a sweeper is for.
+          console.log(
+            JSON.stringify({ event: 'reconcile.reservation_already_settled', s3Key: row.s3Key }),
+          )
+          continue
+        }
+        throw error
+      }
       settled += 1
       console.log(
         JSON.stringify({ event: 'reconcile.reservation_settled', s3Key: row.s3Key, from: state }),
@@ -306,14 +405,23 @@ export const handler = async () => {
   const bucket = table('ARTIFACT_BUCKET')
   const cutoff = new Date(Date.now() - GRACE_MS).toISOString()
 
-  const committed = await collectUnnamedCommitted(bucket, cutoff)
+  // Reservations first, and this order is the point. The pass below reads every
+  // version under `committed/` and asks DynamoDB about each; with enough
+  // history in that prefix it fills an invocation on its own. Running it first
+  // meant that once the bucket grew past a day's work, the reservations were
+  // never reached again — and they are the only route that collects what a
+  // failed `putFile` or `storeBody` left behind. Bounded work goes first;
+  // unbounded work gets what is left.
   const reservations = await collectLapsedReservations(bucket, cutoff)
+  const committed = await collectUnnamedCommitted(bucket, cutoff, Date.now() + LEGACY_BUDGET_MS)
 
   console.log(
     JSON.stringify({
       event: 'reconcile.finished',
       examined: committed.examined,
       deleted: committed.deleted,
+      resumed: committed.resumed,
+      suspended: committed.suspended,
       reservationsSettled: reservations.settled,
       reservationVersionsDeleted: reservations.versionsDeleted,
     }),
@@ -321,6 +429,8 @@ export const handler = async () => {
   return {
     examined: committed.examined,
     deleted: committed.deleted,
+    resumed: committed.resumed,
+    suspended: committed.suspended,
     reservationsSettled: reservations.settled,
     reservationVersionsDeleted: reservations.versionsDeleted,
   }

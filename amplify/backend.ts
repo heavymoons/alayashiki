@@ -382,6 +382,11 @@ tables['Artifact']!.grantReadData(backend.reconcile.resources.lambda)
 backend.reconcile.addEnvironment('OBJECT_BLOB_TABLE', tables['ObjectBlob']!.tableName)
 tables['ObjectBlob']!.grantReadWriteData(backend.reconcile.resources.lambda)
 grantIndexQuery(backend.reconcile.resources.lambda, 'ObjectBlob')
+
+// And the place the unbounded pass over `committed/` starts again from, which
+// is what stops it reading the same opening range every day and never the rest.
+backend.reconcile.addEnvironment('SWEEP_CURSOR_TABLE', tables['SweepCursor']!.tableName)
+tables['SweepCursor']!.grantReadWriteData(backend.reconcile.resources.lambda)
 bucket.grantReadWrite(backend.reconcile.resources.lambda)
 bucket.grantReadWrite(backend.artifacts.resources.lambda)
 

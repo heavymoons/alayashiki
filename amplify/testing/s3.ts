@@ -31,6 +31,8 @@ type Version = {
 export type S3Event = {
   operation: 'put' | 'copy' | 'head' | 'get' | 'delete' | 'list'
   key: string
+  /** Set on a listing, where there is no one key. */
+  prefix?: string
 }
 
 export type FakeS3 = {
@@ -41,6 +43,8 @@ export type FakeS3 = {
   events: S3Event[]
   /** Runs before the request is answered. Throwing from it fails the request. */
   onRequest: ((event: S3Event) => Promise<void> | void) | undefined
+  /** Forces the listing to truncate, so paging and resuming can be seen at all. */
+  pageSize: number | undefined
   reset: () => void
   close: () => Promise<void>
 }
@@ -57,7 +61,10 @@ const readBody = async (request: IncomingMessage): Promise<Buffer> => {
 export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
   const store = new Map<string, Version[]>()
   const events: S3Event[] = []
-  const fake = { onRequest: undefined } as { onRequest: FakeS3['onRequest'] }
+  const fake = { onRequest: undefined, pageSize: undefined } as {
+    onRequest: FakeS3['onRequest']
+    pageSize: number | undefined
+  }
 
   const put = (key: string, version: Omit<Version, 'versionId'>): string => {
     const versionId = randomUUID()
@@ -67,25 +74,65 @@ export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
     return versionId
   }
 
-  const listVersions = (prefix: string): string => {
-    const rows: string[] = []
-    for (const [key, versions] of [...store.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
+  /**
+   * One page of the listing, and the markers to ask for the next.
+   *
+   * A total order over (key, version) and a marker that means "everything after
+   * this pair" is what S3 offers, and it is why resuming is safe while versions
+   * are being deleted underneath: the marker is a position, not a handle on a
+   * listing somebody is holding open.
+   */
+  const listVersions = (
+    prefix: string,
+    keyMarker: string | null,
+    versionIdMarker: string | null,
+    maxKeys: number,
+  ): string => {
+    const all: { key: string; version: Version }[] = []
+    for (const [key, versions] of store) {
       if (!key.startsWith(prefix)) continue
-      for (const version of versions) {
-        const tag = version.deleteMarker ? 'DeleteMarker' : 'Version'
-        rows.push(
-          `<${tag}><Key>${escapeXml(key)}</Key><VersionId>${version.versionId}</VersionId>` +
-            `<IsLatest>false</IsLatest><LastModified>2026-01-01T00:00:00.000Z</LastModified>` +
-            (version.deleteMarker ? '' : `<ETag>&quot;x&quot;</ETag><Size>${version.body.length}</Size>`) +
-            `</${tag}>`,
-        )
-      }
+      for (const version of versions) all.push({ key, version })
     }
+    all.sort((a, b) =>
+      a.key === b.key
+        ? a.version.versionId < b.version.versionId
+          ? -1
+          : 1
+        : a.key < b.key
+          ? -1
+          : 1,
+    )
+
+    const after = keyMarker
+      ? all.filter(
+          ({ key, version }) =>
+            key > keyMarker ||
+            (key === keyMarker && (!versionIdMarker || version.versionId > versionIdMarker)),
+        )
+      : all
+    const page = after.slice(0, maxKeys)
+    const truncated = after.length > page.length
+    const last = page.at(-1)
+
+    const rows = page.map(({ key, version }) => {
+      const tag = version.deleteMarker ? 'DeleteMarker' : 'Version'
+      return (
+        `<${tag}><Key>${escapeXml(key)}</Key><VersionId>${version.versionId}</VersionId>` +
+        `<IsLatest>false</IsLatest><LastModified>2026-01-01T00:00:00.000Z</LastModified>` +
+        (version.deleteMarker ? '' : `<ETag>&quot;x&quot;</ETag><Size>${version.body.length}</Size>`) +
+        `</${tag}>`
+      )
+    })
+
     return (
       '<?xml version="1.0" encoding="UTF-8"?>' +
       '<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' +
       `<Name>${escapeXml(bucket)}</Name><Prefix>${escapeXml(prefix)}</Prefix>` +
-      '<MaxKeys>500</MaxKeys><IsTruncated>false</IsTruncated>' +
+      `<MaxKeys>${maxKeys}</MaxKeys><IsTruncated>${truncated}</IsTruncated>` +
+      (truncated && last
+        ? `<NextKeyMarker>${escapeXml(last.key)}</NextKeyMarker>` +
+          `<NextVersionIdMarker>${last.version.versionId}</NextVersionIdMarker>`
+        : '') +
       rows.join('') +
       '</ListVersionsResult>'
     )
@@ -111,11 +158,20 @@ export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
               : 'put'
 
     const event: S3Event = { operation, key }
+    if (operation === 'list') event.prefix = url.searchParams.get('prefix') ?? ''
     events.push(event)
     await fake.onRequest?.(event)
 
     if (operation === 'list') {
-      const body = listVersions(url.searchParams.get('prefix') ?? '')
+      const requested = Number(url.searchParams.get('max-keys') ?? 1000)
+      const body = listVersions(
+        url.searchParams.get('prefix') ?? '',
+        url.searchParams.get('key-marker'),
+        url.searchParams.get('version-id-marker'),
+        // A test that wants to see paging says so; otherwise the caller's own
+        // `MaxKeys` decides, as it would against the real thing.
+        Math.min(requested, fake.pageSize ?? requested),
+      )
       response.writeHead(200, { 'content-type': 'application/xml' })
       response.end(body)
       return
@@ -212,10 +268,17 @@ export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
     set onRequest(handler: FakeS3['onRequest']) {
       fake.onRequest = handler
     },
+    get pageSize() {
+      return fake.pageSize
+    },
+    set pageSize(size: number | undefined) {
+      fake.pageSize = size
+    },
     reset: () => {
       store.clear()
       events.length = 0
       fake.onRequest = undefined
+      fake.pageSize = undefined
     },
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   }
