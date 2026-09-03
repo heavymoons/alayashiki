@@ -22,7 +22,10 @@ const db = DynamoDBDocumentClient.from(client)
 const env = tableEnvironment(suffix)
 
 type Handler = () => Promise<Record<string, unknown>>
+type Runner = (deadline: number) => Promise<Record<string, unknown>>
+
 let handler: Handler
+let runBackfill: Runner
 
 const past = '2020-01-01T00:00:00.000Z'
 const future = '2999-01-01T00:00:00.000Z'
@@ -104,7 +107,7 @@ beforeAll(async () => {
   if (!available) return
   await createTables(client, suffix)
   useLocalEnvironment(env)
-  ;({ handler } = (await import('./handler')) as never)
+  ;({ handler, runBackfill } = (await import('./handler')) as never)
 
   // Two files and the bytes they have named over time, in the shape they were
   // left in before any of this existed.
@@ -381,4 +384,109 @@ describe.skipIf(!available)('the flag, and what it is worth', () => {
       (await rows('BackfillState')).find((row) => row.phase === BACKFILL_COMPLETE_PHASE)?.finishedAt,
     ).toBeTruthy()
   })
+})
+
+describe.skipIf(!available)('a budget that keeps running out', () => {
+  /** The most topic tags one object may carry, and therefore the most pairs: 780 of them. */
+  const topics = Array.from({ length: 40 }, (_, i) => `topic:t${String(i).padStart(2, '0')}`)
+
+  beforeAll(async () => {
+    if (!available) return
+    await put('Object', {
+      workspaceId: WORKSPACE_ID,
+      objectId: 'obj-wide',
+      kind: 'note',
+      title: 'wide',
+      currentRevisionId: 'obj-wide-rev-1',
+      createdAt: past,
+      updatedAt: past,
+    })
+    for (const topic of topics) await tagRow('obj-wide', topic, '2026-08-27T00:00:00.000Z')
+  })
+
+  beforeEach(async () => {
+    if (available) await forgetProgress()
+  })
+
+  it('moves on every invocation, however little time it has', async () => {
+    const expired = () => Date.now() - 1
+
+    const first = await runBackfill(expired())
+
+    // It stops inside the very first pass, having done one row of it. A budget
+    // looked at only between pages would have run that whole pass to the end —
+    // the revisions fit in a single page — and then several more, spending an
+    // invocation it had already been told it did not have.
+    expect(first.complete).toBe(false)
+    expect(first.phase).toBe('revisions')
+
+    // A whole page before the budget is looked at was the bug: one object in
+    // this fixture is up to 780 sequential writes, so a page of two hundred is
+    // work no invocation can finish — and with the place saved per page rather
+    // than per row, every run redid the same page and got no further.
+    const stopped = (await rows('BackfillState')).find((row) => row.phase === 'revisions')
+    expect(stopped?.finishedAt).toBeUndefined()
+    expect(stopped?.cursor).toBeTruthy()
+  })
+
+  it('still finishes, one starved invocation at a time', async () => {
+    let result: Record<string, unknown> = { complete: false }
+    let invocations = 0
+
+    // Deliberately far too small to finish anything, and repeated. Termination
+    // is the property: each call completes the row it is on before looking at
+    // the clock, so progress is at least one row however short the budget.
+    while (!result.complete && invocations < 4000) {
+      result = await runBackfill(Date.now() - 1)
+      invocations += 1
+    }
+
+    expect(result.complete).toBe(true)
+    // Every pair of the forty topics, counted from the one object carrying both.
+    expect(Number((await pairOf('topic:t00|topic:t01'))?.count)).toBe(1)
+    expect(Number((await pairOf('topic:t38|topic:t39'))?.count)).toBe(1)
+    expect((await rows('TagPair')).filter((row) => String(row.pair).startsWith('topic:t'))).toHaveLength(
+      (topics.length * (topics.length - 1)) / 2,
+    )
+  }, 120_000)
+})
+
+describe.skipIf(!available)('a tag written while the backfill is walking', () => {
+  beforeEach(async () => {
+    if (available) await forgetProgress()
+  })
+
+  it('keeps a row the marking pass could not have seen', async () => {
+    // The marking pass finishes, and only then does an ordinary writer create a
+    // tag. It writes the `ObjectTag` row and the `TagStat` row; nothing tells it
+    // to leave a mark, because marks belong to a repair it knows nothing about.
+    // A row at a time, stopping the moment the marking pass is done and before
+    // the pass that reads its marks has seen anything.
+    let seenPassed = false
+    for (let i = 0; i < 500 && !seenPassed; i += 1) {
+      await runBackfill(Date.now() - 1)
+      seenPassed = Boolean(
+        (await rows('BackfillState')).find((row) => row.phase === 'tags-seen')?.finishedAt,
+      )
+    }
+    expect(seenPassed).toBe(true)
+
+    await tagRow('obj-a', 'topic:latecomer', new Date().toISOString())
+    await put('TagStat', {
+      workspaceId: WORKSPACE_ID,
+      tag: 'topic:latecomer',
+      count: 1,
+      lastUsedAt: new Date().toISOString(),
+    })
+
+    while (!(await handler()).complete) {
+      /* to the end */
+    }
+
+    // Deleting it would take the tag out of every listing while its `ObjectTag`
+    // row sat there untouched — and nothing would repair it, because once the
+    // flag is up the backfill does nothing at all.
+    expect(await statOf('topic:latecomer')).toBeTruthy()
+    expect(Number((await statOf('topic:latecomer'))?.count)).toBe(1)
+  }, 120_000)
 })

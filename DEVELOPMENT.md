@@ -244,11 +244,15 @@ is what makes the next one safe.
    If it ever answers with `missing` above zero, the flag will never go up: something the writing
    passes should have covered was not. Delete the `BackfillState` rows and run it from the start
    rather than pressing on.
-4. **The sweep for ownerless versions opens itself.** `reconcile-artifacts` reads the flag on every
-   run. With it up, a `committed/` version more than a day old with no `Artifact` row and nothing in
-   `ObjectBlob` naming its key is deleted. Those are the bytes a `putFile` left behind when it wrote
-   them and then died before its transaction, and no purge could ever have collected them: a purge
-   starts from an object, and these belong to none.
+4. **The sweep for ownerless versions opens itself, a day later.** `reconcile-artifacts` reads the
+   flag on every run, and acts on it only once the flag has stood for the same grace period it
+   applies to bytes. The backfill verifies against the base table and raises the flag the moment
+   that agrees, while the rows it wrote seconds earlier may not be in the index the sweep asks —
+   and those rows name exactly the keys nothing else does. With the flag settled, a `committed/`
+   version more than a day old with no `Artifact` row and nothing in `ObjectBlob` naming its key is
+   deleted. Those are the bytes a `putFile` left behind when it wrote them and then died before its
+   transaction, and no purge could ever have collected them: a purge starts from an object, and
+   these belong to none.
 5. **Then purge, which does not exist yet.** It will read the same flag.
 
 Steps 3, 4 and 5 are gated on the flag rather than on a deploy, so shipping the sweep before running
