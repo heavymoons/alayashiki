@@ -321,6 +321,21 @@ const schema = a
       .identifier(['workspaceObjectId', 's3Key'])
       .secondaryIndexes((index) => [
         index('blobStatePk').sortKeys(['reservedUntil']).name('byStateReserved').queryField(null),
+        /*
+         * Who a key belongs to, asked by the key alone.
+         *
+         * The bucket sweep walks versions and has nothing but their keys — the
+         * object id, which the table partitions on, is exactly what it is
+         * missing. This is the only question that cannot be asked of the base
+         * table, and it is asked in one place: deciding whether a version left
+         * behind before any of this existed is named by anything at all.
+         *
+         * It is an index, so its silence proves nothing on its own. The sweep
+         * that reads it pairs it with a version older than a day, which is time
+         * enough for any row to have propagated, and with the flag saying the
+         * backfill has given every older key a row to propagate.
+         */
+        index('s3Key').name('byKey').queryField(null),
       ])
       .disableOperations(['queries', 'mutations', 'subscriptions'])
       .authorization((allow) => [allow.authenticated()]),
@@ -490,6 +505,48 @@ const schema = a
       .authorization((allow) => [allow.authenticated()]),
 
     /** Where "who banned whom" is recorded, written in the same transaction as the change it describes. */
+    /**
+     * How far the one-off backfill has got, one row per phase.
+     *
+     * The passes it drives are `Scan`s over whole tables, which is work with no
+     * bound and no natural place to stop — so each phase keeps DynamoDB's own
+     * `LastEvaluatedKey` here and picks it up on the next invocation. A row with
+     * `finishedAt` is a phase nothing need do again, which is what lets the
+     * whole thing be run repeatedly until it reports itself done.
+     *
+     * `generation` stamps the rows a marking phase touches, so that the phase
+     * reading those marks can tell this run's from an earlier one's. Without it
+     * a second run would treat stale marks as evidence and keep rows whose last
+     * live tag went away in between.
+     *
+     * The phase named `complete` is the flag the rest of the system reads. It is
+     * written only after a re-scan finds nothing missing, because a backfill
+     * that says it is done while a key is still unnamed is worse than one that
+     * never ran: it is what a later purge, and the sweep for versions nobody
+     * owns, take as permission to delete.
+     */
+    BackfillState: a
+      .model({
+        phase: a.id().required(),
+        /** DynamoDB's own `LastEvaluatedKey`, handed back to it verbatim. */
+        cursor: a.json(),
+        generation: a.string(),
+        /**
+         * Keys a verifying phase expected to find a row for and did not.
+         *
+         * Counted rather than listed, and counted with `ADD`, so a crash that
+         * makes a page run twice inflates it. That is the safe direction: too
+         * high refuses to write the flag, and refusing is what an operator can
+         * see and act on. Too low would write it.
+         */
+        missing: a.integer(),
+        finishedAt: a.string(),
+        updatedAt: a.string().required(),
+      })
+      .identifier(['phase'])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
     /**
      * Where a sweep that could not finish will start again.
      *

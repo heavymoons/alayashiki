@@ -77,7 +77,10 @@ export const DEFINITIONS: Definition[] = [
     model: 'ObjectBlob',
     pk: 'workspaceObjectId',
     sk: 's3Key',
-    indexes: [{ name: 'byStateReserved', pk: 'blobStatePk', sk: 'reservedUntil' }],
+    indexes: [
+      { name: 'byStateReserved', pk: 'blobStatePk', sk: 'reservedUntil' },
+      { name: 'byKey', pk: 's3Key' },
+    ],
   },
   {
     model: 'ApiKey',
@@ -89,6 +92,7 @@ export const DEFINITIONS: Definition[] = [
   },
   { model: 'MembershipEvent', pk: 'workspaceId', sk: 'eventSk' },
   { model: 'SweepCursor', pk: 'sweep' },
+  { model: 'BackfillState', pk: 'phase' },
 ]
 
 const attributes = (definition: Definition): CreateTableCommandInput['AttributeDefinitions'] => {
@@ -157,4 +161,5 @@ export const tableEnvironment = (suffix: string): Record<string, string> => ({
   API_KEY_TABLE: tableName('ApiKey', suffix),
   MEMBERSHIP_EVENT_TABLE: tableName('MembershipEvent', suffix),
   SWEEP_CURSOR_TABLE: tableName('SweepCursor', suffix),
+  BACKFILL_STATE_TABLE: tableName('BackfillState', suffix),
 })

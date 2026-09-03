@@ -5,6 +5,7 @@ import { FunctionUrlAuthType } from 'aws-cdk-lib/aws-lambda'
 import { auth } from './auth/resource'
 import { relyingPartyId } from './shared/deployment'
 import { artifacts } from './functions/artifacts/resource'
+import { backfill } from './functions/backfill/resource'
 import { postConfirmation } from './auth/post-confirmation/resource'
 import { preSignUp } from './auth/pre-sign-up/resource'
 import { data } from './data/resource'
@@ -21,6 +22,7 @@ import { workspace } from './functions/workspace/resource'
 
 const backend = defineBackend({
   artifacts,
+  backfill,
   auth,
   data,
   storage,
@@ -387,6 +389,43 @@ grantIndexQuery(backend.reconcile.resources.lambda, 'ObjectBlob')
 // is what stops it reading the same opening range every day and never the rest.
 backend.reconcile.addEnvironment('SWEEP_CURSOR_TABLE', tables['SweepCursor']!.tableName)
 tables['SweepCursor']!.grantReadWriteData(backend.reconcile.resources.lambda)
+
+/**
+ * Read-only, and that is the whole of the relationship.
+ *
+ * The sweeper asks one question of this table — has the backfill finished — and
+ * the answer is what lets it delete a version no row names. Writing the flag
+ * from the thing the flag permits would make the permission circular.
+ */
+backend.reconcile.addEnvironment('BACKFILL_STATE_TABLE', tables['BackfillState']!.tableName)
+tables['BackfillState']!.grantReadData(backend.reconcile.resources.lambda)
+
+/**
+ * The backfill reaches almost everything, because its question is "every row".
+ *
+ * It walks the revisions and the artifacts to write the `ObjectBlob` rows that
+ * predate them, and the tags and the objects to rebuild a vocabulary whose
+ * counts were only ever maintained best-effort. `byTag` is granted because
+ * recounting a tag means asking which objects carry it, which is the one
+ * question here an index can answer.
+ */
+const backfillTables = {
+  OBJECT_TABLE: 'Object',
+  REVISION_TABLE: 'ObjectRevision',
+  ARTIFACT_TABLE: 'Artifact',
+  OBJECT_BLOB_TABLE: 'ObjectBlob',
+  OBJECT_TAG_TABLE: 'ObjectTag',
+  TAG_STAT_TABLE: 'TagStat',
+  TAG_PAIR_TABLE: 'TagPair',
+  BACKFILL_STATE_TABLE: 'BackfillState',
+} as const
+
+for (const [variable, model] of Object.entries(backfillTables)) {
+  const table = tables[model]!
+  backend.backfill.addEnvironment(variable, table.tableName)
+  table.grantReadWriteData(backend.backfill.resources.lambda)
+}
+grantIndexQuery(backend.backfill.resources.lambda, 'ObjectTag')
 bucket.grantReadWrite(backend.reconcile.resources.lambda)
 bucket.grantReadWrite(backend.artifacts.resources.lambda)
 
