@@ -5,7 +5,13 @@ import { DynamoDBDocumentClient, GetCommand, PutCommand, UpdateCommand } from '@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { EPHEMERAL_RETENTION_DAYS, WORKSPACE_ID } from '../../shared/constants'
-import { blobStatePk, parentNamePk, parentNameSk, workspaceObjectId } from '../../shared/keys'
+import {
+  blobStatePk,
+  parentNamePk,
+  parentNameSk,
+  pendingPk,
+  workspaceObjectId,
+} from '../../shared/keys'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { startFakeS3 } from '../../testing/s3'
 import type { FakeS3 } from '../../testing/s3'
@@ -201,9 +207,13 @@ describe.skipIf(!available)('committing an upload', () => {
     await makeFile(objectId)
     const artifactId = await initiate(objectId, Buffer.from('hello'))
 
+    // A sentence, not a cancelled transaction. Every other write here converts
+    // one, and a screen deciding whether to go back for a fresher revision has
+    // nothing to decide on otherwise — it would send the whole file again and
+    // fail on the same stale id.
     await expect(
       call('completeUpload', { artifactId, objectId, expectedRevisionId: 'somebody-elses' }),
-    ).rejects.toThrow()
+    ).rejects.toThrow(/conflict/)
 
     // The copy already happened — this is exactly the case the reservation
     // exists for. The bytes are in `committed/`, where the lifecycle rule cannot
@@ -473,6 +483,8 @@ describe.skipIf(!available)('a file that appears when its bytes do', () => {
   /** A file node made the way an upload makes one: real, and not yet shown. */
   const makeUnlisted = async (objectId: string, parentObjectId: string): Promise<string> => {
     const revisionId = `${objectId}-initial`
+    // No kind-listing keys and no title key either, and a deadline it is being
+    // waited on by — which is what `createNode(unlisted)` writes.
     await db.send(
       new PutCommand({
         TableName: tableName('Object', suffix),
@@ -484,6 +496,8 @@ describe.skipIf(!available)('a file that appears when its bytes do', () => {
           currentRevisionId: revisionId,
           createdAt: 'now',
           updatedAt: 'now',
+          pendingUntil: '2999-01-01T00:00:00.000Z',
+          pendingPk: pendingPk(WORKSPACE_ID),
         },
       }),
     )
@@ -543,8 +557,22 @@ describe.skipIf(!available)('a file that appears when its bytes do', () => {
 
     await call('completeUpload', { artifactId, objectId, expectedRevisionId: revisionId })
 
-    // The commit is what shows it. Nothing between the two depended on whoever
-    // was uploading still being there.
+    // The commit is what shows it — in every listing it was kept out of, not
+    // only the tree. Nothing between the two depended on whoever was uploading
+    // still being there.
+    const { Item: object } = await db.send(
+      new GetCommand({
+        TableName: tableName('Object', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+        ConsistentRead: true,
+      }),
+    )
+    expect(object?.kindUpdatedPk).toBeTruthy()
+    expect(object?.kindTitlePk).toBeTruthy()
+    // And it is no longer being waited for, so the sweep will not bury it.
+    expect(object?.pendingUntil).toBeUndefined()
+    expect(object?.pendingPk).toBeUndefined()
+
     const facet = await facetOf(objectId)
     expect(facet?.parentNamePk).toBeTruthy()
     expect(String(facet?.parentNameSk)).toContain(objectId)
