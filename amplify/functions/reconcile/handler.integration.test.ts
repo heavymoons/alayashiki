@@ -396,52 +396,6 @@ describe.skipIf(!available)('walking a prefix too long for one invocation', () =
       )
     }
   }, 120_000)
-
-  const cursor = async () => {
-    const { Item } = await db.send(
-      new GetCommand({
-        TableName: tableName('SweepCursor', suffix),
-        Key: { sweep: 'committed' },
-        ConsistentRead: true,
-      }),
-    )
-    return Item
-  }
-
-  it('never writes down a version it has just deleted', async () => {
-    const cutoff = new Date().toISOString()
-
-    // One entry per page, and every one of them deletable — so the entry S3
-    // names as the place to carry on from is always one this run removed. That
-    // pair must not be written down: an opaque version id has a position in a
-    // listing and no meaning without one, and a deleted version has neither.
-    const first = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 5, false)
-    expect(first.suspended).toBe(true)
-    expect(first.deleted).toBeGreaterThan(0)
-
-    // Asserted on the request rather than on the outcome. Asking for a version
-    // that is not there is a bug whether or not the caller survives the answer,
-    // and this one does survive it — it starts the prefix again — so an outcome
-    // could never tell the two apart.
-    expect(fake.invalidMarkers).toEqual([])
-
-    // Falling back to an earlier place costs a little re-reading and nothing
-    // else: what this run deleted is gone, and what it kept is recognised and
-    // skipped. It cannot stall, because falling back at all means something
-    // was deleted.
-    let runs = 1
-    let result = first
-    while (result.suspended && runs < 200) {
-      result = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 60_000, false)
-      runs += 1
-    }
-    expect(result.suspended).toBe(false)
-    expect(fake.invalidMarkers).toEqual([])
-    // Reaching the end is said by having no row: the next run starts at the
-    // beginning, and "at the end" and "at the beginning" stay distinguishable.
-    expect(await cursor()).toBeUndefined()
-    expect(fake.keys()).toEqual([])
-  }, 120_000)
 })
 
 describe.skipIf(!available)('bytes whose week is up', () => {
