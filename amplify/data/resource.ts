@@ -153,12 +153,35 @@ const schema = a
         kindUpdatedPk: a.string(),
         kindUpdatedSk: a.string(),
         kindTitlePk: a.string(),
+        /**
+         * A file made for an upload that has not arrived, and when it stops
+         * being worth waiting for.
+         *
+         * The node has to exist before an upload can be reserved against it,
+         * and whoever started that upload may never come back — a tab closes, a
+         * laptop sleeps, a hundred megabytes takes minutes. Until it arrives
+         * the node carries none of the keys that put it in a listing, so
+         * nothing can be seen that cannot be opened; past this moment it is
+         * collected. It is the same shape as an `ObjectBlob` reservation, one
+         * level up: that one holds a place for bytes, this one for the record
+         * that would name them.
+         */
+        pendingUntil: a.string(),
+        /** `byPending`'s partition. Written with `pendingUntil` and removed when it is. */
+        pendingPk: a.string(),
       })
       .identifier(['workspaceId', 'objectId'])
       .secondaryIndexes((index) => [
         index('wsUpdatedPk').sortKeys(['wsUpdatedSk']).name('byWorkspaceUpdated').queryField(null),
         index('kindUpdatedPk').sortKeys(['kindUpdatedSk']).name('byKindUpdated').queryField(null),
         index('kindTitlePk').sortKeys(['normalizedTitle']).name('byKindTitle').queryField(null),
+        /*
+         * Uploads that were begun and never finished, in the order they gave
+         * up. Sparse, like every other work list here: a node that has been
+         * published carries neither key, so it is not skipped by the sweep —
+         * it is not in front of it.
+         */
+        index('pendingPk').sortKeys(['pendingUntil']).name('byPending').queryField(null),
       ])
       .disableOperations(['queries', 'mutations', 'subscriptions'])
       .authorization((allow) => [allow.authenticated()]),
@@ -216,6 +239,28 @@ const schema = a
       .identifier(['workspaceObjectId', 'revisionId'])
       .secondaryIndexes((index) => [
         index('actorPk').sortKeys(['actorSk']).name('byActor').queryField(null),
+        /*
+         * A history, in the order a history is read.
+         *
+         * The table sorts revisions by their id, which is a random UUID, and a
+         * `Limit` is applied before anything is sorted — so asking for fifty
+         * and ordering them afterwards returns fifty arbitrary revisions, and
+         * past fifty the current one may not be among them. Nothing could page
+         * past that either, since the position it would carry is a position in
+         * id order.
+         *
+         * The sort key is `createdAt` alone, against the usual rule that a
+         * time-ordered key ends in the item id. That rule exists because two
+         * *different objects* can be written in the same millisecond, and this
+         * partition holds one object: every revision after the first is written
+         * by a transaction that compares and swaps `Object.currentRevisionId`,
+         * so two of them cannot commit without a round trip between. It also
+         * means every revision ever written is already in this index, because
+         * `createdAt` has always been required — an index needing a new
+         * attribute would have shown an empty history for everything older
+         * than itself.
+         */
+        index('workspaceObjectId').sortKeys(['createdAt']).name('byObjectTime').queryField(null),
       ])
       .disableOperations(['queries', 'mutations', 'subscriptions'])
       .authorization((allow) => [allow.authenticated()]),
@@ -752,12 +797,22 @@ const schema = a
       requiredHeaders: a.string().required(),
     }),
 
-    /** A committed upload, and the revision that now names it. */
+    /**
+     * A committed upload, and the revision that now names it.
+     *
+     * Enough of that revision to show it without asking again. The listings it
+     * belongs in are secondary indexes, which are not readable the instant a
+     * write returns — so a caller that rendered by re-reading them would
+     * sometimes not find what it had just been told succeeded.
+     */
     UploadResult: a.customType({
       objectId: a.string().required(),
       revisionId: a.string().required(),
       updatedAt: a.string().required(),
       artifactId: a.string().required(),
+      artifactSize: a.integer(),
+      /** When these bytes stop being readable, or absent if they do not. */
+      artifactExpiresAt: a.string(),
     }),
 
     /** A short-lived link to exactly the bytes a revision names. */
@@ -820,10 +875,22 @@ const schema = a
       createdByAgent: a.string(),
       contentBytes: a.integer(),
       artifactId: a.string(),
+      /** What the uploaded body of this revision weighs. Absent where there is none. */
+      artifactSize: a.integer(),
+      /**
+       * When this revision's bytes stop being readable, or absent if they do not.
+       *
+       * Carried in the listing because a history is read as a list: without it
+       * a screen showing twenty versions would have to ask about each one to
+       * find out which are still there, and asking is a signed URL apiece.
+       */
+      artifactExpiresAt: a.string(),
     }),
 
     RevisionList: a.customType({
       items: a.ref('RevisionEntry').array().required(),
+      /** Where the next page of older revisions starts. Absent at the end of the history. */
+      cursor: a.string(),
     }),
 
     /** One of the two guides, capped to what a session can afford to carry. */
@@ -1353,6 +1420,17 @@ const schema = a
         title: a.string().required(),
         content: a.string(),
         tags: a.string().array(),
+        /**
+         * Make it, but keep it out of its parent's listing until something
+         * publishes it.
+         *
+         * For a file whose bytes are still on their way. The node has to exist
+         * before an upload can be reserved against it, and a node that is
+         * listed before its bytes arrive is a file that can be seen and cannot
+         * be opened — which is what stays behind when the browser doing the
+         * uploading is closed. `completeUpload` publishes it.
+         */
+        unlisted: a.boolean(),
         actorId: a.string(),
         agent: a.string(),
       })
@@ -1538,7 +1616,12 @@ const schema = a
 
     listRevisions: a
       .query()
-      .arguments({ objectId: a.string().required(), limit: a.integer(), actorId: a.string() })
+      .arguments({
+        objectId: a.string().required(),
+        limit: a.integer(),
+        cursor: a.string(),
+        actorId: a.string(),
+      })
       .returns(a.ref('RevisionList'))
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),

@@ -7,7 +7,6 @@ import {
   PutCommand,
   QueryCommand,
   TransactWriteCommand,
-  UpdateCommand,
 } from '@aws-sdk/lib-dynamodb'
 import type { TransactWriteCommandInput } from '@aws-sdk/lib-dynamodb'
 
@@ -23,6 +22,7 @@ import {
   GUIDE_CHARACTER_CAP,
   MAX_ANCESTOR_HOPS,
   MAX_INLINE_FILE_BYTES,
+  RESERVATION_MS,
   ROOT_OBJECT_ID,
   TEMP_DIRECTORY_OBJECT_ID,
   WORKSPACE_GUIDE_OBJECT_ID,
@@ -33,6 +33,7 @@ import type { ObjectKind, TaskStatus } from '../../shared/constants'
 import { storesInline, utf8ByteLength } from '../../shared/content'
 import { artifactKey, asRetention, epochSeconds, retentionExpiry } from '../../shared/retention'
 import { blobLive, blobReservation, reserveBlob } from '../shared/blobs'
+import { bumpTagPairs, updateTagStats } from '../shared/tagstats'
 import { isConflict } from '../shared/conflict'
 import { ensureWorkspaceRef } from '../shared/workspace'
 import { newId, snippetOf } from '../../shared/ids'
@@ -46,6 +47,7 @@ import {
   normalizeName,
   parentNamePk,
   parentNameSk,
+  pendingPk,
   statusDuePk,
   statusDueSk,
   tagPk,
@@ -77,10 +79,8 @@ import {
 import { diffTags, mergeMachineTags } from '../../shared/tags'
 import {
   RECENT_WEEKS,
-  WEEKS_KEPT,
   isoWeek,
   namespaceOf,
-  topicPairs,
   weekAttribute,
 } from '../../shared/vocabulary'
 
@@ -235,131 +235,6 @@ const loadRevision = async (objectId: string, revisionId: string) => {
  * A failure here is logged and swallowed: a write that succeeded must not be
  * reported as failed because a counter could not be nudged.
  */
-/**
- * How many objects currently carry both of these subjects.
- *
- * Counted as a difference, not an occurrence. The alternative — a tally of
- * times two topics were seen together — reads well until something divides it
- * by a tag count, which is a number of objects: adding a third topic would
- * re-count a pair that already existed, removing one would leave it standing,
- * and redundancy would find tags that "never appear alone" because the
- * numerator had been counting something else.
- *
- * So a pair rises when a write forms it and falls when a write breaks it, and
- * every path that changes tags goes through here — including deletion, which
- * breaks every pair an object held.
- */
-const bumpTagPairs = async (
-  beforeTags: readonly string[],
-  afterTags: readonly string[],
-  now: string,
-): Promise<void> => {
-  const before = new Set(topicPairs(beforeTags))
-  const after = new Set(topicPairs(afterTags))
-  const added = [...after].filter((pair) => !before.has(pair))
-  const removed = [...before].filter((pair) => !after.has(pair))
-  if (added.length === 0 && removed.length === 0) return
-
-  const bump = (pair: string, delta: number) =>
-    client.send(
-      new UpdateCommand({
-        TableName: table('TAG_PAIR_TABLE'),
-        Key: { workspaceId: WORKSPACE_ID, pair },
-        UpdateExpression: 'ADD #count :delta SET lastSeenAt = :now, #typename = :type',
-        ExpressionAttributeNames: { '#count': 'count', '#typename': '__typename' },
-        ExpressionAttributeValues: { ':delta': delta, ':now': now, ':type': 'TagPair' },
-      }),
-    )
-
-  const results = await Promise.allSettled([
-    ...added.map((pair) => bump(pair, 1)),
-    ...removed.map((pair) => bump(pair, -1)),
-  ])
-  const rejected = results.filter((r) => r.status === 'rejected')
-  if (rejected.length > 0) {
-    console.error(
-      JSON.stringify({
-        event: 'tagpairs.partial',
-        failed: rejected.length,
-        reasons: rejected.slice(0, 3).map((r) => {
-          const error = (r as PromiseRejectedResult).reason
-          return error instanceof Error ? `${error.name}: ${error.message}` : String(error)
-        }),
-      }),
-    )
-  }
-}
-
-const updateTagStats = async (
-  added: readonly string[],
-  removed: readonly string[],
-  now: string,
-): Promise<void> => {
-  const at = new Date(now)
-  const thisWeek = weekAttribute(isoWeek(at))
-  // The bucket that falls out of the window as this one enters it. REMOVE on an
-  // absent attribute is a no-op, so pruning needs no read.
-  const expired = weekAttribute(
-    isoWeek(new Date(at.getTime() - WEEKS_KEPT * 7 * 86_400_000)),
-  )
-
-  const bump = async (tag: string, delta: number) => {
-    await client.send(
-      new UpdateCommand({
-        TableName: table('TAG_STAT_TABLE'),
-        Key: { workspaceId: WORKSPACE_ID, tag },
-        // Weekly counts are flat attributes rather than a map: `ADD` creates one
-        // that does not exist yet, while a nested path would need the map
-        // initialised in a separate write first.
-        UpdateExpression:
-          'ADD #count :delta, #week :delta SET lastUsedAt = :now, #namespace = :ns,' +
-          ' tagNamespacePk = :nsPk, tagNamespaceSk = :nsSk, #typename = :type' +
-          (expired === thisWeek ? '' : ' REMOVE #expired'),
-        // `__typename` cannot appear in an expression directly: an identifier
-        // there has to start with a letter, so it needs a name alias like the
-        // reserved words beside it.
-        ExpressionAttributeNames: {
-          '#count': 'count',
-          '#namespace': 'namespace',
-          '#typename': '__typename',
-          '#week': thisWeek,
-          ...(expired === thisWeek ? {} : { '#expired': expired }),
-        },
-        ExpressionAttributeValues: {
-          ':delta': delta,
-          ':now': now,
-          ':ns': namespaceOf(tag),
-          ':nsPk': `WS#${WORKSPACE_ID}#NS#${namespaceOf(tag)}`,
-          ':nsSk': `${now}#${tag}`,
-          ':type': 'TagStat',
-        },
-      }),
-    )
-  }
-
-  const results = await Promise.allSettled([
-    ...added.map((tag) => bump(tag, 1)),
-    ...removed.map((tag) => bump(tag, -1)),
-  ])
-  const rejected = results.filter((r) => r.status === 'rejected')
-  if (rejected.length > 0) {
-    // The reason matters more than the count: these failures are swallowed, so
-    // the log is the only place the cause survives.
-    console.error(
-      JSON.stringify({
-        event: 'tagstats.partial',
-        failed: rejected.length,
-        added: added.length,
-        removed: removed.length,
-        reasons: rejected.slice(0, 3).map((r) => {
-          const error = (r as PromiseRejectedResult).reason
-          return error instanceof Error ? `${error.name}: ${error.message}` : String(error)
-        }),
-      }),
-    )
-  }
-}
-
 /** Tag rows the transaction writes: new ones, dead ones, and survivors whose sort key moves. */
 const tagActions = (
   objectId: string,
@@ -407,6 +282,8 @@ const revisionItem = (args: {
   actorId: string
   agent?: string | null
   createdAt: string
+  /** Written, but not yet somebody's recent work: a file whose bytes are still coming. */
+  unattributed?: boolean
 }) => ({
   Put: {
     TableName: table('REVISION_TABLE'),
@@ -424,8 +301,14 @@ const revisionItem = (args: {
       createdByActorId: args.actorId,
       createdByAgent: args.agent ?? undefined,
       createdAt: args.createdAt,
-      actorPk: actorPk(WORKSPACE_ID, args.actorId),
-      actorSk: actorSk(args.createdAt, args.revisionId),
+      // `byActor` is sparse, so withholding the keys keeps this revision out of
+      // it entirely rather than leaving a reader to exclude it.
+      ...(args.unattributed
+        ? {}
+        : {
+            actorPk: actorPk(WORKSPACE_ID, args.actorId),
+            actorSk: actorSk(args.createdAt, args.revisionId),
+          }),
       __typename: 'ObjectRevision',
     },
     ConditionExpression: 'attribute_not_exists(revisionId)',
@@ -620,8 +503,8 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
   ]
 
   await client.send(new TransactWriteCommand({ TransactItems: items }))
-  await updateTagStats(tags, [], now)
-  await bumpTagPairs([], tags, now)
+  await updateTagStats(client, tags, [], now)
+  await bumpTagPairs(client, [], tags, now)
   console.log(JSON.stringify({ event: 'object.created', objectId, kind, actorId: member.memberId }))
   return { objectId, revisionId, updatedAt: now }
 }
@@ -705,8 +588,8 @@ const writeRevision = async (args: {
 
   await client.send(new TransactWriteCommand({ TransactItems: items }))
   const changed = diffTags(args.beforeTags, args.afterTags)
-  await updateTagStats(changed.added, changed.removed, now)
-  await bumpTagPairs(args.beforeTags, args.afterTags, now)
+  await updateTagStats(client, changed.added, changed.removed, now)
+  await bumpTagPairs(client, args.beforeTags, args.afterTags, now)
   return { objectId, revisionId, updatedAt: now }
 }
 
@@ -853,8 +736,8 @@ const deleteObject = async (event: ResolverEvent<DeleteArgs>) => {
     throw error
   }
 
-  await updateTagStats([], before, now)
-  await bumpTagPairs(before, [], now)
+  await updateTagStats(client, [], before, now)
+  await bumpTagPairs(client, before, [], now)
   console.log(JSON.stringify({ event: 'object.deleted', objectId, actorId: member.memberId }))
   return { objectId, revisionId, updatedAt: now }
 }
@@ -1379,7 +1262,7 @@ const capture = async (event: ResolverEvent<CaptureArgs>) => {
 
   // Once, for the whole batch, and after the transaction: statistics are not
   // worth failing a write over.
-  await updateTagStats(mergeMachineTags(projectTag ? [projectTag] : [], member.memberId), [], now)
+  await updateTagStats(client, mergeMachineTags(projectTag ? [projectTag] : [], member.memberId), [], now)
   console.log(
     JSON.stringify({
       event: 'objects.captured',
@@ -2077,7 +1960,12 @@ const saveGuide = async (event: ResolverEvent<GuideArgs>) => {
   throw new Error('the guide is being written to faster than this can retry')
 }
 
-type HistoryArgs = { objectId: string; limit?: number | null; actorId?: string | null }
+type HistoryArgs = {
+  objectId: string
+  limit?: number | null
+  cursor?: string | null
+  actorId?: string | null
+}
 
 /**
  * An object's revisions, newest first.
@@ -2091,12 +1979,29 @@ const listRevisions = async (event: ResolverEvent<HistoryArgs>) => {
   const { objectId } = event.arguments
   const limit = Math.min(event.arguments.limit ?? 50, DRIVE_PAGE_SIZE)
 
-  const { Items } = await client.send(
+  const ref = await workspaceRef()
+  const opened = openCursor(ref, event.arguments.cursor)
+  const startKey = opened.kind === 'ours' ? (opened.k as Record<string, unknown>) : undefined
+
+  /*
+   * Driven on `byObjectTime`, newest first, because a `Limit` is applied before
+   * anything is sorted.
+   *
+   * The table sorts on `revisionId`, which is a random UUID, so asking the
+   * table for fifty and ordering them afterwards returns fifty arbitrary
+   * revisions — and past fifty, the current one may not be among them. A
+   * history that omits the version somebody just wrote is worse than no
+   * history, and there was no way to page to what it had dropped either.
+   */
+  const { Items, LastEvaluatedKey } = await client.send(
     new QueryCommand({
       TableName: table('REVISION_TABLE'),
+      IndexName: 'byObjectTime',
       KeyConditionExpression: 'workspaceObjectId = :k',
       ExpressionAttributeValues: { ':k': workspaceObjectId(WORKSPACE_ID, objectId) },
+      ScanIndexForward: false,
       Limit: limit,
+      ExclusiveStartKey: startKey,
     }),
   )
 
@@ -2110,8 +2015,12 @@ const listRevisions = async (event: ResolverEvent<HistoryArgs>) => {
         createdByAgent: item.createdByAgent ? String(item.createdByAgent) : undefined,
         contentBytes: Number(item.contentBytes ?? 0),
         artifactId: item.artifactId ? String(item.artifactId) : undefined,
-      }))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+        artifactSize: item.artifactSize !== undefined ? Number(item.artifactSize) : undefined,
+        // Absent means the bytes do not expire, which is a different thing from
+        // an expiry that has passed. A reader has to be able to tell them apart.
+        artifactExpiresAt: item.artifactExpiresAt ? String(item.artifactExpiresAt) : undefined,
+      })),
+    cursor: LastEvaluatedKey ? sealCursor(ref, LastEvaluatedKey) : undefined,
   }
 }
 
@@ -2288,7 +2197,10 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
     },
     myRecent: mineIds
       .map((objectId) => mineObjects.find((object) => String(object.objectId) === objectId))
-      .filter((object): object is Record<string, unknown> => Boolean(object) && !object?.deletedAt)
+      .filter(
+        (object): object is Record<string, unknown> =>
+          Boolean(object) && !object?.deletedAt && !object?.pendingUntil,
+      )
       .map(summarise),
     recentElsewhere: (elsewhere ?? [])
       .filter((object) => !object.deletedAt && String(object.lastEditedByActorId) !== member.memberId)
@@ -2352,7 +2264,11 @@ const findContext = async (event: ResolverEvent<ContextArgs>) => {
   const hydrated = await batchGetObjects(objectIds)
 
   const items = hydrated
-    .filter((object) => !object.deletedAt)
+    // Tombstones, and files whose bytes never arrived. `byTag` reaches both: a
+    // pending file has no listing key anywhere else, but its tag rows are
+    // written with it, and an agent asking what a tag knows about should not be
+    // handed a record it cannot open.
+    .filter((object) => !object.deletedAt && !object.pendingUntil)
     .filter((object) => ((object.tags ?? []) as string[]).some((tag) => wanted.has(tag)))
     .map((object) => ({
       objectId: String(object.objectId),
@@ -2779,6 +2695,7 @@ type CreateNodeArgs = {
   title: string
   content?: string | null
   tags?: string[] | null
+  unlisted?: boolean | null
   actorId?: string | null
   agent?: string | null
 }
@@ -2880,6 +2797,15 @@ const treeVersionCas = (current: number) => ({
   },
 })
 
+/**
+ * How long a file made for an upload is waited for.
+ *
+ * The same window a reservation gets, because it is the same wait seen from one
+ * level up — the upload it is waiting for holds an `ObjectBlob` reservation for
+ * exactly that long, and past it `completeUpload` cannot commit anyway.
+ */
+const pendingDeadline = (): string => new Date(Date.now() + RESERVATION_MS).toISOString()
+
 /** The parent must exist, be undeleted, and be a directory. Checked on the Object. */
 const parentCheck = (parentObjectId: string) => ({
   ConditionCheck: {
@@ -2930,6 +2856,8 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
   const { kind, parentObjectId, title } = event.arguments
   assertTreeKind(kind)
   const content = event.arguments.content ?? ''
+  // Only a file can be waiting for bytes; a directory has nothing to wait for.
+  const unlisted = Boolean(event.arguments.unlisted) && kind === 'file'
 
   const workspace = await loadWorkspace()
   const objectId = newId()
@@ -2948,6 +2876,13 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
       actorId: member.memberId,
       agent: agentOf(event),
       createdAt: now,
+      // `orient` finds what somebody worked on through `byActor` on revisions,
+      // so a pending file kept out of every object index would still arrive
+      // there by way of its first revision. The revision stays — history
+      // records that this was begun — it is simply not yet somebody's recent
+      // work. The revision `completeUpload` writes carries the keys, which is
+      // the moment there is something to show.
+      unattributed: unlisted,
     }),
     {
       Put: {
@@ -2965,11 +2900,33 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
           tags,
           createdAt: now,
           updatedAt: now,
-          wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
-          wsUpdatedSk: wsUpdatedSk(now, objectId),
-          kindUpdatedPk: kindUpdatedPk(WORKSPACE_ID, kind),
-          kindUpdatedSk: kindUpdatedSk(now, objectId),
-          kindTitlePk: kindTitlePk(WORKSPACE_ID, kind),
+          /*
+           * Every key that puts this in front of somebody is withheld until the
+           * bytes arrive — the change feed, the kind listing, the title index,
+           * and on the facet below the directory listing. Hiding it from one of
+           * them and not the others left an empty file in `list_changes` and in
+           * `orient` for about a day, which is how long a reader had to wonder
+           * about a file they could not open.
+           *
+           * The feed keys go too, and nothing puts them back. A creation the
+           * feed never carried needs no deletion to balance it: the promise
+           * that a reader who saw something appear will see it go is kept by
+           * their never having seen it. What is announced is what committed.
+           *
+           * `pendingUntil` is when it stops being worth waiting for. Nothing
+           * about this depends on whoever started the upload coming back:
+           * `completeUpload` publishes it, and a sweep collects it if that
+           * never happens.
+           */
+          ...(unlisted
+            ? { pendingUntil: pendingDeadline(), pendingPk: pendingPk(WORKSPACE_ID) }
+            : {
+                wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
+                wsUpdatedSk: wsUpdatedSk(now, objectId),
+                kindUpdatedPk: kindUpdatedPk(WORKSPACE_ID, kind),
+                kindUpdatedSk: kindUpdatedSk(now, objectId),
+                kindTitlePk: kindTitlePk(WORKSPACE_ID, kind),
+              }),
           __typename: 'Object',
         },
         ConditionExpression: 'attribute_not_exists(objectId)',
@@ -2986,15 +2943,31 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
           // Directories count their children; files carry no such attribute, and
           // requiring one would make every file deletion fail.
           ...(kind === 'directory' ? { childCount: 0 } : {}),
-          parentNamePk: parentNamePk(WORKSPACE_ID, parentObjectId),
-          parentNameSk: parentNameSk(normalizedName, objectId),
+          /*
+           * The keys of the directory listing, and the whole of what "shown"
+           * means. Withheld when the caller says this node is not ready to be
+           * seen — a file whose bytes are still on their way — because a node
+           * that has to exist before an upload can be reserved against it would
+           * otherwise be a file that can be seen and cannot be opened. This is
+           * the same sparse-index trick `deleteNode` uses to take a tombstone
+           * out of a listing, run the other way round.
+           */
+          ...(unlisted
+            ? {}
+            : {
+                parentNamePk: parentNamePk(WORKSPACE_ID, parentObjectId),
+                parentNameSk: parentNameSk(normalizedName, objectId),
+              }),
           __typename: 'FileFacet',
         },
         ConditionExpression: 'attribute_not_exists(objectId)',
       },
     },
     parentCheck(parentObjectId),
-    childCountDelta(parentObjectId, 1),
+    // The counter counts what is shown, which is what it guards: a directory
+    // has to be empty before it can be deleted, and a node nobody can see is
+    // not something a person is being stopped from tidying away.
+    ...(unlisted ? [] : [childCountDelta(parentObjectId, 1)]),
     treeVersionCas(Number(workspace.treeVersion ?? 0)),
     ...bodyLiveActions(objectId, body, now),
     ...tagActions(objectId, now, [], tags),
@@ -3011,9 +2984,18 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
     throw error
   }
 
-  await updateTagStats(tags, [], now)
-  await bumpTagPairs([], tags, now)
-  console.log(JSON.stringify({ event: 'node.created', objectId, kind, parentObjectId, actorId: member.memberId }))
+  await updateTagStats(client, tags, [], now)
+  await bumpTagPairs(client, [], tags, now)
+  console.log(
+    JSON.stringify({
+      event: 'node.created',
+      objectId,
+      kind,
+      parentObjectId,
+      unlisted,
+      actorId: member.memberId,
+    }),
+  )
   return { objectId, revisionId, updatedAt: now }
 }
 
@@ -3220,7 +3202,12 @@ const deleteNode = async (event: ResolverEvent<DeleteNodeArgs>) => {
           : {}),
       },
     },
-    childCountDelta(parentObjectId, -1),
+    // Only what was counted is discounted. A node created for an upload that
+    // never arrived was never in its parent's listing and never in the count,
+    // and taking one off for it would make the counter say a directory holds
+    // fewer children than it does — which is the number that decides whether it
+    // may be deleted.
+    ...(facet.parentNamePk ? [childCountDelta(parentObjectId, -1)] : []),
     treeVersionCas(Number(workspace.treeVersion ?? 0)),
     ...tagActions(objectId, now, before, []),
   ]
@@ -3238,8 +3225,8 @@ const deleteNode = async (event: ResolverEvent<DeleteNodeArgs>) => {
     throw error
   }
 
-  await updateTagStats([], before, now)
-  await bumpTagPairs(before, [], now)
+  await updateTagStats(client, [], before, now)
+  await bumpTagPairs(client, before, [], now)
   console.log(JSON.stringify({ event: 'node.deleted', objectId, kind: current.kind, actorId: member.memberId }))
   return { objectId, revisionId: deleteRevisionId, updatedAt: now }
 }

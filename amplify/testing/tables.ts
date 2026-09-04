@@ -39,13 +39,17 @@ export const DEFINITIONS: Definition[] = [
       { name: 'byWorkspaceUpdated', pk: 'wsUpdatedPk', sk: 'wsUpdatedSk' },
       { name: 'byKindUpdated', pk: 'kindUpdatedPk', sk: 'kindUpdatedSk' },
       { name: 'byKindTitle', pk: 'kindTitlePk', sk: 'normalizedTitle' },
+      { name: 'byPending', pk: 'pendingPk', sk: 'pendingUntil' },
     ],
   },
   {
     model: 'ObjectRevision',
     pk: 'workspaceObjectId',
     sk: 'revisionId',
-    indexes: [{ name: 'byActor', pk: 'actorPk', sk: 'actorSk' }],
+    indexes: [
+      { name: 'byActor', pk: 'actorPk', sk: 'actorSk' },
+      { name: 'byObjectTime', pk: 'workspaceObjectId', sk: 'createdAt' },
+    ],
   },
   {
     model: 'TaskFacet',

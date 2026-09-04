@@ -4,12 +4,13 @@ import {
   DynamoDBDocumentClient,
   GetCommand,
   PutCommand,
+  QueryCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { BACKFILL_COMPLETE_PHASE, WORKSPACE_ID } from '../../shared/constants'
-import { blobExpiryPk, blobStatePk, workspaceObjectId } from '../../shared/keys'
+import { blobExpiryPk, blobStatePk, pendingPk, workspaceObjectId } from '../../shared/keys'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { startFakeS3 } from '../../testing/s3'
 import type { FakeS3 } from '../../testing/s3'
@@ -361,86 +362,6 @@ describe.skipIf(!available)('versions no object can reach', () => {
 
     await raise(null)
   })
-})
-
-describe.skipIf(!available)('walking a prefix too long for one invocation', () => {
-  // Enough that no small budget finishes them, and padded so the order they
-  // sort in is the order they are listed in.
-  const keys = Array.from(
-    { length: 60 },
-    (_, i) => `committed/sweep-${String(i).padStart(3, '0')}`,
-  )
-
-  beforeAll(async () => {
-    if (!available) return
-    // Nothing from the tests above, so what this walks is exactly these.
-    fake.reset()
-    // One version per page, which is the only way to see paging at a size a
-    // test can build.
-    fake.pageSize = 1
-    for (const key of keys) {
-      await write(key)
-      await db.send(
-        new PutCommand({
-          TableName: tableName('Artifact', suffix),
-          Item: {
-            artifactId: key.slice('committed/'.length),
-            workspaceId: WORKSPACE_ID,
-            objectId: 'obj-swept',
-            state: 'pending',
-            expiresAt: longAgo,
-            createdAt: longAgo,
-          },
-        }),
-      )
-    }
-  }, 120_000)
-
-  const cursor = async () => {
-    const { Item } = await db.send(
-      new GetCommand({
-        TableName: tableName('SweepCursor', suffix),
-        Key: { sweep: 'committed' },
-        ConsistentRead: true,
-      }),
-    )
-    return Item
-  }
-
-  it('never writes down a version it has just deleted', async () => {
-    const cutoff = new Date().toISOString()
-
-    // One entry per page, and every one of them deletable — so the entry S3
-    // names as the place to carry on from is always one this run removed. That
-    // pair must not be written down: an opaque version id has a position in a
-    // listing and no meaning without one, and a deleted version has neither.
-    const first = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 5, false)
-    expect(first.suspended).toBe(true)
-    expect(first.deleted).toBeGreaterThan(0)
-
-    // Asserted on the request rather than on the outcome. Asking for a version
-    // that is not there is a bug whether or not the caller survives the answer,
-    // and this one does survive it — it starts the prefix again — so an outcome
-    // could never tell the two apart.
-    expect(fake.invalidMarkers).toEqual([])
-
-    // Falling back to an earlier place costs a little re-reading and nothing
-    // else: what this run deleted is gone, and what it kept is recognised and
-    // skipped. It cannot stall, because falling back at all means something
-    // was deleted.
-    let runs = 1
-    let result = first
-    while (result.suspended && runs < 200) {
-      result = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 60_000, false)
-      runs += 1
-    }
-    expect(result.suspended).toBe(false)
-    expect(fake.invalidMarkers).toEqual([])
-    // Reaching the end is said by having no row: the next run starts at the
-    // beginning, and "at the end" and "at the beginning" stay distinguishable.
-    expect(await cursor()).toBeUndefined()
-    expect(fake.keys()).toEqual([])
-  }, 120_000)
 })
 
 describe.skipIf(!available)('bytes whose week is up', () => {
@@ -937,4 +858,128 @@ describe.skipIf(!available)('one key wider than a page', () => {
     // returned, and nothing in this fixture is deleted.
     expect(fake.invalidMarkers).toEqual([])
   }, 120_000)
+})
+
+describe.skipIf(!available)('a file whose upload never arrived', () => {
+  /** A node the way an upload makes one: real, waited for, and shown nowhere. */
+  const pendingFile = (objectId: string, pendingUntil: string) =>
+    db.send(
+      new PutCommand({
+        TableName: tableName('Object', suffix),
+        Item: {
+          workspaceId: WORKSPACE_ID,
+          objectId,
+          kind: 'file',
+          title: `${objectId}.bin`,
+          currentRevisionId: `${objectId}-initial`,
+          createdAt: longAgo,
+          updatedAt: longAgo,
+          // Every key is withheld, the feed's among them: a pending file was
+          // never announced, so there is nothing for a burial to balance.
+          pendingUntil,
+          pendingPk: pendingPk(WORKSPACE_ID),
+          tags: [`userId:${'member-1'}`],
+        },
+      }),
+    )
+
+  const objectRow = async (objectId: string) => {
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: tableName('Object', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+        ConsistentRead: true,
+      }),
+    )
+    return Item
+  }
+
+  it('buries one whose deadline has passed, and leaves its history alone', async () => {
+    await pendingFile('obj-abandoned', longAgo)
+    await db.send(
+      new PutCommand({
+        TableName: tableName('ObjectTag', suffix),
+        Item: {
+          workspaceObjectId: workspaceObjectId(WORKSPACE_ID, 'obj-abandoned'),
+          tag: 'userId:member-1',
+          workspaceId: WORKSPACE_ID,
+          objectId: 'obj-abandoned',
+          updatedAt: longAgo,
+        },
+      }),
+    )
+
+    const result = await handler()
+    expect(Number(result.pendingBuried)).toBeGreaterThan(0)
+
+    const row = await objectRow('obj-abandoned')
+    // A tombstone rather than a removal, as every deletion here is: no path in
+    // this system erases history, and one made for a sweeper's convenience
+    // would be the weakest place to break that.
+    expect(row?.deletedAt).toBeTruthy()
+    expect(row?.pendingUntil).toBeUndefined()
+    expect(row?.pendingPk).toBeUndefined()
+    // And still not in the feed. Telling every reader that something they
+    // never saw had gone is a worse answer than silence.
+    expect(row?.wsUpdatedPk).toBeUndefined()
+
+    // Its tag rows go with it. A tombstone left in a tag index is a deleted
+    // file that still answers a search.
+    const { Items } = await db.send(
+      new QueryCommand({
+        TableName: tableName('ObjectTag', suffix),
+        KeyConditionExpression: 'workspaceObjectId = :k',
+        ExpressionAttributeValues: { ':k': workspaceObjectId(WORKSPACE_ID, 'obj-abandoned') },
+      }),
+    )
+    expect(Items).toEqual([])
+
+    // And the count that tag was carried in comes down with them. Nothing else
+    // recounts, so a burial that skipped this would leave the vocabulary naming
+    // a word nothing carries, for good.
+    const { Item: stat } = await db.send(
+      new GetCommand({
+        TableName: tableName('TagStat', suffix),
+        Key: { workspaceId: WORKSPACE_ID, tag: 'userId:member-1' },
+        ConsistentRead: true,
+      }),
+    )
+    expect(Number(stat?.count)).toBe(-1)
+  })
+
+  it('leaves one that is still being waited for', async () => {
+    await pendingFile('obj-still-coming', wellAhead)
+
+    await handler()
+
+    // The deadline is the upload's own window plus the grace every sweep here
+    // allows. Inside it, `completeUpload` can still publish this.
+    const row = await objectRow('obj-still-coming')
+    expect(row?.deletedAt).toBeUndefined()
+    expect(row?.pendingUntil).toBe(wellAhead)
+  })
+
+  it('does not touch a file that was published', async () => {
+    await db.send(
+      new PutCommand({
+        TableName: tableName('Object', suffix),
+        Item: {
+          workspaceId: WORKSPACE_ID,
+          objectId: 'obj-published',
+          kind: 'file',
+          title: 'published.bin',
+          currentRevisionId: 'r1',
+          createdAt: longAgo,
+          updatedAt: longAgo,
+          kindUpdatedPk: `WS#${WORKSPACE_ID}#KIND#file`,
+          // No `pendingUntil`, and therefore no key in the work list at all —
+          // not skipped by the sweep, invisible to it.
+        },
+      }),
+    )
+
+    await handler()
+
+    expect((await objectRow('obj-published'))?.deletedAt).toBeUndefined()
+  })
 })

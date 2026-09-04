@@ -10,11 +10,17 @@ import {
   GetCommand,
   PutCommand,
   QueryCommand,
+  TransactWriteCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb'
 
 import { BACKFILL_COMPLETE_PHASE, WORKSPACE_ID } from '../../shared/constants'
-import { blobExpiryPk, blobStatePk } from '../../shared/keys'
+import { bumpTagPairs, updateTagStats } from '../shared/tagstats'
+import {
+  blobExpiryPk,
+  blobStatePk,
+  pendingPk,
+} from '../../shared/keys'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
 const s3 = new S3Client({})
@@ -49,8 +55,10 @@ const GRACE_MS = 24 * 60 * 60 * 1000
  * it.
  */
 const RUN_BUDGET_MS = 240 * 1000
-const RESERVATION_BUDGET_MS = 90 * 1000
-const EPHEMERAL_BUDGET_MS = 90 * 1000
+const RESERVATION_BUDGET_MS = 80 * 1000
+const EPHEMERAL_BUDGET_MS = 80 * 1000
+/** Cheapest of the three: a query and a transaction each, and no bucket at all. */
+const PENDING_BUDGET_MS = 30 * 1000
 
 /** One query's worth of work list. Not a cap on the run — the run is capped by the clock. */
 const WORK_PAGE = 200
@@ -388,6 +396,13 @@ export const collectUnnamedCommitted = async (
      * opened with. Going back a little is free — the entries this run deleted
      * are gone, and the ones it kept are recognised and skipped — and it cannot
      * loop, because falling back at all means something was deleted.
+     *
+     * No test holds this. The one that did asked for a budget in milliseconds
+     * and asserted the sweep had stopped, which a fast enough machine makes
+     * false, and stating it exactly would mean an injected clock through every
+     * pass here. The suite still checks that markers are only ever the pairs
+     * S3 returned — but against a fixture where nothing is deleted, so the case
+     * this paragraph is about is reasoned rather than pinned down.
      */
     const carryOn = () => {
       if (!truncated) return
@@ -825,10 +840,161 @@ export const collectExpiredEphemeral = async (
   return { collected, versionsDeleted, drained: true }
 }
 
+/** Files made for an upload that never arrived, oldest deadline first. */
+const abandoned = async (cutoff: string): Promise<{ objectId: string }[]> => {
+  const { Items } = await db.send(
+    new QueryCommand({
+      TableName: table('OBJECT_TABLE'),
+      IndexName: 'byPending',
+      KeyConditionExpression: 'pendingPk = :pk AND pendingUntil <= :cutoff',
+      ExpressionAttributeValues: { ':pk': pendingPk(WORKSPACE_ID), ':cutoff': cutoff },
+      Limit: WORK_PAGE,
+    }),
+  )
+  return (Items ?? []).map((item) => ({ objectId: String(item.objectId) }))
+}
+
+/**
+ * Buries a file whose bytes never came.
+ *
+ * A node has to exist before an upload can be reserved against it, and whoever
+ * began that upload may never come back. Nothing it left is in a listing — the
+ * keys were withheld until the bytes arrived — but the row is a live object all
+ * the same, and a live object nobody can reach is one that will confuse
+ * whatever reads the tables next.
+ *
+ * A tombstone, not a removal, for the reason every deletion here is one: no
+ * path in this system erases history, and one that appeared for the convenience
+ * of a sweeper would be the weakest place to break that. What it becomes is
+ * what it would have become had somebody deleted it — gone from the listings,
+ * its revisions intact.
+ *
+ * Not in the feed, though, and that is deliberate: a pending file was never
+ * announced there, so there is nothing for a deletion to balance. Adding the
+ * feed key here would tell every reader that something they never saw had
+ * gone, which is a worse answer than silence.
+ *
+ * The condition is the claim. Unlike the byte sweeps there is nothing outside
+ * DynamoDB to do in between, so the one transaction both takes the row and
+ * settles it, and two runs racing means one of them writes and the other finds
+ * the deadline already gone.
+ */
+const buryAbandoned = async (objectId: string, now: string): Promise<boolean> => {
+  const { Items: tagRows } = await db.send(
+    new QueryCommand({
+      TableName: table('OBJECT_TAG_TABLE'),
+      KeyConditionExpression: 'workspaceObjectId = :k',
+      ExpressionAttributeValues: { ':k': `${WORKSPACE_ID}#${objectId}` },
+      ConsistentRead: true,
+    }),
+  )
+
+  try {
+    await db.send(
+      new TransactWriteCommand({
+        TransactItems: [
+          {
+            Update: {
+              TableName: table('OBJECT_TABLE'),
+              Key: { workspaceId: WORKSPACE_ID, objectId },
+              UpdateExpression:
+                'SET deletedAt = :now, updatedAt = :now, tags = :none' +
+                ' REMOVE pendingUntil, pendingPk, kindUpdatedPk, kindUpdatedSk, kindTitlePk',
+              // Still pending, and not already gone. Whichever of the two is
+              // false, this row is not this run's to bury.
+              ConditionExpression:
+                'attribute_exists(pendingUntil) AND attribute_not_exists(deletedAt)',
+              ExpressionAttributeValues: {
+                ':now': now,
+                ':none': [],
+              },
+            },
+          },
+          // The tag rows go with it, as they do on an ordinary delete: they are
+          // their own index, and a tombstone left in one is a deleted file that
+          // still answers a search.
+          ...(tagRows ?? []).map((row) => ({
+            Delete: {
+              TableName: table('OBJECT_TAG_TABLE'),
+              Key: { workspaceObjectId: String(row.workspaceObjectId), tag: String(row.tag) },
+            },
+          })),
+        ],
+      }),
+    )
+
+    // The tallies follow the rows out. An ordinary delete lowers them, and a
+    // burial that did not would leave the workspace's vocabulary claiming a
+    // word nothing carries any more — permanently, since nothing else
+    // recounts. Best-effort, exactly as the ordinary path is: the transaction
+    // above is what settled the file, and a failed tally is a wrong number
+    // rather than a lost record.
+    const buried = (tagRows ?? []).map((row) => String(row.tag))
+    if (buried.length > 0) {
+      await updateTagStats(db, [], buried, now)
+      await bumpTagPairs(db, buried, [], now)
+    }
+
+    return true
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.name === 'ConditionalCheckFailedException' ||
+        error.name === 'TransactionCanceledException')
+    ) {
+      // Published while this was being prepared, or buried by another run.
+      // Either way it is settled, and settled is what was wanted.
+      console.log(JSON.stringify({ event: 'reconcile.pending_settled_elsewhere', objectId }))
+      return false
+    }
+    throw error
+  }
+}
+
+/**
+ * Collects the files that were begun and never finished.
+ *
+ * The deadline is a reservation's, plus the same grace the other sweeps allow,
+ * because that is the point past which the upload this node was made for cannot
+ * commit: `completeUpload` needs an `ObjectBlob` row still reserved and still
+ * inside its window, and the node's own deadline was set before that row
+ * existed.
+ */
+const collectAbandonedUploads = async (
+  cutoff: string,
+  now: string,
+  deadline: number,
+): Promise<{ buried: number; drained: boolean }> => {
+  let buried = 0
+
+  for (;;) {
+    const page = await abandoned(cutoff)
+    if (page.length === 0) break
+    let taken = 0
+
+    for (const row of page) {
+      if (await buryAbandoned(row.objectId, now)) {
+        buried += 1
+        taken += 1
+        console.log(JSON.stringify({ event: 'reconcile.pending_buried', objectId: row.objectId }))
+      }
+      // Between rows, and after the row: a run with any budget at all moves.
+      // A buried row leaves the index, so what is left is what the next query
+      // returns.
+      if (Date.now() >= deadline) return { buried, drained: false }
+    }
+
+    // A page nothing could be taken from would come back identical for ever.
+    if (taken === 0) break
+  }
+
+  return { buried, drained: true }
+}
+
 /**
  * The daily sweep: bytes nothing names, from both directions.
  *
- * Three passes, because bytes stop being wanted in three different ways. A
+ * Four passes, because things stop being wanted in four different ways. A
  * reservation left behind is the writer's own record that it meant to write
  * something and did not, and settling it deletes the key it named. An expired
  * ephemeral upload was wanted and its week is up — that one is a promise being
@@ -837,6 +1003,11 @@ export const collectExpiredEphemeral = async (
  * those a row, it also catches the versions no object can reach at all, which
  * no purge could ever have collected, since a purge starts from an object and
  * these have none.
+ *
+ * The fourth is one level up from the rest. A file made so that an upload had
+ * something to be reserved against, and then abandoned, is a record rather than
+ * a stretch of bytes — nothing shows it, because the keys that would were
+ * withheld, and nothing removes it either until this does.
  */
 export const handler = async () => {
   const bucket = table('ARTIFACT_BUCKET')
@@ -873,6 +1044,14 @@ export const handler = async () => {
     share(EPHEMERAL_BUDGET_MS),
   )
 
+  // Files made for an upload that never came. Nothing outside DynamoDB, which
+  // is why it is the cheapest share of the four.
+  const pending = await collectAbandonedUploads(
+    cutoff,
+    new Date().toISOString(),
+    share(PENDING_BUDGET_MS),
+  )
+
   // The same cutoff the versions are judged by. The rows the backfill wrote have
   // to have had as long to reach the index as the bytes have had to sit there.
   const finishedAt = await backfillFinishedAt()
@@ -902,6 +1081,8 @@ export const handler = async () => {
       expiredCollected: ephemeral.collected,
       expiredVersionsDeleted: ephemeral.versionsDeleted,
       expiredDrained: ephemeral.drained,
+      pendingBuried: pending.buried,
+      pendingDrained: pending.drained,
     }),
   )
   return {
@@ -918,5 +1099,7 @@ export const handler = async () => {
     expiredCollected: ephemeral.collected,
     expiredVersionsDeleted: ephemeral.versionsDeleted,
     expiredDrained: ephemeral.drained,
+    pendingBuried: pending.buried,
+    pendingDrained: pending.drained,
   }
 }

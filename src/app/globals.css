@@ -276,6 +276,9 @@ button.link {
 .rows li {
   display: flex;
   align-items: center;
+  /* A file's row carries a name, a date and three buttons. Unwrapped, the last
+     of them leaves the screen on a phone — and it is the one that deletes. */
+  flex-wrap: wrap;
   gap: 0.75rem;
   border-top: 1px solid var(--line);
   padding-top: 0.5rem;
@@ -489,4 +492,29 @@ section h2 {
     gap: 0.5rem;
     padding: 0.5rem 0.75rem;
   }
+}
+
+/* A preview is a courtesy, not the point of the screen: it is bounded so that a
+   photograph from a phone does not push the history it belongs to off-screen. */
+.preview {
+  max-width: 100%;
+  max-height: 20rem;
+  width: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  align-self: flex-start;
+}
+
+/* A version whose bytes have gone. Still history, and still readable as such —
+   which is why it is dimmed rather than removed. */
+.hint.gone {
+  font-style: italic;
+}
+
+/* Pressed states are how a choice of two is shown, here as on the account
+   screen. Without this the two look alike and neither looks chosen. */
+button[aria-pressed='true'] {
+  background: var(--ink);
+  color: var(--paper);
+  border-color: var(--ink);
 }
