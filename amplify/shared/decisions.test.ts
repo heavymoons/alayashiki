@@ -227,7 +227,7 @@ describe('what find_context is being asked for', () => {
     const { contextKinds } = await import('./decisions')
     // Held back for hooks installed before tasks were answerable, which omit
     // `kinds` and would print tasks as findings. See
-    // NOTES_ONLY_FOR_HOOK_VERSION for when it ends.
+    // NOTES_ONLY_BELOW_HOOK_VERSION for when it ends.
     expect(contextKinds(undefined, undefined, false)).toEqual(['note'])
   })
 

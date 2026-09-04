@@ -240,7 +240,7 @@ export const taskAvailability = (args: {
  * should get findings and tasks together, because asking it to opt in to tasks
  * is asking it to know they exist, and that is exactly why they went unused.
  * `mixedByDefault` is what says whether that has been reached — see
- * `NOTES_ONLY_FOR_HOOK_VERSION` for what is being waited on and how it ends.
+ * `NOTES_ONLY_BELOW_HOOK_VERSION` for what is being waited on and how it ends.
  * The argument is passed in rather than read here so that both sides of it stay
  * testable without moving a constant.
  *
