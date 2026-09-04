@@ -82,33 +82,52 @@ const tooLargeToSend = (id: unknown, bytes: number) => ({
   },
 })
 
-export type Assembly =
-  | { ok: true; responses: unknown[] }
-  | { ok: false; reason: string }
-
 /**
- * Whether the ids in a batch are small enough that answering it can be bounded.
+ * Whether an id is small enough that answering the request can be bounded.
  *
- * This exists because of what a refusal is. A refusal copies the id of the
+ * This limit exists because of what a refusal is. A refusal copies the id of the
  * request it answers — it has to, or the caller cannot tell which question it
  * belongs to — and the id is whatever the caller wrote. So "a refusal is a few
- * hundred bytes" was an assumption about the caller, and a batch of requests
- * with enormous ids turns the mechanism that keeps the payload deliverable into
- * the thing that makes it undeliverable.
+ * hundred bytes" was an assumption about the caller, and requests with enormous
+ * ids turn the mechanism that keeps the payload deliverable into the thing that
+ * makes it undeliverable.
  *
- * Of the ways to close that, this is the one that makes the bound a fact rather
- * than an estimate, and it is the only one that holds for a reason of its own: a
- * JSON-RPC id is a correlation handle, not a place to put data. Reserving room
- * for every possible refusal instead would still leave a batch whose ids alone
- * cannot fit, with nothing to answer it with. Truncating the id would break the
- * one thing the id is for.
- *
- * A batch with an oversized id is refused whole, before any tool runs, the same
- * way an oversized batch already is. An id nobody can answer with is a malformed
- * request, and running the work first would be paying for it twice.
+ * Of the ways to close that, a limit is the one that makes the bound a fact
+ * rather than an estimate, and it is the only one that holds for a reason of its
+ * own: a JSON-RPC id is a correlation handle, not a place to put data. Reserving
+ * room for every possible refusal instead would still leave a batch whose ids
+ * alone cannot fit, with nothing to answer it with.
  */
 const oversizedId = (id: unknown): boolean =>
   id !== undefined && Buffer.byteLength(JSON.stringify(id) ?? '', 'utf8') > MAX_REQUEST_ID_BYTES
+
+/**
+ * The answer to a request whose id cannot be used.
+ *
+ * `id: null` is what JSON-RPC says to answer with when the id cannot be
+ * determined, and it is the honest thing here: this answer does not claim to
+ * belong to a particular question, because saying which one would mean copying
+ * back the very thing that was refused.
+ *
+ * This is not the same as truncating the id, which would be worse than useless —
+ * a shortened id looks like a correlation handle and is not one, so a caller
+ * would match this answer to the wrong question. Declining to name it says
+ * plainly that this one cannot be paired up.
+ *
+ * It costs the same however large the id was, which is what keeps the payload
+ * bounded without the whole batch having to be thrown away for it.
+ */
+const invalidRequestId = () => ({
+  jsonrpc: '2.0',
+  id: null,
+  error: {
+    code: -32600,
+    message:
+      `a request id may be at most ${MAX_REQUEST_ID_BYTES} bytes; it identifies an answer ` +
+      'rather than carrying anything, and every answer has to repeat it. This answer names no ' +
+      'id, because naming it would mean sending back what was refused',
+  },
+})
 
 /**
  * Answers a batch, and keeps the result something the endpoint can actually return.
@@ -129,34 +148,50 @@ const oversizedId = (id: unknown): boolean =>
  *
  * What order still decides is *which* answer degrades, and that is inherent:
  * a payload with a ceiling cannot hold everything, and something has to be first.
+ *
+ * A malformed request is answered rather than allowed to condemn the batch. One
+ * bad id used to refuse the whole thing, which stopped requests beside it from
+ * running at all and turned a batch's answer into a single object where a caller
+ * is reading an array — leaving it unable to pair up even the answers it did
+ * get. Every element stands or falls on its own here.
  */
 export const answerWithinBody = async <Request extends { id?: unknown }>(
   requests: readonly Request[],
   answer: (request: Request, budgetRemaining: number) => Promise<unknown | null>,
-): Promise<Assembly> => {
-  const oversized = requests.find((request) => oversizedId(request.id))
-  if (oversized) {
-    return {
-      ok: false,
-      reason:
-        `a request id may be at most ${MAX_REQUEST_ID_BYTES} bytes; it identifies an answer ` +
-        'rather than carrying anything, and every answer has to repeat it',
-    }
-  }
-
+): Promise<unknown[]> => {
   const responses: unknown[] = []
   let spent = EMPTY_PAYLOAD_BYTES
 
+  /**
+   * What one more answer costs, including the comma that joins it to the last.
+   * Asked before the answer is added, since the comma depends on there already
+   * being one.
+   */
+  const cost = (response: unknown) => payloadCost(response) + (responses.length === 0 ? 0 : 1)
+
+  /** Adds an answer that is not subject to the ceiling, and charges for it. */
+  const send = (response: unknown) => {
+    spent += cost(response)
+    responses.push(response)
+  }
+
   for (const request of requests) {
+    if (oversizedId(request.id)) {
+      // Answered without being dispatched. There is nothing to answer *with*
+      // once the id is unusable, and doing the work first would be paying for
+      // something nobody can be handed. The requests beside it are unaffected:
+      // one malformed element is not a reason to abandon the rest.
+      send(invalidRequestId())
+      continue
+    }
+
     // Never negative: a tool reading this is asking "how much room is there",
     // and the answer to that is none, not a debt.
     const response = await answer(request, Math.max(0, VIEW_RESPONSE_BUDGET_BYTES - spent))
     // A notification takes no answer, so it costs the payload nothing.
     if (response === null) continue
 
-    // The comma this answer needs, if it is not the first in the array.
-    const separator = responses.length === 0 ? 0 : 1
-    const bytes = payloadCost(response) + separator
+    const bytes = cost(response)
     if (spent + bytes <= MAX_RESPONSE_PAYLOAD_BYTES) {
       responses.push(response)
       spent += bytes
@@ -165,15 +200,13 @@ export const answerWithinBody = async <Request extends { id?: unknown }>(
 
     // The refusal is added without being checked against the ceiling itself, or
     // there would be nothing left to say. What makes that safe is the id limit
-    // above: a refusal is now a bounded thing, a whole batch of them fits in the
-    // margin between this ceiling and what the platform will carry, and a test
-    // holds that arithmetic to the real payload.
-    const refusal = tooLargeToSend(request.id, bytes)
-    responses.push(refusal)
-    spent += payloadCost(refusal) + separator
+    // above: both this and the invalid-id answer are bounded things, a whole
+    // batch of them fits in the margin between this ceiling and what the
+    // platform will carry, and a test holds that arithmetic to the real payload.
+    send(tooLargeToSend(request.id, bytes))
   }
 
-  return { ok: true, responses }
+  return responses
 }
 
 /**

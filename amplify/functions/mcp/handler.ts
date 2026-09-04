@@ -438,23 +438,21 @@ export const handler = async (event: FunctionUrlEvent) => {
     if (payload.length > MAX_BATCH) {
       return bufferedJson(200, failure(null, -32600, `a batch may hold at most ${MAX_BATCH} requests`))
     }
-    const assembly = await answerWithinBody(payload, (item, budgetRemaining) =>
+    // An array of answers, whatever went wrong inside it. A caller reading a
+    // batch is reading an array, and a malformed element is answered in place
+    // rather than replacing the whole reply with something it cannot pair up.
+    const responses = await answerWithinBody(payload, (item, budgetRemaining) =>
       dispatch(item, caller, requestId, budgetRemaining),
     )
-    if (!assembly.ok) return bufferedJson(200, failure(null, -32600, assembly.reason))
-    return assembly.responses.length === 0
-      ? { statusCode: 202, body: '' }
-      : bufferedJson(200, assembly.responses)
+    return responses.length === 0 ? { statusCode: 202, body: '' } : bufferedJson(200, responses)
   }
 
   // The same accounting for one request as for twenty. A single answer can be
   // over the ceiling on its own, and the batch path is not where that stops
   // being true.
-  const assembly = await answerWithinBody([payload], (item, budgetRemaining) =>
+  const [response] = await answerWithinBody([payload], (item, budgetRemaining) =>
     dispatch(item, caller, requestId, budgetRemaining),
   )
-  if (!assembly.ok) return bufferedJson(200, failure(null, -32600, assembly.reason))
-  const [response] = assembly.responses
   // A notification gets an acknowledgement with no body, per JSON-RPC.
   return response === undefined ? { statusCode: 202, body: '' } : bufferedJson(200, response)
 }

@@ -62,14 +62,7 @@ const isError = (response: unknown) => Boolean((response as { error?: unknown })
 
 const ids = (count: number) => Array.from({ length: count }, (_, at) => ({ id: at + 1 }))
 
-const assembled = async <R extends { id?: unknown }>(
-  requests: readonly R[],
-  answer: (request: R, budgetRemaining: number) => Promise<unknown | null>,
-) => {
-  const assembly = await answerWithinBody(requests, answer)
-  if (!assembly.ok) throw new Error(`refused: ${assembly.reason}`)
-  return assembly.responses
-}
+const assembled = answerWithinBody
 
 describe('what an answer costs where it is actually weighed', () => {
   it('grows faster than the body does on characters that escape', () => {
@@ -259,32 +252,77 @@ describe('assembling a batch that can actually be returned', () => {
 })
 
 describe('an id nobody could answer with', () => {
-  it('refuses the whole batch before running any of it', async () => {
-    // The reported case: fifteen pings carrying seventy thousand characters of
-    // id each. Every answer repeats the id it belongs to, and a refusal repeats
-    // it too, so this is the input that turns the mechanism that keeps a payload
-    // deliverable into what makes it undeliverable.
-    let ran = 0
-    const assembly = await answerWithinBody(
-      Array.from({ length: 15 }, () => ({ id: 'x'.repeat(70_000) })),
-      async () => {
-        ran += 1
-        return text(1, 10)
-      },
-    )
-    expect(assembly).toEqual({ ok: false, reason: expect.stringContaining('request id') })
-    expect(ran).toBe(0)
+  const huge = 'x'.repeat(70_000)
+
+  it('answers that one element and lets the rest of the batch run', async () => {
+    // The reported case, in the shape that matters: one unusable id beside an
+    // ordinary request. Refusing the whole batch stopped the ordinary one from
+    // running at all, and turned the reply into a single object where a caller
+    // is reading an array — so it could not pair up even the answers it got.
+    const dispatched: unknown[] = []
+    const answers = await assembled([{ id: huge }, { id: 2 }], async (request) => {
+      dispatched.push(request.id)
+      return text(request.id, 10)
+    })
+
+    // An array, one entry per request, in the order they were asked.
+    expect(Array.isArray(answers)).toBe(true)
+    expect(answers).toHaveLength(2)
+    // The valid request actually ran, and it is the only one that did.
+    expect(dispatched).toEqual([2])
+    expect(answers[1]).toEqual(text(2, 10))
+    // And the malformed one is answered in place, naming no id: saying which
+    // question it belongs to would mean sending back what was refused.
+    expect(answers[0]).toEqual({
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32600, message: expect.stringContaining('request id') },
+    })
   })
 
-  it('takes an id at the limit and refuses one byte past it', async () => {
+  it('still skips the notifications beside it', async () => {
+    const answers = await assembled(
+      [{ id: huge }, { id: 2 }, { id: 3 }],
+      async (request) => (request.id === 2 ? null : text(request.id, 10)),
+    )
+    expect(answers).toHaveLength(2)
+    expect(answers[1]).toEqual(text(3, 10))
+  })
+
+  it('takes an id at the limit and answers one byte past it as invalid', async () => {
     const atLimit = 'x'.repeat(MAX_REQUEST_ID_BYTES - 2) // the quotes count
-    expect((await answerWithinBody([{ id: atLimit }], async () => text(atLimit, 1))).ok).toBe(true)
-    expect((await answerWithinBody([{ id: `${atLimit}x` }], async () => null)).ok).toBe(false)
+    const ok = await assembled([{ id: atLimit }], async () => text(atLimit, 1))
+    expect(ok).toEqual([text(atLimit, 1)])
+
+    let ran = 0
+    const over = await assembled([{ id: `${atLimit}x` }], async () => {
+      ran += 1
+      return text(1, 1)
+    })
+    expect(over).toEqual([
+      { jsonrpc: '2.0', id: null, error: { code: -32600, message: expect.any(String) } },
+    ])
+    // Nothing was dispatched for it: there is nothing to answer *with* once the
+    // id is unusable, and doing the work first pays for what cannot be handed over.
+    expect(ran).toBe(0)
   })
 
   it('leaves numbers, UUIDs and a missing id alone', async () => {
     const requests = [{ id: 1 }, { id: '3f7c1e2a-0b44-4c8e-9a1d-6f2b5c8e7d90' }, {}]
-    expect((await answerWithinBody(requests, async () => null)).ok).toBe(true)
+    const answers = await assembled(requests, async (request) => text(request.id, 1))
+    expect(answers.every(isError)).toBe(false)
+    expect(answers).toHaveLength(3)
+  })
+
+  it('stays under the platform limit when every id is unusable', async () => {
+    // The bound survives because this answer costs the same whatever the id
+    // was — twenty of them are twenty fixed-length errors.
+    const answers = await assembled(
+      Array.from({ length: 20 }, () => ({ id: huge })),
+      async () => text(1, MAX_RESPONSE_PAYLOAD_BYTES),
+    )
+    expect(answers).toHaveLength(20)
+    expect(returned(answers)).toBeLessThanOrEqual(INVOKE_PAYLOAD_LIMIT_BYTES)
   })
 })
 
