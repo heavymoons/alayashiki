@@ -4,7 +4,7 @@ import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-import { WORKSPACE_ID } from '../../shared/constants'
+import { INLINE_CONTENT_LIMIT_BYTES, WORKSPACE_ID } from '../../shared/constants'
 import { tagSk, workspaceObjectId } from '../../shared/keys'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { startFakeS3 } from '../../testing/s3'
@@ -374,5 +374,130 @@ describe.skipIf(!available)('describing a file', () => {
         content: 'A description of a note.',
       }),
     ).rejects.toThrow(/only a file/)
+  })
+})
+
+/**
+ * What a rename and a move have to leave alone.
+ *
+ * Both write a revision, and both used to build it out of two things they had
+ * not read: `previous.content`, which is absent whenever the body is in the
+ * bucket, and no artifact snapshot at all. So renaming a file emptied a long
+ * description and made the file undownloadable, in one write, quietly.
+ *
+ * The two failures are separate and get separate cases, because one fix does
+ * not imply the other: repairing the body while still dropping the snapshot
+ * leaves a file with its text and no bytes, and the reverse leaves a file with
+ * its bytes and no text. Each case here fails on its own when its own line is
+ * taken out.
+ */
+describe.skipIf(!available)('renaming and moving a file that has something to lose', () => {
+  /** Past the inline limit, so the body is in the bucket and not in the item. */
+  const long = `A long description. ${'あ'.repeat(INLINE_CONTENT_LIMIT_BYTES)}`
+
+  /** Whatever a revision's body is, read from wherever that revision put it. */
+  const bodyOf = async (objectId: string, revisionId: string): Promise<string> => {
+    const revision = await revisionRow(objectId, revisionId)
+    if (!revision?.contentS3Key) return String(revision?.content ?? '')
+    const stored = fake.versions(String(revision.contentS3Key)).at(-1)
+    return stored ? stored.body.toString('utf8') : ''
+  }
+
+  /** A file with bytes, and a description too big to ride in the item. */
+  const describedFile = async (name: string) => {
+    const file = await drop(name)
+    const written = await call('describeFile', {
+      objectId: file.objectId,
+      artifactId: file.artifactId,
+      expectedRevisionId: file.revisionId,
+      content: long,
+    })
+    return { ...file, revisionId: String(written.revisionId) }
+  }
+
+  it('keeps a description that lives in the bucket when the file is renamed', async () => {
+    const file = await describedFile('long-description.png')
+    const before = await revisionRow(file.objectId, file.revisionId)
+    expect(before?.contentS3Key, 'the body should not be inline for this to test anything').toBeTruthy()
+
+    const renamed = await call('renameNode', {
+      objectId: file.objectId,
+      expectedRevisionId: file.revisionId,
+      title: 'renamed.png',
+    })
+
+    // The new revision gets its own key — `storeBody` names one after the
+    // revision, so nothing is ever overwritten and each revision keeps
+    // resolving to the bytes it was written with. What matters either way is
+    // that the words are still readable through it.
+    const after = await revisionRow(file.objectId, String(renamed.revisionId))
+    expect(after?.contentS3Key).toBeTruthy()
+    expect(after?.contentS3Key).not.toBe(before?.contentS3Key)
+    expect(await bodyOf(file.objectId, String(renamed.revisionId))).toBe(long)
+
+    expect((await objectRow(file.objectId))?.title).toBe('renamed.png')
+  })
+
+  it('keeps naming its bytes when the file is renamed', async () => {
+    const file = await describedFile('still-downloadable.png')
+
+    const renamed = await call('renameNode', {
+      objectId: file.objectId,
+      expectedRevisionId: file.revisionId,
+      title: 'renamed-again.png',
+    })
+
+    // A revision with no snapshot is a revision that names no bytes, which is
+    // what every reader takes it to mean — so without carrying it forward, a
+    // rename was enough to make the file impossible to download.
+    const link = await callArtifacts('getDownloadUrl', { objectId: file.objectId })
+    expect(link.artifactId).toBe(file.artifactId)
+    expect(link.revisionId).toBe(String(renamed.revisionId))
+
+    // And still describable, which asks the same question of the same field
+    // from the other side.
+    await call('describeFile', {
+      objectId: file.objectId,
+      artifactId: file.artifactId,
+      expectedRevisionId: String(renamed.revisionId),
+      content: 'Described after a rename.',
+    })
+    expect((await objectRow(file.objectId))?.snippet).toBe('Described after a rename.')
+  })
+
+  it('keeps a description that lives in the bucket when the file is moved', async () => {
+    const elsewhere = await call('createNode', {
+      kind: 'directory',
+      parentObjectId: 'root',
+      title: 'elsewhere',
+    })
+    const file = await describedFile('moved-with-its-text.png')
+
+    const moved = await call('moveNode', {
+      objectId: file.objectId,
+      expectedRevisionId: file.revisionId,
+      newParentObjectId: elsewhere.objectId,
+    })
+
+    expect(await bodyOf(file.objectId, String(moved.revisionId))).toBe(long)
+  })
+
+  it('keeps naming its bytes when the file is moved', async () => {
+    const elsewhere = await call('createNode', {
+      kind: 'directory',
+      parentObjectId: 'root',
+      title: 'elsewhere-again',
+    })
+    const file = await describedFile('moved-with-its-bytes.png')
+
+    const moved = await call('moveNode', {
+      objectId: file.objectId,
+      expectedRevisionId: file.revisionId,
+      newParentObjectId: elsewhere.objectId,
+    })
+
+    const link = await callArtifacts('getDownloadUrl', { objectId: file.objectId })
+    expect(link.artifactId).toBe(file.artifactId)
+    expect(link.revisionId).toBe(String(moved.revisionId))
   })
 })

@@ -3232,7 +3232,30 @@ const renameNode = async (event: ResolverEvent<RenameNodeArgs>) => {
       expectedRevisionId,
       kind: current.kind,
       title,
-      content: String(previous?.content ?? ''),
+      /*
+       * Read, not lifted off the item.
+       *
+       * A body over the inline limit is not in `content` at all — it is in the
+       * bucket, and the item holds a key. Copying the attribute therefore
+       * renamed a file and emptied it in the same write, silently, with the
+       * revision that held the text still there and no longer current.
+       * `deleteNode` has always read it properly; these two did not.
+       *
+       * `readBody` throws on a revision it cannot read rather than reading it as
+       * empty, which is the difference between a rename that fails and one that
+       * succeeds at losing the body.
+       */
+      content: await readBody(previous),
+      /*
+       * And what the old revision named, carried onto the new one.
+       *
+       * A revision with no snapshot says the file has no bytes — that is what
+       * `getDownloadUrl` and `describeFile` both take it to mean — so a rename
+       * left a file nobody could download and nobody could describe until
+       * something uploaded to it again. The bytes never moved; only the
+       * revision pointing at them stopped being current.
+       */
+      artifact: artifactSnapshotOf(previous),
       actorId: member.memberId,
       agent: agentOf(event),
       beforeTags: before,
@@ -3302,7 +3325,11 @@ const moveNode = async (event: ResolverEvent<MoveNodeArgs>) => {
       expectedRevisionId,
       kind: current.kind,
       title: current.title,
-      content: String(previous?.content ?? ''),
+      // Both for the same reasons as the rename above: a body in the bucket is
+      // not in `content`, and a revision without a snapshot names no bytes.
+      // Moving a file is no more a reason to empty it than renaming one is.
+      content: await readBody(previous),
+      artifact: artifactSnapshotOf(previous),
       actorId: member.memberId,
       agent: agentOf(event),
       beforeTags: before,
