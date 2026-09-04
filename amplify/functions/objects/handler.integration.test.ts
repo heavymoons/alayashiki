@@ -224,20 +224,29 @@ describe.skipIf(!available)('a file whose bytes are still coming', () => {
       kind: 'file',
       parentObjectId: dir.objectId,
       title: 'tagged.bin',
-      // A `type:` tag as well, because that is what `find_context` asks for.
-      // Without one this file would be filtered out for the ordinary reason
-      // and the test would pass whatever the pending rule did.
+      // A `type:` tag as well, so this file is refused for being a file rather
+      // than for looking like nothing in particular.
       tags: ['repo:pending-probe', 'type:research'],
       unlisted: true,
     })
+    // A note under the same anchor, so an empty answer cannot be an anchor
+    // nothing was written against.
+    const note = await call('createObject', {
+      kind: 'note',
+      title: 'what is known here',
+      content: 'x',
+      tags: ['repo:pending-probe', 'type:research'],
+    })
 
     // The tag rows are written with the node, so `byTag` is the one index a
-    // pending file is still in. What it must not do is come back as something
-    // the workspace knows.
+    // pending file is still in. `find_context` answers about notes and tasks,
+    // so what stops this one is its kind — and when #23 puts files into the
+    // answer, the pending rule becomes the thing that stops it, and this is
+    // where that has to be checked again.
     const found = (await call('findContext', { anchors: ['repo:pending-probe'] })) as {
-      items?: { objectId: string }[]
+      items?: { objectId: string; kind: string }[]
     }
-    expect((found.items ?? []).map((item) => item.objectId)).toEqual([])
+    expect((found.items ?? []).map((item) => item.objectId)).toEqual([note.objectId])
   })
 })
 

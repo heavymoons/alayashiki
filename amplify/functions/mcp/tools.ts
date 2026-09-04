@@ -1,7 +1,14 @@
 import { namespaceOf, similarTags, suggestTags } from '../../shared/vocabulary'
 import { STATUSES, TYPES } from '../../shared/vocabulary'
 import type { KnownTag } from '../../shared/vocabulary'
-import { FINDING_HOLDS, MAX_VIEWABLE_IMAGE_BYTES, TASK_STATUSES } from '../../shared/constants'
+import {
+  CONTEXT_DEFAULT_INCLUDES_TASKS,
+  CONTEXT_KINDS,
+  FINDING_HOLDS,
+  MAX_CONTEXT_ANCHORS,
+  MAX_VIEWABLE_IMAGE_BYTES,
+  TASK_STATUSES,
+} from '../../shared/constants'
 import { carryableBytes, inspectImage } from '../../shared/images'
 import { callAppSync } from './appsync'
 import { IMAGE_DATA_FIELD, IMAGE_TYPE_FIELD } from './content'
@@ -148,9 +155,15 @@ const deleteNode = `mutation DeleteNode($objectId: String!, $expectedRevisionId:
     actorId: $actorId, agent: $agent) { objectId revisionId updatedAt }
 }`
 
-const findContext = `query Context($anchors: [String]!, $types: [String], $limit: Int, $actorId: String) {
-  findContext(anchors: $anchors, types: $types, limit: $limit, actorId: $actorId) {
-    items { objectId kind title snippet tags updatedAt status lastEditedByActorId }
+const findContext = `query Context($anchors: [String]!, $types: [String], $kinds: [String],
+  $limit: Int, $cursor: String, $actorId: String) {
+  findContext(anchors: $anchors, types: $types, kinds: $kinds, limit: $limit,
+    cursor: $cursor, actorId: $actorId) {
+    items {
+      objectId kind title snippet tags updatedAt status dueAt holders availability
+      lastEditedByActorId
+    }
+    cursor
   }
 }`
 
@@ -874,26 +887,47 @@ export const tools: Tool[] = [
   {
     name: 'find_context',
     description:
-      'What this workspace already knows about something, before you plan work on it again. ' +
-      'Pass anchors — repo:, url: or project: tags, the ones suggest_tags returns — and it comes ' +
-      'back with the research, plans, decisions and reviews recorded against them, newest first, ' +
-      'each marked current or superseded. Call it when you pick up a non-trivial task, before ' +
-      'investigating or planning: the work may already have been done. Titles and snippets only; ' +
-      'use get_object for the ones that matter.',
+      'What this workspace already knows about something, and what is still owed on it, before ' +
+      'you plan work on it again. Pass anchors — repo:, url: or project: tags, the ones ' +
+      'suggest_tags returns — and kinds: ["note","task"], and it comes back with the research, ' +
+      'plans, decisions and reviews recorded against them, each marked current or superseded, and ' +
+      'with the open tasks carrying the same anchors, newest first. Call it when you pick up a ' +
+      'non-trivial task, before investigating or planning: the work may already have been done, ' +
+      'or already be somebody\'s. ' +
+      'A task row says what you may do with it in availability — claim_task only what says ' +
+      'available; needsClarification is in the inbox and wants a person, notOffered was never ' +
+      'offered to agents, notNow is not actionable yet, heldByOther is somebody else\'s. Titles ' +
+      'and snippets only; use get_object for the ones that matter. If a cursor comes back there ' +
+      'is more behind it — pass it here again to read on.',
     inputSchema: {
       type: 'object',
       properties: {
         anchors: {
           type: 'array',
           items: { type: 'string' },
-          description: 'repo:, url: or project: tags identifying what the work is about.',
+          maxItems: MAX_CONTEXT_ANCHORS,
+          description: `repo:, url: or project: tags identifying what the work is about. At most ${MAX_CONTEXT_ANCHORS}.`,
         },
         types: {
           type: 'array',
           items: { type: 'string', enum: ['research', 'plan', 'decision', 'review'] },
-          description: 'Defaults to all four.',
+          description:
+            'Which findings. Defaults to all four, and applies to notes only — a task has no type.',
+        },
+        kinds: {
+          type: 'array',
+          items: { type: 'string', enum: [...CONTEXT_KINDS] },
+          // Said from the constant rather than written out, because a
+          // description that is one release behind the behaviour is worse than
+          // none: it is read as a fact about what will come back.
+          description: CONTEXT_DEFAULT_INCLUDES_TASKS
+            ? 'Defaults to both. Naming types without this asks for notes alone.'
+            : 'Pass ["note","task"] for both — for now, naming neither this nor types asks ' +
+              'for notes alone, while session hooks installed before tasks were answerable ' +
+              'are still in use.',
         },
         limit: { type: 'integer', description: 'Up to 100. Defaults to 20.' },
+        cursor: { type: 'string', description: 'The cursor from the previous page.' },
       },
       required: ['anchors'],
     },

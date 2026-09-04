@@ -997,21 +997,49 @@ const schema = a
       cursor: a.string(),
     }),
 
-    /** Something already known about an anchor: what it says, and whether it still holds. */
+    /**
+     * Something an anchor knows about: a finding, or a task still owed on the
+     * same subject.
+     *
+     * One shape for both, rather than two lists. What a caller wants is "what
+     * is the state of this thing", and splitting that by kind makes every
+     * reader merge it back — and makes a cursor per section, which is where the
+     * two-section version came apart.
+     */
     ContextItem: a.customType({
       objectId: a.string().required(),
+      /** `note` or `task`. The fields below that only tasks carry say which. */
       kind: a.string().required(),
       title: a.string().required(),
       snippet: a.string(),
       tags: a.string().array(),
       updatedAt: a.string().required(),
-      /** `current` unless something later replaced it. */
+      /**
+       * A note's `current` or `superseded`; a task's GTD state. One field,
+       * carrying whichever of the two means something for the kind.
+       */
       status: a.string().required(),
+      /** Tasks only, and only when dated. */
+      dueAt: a.string(),
+      /** Tasks only: who the task is addressed to. Empty means nobody holds it. */
+      holders: a.string().array(),
+      /**
+       * Tasks only: what a reader may do with it — `available`,
+       * `needsClarification`, `notOffered`, `notNow`, `heldBySelf`,
+       * `heldByOther`. Only `available` is an invitation to claim.
+       */
+      availability: a.string(),
       lastEditedByActorId: a.string(),
     }),
 
     ContextList: a.customType({
       items: a.ref('ContextItem').array().required(),
+      /**
+       * Where to carry on from. Present whenever the driving index has not been
+       * read to its end — including when this page matched nothing, which is
+       * how a filtered search gets past a stretch that did not match.
+       */
+      cursor: a.string(),
     }),
 
     /** A write, plus what it retired. */
@@ -1503,9 +1531,18 @@ const schema = a
     findContext: a
       .query()
       .arguments({
+        /** At most five. Each is a driving stream the merge needs a head from. */
         anchors: a.string().array().required(),
+        /** Which findings, and notes only: a task carries no `type:` tag. */
         types: a.string().array(),
+        /**
+         * `note`, `task`, or both — which is the default when neither this nor
+         * `types` is given. Naming `types` alone asks for notes, because that
+         * is what those callers were asking for before tasks were answerable.
+         */
+        kinds: a.string().array(),
         limit: a.integer(),
+        cursor: a.string(),
         actorId: a.string(),
       })
       .returns(a.ref('ContextList'))

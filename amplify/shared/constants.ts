@@ -257,6 +257,72 @@ export type BootstrapState = (typeof BOOTSTRAP_STATES)[number]
 /** The kinds of finding worth carrying into the next piece of work. */
 export const DURABLE_TYPES = ['research', 'plan', 'decision', 'review'] as const
 
+/**
+ * What `find_context` will answer about an anchor.
+ *
+ * Notes are the findings; tasks are what is still owed on the same subject, and
+ * an agent that reads one without the other is told what was decided and not
+ * what is left. Files are deliberately absent: how a file should appear in an
+ * answer is settled in #23, and a shape guessed at now would be the shape that
+ * stuck.
+ */
+export const CONTEXT_KINDS = ['note', 'task'] as const
+export type ContextKind = (typeof CONTEXT_KINDS)[number]
+
+/**
+ * The hook version the mixed default is still being held back for.
+ *
+ * `find_context` is meant to answer about notes and tasks together when a
+ * caller names neither — asking an agent to opt in to tasks is asking it to
+ * know they exist, which is why they went unused. That is where this ends up.
+ * It cannot start there, because of how the session hook is distributed:
+ * `pnpm hook:install` writes a *copy* into `~/.claude` and `~/.codex/hooks`, a
+ * `git pull` reaches neither, and the copies live on the machines of everybody
+ * who works here rather than on the one that deploys. A hook written before
+ * tasks were answerable omits `kinds`, would be handed tasks, and would print
+ * them under a heading saying what this workspace already knows — pushing the
+ * findings it exists to surface out of the ten lines it has.
+ *
+ * Nothing on the server can tell that hook from an agent that simply did not
+ * name `kinds`: it sends no client identity, no `initialize`, nothing. So the
+ * default is held back for everyone rather than for a caller nobody can pick
+ * out. Callers that name `kinds` — the current hook, the search screen, any
+ * agent following the tool description — are unaffected throughout.
+ *
+ * **When this ends.** When every machine that runs the hook has reinstalled it:
+ * `pnpm hook:install` prints the version it wrote beside the one it replaced,
+ * which is how that is established rather than assumed. Set this to `null` and
+ * delete the branch it guards.
+ *
+ * **How you find out it is overdue.** A test fails once the shipped
+ * `HOOK_VERSION` moves past this by more than one. Any further change to the
+ * hook means everybody has to reinstall anyway, and that is the moment a
+ * compatibility kept for the version before it has nobody left to protect.
+ */
+export const NOTES_ONLY_FOR_HOOK_VERSION: number | null = 1
+
+/** Whether naming neither `kinds` nor `types` asks about tasks as well as notes. */
+export const CONTEXT_DEFAULT_INCLUDES_TASKS = NOTES_ONLY_FOR_HOOK_VERSION === null
+
+/**
+ * How many anchors one `find_context` may merge.
+ *
+ * Each anchor is a driving stream, and the merge needs a head from every one of
+ * them before it can name the greatest — so the first page of the answer costs
+ * one query per anchor whatever the caller does with the rest. Five is where
+ * that stops being a rounding error against the page budget below it.
+ */
+export const MAX_CONTEXT_ANCHORS = 5
+
+/**
+ * How widely `record_finding` looks for what a new finding retires.
+ *
+ * Named here rather than left as a number at the call site because it is the
+ * reach of the retirement rule, not a page size: a candidate outside it is one
+ * that stays marked current beside its replacement.
+ */
+export const FINDING_CANDIDATE_LIMIT = 50
+
 export const ARTIFACT_STATES = ['pending', 'committed'] as const
 export type ArtifactState = (typeof ARTIFACT_STATES)[number]
 
