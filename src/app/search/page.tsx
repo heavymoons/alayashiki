@@ -62,6 +62,11 @@ export default function Search() {
         // Everything, rather than only the durable kinds: this screen is for
         // finding things, not for deciding what to trust.
         types: ['research', 'plan', 'decision', 'review'],
+        // Said rather than left to the default, which is notes and tasks
+        // together. Whether this screen should show tasks is a question about
+        // the screen — it has a task screen beside it — and not something to
+        // decide by changing what the default means.
+        kinds: ['note'],
         limit: 50,
       })
       if (errors?.length) {

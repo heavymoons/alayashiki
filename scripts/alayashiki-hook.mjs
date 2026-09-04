@@ -292,7 +292,17 @@ const start = async (workspace) => {
   const out = []
 
   if (anchor) {
-    const found = await call(workspace, 'find_context', { anchors: [anchor], limit: 10 })
+    // Notes only, said rather than left to the default, which is notes and
+    // tasks together. What this prints is headed "already knows about" and ends
+    // by telling the reader to open these before planning — which is advice
+    // about findings, not about a task somebody may be holding. How the start
+    // of a session should show what is owed is #24's change 2, and until it
+    // lands this asks for what it knows how to print.
+    const found = await call(workspace, 'find_context', {
+      anchors: [anchor],
+      kinds: ['note'],
+      limit: 10,
+    })
     if (!found.ok) {
       // Say it here rather than starting the session as though this workspace
       // had nothing. Knowing you are missing something is most of the value.

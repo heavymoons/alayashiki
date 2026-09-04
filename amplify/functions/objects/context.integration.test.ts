@@ -1,0 +1,579 @@
+import { DynamoDBDocumentClient, BatchWriteCommand, GetCommand } from '@aws-sdk/lib-dynamodb'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+
+import { MAX_CONTEXT_ANCHORS, MAX_DRIVE_PAGES, WORKSPACE_ID } from '../../shared/constants'
+import type { TaskStatus } from '../../shared/constants'
+import {
+  kindTitlePk,
+  kindUpdatedPk,
+  kindUpdatedSk,
+  normalizeName,
+  statusDuePk,
+  statusDueSk,
+  tagPk,
+  tagSk,
+  workspaceObjectId,
+  wsUpdatedPk,
+  wsUpdatedSk,
+} from '../../shared/keys'
+import { startDdbProxy } from '../../testing/ddb'
+import type { DdbProxy } from '../../testing/ddb'
+import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
+import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
+
+/**
+ * What an anchor answers with, against a real DynamoDB.
+ *
+ * Two things brought this into its own file. One is the proxy: how many pages
+ * of the driving index a request reads is the property that bounds it, and it
+ * cannot be seen in the answer. The other is the size of the fixtures — the
+ * rules worth pinning here are the ones that only bite past a hundred rows,
+ * and a suite that shares tables with them would be reading them by accident.
+ */
+const suffix = `ctx${Date.now()}`
+const available = await localAvailable()
+const client = localClient()
+const db = DynamoDBDocumentClient.from(client)
+const env = tableEnvironment(suffix)
+
+type Handler = (event: unknown) => Promise<Record<string, unknown>>
+let handler: Handler
+let findingCandidates: (args: {
+  anchors: readonly string[]
+  types: readonly string[]
+  limit: number
+}) => Promise<{ objectId: string; title: string }[]>
+let proxy: DdbProxy
+
+const member = 'member-1'
+const other = 'member-2'
+const identity = { sub: member }
+
+const call = (fieldName: string, args: Record<string, unknown>) =>
+  handler({ typeName: 'Query', fieldName, arguments: args, identity })
+
+type ContextResult = {
+  items: {
+    objectId: string
+    kind: string
+    title: string
+    status: string
+    dueAt?: string
+    holders?: string[]
+    availability?: string
+  }[]
+  cursor?: string
+}
+
+const find = (args: Record<string, unknown>) =>
+  call('findContext', args) as unknown as Promise<ContextResult>
+
+/**
+ * A row written the way the handlers write one, without going through them.
+ *
+ * The fixtures below need a hundred and forty objects in a known order, and a
+ * known order means choosing `updatedAt` rather than taking whatever clock the
+ * writes happened to land on — two objects created in the same millisecond sort
+ * by a random id, which is a test that fails on a fast machine.
+ *
+ * The hazard of a fixture is that it writes a shape production does not, so
+ * every key here comes from the same builders `createObject` uses, and a test
+ * below compares a seeded row against a really created one attribute by
+ * attribute.
+ */
+type Seed = {
+  objectId: string
+  kind: 'note' | 'task'
+  title: string
+  tags: string[]
+  updatedAt: string
+  status?: TaskStatus
+  dueAt?: string
+  deleted?: boolean
+}
+
+const objectItem = (seed: Seed) => ({
+  workspaceId: WORKSPACE_ID,
+  objectId: seed.objectId,
+  kind: seed.kind,
+  title: seed.title,
+  normalizedTitle: normalizeName(seed.title),
+  currentRevisionId: `${seed.objectId}-initial`,
+  snippet: seed.title,
+  createdByActorId: member,
+  lastEditedByActorId: member,
+  tags: seed.tags,
+  createdAt: seed.updatedAt,
+  updatedAt: seed.updatedAt,
+  ...(seed.deleted ? { deletedAt: seed.updatedAt } : {}),
+  wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
+  wsUpdatedSk: wsUpdatedSk(seed.updatedAt, seed.objectId),
+  kindUpdatedPk: kindUpdatedPk(WORKSPACE_ID, seed.kind),
+  kindUpdatedSk: kindUpdatedSk(seed.updatedAt, seed.objectId),
+  kindTitlePk: kindTitlePk(WORKSPACE_ID, seed.kind),
+  __typename: 'Object',
+})
+
+const tagItems = (seed: Seed) =>
+  seed.tags.map((tag) => ({
+    workspaceObjectId: workspaceObjectId(WORKSPACE_ID, seed.objectId),
+    tag,
+    workspaceId: WORKSPACE_ID,
+    objectId: seed.objectId,
+    tagPk: tagPk(WORKSPACE_ID, tag),
+    tagSk: tagSk(seed.updatedAt, seed.objectId),
+    updatedAt: seed.updatedAt,
+    __typename: 'ObjectTag',
+  }))
+
+const facetItem = (seed: Seed) => ({
+  workspaceId: WORKSPACE_ID,
+  objectId: seed.objectId,
+  status: seed.status,
+  dueAt: seed.dueAt,
+  statusDuePk: statusDuePk(WORKSPACE_ID, seed.status as TaskStatus),
+  statusDueSk: statusDueSk(seed.dueAt, seed.updatedAt, 0, seed.objectId),
+  __typename: 'TaskFacet',
+})
+
+const writeAll = async (table: string, items: Record<string, unknown>[]) => {
+  for (let i = 0; i < items.length; i += 25) {
+    await db.send(
+      new BatchWriteCommand({
+        RequestItems: { [table]: items.slice(i, i + 25).map((Item) => ({ PutRequest: { Item } })) },
+      }),
+    )
+  }
+}
+
+const seed = async (seeds: readonly Seed[]) => {
+  await writeAll(tableName('Object', suffix), seeds.map(objectItem))
+  await writeAll(tableName('ObjectTag', suffix), seeds.flatMap(tagItems))
+  const tasks = seeds.filter((s) => s.kind === 'task')
+  if (tasks.length > 0) await writeAll(tableName('TaskFacet', suffix), tasks.map(facetItem))
+}
+
+/**
+ * Timestamps a test chooses, so that "newest first" means something exact.
+ *
+ * Real instants a second apart rather than a number pushed into a string: the
+ * index sorts these as text, and a hand-built `00:00:200` sorts below
+ * `00:00:99` — which silently rearranges a fixture into one that proves
+ * something else.
+ */
+const at = (rank: number) =>
+  new Date(Date.UTC(2026, 0, 1, 0, 0, 0) + rank * 1000).toISOString()
+
+const machine = [`userId:${member}`]
+
+// --- Fixture: two anchors, some objects under both ---------------------------
+
+const OVERLAP_A = 'repo:overlap-a'
+const OVERLAP_B = 'repo:overlap-b'
+const overlap: Seed[] = [
+  // Under both anchors, and the ones a union must not return twice.
+  { objectId: 'ov-both-old', kind: 'note', title: 'both-old', updatedAt: at(10), tags: [OVERLAP_A, OVERLAP_B, 'type:research', 'status:current', ...machine] },
+  { objectId: 'ov-both-new', kind: 'note', title: 'both-new', updatedAt: at(40), tags: [OVERLAP_A, OVERLAP_B, 'type:research', 'status:current', ...machine] },
+  { objectId: 'ov-a', kind: 'note', title: 'a-only', updatedAt: at(30), tags: [OVERLAP_A, 'type:research', 'status:current', ...machine] },
+  { objectId: 'ov-b', kind: 'note', title: 'b-only', updatedAt: at(20), tags: [OVERLAP_B, 'type:research', 'status:superseded', ...machine] },
+  // Reached by the anchors and excluded for reasons the filter owns.
+  { objectId: 'ov-wrong-type', kind: 'note', title: 'wrong-type', updatedAt: at(50), tags: [OVERLAP_A, OVERLAP_B, 'type:plan', 'status:current', ...machine] },
+  { objectId: 'ov-deleted', kind: 'note', title: 'deleted', updatedAt: at(45), deleted: true, tags: [OVERLAP_A, 'type:research', 'status:current', ...machine] },
+]
+
+// --- Fixture: more matching candidates than one finding may retire -----------
+
+const FIFTY = 'repo:fifty'
+const fifty: Seed[] = Array.from({ length: 55 }, (_, i) => ({
+  objectId: `fifty-${String(i).padStart(2, '0')}`,
+  kind: 'note' as const,
+  title: `fifty-${String(i).padStart(2, '0')}`,
+  updatedAt: at(i),
+  tags: [FIFTY, 'type:research', 'status:current', ...machine],
+}))
+
+// --- Fixture: duplicates must not spend the hundred --------------------------
+
+/**
+ * Forty objects under both anchors, newer than a hundred under one of them.
+ *
+ * The first anchor's page is those forty. The second anchor's page is the same
+ * forty followed by sixty of the hundred. Counting the flattened rows would
+ * spend forty of the hundred slots on objects already in hand, and forty of the
+ * matching objects would never be looked at.
+ */
+const DUP_A = 'repo:dup-a'
+const DUP_B = 'repo:dup-b'
+const dup: Seed[] = [
+  ...Array.from({ length: 100 }, (_, i) => ({
+    objectId: `dup-want-${String(i).padStart(3, '0')}`,
+    kind: 'note' as const,
+    title: `want-${String(i).padStart(3, '0')}`,
+    updatedAt: at(i),
+    tags: [DUP_B, 'type:research', 'status:current', ...machine],
+  })),
+  ...Array.from({ length: 40 }, (_, i) => ({
+    objectId: `dup-noise-${String(i).padStart(3, '0')}`,
+    kind: 'note' as const,
+    title: `noise-${String(i).padStart(3, '0')}`,
+    updatedAt: at(200 + i),
+    tags: [DUP_A, DUP_B, 'type:plan', 'status:current', ...machine],
+  })),
+]
+
+// --- Fixture: tasks, in every state a reader can meet ------------------------
+
+const TASKS = 'repo:tasks'
+const tasks: Seed[] = [
+  { objectId: 'tk-available', kind: 'task', title: 'available', updatedAt: at(60), status: 'next', dueAt: '2026-03-01T00:00:00.000Z', tags: [TASKS, 'context:agent', ...machine] },
+  { objectId: 'tk-held-self', kind: 'task', title: 'held-self', updatedAt: at(59), status: 'next', tags: [TASKS, 'context:agent', `user:${member}`, ...machine] },
+  { objectId: 'tk-held-other', kind: 'task', title: 'held-other', updatedAt: at(58), status: 'next', tags: [TASKS, 'context:agent', `user:${other}`, ...machine] },
+  { objectId: 'tk-not-offered', kind: 'task', title: 'not-offered', updatedAt: at(57), status: 'next', tags: [TASKS, ...machine] },
+  { objectId: 'tk-not-now', kind: 'task', title: 'not-now', updatedAt: at(56), status: 'waiting', tags: [TASKS, 'context:agent', ...machine] },
+  { objectId: 'tk-inbox', kind: 'task', title: 'inbox', updatedAt: at(55), status: 'inbox', tags: [TASKS, ...machine] },
+  { objectId: 'tk-done', kind: 'task', title: 'done', updatedAt: at(54), status: 'done', tags: [TASKS, 'context:agent', ...machine] },
+  { objectId: 'tk-finding', kind: 'note', title: 'a finding here', updatedAt: at(53), tags: [TASKS, 'type:research', 'status:current', ...machine] },
+]
+
+// --- Fixture: nothing matches for ten pages ---------------------------------
+
+const DEEP = 'repo:deep'
+const deep: Seed[] = [
+  { objectId: 'deep-wanted', kind: 'note', title: 'wanted', updatedAt: at(0), tags: [DEEP, 'type:research', 'status:current', ...machine] },
+  ...Array.from({ length: MAX_DRIVE_PAGES * 100 }, (_, i) => ({
+    objectId: `deep-noise-${String(i).padStart(4, '0')}`,
+    kind: 'note' as const,
+    title: `deep-noise-${i}`,
+    updatedAt: at(100 + i),
+    tags: [DEEP, 'type:plan', 'status:current', ...machine],
+  })),
+]
+
+// --- Fixture: five anchors, each with more than one page ---------------------
+
+const WIDE = Array.from({ length: MAX_CONTEXT_ANCHORS }, (_, i) => `repo:wide-${i}`)
+const wide: Seed[] = WIDE.flatMap((anchor, a) =>
+  Array.from({ length: 150 }, (_, i) => ({
+    objectId: `wide-${a}-${String(i).padStart(3, '0')}`,
+    kind: 'note' as const,
+    title: `wide-${a}-${i}`,
+    updatedAt: at(300 + i),
+    tags: [anchor, 'type:research', 'status:current', ...machine],
+  })),
+)
+
+beforeAll(async () => {
+  if (!available) return
+  await createTables(client, suffix)
+  proxy = await startDdbProxy(LOCAL_ENDPOINT)
+  useLocalEnvironment(env)
+  // The handler builds its client at import, so the proxy has to be the
+  // endpoint before that. `db` above talks to the real one, so the fixtures are
+  // never counted as the handler's reads.
+  process.env.AWS_ENDPOINT_URL_DYNAMODB = proxy.endpoint
+  ;({ handler, findingCandidates } = (await import('./handler')) as never)
+
+  await db.send(
+    new BatchWriteCommand({
+      RequestItems: {
+        [tableName('Member', suffix)]: [member, other].map((memberId) => ({
+          PutRequest: {
+            Item: {
+              workspaceId: WORKSPACE_ID,
+              memberId,
+              role: 'admin',
+              status: 'active',
+              createdAt: at(0),
+              updatedAt: at(0),
+            },
+          },
+        })),
+      },
+    }),
+  )
+  await db.send(
+    new BatchWriteCommand({
+      RequestItems: {
+        [tableName('Workspace', suffix)]: [
+          {
+            PutRequest: {
+              Item: { workspaceId: WORKSPACE_ID, adminCount: 2, treeVersion: 0, createdAt: 'now' },
+            },
+          },
+        ],
+      },
+    }),
+  )
+
+  await seed([...overlap, ...fifty, ...dup, ...tasks, ...deep, ...wide])
+}, 180_000)
+
+afterAll(async () => {
+  if (!available) return
+  await proxy.close()
+  await dropTables(client, suffix)
+})
+
+describe.skipIf(!available)('the fixtures are the shape the handlers write', () => {
+  it('seeds an object row with the attributes a real write puts on one', async () => {
+    // The one hazard of writing rows directly. If `createObject` grows a key
+    // and these do not, every assertion below is made against a shape
+    // production does not have — and it would pass.
+    const created = await handler({
+      typeName: 'Mutation',
+      fieldName: 'createObject',
+      arguments: { kind: 'note', title: 'shape probe', content: 'x', tags: ['repo:shape'] },
+      identity,
+    })
+
+    const { Item: real } = await db.send(
+      new GetCommand({
+        TableName: tableName('Object', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: created.objectId },
+        ConsistentRead: true,
+      }),
+    )
+    const { Item: seeded } = await db.send(
+      new GetCommand({
+        TableName: tableName('Object', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: 'ov-both-new' },
+        ConsistentRead: true,
+      }),
+    )
+
+    expect(Object.keys(seeded ?? {}).sort()).toEqual(Object.keys(real ?? {}).sort())
+  })
+
+  it('seeds a tag row the driving index can be read from', async () => {
+    const { Item: seeded } = await db.send(
+      new GetCommand({
+        TableName: tableName('ObjectTag', suffix),
+        Key: { workspaceObjectId: workspaceObjectId(WORKSPACE_ID, 'ov-both-new'), tag: OVERLAP_A },
+        ConsistentRead: true,
+      }),
+    )
+    expect(seeded?.tagPk).toBe(tagPk(WORKSPACE_ID, OVERLAP_A))
+    expect(seeded?.tagSk).toBe(tagSk(at(40), 'ov-both-new'))
+  })
+})
+
+describe.skipIf(!available)('what record_finding decides retirement from', () => {
+  /**
+   * These expectations are the old `findContext`'s answers, taken from it
+   * before it was replaced: the same fixtures were run against the previous
+   * implementation and the ordered titles recorded here. They are what makes
+   * the split a split rather than a rewrite.
+   */
+  const titles = (rows: { title: string }[]) => rows.map((row) => row.title)
+
+  it('unions the anchors, counts a shared object once, and orders newest first', async () => {
+    const rows = await findingCandidates({
+      anchors: [OVERLAP_A, OVERLAP_B],
+      types: ['research'],
+      limit: 50,
+    })
+
+    expect(titles(rows)).toEqual(['both-new', 'a-only', 'b-only', 'both-old'])
+  })
+
+  it('leaves out what the type filter and the tombstone rule leave out', async () => {
+    const rows = await findingCandidates({
+      anchors: [OVERLAP_A, OVERLAP_B],
+      types: ['research'],
+      limit: 50,
+    })
+    // `wrong-type` is newer than everything and carries both anchors; `deleted`
+    // is a tombstone the driving index still holds a row for.
+    expect(titles(rows)).not.toContain('wrong-type')
+    expect(titles(rows)).not.toContain('deleted')
+  })
+
+  it('keeps the newest fifty when more than fifty match', async () => {
+    const rows = await findingCandidates({ anchors: [FIFTY], types: ['research'], limit: 50 })
+
+    expect(rows).toHaveLength(50)
+    // Newest first, and the cut takes the oldest five — which is what decides
+    // whether a finding somebody wrote long ago is retired or left current.
+    expect(titles(rows).slice(0, 2)).toEqual(['fifty-54', 'fifty-53'])
+    expect(titles(rows).at(-1)).toBe('fifty-05')
+  })
+
+  it('does not let an object under two anchors spend the hundred twice', async () => {
+    const rows = await findingCandidates({ anchors: [DUP_A, DUP_B], types: ['research'], limit: 50 })
+
+    // Counting the flattened rows leaves twenty of these; deduping first leaves
+    // fifty. The difference is thirty findings that would stay marked current
+    // beside the one that replaced them.
+    expect(rows).toHaveLength(50)
+    expect(titles(rows)[0]).toBe('want-099')
+    expect(titles(rows).at(-1)).toBe('want-050')
+  })
+
+  it('is not moved by what find_context does', async () => {
+    const before = await findingCandidates({ anchors: [DUP_A, DUP_B], types: ['research'], limit: 50 })
+
+    // The search reads the same anchors with a different order, a different
+    // reach and a cursor. None of it reaches here: the two share no code that
+    // decides what is in the window.
+    const page = await find({ anchors: [DUP_A, DUP_B], limit: 5 })
+    await find({ anchors: [DUP_A, DUP_B], limit: 5, cursor: page.cursor })
+    await find({ anchors: [DUP_B, DUP_A], kinds: ['note', 'task'], limit: 100 })
+
+    const after = await findingCandidates({ anchors: [DUP_A, DUP_B], types: ['research'], limit: 50 })
+    expect(titles(after)).toEqual(titles(before))
+  })
+})
+
+describe.skipIf(!available)('find_context answers about tasks', () => {
+  const byTitle = (result: ContextResult) => result.items.map((item) => item.title).sort()
+
+  it('returns the open tasks carrying an anchor, and the findings, together', async () => {
+    const found = await find({ anchors: [TASKS], limit: 50 })
+
+    expect(byTitle(found)).toEqual([
+      'a finding here',
+      'available',
+      'held-other',
+      'held-self',
+      'inbox',
+      'not-now',
+      'not-offered',
+    ])
+  })
+
+  it('leaves out what is finished and keeps what nobody has decided', async () => {
+    const found = await find({ anchors: [TASKS], kinds: ['task'], limit: 50 })
+    const states = new Map(found.items.map((item) => [item.title, item.availability]))
+
+    // `done` is not context. `inbox` is: dropping it would hide exactly the
+    // lines an agent captured against this anchor for a person to decide on.
+    expect(states.has('done')).toBe(false)
+    expect(states.get('inbox')).toBe('needsClarification')
+  })
+
+  it('says what may be done with each task rather than leaving it to be derived', async () => {
+    const found = await find({ anchors: [TASKS], kinds: ['task'], limit: 50 })
+    const states = new Map(found.items.map((item) => [item.title, item.availability]))
+
+    expect(states.get('available')).toBe('available')
+    expect(states.get('held-self')).toBe('heldBySelf')
+    // The state no other surface can show: orient reads what is addressed to
+    // the caller, and this is addressed to somebody else.
+    expect(states.get('held-other')).toBe('heldByOther')
+    expect(states.get('not-offered')).toBe('notOffered')
+    expect(states.get('not-now')).toBe('notNow')
+  })
+
+  it('carries the status, the due date and the holders off the facet and the tags', async () => {
+    const found = await find({ anchors: [TASKS], kinds: ['task'], limit: 50 })
+    const held = found.items.find((item) => item.title === 'held-other')
+    const dated = found.items.find((item) => item.title === 'available')
+
+    expect(held?.holders).toEqual([other])
+    expect(dated?.dueAt).toBe('2026-03-01T00:00:00.000Z')
+    expect(dated?.status).toBe('next')
+  })
+
+  it('does not mix tasks into a call that named types and not kinds', async () => {
+    // The compatibility case, and the only thing promised to those callers: the
+    // order and the paging changed deliberately.
+    const found = await find({ anchors: [TASKS], types: ['research'], limit: 50 })
+
+    expect(byTitle(found)).toEqual(['a finding here'])
+  })
+
+  it('returns tasks for kinds:[task] whether or not types were given', async () => {
+    const withTypes = await find({ anchors: [TASKS], kinds: ['task'], types: ['research'], limit: 50 })
+    const without = await find({ anchors: [TASKS], kinds: ['task'], limit: 50 })
+
+    // A task has no `type:` tag, so a filter applied to both kinds would have
+    // made this empty.
+    expect(byTitle(withTypes)).toEqual(byTitle(without))
+    expect(withTypes.items).not.toHaveLength(0)
+    expect(withTypes.items.every((item) => item.kind === 'task')).toBe(true)
+  })
+})
+
+describe.skipIf(!available)('what find_context will read to answer', () => {
+  it('refuses more anchors than it can hold heads for', async () => {
+    await expect(
+      find({ anchors: [...WIDE, 'repo:one-too-many'], limit: 5 }),
+    ).rejects.toThrow(/at most 5 anchors/)
+  })
+
+  it('reads no more of the driving index than the budget, whatever the anchor count', async () => {
+    const queries: string[] = []
+    proxy.onRequest = (event) => {
+      if (event.operation === 'Query' && event.table === tableName('ObjectTag', suffix)) {
+        queries.push(event.table)
+      }
+    }
+    // Five anchors, each holding more than a page, so nothing here ends on its
+    // own. The budget is what stops it. That it is counted across the streams
+    // rather than per stream is pinned where the counting lives, in
+    // `anchors.test.ts`; what this checks is that the real query path is the
+    // one being counted.
+    await find({ anchors: WIDE, limit: 100 })
+    proxy.onRequest = undefined
+
+    expect(queries.length).toBeGreaterThanOrEqual(WIDE.length)
+    expect(queries.length).toBeLessThanOrEqual(MAX_DRIVE_PAGES)
+  })
+
+  it('hands back a cursor when ten pages went by without a match, and reads on from it', async () => {
+    const first = await find({ anchors: [DEEP], types: ['research'], limit: 10 })
+
+    // A thousand rows of the wrong type. Returning no cursor would leave the
+    // caller to start again at the top and read the same thousand.
+    expect(first.items).toEqual([])
+    expect(first.cursor).toBeTruthy()
+
+    const second = await find({
+      anchors: [DEEP],
+      types: ['research'],
+      limit: 10,
+      cursor: first.cursor,
+    })
+    expect(second.items.map((item) => item.title)).toEqual(['wanted'])
+  })
+
+  it('pages through an anchor without a gap or a repeat', async () => {
+    const seen: string[] = []
+    let cursor: string | undefined
+    for (let page = 0; page < 10; page += 1) {
+      const answer: ContextResult = await find({
+        anchors: [OVERLAP_A, OVERLAP_B],
+        types: ['research'],
+        limit: 2,
+        cursor,
+      })
+      seen.push(...answer.items.map((item) => item.title))
+      cursor = answer.cursor
+      if (!cursor) break
+    }
+
+    // The same four the retirement helper sees, in the same order, arrived two
+    // at a time. A cursor that moved only past matches would have repeated the
+    // rows it filtered out.
+    expect(seen).toEqual(['both-new', 'a-only', 'b-only', 'both-old'])
+  })
+
+  it('stops offering a cursor once the anchors have been read to the end', async () => {
+    const answer = await find({ anchors: [OVERLAP_A, OVERLAP_B], types: ['research'], limit: 50 })
+    expect(answer.cursor).toBeUndefined()
+  })
+
+  it('fetches the facets of a page of tasks in one request', async () => {
+    const batches: number[] = []
+    proxy.onRequest = (event) => {
+      if (event.operation === 'BatchGetItem') batches.push(1)
+    }
+    await find({ anchors: [TASKS], kinds: ['task'], limit: 50 })
+    proxy.onRequest = undefined
+
+    // One hydrate and one facet read for the page — not one `GetItem` per task,
+    // which is what the tag-driven task listing still does.
+    expect(batches.length).toBeLessThanOrEqual(2)
+  })
+})
+

@@ -18,9 +18,12 @@ import {
   DEFAULT_TASK_STATUS,
   DRIVE_PAGE_SIZE,
   DURABLE_TYPES,
+  FINDING_CANDIDATE_LIMIT,
   FINDING_HOLDS,
   GUIDE_CHARACTER_CAP,
   MAX_ANCESTOR_HOPS,
+  MAX_CONTEXT_ANCHORS,
+  MAX_DRIVE_PAGES,
   MAX_INLINE_FILE_BYTES,
   RESERVATION_MS,
   ROOT_OBJECT_ID,
@@ -33,6 +36,10 @@ import {
 import type { ObjectKind, TaskStatus } from '../../shared/constants'
 import { storesInline, utf8ByteLength } from '../../shared/content'
 import { artifactKey, asRetention, epochSeconds, retentionExpiry } from '../../shared/retention'
+import { anchorMerge } from '../shared/anchors'
+import type { AnchorPager, AnchorPositions, DrivenItem } from '../shared/anchors'
+import { batchGetAll } from '../shared/batches'
+import type { BatchKey } from '../shared/batches'
 import { blobLive, blobReservation, reserveBlob } from '../shared/blobs'
 import { bumpTagPairs, updateTagStats } from '../shared/tagstats'
 import { artifactSnapshotOf, recoverSnapshot } from '../shared/snapshots'
@@ -76,7 +83,10 @@ import {
   sealCursor,
   captureProjectTag,
   claimableByAgent,
+  contextKinds,
   holdersOf,
+  matchesContext,
+  taskAvailability,
   vocabularySignals,
 } from '../../shared/decisions'
 import { diffTags, mergeMachineTags } from '../../shared/tags'
@@ -2420,32 +2430,264 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
 type ContextArgs = {
   anchors: string[]
   types?: string[] | null
+  kinds?: string[] | null
   limit?: number | null
+  cursor?: string | null
   actorId?: string | null
 }
 
+/** One row of `byTag`, as `anchorMerge` needs it and as this table stores it. */
+const drivenItem = (item: Record<string, unknown>): DrivenItem => ({
+  objectId: String(item.objectId),
+  sortKey: String(item.tagSk),
+  // The whole key, table and index alike: an `ExclusiveStartKey` on a global
+  // secondary index has to name both, and a partial one is refused.
+  key: {
+    workspaceObjectId: item.workspaceObjectId,
+    tag: item.tag,
+    tagPk: item.tagPk,
+    tagSk: item.tagSk,
+  },
+})
 
+/** Reads one page of one anchor's stream, newest first. */
+const tagPager: AnchorPager = async (anchor, startKey) => {
+  const { Items, LastEvaluatedKey } = await client.send(
+    new QueryCommand({
+      TableName: table('OBJECT_TAG_TABLE'),
+      IndexName: 'byTag',
+      KeyConditionExpression: 'tagPk = :pk',
+      ExpressionAttributeValues: { ':pk': tagPk(WORKSPACE_ID, anchor) },
+      ScanIndexForward: false,
+      Limit: DRIVE_PAGE_SIZE,
+      ExclusiveStartKey: startKey,
+    }),
+  )
+  return {
+    items: (Items ?? []).map(drivenItem),
+    nextStartKey: LastEvaluatedKey as Record<string, unknown> | undefined,
+  }
+}
 
 /**
- * What is already known about something, before planning it again.
+ * The status and due date of several tasks at once.
+ *
+ * `TaskFacet` is a separate table, so what a task is waiting on is a second
+ * read whatever else has been fetched. One `BatchGetItem` per page of
+ * candidates rather than one `GetItem` per task: a listing that asks for
+ * fifty tasks one at a time is fifty round trips inside a Lambda, and the two
+ * shapes cost the same in read units.
+ */
+const batchGetTaskFacets = async (
+  objectIds: readonly string[],
+): Promise<Map<string, Record<string, unknown>>> => {
+  if (objectIds.length === 0) return new Map()
+
+  const { found, missing } = await batchGetAll(
+    objectIds.map((objectId) => ({ workspaceId: WORKSPACE_ID, objectId })),
+    async (chunk) => {
+      const response = await client.send(
+        new BatchGetCommand({ RequestItems: { [table('TASK_FACET_TABLE')]: { Keys: chunk } } }),
+      )
+      return {
+        found: (response.Responses?.[table('TASK_FACET_TABLE')] ?? []) as Record<string, unknown>[],
+        unprocessed: (response.UnprocessedKeys?.[table('TASK_FACET_TABLE')]?.Keys ?? []) as BatchKey[],
+      }
+    },
+  )
+  if (missing > 0) {
+    console.error(JSON.stringify({ event: 'facets.incomplete', missing }))
+  }
+
+  return new Map(found.map((facet) => [String(facet.objectId), facet]))
+}
+
+/**
+ * What is already known about something, and what is still owed on it.
  *
  * Drive, hydrate, filter — the pattern the whole schema is built for. `byTag`
- * drives on each anchor and returns tag rows, which carry neither the type nor
- * the status, so the objects are fetched and the remaining conditions
- * evaluated here. A `FilterExpression` could not do it: it cannot span models.
+ * drives on each anchor and returns tag rows, which carry neither the kind nor
+ * the type nor the status, so the objects are fetched and the remaining
+ * conditions evaluated here. A `FilterExpression` could not do it: it cannot
+ * span models.
+ *
+ * The anchors are merged rather than concatenated, so the answer is one list in
+ * one order with one cursor. That cursor is where each stream stopped, and it
+ * moves past every row this call consumed whether or not the row matched —
+ * otherwise a page of tasks in a note-only search would hand back a cursor
+ * pointing at the tasks it had just skipped, and the next call would skip them
+ * again forever.
+ *
+ * There is no `hasMore`. Answering it means reading one row further than the
+ * caller asked for, and with a filter this loose that row is often a page away;
+ * a cursor that is present says the same thing at the price the caller already
+ * agreed to.
  */
 const findContext = async (event: ResolverEvent<ContextArgs>) => {
-  await requireMember(event)
+  const member = await requireMember(event)
   const anchors = event.arguments.anchors ?? []
-  const wanted = new Set(
-    (event.arguments.types?.length ? event.arguments.types : [...DURABLE_TYPES]).map(
-      (type) => `type:${type}`,
-    ),
-  )
+  if (anchors.length > MAX_CONTEXT_ANCHORS) {
+    throw new Error(`at most ${MAX_CONTEXT_ANCHORS} anchors: ${anchors.length} were given`)
+  }
+
+  const types = event.arguments.types?.length ? event.arguments.types : [...DURABLE_TYPES]
+  const kinds = contextKinds(event.arguments.kinds, event.arguments.types)
   const limit = Math.min(event.arguments.limit ?? 20, DRIVE_PAGE_SIZE)
+  const ref = await workspaceRef()
+  const opened = openCursor(ref, event.arguments.cursor)
+  const from = opened.kind === 'ours' ? (opened.k as AnchorPositions) : undefined
+
+  const merge = anchorMerge({ anchors, pager: tagPager, budget: MAX_DRIVE_PAGES, from })
+  const items: Record<string, unknown>[] = []
+  /**
+   * Where the streams stood when the last returned row was taken.
+   *
+   * Not where they stand now: a page of driving rows is consumed to fill one
+   * answer, and the rows past the last one returned have not been shown to
+   * anybody. Sealing the merge's current position would skip them.
+   */
+  let after: AnchorPositions | undefined
+  let full = false
+
+  while (!full && !merge.exhausted) {
+    // A page's worth at a time. Taking exactly what is still wanted would cost
+    // a hydrate per matching row on a stream where most rows are filtered out.
+    const taken = await merge.take(DRIVE_PAGE_SIZE)
+    if (taken.length === 0) break
+
+    const objects = await batchGetObjects(taken.map((item) => item.objectId))
+    const byId = new Map(objects.map((object) => [String(object.objectId), object]))
+    const eligible = taken
+      .map((item) => ({ item, object: byId.get(item.objectId) }))
+      .filter(
+        (row): row is { item: (typeof taken)[number]; object: Record<string, unknown> } =>
+          // Tombstones, and files whose bytes never arrived. `byTag` reaches
+          // both: a pending file has no listing key anywhere else, but its tag
+          // rows are written with it.
+          row.object !== undefined && !row.object.deletedAt && !row.object.pendingUntil,
+      )
+      .filter((row) =>
+        matchesContext(
+          { kind: String(row.object.kind), tags: (row.object.tags ?? []) as string[] },
+          kinds,
+          types,
+        ),
+      )
+
+    const facets = await batchGetTaskFacets(
+      eligible.filter((row) => row.object.kind === 'task').map((row) => String(row.object.objectId)),
+    )
+
+    for (const { item, object } of eligible) {
+      const tags = (object.tags ?? []) as string[]
+      const common = {
+        objectId: String(object.objectId),
+        kind: String(object.kind),
+        title: String(object.title),
+        snippet: object.snippet ? String(object.snippet) : undefined,
+        tags,
+        updatedAt: String(object.updatedAt),
+        lastEditedByActorId: object.lastEditedByActorId
+          ? String(object.lastEditedByActorId)
+          : undefined,
+      }
+
+      if (object.kind !== 'task') {
+        items.push({
+          ...common,
+          status: tags.find((tag) => tag.startsWith('status:'))?.replace('status:', '') ?? 'current',
+        })
+      } else {
+        const status = String(facets.get(String(object.objectId))?.status ?? DEFAULT_TASK_STATUS)
+        // What is finished is not context. Everything else is, `inbox`
+        // included: dropping it would hide exactly the lines an agent captured
+        // against this anchor and asked a person to decide on.
+        if (status === 'done') continue
+        const dueAt = facets.get(String(object.objectId))?.dueAt
+        items.push({
+          ...common,
+          // A task's `status` is its GTD state, where a note's says whether
+          // something later replaced it. One field, because a row carries the
+          // one that means something for its kind.
+          status,
+          dueAt: dueAt ? String(dueAt) : undefined,
+          holders: holdersOf(tags),
+          availability: taskAvailability({ status, tags, memberId: member.memberId }),
+        })
+      }
+
+      if (items.length >= limit) {
+        after = item.positions
+        full = true
+        break
+      }
+    }
+  }
+
+  // Nothing was left behind when the loop ran out rather than filled up, so the
+  // cursor may stand where the merge stopped — past every row it consumed.
+  if (!full) after = merge.positions()
+
+  return {
+    items,
+    // Nothing is owed once every stream has ended with room to spare. Otherwise
+    // a cursor, even with nothing to show for this call: a caller that ran out
+    // of page budget before it found a match has to be able to carry on.
+    cursor: merge.exhausted && !full ? undefined : sealCursor(ref, after),
+  }
+}
+
+/**
+ * The candidates `record_finding` decides retirement from.
+ *
+ * This is `find_context` as it was before it learned to merge streams, page and
+ * answer about tasks — kept as its own function, and reached by nothing else,
+ * because the order and the reach are not implementation details here. They
+ * decide *which findings are retired*: change what falls inside the first fifty
+ * and a finding that used to be superseded stays marked current beside the one
+ * that replaced it.
+ *
+ * So the six steps are the contract, in this order.
+ *
+ *   1. one page of `byTag` per anchor, in the order the anchors were given
+ *   2. flatten, and dedupe object ids first-seen
+ *   3. cut to the first hundred *unique* ids
+ *   4. hydrate, and drop tombstones, pending files and the wrong `type:`
+ *   5. sort by `updatedAt`, newest first
+ *   6. cut to the caller's limit
+ *
+ * Step 2 is why this is not "flatten and take a hundred": an object carrying
+ * two of the anchors is the ordinary case, not the exception, and counting it
+ * twice spends the budget on rows that were already in hand while pushing real
+ * candidates out of reach.
+ *
+ * Whether this reach is the right one is a separate question, and #26 has it.
+ * What matters here is that it is the same one as before.
+ *
+ * Exported so a test can pin the order it returns. Asserting through
+ * `record_finding` would only show which findings were retired, and the steps
+ * that decide the rest of the window would go unwatched.
+ */
+type FindingCandidate = {
+  objectId: string
+  kind: string
+  title: string
+  snippet?: string
+  tags: string[]
+  updatedAt: string
+  status: string
+  lastEditedByActorId?: string
+}
+
+export const findingCandidates = async (args: {
+  anchors: readonly string[]
+  types: readonly string[]
+  limit: number
+}): Promise<FindingCandidate[]> => {
+  const wanted = new Set(args.types.map((type) => `type:${type}`))
 
   const driven = await Promise.all(
-    anchors.map(async (anchor) => {
+    args.anchors.map(async (anchor) => {
       const { Items } = await client.send(
         new QueryCommand({
           TableName: table('OBJECT_TAG_TABLE'),
@@ -2461,15 +2703,11 @@ const findContext = async (event: ResolverEvent<ContextArgs>) => {
   )
 
   const objectIds = Array.from(new Set(driven.flat())).slice(0, DRIVE_PAGE_SIZE)
-  if (objectIds.length === 0) return { items: [] }
+  if (objectIds.length === 0) return []
 
   const hydrated = await batchGetObjects(objectIds)
 
-  const items = hydrated
-    // Tombstones, and files whose bytes never arrived. `byTag` reaches both: a
-    // pending file has no listing key anywhere else, but its tag rows are
-    // written with it, and an agent asking what a tag knows about should not be
-    // handed a record it cannot open.
+  return hydrated
     .filter((object) => !object.deletedAt && !object.pendingUntil)
     .filter((object) => ((object.tags ?? []) as string[]).some((tag) => wanted.has(tag)))
     .map((object) => ({
@@ -2488,9 +2726,7 @@ const findContext = async (event: ResolverEvent<ContextArgs>) => {
     // Newest first: what was decided most recently is what is most likely to
     // still hold.
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-    .slice(0, limit)
-
-  return { items }
+    .slice(0, args.limit)
 }
 
 /**
@@ -2500,22 +2736,20 @@ const findContext = async (event: ResolverEvent<ContextArgs>) => {
  * absent would silently drop matching results, which is worse than being slow.
  */
 const batchGetObjects = async (objectIds: readonly string[]) => {
-  const found: Record<string, unknown>[] = []
-  const chunks: string[][] = []
-  for (let i = 0; i < objectIds.length; i += 100) chunks.push(objectIds.slice(i, i + 100))
-
-  for (const chunk of chunks) {
-    let keys = chunk.map((objectId) => ({ workspaceId: WORKSPACE_ID, objectId }))
-    for (let attempt = 0; attempt < 4 && keys.length > 0; attempt += 1) {
+  const { found, missing } = await batchGetAll(
+    objectIds.map((objectId) => ({ workspaceId: WORKSPACE_ID, objectId })),
+    async (chunk) => {
       const response = await client.send(
-        new BatchGetCommand({ RequestItems: { [table('OBJECT_TABLE')]: { Keys: keys } } }),
+        new BatchGetCommand({ RequestItems: { [table('OBJECT_TABLE')]: { Keys: chunk } } }),
       )
-      found.push(...((response.Responses?.[table('OBJECT_TABLE')] ?? []) as Record<string, unknown>[]))
-      keys = (response.UnprocessedKeys?.[table('OBJECT_TABLE')]?.Keys ?? []) as typeof keys
-    }
-    if (keys.length > 0) {
-      console.error(JSON.stringify({ event: 'hydrate.incomplete', missing: keys.length }))
-    }
+      return {
+        found: (response.Responses?.[table('OBJECT_TABLE')] ?? []) as Record<string, unknown>[],
+        unprocessed: (response.UnprocessedKeys?.[table('OBJECT_TABLE')]?.Keys ?? []) as BatchKey[],
+      }
+    },
+  )
+  if (missing > 0) {
+    console.error(JSON.stringify({ event: 'hydrate.incomplete', missing }))
   }
   return found
 }
@@ -2780,13 +3014,17 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
   if (originRef && !UUID.test(originRef)) throw new Error('originRef is not a workspace ref')
 
   // Read what is current before writing, so the new object can link to it.
-  const previous = await findContext({
-    ...event,
-    arguments: { anchors, types: [type], limit: 50, actorId: event.arguments.actorId },
-  } as unknown as ResolverEvent<ContextArgs>)
-  // `findContext` unions its anchors, which is right for reading and wrong for
-  // retiring — see `findingsToSupersede`.
-  const { superseded, unclaimed } = findingsToSupersede(previous.items, anchors, subject)
+  // Through `findingCandidates` rather than `findContext`: what is retired
+  // depends on which candidates are in hand and in what order, and the search
+  // this used to share is now free to change both.
+  const previous = await findingCandidates({
+    anchors,
+    types: [type],
+    limit: FINDING_CANDIDATE_LIMIT,
+  })
+  // The candidates are the union of the anchors, which is right for reading and
+  // wrong for retiring — see `findingsToSupersede`.
+  const { superseded, unclaimed } = findingsToSupersede(previous, anchors, subject)
 
   const created = await createObject({
     ...event,
