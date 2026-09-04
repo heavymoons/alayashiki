@@ -123,8 +123,8 @@ type OwedList = { items: OwedRow[]; hasMore: boolean; cursor?: string | null }
 
 type OrientationPayload = {
   orient: {
-    workspaceGuide?: { objectId: string; title: string; content: string; truncated: boolean } | null
-    personalGuide?: { objectId: string; title: string; content: string; truncated: boolean } | null
+    workspaceGuide?: { objectId: string; title: string } | null
+    personalGuide?: { objectId: string; title: string } | null
     identity?: WorkspaceIdentity | null
     myTasks?: OwedList | null
     agentQueue?: OwedList | null
@@ -135,9 +135,15 @@ type OrientationPayload = {
   }
 }
 
-/** One owed row: its state, what it is, and the id that opens it. */
+/**
+ * One owed row: its state, the id that opens it, and what it is.
+ *
+ * The id comes before the title because a row is cut from the right when it is
+ * over its budget, and the id is the actionable half — a title with no id names
+ * something the reader cannot open, claim or finish.
+ */
 const owedLine = (row: OwedRow): string =>
-  `- [${row.status}] ${row.title}${row.dueAt ? ` (due ${row.dueAt})` : ''} — ${row.objectId}`
+  `- [${row.status}] ${row.objectId} — ${row.title}${row.dueAt ? ` (due ${row.dueAt})` : ''}`
 
 /**
  * What is owed, and what is going on, as two sets of sections.
@@ -206,13 +212,10 @@ const orientationParts = async (
       ['Your guide', orient.personalGuide],
     ] as const) {
       if (!guide) continue
-      context.push({
-        heading: `${label}: ${guide.title}`,
-        lines: [
-          guide.content +
-            (guide.truncated ? '\n… (truncated; read it in full with get_object)' : ''),
-        ],
-      })
+      // Its name and its id, not its body. Two guides at four thousand
+      // characters each is half the payload spent on text this session may
+      // never need, and a guide is one `get_object` away from whoever does.
+      context.push({ heading: `${label}: ${guide.title}`, lines: [`get_object: ${guide.objectId}`] })
     }
     if (orient.myRecent.length > 0) {
       context.push({ heading: 'What you worked on recently', lines: list(orient.myRecent) })

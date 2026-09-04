@@ -10,10 +10,12 @@ import {
   CONTEXT_KINDS,
   DEFAULT_TASK_STATUS,
   DURABLE_TYPES,
+  MAX_WORKSPACE_DESCRIPTION_BYTES,
   TASK_STATUSES,
   WORKSPACE_PURPOSES,
 } from './constants'
 import type { ContextKind } from './constants'
+import { utf8ByteLength } from './content'
 import {
   TOPIC_NAMESPACE,
   isOverBroad,
@@ -548,7 +550,32 @@ export const placementAdvice = (args: {
   holds: string
   isCopy: boolean
   originRef?: string | null
+  /**
+   * Whether this workspace's own description is too large to be shown.
+   *
+   * Passed in rather than derived here: the arguments say what the *finding*
+   * claims, and none of them can see the workspace row. The caller reads that
+   * row anyway, so it is the one that can answer.
+   */
+  descriptionOversize?: boolean
 }): PlacementAdvice => {
+  // Before the copy branch, and before the undescribed one. A session that
+  // cannot see which projects this workspace covers cannot tell whether "this
+  // is that project" — and a copy is still being placed *somewhere*, so
+  // answering "nothing further to place" would settle a question nobody could
+  // answer. Everything else here reads the scope, which is what is missing.
+  if (args.descriptionOversize) {
+    return {
+      advice:
+        'This workspace\'s description is over the size limit, so its scope is not being shown ' +
+        'and where this belongs cannot be worked out here. Do not decide from the scope: ask a ' +
+        'person, and ask an admin to shorten it at /admin/settings.',
+      canonicalIn: [],
+      copyTo: [],
+      determined: false,
+    }
+  }
+
   if (args.isCopy) {
     return {
       advice: `Recorded as a copy of what was first written in ${args.originRef ?? 'another workspace'}. Nothing further to place.`,
@@ -738,8 +765,50 @@ export const validateWorkspaceDescription = (input: {
     throw new Error(`purpose must be one of ${WORKSPACE_PURPOSES.join(', ')}`)
   }
 
-  return { label, purpose: input.purpose, projectScope: normalizeProjectScope(input.projectScope) }
+  const projectScope = normalizeProjectScope(input.projectScope)
+  const bytes = descriptionBytes({ label, projectScope })
+  if (bytes > MAX_WORKSPACE_DESCRIPTION_BYTES) {
+    throw new Error(
+      `the label and the projects together are ${bytes} bytes of UTF-8, and at most ` +
+        `${MAX_WORKSPACE_DESCRIPTION_BYTES} fit in what every session is told. Shorten the names, ` +
+        'or name fewer projects.',
+    )
+  }
+  return { label, purpose: input.purpose, projectScope }
 }
+
+/**
+ * What a workspace's description costs the payload every session is handed.
+ *
+ * Label and scope, and nothing else: those are the two an admin types, and the
+ * rest of the identity block is fixed text this deployment wrote. Counted in
+ * UTF-8 bytes because that is what a Japanese scope is three times as many of
+ * as a character count would suggest.
+ */
+export const descriptionBytes = (input: {
+  label?: string | null
+  projectScope?: readonly string[] | null
+}): number =>
+  utf8ByteLength(input.label ?? '') +
+  (input.projectScope ?? []).reduce((total, project) => total + utf8ByteLength(project), 0)
+
+/**
+ * Whether a workspace's description is too large to be shown in full.
+ *
+ * Rows written before the limit existed can be over it, and there is no honest
+ * way to shorten one: an agent decides where a record belongs by reading which
+ * projects this workspace covers, and a truncated list makes that undecidable
+ * for the projects it drops — silently, and in the direction that misfiles
+ * things. So an oversize description is not shown at all, and everything that
+ * would have been decided from it is referred to a person.
+ *
+ * One predicate, used by both the instructions and the placement advice, so the
+ * two cannot disagree about which workspaces are in this state.
+ */
+export const descriptionOversize = (input: {
+  label?: string | null
+  projectScope?: readonly string[] | null
+}): boolean => descriptionBytes(input) > MAX_WORKSPACE_DESCRIPTION_BYTES
 
 /**
  * The scope a settings form means, from the text somebody typed.

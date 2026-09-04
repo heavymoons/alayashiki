@@ -303,8 +303,8 @@ const cursorForNow = async (workspace) => {
   return cursor
 }
 
-/** One owed row: its state, what it is, and the id that opens it. */
-const owedLine = (row) => `- [${row.status}] ${row.title}${row.dueAt ? ` (due ${row.dueAt})` : ''} — ${row.objectId}`
+/** One owed row: its state, the id that opens it, and what it is. */
+const owedLine = (row) => `- [${row.status}] ${row.objectId} — ${row.title}${row.dueAt ? ` (due ${row.dueAt})` : ''}`
 
 /**
  * What this session is on the hook for, from the one `orient` call.

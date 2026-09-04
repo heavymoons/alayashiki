@@ -10,39 +10,35 @@
  * Conventions live in the guides, which `orient` reads from the database; these
  * are the rules that ship with the code.
  */
+import {
+  MAX_INSTRUCTIONS_BYTES,
+  MAX_OWED_BYTES,
+  MAX_OWED_CONTINUATION_BYTES,
+  MAX_OWED_LINE_BYTES,
+  MAX_WORKSPACE_DESCRIPTION_BYTES,
+} from './constants'
+import { utf8ByteLength } from './content'
+import { descriptionOversize } from './decisions'
+
 type Section = { heading: string; lines: string[] }
 
 const OPERATING: Section = {
   heading: 'How to work with it, without being asked',
   lines: [
-    'Picking up a piece of work: call find_context with what it is about (a repo:, url: or project: tag) before investigating or planning, and pass kinds: ["note", "task"] — it answers with what was recorded against that anchor and with the tasks still open on it, so it says both what is already known and what is already somebody else\'s. Do this before deciding whether it is worth doing — the deciding is where it goes wrong.',
-    'Looking costs less than not looking, and the arithmetic is not close. A check that finds nothing costs one call. Skipping it and redoing an investigation that was already recorded costs the whole investigation, and you do not find out until it is done. Read what is already known even when reading it is slow; the time is not the waste.',
-    'Starting a piece of work: call get_updates to see what others have done since you last looked. It returns titles, snippets and tags only. Read in full — get_object — only what touches what you are about to do.',
-    'When a phase ends — research done, plan settled, decision made, review written: call record_finding. It retires whatever it replaces, so nobody has to remember to.',
-    'Finishing a meaningful step: call record_progress with a summary another agent could act on. Not every turn, and not a transcript.',
-    'Capturing, filing and dropping files — capture, create_object, put_file — go to the narrowest connected workspace that covers the work, and only there. An inbox item is undecided, and duplicating it leaves several inboxes to triage where one would do.',
-    'Working with a personal workspace connected alongside a narrower one: the detail goes to the narrower one as it happens, and the personal one gets one line at the end of a phase. It is your own trace of having done the work, not a second copy of it.',
-    'About to tell someone what is left: that list is the list that belongs in the inbox, and it belongs there before the message rather than after. Call capture with one line each, and pass the same anchors you would pass find_context — every member can read the whole inbox either way, but without an anchor the line never reaches whoever picks up the repo or the project it came out of. Work named only in a sentence to a person is work the next session cannot find.',
-    'Long stretches of work: call get_updates again as you go, passing back the cursor it returned. Others write while you do.',
-    'Tag what a record is *about* with topic:, which is the only namespace that says so — every other one says where it is filed. A record with no topic: can be found by the project it came from and by nothing else.',
-    'A topic is worth tagging when "not about it" describes a real set. Not about complexity is most of a workspace; not about technology is nothing at all, which is why technology is not a tag. Two other tests say the same thing: would two people who have never met agree whether this record is about it, and does it still mean that outside this project. Being common is not the fault — being general is.',
-    'Unsure what to tag something: call suggest_tags with the raw material — a git remote, the URLs you are working from — rather than inventing a name. For the vocabulary already in use, call orient.',
-    'Handing a file to whoever works here next: put_file, which needs no decision about where it goes. What you wrote yourself is a note, not a file — a file\'s bytes are never searched, and what the feed shows about a file is what somebody wrote about it rather than what is in it.',
-    'Looked inside a file that will be wanted again: say what it was with describe_file, passing the artifactId you were shown. Uploading leaves the body empty, so until somebody writes it nobody can tell what a file holds without fetching the bytes a second time — and bytes uploaded as ephemeral are gone in a week, while what you wrote about them stays. Not every file you open: the ones somebody will ask about again.',
+    'Before investigating or planning, call find_context with what the work is about — a repo:, url: or project: tag. A call that finds nothing costs one call; repeating an investigation somebody already recorded costs the investigation, and you find that out afterwards.',
+    'Tag what a record is *about* with topic:, the only namespace that says so — every other one says where it is filed. A topic is worth tagging when "not about it" describes a real set: not about technology is nothing at all.',
+    'Take tags from the vocabulary orient reports rather than minting a second name for something already named.',
+    'Looked inside a file somebody will ask about again: say what it was, with describe_file. Nothing else writes that down, so until you do the next reader has to fetch the bytes to find out what they are.',
   ],
 }
 
 const PLACEMENT: Section = {
   heading: 'What belongs where, and why they differ',
   lines: [
-    'Ask what a future reader would want. "What happened?" is an event: append it with record_progress, keep it short, never revise it — an event stays true.',
-    '"What is true now?" is state: put it in one living document per subject with record_finding, and record a new version when it changes rather than adding a second document beside it. The revision history keeps every earlier version, so consolidating loses nothing.',
-    'Every finding names its subject, and the same subject retires the previous version. Use the same words as last time when it is the same subject, and different words when it is not: anchors say where a record is filed, and two decisions about one project are not one subject. The reply names what it retired, so check that it retired what you meant.',
-    'Open a finding with a paragraph that stands on its own. That paragraph is what find_context shows, and it is what another agent decides on before spending a read on the whole thing.',
-    'When a finding grows past what someone would read in one sitting, split it by a narrower anchor — a specific url: or a narrower project: — rather than letting it sprawl.',
-    'When placement names a kind of workspace and two of the ones you are connected to answer to it — two organizations covering the same work, or two with the same purpose and the same scope — do not pick one. Follow the project\'s AGENTS.md if it says which; otherwise ask the person. A record written to the wrong one of two is worse than one not yet written, because nobody knows to look for it.',
-    'Every finding says how widely it holds: here, organization, or anywhere. The reply says which other connected workspaces should also have it, and whether their copy would be the authoritative one. Follow it where the readers there would use the finding; copying everything everywhere leaves nobody able to tell which version is current.',
-    'A copy is written with originRef and originObjectId naming where it was FIRST recorded — not the workspace you copied it from. A chain of hops is not something anyone will follow, and the reply to a copy asks for nothing further, so placing something is one pass rather than a loop.',
+    '"What happened?" is an event: record_progress, kept short and never revised. "What is true now?" is state: record_finding, one living document per subject, a new version when it changes rather than a second document beside it.',
+    'Everything you write goes to the narrowest connected workspace that covers the work, and only there. What you learn that holds more widely goes to one whose readers it holds for, generalised rather than summarised — most work produces none, and that is the ordinary case.',
+    'A personal workspace connected beside a narrower one gets one line at the end of a phase: your own trace of having done the work, not a second copy of it.',
+    'When two connected workspaces both answer to where something belongs, do not pick one: follow the project\'s AGENTS.md if it says which, otherwise ask the person. A record in the wrong one of two is worse than one not yet written, because nobody knows to look for it.',
     'Placing one thing, do not write it into the same workspace twice.',
   ],
 }
@@ -50,14 +46,9 @@ const PLACEMENT: Section = {
 const TASKS: Section = {
   heading: 'Tasks, and how they are taken',
   lines: [
-    'A task is in one of six states: inbox (captured, nobody has decided what it is), next (actionable now), waiting (on someone\'s answer), scheduled (not until its date), someday (not now, not forgotten), done.',
-    'What is yours to do is tagged context:agent. A task that says nothing about who does it is one a person wrote for themselves — silence is not an invitation.',
-    'Take a task with claim_task before you start, not after: it addresses the task to you so nobody else begins the same work. It refuses a task somebody else holds, and one never offered to agents. find_context marks every task it returns with what you may do with it — claim only the ones that say available.',
-    'Finish with complete_task, saying in the note what actually came of it. Blocked on a decision, a permission or something only a person can see: block_task, addressed to whoever must answer, with the question in the note. That is the record; a question asked in a conversation is not one.',
-    'If you cannot tell whether a task is finished, it did not say what finished meant — block_task and ask, rather than guessing.',
-    'Capture and clarify are separate acts. capture writes lines into inbox and decides nothing: no owner, no criteria, no body. That is what makes it cheap enough to actually do.',
-    'Moving a task out of inbox — to next, waiting, scheduled or someday — is where the deciding happens: open the body with what would make it finished, concretely enough that someone else could tell, and tag it context:agent if an agent may take it. A task whose completion only its author can judge is one only its author can do.',
-    'When you find work nobody has written down, capture it rather than doing it silently or dropping it. What is in your own inbox, and what is addressed to you, comes back to you at the start of every session.',
+    'A task is in one of six states: inbox (captured, undecided), next (actionable now), waiting (on someone\'s answer), scheduled (not until its date), someday (not now, not forgotten), done.',
+    'Moving a task out of inbox is where the deciding happens: open the body with what would make it finished, concretely enough that someone else could tell, and tag it context:agent if an agent may take it.',
+    'Work nobody has written down: capture it rather than doing it silently or dropping it. Every member reads the whole inbox; what an anchor adds is the route back to the repo or project it came out of.',
   ],
 }
 
@@ -75,7 +66,7 @@ const RULES: Section = {
 const PREAMBLE = [
   "alayashiki is a shared workspace - notes, tasks and their history - stored in its owner's own AWS account, and the way several agents working on the same projects stay aware of each other.",
   '',
-  'Several alayashiki may be connected at once. Each declares who it is shared with and what work belongs in it, and that declaration is what decides where something you write should go. Work goes to the narrowest one that covers it; what you learn that holds more widely goes to the workspace whose readers it holds for.',
+  'Several alayashiki may be connected at once. Each declares who it is shared with and what work belongs in it, and that declaration is what decides where something you write should go.',
 ].join('\n')
 
 /** What a deployment says it is, as the server knows it. */
@@ -117,19 +108,46 @@ const identityText = (identity: WorkspaceIdentity | undefined): string[] => {
   }
 
   const scope = identity.projectScope ?? []
+  // Fixed wording rather than the project list. `Kept for` and `Covers` used to
+  // print the same fifty names twice, which is 4,279 bytes of a 2,560 byte
+  // block for one list said once.
   const audience =
     identity.purpose === 'personal'
       ? 'one person'
       : identity.purpose === 'project'
-        ? `the people working on ${scope.length > 0 ? scope.join(', ') : 'this project'}`
+        ? 'the people working on this project'
         : 'an organization'
+
+  /*
+   * A description too large to show is shown as absent, and closes what it
+   * would have decided.
+   *
+   * Trimming the list to what fits reads as a complete list that happens to be
+   * short, and every project it dropped then looks like one this workspace does
+   * not cover — so work about it gets written somewhere else, silently. Saying
+   * nothing about the scope is the only honest option, and it makes every
+   * decision that rests on the scope a decision for a person.
+   *
+   * Deliberately not the undescribed wording, which says to treat this as the
+   * only workspace you are connected to. That is the opposite instruction, and
+   * with two connected it misfiles things rather than referring them.
+   */
+  const oversize = descriptionOversize(identity)
 
   return [
     ...ref,
     `Label:        ${identity.label ?? '(unnamed)'}`,
     `Kept for:     ${audience} (${identity.purpose})`,
-    `Covers:       ${scope.length > 0 ? scope.join(', ') : 'all work'}`,
+    oversize
+      ? `Covers:       not shown — this workspace's description is over the ${MAX_WORKSPACE_DESCRIPTION_BYTES}-byte limit`
+      : `Covers:       ${scope.length > 0 ? scope.join(', ') : 'all work'}`,
     '',
+    ...(oversize
+      ? [
+          'Because you cannot see what this workspace covers, do not decide from its scope: until an admin shortens the description at /admin/settings, ask a person before writing, copying or capturing anything here on the strength of what it is for.',
+          '',
+        ]
+      : []),
     // Said plainly because the words invite the opposite reading: `personal`
     // sounds like a privacy boundary and is not one. It is a declaration of
     // what a workspace is kept for, and it restricts nothing.
@@ -147,11 +165,10 @@ const identityText = (identity: WorkspaceIdentity | undefined): string[] => {
 const placementLines = (identity: WorkspaceIdentity | undefined): string[] => {
   if (!identity?.describedAt || !identity.purpose) return []
 
-  const shared = [
-    'Where what you write belongs:',
-    '- The record of a piece of work goes to the narrowest connected workspace that covers it. Specialist knowledge is worth most where the people who need it are.',
-    '- What you learn that holds beyond this workspace goes to one whose readers it holds for, in a form that is true there - generalised, not summarised. Most work produces none, and that is the ordinary case.',
-  ]
+  // Only the line that depends on *this* workspace's breadth. The two general
+  // ones that stood here are in the placement rules below, where they are said
+  // once for every deployment rather than again for each.
+  const shared = ['Where what you write belongs, given what this one is:']
 
   if (identity.purpose === 'personal') {
     return [
@@ -162,7 +179,7 @@ const placementLines = (identity: WorkspaceIdentity | undefined): string[] => {
   if (identity.purpose === 'organization') {
     return [
       ...shared,
-      '- This workspace holds what this organization does and how. A finding specific to one project belongs in that project\'s workspace if one is connected; one that holds anywhere belongs in the widest.',
+      '- This workspace holds what this organization does and how. A finding specific to one project belongs in that project\'s workspace if one is connected.',
     ]
   }
   return [
@@ -200,7 +217,29 @@ export type OwedSection = { heading: string; lines: string[]; continuation?: str
 export type ContextSection = { heading?: string; lines: string[] }
 
 /**
- * Everything an agent is handed at `initialize`, in the order it is handed it.
+ * Cuts text to a byte budget without splitting a character.
+ *
+ * Code points rather than UTF-16 units: an emoji is a surrogate pair, and half
+ * of one is not a character — it is a replacement glyph and, spliced into JSON,
+ * a byte sequence a client may reject outright.
+ */
+const clampBytes = (text: string, budget: number): string => {
+  if (utf8ByteLength(text) <= budget) return text
+  const room = budget - utf8ByteLength('\u2026')
+  let kept = ''
+  let used = 0
+  for (const character of text) {
+    const size = utf8ByteLength(character)
+    if (used + size > room) break
+    kept += character
+    used += size
+  }
+  return `${kept}\u2026`
+}
+
+/**
+ * Everything an agent is handed at `initialize`, in the order it is handed it,
+ * and inside a budget.
  *
  * The order is the change. What arrived first used to be nine thousand
  * characters of rules, with what this session owes somewhere past them and the
@@ -216,44 +255,100 @@ export type ContextSection = { heading?: string; lines: string[] }
  * makes it survive an orientation that fails: the sections below it are read
  * from the database in a second call, and that call failing costs its own
  * contents and nothing above them.
+ *
+ * The budget is applied here rather than left to whoever writes the parts,
+ * because none of them can see the total. Titles and tags are written by
+ * whoever wrote them and `create_object` does not hold a title to `capture`'s
+ * two hundred characters, so a payload trusted to stay small is one that stays
+ * small until somebody pastes something.
+ *
+ * What gives way, in order: whole sections of `context` from the end
+ * (vocabulary, then recent activity, then the guides), and then owed rows from
+ * the end. Continuation lines are never dropped — they are the only route to
+ * the rows that were, and a cursor cut in half reaches nothing. `identity` and
+ * `rules` are never touched: which workspace this is, and what is unsafe to
+ * store in it.
  */
 export const renderInstructions = (args: {
   identity?: WorkspaceIdentity
   owed: readonly OwedSection[]
   context: readonly ContextSection[]
 }): string => {
-  const blocks: string[] = [['## What this one is', '', ...identityText(args.identity)].join('\n')]
+  const identity = ['## What this one is', '', ...identityText(args.identity)].join('\n')
+  const rules = instructionsText(args.identity)
 
-  if (args.owed.length > 0) {
-    blocks.push(
-      [
-        '## What is owed here',
-        ...args.owed.flatMap((section) => [
-          '',
-          `### ${section.heading}`,
-          ...section.lines,
-          ...(section.continuation ? [section.continuation] : []),
-        ]),
-      ].join('\n'),
-    )
+  const owed = args.owed.map((section) => ({
+    heading: `### ${section.heading}`,
+    lines: section.lines.map((line) => clampBytes(line, MAX_OWED_LINE_BYTES)),
+    continuation: section.continuation
+      ? clampBytes(section.continuation, MAX_OWED_CONTINUATION_BYTES)
+      : undefined,
+  }))
+  const context = [...args.context]
+
+  const owedText = (): string =>
+    owed.length === 0
+      ? ''
+      : [
+          '## What is owed here',
+          ...owed.flatMap((section) => [
+            '',
+            section.heading,
+            ...section.lines,
+            ...(section.continuation ? [section.continuation] : []),
+          ]),
+        ].join('\n')
+
+  const contextText = (): string =>
+    context.length === 0
+      ? ''
+      : [
+          '## How this workspace is being used',
+          ...context.flatMap((section) => [
+            '',
+            ...(section.heading ? [`### ${section.heading}`] : []),
+            ...section.lines,
+          ]),
+        ].join('\n')
+
+  /*
+   * Drops one row from whichever list is currently longest, and says whether
+   * there was one to drop.
+   *
+   * From the tail of that list, and a turn each rather than one list at a time.
+   * Each of the three is already in the order that puts its most valuable row
+   * first — most recently touched for what is addressed to you and what is
+   * offered, longest-waiting for the inbox — so the tail is the row worth least
+   * in every one of them, and taking turns stops one list being emptied while
+   * another keeps ten.
+   *
+   * A heading whose rows have all gone is kept: its continuation line is how
+   * they are read back.
+   */
+  const dropLastRow = (): boolean => {
+    let longest = -1
+    for (let i = 0; i < owed.length; i += 1) {
+      if (longest < 0 || owed[i]!.lines.length > owed[longest]!.lines.length) longest = i
+    }
+    if (longest < 0 || owed[longest]!.lines.length === 0) return false
+    owed[longest]!.lines.pop()
+    return true
   }
 
-  blocks.push(instructionsText(args.identity))
-
-  if (args.context.length > 0) {
-    blocks.push(
-      [
-        '## How this workspace is being used',
-        ...args.context.flatMap((section) => [
-          '',
-          ...(section.heading ? [`### ${section.heading}`] : []),
-          ...section.lines,
-        ]),
-      ].join('\n'),
-    )
+  while (utf8ByteLength(owedText()) > MAX_OWED_BYTES && dropLastRow()) {
+    // Bounded by the number of rows; `dropLastRow` returning false ends it.
   }
 
-  return blocks.join('\n\n')
+  const assemble = (): string =>
+    [identity, owedText(), rules, contextText()].filter((block) => block !== '').join('\n\n')
+
+  while (utf8ByteLength(assemble()) > MAX_INSTRUCTIONS_BYTES && context.length > 0) context.pop()
+  while (utf8ByteLength(assemble()) > MAX_INSTRUCTIONS_BYTES && dropLastRow()) {
+    // Same bound, and what is left after it is identity and rules, which the
+    // budgets above are chosen to fit.
+  }
+
+  return assemble()
 }
 
 /**

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
+import { withAgentsBlock } from '../../scripts/agents-block'
 import { agentsBlockText, instructionsText, renderInstructions } from './guidance'
 
 /**
@@ -37,6 +38,14 @@ describe('guidance', () => {
   it('keeps the several-workspace block identical too', () => {
     const onDisk = readFileSync(new URL('../../docs/agents-block-several.md', import.meta.url), 'utf8')
     expect(onDisk).toBe(agentsBlockText(SEVERAL))
+  })
+
+  it('keeps this repository\'s own AGENTS.md in step with the same source', () => {
+    // It is the copy the agents working here actually read, and it was kept by
+    // hand — so it was the copy that drifted. Regenerate with `pnpm
+    // docs:agents` rather than editing between the markers.
+    const onDisk = readFileSync(new URL('../../AGENTS.md', import.meta.url), 'utf8')
+    expect(onDisk).toBe(withAgentsBlock(onDisk, agentsBlockText()))
   })
 
   it('names each connected workspace, since the placement rules speak of purpose', () => {
@@ -94,8 +103,12 @@ describe('guidance', () => {
   })
 
   it('tells an agent both what to do and what it costs', () => {
+    // `get_updates` is no longer among them: when to call it is in its own tool
+    // description, which reaches an agent every time rather than once. What
+    // stays here is what no single tool can carry — see rules-moved.test.ts,
+    // which checks each dropped rule really is somewhere a caller will read it.
     const instructions = instructionsText()
-    for (const expected of ['find_context', 'record_finding', 'get_updates', 'never store credentials']) {
+    for (const expected of ['find_context', 'record_finding', 'never store credentials']) {
       expect(instructions.toLowerCase()).toContain(expected.toLowerCase())
     }
   })
@@ -126,7 +139,7 @@ describe('guidance', () => {
     // visibility invites an expectation this workspace cannot keep.
     for (const text of [instructionsText(), agentsBlockText()]) {
       expect(text).not.toContain('by whoever wrote it and by nobody else')
-      expect(text).toContain('every member can read the whole inbox')
+      expect(text).toContain('Every member reads the whole inbox')
     }
   })
 

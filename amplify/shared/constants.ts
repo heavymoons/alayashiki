@@ -82,12 +82,56 @@ export const RESERVATION_MS = 60 * 60 * 1000
 export const personalGuideObjectId = (memberId: string): string => `guide-${memberId}`
 
 /**
- * How much of a guide is carried into every session.
+ * How much of a guide `orient` will hand back when it is asked directly.
  *
- * The orientation payload is paid at every connection, so this is a rule rather
- * than a preference — it is the failure mode CLAUDE.md files reach on their own.
+ * The instructions no longer carry a guide's body at all — they carry its title
+ * and its id, because two guides at four thousand characters each is eight
+ * thousand of a sixteen thousand byte payload, spent on text the session may
+ * never need. An agent that wants one calls `get_object`.
  */
 export const GUIDE_CHARACTER_CAP = 4000
+
+/**
+ * What a workspace's own description may come to, in UTF-8 bytes.
+ *
+ * The label and every project in the scope, added together. It is a limit on
+ * the *input* rather than on what is rendered, because the rendered form cannot
+ * be shortened without breaking what it is for: a session decides whether a
+ * project belongs to this workspace by reading the list, and "and 44 more"
+ * makes that undecidable for the projects it hides.
+ *
+ * Two thousand bytes is roughly fifty project names in Japanese, which is
+ * `MAX_PROJECT_SCOPE`, and far more in English.
+ */
+export const MAX_WORKSPACE_DESCRIPTION_BYTES = 2048
+
+/**
+ * What the whole of `initialize.instructions` may come to, in UTF-8 bytes.
+ *
+ * Clients truncate, and the one this was measured against cut at about ten
+ * thousand characters with two workspaces connected. A payload bounded here is
+ * a payload whose *own* order decides what a session keeps, rather than
+ * whichever client is on the other end.
+ */
+export const MAX_INSTRUCTIONS_BYTES = 16_384
+
+/**
+ * The three parts of that payload with a floor under them, and one line's cap.
+ *
+ * `identity` and `rules` are never cut: which workspace this is, and what is
+ * unsafe to store in it. They fit because the description above is bounded and
+ * the rules are fixed text — 2,560 + 5,120 + 4,096 is 11,776, comfortably
+ * inside the ceiling, so `context` gets what is left and gives it back first.
+ *
+ * A continuation line is exempt from the row cap and has its own. It carries a
+ * sealed cursor, which is four hundred bytes or so and is worth nothing cut in
+ * half — and it is the only way back to the rows that were not printed.
+ */
+export const MAX_IDENTITY_BYTES = 2560
+export const MAX_RULES_BYTES = 4096
+export const MAX_OWED_BYTES = 5120
+export const MAX_OWED_LINE_BYTES = 200
+export const MAX_OWED_CONTINUATION_BYTES = 600
 
 /** `Bootstrap` is a deployment singleton, older than any workspace. */
 export const BOOTSTRAP_PK = 'bootstrap'

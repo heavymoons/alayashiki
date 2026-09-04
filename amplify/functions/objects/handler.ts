@@ -85,6 +85,7 @@ import {
   captureProjectTag,
   claimableByAgent,
   contextKinds,
+  descriptionOversize,
   holdersOf,
   matchesContext,
   taskAvailability,
@@ -3284,6 +3285,13 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
       holds,
       isCopy: Boolean(originRef),
       originRef,
+      // Read from the stored row, because that is what a session was shown —
+      // or, in this case, was not shown. The advice and the instructions have
+      // to agree about which workspaces cannot say what they cover.
+      descriptionOversize: descriptionOversize({
+        label: workspace.label as string | undefined,
+        projectScope: (workspace.projectScope ?? []) as string[],
+      }),
     }),
   }
 }
