@@ -10,6 +10,7 @@ import {
   DynamoDBDocumentClient,
   GetCommand,
   QueryCommand,
+  TransactGetCommand,
   TransactWriteCommand,
 } from '@aws-sdk/lib-dynamodb'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
@@ -602,15 +603,52 @@ type DownloadArgs = { objectId: string; revisionId?: string | null; actorId?: st
  *
  * Only reached on the way to refusing, so a file whose revision carries its own
  * snapshot — every file written since — pays nothing for this.
+ *
+ * **The object and the facet are read as one transaction, and that is the whole
+ * point of this function.** Two strongly consistent reads are each current when
+ * they happen and say nothing about each other: `completeUpload` moves
+ * `currentRevisionId` and `currentArtifactId` together, so a commit landing
+ * between two separate reads yields the old revision beside the new artifact.
+ * Recovering from that pair would answer with the revision the caller asked
+ * about and the bytes of a different one — precisely the thing this endpoint
+ * promises never to do, and the reason `ConsistentRead` on each read was not
+ * enough.
+ *
+ * Being current is then checked against *that* pair rather than against the
+ * earlier read, because the facet speaks only for what the file is now. A
+ * revision that stopped being current in between is one this cannot speak for
+ * at all, so it says so instead of guessing across the interval. Answering
+ * about whatever became current instead would be answering a question nobody
+ * asked, one read later, with the same problem one level down.
  */
-const recoverFromFacet = async (objectId: string): Promise<ArtifactSnapshot | undefined> => {
-  const { Item: facet } = await db.send(
-    new GetCommand({
-      TableName: table('FILE_FACET_TABLE'),
-      Key: { workspaceId: WORKSPACE_ID, objectId },
-      ConsistentRead: true,
+const recoverFromFacet = async (
+  objectId: string,
+  revisionId: string,
+): Promise<ArtifactSnapshot | undefined> => {
+  const { Responses } = await db.send(
+    new TransactGetCommand({
+      TransactItems: [
+        {
+          Get: {
+            TableName: table('OBJECT_TABLE'),
+            Key: { workspaceId: WORKSPACE_ID, objectId },
+          },
+        },
+        {
+          Get: {
+            TableName: table('FILE_FACET_TABLE'),
+            Key: { workspaceId: WORKSPACE_ID, objectId },
+          },
+        },
+      ],
     }),
   )
+  const object = Responses?.[0]?.Item
+  const facet = Responses?.[1]?.Item
+
+  if (String(object?.currentRevisionId) !== revisionId) {
+    throw new Error('this file changed while the link was being made; ask again')
+  }
   if (!facet?.currentArtifactId) return undefined
   return recoverSnapshot(db, table('REVISION_TABLE'), objectId, String(facet.currentArtifactId))
 }
@@ -663,11 +701,16 @@ const getDownloadUrl = async (event: ResolverEvent<DownloadArgs>) => {
    * Recovery is confined to the current revision because the facet speaks only
    * for what the file is now; an older revision that recorded nothing is left
    * recording nothing rather than being handed today's bytes under its date.
+   *
+   * The test here only decides whether it is worth going and looking — an
+   * explicitly named old revision needs no transactional read to be refused.
+   * Whether the revision is *really* current is settled inside, against the
+   * same read that produces the artifact id.
    */
   const snapshot =
     artifactSnapshotOf(revision) ??
     (revisionId === String(object.currentRevisionId)
-      ? await recoverFromFacet(objectId)
+      ? await recoverFromFacet(objectId, revisionId)
       : undefined)
   if (!snapshot) throw new Error('this revision has no uploaded body')
 
