@@ -1714,8 +1714,9 @@ const schema = a
     /**
      * Write down several things at once, deciding nothing about any of them.
      *
-     * Everything lands in `inbox` with an empty body and no routing tags. What
-     * it costs to capture is what decides whether capture happens at all, and a
+     * Everything lands in `inbox` with an empty body and with nothing said
+     * about who does it — only about where it is filed. What it costs to
+     * capture is what decides whether capture happens at all, and a
      * turn that ends with the remaining work named only in a sentence to a
      * person is a turn whose work the next session cannot find.
      *
@@ -1755,7 +1756,13 @@ const schema = a
       .arguments({
         /** One line per task. An item containing newlines becomes several. */
         items: a.string().array().required(),
-        /** A bare project name; the `project:` namespace is added here. */
+        /**
+         * Where these are filed: `repo:`, `url:` or `project:` tags, the same
+         * ones `findContext` takes and kept as they are given. How many lines
+         * fit depends on how many of these there are.
+         */
+        anchors: a.string().array(),
+        /** A bare project name, for callers written before `anchors`. */
         project: a.string(),
         actorId: a.string(),
         agent: a.string(),

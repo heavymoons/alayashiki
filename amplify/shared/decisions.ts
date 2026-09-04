@@ -224,7 +224,7 @@ export const addressedTo = (
  */
 export const captureLines = (
   items: readonly string[],
-  limits: { maxItems: number; maxTitleLength: number },
+  limits: { maxItems: number; maxTitleLength: number; maxItemsBecause?: string },
 ): string[] => {
   const lines: string[] = []
   const seen = new Set<string>()
@@ -251,18 +251,17 @@ export const captureLines = (
 
   if (lines.length === 0) throw new Error('there is nothing to capture')
   if (lines.length > limits.maxItems) {
-    throw new Error(`at most ${limits.maxItems} lines can be captured at once; this is ${lines.length}`)
+    // The limit moves with the tags the batch carries, so it says what it is
+    // and why: a caller told "at most 14" by a tool documented as taking 20 has
+    // no way to see that dropping an anchor is the other way out.
+    const because = limits.maxItemsBecause ? ` ${limits.maxItemsBecause}` : ''
+    throw new Error(
+      `at most ${limits.maxItems} lines can be captured at once${because}; this is ${lines.length}`,
+    )
   }
   return lines
 }
 
-/**
- * The `project:` tag a capture carries, from a name given either way round.
- *
- * Callers pass a bare name, but one that has read the vocabulary will pass the
- * finished tag; accepting both costs a line and removes a whole class of
- * `project:project:x`.
- */
 /**
  * The tag a work log is filed under, from whatever the caller called the work.
  *
@@ -280,6 +279,15 @@ export const workLogTag = (project: string): string => {
   return /^[a-z][a-z0-9-]*:/i.test(trimmed) ? normalizeTagValue(trimmed) : `project:${normalizeTagValue(trimmed)}`
 }
 
+/**
+ * The `project:` tag a capture carries, from a name given either way round.
+ *
+ * This is `capture`'s compatibility path, kept for callers written before it
+ * took anchors. It means what it always meant — a bare project name, with the
+ * namespace added here — and a caller with a `repo:` or `url:` tag in hand
+ * wants `anchors`, which keeps a namespace it is given rather than burying it
+ * under `project:`.
+ */
 export const captureProjectTag = (project: string | null | undefined): string | undefined => {
   const trimmed = project?.trim()
   if (!trimmed) return undefined

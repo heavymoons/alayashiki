@@ -13,7 +13,7 @@ import type { TransactWriteCommandInput } from '@aws-sdk/lib-dynamodb'
 import { createHash } from 'node:crypto'
 
 import {
-  CAPTURE_MAX_ITEMS,
+  CAPTURE_MAX_ROUTING_TAGS,
   CAPTURE_MAX_TITLE_LENGTH,
   DEFAULT_TASK_STATUS,
   DRIVE_PAGE_SIZE,
@@ -27,6 +27,7 @@ import {
   TEMP_DIRECTORY_OBJECT_ID,
   WORKSPACE_GUIDE_OBJECT_ID,
   WORKSPACE_ID,
+  captureMaxItems,
   personalGuideObjectId,
 } from '../../shared/constants'
 import type { ObjectKind, TaskStatus } from '../../shared/constants'
@@ -81,6 +82,7 @@ import {
 import { diffTags, mergeMachineTags } from '../../shared/tags'
 import {
   RECENT_WEEKS,
+  captureRoutingTags,
   isoWeek,
   namespaceOf,
   weekAttribute,
@@ -1192,6 +1194,7 @@ const listTasks = async (event: ResolverEvent<TasksArgs>) => {
 
 type CaptureArgs = {
   items: string[]
+  anchors?: string[] | null
   project?: string | null
   actorId?: string | null
   agent?: string | null
@@ -1207,13 +1210,13 @@ type CaptureArgs = {
 export const captureTransactItems = (args: {
   lines: readonly string[]
   objectIds: readonly string[]
-  projectTag?: string
+  routingTags?: readonly string[]
   memberId: string
   agent?: string | null
   now: string
 }): NonNullable<TransactWriteCommandInput['TransactItems']> => {
   const { lines, objectIds, memberId, now } = args
-  const routing = args.projectTag ? [args.projectTag] : []
+  const routing = args.routingTags ?? []
 
   return lines.flatMap((title, index) => {
     const objectId = objectIds[index]!
@@ -1273,8 +1276,13 @@ export const captureTransactItems = (args: {
  * The cost of capture is what determines whether it happens at all: an agent
  * that must choose a kind, a status and a set of tags for each line will end a
  * turn having named its remaining work only in a sentence to the user, where
- * the next session cannot find it. So this asks for lines and nothing else,
- * and everything it writes lands in `inbox` — captured, not yet decided on.
+ * the next session cannot find it. So this asks for lines and for where they
+ * are filed, and nothing else; everything it writes lands in `inbox` —
+ * captured, not yet decided on.
+ *
+ * How many lines fit depends on how many tags they carry, because both are
+ * spent out of the one transaction. The count is worked out before the lines
+ * are counted, so the refusal can name the limit that actually applied.
  *
  * All or nothing. With a return value that says only what was written, a
  * partial success would leave the caller unable to tell what to retry, and a
@@ -1282,11 +1290,22 @@ export const captureTransactItems = (args: {
  */
 const capture = async (event: ResolverEvent<CaptureArgs>) => {
   const member = await requireMember(event)
-  const lines = captureLines(event.arguments.items ?? [], {
-    maxItems: CAPTURE_MAX_ITEMS,
-    maxTitleLength: CAPTURE_MAX_TITLE_LENGTH,
-  })
   const projectTag = captureProjectTag(event.arguments.project)
+  const routingTags = captureRoutingTags([
+    ...(event.arguments.anchors ?? []),
+    ...(projectTag ? [projectTag] : []),
+  ])
+  if (routingTags.length > CAPTURE_MAX_ROUTING_TAGS) {
+    throw new Error(
+      `a capture may carry at most ${CAPTURE_MAX_ROUTING_TAGS} routing tags; this has ` +
+        `${routingTags.length}. Use create_object for something that needs more.`,
+    )
+  }
+  const lines = captureLines(event.arguments.items ?? [], {
+    maxItems: captureMaxItems(routingTags.length),
+    maxTitleLength: CAPTURE_MAX_TITLE_LENGTH,
+    maxItemsBecause: `with ${routingTags.length} routing tag${routingTags.length === 1 ? '' : 's'}`,
+  })
   const now = new Date().toISOString()
   const objectIds = lines.map(() => newId())
 
@@ -1295,7 +1314,7 @@ const capture = async (event: ResolverEvent<CaptureArgs>) => {
       TransactItems: captureTransactItems({
         lines,
         objectIds,
-        projectTag,
+        routingTags,
         memberId: member.memberId,
         agent: agentOf(event),
         now,
@@ -1305,12 +1324,12 @@ const capture = async (event: ResolverEvent<CaptureArgs>) => {
 
   // Once, for the whole batch, and after the transaction: statistics are not
   // worth failing a write over.
-  await updateTagStats(client, mergeMachineTags(projectTag ? [projectTag] : [], member.memberId), [], now)
+  await updateTagStats(client, mergeMachineTags(routingTags, member.memberId), [], now)
   console.log(
     JSON.stringify({
       event: 'objects.captured',
       count: lines.length,
-      project: projectTag,
+      anchors: routingTags,
       actorId: member.memberId,
     }),
   )
