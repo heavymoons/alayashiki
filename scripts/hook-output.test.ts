@@ -81,10 +81,13 @@ const behaviour: {
   emptyWithCursor: Set<string>
   /** Answers with a body of the wrong shape, which is not a failure `call` can see. */
   malformed: Set<string>
+  /** Owed lists that come back with no rows and a way to reach some. */
+  owedEmptyWithMore: Set<string>
 } = {
   failing: new Set(),
   emptyWithCursor: new Set(),
   malformed: new Set(),
+  owedEmptyWithMore: new Set(),
 }
 
 /** What a call is called, when `find_context` is two of them. */
@@ -103,7 +106,21 @@ const answer = (tool: string, args: Record<string, unknown>) => {
   if (behaviour.emptyWithCursor.has(key)) {
     return { findContext: { items: [], cursor: `!${key}-cursor` } }
   }
-  if (tool === 'orient') return ORIENT
+  if (tool === 'orient') {
+    if (behaviour.owedEmptyWithMore.size === 0) return ORIENT
+    const emptied = (name: string) =>
+      behaviour.owedEmptyWithMore.has(name)
+        ? { items: [], hasMore: true, cursor: `!${name}-only-a-cursor` }
+        : { items: [], hasMore: false }
+    return {
+      orient: {
+        identity: ORIENT.orient.identity,
+        myTasks: emptied('myTasks'),
+        agentQueue: emptied('agentQueue'),
+        inbox: emptied('inbox'),
+      },
+    }
+  }
   if (tool === 'get_updates') return { listChanges: { items: [], cursor: '!feed-cursor' } }
   if (tool === 'find_context') {
     return (args.kinds as string[])?.includes('task') ? TASKS : NOTES
@@ -144,6 +161,7 @@ const runWith = async (
   behaviour.failing = new Set()
   behaviour.emptyWithCursor = new Set()
   behaviour.malformed = new Set()
+  behaviour.owedEmptyWithMore = new Set()
   set(behaviour)
   try {
     return await run(mode, session)
@@ -151,6 +169,7 @@ const runWith = async (
     behaviour.failing = new Set()
     behaviour.emptyWithCursor = new Set()
     behaviour.malformed = new Set()
+    behaviour.owedEmptyWithMore = new Set()
   }
 }
 
@@ -347,5 +366,43 @@ describe('an answer that arrived and could not be used', () => {
     )
     expect(text).toContain('could not be read')
     expect(text).toContain('carried no feed')
+  })
+})
+
+/**
+ * The same rule, counted across every owed list rather than found again in one.
+ *
+ * There are three, and the condition — rows *or* a continuation — is about a
+ * section rather than about which list it happens to be. The hook and the
+ * server's own `initialize` both render these, so both are held to it, and the
+ * two are tested apart: a fix that reached only one of them fails only one of
+ * these files.
+ */
+describe.each([
+  // The third column is how the rest is reached. Only the offer carries a
+  // cursor — the other two continue through a different query, which is why
+  // this is asserted per list rather than as "a cursor appears somewhere".
+  ['myTasks', 'Addressed to you', 'list_tasks({mine: true'],
+  ['agentQueue', 'Offered to agents', '!agentQueue-only-a-cursor'],
+  ['inbox', 'Waiting to be sorted', 'list_tasks({status: "inbox"})'],
+])('an owed list with no rows and more behind it (%s)', (list, heading, reach) => {
+  it('prints the heading and the way to reach the rest', async () => {
+    const text = await runWith(`owed-empty-${list}`, (b) => b.owedEmptyWithMore.add(list))
+
+    expect(text).toContain(heading)
+    expect(text).toContain(reach)
+  })
+
+  it('leaves the other two out, since they have neither', async () => {
+    const text = await runWith(`owed-empty-only-${list}`, (b) => b.owedEmptyWithMore.add(list))
+
+    for (const [other, otherHeading] of [
+      ['myTasks', 'Addressed to you'],
+      ['agentQueue', 'Offered to agents'],
+      ['inbox', 'Waiting to be sorted'],
+    ]) {
+      if (other === list) continue
+      expect(text).not.toContain(otherHeading)
+    }
   })
 })

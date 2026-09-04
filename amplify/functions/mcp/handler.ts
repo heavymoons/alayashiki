@@ -136,6 +136,31 @@ type OrientationPayload = {
 }
 
 /**
+ * One owed list as a section, or nothing at all.
+ *
+ * The condition is rows *or* a way to reach them, and not rows alone. A
+ * tag-driven list walks a bounded number of index pages and then stops: four
+ * pages of tasks somebody else already holds come back with no rows, `hasMore`
+ * true, and a cursor pointing past them. Gating the section on the row count
+ * throws that cursor away, and the offer behind it is then unreachable from
+ * this session for good — the same fault as a heading dropped because its page
+ * of findings happened to be all superseded.
+ *
+ * Nothing is printed only when there is neither a row nor a continuation, which
+ * is the one case where "there is none of this" is a true thing to say.
+ */
+const owedSection = (
+  heading: string,
+  list: OwedList | null | undefined,
+  continuation: (cursor?: string | null) => string,
+): OwedSection | undefined => {
+  const items = list?.items ?? []
+  const more = list?.hasMore ? continuation(list.cursor) : undefined
+  if (items.length === 0 && !more) return undefined
+  return { heading, lines: items.map(owedLine), continuation: more }
+}
+
+/**
  * One owed row: its state, the id that opens it, and what it is.
  *
  * The id comes before the title because a row is cut from the right when it is
@@ -168,40 +193,31 @@ const orientationParts = async (
     })
 
     // Three lists, in the order a reader should act on them: what is already
-    // yours, what is anyone's to take, and what nobody has decided about. A
-    // list with nothing in it is left out rather than printed empty.
-    const owed: OwedSection[] = []
-    if (orient.myTasks && orient.myTasks.items.length > 0) {
-      owed.push({
-        heading: 'Addressed to you',
-        lines: orient.myTasks.items.map(owedLine),
-        continuation: orient.myTasks.hasMore
-          ? '- … more: list_tasks({mine: true, status: "next"}) or "waiting"'
-          : undefined,
-      })
-    }
-    if (orient.agentQueue && orient.agentQueue.items.length > 0) {
-      owed.push({
+    // yours, what is anyone's to take, and what nobody has decided about.
+    const owed = [
+      owedSection(
+        'Addressed to you',
+        orient.myTasks,
+        () => '- … more: list_tasks({mine: true, status: "next"}) or "waiting"',
+      ),
+      owedSection(
         // The one heading that invites a claim. Everything else here is owed
         // by somebody already, or is not decided enough to be owed at all.
-        heading: 'Offered to agents — claim_task one of these before starting it',
-        lines: orient.agentQueue.items.map(owedLine),
+        'Offered to agents — claim_task one of these before starting it',
+        orient.agentQueue,
         // With the cursor, because without it the call named here starts at the
         // top and re-offers the rows just printed.
-        continuation: orient.agentQueue.hasMore
-          ? `- … more: list_tasks({tags: ["context:agent"], status: "next", unheld: true${
-              orient.agentQueue.cursor ? `, cursor: "${orient.agentQueue.cursor}"` : ''
-            }})`
-          : undefined,
-      })
-    }
-    if (orient.inbox && orient.inbox.items.length > 0) {
-      owed.push({
-        heading: 'Waiting to be sorted — longest first',
-        lines: orient.inbox.items.map(owedLine),
-        continuation: orient.inbox.hasMore ? '- … more: list_tasks({status: "inbox"})' : undefined,
-      })
-    }
+        (cursor) =>
+          `- … more: list_tasks({tags: ["context:agent"], status: "next", unheld: true${
+            cursor ? `, cursor: "${cursor}"` : ''
+          }})`,
+      ),
+      owedSection(
+        'Waiting to be sorted — longest first',
+        orient.inbox,
+        () => '- … more: list_tasks({status: "inbox"})',
+      ),
+    ].filter((section): section is OwedSection => section !== undefined)
 
     const list = (rows: { title: string; tags: string[]; updatedAt: string }[]) =>
       rows.map((row) => `- ${row.title} [${row.tags.filter((t) => !t.startsWith('userId:')).join(' ')}]`)

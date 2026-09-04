@@ -321,12 +321,19 @@ const owedSections = (orient) => {
 
   const section = (heading, list, continuation) => {
     const items = list?.items ?? []
-    if (items.length === 0) return
+    // Rows *or* a way to reach them. A tag-driven list walks a bounded number
+    // of index pages and then stops, so four pages of tasks somebody else holds
+    // come back with no rows, `hasMore` true and a cursor past them — and
+    // hanging the heading off the row count throws that cursor away, leaving
+    // the offer behind it unreachable from this session. The same condition as
+    // the two `find_context` sections below.
+    const more = list?.hasMore && continuation ? continuation : undefined
+    if (items.length === 0 && !more) return
     for (const row of items) shown.add(row.objectId)
     out.push(`### ${heading}`, ...items.map(owedLine))
     // Never dropped, and never shortened. It is how the rest of a list is
     // reached, and half a cursor reaches nothing.
-    if (list.hasMore && continuation) out.push(continuation)
+    if (more) out.push(more)
   }
 
   section(
@@ -497,6 +504,11 @@ const prompt = async (workspace) => {
       .filter((row) => !row.deleted)
       .filter((row) => !anchor || (row.tags ?? []).includes(anchor))
       .slice(-5)
+    // Rows alone is the right condition *here*, and only because this feed's
+    // continuation was written to disk above rather than printed: the next
+    // prompt reads it back and carries on whether or not anything was shown.
+    // Every section whose continuation exists only on the page has to print
+    // when it has one, rows or no rows.
     if (rows.length === 0) return []
     return [
       `### Recently in ${await labelFor(workspace)} (no cursor yet, so this is the last few)`,
@@ -526,6 +538,8 @@ const prompt = async (workspace) => {
     // research, somebody's notes — and a hook that interrupts with noise is one
     // that gets switched off.
     .filter((row) => !anchor || (row.tags ?? []).includes(anchor))
+  // Same as above: the cursor was persisted before this filter ran, so nothing
+  // is out of reach when there is nothing to show.
   if (rows.length === 0) return []
 
   return [

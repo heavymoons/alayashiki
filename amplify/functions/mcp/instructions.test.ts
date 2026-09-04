@@ -97,6 +97,36 @@ describe('what arrives first', () => {
     expect(instructions).toContain('cursor: "!cursor-for-the-offer"')
   })
 
+  /*
+   * Counted from the rule rather than from the code that was wrong.
+   *
+   * The rule is that a section prints when it has rows *or* a continuation, and
+   * it is about sections, not about which list a section happens to be. There
+   * are three owed lists, so there are three places for it to apply — and each
+   * gets its own case here, because the fault was found in one of them and
+   * fixed one at a time twice already.
+   */
+  it.each([
+    ['myTasks', 'Addressed to you', 'list_tasks({mine: true'],
+    ['agentQueue', 'Offered to agents', '!only-a-cursor'],
+    ['inbox', 'Waiting to be sorted', 'list_tasks({status: "inbox"})'],
+  ])('prints the %s heading when it has no rows and a way to reach some', async (list, heading, reach) => {
+    // A tag-driven list stops after a bounded number of index pages, so a run
+    // of tasks somebody else holds comes back empty with a cursor pointing past
+    // them. Dropping the section there loses the only route to what follows.
+    answering(() => ({
+      ...ORIENT,
+      myTasks: { items: [], hasMore: false },
+      agentQueue: { items: [], hasMore: false },
+      inbox: { items: [], hasMore: false },
+      [list]: { items: [], hasMore: true, cursor: '!only-a-cursor' },
+    }))
+    const { instructions } = await connectionInstructions(caller)
+
+    expect(instructions).toContain(heading)
+    expect(instructions).toContain(reach)
+  })
+
   it('leaves out a list with nothing in it', async () => {
     answering(() => ({
       ...ORIENT,
