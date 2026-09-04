@@ -20,7 +20,8 @@ MCP endpoint: `https://<your deployment>.lambda-url.<region>.on.aws/` with `Auth
 - Tag what a record is *about* with topic:, which is the only namespace that says so — every other one says where it is filed. A record with no topic: can be found by the project it came from and by nothing else.
 - A topic is worth tagging when "not about it" describes a real set. Not about complexity is most of a workspace; not about technology is nothing at all, which is why technology is not a tag. Two other tests say the same thing: would two people who have never met agree whether this record is about it, and does it still mean that outside this project. Being common is not the fault — being general is.
 - Unsure what to tag something: call suggest_tags with the raw material — a git remote, the URLs you are working from — rather than inventing a name. For the vocabulary already in use, call orient.
-- Handing a file to whoever works here next: put_file, which needs no decision about where it goes. What you wrote yourself is a note, not a file — a file is not searched and its contents do not appear in the feed.
+- Handing a file to whoever works here next: put_file, which needs no decision about where it goes. What you wrote yourself is a note, not a file — a file's bytes are never searched, and what the feed shows about a file is what somebody wrote about it rather than what is in it.
+- Looked inside a file that will be wanted again: say what it was with describe_file, passing the artifactId you were shown. Uploading leaves the body empty, so until somebody writes it nobody can tell what a file holds without fetching the bytes a second time — and bytes uploaded as ephemeral are gone in a week, while what you wrote about them stays. Not every file you open: the ones somebody will ask about again.
 
 ### What belongs where, and why they differ
 

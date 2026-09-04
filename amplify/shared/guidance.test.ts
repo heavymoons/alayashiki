@@ -70,6 +70,25 @@ describe('guidance', () => {
     }
   })
 
+  it('tells an agent to write down what a file was, rather than leaving it to the tool list', () => {
+    // Behaviour that is a sequence — look at the bytes, then say what they were
+    // — is not inferred from the description of the second tool. An agent that
+    // is never told reaches for it when it happens to remember, which is not a
+    // convention. So it belongs in what arrives unasked, both ways.
+    for (const text of [instructionsText(), agentsBlockText()]) {
+      expect(text).toContain('describe_file')
+    }
+  })
+
+  it('no longer says a file cannot show its contents in the feed', () => {
+    // It could not, until there was a way to write them. Leaving the old
+    // sentence would tell an agent the thing it had just been asked to do has
+    // no effect.
+    for (const text of [instructionsText(), agentsBlockText()]) {
+      expect(text).not.toContain('its contents do not appear in the feed')
+    }
+  })
+
   it('states the premise that decides where this may be connected', () => {
     // The judgement is made once per environment by a person, and both
     // deliveries have to say so — it is the thing that makes the rest safe.
