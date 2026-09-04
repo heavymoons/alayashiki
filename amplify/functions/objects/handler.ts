@@ -272,6 +272,51 @@ const tagActions = (
   ]
 }
 
+/**
+ * Which bytes a revision is about — where they are, and until when.
+ *
+ * Carried on the revision rather than looked up, because `currentArtifactId`
+ * says what the file is *now* and a revision has to keep saying what it was.
+ * The artifact row expires on a TTL of its own, so a lookup would also stop
+ * answering while the revision still means something.
+ */
+type ArtifactSnapshot = {
+  artifactId: string
+  artifactVersionId?: string
+  artifactChecksumSha256?: string
+  artifactSize?: number
+  artifactDeclaredMimeType?: string
+  artifactS3Key?: string
+  artifactExpiresAt?: string
+}
+
+/**
+ * The snapshot a revision carries, if it carries one.
+ *
+ * A revision with no `artifactId` names no bytes — a file before its first
+ * upload, or a tombstone — and that is not the same as a snapshot with empty
+ * fields. Callers have to be able to tell the two apart, so this answers with
+ * nothing rather than with a hollow one.
+ */
+const artifactSnapshotOf = (
+  revision: Record<string, unknown> | undefined,
+): ArtifactSnapshot | undefined => {
+  if (!revision?.artifactId) return undefined
+  return {
+    artifactId: String(revision.artifactId),
+    artifactVersionId: revision.artifactVersionId ? String(revision.artifactVersionId) : undefined,
+    artifactChecksumSha256: revision.artifactChecksumSha256
+      ? String(revision.artifactChecksumSha256)
+      : undefined,
+    artifactSize: revision.artifactSize === undefined ? undefined : Number(revision.artifactSize),
+    artifactDeclaredMimeType: revision.artifactDeclaredMimeType
+      ? String(revision.artifactDeclaredMimeType)
+      : undefined,
+    artifactS3Key: revision.artifactS3Key ? String(revision.artifactS3Key) : undefined,
+    artifactExpiresAt: revision.artifactExpiresAt ? String(revision.artifactExpiresAt) : undefined,
+  }
+}
+
 const revisionItem = (args: {
   objectId: string
   revisionId: string
@@ -284,6 +329,11 @@ const revisionItem = (args: {
   createdAt: string
   /** Written, but not yet somebody's recent work: a file whose bytes are still coming. */
   unattributed?: boolean
+  /**
+   * The bytes this revision is about, for the paths that have some. Everything
+   * else — a note, a task, a rename — writes a revision that names none.
+   */
+  artifact?: ArtifactSnapshot
 }) => ({
   Put: {
     TableName: table('REVISION_TABLE'),
@@ -309,6 +359,7 @@ const revisionItem = (args: {
             actorPk: actorPk(WORKSPACE_ID, args.actorId),
             actorSk: actorSk(args.createdAt, args.revisionId),
           }),
+      ...(args.artifact ?? {}),
       __typename: 'ObjectRevision',
     },
     ConditionExpression: 'attribute_not_exists(revisionId)',
@@ -540,6 +591,12 @@ const writeRevision = async (args: {
   now: string
   kind: ObjectKind
   facet?: NonNullable<TransactWriteCommandInput['TransactItems']>
+  /**
+   * Carried forward onto the new revision, for a write about a file's bytes
+   * rather than about its body. Without it a revision would say the file has
+   * no bytes, which is what every reader takes "no snapshot" to mean.
+   */
+  artifact?: ArtifactSnapshot
 }): Promise<{ objectId: string; revisionId: string; updatedAt: string }> => {
   const revisionId = newId()
   const { objectId, now } = args
@@ -555,6 +612,7 @@ const writeRevision = async (args: {
       actorId: args.actorId,
       agent: args.agent,
       createdAt: now,
+      artifact: args.artifact,
     }),
     {
       Update: {
@@ -1724,6 +1782,140 @@ const putFile = async (event: ResolverEvent<PutFileArgs>) => {
     }),
   )
   return { objectId: created.objectId, revisionId, updatedAt: now, bucket: bucketId }
+}
+
+type DescribeFileArgs = {
+  objectId: string
+  artifactId: string
+  expectedRevisionId: string
+  content: string
+  actorId?: string | null
+  agent?: string | null
+}
+
+/**
+ * What a file turned out to be, written back beside the bytes it is about.
+ *
+ * A file is otherwise opaque to everything that reads without opening: the
+ * feed shows `Object.snippet`, and every upload path writes that empty. Once
+ * somebody has looked, the looking can be spent once instead of every time —
+ * which matters most for the files that cost the most to look at, since an
+ * image has to be carried whole and seen to be known at all.
+ *
+ * It is a path of its own rather than a loosened `updateObject`, because that
+ * one refuses a file deliberately: the tree's writes carry a parent check, a
+ * child counter and the tree version CAS, and none of that is needed here.
+ * What is needed instead is a second condition nothing else has.
+ *
+ * **Both conditions, in one transaction.** The revision compare-and-swap says
+ * the object has not moved on; `FileFacet.currentArtifactId` says the bytes
+ * have not been replaced. Neither implies the other, and the missing one is
+ * not a corner case: an agent that hits a conflict and retries by re-reading
+ * the current revision would pass the first condition while still describing
+ * the bytes it looked at, and a replacement in between would publish that
+ * description as the snippet of bytes nobody has seen.
+ */
+const describeFile = async (event: ResolverEvent<DescribeFileArgs>) => {
+  const member = await requireMember(event)
+  const { objectId, artifactId, expectedRevisionId } = event.arguments
+  const content = event.arguments.content ?? ''
+
+  const current = await loadObject(objectId)
+  if (current.kind !== 'file') {
+    // A note or a task is written through `updateObject`, which takes a title
+    // and tags too. Silently accepting one here would be a second, poorer way
+    // to write the same thing.
+    throw new Error('only a file has bytes to describe; use updateObject for a note or a task')
+  }
+
+  /*
+   * The revision the caller says they read, not the current one — the snapshot
+   * carried forward has to be the one they were looking at rather than one
+   * picked up along the way.
+   *
+   * Whether it is *still* the one is not decided here. It would be tempting to
+   * compare its `artifactId` with the argument and refuse early, and that check
+   * would be right every time it fired and worth nothing: it reads, and a
+   * replacement lands between a read and a write. The two conditions below are
+   * what actually holds, so they are left to hold it alone, where a test can
+   * take either one away and see which sentence stops being true.
+   *
+   * A revision naming no bytes is a different answer, and one no condition can
+   * give: a file before its first upload, or one whose latest revision came
+   * from a rename. `getDownloadUrl` refuses the same case in the same terms.
+   */
+  const seen = await loadRevision(objectId, expectedRevisionId)
+  if (!seen) throw new Error('conflict: no such revision of this file; read it again')
+  const snapshot = artifactSnapshotOf(seen)
+  if (!snapshot) {
+    throw new Error(
+      'the revision you read names no bytes; read the file again and describe what it names',
+    )
+  }
+
+  const now = new Date().toISOString()
+  const before = await loadTags(objectId)
+  const after = mergeMachineTags(
+    before.filter((tag) => !tag.startsWith('userId:')),
+    member.memberId,
+  )
+
+  try {
+    const written = await writeRevision({
+      objectId,
+      expectedRevisionId,
+      kind: current.kind,
+      // Unchanged. A description says what the bytes are, not what the file is
+      // called, and renaming is `renameNode`.
+      title: current.title,
+      content,
+      actorId: member.memberId,
+      agent: agentOf(event),
+      beforeTags: before,
+      afterTags: after,
+      now,
+      artifact: snapshot,
+      facet: [
+        {
+          /*
+           * The half of the guarantee the revision CAS cannot make.
+           *
+           * A check rather than an update: nothing about the file changes here,
+           * and asserting is all this needs. It fails when somebody replaced
+           * the bytes — `completeUpload` moves this and the revision together —
+           * and that failure is the difference between a description of these
+           * bytes and a description of bytes that are gone.
+           */
+          ConditionCheck: {
+            TableName: table('FILE_FACET_TABLE'),
+            Key: { workspaceId: WORKSPACE_ID, objectId },
+            ConditionExpression: 'currentArtifactId = :artifact',
+            ExpressionAttributeValues: { ':artifact': artifactId },
+          },
+        },
+      ],
+    })
+    console.log(
+      JSON.stringify({
+        event: 'file.described',
+        objectId,
+        artifactId,
+        bytes: utf8ByteLength(content),
+        actorId: member.memberId,
+      }),
+    )
+    return written
+  } catch (error) {
+    if (isConflict(error)) {
+      // One sentence for both conditions on purpose: the caller's answer to
+      // either is the same — read the file again, look at whatever it names
+      // now, and describe that.
+      throw new Error(
+        'conflict: this file changed since you read it; read it again and describe what it names now',
+      )
+    }
+    throw error
+  }
 }
 
 type TaggedTasksArgs = {
@@ -3332,6 +3524,8 @@ export const handler = async (event: ResolverEvent<never>) => {
       })
     case 'putFile':
       return putFile(event as unknown as ResolverEvent<PutFileArgs>)
+    case 'describeFile':
+      return describeFile(event as unknown as ResolverEvent<DescribeFileArgs>)
     case 'listTasksByTag':
       return listTasksByTag(event as unknown as ResolverEvent<TaggedTasksArgs>)
     case 'saveGuide':

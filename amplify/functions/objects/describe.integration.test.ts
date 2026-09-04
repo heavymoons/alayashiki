@@ -1,0 +1,378 @@
+import { createHash } from 'node:crypto'
+
+import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
+import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+
+import { WORKSPACE_ID } from '../../shared/constants'
+import { tagSk, workspaceObjectId } from '../../shared/keys'
+import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
+import { startFakeS3 } from '../../testing/s3'
+import type { FakeS3 } from '../../testing/s3'
+import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
+
+/**
+ * Writing back what a file turned out to be, and the two things that have to be
+ * true for it to be published.
+ *
+ * The pair is the whole point of this path, and a suite that only checked one
+ * of them would pass with the other deleted. So each condition gets a case in
+ * which it is the *only* one that can refuse: one where the object has moved on
+ * and the bytes have not, and one where the bytes have been replaced and the
+ * revision the caller holds is the current one. Take either condition out of
+ * the transaction and exactly one of these stops failing.
+ *
+ * Both handlers run for real, against a real DynamoDB and a bucket that behaves
+ * like one. The replacement in the second case is a genuine
+ * `initiate → PUT → complete`, because a fixture writing those rows by hand
+ * would be a fixture asserting the invariant it is supposed to be testing.
+ */
+const suffix = `desc${Date.now()}`
+const bucket = 'alayashiki-describe-test'
+const available = await localAvailable()
+const client = localClient()
+const db = DynamoDBDocumentClient.from(client)
+const env = tableEnvironment(suffix)
+
+type Handler = (event: unknown) => Promise<Record<string, unknown>>
+let objects: Handler
+let artifacts: Handler
+let fake: FakeS3
+let s3: S3Client
+
+const member = 'member-1'
+const identity = { sub: member }
+
+const call = (fieldName: string, args: Record<string, unknown>) =>
+  objects({ typeName: 'Mutation', fieldName, arguments: args, identity })
+
+const callArtifacts = (fieldName: string, args: Record<string, unknown>) =>
+  artifacts({ typeName: 'Mutation', fieldName, arguments: args, identity })
+
+const objectRow = async (objectId: string) => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: tableName('Object', suffix),
+      Key: { workspaceId: WORKSPACE_ID, objectId },
+      ConsistentRead: true,
+    }),
+  )
+  return Item
+}
+
+const revisionRow = async (objectId: string, revisionId: string) => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: tableName('ObjectRevision', suffix),
+      Key: { workspaceObjectId: workspaceObjectId(WORKSPACE_ID, objectId), revisionId },
+      ConsistentRead: true,
+    }),
+  )
+  return Item
+}
+
+const facetRow = async (objectId: string) => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: tableName('FileFacet', suffix),
+      Key: { workspaceId: WORKSPACE_ID, objectId },
+      ConsistentRead: true,
+    }),
+  )
+  return Item
+}
+
+const tagRows = async (objectId: string) => {
+  const { Items } = await db.send(
+    new QueryCommand({
+      TableName: tableName('ObjectTag', suffix),
+      KeyConditionExpression: 'workspaceObjectId = :k',
+      ExpressionAttributeValues: { ':k': workspaceObjectId(WORKSPACE_ID, objectId) },
+      ConsistentRead: true,
+    }),
+  )
+  return Items ?? []
+}
+
+/** A file with bytes behind it, made the way an agent makes one. */
+const drop = async (name: string, extra: Record<string, unknown> = {}) => {
+  const dropped = await call('putFile', {
+    name,
+    contentBase64: Buffer.from(`bytes of ${name}`).toString('base64'),
+    declaredMimeType: 'image/png',
+    ...extra,
+  })
+  const objectId = String(dropped.objectId)
+  const revisionId = String(dropped.revisionId)
+  const revision = await revisionRow(objectId, revisionId)
+  return { objectId, revisionId, artifactId: String(revision?.artifactId) }
+}
+
+/** Replaces a file's bytes exactly as the upload path does, and says what it wrote. */
+const replaceBytes = async (objectId: string, expectedRevisionId: string) => {
+  const body = Buffer.from('different bytes entirely')
+  const checksumSha256 = createHash('sha256').update(body).digest('base64')
+  const initiated = await callArtifacts('initiateUpload', {
+    objectId,
+    size: body.length,
+    checksumSha256,
+    retention: 'permanent',
+  })
+  const artifactId = String(initiated.artifactId)
+  await s3.send(
+    new PutObjectCommand({
+      Bucket: bucket,
+      Key: `pending/${artifactId}`,
+      Body: body,
+      ChecksumSHA256: checksumSha256,
+    }),
+  )
+  const committed = await callArtifacts('completeUpload', {
+    artifactId,
+    objectId,
+    expectedRevisionId,
+  })
+  return { artifactId, revisionId: String(committed.revisionId) }
+}
+
+beforeAll(async () => {
+  if (!available) return
+  await createTables(client, suffix)
+  fake = await startFakeS3(bucket)
+  useLocalEnvironment({ ...env, ARTIFACT_BUCKET: bucket })
+  // Read by the SDK at construction, so it has to be set before either handler
+  // module builds the clients it will use for the whole run.
+  process.env.AWS_ENDPOINT_URL_S3 = fake.endpoint
+  ;({ handler: objects } = (await import('./handler')) as never)
+  ;({ handler: artifacts } = (await import('../artifacts/handler')) as never)
+  s3 = new S3Client({})
+
+  await db.send(
+    new PutCommand({
+      TableName: tableName('Member', suffix),
+      Item: {
+        workspaceId: WORKSPACE_ID,
+        memberId: member,
+        role: 'admin',
+        status: 'active',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    }),
+  )
+  await db.send(
+    new PutCommand({
+      TableName: tableName('Workspace', suffix),
+      Item: { workspaceId: WORKSPACE_ID, adminCount: 1, treeVersion: 0, createdAt: 'now' },
+    }),
+  )
+  await db.send(
+    new PutCommand({
+      TableName: tableName('Object', suffix),
+      Item: {
+        workspaceId: WORKSPACE_ID,
+        objectId: 'root',
+        kind: 'directory',
+        title: 'root',
+        currentRevisionId: 'root-initial',
+        createdAt: 'now',
+        updatedAt: 'now',
+      },
+    }),
+  )
+  await db.send(
+    new PutCommand({
+      TableName: tableName('FileFacet', suffix),
+      Item: { workspaceId: WORKSPACE_ID, objectId: 'root', normalizedName: 'root', childCount: 0 },
+    }),
+  )
+}, 60_000)
+
+afterAll(async () => {
+  if (!available) return
+  await dropTables(client, suffix)
+  await fake.close()
+})
+
+describe.skipIf(!available)('describing a file', () => {
+  it('puts what was written where a reader who never opens the file will see it', async () => {
+    const file = await drop('screenshot.png')
+
+    // What every upload path leaves behind: a name, and a body nobody wrote.
+    // This is the state the whole path exists to end.
+    expect((await objectRow(file.objectId))?.snippet).toBe('')
+
+    const text = 'A screenshot of the sign-in screen, with the password field showing an error.'
+    const written = await call('describeFile', {
+      objectId: file.objectId,
+      artifactId: file.artifactId,
+      expectedRevisionId: file.revisionId,
+      content: text,
+    })
+
+    const object = await objectRow(file.objectId)
+    // `listChanges` returns this without reading a revision, so the feed shows
+    // what the file is from here on.
+    expect(object?.snippet).toBe(text)
+    expect(object?.currentRevisionId).toBe(written.revisionId)
+    expect(object?.title).toBe('screenshot.png')
+
+    const revision = await revisionRow(file.objectId, String(written.revisionId))
+    expect(revision?.content).toBe(text)
+    expect(revision?.parentRevisionId).toBe(file.revisionId)
+  })
+
+  it('carries the whole snapshot of the bytes it is about onto the new revision', async () => {
+    const file = await drop('kept.png', { retention: 'ephemeral' })
+    const before = await revisionRow(file.objectId, file.revisionId)
+
+    const written = await call('describeFile', {
+      objectId: file.objectId,
+      artifactId: file.artifactId,
+      expectedRevisionId: file.revisionId,
+      content: 'A red square, 1px.',
+    })
+    const after = await revisionRow(file.objectId, String(written.revisionId))
+
+    // Every field, not just the id. A revision missing the version, the key or
+    // the deadline stops being able to say what it names — `getDownloadUrl`
+    // reads all of them off the revision precisely so that it survives the
+    // artifact row expiring.
+    for (const field of [
+      'artifactId',
+      'artifactVersionId',
+      'artifactChecksumSha256',
+      'artifactSize',
+      'artifactDeclaredMimeType',
+      'artifactS3Key',
+      'artifactExpiresAt',
+    ]) {
+      expect(before?.[field], `${field} was not set up`).toBeDefined()
+      expect(after?.[field], `${field} was not carried forward`).toEqual(before?.[field])
+    }
+  })
+
+  it('moves the tag rows it left in place, so tag listings show it where it now belongs', async () => {
+    const file = await drop('tagged.png', { tags: ['topic:onboarding'] })
+    const before = (await tagRows(file.objectId)).find((row) => row.tag === 'topic:onboarding')
+    expect(before).toBeDefined()
+
+    const written = await call('describeFile', {
+      objectId: file.objectId,
+      artifactId: file.artifactId,
+      expectedRevisionId: file.revisionId,
+      content: 'The onboarding flow, third step.',
+    })
+
+    // `byTag` is ordered by this key. Left behind, the file would sit in every
+    // tag listing at the time it was dropped rather than the time it was
+    // described.
+    const after = (await tagRows(file.objectId)).find((row) => row.tag === 'topic:onboarding')
+    expect(after?.tagSk).toBe(tagSk(String(written.updatedAt), file.objectId))
+    expect(after?.tagSk).not.toBe(before?.tagSk)
+  })
+
+  it('refuses when the object moved on, though the bytes it names have not', async () => {
+    const file = await drop('described-twice.png')
+    await call('describeFile', {
+      objectId: file.objectId,
+      artifactId: file.artifactId,
+      expectedRevisionId: file.revisionId,
+      content: 'A first look.',
+    })
+
+    // The bytes are untouched, so the facet still names this very artifact:
+    // the condition on it passes, and only the compare-and-swap on the revision
+    // can refuse. Somebody else wrote a description in between, and overwriting
+    // it silently is what this stops.
+    expect((await facetRow(file.objectId))?.currentArtifactId).toBe(file.artifactId)
+
+    await expect(
+      call('describeFile', {
+        objectId: file.objectId,
+        artifactId: file.artifactId,
+        expectedRevisionId: file.revisionId,
+        content: 'A second look, written over the first.',
+      }),
+    ).rejects.toThrow(/conflict: this file changed since you read it/)
+  })
+
+  it('refuses when the bytes were replaced, though the revision it names is current', async () => {
+    const file = await drop('replaced.png', { retention: 'permanent' })
+    const replacement = await replaceBytes(file.objectId, file.revisionId)
+
+    // The state an agent reaches by doing the obvious thing: it looked at the
+    // old bytes, lost a conflict, re-read the file to get a current revision id,
+    // and is about to describe what it saw. The revision compare-and-swap has
+    // nothing to object to.
+    const object = await objectRow(file.objectId)
+    expect(object?.currentRevisionId).toBe(replacement.revisionId)
+    expect((await facetRow(file.objectId))?.currentArtifactId).toBe(replacement.artifactId)
+
+    await expect(
+      call('describeFile', {
+        objectId: file.objectId,
+        artifactId: file.artifactId,
+        expectedRevisionId: replacement.revisionId,
+        content: 'A description of bytes that are no longer what this file is.',
+      }),
+    ).rejects.toThrow(/conflict: this file changed since you read it/)
+
+    // And nothing was published. This is the failure the pair exists to
+    // prevent: one artifact's description standing as another's snippet.
+    expect((await objectRow(file.objectId))?.snippet).toBe('')
+    expect((await objectRow(file.objectId))?.currentRevisionId).toBe(replacement.revisionId)
+  })
+
+  it('accepts the replacement once it is the replacement being described', async () => {
+    const file = await drop('replaced-then-described.png', { retention: 'permanent' })
+    const replacement = await replaceBytes(file.objectId, file.revisionId)
+
+    const written = await call('describeFile', {
+      objectId: file.objectId,
+      artifactId: replacement.artifactId,
+      expectedRevisionId: replacement.revisionId,
+      content: 'The new bytes, described.',
+    })
+
+    // The other half of the previous case: refusing a stale pair is only right
+    // if the current pair goes through, and the snapshot that comes forward is
+    // the replacement's rather than the one that was described first.
+    const revision = await revisionRow(file.objectId, String(written.revisionId))
+    expect(revision?.artifactId).toBe(replacement.artifactId)
+    expect((await objectRow(file.objectId))?.snippet).toBe('The new bytes, described.')
+  })
+
+  it('refuses a revision that names no bytes at all', async () => {
+    const created = await call('createNode', {
+      kind: 'file',
+      parentObjectId: 'root',
+      title: 'never-uploaded.bin',
+    })
+
+    // A file before its first upload. There is no snapshot to carry forward, and
+    // inventing an empty one would make the revision claim bytes it has not got
+    // — which is exactly what every reader takes a snapshot to mean.
+    await expect(
+      call('describeFile', {
+        objectId: created.objectId,
+        artifactId: 'whatever-was-guessed',
+        expectedRevisionId: created.revisionId,
+        content: 'Something about nothing.',
+      }),
+    ).rejects.toThrow(/names no bytes/)
+  })
+
+  it('refuses a note, which has an ordinary write path of its own', async () => {
+    const note = await call('createObject', { kind: 'note', title: 'not a file', content: 'x' })
+
+    await expect(
+      call('describeFile', {
+        objectId: note.objectId,
+        artifactId: 'none',
+        expectedRevisionId: note.revisionId,
+        content: 'A description of a note.',
+      }),
+    ).rejects.toThrow(/only a file/)
+  })
+})

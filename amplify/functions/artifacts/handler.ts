@@ -661,6 +661,12 @@ const getDownloadUrl = async (event: ResolverEvent<DownloadArgs>) => {
 
   return {
     url,
+    // Both resolved rather than echoed. A caller that named no revision still
+    // has to be able to say afterwards which one it read and which bytes it
+    // saw — `describeFile` is refused without both, and asking it to guess
+    // would be asking it to describe whatever is current instead.
+    revisionId,
+    artifactId: String(revision.artifactId),
     expiresInSeconds: window.expiresInSeconds,
     expiresAt: artifactExpiresAt,
     size: Number(revision.artifactSize ?? 0),
