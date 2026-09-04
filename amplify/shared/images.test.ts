@@ -24,6 +24,50 @@ const png = (width: number, height: number): Uint8Array => {
   return bytes
 }
 
+/**
+ * A PNG chunk: length, type, data, CRC. The CRC is never read here, and is
+ * written as zeroes rather than computed — this parser does not verify one, and
+ * a fixture that computed it would be claiming a check that does not exist.
+ */
+const chunk = (type: string, data: readonly number[] = []): number[] => [
+  (data.length >>> 24) & 0xff,
+  (data.length >>> 16) & 0xff,
+  (data.length >>> 8) & 0xff,
+  data.length & 0xff,
+  ...[...type].map((character) => character.charCodeAt(0)),
+  ...data,
+  0,
+  0,
+  0,
+  0,
+]
+
+const be32 = (value: number): number[] => [
+  (value >>> 24) & 0xff,
+  (value >>> 16) & 0xff,
+  (value >>> 8) & 0xff,
+  value & 0xff,
+]
+
+/**
+ * Signature and a *complete* IHDR chunk, then whatever chunks a case needs.
+ *
+ * `png` above stops after the height, which is all the dimension reader looks
+ * at. Anything that walks the chunk chain needs the other five bytes of IHDR
+ * data and its CRC as well, or the walk steps over the chunk that follows —
+ * which is what a real file's IHDR length is telling it to do.
+ */
+const pngWithChunks = (width: number, height: number, chunks: readonly number[][]): Uint8Array =>
+  new Uint8Array([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    // width, height, bit depth, colour type, compression, filter, interlace
+    ...chunk('IHDR', [...be32(width), ...be32(height), 8, 6, 0, 0, 0]),
+    ...chunks.flat(),
+  ])
+
+/** `acTL` carries the frame count and the loop count. */
+const actl = (frames: number) => chunk('acTL', [...be32(frames), 0, 0, 0, 0])
+
 /** A PNG with pixel data after the header, so "shorter" and "truncated" differ. */
 const pngWithBody = (width: number, height: number, bodyBytes: number): Uint8Array => {
   const header = png(width, height)
@@ -139,6 +183,36 @@ describe('reading a PNG size out of its header', () => {
     const bytes = png(1920, 1080)
     bytes.set([0x49, 0x44, 0x41, 0x54], 12) // "IDAT"
     expect((inspectImage(bytes) as { reason: string }).reason).toBe('unreadable_dimensions')
+  })
+
+  it('refuses an APNG, which is a valid PNG that is also an animation', () => {
+    // The reported case: one pixel by one pixel, a thousand frames, well under
+    // the byte limit. The canvas size the IHDR states bounds none of that.
+    const animated = pngWithChunks(1, 1, [actl(1000), chunk('IDAT', [0x78, 0x01])])
+    expect(sniffImageFormat(animated)).toBe('png')
+    expect(inspectImage(animated)).toEqual({
+      ok: false,
+      reason: 'unsupported_format',
+      message: expect.stringContaining('APNG'),
+    })
+  })
+
+  it('shows an ordinary PNG that merely has chunks before its pixel data', () => {
+    // The animation check walks chunks, so a static PNG with a colour profile
+    // and a text chunk in front of IDAT has to come through unharmed.
+    const static_ = pngWithChunks(64, 64, [
+      chunk('gAMA', [0, 1, 0x86, 0xa0]),
+      chunk('tEXt', [...'Comment'].map((c) => c.charCodeAt(0))),
+      chunk('IDAT', [0x78, 0x01, 0x02]),
+    ])
+    expect(inspectImage(static_)).toMatchObject({ ok: true, width: 64, height: 64 })
+  })
+
+  it('is not fooled by an acTL after the pixel data, which no decoder animates', () => {
+    // APNG requires acTL before the first IDAT. One after it is not an
+    // animation, and refusing over it would reject a static image.
+    const notAnimated = pngWithChunks(8, 8, [chunk('IDAT', [0x78, 0x01]), actl(1000)])
+    expect(inspectImage(notAnimated)).toMatchObject({ ok: true, width: 8, height: 8 })
   })
 
   it('treats a zero side as an absent measurement, not as a small picture', () => {

@@ -93,6 +93,39 @@ const pngDimensions = (bytes: Uint8Array): Dimensions | undefined => {
   return { width, height }
 }
 
+const chunkType = (bytes: Uint8Array, at: number): string =>
+  String.fromCharCode(bytes[at]!, bytes[at + 1]!, bytes[at + 2]!, bytes[at + 3]!)
+
+/**
+ * Whether this PNG is an animation, which it can be without ceasing to be a PNG.
+ *
+ * APNG is not a format of its own. It is an ordinary PNG — same signature, same
+ * IHDR, a first frame any decoder renders — with `acTL`, `fcTL` and `fdAT`
+ * chunks added. So reading the canvas size out of IHDR and stopping there lets
+ * an animation in through the door GIF and WebP are waiting outside of, and it
+ * lets it in with the same argument that kept them out: a thousand frames of one
+ * by one pixel is a thousand decodes that the canvas size says nothing about.
+ *
+ * `acTL` is required to come before the first `IDAT`, so the walk stops there.
+ * One found after it is not an animation control any decoder will act on, and
+ * treating it as one would refuse a static image over four bytes of pixel data.
+ *
+ * Bytes that run out before `IDAT` are answered "not animated", and that is
+ * exact rather than optimistic: whatever a decoder would do with these bytes, it
+ * has no `acTL` in them either.
+ */
+const pngIsAnimated = (bytes: Uint8Array): boolean => {
+  // Chunks follow the 8-byte signature: length (4), type (4), data, CRC (4).
+  let at = 8
+  while (at + 8 <= bytes.length) {
+    const type = chunkType(bytes, at + 4)
+    if (type === 'acTL') return true
+    if (type === 'IDAT') return false
+    at += 12 + u32(bytes, at)
+  }
+  return false
+}
+
 /**
  * The frame markers that carry a size. `C4`, `C8` and `CC` sit in the same run
  * of marker codes and are a Huffman table, an extension and an arithmetic
@@ -179,6 +212,16 @@ export const inspectImage = (bytes: Uint8Array): ImageVerdict => {
       message:
         'the first bytes are not PNG or JPEG, the only formats shown inline; ' +
         'what the upload declared as its type is not consulted',
+    }
+  }
+
+  if (format === 'png' && pngIsAnimated(bytes)) {
+    return {
+      ok: false,
+      reason: 'unsupported_format',
+      message:
+        'this is an APNG, and animation waits with GIF and WebP for a limit on frames; ' +
+        'a canvas size does not bound how much decoding an animation asks for',
     }
   }
 

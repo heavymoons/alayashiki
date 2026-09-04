@@ -1,7 +1,7 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
 import { DynamoDBDocumentClient, GetCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
 
-import { VIEW_RESPONSE_BUDGET_BYTES, WORKSPACE_ID } from '../../shared/constants'
+import { WORKSPACE_ID } from '../../shared/constants'
 import { instructionsText } from '../../shared/guidance'
 import type { WorkspaceIdentity } from '../../shared/guidance'
 import {
@@ -13,6 +13,7 @@ import type { RateVerdict } from '../../shared/ratelimit'
 import { hashApiKey } from '../../shared/token'
 import { callAppSync } from './appsync'
 import { toolContent } from './content'
+import { answerWithinBody } from './limits'
 import { identityQuery, orientQuery, toolByName, tools } from './tools'
 import type { ToolContext } from './tools'
 
@@ -443,25 +444,18 @@ export const handler = async (event: FunctionUrlEvent) => {
     if (payload.length > MAX_BATCH) {
       return json(200, failure(null, -32600, `a batch may hold at most ${MAX_BATCH} requests`))
     }
-    const responses: unknown[] = []
-    // Every answer in a batch is gathered into one body before any of it is
-    // sent, and this endpoint is a buffered Function URL with a 6MB ceiling. So
-    // the room a picture may take is what the answers before it did not — a
-    // per-file limit alone would let twenty files under it exceed the ceiling
-    // together. Measured on what was actually serialised rather than estimated,
-    // and in UTF-8 bytes, because that is what the ceiling counts.
-    let spent = 0
-    for (const item of payload) {
-      const response = await dispatch(item, caller, requestId, VIEW_RESPONSE_BUDGET_BYTES - spent)
-      if (response !== null) {
-        responses.push(response)
-        spent += Buffer.byteLength(JSON.stringify(response), 'utf8')
-      }
-    }
+    const responses = await answerWithinBody(payload, (item, budgetRemaining) =>
+      dispatch(item, caller, requestId, budgetRemaining),
+    )
     return responses.length === 0 ? { statusCode: 202, body: '' } : json(200, responses)
   }
 
-  const response = await dispatch(payload, caller, requestId, VIEW_RESPONSE_BUDGET_BYTES)
+  // The same accounting for one request as for twenty. A single answer can be
+  // over the ceiling on its own, and the batch path is not where that stops
+  // being true.
+  const [response] = await answerWithinBody([payload], (item, budgetRemaining) =>
+    dispatch(item, caller, requestId, budgetRemaining),
+  )
   // A notification gets an acknowledgement with no body, per JSON-RPC.
-  return response === null ? { statusCode: 202, body: '' } : json(200, response)
+  return response === undefined ? { statusCode: 202, body: '' } : json(200, response)
 }

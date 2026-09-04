@@ -5,6 +5,7 @@ import { FINDING_HOLDS, MAX_VIEWABLE_IMAGE_BYTES, TASK_STATUSES } from '../../sh
 import { carryableBytes, inspectImage } from '../../shared/images'
 import { callAppSync } from './appsync'
 import { IMAGE_DATA_FIELD, IMAGE_TYPE_FIELD } from './content'
+import { readCapped } from './limits'
 
 export type ToolContext = { actorId: string; agent: string }
 
@@ -280,16 +281,19 @@ const fileMetadata = (objectId: string, revisionId: string | undefined, link: Do
  */
 const fetchBytes = async (url: string): Promise<Uint8Array> => {
   /*
-   * One byte more than may be shown, and no more than that.
+   * Two bounds, on two different things.
    *
-   * The size checked before this comes from the revision, and a hundred
-   * megabytes recorded as one would be believed all the way into memory. Asking
-   * for the limit plus one means an oversized file arrives as exactly that many
-   * bytes and is refused for being that long — where asking for the limit
-   * exactly would hand back a valid-looking header on top of half a picture.
+   * `Range` bounds what crosses the wire, and asks for one byte more than may be
+   * shown: an oversized file then arrives as exactly that many bytes and is
+   * refused for being that long, where asking for the limit exactly would hand
+   * back a valid-looking header on top of half a picture. It is not part of a
+   * presigned GET's signature, so adding it does not invalidate the URL; S3
+   * answers 206 with the shorter body.
    *
-   * `Range` is not part of a presigned GET's signature, so adding it here does
-   * not invalidate the URL; S3 answers 206 with the shorter body.
+   * `readCapped` bounds what lands in memory, which the first does not. `fetch`
+   * decodes a `Content-Encoding` as it reads, so bytes that arrive small can
+   * become large — and `arrayBuffer()`, which is what this used to call, does
+   * the whole allocation before anything can look at how big it got.
    */
   const response = await fetch(url, {
     headers: { range: `bytes=0-${MAX_VIEWABLE_IMAGE_BYTES}` },
@@ -297,7 +301,8 @@ const fetchBytes = async (url: string): Promise<Uint8Array> => {
   if (!response.ok) {
     throw new Error(`the bytes could not be read back (S3 answered ${response.status})`)
   }
-  return new Uint8Array(await response.arrayBuffer())
+  if (!response.body) return new Uint8Array(0)
+  return readCapped(response.body, MAX_VIEWABLE_IMAGE_BYTES)
 }
 
 export const tools: Tool[] = [

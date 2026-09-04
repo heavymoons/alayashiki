@@ -155,6 +155,22 @@ export const MAX_VIEWABLE_IMAGE_BYTES = 3 * 1024 * 1024
 export const VIEW_RESPONSE_BUDGET_BYTES = 4_500_000
 
 /**
+ * The most any one response body may come to, whatever it is made of.
+ *
+ * The budget above bounds pictures, and only pictures — it is read by the one
+ * tool that carries bytes. That leaves everything else unbounded: a batch could
+ * accept one image inside the budget and then stack large notes behind it until
+ * the body could not be sent at all, and an undeliverable batch is a worse
+ * answer than a large one. This applies to every answer, so the assembled body
+ * is bounded whatever the batch was made of and in whatever order it arrived.
+ *
+ * Below the 6MB ceiling by enough for the refusals that replace what does not
+ * fit, and above the picture budget by enough that an image degrades to a link
+ * before anything has to be refused outright.
+ */
+export const MAX_RESPONSE_BODY_BYTES = 5_500_000
+
+/**
  * The largest picture, in pixels, shown inline.
  *
  * The byte cap does not bound this and cannot: compression ratio is unbounded,

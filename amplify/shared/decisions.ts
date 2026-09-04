@@ -108,12 +108,35 @@ export const findingsToSupersede = <T extends { status: string; tags: string[] }
  *
  * A missing checksum fails: treating absent as acceptable would admit bytes S3
  * never verified, which is the case the declared checksum exists to catch.
+ *
+ * A `Content-Encoding` fails, and it fails before the size is even compared,
+ * because it is what makes the comparison meaningless. The presigned PUT signs
+ * the checksum, the length and the content type; anything else the uploader adds
+ * is stored as metadata regardless, and the commit's copy carries it across. S3
+ * then reports the stored length and hands the stored bytes to a client that
+ * decodes them — so `size` would be one number to this check and another to
+ * every reader, and a few kilobytes on the wire would become as much memory as
+ * the uploader cared to arrange. The bytes recorded here have to be the bytes a
+ * reader gets.
  */
 export const uploadMatchesDeclaration = (
-  head: { ContentLength?: number; ChecksumSHA256?: string; VersionId?: string },
+  head: {
+    ContentLength?: number
+    ChecksumSHA256?: string
+    VersionId?: string
+    ContentEncoding?: string
+  },
   declared: { size: number; checksumSha256: string },
 ): { ok: true } | { ok: false; reason: string } => {
   if (!head.VersionId) return { ok: false, reason: 'the bucket is not versioned' }
+  if (head.ContentEncoding) {
+    return {
+      ok: false,
+      reason:
+        `these bytes carry Content-Encoding: ${head.ContentEncoding}, so their recorded length ` +
+        'would not be the length a reader gets; upload them as they are',
+    }
+  }
   if (Number(head.ContentLength) !== declared.size) {
     return { ok: false, reason: 'the uploaded size does not match what was declared' }
   }
