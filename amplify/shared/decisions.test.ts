@@ -212,6 +212,112 @@ describe('task states and holding', () => {
   })
 })
 
+describe('what find_context is being asked for', () => {
+  it('answers about findings and tasks together when neither is named', async () => {
+    const { contextKinds } = await import('./decisions')
+    // Asking an agent to opt in to tasks is asking it to know they exist, which
+    // is why they went unused.
+    expect(contextKinds(undefined, undefined)).toEqual(['note', 'task'])
+  })
+
+  it('keeps a caller that named types to notes alone', async () => {
+    const { contextKinds } = await import('./decisions')
+    // The compatibility case: those callers asked for findings of a type, and a
+    // task has no type to have matched.
+    expect(contextKinds(undefined, ['plan'])).toEqual(['note'])
+    expect(contextKinds(null, ['research', 'review'])).toEqual(['note'])
+  })
+
+  it('takes an explicit kinds over anything types implies', async () => {
+    const { contextKinds } = await import('./decisions')
+    expect(contextKinds(['task'], ['plan'])).toEqual(['task'])
+    expect(contextKinds(['task', 'note'], undefined)).toEqual(['note', 'task'])
+  })
+
+  it('refuses a kind it cannot answer about', async () => {
+    const { contextKinds } = await import('./decisions')
+    // `file` is a real kind and deliberately not one of these; answering it
+    // with nothing would look like an empty workspace.
+    expect(() => contextKinds(['file'], undefined)).toThrow(/note, task/)
+  })
+})
+
+describe('what belongs in a find_context answer', () => {
+  const finding = { kind: 'note', tags: ['repo:x', 'type:plan'] }
+  const untyped = { kind: 'note', tags: ['repo:x'] }
+  const task = { kind: 'task', tags: ['repo:x', 'context:agent'] }
+  const file = { kind: 'file', tags: ['repo:x', 'type:plan'] }
+
+  it('applies types to notes and to nothing else', async () => {
+    const { matchesContext } = await import('./decisions')
+    expect(matchesContext(finding, ['note'], ['plan'])).toBe(true)
+    expect(matchesContext(finding, ['note'], ['research'])).toBe(false)
+    expect(matchesContext(untyped, ['note'], ['plan'])).toBe(false)
+  })
+
+  it('returns tasks whether or not types were narrowed', async () => {
+    const { matchesContext } = await import('./decisions')
+    // A task carries no `type:` tag, so the finding filter would have excluded
+    // every one of them had it been applied here too.
+    expect(matchesContext(task, ['task'], ['plan'])).toBe(true)
+    expect(matchesContext(task, ['task'], [])).toBe(true)
+  })
+
+  it('leaves tasks out when only notes were asked for', async () => {
+    const { matchesContext } = await import('./decisions')
+    expect(matchesContext(task, ['note'], ['plan'])).toBe(false)
+  })
+
+  it('answers about no other kind', async () => {
+    const { matchesContext } = await import('./decisions')
+    // How a file should appear here is #23's to settle, and a shape guessed at
+    // now would be the one that stuck.
+    expect(matchesContext(file, ['note', 'task'], ['plan'])).toBe(false)
+  })
+})
+
+describe('what a reader may do with a task it can see', () => {
+  const availability = async (status: string, tags: string[]) => {
+    const { taskAvailability } = await import('./decisions')
+    return taskAvailability({ status, tags, memberId: 'me' })
+  }
+
+  it('calls an inbox task undecided whatever else is true of it', async () => {
+    // Read before the offer: a captured line tagged for agents and addressed to
+    // somebody still has nobody who decided what it is — and a captured line
+    // with no routing at all is undecided rather than merely unoffered, which
+    // is what tells a reader it wants a person and not that it is none of
+    // their business.
+    expect(await availability('inbox', ['context:agent', 'user:me'])).toBe('needsClarification')
+    expect(await availability('inbox', ['repo:x'])).toBe('needsClarification')
+  })
+
+  it('does not offer what nobody offered', async () => {
+    expect(await availability('next', ['repo:x'])).toBe('notOffered')
+    // Unheld is not the same as offered. Silence is not consent.
+    expect(await availability('next', [])).toBe('notOffered')
+  })
+
+  it('does not offer what is not actionable yet', async () => {
+    for (const status of ['waiting', 'scheduled', 'someday']) {
+      expect(await availability(status, ['context:agent'])).toBe('notNow')
+    }
+  })
+
+  it('tells a caller among the holders that it already has it', async () => {
+    // `user:` can name several people; being one of them is holding it.
+    expect(await availability('next', ['context:agent', 'user:me', 'user:you'])).toBe('heldBySelf')
+  })
+
+  it('names somebody else\'s work as somebody else\'s', async () => {
+    expect(await availability('next', ['context:agent', 'user:you'])).toBe('heldByOther')
+  })
+
+  it('invites a claim only when every condition holds', async () => {
+    expect(await availability('next', ['context:agent'])).toBe('available')
+  })
+})
+
 describe('addressedTo', () => {
   it('replaces the holder rather than adding a second one', () => {
     expect(addressedTo(['project:x', 'user:alice'], 'bob', true)).toEqual(['project:x', 'user:bob'])

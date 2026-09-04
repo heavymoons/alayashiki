@@ -6,7 +6,14 @@
  * them needs AWS to be exercised.
  */
 
-import { DEFAULT_TASK_STATUS, DURABLE_TYPES, TASK_STATUSES, WORKSPACE_PURPOSES } from './constants'
+import {
+  CONTEXT_KINDS,
+  DEFAULT_TASK_STATUS,
+  DURABLE_TYPES,
+  TASK_STATUSES,
+  WORKSPACE_PURPOSES,
+} from './constants'
+import type { ContextKind } from './constants'
 import {
   TOPIC_NAMESPACE,
   isOverBroad,
@@ -187,6 +194,85 @@ export const claimableByAgent = (
   const holders = holdersOf(tags)
   return holders.length === 0 || holders.includes(memberId)
 }
+
+/**
+ * What a reader may do with a task it can see, in one word.
+ *
+ * `find_context` returns tasks a caller has no business claiming — captured but
+ * undecided, written by a person for themselves, held by somebody else — and
+ * returning them with a status alone would leave every reader to re-derive the
+ * same rule from tags it should not have to know about. Only `available` is an
+ * invitation.
+ *
+ * The order is the rule. A task in the inbox is undecided whatever else is true
+ * of it, and one nobody offered to agents is not theirs to take even when
+ * nobody holds it. Holding is read after that, and `user:` can name several
+ * people, so a caller among them holds it.
+ */
+export type TaskAvailability =
+  | 'needsClarification'
+  | 'notOffered'
+  | 'notNow'
+  | 'heldBySelf'
+  | 'heldByOther'
+  | 'available'
+
+export const taskAvailability = (args: {
+  status: string
+  tags: readonly string[]
+  memberId: string
+}): TaskAvailability => {
+  if (args.status === 'inbox') return 'needsClarification'
+  if (!args.tags.includes('context:agent')) return 'notOffered'
+  if (args.status !== 'next') return 'notNow'
+  const holders = holdersOf(args.tags)
+  if (holders.includes(args.memberId)) return 'heldBySelf'
+  if (holders.length > 0) return 'heldByOther'
+  return 'available'
+}
+
+/**
+ * Which kinds a `find_context` call is asking about.
+ *
+ * Both omitted is the case worth designing for: an agent that says nothing gets
+ * findings and tasks together, because asking it to opt in to tasks is asking
+ * it to know they exist, and that is exactly why they went unused.
+ *
+ * `types` named without `kinds` is the compatibility case. Those callers were
+ * asking for findings of certain types, and this API is public enough to have
+ * callers nobody here knows about; a task has no `type:` tag, so answering one
+ * with tasks would be answering a question it did not ask. What is preserved is
+ * the *kind* — the order and the paging deliberately changed.
+ */
+export const contextKinds = (
+  kinds: readonly string[] | null | undefined,
+  types: readonly string[] | null | undefined,
+): ContextKind[] => {
+  if (kinds?.length) {
+    const unknown = kinds.filter((kind) => !(CONTEXT_KINDS as readonly string[]).includes(kind))
+    if (unknown.length > 0) {
+      throw new Error(`kinds must be drawn from ${CONTEXT_KINDS.join(', ')}: ${unknown.join(', ')}`)
+    }
+    return CONTEXT_KINDS.filter((kind) => kinds.includes(kind))
+  }
+  return types?.length ? ['note'] : [...CONTEXT_KINDS]
+}
+
+/**
+ * Whether a hydrated row belongs in a `find_context` answer.
+ *
+ * `types` applies to notes and to nothing else. A task carries no `type:` tag,
+ * so the filter that selects findings excludes every task by construction —
+ * which is why the two conditions are separate branches rather than one
+ * conjunction with `kinds` bolted on.
+ */
+export const matchesContext = (
+  row: { kind: string; tags: readonly string[] },
+  kinds: readonly ContextKind[],
+  types: readonly string[],
+): boolean =>
+  (kinds.includes('task') && row.kind === 'task') ||
+  (kinds.includes('note') && row.kind === 'note' && types.some((type) => row.tags.includes(`type:${type}`)))
 
 /**
  * The tags a task carries after it changes hands.

@@ -257,6 +257,37 @@ export type BootstrapState = (typeof BOOTSTRAP_STATES)[number]
 /** The kinds of finding worth carrying into the next piece of work. */
 export const DURABLE_TYPES = ['research', 'plan', 'decision', 'review'] as const
 
+/**
+ * What `find_context` will answer about an anchor.
+ *
+ * Notes are the findings; tasks are what is still owed on the same subject, and
+ * an agent that reads one without the other is told what was decided and not
+ * what is left. Files are deliberately absent: how a file should appear in an
+ * answer is settled in #23, and a shape guessed at now would be the shape that
+ * stuck.
+ */
+export const CONTEXT_KINDS = ['note', 'task'] as const
+export type ContextKind = (typeof CONTEXT_KINDS)[number]
+
+/**
+ * How many anchors one `find_context` may merge.
+ *
+ * Each anchor is a driving stream, and the merge needs a head from every one of
+ * them before it can name the greatest — so the first page of the answer costs
+ * one query per anchor whatever the caller does with the rest. Five is where
+ * that stops being a rounding error against the page budget below it.
+ */
+export const MAX_CONTEXT_ANCHORS = 5
+
+/**
+ * How widely `record_finding` looks for what a new finding retires.
+ *
+ * Named here rather than left as a number at the call site because it is the
+ * reach of the retirement rule, not a page size: a candidate outside it is one
+ * that stays marked current beside its replacement.
+ */
+export const FINDING_CANDIDATE_LIMIT = 50
+
 export const ARTIFACT_STATES = ['pending', 'committed'] as const
 export type ArtifactState = (typeof ARTIFACT_STATES)[number]
 
