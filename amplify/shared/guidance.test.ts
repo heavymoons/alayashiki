@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
-import { agentsBlockText, instructionsText } from './guidance'
+import { agentsBlockText, instructionsText, renderInstructions } from './guidance'
 
 /**
  * The two deliveries say the same thing.
@@ -51,16 +51,46 @@ describe('guidance', () => {
   })
 
   it('does not present a purpose as an access boundary', () => {
-    const personal = instructionsText({
-      label: 'you',
-      purpose: 'personal',
-      projectScope: [],
-      describedAt: '2026-08-30T00:00:00.000Z',
+    // Asked of the whole payload rather than of the rules alone: the sentence
+    // belongs beside the purpose it corrects, and the purpose is now in the
+    // identity block that leads the instructions.
+    const personal = renderInstructions({
+      identity: {
+        workspaceRef: 'ref-1',
+        label: 'you',
+        purpose: 'personal',
+        projectScope: [],
+        describedAt: '2026-08-30T00:00:00.000Z',
+      },
+      owed: [],
+      context: [],
     })
     // `personal` restricts nothing; saying it does would be a claim about
     // confidentiality that this system has no way to keep.
     expect(personal).toContain('not who can read it')
     expect(personal).not.toContain('Nobody else reads')
+  })
+
+  it('says which workspace this is before it says anything else', () => {
+    // R2b: an agent connected to two of these must be able to tell them apart,
+    // and a client that truncates instructions keeps a prefix. What is at the
+    // front is what survives.
+    const rendered = renderInstructions({
+      identity: {
+        workspaceRef: 'ref-1',
+        label: 'acme-b',
+        purpose: 'project',
+        projectScope: ['acme-b'],
+        describedAt: '2026-08-30T00:00:00.000Z',
+      },
+      owed: [{ heading: 'Addressed to you', lines: ['- [next] something — task-1'] }],
+      context: [{ heading: 'Tags in use', lines: ['- repo: repo:acme/b (1)'] }],
+    })
+
+    expect(rendered.indexOf('ref-1')).toBeLessThan(rendered.indexOf('## What is owed here'))
+    expect(rendered.indexOf('## What is owed here')).toBeLessThan(
+      rendered.indexOf('## What alayashiki is'),
+    )
   })
 
   it('tells an agent both what to do and what it costs', () => {

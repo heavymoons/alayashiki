@@ -80,6 +80,15 @@ const PREAMBLE = [
 
 /** What a deployment says it is, as the server knows it. */
 export type WorkspaceIdentity = {
+  /**
+   * The one name for this workspace that never changes.
+   *
+   * A label is for people and an admin may rewrite it; a cross-workspace
+   * reference is stamped with this. An agent connected to two of these has to
+   * be able to say which one it wrote something in, so it goes first — see
+   * `renderInstructions` for why "first" is the load-bearing part.
+   */
+  workspaceRef?: string | null
   label?: string | null
   purpose?: string | null
   projectScope?: readonly string[] | null
@@ -95,8 +104,14 @@ export type WorkspaceIdentity = {
  * is worse than admitting nobody has said yet.
  */
 const identityText = (identity: WorkspaceIdentity | undefined): string[] => {
+  // The ref stands on its own: it is true of a workspace nobody has described
+  // yet, and it is the only thing here that a second connection cannot make
+  // ambiguous.
+  const ref = identity?.workspaceRef ? [`Ref:          ${identity.workspaceRef}`] : []
+
   if (!identity?.describedAt || !identity.purpose) {
     return [
+      ...ref,
       'This workspace has not been described yet. An admin should say who it is shared with and what work belongs in it, at /admin/settings. Until then, treat it as the only one you are connected to.',
     ]
   }
@@ -110,6 +125,7 @@ const identityText = (identity: WorkspaceIdentity | undefined): string[] => {
         : 'an organization'
 
   return [
+    ...ref,
     `Label:        ${identity.label ?? '(unnamed)'}`,
     `Kept for:     ${audience} (${identity.purpose})`,
     `Covers:       ${scope.length > 0 ? scope.join(', ') : 'all work'}`,
@@ -157,19 +173,88 @@ const placementLines = (identity: WorkspaceIdentity | undefined): string[] => {
 
 const SECTIONS = [OPERATING, PLACEMENT, TASKS, RULES]
 
-/** The server's `instructions`, which an agent receives whether or not it asks. */
+/**
+ * The rules that ship with the code, and how this workspace's breadth bends
+ * them. Everything here is the same on every connection; nothing in it is read
+ * from the database.
+ */
 export const instructionsText = (identity?: WorkspaceIdentity): string =>
   [
     '## What alayashiki is',
     '',
     PREAMBLE,
-    '',
-    '## What this one is',
-    '',
-    ...identityText(identity),
     ...(placementLines(identity).length > 0 ? ['', ...placementLines(identity)] : []),
     ...SECTIONS.flatMap((section) => ['', `${section.heading}:`, ...section.lines.map((line) => `- ${line}`)]),
   ].join('\n')
+
+/**
+ * What this session is on the hook for, as one heading and its rows.
+ *
+ * `continuation` is how the rest of a list is reached, and it is not one of the
+ * rows: it carries a cursor, which is far longer than a row is allowed to be
+ * and is worthless cut in half.
+ */
+export type OwedSection = { heading: string; lines: string[]; continuation?: string }
+
+/** A part of what this workspace is like right now, as read from the database. */
+export type ContextSection = { heading?: string; lines: string[] }
+
+/**
+ * Everything an agent is handed at `initialize`, in the order it is handed it.
+ *
+ * The order is the change. What arrived first used to be nine thousand
+ * characters of rules, with what this session owes somewhere past them and the
+ * workspace's own name past that — and a client that truncates instructions cut
+ * exactly there. A session was left knowing the rules, not which workspace it
+ * was in, and not what was waiting for it.
+ *
+ * So: which workspace this is, then what is owed in it, then the rules, then
+ * what is going on. The first two are the two an agent cannot work out for
+ * itself, and they are the two that were being lost.
+ *
+ * `identity` is rendered before anything else is even asked for, which is what
+ * makes it survive an orientation that fails: the sections below it are read
+ * from the database in a second call, and that call failing costs its own
+ * contents and nothing above them.
+ */
+export const renderInstructions = (args: {
+  identity?: WorkspaceIdentity
+  owed: readonly OwedSection[]
+  context: readonly ContextSection[]
+}): string => {
+  const blocks: string[] = [['## What this one is', '', ...identityText(args.identity)].join('\n')]
+
+  if (args.owed.length > 0) {
+    blocks.push(
+      [
+        '## What is owed here',
+        ...args.owed.flatMap((section) => [
+          '',
+          `### ${section.heading}`,
+          ...section.lines,
+          ...(section.continuation ? [section.continuation] : []),
+        ]),
+      ].join('\n'),
+    )
+  }
+
+  blocks.push(instructionsText(args.identity))
+
+  if (args.context.length > 0) {
+    blocks.push(
+      [
+        '## How this workspace is being used',
+        ...args.context.flatMap((section) => [
+          '',
+          ...(section.heading ? [`### ${section.heading}`] : []),
+          ...section.lines,
+        ]),
+      ].join('\n'),
+    )
+  }
+
+  return blocks.join('\n\n')
+}
 
 /**
  * The block a person pastes into their AGENTS.md.
