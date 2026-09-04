@@ -2,7 +2,7 @@
 
 阿頼耶識 — your serverless backend for AI agents.
 
-Alayashiki is a workspace an owner deploys into their own AWS account: notes, tasks and a file
+alayashiki is a workspace an owner deploys into their own AWS account: notes, tasks and a file
 tree that both a web UI and an AI agent read and write, the agent over remote MCP. Nothing about it
 is public — every page is behind login, and the workspace's only boundary is membership.
 
@@ -42,7 +42,7 @@ src/app/         the web UI, a static export — the browser holds a Cognito tok
 ## Development
 
 Running it in your own AWS account is [SETUP.md](SETUP.md); pointing an agent at it is
-[docs/connecting-agents.md](docs/connecting-agents.md); working on Alayashiki itself is
+[docs/connecting-agents.md](docs/connecting-agents.md); working on alayashiki itself is
 [DEVELOPMENT.md](DEVELOPMENT.md).
 
 ```sh

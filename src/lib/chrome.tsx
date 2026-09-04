@@ -86,7 +86,7 @@ export const Chrome = ({
     <>
       <header className="chrome">
         <Link href="/" className="brand">
-          Alayashiki
+          alayashiki
         </Link>
 
         <nav aria-label="Sections">

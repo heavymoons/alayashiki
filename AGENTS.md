@@ -3,9 +3,9 @@
 Instructions for any AI agent working in this repository. Claude Code reads
 `CLAUDE.md`, which imports this file.
 
-## Alayashiki
+## alayashiki
 
-Alayashiki is a shared workspace - notes, tasks and their history - stored in its owner's own AWS account, and the way several agents working on the same projects stay aware of each other.
+alayashiki is a shared workspace - notes, tasks and their history - stored in its owner's own AWS account, and the way several agents working on the same projects stay aware of each other.
 
 Several alayashiki may be connected at once. Each declares who it is shared with and what work belongs in it, and that declaration is what decides where something you write should go. Work goes to the narrowest one that covers it; what you learn that holds more widely goes to the workspace whose readers it holds for.
 
