@@ -89,6 +89,17 @@ describe('guidance', () => {
     }
   })
 
+  it('does not promise a captured line is private to whoever wrote it', () => {
+    // The inbox is read by status, and that partition is the workspace's: every
+    // member sees every captured line, anchor or no anchor. What an anchor adds
+    // is the route back from the work it came out of, and saying that as
+    // visibility invites an expectation this workspace cannot keep.
+    for (const text of [instructionsText(), agentsBlockText()]) {
+      expect(text).not.toContain('by whoever wrote it and by nobody else')
+      expect(text).toContain('every member can read the whole inbox')
+    }
+  })
+
   it('states the premise that decides where this may be connected', () => {
     // The judgement is made once per environment by a person, and both
     // deliveries have to say so — it is the thing that makes the rest safe.
