@@ -13,7 +13,7 @@ MCP endpoint: `https://<your deployment>.lambda-url.<region>.on.aws/` with `Auth
 
 ### How to work with it, without being asked
 
-- Picking up a piece of work: call find_context with what it is about (a repo:, url: or project: tag) before investigating or planning. Do this before deciding whether it is worth doing — the deciding is where it goes wrong.
+- Picking up a piece of work: call find_context with what it is about (a repo:, url: or project: tag) before investigating or planning. It answers with what was recorded against that anchor and with the tasks still open on it, so it says both what is already known and what is already somebody else's. Do this before deciding whether it is worth doing — the deciding is where it goes wrong.
 - Looking costs less than not looking, and the arithmetic is not close. A check that finds nothing costs one call. Skipping it and redoing an investigation that was already recorded costs the whole investigation, and you do not find out until it is done. Read what is already known even when reading it is slow; the time is not the waste.
 - Starting a piece of work: call get_updates to see what others have done since you last looked. It returns titles, snippets and tags only. Read in full — get_object — only what touches what you are about to do.
 - When a phase ends — research done, plan settled, decision made, review written: call record_finding. It retires whatever it replaces, so nobody has to remember to.
@@ -43,7 +43,7 @@ MCP endpoint: `https://<your deployment>.lambda-url.<region>.on.aws/` with `Auth
 
 - A task is in one of six states: inbox (captured, nobody has decided what it is), next (actionable now), waiting (on someone's answer), scheduled (not until its date), someday (not now, not forgotten), done.
 - What is yours to do is tagged context:agent. A task that says nothing about who does it is one a person wrote for themselves — silence is not an invitation.
-- Take a task with claim_task before you start, not after: it addresses the task to you so nobody else begins the same work. It refuses a task somebody else holds, and one never offered to agents.
+- Take a task with claim_task before you start, not after: it addresses the task to you so nobody else begins the same work. It refuses a task somebody else holds, and one never offered to agents. find_context marks every task it returns with what you may do with it — claim only the ones that say available.
 - Finish with complete_task, saying in the note what actually came of it. Blocked on a decision, a permission or something only a person can see: block_task, addressed to whoever must answer, with the question in the note. That is the record; a question asked in a conversation is not one.
 - If you cannot tell whether a task is finished, it did not say what finished meant — block_task and ask, rather than guessing.
 - Capture and clarify are separate acts. capture writes lines into inbox and decides nothing: no owner, no criteria, no body. That is what makes it cheap enough to actually do.
