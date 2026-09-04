@@ -15,6 +15,7 @@ import {
 } from '@aws-sdk/lib-dynamodb'
 
 import { BACKFILL_COMPLETE_PHASE, WORKSPACE_ID } from '../../shared/constants'
+import { bumpTagPairs, updateTagStats } from '../shared/tagstats'
 import {
   blobExpiryPk,
   blobStatePk,
@@ -921,6 +922,19 @@ const buryAbandoned = async (objectId: string, now: string): Promise<boolean> =>
         ],
       }),
     )
+
+    // The tallies follow the rows out. An ordinary delete lowers them, and a
+    // burial that did not would leave the workspace's vocabulary claiming a
+    // word nothing carries any more — permanently, since nothing else
+    // recounts. Best-effort, exactly as the ordinary path is: the transaction
+    // above is what settled the file, and a failed tally is a wrong number
+    // rather than a lost record.
+    const buried = (tagRows ?? []).map((row) => String(row.tag))
+    if (buried.length > 0) {
+      await updateTagStats(db, [], buried, now)
+      await bumpTagPairs(db, buried, [], now)
+    }
+
     return true
   } catch (error) {
     if (

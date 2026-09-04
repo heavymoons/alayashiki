@@ -874,9 +874,8 @@ describe.skipIf(!available)('a file whose upload never arrived', () => {
           currentRevisionId: `${objectId}-initial`,
           createdAt: longAgo,
           updatedAt: longAgo,
-          // The feed keeps its keys; every listing key is withheld.
-          wsUpdatedPk: `WS#${WORKSPACE_ID}`,
-          wsUpdatedSk: `${longAgo}#${objectId}`,
+          // Every key is withheld, the feed's among them: a pending file was
+          // never announced, so there is nothing for a burial to balance.
           pendingUntil,
           pendingPk: pendingPk(WORKSPACE_ID),
           tags: [`userId:${'member-1'}`],
@@ -920,8 +919,9 @@ describe.skipIf(!available)('a file whose upload never arrived', () => {
     expect(row?.deletedAt).toBeTruthy()
     expect(row?.pendingUntil).toBeUndefined()
     expect(row?.pendingPk).toBeUndefined()
-    // Still in the feed, which is where a deletion is supposed to appear.
-    expect(row?.wsUpdatedPk).toBeTruthy()
+    // And still not in the feed. Telling every reader that something they
+    // never saw had gone is a worse answer than silence.
+    expect(row?.wsUpdatedPk).toBeUndefined()
 
     // Its tag rows go with it. A tombstone left in a tag index is a deleted
     // file that still answers a search.
@@ -933,6 +933,18 @@ describe.skipIf(!available)('a file whose upload never arrived', () => {
       }),
     )
     expect(Items).toEqual([])
+
+    // And the count that tag was carried in comes down with them. Nothing else
+    // recounts, so a burial that skipped this would leave the vocabulary naming
+    // a word nothing carries, for good.
+    const { Item: stat } = await db.send(
+      new GetCommand({
+        TableName: tableName('TagStat', suffix),
+        Key: { workspaceId: WORKSPACE_ID, tag: 'userId:member-1' },
+        ConsistentRead: true,
+      }),
+    )
+    expect(Number(stat?.count)).toBe(-1)
   })
 
   it('leaves one that is still being waited for', async () => {

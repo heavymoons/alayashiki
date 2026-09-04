@@ -430,6 +430,18 @@ for (const model of ['Object', 'ObjectTag'] as const) {
   grantIndexQuery(backend.reconcile.resources.lambda, model)
 }
 
+// And the tallies those rows are counted in, which have to come down with
+// them: a burial that removed the tags and left the counts would leave the
+// vocabulary naming a word nothing carries.
+for (const [variable, model] of Object.entries({
+  TAG_STAT_TABLE: 'TagStat',
+  TAG_PAIR_TABLE: 'TagPair',
+} as const)) {
+  const table = tables[model]!
+  backend.reconcile.addEnvironment(variable, table.tableName)
+  table.grantReadWriteData(backend.reconcile.resources.lambda)
+}
+
 /**
  * The backfill reaches almost everything, because its question is "every row".
  *
