@@ -15,6 +15,7 @@ import { createHash } from 'node:crypto'
 import {
   CAPTURE_MAX_ROUTING_TAGS,
   CAPTURE_MAX_TITLE_LENGTH,
+  CONTEXT_DEFAULT_INCLUDES_TASKS,
   DEFAULT_TASK_STATUS,
   DRIVE_PAGE_SIZE,
   DURABLE_TYPES,
@@ -2561,7 +2562,11 @@ const findContext = async (event: ResolverEvent<ContextArgs>) => {
   }
 
   const types = event.arguments.types?.length ? event.arguments.types : [...DURABLE_TYPES]
-  const kinds = contextKinds(event.arguments.kinds, event.arguments.types)
+  const kinds = contextKinds(
+    event.arguments.kinds,
+    event.arguments.types,
+    CONTEXT_DEFAULT_INCLUDES_TASKS,
+  )
   const limit = Math.min(event.arguments.limit ?? 20, DRIVE_PAGE_SIZE)
   const ref = await workspaceRef()
   const opened = openCursor(ref, event.arguments.cursor)
@@ -2585,7 +2590,13 @@ const findContext = async (event: ResolverEvent<ContextArgs>) => {
     const taken = await merge.take(DRIVE_PAGE_SIZE)
     if (taken.length === 0) break
 
-    const objects = await batchGetObjects(taken.map((item) => item.objectId))
+    // Strongly consistent, because what is done with it below is a comparison
+    // against what `byTag` said, and an eventually consistent read could be the
+    // stale half of it.
+    const objects = await batchGetObjects(
+      taken.map((item) => item.objectId),
+      true,
+    )
     const byId = new Map(objects.map((object) => [String(object.objectId), object]))
     const eligible = taken
       .map((item) => ({ item, object: byId.get(item.objectId) }))
@@ -2596,19 +2607,6 @@ const findContext = async (event: ResolverEvent<ContextArgs>) => {
           // rows are written with it.
           row.object !== undefined && !row.object.deletedAt && !row.object.pendingUntil,
       )
-      // Rows the index has not finished updating. Every tag row of an object is
-      // rewritten with the object, carrying the object's own `updatedAt` in its
-      // sort key, so a row that disagrees is a projection still catching up —
-      // and it is the one thing that can make the same object appear at two
-      // positions in two anchors' streams. Left in, the merge cannot see that
-      // they are the same row, and a cursor drawn between the two hands the
-      // object back a second time on the next call. The current row is reached
-      // first, because it sorts higher.
-      .filter(
-        (row) =>
-          row.item.sortKey ===
-          tagSk(String(row.object.updatedAt), String(row.object.objectId)),
-      )
       .filter((row) =>
         matchesContext(
           { kind: String(row.object.kind), tags: (row.object.tags ?? []) as string[] },
@@ -2616,6 +2614,41 @@ const findContext = async (event: ResolverEvent<ContextArgs>) => {
           types,
         ),
       )
+
+    // Rows the index has not finished updating, and the reason this refuses
+    // rather than skipping them.
+    //
+    // Every tag row is rewritten with the object it belongs to and carries the
+    // object's own `updatedAt` in its sort key, so a row that disagrees is a
+    // projection still catching up. Dropping it looks safe and is not: while
+    // `byTag` catches up there is a moment when *only* the old row is visible,
+    // and the cursor this call hands back would then sit below the old key
+    // while the new key, when it lands, sorts above it — above an
+    // `ExclusiveStartKey` read descending, which is to say out of reach of that
+    // continuation for good. Skipping a row is a gap nobody can see; refusing
+    // is a retry the caller can make with the cursor already in its hand.
+    //
+    // Tombstones and pending files were taken out above, and stay out: their
+    // rows are on the way out of the index rather than on the way up it, so
+    // passing them by loses nothing. (A pending file's row does move up when
+    // the bytes land — which will matter to whoever puts files in this answer,
+    // and does not matter while the kinds here are notes and tasks.)
+    const behind = eligible.filter(
+      (row) =>
+        row.item.sortKey !== tagSk(String(row.object.updatedAt), String(row.object.objectId)),
+    )
+    if (behind.length > 0) {
+      console.error(
+        JSON.stringify({
+          event: 'context.index_behind',
+          objectIds: behind.map((row) => String(row.object.objectId)),
+        }),
+      )
+      throw new Error(
+        `the tag index is still catching up with a write to ${behind.length} of these ` +
+          'objects; ask again with the same cursor',
+      )
+    }
 
     const facets = await batchGetTaskFacets(
       eligible.filter((row) => row.object.kind === 'task').map((row) => String(row.object.objectId)),
@@ -2779,13 +2812,20 @@ export const findingCandidates = async (args: {
  * fails if any survive that: treating them as absent silently drops matching
  * results, and a paged reader would move its cursor past them and never come
  * back to them.
+ *
+ * `consistent` is for the one caller that compares what it reads here against
+ * what a global secondary index said. An eventually consistent read can be
+ * behind the index rather than ahead of it, and a comparison between two stale
+ * reads answers about neither.
  */
-const batchGetObjects = async (objectIds: readonly string[]) =>
+const batchGetObjects = async (objectIds: readonly string[], consistent = false) =>
   batchGetAll(
     objectIds.map((objectId) => ({ workspaceId: WORKSPACE_ID, objectId })),
     async (chunk) => {
       const response = await client.send(
-        new BatchGetCommand({ RequestItems: { [table('OBJECT_TABLE')]: { Keys: chunk } } }),
+        new BatchGetCommand({
+          RequestItems: { [table('OBJECT_TABLE')]: { Keys: chunk, ConsistentRead: consistent } },
+        }),
       )
       return {
         found: (response.Responses?.[table('OBJECT_TABLE')] ?? []) as Record<string, unknown>[],

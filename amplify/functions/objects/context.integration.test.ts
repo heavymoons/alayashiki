@@ -1,7 +1,12 @@
 import { DynamoDBDocumentClient, BatchWriteCommand, GetCommand } from '@aws-sdk/lib-dynamodb'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-import { MAX_CONTEXT_ANCHORS, MAX_DRIVE_PAGES, WORKSPACE_ID } from '../../shared/constants'
+import {
+  CONTEXT_DEFAULT_INCLUDES_TASKS,
+  MAX_CONTEXT_ANCHORS,
+  MAX_DRIVE_PAGES,
+  WORKSPACE_ID,
+} from '../../shared/constants'
 import type { TaskStatus } from '../../shared/constants'
 import {
   kindTitlePk,
@@ -291,6 +296,27 @@ const skew: Seed[] = [
   },
 ]
 
+/**
+ * The harder half of the same moment: no anchor has the current row yet.
+ *
+ * Reading one anchor while its row is behind, there is nothing to notice it
+ * against — the object says one time and the only row in the index says an
+ * earlier one. Passing it by would put the cursor below the old key while the
+ * new key, when it lands, sorts above it, and a descending continuation cannot
+ * reach back up to it.
+ */
+const LAG = 'repo:lag'
+const lag: Seed[] = [
+  {
+    objectId: 'lag-only',
+    kind: 'note',
+    title: 'lag-only',
+    updatedAt: at(95),
+    tags: [LAG, 'type:research', 'status:current', ...machine],
+    projectedAt: { [LAG]: at(94) },
+  },
+]
+
 // --- Fixture: five anchors, each with more than one page ---------------------
 
 const WIDE = Array.from({ length: MAX_CONTEXT_ANCHORS }, (_, i) => `repo:wide-${i}`)
@@ -347,7 +373,7 @@ beforeAll(async () => {
     }),
   )
 
-  await seed([...overlap, ...fifty, ...dup, ...tasks, ...deep, ...wide, ...skew])
+  await seed([...overlap, ...fifty, ...dup, ...tasks, ...deep, ...wide, ...skew, ...lag])
 }, 180_000)
 
 afterAll(async () => {
@@ -469,18 +495,32 @@ describe.skipIf(!available)('what record_finding decides retirement from', () =>
 describe.skipIf(!available)('find_context answers about tasks', () => {
   const byTitle = (result: ContextResult) => result.items.map((item) => item.title).sort()
 
+  const everythingOpen = [
+    'a finding here',
+    'available',
+    'held-other',
+    'held-self',
+    'inbox',
+    'not-now',
+    'not-offered',
+  ]
+
   it('returns the open tasks carrying an anchor, and the findings, together', async () => {
+    const found = await find({ anchors: [TASKS], kinds: ['note', 'task'], limit: 50 })
+
+    expect(byTitle(found)).toEqual(everythingOpen)
+  })
+
+  it('answers a caller that named neither with whatever the default is today', async () => {
     const found = await find({ anchors: [TASKS], limit: 50 })
 
-    expect(byTitle(found)).toEqual([
-      'a finding here',
-      'available',
-      'held-other',
-      'held-self',
-      'inbox',
-      'not-now',
-      'not-offered',
-    ])
+    // Read from the constant rather than written out, so this keeps saying
+    // something true through the transition instead of having to be remembered
+    // on the day it flips. Notes alone while hooks written before tasks were
+    // answerable are still installed; both once that is over.
+    expect(byTitle(found)).toEqual(
+      CONTEXT_DEFAULT_INCLUDES_TASKS ? everythingOpen : ['a finding here'],
+    )
   })
 
   it('leaves out what is finished and keeps what nobody has decided', async () => {
@@ -621,21 +661,28 @@ describe.skipIf(!available)('what find_context will read to answer', () => {
     await expect(find({ anchors: [...WIDE, WIDE[0]!], limit: 5 })).resolves.toBeTruthy()
   })
 
-  it('does not hand back an object a second time because one anchor lagged', async () => {
+  it('refuses rather than answering across an index that is behind', async () => {
     const first = await find({ anchors: [SKEW_A, SKEW_B], types: ['research'], limit: 1 })
     expect(first.items.map((item) => item.title)).toEqual(['skew-shared'])
     expect(first.cursor).toBeTruthy()
 
     // The second anchor's row for `skew-shared` is still at the older key, so
-    // it is below the cursor and offered again. What must not happen is its
-    // being answered with — the caller has already been given that object.
-    const second = await find({
-      anchors: [SKEW_A, SKEW_B],
-      types: ['research'],
-      limit: 10,
-      cursor: first.cursor,
-    })
-    expect(second.items.map((item) => item.title)).toEqual(['skew-behind'])
+    // it is below the cursor and offered again. Answering with it would hand
+    // the caller the same object twice; passing it by would leave the cursor
+    // below a key that is about to move above it. Neither, then — the caller
+    // still holds the cursor it asked with.
+    await expect(
+      find({ anchors: [SKEW_A, SKEW_B], types: ['research'], limit: 10, cursor: first.cursor }),
+    ).rejects.toThrow(/still catching up/)
+  })
+
+  it('refuses when the only row it can see is the one that is behind', async () => {
+    // Nothing here is a duplicate: there is one anchor and one row. What makes
+    // it dangerous is the cursor it would otherwise hand back, pointing below a
+    // key the index is about to write above.
+    await expect(find({ anchors: [LAG], types: ['research'], limit: 10 })).rejects.toThrow(
+      /still catching up/,
+    )
   })
 
   it('fetches the facets of a page of tasks in one request', async () => {
@@ -649,6 +696,39 @@ describe.skipIf(!available)('what find_context will read to answer', () => {
     // One hydrate and one facet read for the page — not one `GetItem` per task,
     // which is what the tag-driven task listing still does.
     expect(batches.length).toBeLessThanOrEqual(2)
+  })
+
+  it('reads the objects it compares against the index consistently', async () => {
+    const reads: (boolean | undefined)[] = []
+    proxy.onRequest = (event) => {
+      if (event.operation === 'BatchGetItem' && event.tables?.includes(tableName('Object', suffix))) {
+        reads.push(event.consistentRead)
+      }
+    }
+    await find({ anchors: [TASKS], limit: 50 })
+    proxy.onRequest = undefined
+
+    // Asserted on the wire because that is where it shows. DynamoDB Local
+    // answers the same either way, so the answer cannot tell these apart — and
+    // the check this hydrate feeds is a comparison against a *different* read,
+    // which means nothing if this one may be the stale half of it.
+    expect(reads.length).toBeGreaterThan(0)
+    expect(reads.every((consistent) => consistent === true)).toBe(true)
+  })
+
+  it('leaves the retirement helper reading as cheaply as it did', async () => {
+    const reads: (boolean | undefined)[] = []
+    proxy.onRequest = (event) => {
+      if (event.operation === 'BatchGetItem' && event.tables?.includes(tableName('Object', suffix))) {
+        reads.push(event.consistentRead)
+      }
+    }
+    await findingCandidates({ anchors: [OVERLAP_A], types: ['research'], limit: 50 })
+    proxy.onRequest = undefined
+
+    // It compares nothing against the index, so it pays for nothing. This is
+    // the same read it made before the split, which is the whole contract.
+    expect(reads).toEqual([false])
   })
 })
 

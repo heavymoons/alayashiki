@@ -21,6 +21,20 @@ export type DdbEvent = {
   operation: string
   /** The table, where the request names one at the top level. Absent on transactions. */
   table?: string
+  /**
+   * The tables a `BatchGetItem` names, which it names inside `RequestItems`
+   * rather than at the top level.
+   */
+  tables?: string[]
+  /**
+   * Whether the request asked for a strongly consistent read.
+   *
+   * On the wire, because that is the only place it shows: DynamoDB Local
+   * answers the same either way, so a test that asserted on the *answer* would
+   * pass just as happily against a read that had not asked for consistency —
+   * and consistency is exactly what a comparison against an index depends on.
+   */
+  consistentRead?: boolean
 }
 
 export type DdbProxy = {
@@ -48,13 +62,27 @@ export const startDdbProxy = async (upstream: string): Promise<DdbProxy> => {
     const body = await readBody(request)
     const target = String(request.headers['x-amz-target'] ?? '')
     let table: string | undefined
+    let tables: string[] | undefined
+    let consistentRead: boolean | undefined
     try {
-      table = (JSON.parse(body.toString('utf8')) as { TableName?: string }).TableName
+      const parsed = JSON.parse(body.toString('utf8')) as {
+        TableName?: string
+        ConsistentRead?: boolean
+        RequestItems?: Record<string, { ConsistentRead?: boolean }>
+      }
+      table = parsed.TableName
+      consistentRead = parsed.ConsistentRead
+      if (parsed.RequestItems) {
+        tables = Object.keys(parsed.RequestItems)
+        // A batch asks per table. Every table in one request is asked the same
+        // way by the code that builds these, so the first answers for it.
+        consistentRead = Object.values(parsed.RequestItems)[0]?.ConsistentRead
+      }
     } catch {
       // A body that is not JSON is not something to hook on; forward it anyway.
     }
 
-    await hooks.onRequest?.({ operation: target.split('.').pop() ?? '', table })
+    await hooks.onRequest?.({ operation: target.split('.').pop() ?? '', table, tables, consistentRead })
 
     const upstreamResponse = await fetch(upstream, {
       method: 'POST',
