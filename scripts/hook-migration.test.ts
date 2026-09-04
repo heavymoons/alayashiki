@@ -23,10 +23,14 @@ const installer = readFileSync(new URL('./install-hook.mjs', import.meta.url), '
 
 describe('the hook does not rely on a server default', () => {
   it('names the kinds it can render rather than taking whatever comes back', () => {
-    // Removing this line does not break anything today, which is exactly why it
-    // needs a test: it breaks on the day the server's default moves, in an
+    // Removing either line does not break anything today, which is exactly why
+    // they need a test: they break on the day the server's default moves, in an
     // installed copy nobody is looking at.
     expect(hook).toContain("kinds: ['note']")
+    // And two calls rather than one, because a mixed answer spends the same ten
+    // rows on findings and on tasks — so a busy inbox stops the repository
+    // showing what it already knows.
+    expect(hook).toContain("kinds: ['task']")
   })
 
   it('carries a version, so which copy is running can be answered', () => {

@@ -35,7 +35,7 @@ import { join } from 'node:path'
  * looking at a session that reads wrongly can tell in one command whether they
  * are running the copy they think they are.
  */
-export const HOOK_VERSION = '2'
+export const HOOK_VERSION = '3'
 
 /** Long enough for a cold Lambda, short enough to give up rather than hang. */
 const TIMEOUT_MS = 5000
@@ -242,22 +242,22 @@ const writeCursor = (workspace, cursor) => {
  */
 const labelPath = (workspace) => `${cursorPath(workspace)}.label`
 
+/** What a later prompt calls this workspace: what `start` wrote down, or nothing. */
 const labelFor = async (workspace) => {
   try {
     return readFileSync(labelPath(workspace), 'utf8').trim() || workspace.name
   } catch {
-    // Only worth a call at session start; later prompts use what it wrote.
-    if (mode !== 'start') return workspace.name
-    const oriented = await call(workspace, 'orient', { limit: 1 })
-    const label = oriented.ok ? oriented.data?.orient?.identity?.label : undefined
-    if (!label) return workspace.name
-    try {
-      mkdirSync(CURSORS, { recursive: true })
-      writeFileSync(labelPath(workspace), label)
-    } catch {
-      // Naming it by its local entry next time is a small loss.
-    }
-    return label
+    return workspace.name
+  }
+}
+
+const rememberLabel = (workspace, label) => {
+  if (!label) return
+  try {
+    mkdirSync(CURSORS, { recursive: true })
+    writeFileSync(labelPath(workspace), label)
+  } catch {
+    // Naming it by its local entry next time is a small loss.
   }
 }
 
@@ -303,23 +303,93 @@ const cursorForNow = async (workspace) => {
   return cursor
 }
 
+/** One owed row: its state, what it is, and the id that opens it. */
+const owedLine = (row) => `- [${row.status}] ${row.title}${row.dueAt ? ` (due ${row.dueAt})` : ''} — ${row.objectId}`
+
+/**
+ * What this session is on the hook for, from the one `orient` call.
+ *
+ * The server says the same three things in its `instructions`, and says them
+ * once, at connection, where a client that truncates can cut them off. This
+ * runs at every session start and is not truncated, which is the whole reason
+ * the hook exists — so the policy about which tasks are shown stays on the
+ * server and only the printing is here.
+ */
+const owedSections = (orient) => {
+  const out = []
+  const shown = new Set()
+
+  const section = (heading, list, continuation) => {
+    const items = list?.items ?? []
+    if (items.length === 0) return
+    for (const row of items) shown.add(row.objectId)
+    out.push(`### ${heading}`, ...items.map(owedLine))
+    // Never dropped, and never shortened. It is how the rest of a list is
+    // reached, and half a cursor reaches nothing.
+    if (list.hasMore && continuation) out.push(continuation)
+  }
+
+  section(
+    'Addressed to you',
+    orient?.myTasks,
+    '- … more: list_tasks({mine: true, status: "next"}) or "waiting"',
+  )
+  section(
+    // The one heading here that invites a claim.
+    'Offered to agents — claim_task one of these before starting it',
+    orient?.agentQueue,
+    `- … more: list_tasks({tags: ["context:agent"], status: "next", unheld: true${
+      orient?.agentQueue?.cursor ? `, cursor: "${orient.agentQueue.cursor}"` : ''
+    }})`,
+  )
+  section(
+    'Waiting to be sorted — longest first',
+    orient?.inbox,
+    '- … more: list_tasks({status: "inbox"})',
+  )
+
+  return { lines: out, shown }
+}
+
+/**
+ * How to read on, printed rather than thrown away.
+ *
+ * A cursor coming back means the answer was cut — by the limit, or by the page
+ * budget with nothing found yet. Saying nothing about it leaves the session
+ * believing the hook has already looked, which is worse than not looking.
+ */
+const moreContext = (anchor, kind, cursor) =>
+  cursor
+    ? `- … more: find_context({anchors: ["${anchor}"], kinds: ["${kind}"], cursor: "${cursor}"})`
+    : undefined
+
+/** One open task on this anchor, and whether it is yours to take. */
+const openTaskLine = (row) =>
+  row.availability === 'available'
+    ? `${owedLine(row)}\n  claim_task: ${row.objectId}`
+    : `${owedLine(row)} (${row.availability})`
+
 const start = async (workspace) => {
   const anchor = repoAnchor(payload.cwd)
-  const label = await labelFor(workspace)
   const out = []
 
+  // One call, for the label and for what is owed. The label is what an admin
+  // set rather than what this machine happens to call the entry, and it is
+  // written down for the prompts that follow.
+  const oriented = await call(workspace, 'orient', { limit: 1 })
+  const orient = oriented.ok ? oriented.data?.orient : undefined
+  const label = orient?.identity?.label ?? (await labelFor(workspace))
+  rememberLabel(workspace, orient?.identity?.label)
+
+  const owed = owedSections(orient)
+  if (owed.lines.length > 0) out.push(`## What ${label} says is owed`, ...owed.lines, '')
+
   if (anchor) {
-    // Notes only, named rather than left to the default. What this prints is
-    // headed "already knows about" and ends by telling the reader to open these
-    // before planning — which is advice about findings, not about a task
-    // somebody else may be holding. How the start of a session should show what
-    // is owed is #24's change 2, and until it lands this asks for what it knows
-    // how to print.
-    //
-    // Naming it also keeps this copy honest about a server that has moved on.
-    // The default is notes and tasks together, and a copy installed before that
-    // was true would render tasks as findings and push notes out of the ten
-    // below — which is the whole reason nothing here relies on a default.
+    // Two calls, each naming the one kind it knows how to print, rather than
+    // one call naming both. A mixed answer spends the same ten rows on
+    // findings and on tasks, so a repository with a busy inbox stops showing
+    // what it already knows — and naming the kinds is also what keeps this copy
+    // honest about a server whose default has moved on.
     const found = await call(workspace, 'find_context', {
       anchors: [anchor],
       kinds: ['note'],
@@ -328,17 +398,41 @@ const start = async (workspace) => {
     if (!found.ok) {
       // Say it here rather than starting the session as though this workspace
       // had nothing. Knowing you are missing something is most of the value.
-      return [`### ${label}: could not be read — ${found.reason}`]
+      return [...out, `### ${label}: could not be read — ${found.reason}`]
     }
     const items = found.data?.findContext?.items ?? []
     const current = items.filter((item) => item.status !== 'superseded')
+    const moreNotes = moreContext(anchor, 'note', found.data?.findContext?.cursor)
     if (current.length > 0) {
       out.push(
         `### ${label} already knows about ${anchor}`,
         ...current.map(line),
+        ...(moreNotes ? [moreNotes] : []),
         '',
         'Read any of these in full with get_object before planning work they touch.',
+        '',
       )
+    }
+
+    const open = await call(workspace, 'find_context', {
+      anchors: [anchor],
+      kinds: ['task'],
+      limit: 10,
+    })
+    if (open.ok) {
+      // Whatever is owed was printed above, with its state and its invitation.
+      // Printing it again here would offer the same task twice, once as
+      // somebody's and once as anyone's.
+      const rows = (open.data?.findContext?.items ?? []).filter((row) => !owed.shown.has(row.objectId))
+      const moreTasks = moreContext(anchor, 'task', open.data?.findContext?.cursor)
+      if (rows.length > 0) {
+        out.push(
+          `### Still open on ${anchor}`,
+          ...rows.map(openTaskLine),
+          ...(moreTasks ? [moreTasks] : []),
+          '',
+        )
+      }
     }
   }
 
