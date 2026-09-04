@@ -68,7 +68,41 @@ const TASKS = {
   },
 }
 
+/**
+ * Which calls this workspace is currently failing, and which it is answering
+ * with nothing but a cursor.
+ *
+ * Keyed per call rather than per tool, because `find_context` is asked twice
+ * and the two answers are separate things a session can lose. Set by a test
+ * before it runs the hook, and cleared after.
+ */
+const behaviour: {
+  failing: Set<string>
+  emptyWithCursor: Set<string>
+  /** Answers with a body of the wrong shape, which is not a failure `call` can see. */
+  malformed: Set<string>
+} = {
+  failing: new Set(),
+  emptyWithCursor: new Set(),
+  malformed: new Set(),
+}
+
+/** What a call is called, when `find_context` is two of them. */
+const callKey = (tool: string, args: Record<string, unknown>) =>
+  tool === 'find_context' ? `find_context:${((args.kinds as string[]) ?? []).join('+')}` : tool
+
 const answer = (tool: string, args: Record<string, unknown>) => {
+  const key = callKey(tool, args)
+  if (behaviour.malformed.has(key)) {
+    // A successful call whose body is not what the hook expects. `orient` gets
+    // a list where an array was promised; `get_updates` gets no feed at all.
+    return tool === 'orient'
+      ? { orient: { ...ORIENT.orient, myTasks: { items: 'not a list', hasMore: false } } }
+      : {}
+  }
+  if (behaviour.emptyWithCursor.has(key)) {
+    return { findContext: { items: [], cursor: `!${key}-cursor` } }
+  }
   if (tool === 'orient') return ORIENT
   if (tool === 'get_updates') return { listChanges: { items: [], cursor: '!feed-cursor' } }
   if (tool === 'find_context') {
@@ -85,7 +119,7 @@ const answer = (tool: string, args: Record<string, unknown>) => {
  * on a server that could only answer once the loop was free, and every
  * assertion below would be made against a page saying the workspace timed out.
  */
-const run = (mode: string): Promise<string> =>
+const run = (mode: string, session = 'hook-output-test'): Promise<string> =>
   new Promise((resolve, reject) => {
     const child = spawn(
       process.execPath,
@@ -96,8 +130,29 @@ const run = (mode: string): Promise<string> =>
     child.stdout.on('data', (chunk) => (out += chunk))
     child.on('error', reject)
     child.on('close', () => resolve(out))
-    child.stdin.end(JSON.stringify({ cwd: repo, session_id: 'hook-output-test' }))
+    // A session of its own per case, because the hook keeps a cursor and a
+    // cached label per session and a shared one would carry between them.
+    child.stdin.end(JSON.stringify({ cwd: repo, session_id: session }))
   })
+
+/** Runs one start with the workspace behaving as described, and puts it back. */
+const runWith = async (
+  session: string,
+  set: (b: typeof behaviour) => void,
+  mode = 'start',
+): Promise<string> => {
+  behaviour.failing = new Set()
+  behaviour.emptyWithCursor = new Set()
+  behaviour.malformed = new Set()
+  set(behaviour)
+  try {
+    return await run(mode, session)
+  } finally {
+    behaviour.failing = new Set()
+    behaviour.emptyWithCursor = new Set()
+    behaviour.malformed = new Set()
+  }
+}
 
 beforeAll(async () => {
   temp = mkdtempSync(join(tmpdir(), 'hook-tmp-'))
@@ -115,11 +170,16 @@ beforeAll(async () => {
       const args = body.params.arguments ?? {}
       calls.push({ tool, args })
       response.writeHead(200, { 'content-type': 'application/json' })
+      // A tool error rather than a transport one: this is the shape a real
+      // refusal takes, and the shape `call` reads a reason out of.
+      const failed = behaviour.failing.has(callKey(tool, args))
       response.end(
         JSON.stringify({
           jsonrpc: '2.0',
           id: body.id,
-          result: { content: [{ type: 'text', text: JSON.stringify(answer(tool, args)) }] },
+          result: failed
+            ? { content: [{ type: 'text', text: `${tool} is refusing today` }], isError: true }
+            : { content: [{ type: 'text', text: JSON.stringify(answer(tool, args)) }] },
         }),
       )
     })
@@ -187,5 +247,105 @@ describe('what a session start prints', () => {
     const kinds = calls.filter((c) => c.tool === 'find_context').map((c) => c.args.kinds)
     expect(kinds).toEqual([['note'], ['task']])
     expect(calls.filter((c) => c.tool === 'orient')).toHaveLength(1)
+  })
+})
+
+/**
+ * The mistake all of these are: an answer nobody could read, printed as an
+ * answer that was empty.
+ *
+ * `call` distinguishes the two and carries a reason, and every place that
+ * dropped that told the session there was nothing here. What is at stake is not
+ * tidiness — a session that starts in silence goes on to do the work again, or
+ * to take a task somebody else is already holding.
+ */
+describe('what could not be read is not the same as what was not there', () => {
+  it('says so when the owed lists could not be fetched', async () => {
+    const text = await runWith('owed-failed', (b) => b.failing.add('orient'))
+
+    expect(text).toContain('what is owed could not be read')
+    expect(text).toContain('orient is refusing today')
+    // And the rest of the session is still worth having.
+    expect(text).toContain('already knows about')
+  })
+
+  it('says so when the findings on this anchor could not be fetched', async () => {
+    const text = await runWith('notes-failed', (b) => b.failing.add('find_context:note'))
+
+    expect(text).toContain('what is known about repo:example.com/acme/b could not be read')
+    // The owed lists came back, and are still printed.
+    expect(text).toContain('says is owed')
+  })
+
+  it('says so when the open tasks on this anchor could not be fetched', async () => {
+    const text = await runWith('tasks-failed', (b) => b.failing.add('find_context:task'))
+
+    expect(text).toContain('what is still open on repo:example.com/acme/b could not be read')
+    expect(text).toContain('already knows about')
+  })
+
+  it('reports both find_context calls when both fail, rather than stopping at the first', async () => {
+    // What is known and what is still owed are two questions. One of them
+    // failing is not an answer to the other, and the first used to return early.
+    const text = await runWith('both-failed', (b) => {
+      b.failing.add('find_context:note')
+      b.failing.add('find_context:task')
+    })
+
+    expect(text).toContain('what is known about')
+    expect(text).toContain('what is still open on')
+  })
+})
+
+/**
+ * A page that matched nothing and still has more behind it.
+ *
+ * Ten superseded findings, or a page budget spent without a match, both come
+ * back with no items *and* a cursor. So does the task call when every row it
+ * found was already printed as owed. Hanging the continuation off the row count
+ * threw all three away.
+ */
+describe('a cursor with no rows in front of it', () => {
+  it('is printed for findings, with the heading that owns it', async () => {
+    const text = await runWith('notes-empty', (b) => b.emptyWithCursor.add('find_context:note'))
+
+    expect(text).toContain('already knows about repo:example.com/acme/b')
+    expect(text).toContain('cursor: "!find_context:note-cursor"')
+    // Nothing was listed, so there is nothing to be told to go and read.
+    expect(text).not.toContain('Read any of these in full')
+  })
+
+  it('is printed for open tasks too', async () => {
+    const text = await runWith('tasks-empty', (b) => b.emptyWithCursor.add('find_context:task'))
+
+    expect(text).toContain('Still open on repo:example.com/acme/b')
+    expect(text).toContain('cursor: "!find_context:task-cursor"')
+  })
+})
+
+/**
+ * The two places the same mistake could come back through, rather than at a
+ * call site.
+ *
+ * One is an answer that arrived and was not the shape this expects — not a
+ * failure `call` can see, so nothing below it reports one. The other is the
+ * top-level catch, which is where anything nobody predicted ends up.
+ */
+describe('an answer that arrived and could not be used', () => {
+  it('is reported rather than printed as an empty session', async () => {
+    // A body of the wrong shape throws inside the rendering, and the catch
+    // around each workspace used to swallow it and contribute nothing.
+    const text = await runWith('malformed-orient', (b) => b.malformed.add('orient'))
+    expect(text).toContain('this hook failed')
+  })
+
+  it('is reported when the change feed is missing from a successful call', async () => {
+    const text = await runWith(
+      'malformed-updates',
+      (b) => b.malformed.add('get_updates'),
+      'prompt',
+    )
+    expect(text).toContain('could not be read')
+    expect(text).toContain('carried no feed')
   })
 })

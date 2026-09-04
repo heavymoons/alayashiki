@@ -363,6 +363,18 @@ const moreContext = (anchor, kind, cursor) =>
     ? `- … more: find_context({anchors: ["${anchor}"], kinds: ["${kind}"], cursor: "${cursor}"})`
     : undefined
 
+/**
+ * What could not be read, said rather than left as an absence.
+ *
+ * `call` goes to the trouble of telling a failure apart from an empty answer
+ * and carrying the reason, and every caller that folded the two together threw
+ * that away: a workspace that could not be reached then looks exactly like a
+ * workspace with nothing to say. To the person whose session starts in silence
+ * those are different things — one means there is nothing to do, the other
+ * means nobody knows.
+ */
+const unreadable = (label, what, reason) => `### ${label}: ${what} could not be read — ${reason}`
+
 /** One open task on this anchor, and whether it is yours to take. */
 const openTaskLine = (row) =>
   row.availability === 'available'
@@ -381,6 +393,9 @@ const start = async (workspace) => {
   const label = orient?.identity?.label ?? (await labelFor(workspace))
   rememberLabel(workspace, orient?.identity?.label)
 
+  // Three lists at once, and as far as anything here knows, none of them empty.
+  if (!oriented.ok) out.push(unreadable(label, 'what is owed', oriented.reason), '')
+
   const owed = owedSections(orient)
   if (owed.lines.length > 0) out.push(`## What ${label} says is owed`, ...owed.lines, '')
 
@@ -396,22 +411,26 @@ const start = async (workspace) => {
       limit: 10,
     })
     if (!found.ok) {
-      // Say it here rather than starting the session as though this workspace
-      // had nothing. Knowing you are missing something is most of the value.
-      return [...out, `### ${label}: could not be read — ${found.reason}`]
-    }
-    const items = found.data?.findContext?.items ?? []
-    const current = items.filter((item) => item.status !== 'superseded')
-    const moreNotes = moreContext(anchor, 'note', found.data?.findContext?.cursor)
-    if (current.length > 0) {
-      out.push(
-        `### ${label} already knows about ${anchor}`,
-        ...current.map(line),
-        ...(moreNotes ? [moreNotes] : []),
-        '',
-        'Read any of these in full with get_object before planning work they touch.',
-        '',
-      )
+      out.push(unreadable(label, `what is known about ${anchor}`, found.reason), '')
+    } else {
+      const items = found.data?.findContext?.items ?? []
+      const current = items.filter((item) => item.status !== 'superseded')
+      const moreNotes = moreContext(anchor, 'note', found.data?.findContext?.cursor)
+      // A cursor with no rows in front of it is the case this used to drop: ten
+      // superseded findings, or a page budget spent without a match, both come
+      // back empty *and* continuable. Printing nothing there tells the session
+      // this anchor has nothing, when what it has is more than one page away.
+      if (current.length > 0 || moreNotes) {
+        out.push(
+          `### ${label} already knows about ${anchor}`,
+          ...current.map(line),
+          ...(moreNotes ? [moreNotes] : []),
+          '',
+          ...(current.length > 0
+            ? ['Read any of these in full with get_object before planning work they touch.', '']
+            : []),
+        )
+      }
     }
 
     const open = await call(workspace, 'find_context', {
@@ -419,13 +438,20 @@ const start = async (workspace) => {
       kinds: ['task'],
       limit: 10,
     })
-    if (open.ok) {
+    if (!open.ok) {
+      // Attempted even when the findings call failed, and reported on its own.
+      // What is known and what is still owed are two questions, and one of them
+      // failing is not an answer to the other.
+      out.push(unreadable(label, `what is still open on ${anchor}`, open.reason), '')
+    } else {
       // Whatever is owed was printed above, with its state and its invitation.
       // Printing it again here would offer the same task twice, once as
       // somebody's and once as anyone's.
       const rows = (open.data?.findContext?.items ?? []).filter((row) => !owed.shown.has(row.objectId))
       const moreTasks = moreContext(anchor, 'task', open.data?.findContext?.cursor)
-      if (rows.length > 0) {
+      // Rows can come back empty here because every one of them was already
+      // owed, and there can still be a page behind the cursor.
+      if (rows.length > 0 || moreTasks) {
         out.push(
           `### Still open on ${anchor}`,
           ...rows.map(openTaskLine),
@@ -455,10 +481,12 @@ const prompt = async (workspace) => {
     if (!recent.ok) {
       return alreadyReported(workspace)
         ? []
-        : [`### ${await labelFor(workspace)}: could not be read — ${recent.reason}`]
+        : [unreadable(await labelFor(workspace), 'recent updates', recent.reason)]
     }
     const feed = recent.data?.listChanges
-    if (!feed) return []
+    if (!feed) {
+      return [unreadable(await labelFor(workspace), 'recent updates', 'the answer carried no feed')]
+    }
     if (!writeCursor(workspace, feed.cursor)) {
       // Still cannot persist. Say so once rather than repeating the same rows
       // at every prompt for the rest of the session.
@@ -482,10 +510,12 @@ const prompt = async (workspace) => {
     // every prompt, and a line repeated every prompt stops being read.
     return alreadyReported(workspace)
       ? []
-      : [`### ${await labelFor(workspace)}: updates could not be read — ${updates.reason}`]
+      : [unreadable(await labelFor(workspace), 'updates', updates.reason)]
   }
   const feed = updates.data?.listChanges
-  if (!feed) return []
+  if (!feed) {
+    return [unreadable(await labelFor(workspace), 'updates', 'the answer carried no feed')]
+  }
   writeCursor(workspace, feed.cursor)
 
   const anchor = repoAnchor(payload.cwd)
@@ -511,9 +541,15 @@ const run = async () => {
     workspaces().map(async (workspace) => {
       try {
         return mode === 'start' ? await start(workspace) : await prompt(workspace)
-      } catch {
-        // Unreachable, unauthorized, timed out: this session goes on without it.
-        return []
+      } catch (error) {
+        // The session goes on without this workspace, and is told that it is
+        // going on without it. Returning nothing here would be the same mistake
+        // the calls inside have just been corrected for, one level up — and
+        // this is the level that catches the ones nobody predicted.
+        //
+        // Named by the local entry rather than the declared label: whatever
+        // failed may be what would have fetched the label.
+        return [`### ${workspace.name}: this hook failed — ${error?.message ?? String(error)}`]
       }
     }),
   )
