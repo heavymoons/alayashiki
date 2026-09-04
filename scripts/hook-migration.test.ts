@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
+import { NOTES_ONLY_FOR_HOOK_VERSION } from '../amplify/shared/constants'
+
 /**
  * The one thing about this hook that a test can hold in place.
  *
@@ -32,6 +34,23 @@ describe('the hook does not rely on a server default', () => {
     // Read out of the text rather than imported: the hook is a script, and
     // importing it would run it from inside the installer.
     expect(installer).toContain('HOOK_VERSION')
+  })
+})
+
+describe('the compatibility kept for the copies that are behind', () => {
+  it('is held for a hook version that still exists, and no longer', () => {
+    const shipped = Number(/HOOK_VERSION = '([^']+)'/.exec(hook)?.[1])
+    const heldFor = NOTES_ONLY_FOR_HOOK_VERSION
+
+    // Written as one comparison so it says something in both states rather than
+    // quietly skipping once the compatibility is gone.
+    //
+    // When this fails: the hook has changed again, so every machine has to
+    // reinstall for that reason anyway — which is the moment a compatibility
+    // kept for the version before it has nobody left to protect. Set
+    // NOTES_ONLY_FOR_HOOK_VERSION to null, delete the branch in contextKinds'
+    // caller, and update the default this test's neighbours pin.
+    expect(heldFor === null || shipped <= heldFor + 1).toBe(true)
   })
 })
 

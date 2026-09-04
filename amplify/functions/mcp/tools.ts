@@ -2,6 +2,7 @@ import { namespaceOf, similarTags, suggestTags } from '../../shared/vocabulary'
 import { STATUSES, TYPES } from '../../shared/vocabulary'
 import type { KnownTag } from '../../shared/vocabulary'
 import {
+  CONTEXT_DEFAULT_INCLUDES_TASKS,
   CONTEXT_KINDS,
   FINDING_HOLDS,
   MAX_CONTEXT_ANCHORS,
@@ -888,10 +889,11 @@ export const tools: Tool[] = [
     description:
       'What this workspace already knows about something, and what is still owed on it, before ' +
       'you plan work on it again. Pass anchors — repo:, url: or project: tags, the ones ' +
-      'suggest_tags returns — and it comes back with the research, plans, decisions and reviews ' +
-      'recorded against them, each marked current or superseded, and with the open tasks carrying ' +
-      'the same anchors, newest first. Call it when you pick up a non-trivial task, before ' +
-      'investigating or planning: the work may already have been done, or already be somebody\'s. ' +
+      'suggest_tags returns — and kinds: ["note","task"], and it comes back with the research, ' +
+      'plans, decisions and reviews recorded against them, each marked current or superseded, and ' +
+      'with the open tasks carrying the same anchors, newest first. Call it when you pick up a ' +
+      'non-trivial task, before investigating or planning: the work may already have been done, ' +
+      'or already be somebody\'s. ' +
       'A task row says what you may do with it in availability — claim_task only what says ' +
       'available; needsClarification is in the inbox and wants a person, notOffered was never ' +
       'offered to agents, notNow is not actionable yet, heldByOther is somebody else\'s. Titles ' +
@@ -915,8 +917,14 @@ export const tools: Tool[] = [
         kinds: {
           type: 'array',
           items: { type: 'string', enum: [...CONTEXT_KINDS] },
-          description:
-            'Defaults to both. Naming types without this asks for notes alone.',
+          // Said from the constant rather than written out, because a
+          // description that is one release behind the behaviour is worse than
+          // none: it is read as a fact about what will come back.
+          description: CONTEXT_DEFAULT_INCLUDES_TASKS
+            ? 'Defaults to both. Naming types without this asks for notes alone.'
+            : 'Pass ["note","task"] for both — for now, naming neither this nor types asks ' +
+              'for notes alone, while session hooks installed before tasks were answerable ' +
+              'are still in use.',
         },
         limit: { type: 'integer', description: 'Up to 100. Defaults to 20.' },
         cursor: { type: 'string', description: 'The cursor from the previous page.' },

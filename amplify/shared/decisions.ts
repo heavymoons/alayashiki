@@ -234,19 +234,25 @@ export const taskAvailability = (args: {
 /**
  * Which kinds a `find_context` call is asking about.
  *
- * Both omitted is the case worth designing for: an agent that says nothing gets
- * findings and tasks together, because asking it to opt in to tasks is asking
- * it to know they exist, and that is exactly why they went unused.
+ * Both omitted is the case worth designing for: an agent that says nothing
+ * should get findings and tasks together, because asking it to opt in to tasks
+ * is asking it to know they exist, and that is exactly why they went unused.
+ * `mixedByDefault` is what says whether that has been reached — see
+ * `NOTES_ONLY_FOR_HOOK_VERSION` for what is being waited on and how it ends.
+ * The argument is passed in rather than read here so that both sides of it stay
+ * testable without moving a constant.
  *
- * `types` named without `kinds` is the compatibility case. Those callers were
- * asking for findings of certain types, and this API is public enough to have
- * callers nobody here knows about; a task has no `type:` tag, so answering one
- * with tasks would be answering a question it did not ask. What is preserved is
- * the *kind* — the order and the paging deliberately changed.
+ * `types` named without `kinds` is the compatibility case, and is not affected
+ * by any of that. Those callers were asking for findings of certain types, and
+ * this API is public enough to have callers nobody here knows about; a task has
+ * no `type:` tag, so answering one with tasks would be answering a question it
+ * did not ask. What is preserved is the *kind* — the order and the paging
+ * deliberately changed.
  */
 export const contextKinds = (
   kinds: readonly string[] | null | undefined,
   types: readonly string[] | null | undefined,
+  mixedByDefault: boolean,
 ): ContextKind[] => {
   if (kinds?.length) {
     const unknown = kinds.filter((kind) => !(CONTEXT_KINDS as readonly string[]).includes(kind))
@@ -255,7 +261,8 @@ export const contextKinds = (
     }
     return CONTEXT_KINDS.filter((kind) => kinds.includes(kind))
   }
-  return types?.length ? ['note'] : [...CONTEXT_KINDS]
+  if (types?.length) return ['note']
+  return mixedByDefault ? [...CONTEXT_KINDS] : ['note']
 }
 
 /**

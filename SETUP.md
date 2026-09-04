@@ -231,10 +231,26 @@ git push                       # Amplify builds it
 pnpm hook:install              # the hook is a copy; this is what updates it
 ```
 
-**The last line is not optional.** `pnpm hook:install` copies the hook into `~/.claude` and
-`~/.codex/hooks`, and a `git pull` does not reach either copy. It prints the version it installed
-beside the one it replaced, so an upgrade that did not take is visible rather than silent. Running
-it again is safe: it replaces its own entries rather than adding a second set.
+**The last line is not optional, and it is not only this machine's.** `pnpm hook:install` copies
+the hook into `~/.claude` and `~/.codex/hooks`, a `git pull` reaches neither copy, and those copies
+live on the machine of everybody who works here — not only on the one that deploys. It prints the
+version it installed beside the one it replaced, so an upgrade that did not take is visible rather
+than silent. Running it again is safe: it replaces its own entries rather than adding a second set.
+
+**One server behaviour is being held back until that has happened everywhere.** `find_context`
+answers about notes and tasks together when a caller names neither `kinds` nor `types` — except
+that it does not yet, because a hook installed before tasks were answerable omits `kinds` and would
+print them as things this workspace already knows, crowding out the findings it exists to surface.
+Nothing on the server can tell that hook apart from an agent that simply did not name `kinds`, so
+the default is held back for everyone rather than for a caller nobody can pick out. Callers that
+name `kinds` — the current hook, the search screen, any agent following the tool description — are
+unaffected throughout.
+
+Once every machine that runs the hook reports the current version from `pnpm hook:install`, set
+`NOTES_ONLY_FOR_HOOK_VERSION` in `amplify/shared/constants.ts` to `null` and delete the branch it
+guards. If it is still there the next time the hook itself changes, a test says so — everybody has
+to reinstall for that change anyway, which is the point at which a compatibility kept for the
+version before it has nobody left to protect.
 
 Upgrading is `git pull upstream <tag>` followed by a push, and it is always a fast-forward:
 no owner-specific value is ever tracked in the repository, so there is nothing of yours for an

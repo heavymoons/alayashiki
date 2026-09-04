@@ -215,30 +215,44 @@ describe('task states and holding', () => {
 describe('what find_context is being asked for', () => {
   it('answers about findings and tasks together when neither is named', async () => {
     const { contextKinds } = await import('./decisions')
-    // Asking an agent to opt in to tasks is asking it to know they exist, which
-    // is why they went unused.
-    expect(contextKinds(undefined, undefined)).toEqual(['note', 'task'])
+    // Where this ends up. Asking an agent to opt in to tasks is asking it to
+    // know they exist, which is why they went unused.
+    expect(contextKinds(undefined, undefined, true)).toEqual(['note', 'task'])
   })
 
-  it('keeps a caller that named types to notes alone', async () => {
+  it('answers about notes alone while the mixed default is being held back', async () => {
     const { contextKinds } = await import('./decisions')
-    // The compatibility case: those callers asked for findings of a type, and a
-    // task has no type to have matched.
-    expect(contextKinds(undefined, ['plan'])).toEqual(['note'])
-    expect(contextKinds(null, ['research', 'review'])).toEqual(['note'])
+    // Held back for hooks installed before tasks were answerable, which omit
+    // `kinds` and would print tasks as findings. See
+    // NOTES_ONLY_FOR_HOOK_VERSION for when it ends.
+    expect(contextKinds(undefined, undefined, false)).toEqual(['note'])
   })
 
-  it('takes an explicit kinds over anything types implies', async () => {
+  it('keeps a caller that named types to notes alone, either way', async () => {
     const { contextKinds } = await import('./decisions')
-    expect(contextKinds(['task'], ['plan'])).toEqual(['task'])
-    expect(contextKinds(['task', 'note'], undefined)).toEqual(['note', 'task'])
+    // The compatibility case, and nothing to do with the one above: those
+    // callers asked for findings of a type, and a task has no type to match.
+    for (const mixed of [true, false]) {
+      expect(contextKinds(undefined, ['plan'], mixed)).toEqual(['note'])
+      expect(contextKinds(null, ['research', 'review'], mixed)).toEqual(['note'])
+    }
+  })
+
+  it('takes an explicit kinds over anything else, either way', async () => {
+    const { contextKinds } = await import('./decisions')
+    // The current hook, the search screen and any agent following the tool
+    // description all name it, which is what keeps them out of the transition.
+    for (const mixed of [true, false]) {
+      expect(contextKinds(['task'], ['plan'], mixed)).toEqual(['task'])
+      expect(contextKinds(['task', 'note'], undefined, mixed)).toEqual(['note', 'task'])
+    }
   })
 
   it('refuses a kind it cannot answer about', async () => {
     const { contextKinds } = await import('./decisions')
     // `file` is a real kind and deliberately not one of these; answering it
     // with nothing would look like an empty workspace.
-    expect(() => contextKinds(['file'], undefined)).toThrow(/note, task/)
+    expect(() => contextKinds(['file'], undefined, true)).toThrow(/note, task/)
   })
 })
 
