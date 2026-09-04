@@ -938,6 +938,14 @@ const schema = a
     TaskList: a.customType({
       items: a.ref('TaskRow').array().required(),
       hasMore: a.boolean().required(),
+      /**
+       * Where to carry on from, for the lists that can be carried on.
+       *
+       * `hasMore` alone sends the reader back to the top: it says there is more
+       * without saying where, and the call it prompts re-sends what has just
+       * been shown. Absent where the list has no continuation of its own.
+       */
+      cursor: a.string(),
     }),
 
     Orientation: a.customType({
@@ -947,6 +955,14 @@ const schema = a
       personalGuide: a.ref('Guide'),
       /** Addressed to the caller and still open, most recently touched first. */
       myTasks: a.ref('TaskList'),
+      /**
+       * Offered to agents, actionable now, and held by nobody.
+       *
+       * Separate from `myTasks` because nothing addresses it to anyone: a task
+       * moved to `next` for agents in general is owed by whoever picks it up,
+       * and a session shown only what is addressed to it never sees one.
+       */
+      agentQueue: a.ref('TaskList'),
       /** Captured and not yet decided on, longest-waiting first. */
       inbox: a.ref('TaskList'),
       myRecent: a.ref('ObjectSummary').array().required(),
@@ -1863,6 +1879,12 @@ const schema = a
          */
         mine: a.boolean(),
         status: a.string(),
+        /**
+         * Only tasks nobody holds — what `orient` offers to agents, and the
+         * only way to read the rest of that offer. Refused alongside `mine`,
+         * which asks for the tasks the caller already holds.
+         */
+        unheld: a.boolean(),
         limit: a.integer(),
         cursor: a.string(),
         actorId: a.string(),

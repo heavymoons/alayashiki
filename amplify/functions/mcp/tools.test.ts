@@ -50,3 +50,31 @@ describe('find_context describes the answer it actually gives', () => {
     expect(schema.properties?.anchors?.maxItems).toBe(5)
   })
 })
+
+/**
+ * The two drives behind one listing tool, and the argument only one of them has.
+ *
+ * `unheld` is answered by hydrating a tag-driven page and reading who each task
+ * is addressed to. The status drive hydrates elsewhere and never looks, so a
+ * call that passed it there would come back looking filtered and not be — with
+ * somebody else's work in it, offered to a caller that asked for nothing held.
+ */
+const listTasks = toolByName.get('list_tasks')
+const ctx = { actorId: 'member-1', agent: 'test' }
+
+describe('list_tasks refuses what a drive cannot answer', () => {
+  it('says so rather than silently listing tasks other people hold', async () => {
+    await expect(listTasks!.handler({ status: 'next', unheld: true }, ctx, 0)).rejects.toThrow(
+      /unheld needs tags/,
+    )
+  })
+
+  it('still refuses a call that names neither a drive nor a status', async () => {
+    await expect(listTasks!.handler({}, ctx, 0)).rejects.toThrow(/give tags, or mine/)
+  })
+
+  it('offers unheld in its schema, so the continuation orient names can be made', () => {
+    const schema = listTasks?.inputSchema as { properties?: Record<string, unknown> }
+    expect(schema.properties?.unheld).toBeDefined()
+  })
+})

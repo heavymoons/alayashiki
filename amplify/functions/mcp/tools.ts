@@ -99,9 +99,9 @@ const completeTask = taskTransition('completeTask')
 const blockTask = taskTransition('blockTask', 'waitingOn')
 
 const listTasksByTag = `query TaggedTasks($tags: [String], $mine: Boolean, $status: String,
-  $limit: Int, $cursor: String, $actorId: String) {
-  listTasksByTag(tags: $tags, mine: $mine, status: $status, limit: $limit, cursor: $cursor,
-    actorId: $actorId) {
+  $unheld: Boolean, $limit: Int, $cursor: String, $actorId: String) {
+  listTasksByTag(tags: $tags, mine: $mine, status: $status, unheld: $unheld, limit: $limit,
+    cursor: $cursor, actorId: $actorId) {
     items { objectId title snippet tags status dueAt priority currentRevisionId updatedAt }
     cursor
   }
@@ -190,6 +190,7 @@ export const orientQuery = `query Orient($limit: Int, $actorId: String) {
     workspaceGuide { objectId title content truncated updatedAt }
     personalGuide { objectId title content truncated updatedAt }
     myTasks { hasMore items { objectId title status dueAt } }
+    agentQueue { hasMore cursor items { objectId title status dueAt } }
     inbox { hasMore items { objectId title status dueAt } }
     myRecent { objectId kind title snippet tags updatedAt lastEditedByActorId }
     recentElsewhere { objectId kind title snippet tags updatedAt lastEditedByActorId }
@@ -610,13 +611,20 @@ export const tools: Tool[] = [
           enum: [...TASK_STATUSES],
           description: 'One status. Required when you give neither tags nor mine.',
         },
+        unheld: {
+          type: 'boolean',
+          description:
+            'Only tasks nobody holds. This is how you read past the first few of what orient ' +
+            'offers to agents: pass tags ["context:agent"], status "next", and the cursor orient ' +
+            'gave you. Needs tags, and cannot be combined with mine.',
+        },
         limit: { type: 'integer' },
         cursor: { type: 'string', description: 'From a previous call, to read on.' },
       },
     },
     readOnly: true,
     handler: async (args, ctx) => {
-      const { tags, mine } = args as { tags?: string[]; mine?: boolean }
+      const { tags, mine, unheld } = args as { tags?: string[]; mine?: boolean; unheld?: boolean }
       // Two drives, one tool: a second listing tool would only make the caller
       // choose between them, and choosing wrong is silent.
       if ((tags && tags.length > 0) || mine) {
@@ -624,6 +632,13 @@ export const tools: Tool[] = [
       }
       if (!(args as { status?: string }).status) {
         throw new Error('give tags, or mine: true, or a status')
+      }
+      // The status-only drive is `byStatusDue`, which hydrates and filters
+      // elsewhere and knows nothing about who holds what. Answering as though
+      // the filter had applied would hand back tasks somebody else is working
+      // on to a caller that asked not to see them.
+      if (unheld) {
+        throw new Error('unheld needs tags: e.g. tags: ["context:agent"], status: "next"')
       }
       return callAppSync(listTasksByStatus, { ...args, actorId: ctx.actorId })
     },

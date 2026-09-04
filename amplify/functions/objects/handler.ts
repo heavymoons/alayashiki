@@ -1967,6 +1967,7 @@ type TaggedTasksArgs = {
   tags?: string[] | null
   mine?: boolean | null
   status?: string | null
+  unheld?: boolean | null
   limit?: number | null
   cursor?: string | null
   actorId?: string | null
@@ -1999,12 +2000,24 @@ const TAG_DRIVE_MAX_PAGES = 4
 const queryTasksByTag = async (args: {
   driveTags: readonly string[]
   statuses?: readonly string[]
+  /**
+   * Only tasks nobody holds.
+   *
+   * What `orient` offers to agents is exactly this set, and without it there is
+   * no way to ask for the rest of that offer: driving on `context:agent` and
+   * `next` alone mixes in whatever another member is already working on.
+   */
+  unheld?: boolean
   limit: number
   cursor?: string | null
   workspaceRef: string
 }): Promise<{ items: Record<string, unknown>[]; cursor?: string; hasMore: boolean }> => {
-  const { driveTags, limit } = args
-  const rows: { objectId: string }[] = []
+  const { driveTags } = args
+  // A page of nothing has no last row to be positioned after, and the cursor
+  // below is that row's key. One is the smallest page this can answer about.
+  const limit = Math.max(1, args.limit)
+  /** Each returned row beside the driving key it was taken at. */
+  const rows: { row: Record<string, unknown>; key: Record<string, unknown> }[] = []
   const seen = new Set<string>()
   const opened = openCursor(args.workspaceRef, args.cursor)
   let startKey = opened.kind === 'ours' ? (opened.k as Record<string, unknown>) : undefined
@@ -2027,27 +2040,27 @@ const queryTasksByTag = async (args: {
       }),
     )
 
-    const candidates = (Items ?? [])
-      .map((item) => String(item.objectId))
-      .filter((objectId) => !seen.has(objectId))
-    candidates.forEach((objectId) => seen.add(objectId))
+    // Kept whole rather than reduced to an id: the row's own key is what a
+    // cursor has to name, and the id alone cannot be turned back into one.
+    const candidates = (Items ?? []).map(drivenItem).filter((item) => !seen.has(item.objectId))
+    candidates.forEach((item) => seen.add(item.objectId))
 
     if (candidates.length > 0) {
-      const objects = await batchGetObjects(candidates)
+      const objects = await batchGetObjects(candidates.map((item) => item.objectId))
       const byId = new Map(objects.map((object) => [String(object.objectId), object]))
       // Back into the order the index gave them: `BatchGetItem` does not
       // promise to answer in the order it was asked.
       const ordered = candidates
-        .map((objectId) => byId.get(objectId))
+        .map((item) => ({ item, object: byId.get(item.objectId) }))
         .filter(
-          (object): object is Record<string, unknown> =>
-            object !== undefined &&
-            !object.deletedAt &&
-            object.kind === 'task' &&
-            driveTags.every((tag) => ((object.tags ?? []) as string[]).includes(tag)),
+          (row): row is { item: DrivenItem; object: Record<string, unknown> } =>
+            row.object !== undefined &&
+            !row.object.deletedAt &&
+            row.object.kind === 'task' &&
+            driveTags.every((tag) => ((row.object!.tags ?? []) as string[]).includes(tag)),
         )
 
-      for (const object of ordered) {
+      for (const { item, object } of ordered) {
         const { Item: facet } = await client.send(
           new GetCommand({
             TableName: table('TASK_FACET_TABLE'),
@@ -2056,17 +2069,22 @@ const queryTasksByTag = async (args: {
         )
         const status = String(facet?.status ?? DEFAULT_TASK_STATUS)
         if (args.statuses && !args.statuses.includes(status)) continue
+        const tags = (object.tags ?? []) as string[]
+        if (args.unheld && holdersOf(tags).length > 0) continue
         rows.push({
-          objectId: String(object.objectId),
-          title: String(object.title),
-          snippet: object.snippet ? String(object.snippet) : undefined,
-          tags: (object.tags ?? []) as string[],
-          status,
-          dueAt: facet?.dueAt ? String(facet.dueAt) : undefined,
-          priority: facet?.priority !== undefined ? Number(facet.priority) : undefined,
-          currentRevisionId: String(object.currentRevisionId),
-          updatedAt: String(object.updatedAt),
-        } as unknown as { objectId: string })
+          key: item.key,
+          row: {
+            objectId: String(object.objectId),
+            title: String(object.title),
+            snippet: object.snippet ? String(object.snippet) : undefined,
+            tags,
+            status,
+            dueAt: facet?.dueAt ? String(facet.dueAt) : undefined,
+            priority: facet?.priority !== undefined ? Number(facet.priority) : undefined,
+            currentRevisionId: String(object.currentRevisionId),
+            updatedAt: String(object.updatedAt),
+          },
+        })
         if (rows.length > limit) break
       }
     }
@@ -2081,10 +2099,27 @@ const queryTasksByTag = async (args: {
   // One row past the limit is fetched only to answer "is there more?", and is
   // not returned. Running out of drive pages with the index still going also
   // means more, even if this page came up short.
-  const hasMore = rows.length > limit || !exhausted
+  const full = rows.length > limit
+  const hasMore = full || !exhausted
+
+  /*
+   * Where the driving index stood once the last *returned* row was taken.
+   *
+   * Not the page's `LastEvaluatedKey`, which is where the query stopped. A page
+   * holds a hundred rows and this call may return five of them, so sealing the
+   * page's end steps over the ninety-five nobody has been shown — with every
+   * row matching and a limit of twenty, rows twenty-one to a hundred simply
+   * disappear from the continuation. Rows consumed *past* the last returned one
+   * — filtered out, or the single extra read to answer `hasMore` — are re-read
+   * on the next call instead, which repeats work and loses nothing.
+   *
+   * When the loop ran out rather than filled up, every row it read was
+   * consumed and none is pending, so the page's end is the right place.
+   */
+  const after = full ? rows[limit - 1]!.key : startKey
   return {
-    items: (rows.slice(0, limit) as unknown as Record<string, unknown>[]),
-    cursor: startKey ? sealCursor(args.workspaceRef, startKey) : undefined,
+    items: rows.slice(0, limit).map((entry) => entry.row),
+    cursor: after ? sealCursor(args.workspaceRef, after) : undefined,
     hasMore,
   }
 }
@@ -2096,12 +2131,20 @@ const listTasksByTag = async (event: ResolverEvent<TaggedTasksArgs>) => {
   // member id: the address stays a fact the server holds.
   const driveTags = event.arguments.mine ? [addressedTag(member.memberId), ...asked] : asked
   if (driveTags.length === 0) throw new Error('at least one tag is required, or mine: true')
+  // Refused rather than ignored. Holding is said by addressing, so "addressed
+  // to me and held by nobody" is the empty set by construction — and an empty
+  // answer reads as "there is none of that", which is a different and false
+  // statement. A combination that cannot mean anything is a mistake to name.
+  if (event.arguments.unheld && event.arguments.mine) {
+    throw new Error('unheld cannot be combined with mine: a task addressed to you is one you hold')
+  }
   const limit = Math.min(event.arguments.limit ?? 25, DRIVE_PAGE_SIZE)
   const wantedStatus = event.arguments.status
 
   const { items, cursor } = await queryTasksByTag({
     driveTags,
     statuses: wantedStatus ? [wantedStatus] : undefined,
+    unheld: Boolean(event.arguments.unheld),
     limit,
     cursor: event.arguments.cursor,
     workspaceRef: await workspaceRef(),
@@ -2306,12 +2349,41 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
   // What is owed, which is the half of orientation that closes the loop: a
   // session that is told only what was recently written knows what happened and
   // not what it is on the hook for.
+  const ref = await workspaceRef()
   const mineTasks = await queryTasksByTag({
     driveTags: [addressedTag(member.memberId)],
     statuses: ['next', 'waiting'],
     limit: ORIENT_TASK_LIMIT,
-    workspaceRef: await workspaceRef(),
+    workspaceRef: ref,
   })
+
+  /*
+   * What was offered to agents and nobody has taken.
+   *
+   * `myTasks` drives on the caller's own address, so a task moved to `next` for
+   * agents in general and addressed to nobody appeared in no session's owed
+   * section at all — it was written, and then it was gone. This is the query
+   * that finds it: offered to agents, actionable now, held by no one.
+   *
+   * It carries a cursor because five is not the whole of it, and the
+   * continuation has to start where this stopped rather than re-offering the
+   * five already shown.
+   */
+  const offered = await queryTasksByTag({
+    driveTags: ['context:agent'],
+    statuses: ['next'],
+    unheld: true,
+    limit: ORIENT_TASK_LIMIT,
+    workspaceRef: ref,
+  })
+  // The two lists are disjoint while holding is said by addressing: a task in
+  // `myTasks` carries the caller's `user:` tag, and `unheld` is exactly the
+  // absence of one. This removes nothing today, and it is what keeps the two
+  // headings from ever contradicting each other if either query is widened —
+  // the same task under "addressed to you" and "nobody has taken this" says two
+  // opposite things, and a reader has no way to tell which is true.
+  const held = new Set(mineTasks.items.map((task) => String(task.objectId)))
+  const agentQueueItems = offered.items.filter((task) => !held.has(String(task.objectId)))
 
   // `byStatusDue` holds the inbox in due order, and undated tasks — which is
   // every captured one — by when they were captured, oldest first. Oldest is
@@ -2415,7 +2487,7 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
     identity: {
       // Through the same path as everything else: a row that predates the field
       // is backfilled here rather than reported as having no identity.
-      workspaceRef: await workspaceRef(),
+      workspaceRef: ref,
       label: workspace.label as string | undefined,
       purpose: workspace.purpose as string | undefined,
       projectScope: (workspace.projectScope ?? []) as string[],
@@ -2428,6 +2500,14 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
     // page's `Count` is not the workspace's, and a true count would mean walking
     // every page on every session.
     myTasks: { items: mineTasks.items, hasMore: mineTasks.hasMore },
+    agentQueue: {
+      items: agentQueueItems,
+      hasMore: offered.hasMore,
+      // The position of the fifth row, not of the sixth: the sixth was read to
+      // answer `hasMore` and shown to nobody, so a continuation starting past
+      // it would lose it.
+      cursor: offered.cursor,
+    },
     inbox: {
       items: inboxRows.slice(0, ORIENT_TASK_LIMIT),
       hasMore: inboxRows.length > ORIENT_TASK_LIMIT,
