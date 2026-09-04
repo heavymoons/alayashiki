@@ -13,7 +13,7 @@ import type { RateVerdict } from '../../shared/ratelimit'
 import { hashApiKey } from '../../shared/token'
 import { callAppSync } from './appsync'
 import { toolContent } from './content'
-import { answerWithinBody } from './limits'
+import { answerWithinBody, bufferedJson } from './limits'
 import { identityQuery, orientQuery, toolByName, tools } from './tools'
 import type { ToolContext } from './tools'
 
@@ -390,25 +390,19 @@ type FunctionUrlEvent = {
   isBase64Encoded?: boolean
 }
 
-const json = (statusCode: number, body: unknown) => ({
-  statusCode,
-  headers: { 'content-type': 'application/json' },
-  body: JSON.stringify(body),
-})
-
 export const handler = async (event: FunctionUrlEvent) => {
   // Carried into every log line: without it, two agents working at once are one
   // interleaved stream that nothing can be pulled apart from.
   const requestId = event.requestContext?.requestId ?? 'unknown'
   const method = event.requestContext?.http?.method ?? 'POST'
   if (method !== 'POST') {
-    return json(405, { error: 'this endpoint speaks JSON-RPC over POST' })
+    return bufferedJson(405, { error: 'this endpoint speaks JSON-RPC over POST' })
   }
 
   const caller = await authenticate(event.headers?.authorization ?? event.headers?.Authorization)
   if (!caller) {
     console.log(JSON.stringify({ event: 'mcp.unauthenticated', requestId }))
-    return json(401, { error: 'invalid credentials' })
+    return bufferedJson(401, { error: 'invalid credentials' })
   }
 
   const verdict = await withinRate(hashApiKey(caller.token), new Date())
@@ -434,7 +428,7 @@ export const handler = async (event: FunctionUrlEvent) => {
   try {
     payload = JSON.parse(raw)
   } catch {
-    return json(200, failure(null, -32700, 'parse error'))
+    return bufferedJson(200, failure(null, -32700, 'parse error'))
   }
 
   if (Array.isArray(payload)) {
@@ -442,20 +436,25 @@ export const handler = async (event: FunctionUrlEvent) => {
     // request into as many concurrent writes as the caller cares to name, which
     // is the cheapest way to overwhelm a workspace from a single key.
     if (payload.length > MAX_BATCH) {
-      return json(200, failure(null, -32600, `a batch may hold at most ${MAX_BATCH} requests`))
+      return bufferedJson(200, failure(null, -32600, `a batch may hold at most ${MAX_BATCH} requests`))
     }
-    const responses = await answerWithinBody(payload, (item, budgetRemaining) =>
+    const assembly = await answerWithinBody(payload, (item, budgetRemaining) =>
       dispatch(item, caller, requestId, budgetRemaining),
     )
-    return responses.length === 0 ? { statusCode: 202, body: '' } : json(200, responses)
+    if (!assembly.ok) return bufferedJson(200, failure(null, -32600, assembly.reason))
+    return assembly.responses.length === 0
+      ? { statusCode: 202, body: '' }
+      : bufferedJson(200, assembly.responses)
   }
 
   // The same accounting for one request as for twenty. A single answer can be
   // over the ceiling on its own, and the batch path is not where that stops
   // being true.
-  const [response] = await answerWithinBody([payload], (item, budgetRemaining) =>
+  const assembly = await answerWithinBody([payload], (item, budgetRemaining) =>
     dispatch(item, caller, requestId, budgetRemaining),
   )
+  if (!assembly.ok) return bufferedJson(200, failure(null, -32600, assembly.reason))
+  const [response] = assembly.responses
   // A notification gets an acknowledgement with no body, per JSON-RPC.
-  return response === undefined ? { statusCode: 202, body: '' } : json(200, response)
+  return response === undefined ? { statusCode: 202, body: '' } : bufferedJson(200, response)
 }

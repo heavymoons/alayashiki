@@ -1,23 +1,70 @@
 /**
  * The two ceilings this endpoint answers within, and what happens at each.
  *
- * One is the body it may send: a Function URL with no `InvokeMode` answers
- * BUFFERED and may not exceed 6MB, and a JSON-RPC batch gathers every answer
- * into that one body. The other is what it may read: the number of bytes on the
- * wire is not the number of bytes that end up in memory, and something has to
- * stop the difference before it is allocated.
+ * One is what it may return: a Function URL with no `InvokeMode` answers
+ * BUFFERED, and the invoke result it returns has a size limit. The other is what
+ * it may read: the number of bytes on the wire is not the number of bytes that
+ * end up in memory, and something has to stop the difference before it is
+ * allocated.
  *
  * Both live here rather than inline in the handler because both are arithmetic
  * with a boundary, and arithmetic with a boundary is worth a test.
  */
-import { MAX_RESPONSE_BODY_BYTES, VIEW_RESPONSE_BUDGET_BYTES } from '../../shared/constants'
-
-/** What one JSON-RPC answer costs in the body that carries it. */
-export const responseBytes = (response: unknown): number =>
-  Buffer.byteLength(JSON.stringify(response), 'utf8')
+import {
+  MAX_REQUEST_ID_BYTES,
+  MAX_RESPONSE_PAYLOAD_BYTES,
+  VIEW_RESPONSE_BUDGET_BYTES,
+} from '../../shared/constants'
 
 /**
- * The answer that replaces one the body cannot carry.
+ * The object the handler returns, and the only shape the limit is measured on.
+ *
+ * It lives beside the accounting rather than in the handler because the
+ * accounting is *about* it: what the platform weighs is this whole object once
+ * serialised, and a measurement taken against something else — the inner body,
+ * say — measures a smaller number than the one that matters.
+ */
+export const bufferedJson = (statusCode: number, value: unknown) => ({
+  statusCode,
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify(value),
+})
+
+/** What the platform actually weighs: the whole invoke result, serialised. */
+export const payloadBytes = (result: unknown): number =>
+  Buffer.byteLength(JSON.stringify(result), 'utf8')
+
+/**
+ * What one answer costs in that payload — which is not what it costs in the body.
+ *
+ * The answers are serialised into `body`, and `body` is a *string* inside the
+ * result, so serialising the result escapes every quote and backslash in it a
+ * second time. An answer made of quotes costs twice in the payload what it costs
+ * in the body, and that factor is set by the content: sixty-four kilobytes of
+ * backslashes, which the existing inline limit allows, is a hundred and
+ * twenty-eight in the payload. Measuring the body and calling it the payload was
+ * therefore not a margin that was too thin. It was the wrong quantity.
+ *
+ * Escaping is per character, so this is additive: the escaped length of the body
+ * is the sum of the escaped lengths of the answers in it, plus its brackets and
+ * commas. That is what lets a running total decide anything.
+ *
+ * Stringifying twice rather than counting the escapes by hand costs a second
+ * pass and a temporary string. It is worth it: hand-counting which characters
+ * JSON escapes is a rule with corners — the control characters below 0x20 do not
+ * all escape to the same length — and getting it subtly wrong here would put the
+ * limit back to measuring the wrong thing, quietly.
+ */
+export const payloadCost = (response: unknown): number =>
+  // Less the quotes that `JSON.stringify` puts around the string; the payload
+  // has one pair for the whole body, not one per answer.
+  Buffer.byteLength(JSON.stringify(JSON.stringify(response)), 'utf8') - 2
+
+/** What the payload weighs before a single answer is in it. */
+const EMPTY_PAYLOAD_BYTES = payloadBytes(bufferedJson(200, []))
+
+/**
+ * The answer that replaces one the payload cannot carry.
  *
  * A batch cannot simply drop an entry: JSON-RPC pairs answers to requests by id,
  * and a caller that asked twenty things and got nineteen answers has no way to
@@ -30,13 +77,41 @@ const tooLargeToSend = (id: unknown, bytes: number) => ({
   error: {
     code: -32000,
     message:
-      `this answer is ${bytes} bytes and the answers before it have used the room for it; ` +
-      'ask for fewer things in one batch, or ask for this one on its own',
+      `this answer is ${bytes} bytes of payload and the answers before it have used the room ` +
+      'for it; ask for fewer things in one batch, or ask for this one on its own',
   },
 })
 
+export type Assembly =
+  | { ok: true; responses: unknown[] }
+  | { ok: false; reason: string }
+
 /**
- * Answers a batch, and keeps the result something the endpoint can actually send.
+ * Whether the ids in a batch are small enough that answering it can be bounded.
+ *
+ * This exists because of what a refusal is. A refusal copies the id of the
+ * request it answers — it has to, or the caller cannot tell which question it
+ * belongs to — and the id is whatever the caller wrote. So "a refusal is a few
+ * hundred bytes" was an assumption about the caller, and a batch of requests
+ * with enormous ids turns the mechanism that keeps the payload deliverable into
+ * the thing that makes it undeliverable.
+ *
+ * Of the ways to close that, this is the one that makes the bound a fact rather
+ * than an estimate, and it is the only one that holds for a reason of its own: a
+ * JSON-RPC id is a correlation handle, not a place to put data. Reserving room
+ * for every possible refusal instead would still leave a batch whose ids alone
+ * cannot fit, with nothing to answer it with. Truncating the id would break the
+ * one thing the id is for.
+ *
+ * A batch with an oversized id is refused whole, before any tool runs, the same
+ * way an oversized batch already is. An id nobody can answer with is a malformed
+ * request, and running the work first would be paying for it twice.
+ */
+const oversizedId = (id: unknown): boolean =>
+  id !== undefined && Buffer.byteLength(JSON.stringify(id) ?? '', 'utf8') > MAX_REQUEST_ID_BYTES
+
+/**
+ * Answers a batch, and keeps the result something the endpoint can actually return.
  *
  * Two limits, applied to different things and for different reasons.
  *
@@ -47,45 +122,58 @@ const tooLargeToSend = (id: unknown, bytes: number) => ({
  *
  * The ceiling is the hard one, and it applies to every answer whatever it is
  * made of. Without it the budget bounds only the pictures — twenty large notes
- * behind one accepted image would sail past it, and the whole batch would then
+ * behind one accepted image would sail past it, and the whole payload would then
  * be undeliverable rather than merely large. Checking each answer before it is
- * added is what makes the assembled body bounded no matter what order the
+ * added is what makes the assembled payload bounded no matter what order the
  * requests arrived in.
  *
  * What order still decides is *which* answer degrades, and that is inherent:
- * a body with a ceiling cannot hold everything, and something has to be first.
+ * a payload with a ceiling cannot hold everything, and something has to be first.
  */
 export const answerWithinBody = async <Request extends { id?: unknown }>(
   requests: readonly Request[],
   answer: (request: Request, budgetRemaining: number) => Promise<unknown | null>,
-): Promise<unknown[]> => {
+): Promise<Assembly> => {
+  const oversized = requests.find((request) => oversizedId(request.id))
+  if (oversized) {
+    return {
+      ok: false,
+      reason:
+        `a request id may be at most ${MAX_REQUEST_ID_BYTES} bytes; it identifies an answer ` +
+        'rather than carrying anything, and every answer has to repeat it',
+    }
+  }
+
   const responses: unknown[] = []
-  let spent = 0
+  let spent = EMPTY_PAYLOAD_BYTES
 
   for (const request of requests) {
     // Never negative: a tool reading this is asking "how much room is there",
     // and the answer to that is none, not a debt.
     const response = await answer(request, Math.max(0, VIEW_RESPONSE_BUDGET_BYTES - spent))
-    // A notification takes no answer, so it costs the body nothing.
+    // A notification takes no answer, so it costs the payload nothing.
     if (response === null) continue
 
-    const bytes = responseBytes(response)
-    if (spent + bytes <= MAX_RESPONSE_BODY_BYTES) {
+    // The comma this answer needs, if it is not the first in the array.
+    const separator = responses.length === 0 ? 0 : 1
+    const bytes = payloadCost(response) + separator
+    if (spent + bytes <= MAX_RESPONSE_PAYLOAD_BYTES) {
       responses.push(response)
       spent += bytes
       continue
     }
 
     // The refusal is added without being checked against the ceiling itself, or
-    // there would be nothing left to say. It is a few hundred bytes, and the
-    // margin between the ceiling and the 6MB the endpoint may send is far more
-    // than a whole batch of them.
+    // there would be nothing left to say. What makes that safe is the id limit
+    // above: a refusal is now a bounded thing, a whole batch of them fits in the
+    // margin between this ceiling and what the platform will carry, and a test
+    // holds that arithmetic to the real payload.
     const refusal = tooLargeToSend(request.id, bytes)
     responses.push(refusal)
-    spent += responseBytes(refusal)
+    spent += payloadCost(refusal) + separator
   }
 
-  return responses
+  return { ok: true, responses }
 }
 
 /**
