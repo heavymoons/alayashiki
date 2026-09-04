@@ -2,7 +2,7 @@
 
 阿頼耶識 — your serverless backend for AI agents.
 
-Alayashiki は、owner が自分の AWS アカウントへデプロイして使う workspace です。メモ・タスク・
+alayashiki は、owner が自分の AWS アカウントへデプロイして使う workspace です。メモ・タスク・
 ファイルツリーを、Web UI と AI エージェントの双方が読み書きします（エージェントは remote MCP
 経由）。公開面はありません。全ページがログイン必須で、workspace に存在する唯一の境界は
 メンバーシップです。
@@ -42,7 +42,7 @@ src/app/         Web UI（static export）。ブラウザが持つのは Cognito
 ## 開発
 
 自分の AWS アカウントで動かす手順は [SETUP.ja.md](SETUP.ja.md)、エージェントを接続する手順は
-[docs/connecting-agents.ja.md](docs/connecting-agents.ja.md)、Alayashiki 自体を開発する手順は
+[docs/connecting-agents.ja.md](docs/connecting-agents.ja.md)、alayashiki 自体を開発する手順は
 [DEVELOPMENT.ja.md](DEVELOPMENT.ja.md) にあります。
 
 ```sh

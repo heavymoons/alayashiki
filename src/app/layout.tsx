@@ -9,7 +9,7 @@ import { ViewerProvider } from '@/lib/viewer'
 import './globals.css'
 
 export const metadata: Metadata = {
-  title: 'Alayashiki',
+  title: 'alayashiki',
   description: 'Your serverless backend for AI agents',
 }
 

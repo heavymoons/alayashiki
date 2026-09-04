@@ -300,7 +300,7 @@ export default function Home() {
   if (status.kind === 'awaitingApproval') {
     return (
       <main className="shell">
-        <h1>Alayashiki</h1>
+        <h1>alayashiki</h1>
         <p>
           Your account is waiting for an administrator to approve it. Until then you cannot sign in,
           and no confirmation mail is sent — approval happens inside the workspace.
@@ -406,7 +406,7 @@ export default function Home() {
 
   return (
     <main className="shell">
-      <h1>Alayashiki</h1>
+      <h1>alayashiki</h1>
       <p className="lede">
         {mode === 'signUp'
           ? 'The first account to register becomes this workspace’s administrator. Later ones wait for approval.'
