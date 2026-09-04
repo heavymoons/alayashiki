@@ -18,10 +18,14 @@ const row = (key: Record<string, unknown>) => ({ objectId: key.objectId })
 describe('batchGetAll', () => {
   it('never asks for more keys than BatchGetItem accepts', async () => {
     const asked: number[] = []
-    const { found } = await batchGetAll(keys(250), async (chunk) => {
-      asked.push(chunk.length)
-      return { found: chunk.map(row), unprocessed: [] }
-    })
+    const found = await batchGetAll(
+      keys(250),
+      async (chunk) => {
+        asked.push(chunk.length)
+        return { found: chunk.map(row), unprocessed: [] }
+      },
+      'objects',
+    )
 
     // Two full requests and a remainder, not one request of 250 — which the
     // service refuses outright rather than truncating.
@@ -31,37 +35,42 @@ describe('batchGetAll', () => {
 
   it('asks again for what DynamoDB would not do, and keeps those rows', async () => {
     let attempt = 0
-    const { found, missing } = await batchGetAll(keys(3), async (chunk) => {
-      attempt += 1
-      // The first answer holds one row back, as a throttled table does.
-      if (attempt === 1) return { found: [row(chunk[0]!)], unprocessed: chunk.slice(1) }
-      return { found: chunk.map(row), unprocessed: [] }
-    })
+    const found = await batchGetAll(
+      keys(3),
+      async (chunk) => {
+        attempt += 1
+        // The first answer holds one row back, as a throttled table does.
+        if (attempt === 1) return { found: [row(chunk[0]!)], unprocessed: chunk.slice(1) }
+        return { found: chunk.map(row), unprocessed: [] }
+      },
+      'objects',
+    )
 
     expect(attempt).toBe(2)
-    expect(missing).toBe(0)
     // The held-back rows are in the answer. Dropping them would have looked
     // exactly like two objects that do not exist.
     expect(found.map((item) => item.objectId).sort()).toEqual(['o0', 'o1', 'o2'])
   })
 
-  it('says how much it could not fetch rather than reporting a short answer as whole', async () => {
-    const { found, missing } = await batchGetAll(keys(2), async (chunk) => ({
-      found: [],
-      unprocessed: chunk,
-    }))
-
-    expect(found).toEqual([])
-    // A caller that filters on this can log it. A caller told nothing cannot.
-    expect(missing).toBe(2)
+  it('fails rather than handing back part of what was asked for', async () => {
+    // A short answer reads as rows that do not exist: a filter decides against
+    // them, and a paged caller moves its cursor past them and never comes back.
+    // Failing leaves the caller able to ask again from the same place.
+    await expect(
+      batchGetAll(keys(2), async (chunk) => ({ found: [], unprocessed: chunk }), 'task facets'),
+    ).rejects.toThrow(/2 of the task facets/)
   })
 
   it('does not call DynamoDB at all for no keys', async () => {
     let calls = 0
-    await batchGetAll([], async () => {
-      calls += 1
-      return { found: [], unprocessed: [] }
-    })
+    await batchGetAll(
+      [],
+      async () => {
+        calls += 1
+        return { found: [], unprocessed: [] }
+      },
+      'objects',
+    )
     expect(calls).toBe(0)
   })
 })

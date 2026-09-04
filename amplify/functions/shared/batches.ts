@@ -20,10 +20,10 @@ export type BatchKey = Record<string, unknown>
 export const BATCH_GET_MAX_KEYS = 100
 
 /**
- * How many times an unprocessed key is asked for again before it is given up
- * on. Throttling is what produces them, and it clears in far less than four
+ * How many times an unprocessed key is asked for again before the request is
+ * failed. Throttling is what produces them, and it clears in far less than four
  * round trips; a caller that still has keys left after this has a table in
- * trouble, and saying so is more useful than retrying forever inside a Lambda.
+ * trouble, and failing is more useful than retrying forever inside a Lambda.
  */
 const MAX_ATTEMPTS = 4
 
@@ -33,7 +33,15 @@ export type BatchGetPage = {
 }
 
 /**
- * Fetches every key, in chunks, retrying what DynamoDB could not do.
+ * Fetches every key, in chunks, retrying what DynamoDB could not do — and
+ * failing rather than answering with part of it.
+ *
+ * Throwing is the whole point of the last line. A short answer here is
+ * indistinguishable from rows that do not exist, and every caller reads it that
+ * way: a listing drops them, a filter decides against them, and a paged read
+ * moves its cursor past them and can never come back. So the caller is told,
+ * and may ask again from the same place. Slow and honest beats fast and wrong,
+ * and this only happens to a table that is already in trouble.
  *
  * The rows come back in whatever order they arrive: `BatchGetItem` promises
  * none, and neither does this. A caller that needs an order re-imposes it from
@@ -42,9 +50,10 @@ export type BatchGetPage = {
 export const batchGetAll = async (
   keys: readonly BatchKey[],
   fetchChunk: (chunk: BatchKey[]) => Promise<BatchGetPage>,
-): Promise<{ found: Record<string, unknown>[]; missing: number }> => {
+  /** What was being fetched, so the failure names something a reader can act on. */
+  what: string,
+): Promise<Record<string, unknown>[]> => {
   const found: Record<string, unknown>[] = []
-  let missing = 0
 
   for (let i = 0; i < keys.length; i += BATCH_GET_MAX_KEYS) {
     let pending = keys.slice(i, i + BATCH_GET_MAX_KEYS) as BatchKey[]
@@ -53,8 +62,16 @@ export const batchGetAll = async (
       found.push(...page.found)
       pending = page.unprocessed
     }
-    missing += pending.length
+    if (pending.length > 0) {
+      console.error(
+        JSON.stringify({ event: 'batchget.incomplete', what, missing: pending.length }),
+      )
+      throw new Error(
+        `DynamoDB would not return ${pending.length} of the ${what} after ${MAX_ATTEMPTS} ` +
+          'attempts; nothing is missing from what you asked for, so ask again',
+      )
+    }
   }
 
-  return { found, missing }
+  return found
 }
