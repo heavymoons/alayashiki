@@ -1,8 +1,10 @@
 import { namespaceOf, similarTags, suggestTags } from '../../shared/vocabulary'
 import { STATUSES, TYPES } from '../../shared/vocabulary'
 import type { KnownTag } from '../../shared/vocabulary'
-import { FINDING_HOLDS, TASK_STATUSES } from '../../shared/constants'
+import { FINDING_HOLDS, MAX_VIEWABLE_IMAGE_BYTES, TASK_STATUSES } from '../../shared/constants'
+import { carryableBytes, inspectImage } from '../../shared/images'
 import { callAppSync } from './appsync'
+import { IMAGE_DATA_FIELD, IMAGE_TYPE_FIELD } from './content'
 
 export type ToolContext = { actorId: string; agent: string }
 
@@ -11,7 +13,18 @@ export type Tool = {
   description: string
   inputSchema: Record<string, unknown>
   readOnly: boolean
-  handler: (args: Record<string, unknown>, ctx: ToolContext) => Promise<unknown>
+  handler: (
+    args: Record<string, unknown>,
+    ctx: ToolContext,
+    /**
+     * How many bytes of this response are still unspent.
+     *
+     * A parameter rather than part of the context because the context is spread
+     * into GraphQL variables, and because it is not a property of the caller: it
+     * shrinks as a batch is answered. Only a tool that carries bytes reads it.
+     */
+    budgetRemaining: number,
+  ) => Promise<unknown>
 }
 
 /**
@@ -228,6 +241,64 @@ const deleteObject = `mutation Delete($objectId: String!, $expectedRevisionId: S
   deleteObject(objectId: $objectId, expectedRevisionId: $expectedRevisionId,
     actorId: $actorId, agent: $agent) { objectId revisionId updatedAt }
 }`
+
+type DownloadLink = {
+  url: string
+  expiresInSeconds: number
+  expiresAt?: string | null
+  size: number
+  checksumSha256?: string | null
+  declaredMimeType?: string | null
+}
+
+/**
+ * Everything about a file except its bytes.
+ *
+ * The same object goes back whether the picture came with it or not, so an
+ * agent that asked for one and got a link instead has not lost the answer to
+ * "what is this" — only the answer to "what does it look like".
+ */
+const fileMetadata = (objectId: string, revisionId: string | undefined, link: DownloadLink) => ({
+  objectId,
+  revisionId: revisionId ?? null,
+  size: link.size,
+  checksumSha256: link.checksumSha256 ?? null,
+  // Recorded as claimed, and not what decided whether this was shown: the
+  // format came from the bytes.
+  declaredMimeType: link.declaredMimeType ?? null,
+  expiresAt: link.expiresAt ?? null,
+})
+
+/**
+ * Reads the bytes back through the link that was just signed.
+ *
+ * Going through `get_download_url` rather than reaching for S3 directly is the
+ * point of it. The deadline on ephemeral bytes is enforced in exactly one
+ * function, and a second read path with its own idea of when bytes stop being
+ * readable is how a deadline comes to mean two different things — so this path
+ * has no idea of its own, and asks the one that does.
+ */
+const fetchBytes = async (url: string): Promise<Uint8Array> => {
+  /*
+   * One byte more than may be shown, and no more than that.
+   *
+   * The size checked before this comes from the revision, and a hundred
+   * megabytes recorded as one would be believed all the way into memory. Asking
+   * for the limit plus one means an oversized file arrives as exactly that many
+   * bytes and is refused for being that long — where asking for the limit
+   * exactly would hand back a valid-looking header on top of half a picture.
+   *
+   * `Range` is not part of a presigned GET's signature, so adding it here does
+   * not invalidate the URL; S3 answers 206 with the shorter body.
+   */
+  const response = await fetch(url, {
+    headers: { range: `bytes=0-${MAX_VIEWABLE_IMAGE_BYTES}` },
+  })
+  if (!response.ok) {
+    throw new Error(`the bytes could not be read back (S3 answered ${response.status})`)
+  }
+  return new Uint8Array(await response.arrayBuffer())
+}
 
 export const tools: Tool[] = [
   {
@@ -672,6 +743,73 @@ export const tools: Tool[] = [
     },
     readOnly: true,
     handler: async (args, ctx) => callAppSync(getDownloadUrl, { ...args, actorId: ctx.actorId }),
+  },
+  {
+    name: 'view_file',
+    description:
+      'Look at a file, rather than at a link to it. A PNG or JPEG comes back as an image you can ' +
+      'actually see, with its metadata beside it; anything else comes back as that same metadata ' +
+      'and a download link, with a reason saying which limit it met — unsupported_format, ' +
+      'oversized, dimensions_over_limit, unreadable_dimensions or response_budget. It never fails ' +
+      'silently, so a link in the answer means the bytes exist and are not something to show. ' +
+      'The declared MIME type decides nothing here; the format is read from the bytes. Use ' +
+      'get_download_url when you want the link itself — to hand on, or to fetch with your own ' +
+      'tools. A revision whose bytes were ephemeral and have expired is refused by both.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        objectId: { type: 'string' },
+        revisionId: {
+          type: 'string',
+          description: 'Defaults to the current revision. An earlier one still shows its own bytes.',
+        },
+      },
+      required: ['objectId'],
+    },
+    readOnly: true,
+    handler: async (args, ctx, budgetRemaining) => {
+      const objectId = String(args.objectId)
+      const revisionId = args.revisionId === undefined || args.revisionId === null
+        ? undefined
+        : String(args.revisionId)
+
+      // This is also where an expired revision is refused, by the same function
+      // and with the same words as get_download_url. Nothing about the deadline
+      // is decided here.
+      const { getDownloadUrl: link } = await callAppSync<{ getDownloadUrl: DownloadLink }>(
+        getDownloadUrl,
+        { objectId, revisionId, actorId: ctx.actorId },
+      )
+      const metadata = fileMetadata(objectId, revisionId, link)
+      const asLink = (reason: string, message: string) => ({
+        metadata,
+        url: link.url,
+        expiresInSeconds: link.expiresInSeconds,
+        reason,
+        message,
+      })
+
+      // Asked before the download, against the size the commit verified, so a
+      // hundred megabytes is refused without being moved anywhere first.
+      const declared = carryableBytes(link.size, budgetRemaining)
+      if (!declared.ok) return asLink(declared.reason, declared.message)
+
+      const bytes = await fetchBytes(link.url)
+      // And asked again about what actually arrived. Same rule, same function;
+      // the recorded size and the object are written by different steps, and the
+      // limit is worth being true of the bytes in hand rather than of a number.
+      const arrived = carryableBytes(bytes.length, budgetRemaining)
+      if (!arrived.ok) return asLink(arrived.reason, arrived.message)
+
+      const verdict = inspectImage(bytes)
+      if (!verdict.ok) return asLink(verdict.reason, verdict.message)
+
+      return {
+        [IMAGE_DATA_FIELD]: Buffer.from(bytes).toString('base64'),
+        [IMAGE_TYPE_FIELD]: verdict.mediaType,
+        metadata: { ...metadata, width: verdict.width, height: verdict.height },
+      }
+    },
   },
   {
     name: 'find_context',

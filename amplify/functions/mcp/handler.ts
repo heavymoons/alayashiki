@@ -1,7 +1,7 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
 import { DynamoDBDocumentClient, GetCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
 
-import { WORKSPACE_ID } from '../../shared/constants'
+import { VIEW_RESPONSE_BUDGET_BYTES, WORKSPACE_ID } from '../../shared/constants'
 import { instructionsText } from '../../shared/guidance'
 import type { WorkspaceIdentity } from '../../shared/guidance'
 import {
@@ -12,6 +12,7 @@ import {
 import type { RateVerdict } from '../../shared/ratelimit'
 import { hashApiKey } from '../../shared/token'
 import { callAppSync } from './appsync'
+import { toolContent } from './content'
 import { identityQuery, orientQuery, toolByName, tools } from './tools'
 import type { ToolContext } from './tools'
 
@@ -279,6 +280,13 @@ const dispatch = async (
   request: JsonRpcRequest,
   caller: Caller,
   requestId: string,
+  /**
+   * How much of this response is still unspent, for a tool that answers with
+   * bytes. It is passed down rather than checked here because the tool is the
+   * one that knows how large its answer would be, and the only useful moment to
+   * decide is before it goes and fetches them.
+   */
+  budgetRemaining: number,
 ): Promise<unknown | null> => {
   const { id, method } = request
 
@@ -326,10 +334,11 @@ const dispatch = async (
 
       const started = Date.now()
       try {
-        const value = await tool.handler(params.arguments ?? {}, {
-          actorId: caller.actorId,
-          agent: caller.agent,
-        })
+        const value = await tool.handler(
+          params.arguments ?? {},
+          { actorId: caller.actorId, agent: caller.agent },
+          budgetRemaining,
+        )
         console.log(
           JSON.stringify({
             event: 'mcp.tool',
@@ -342,7 +351,10 @@ const dispatch = async (
             status: 'ok',
           }),
         )
-        return result(id, { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }] })
+        // Bytes when the tool has them, text otherwise. Every tool answered
+        // with text alone until now, which is why an agent could be handed a
+        // link to a screenshot and never see the screenshot.
+        return result(id, { content: toolContent(value) })
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         // Logged so a failure is diagnosable, and returned as a tool error so the
@@ -432,14 +444,24 @@ export const handler = async (event: FunctionUrlEvent) => {
       return json(200, failure(null, -32600, `a batch may hold at most ${MAX_BATCH} requests`))
     }
     const responses: unknown[] = []
+    // Every answer in a batch is gathered into one body before any of it is
+    // sent, and this endpoint is a buffered Function URL with a 6MB ceiling. So
+    // the room a picture may take is what the answers before it did not — a
+    // per-file limit alone would let twenty files under it exceed the ceiling
+    // together. Measured on what was actually serialised rather than estimated,
+    // and in UTF-8 bytes, because that is what the ceiling counts.
+    let spent = 0
     for (const item of payload) {
-      const response = await dispatch(item, caller, requestId)
-      if (response !== null) responses.push(response)
+      const response = await dispatch(item, caller, requestId, VIEW_RESPONSE_BUDGET_BYTES - spent)
+      if (response !== null) {
+        responses.push(response)
+        spent += Buffer.byteLength(JSON.stringify(response), 'utf8')
+      }
     }
     return responses.length === 0 ? { statusCode: 202, body: '' } : json(200, responses)
   }
 
-  const response = await dispatch(payload, caller, requestId)
+  const response = await dispatch(payload, caller, requestId, VIEW_RESPONSE_BUDGET_BYTES)
   // A notification gets an acknowledgement with no body, per JSON-RPC.
   return response === null ? { statusCode: 202, body: '' } : json(200, response)
 }

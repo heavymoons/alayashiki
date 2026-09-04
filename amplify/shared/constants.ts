@@ -130,6 +130,41 @@ export const MAX_TAGS_PER_OBJECT = 40
 /** Single PUT only in the first slice. The cap is what makes deferring multipart safe. */
 export const MAX_ARTIFACT_BYTES = 100 * 1024 * 1024
 
+/**
+ * The largest file whose bytes are put in front of a model rather than linked.
+ *
+ * The MCP endpoint is a Function URL with no `InvokeMode` set, so it answers
+ * BUFFERED and its response may not exceed 6MB. Base64 turns three megabytes
+ * into four, and what is left over is room for the JSON around it — the
+ * metadata, the envelope, and the rest of a batch.
+ */
+export const MAX_VIEWABLE_IMAGE_BYTES = 3 * 1024 * 1024
+
+/**
+ * How much of one response the bytes of images may take up in total.
+ *
+ * A JSON-RPC batch gathers every response into a single body before any of it
+ * is sent, so a per-file limit bounds nothing: twenty files each under the cap
+ * are twenty times over the ceiling together. This is the running total, and a
+ * file that would push past it comes back as a link instead.
+ *
+ * The gap to the 6MB ceiling is the margin for everything that is not image
+ * bytes — the JSON envelope, the metadata beside each picture, and the other
+ * answers in the batch.
+ */
+export const VIEW_RESPONSE_BUDGET_BYTES = 4_500_000
+
+/**
+ * The largest picture, in pixels, shown inline.
+ *
+ * The byte cap does not bound this and cannot: compression ratio is unbounded,
+ * so three megabytes of PNG may declare a header of any size it likes and a
+ * reader that believes it allocates four bytes per pixel before discovering
+ * otherwise. Thirty-two mebipixels covers 8K (33.2 million) and everything
+ * below it, and holds that allocation to around 134MB.
+ */
+export const MAX_VIEWABLE_PIXELS = 32 * 1024 * 1024
+
 /** The ancestor walk fails closed rather than reading unboundedly inside a Lambda. */
 export const MAX_ANCESTOR_HOPS = 64
 
