@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  captureRoutingTags,
   isOverBroad,
   isRedundant,
   isoWeek,
@@ -98,6 +99,34 @@ describe('normalizeTags', () => {
     // These carry ids. Folding their case would break the row they point at.
     const machine = ['userId:87542A98-3051', 'objectId:AB-CD', 'agent:Claude Code', 'user:XY']
     expect(normalizeTags(machine)).toEqual(machine)
+  })
+})
+
+describe('captureRoutingTags', () => {
+  it('keeps a tag that already names a namespace, rather than burying it', () => {
+    // This is the whole defect: `project:repo:github.com/...` matches nothing
+    // anybody will ever search for, so the task is written and then lost.
+    expect(captureRoutingTags(['repo:github.com/heavymoons/alayashiki'])).toEqual([
+      'repo:github.com/heavymoons/alayashiki',
+    ])
+    expect(captureRoutingTags(['url:example.com/a', 'project:alayashiki'])).toEqual([
+      'url:example.com/a',
+      'project:alayashiki',
+    ])
+  })
+
+  it('folds and de-duplicates, so the count the line limit is drawn from is the real one', () => {
+    expect(captureRoutingTags(['Project:Alayashiki', ' project:alayashiki ', ''])).toEqual([
+      'project:alayashiki',
+    ])
+  })
+
+  it('refuses a tag that would decide who does the task', () => {
+    // capture writes into inbox and settles nothing. One carrying context:agent
+    // would skip the triage claim_task exists to require.
+    expect(() => captureRoutingTags(['project:x', 'context:agent'])).toThrow(/context:agent/)
+    expect(() => captureRoutingTags(['user:member-1'])).toThrow(/decides nothing/)
+    expect(() => captureRoutingTags(['userId:member-1'])).toThrow(/decides nothing/)
   })
 })
 

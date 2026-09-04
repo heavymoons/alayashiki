@@ -224,7 +224,7 @@ export const addressedTo = (
  */
 export const captureLines = (
   items: readonly string[],
-  limits: { maxItems: number; maxTitleLength: number },
+  limits: { maxItems: number; maxTitleLength: number; maxItemsBecause?: string },
 ): string[] => {
   const lines: string[] = []
   const seen = new Set<string>()
@@ -251,18 +251,17 @@ export const captureLines = (
 
   if (lines.length === 0) throw new Error('there is nothing to capture')
   if (lines.length > limits.maxItems) {
-    throw new Error(`at most ${limits.maxItems} lines can be captured at once; this is ${lines.length}`)
+    // The limit moves with the tags the batch carries, so it says what it is
+    // and why: a caller told "at most 14" by a tool documented as taking 20 has
+    // no way to see that dropping an anchor is the other way out.
+    const because = limits.maxItemsBecause ? ` ${limits.maxItemsBecause}` : ''
+    throw new Error(
+      `at most ${limits.maxItems} lines can be captured at once${because}; this is ${lines.length}`,
+    )
   }
   return lines
 }
 
-/**
- * The `project:` tag a capture carries, from a name given either way round.
- *
- * Callers pass a bare name, but one that has read the vocabulary will pass the
- * finished tag; accepting both costs a line and removes a whole class of
- * `project:project:x`.
- */
 /**
  * The tag a work log is filed under, from whatever the caller called the work.
  *
@@ -280,11 +279,26 @@ export const workLogTag = (project: string): string => {
   return /^[a-z][a-z0-9-]*:/i.test(trimmed) ? normalizeTagValue(trimmed) : `project:${normalizeTagValue(trimmed)}`
 }
 
+/**
+ * The tag a capture carries when the caller named the work rather than the
+ * anchors — the argument old callers still arrive on.
+ *
+ * A bare name gets `project:`. A value that already names a namespace keeps
+ * the one it has, as `workLogTag` does: prefixing
+ * `repo:github.com/owner/name` with `project:` writes a tag matching nothing
+ * anybody will search for, and it is no better on this path than on the new
+ * one. Existing callers keep working; they stop producing a tag nobody can
+ * find.
+ */
 export const captureProjectTag = (project: string | null | undefined): string | undefined => {
   const trimmed = project?.trim()
   if (!trimmed) return undefined
-  const name = trimmed.startsWith('project:') ? trimmed.slice('project:'.length).trim() : trimmed
-  return name === '' ? undefined : `project:${name}`
+  // Split on the first colon the way `normalizeTags` does, so a name that
+  // merely contains one — `10:00 standup` — is still a bare name.
+  const namespaced = /^([a-z][a-z0-9-]*):(.*)$/i.exec(trimmed)
+  const namespace = namespaced ? namespaced[1]! : 'project'
+  const rest = namespaced ? namespaced[2]!.trim() : trimmed
+  return rest === '' ? undefined : `${normalizeTagValue(namespace)}:${normalizeTagValue(rest)}`
 }
 
 /**

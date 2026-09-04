@@ -245,6 +245,38 @@ export const normalizeTags = (tags: readonly string[]): string[] =>
   )
 
 /**
+ * Namespaces a capture may not route with, because they decide instead.
+ *
+ * `capture` writes lines into `inbox` and settles nothing about them — who
+ * does it, whether an agent may take it, what finished means. `context:` and
+ * `user:` answer the first two, so a capture carrying them would skip the
+ * triage that `claim_task` exists to require. The rest are written by the
+ * transaction rather than by a caller.
+ */
+const DECIDING = /^(context|user|userId|objectId|agent):/
+
+/**
+ * The tags a capture files its lines under.
+ *
+ * The same vocabulary `find_context` and `record_finding` take, normalised the
+ * same way, and — this is the whole point — left alone when it already names a
+ * namespace. Prefixing `repo:github.com/owner/name` with `project:` produces a
+ * tag matching nothing anybody will search for: the task is written, and then
+ * it cannot be found from the work it came out of.
+ */
+export const captureRoutingTags = (anchors: readonly string[]): string[] => {
+  const tags = normalizeTags(anchors)
+  const deciding = tags.filter((tag) => DECIDING.test(tag))
+  if (deciding.length > 0) {
+    throw new Error(
+      `capture decides nothing about a task, so it cannot carry ${deciding.join(', ')}; ` +
+        'that is decided when the task leaves inbox',
+    )
+  }
+  return tags
+}
+
+/**
  * How close two tags are, as a Dice coefficient over character bigrams.
  *
  * The problem this solves is not spelling but naming: `project:alayashiki-本体`

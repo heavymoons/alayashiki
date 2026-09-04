@@ -108,9 +108,9 @@ const listTasksByStatus = `query StatusTasks($status: String!, $limit: Int, $cur
   }
 }`
 
-const captureMutation = `mutation Capture($items: [String]!, $project: String, $actorId: String,
-  $agent: String) {
-  capture(items: $items, project: $project, actorId: $actorId, agent: $agent) {
+const captureMutation = `mutation Capture($items: [String]!, $anchors: [String], $project: String,
+  $actorId: String, $agent: String) {
+  capture(items: $items, anchors: $anchors, project: $project, actorId: $actorId, agent: $agent) {
     items { objectId title }
   }
 }`
@@ -549,7 +549,9 @@ export const tools: Tool[] = [
       'body: capture is not the moment to decide who does it or what finished means — that is ' +
       'clarify, and it happens when the task leaves inbox. Reach for this when you are about to ' +
       'tell someone what is left: that list is the list that belongs here, and it belongs here ' +
-      'before the message, not after. All or nothing, at most 20 lines.',
+      'before the message, not after. All or nothing, and at most 20 lines — fewer the more ' +
+      'anchors you pass, since every anchor costs a row on every line; the refusal names the ' +
+      'number that applied.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -558,11 +560,14 @@ export const tools: Tool[] = [
           items: { type: 'string' },
           description: 'One line per task. A short phrase is enough; this is not the write-up.',
         },
-        project: {
-          type: 'string',
+        anchors: {
+          type: 'array',
+          items: { type: 'string' },
           description:
-            'A bare project name, e.g. "alayashiki". Adds project: so these can be found again. ' +
-            'Leave it out when the work does not belong to one yet.',
+            'What these are about: repo:, url: or project: tags, the same ones find_context and ' +
+            'record_finding take, and kept as you give them. Up to 3. Every member can read the ' +
+            'whole inbox without them; what an anchor adds is the route back — a line captured ' +
+            'without one never reaches whoever picks up that repo or project next.',
         },
       },
       required: ['items'],

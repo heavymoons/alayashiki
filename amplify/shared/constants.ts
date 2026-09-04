@@ -285,17 +285,53 @@ export type BlobState = (typeof BLOB_STATES)[number]
  */
 export const BACKFILL_COMPLETE_PHASE = 'complete'
 
+/** What one `TransactWriteItems` will accept. AWS's number, not ours. */
+export const MAX_TRANSACT_ACTIONS = 100
+
 /**
- * How many lines one `capture` may carry.
+ * What a captured task costs before any of its tags: a revision, the object
+ * and the task facet. Every tag is a further row on top of these three.
+ */
+export const CAPTURE_ACTIONS_PER_ITEM = 3
+
+/**
+ * How many lines one `capture` may ever carry.
  *
- * The bound is the transaction, not taste: a captured task costs a revision, an
- * object, a facet and its `userId:` tag row, plus a `project:` row when one is
- * given — five actions at worst, and `TransactWriteItems` allows a hundred.
- * Twenty is therefore exactly the limit, with nothing to spare, which is why a
+ * The bound is the transaction, not taste: with one routing tag a captured
+ * task costs five actions — a revision, the object, its facet, that tag's row
+ * and the `userId:` row — and `TransactWriteItems` allows a hundred. Twenty is
+ * therefore exactly the limit at one tag, with nothing to spare, which is why a
  * test builds the real transaction rather than trusting this arithmetic to stay
  * true.
  */
 export const CAPTURE_MAX_ITEMS = 20
+
+/**
+ * How many routing tags one `capture` may carry.
+ *
+ * Tags and lines are spent out of the same transaction, so this is where the
+ * trade stops being worth making: a fourth anchor would leave room for twelve
+ * lines instead of fourteen. A caller that needs more anchors than this is not
+ * capturing a list — `create_object` writes one object and carries up to
+ * `MAX_TAGS_PER_OBJECT` tags, and it is the call to reach for instead. Neither
+ * `retag`, which renames a tag it is given a `from` for, nor `update_object`,
+ * whose `tags` replace rather than extend, can add one afterwards.
+ */
+export const CAPTURE_MAX_ROUTING_TAGS = 3
+
+/**
+ * How many lines fit alongside the tags each of them will carry.
+ *
+ * Every tag is a row per item, so the answer falls as a caller adds anchors:
+ * twenty lines with none or one, sixteen with two, fourteen with three. The
+ * `userId:` tag is on every captured object and is counted here; a caller never
+ * passes it and should not have to know it exists.
+ */
+export const captureMaxItems = (routingTagCount: number): number =>
+  Math.min(
+    CAPTURE_MAX_ITEMS,
+    Math.floor(MAX_TRANSACT_ACTIONS / (CAPTURE_ACTIONS_PER_ITEM + routingTagCount + 1)),
+  )
 
 /**
  * The longest line `capture` will accept, in Unicode code points.

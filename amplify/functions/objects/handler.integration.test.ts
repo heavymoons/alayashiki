@@ -451,3 +451,90 @@ describe.skipIf(!available)('a file whose bytes have not arrived', () => {
     expect((listing.items as { title: string }[]).map((item) => item.title)).toEqual(['plain.txt'])
   })
 })
+
+/**
+ * What a capture can be found by afterwards.
+ *
+ * The tags are the whole point of the call: a line written with no anchor sits
+ * in the inbox, which anybody can read, and is reached from the work it came
+ * out of by nothing at all. So this reads the tasks back the way an agent
+ * picking up that work would — by the repo tag they were captured against.
+ */
+describe.skipIf(!available)('capturing against anchors', () => {
+  const repo = 'repo:github.com/heavymoons/alayashiki'
+
+  it('files a line under the anchor it was given, unaltered', async () => {
+    const written = await call('capture', { items: ['stop losing the repo tag'], anchors: [repo] })
+    const { objectId } = (written.items as { objectId: string }[])[0]!
+
+    const found = await call('listTasksByTag', { tags: [repo] })
+    const task = (found.items as { objectId: string; tags: string[] }[]).find(
+      (item) => item.objectId === objectId,
+    )
+    expect(task).toBeTruthy()
+    // The defect this replaces: `project:` prefixed onto a tag that already had
+    // a namespace, producing one nobody would ever search for.
+    expect(task!.tags).toContain(repo)
+    expect(task!.tags).not.toContain(`project:${repo}`)
+  })
+
+  it('still adds the namespace for a caller passing a bare project name', async () => {
+    const written = await call('capture', { items: ['the old way round'], project: 'alayashiki' })
+    const { objectId } = (written.items as { objectId: string }[])[0]!
+
+    const found = await call('listTasksByTag', { tags: ['project:alayashiki'] })
+    expect((found.items as { objectId: string }[]).map((item) => item.objectId)).toContain(objectId)
+  })
+
+  it('keeps the namespace an old caller passed on the compatibility argument', async () => {
+    // The one broken tag in a real workspace came in this way round, and a
+    // caller still passing a repo tag here would keep making more of them.
+    const written = await call('capture', { items: ['the old argument, a repo tag'], project: repo })
+    const { objectId } = (written.items as { objectId: string }[])[0]!
+
+    const found = await call('listTasksByTag', { tags: [repo] })
+    const task = (found.items as { objectId: string; tags: string[] }[]).find(
+      (item) => item.objectId === objectId,
+    )
+    expect(task).toBeTruthy()
+    expect(task!.tags).not.toContain(`project:${repo}`)
+  })
+
+  it('accepts a full batch for that caller, as it always did', async () => {
+    const written = await call('capture', {
+      items: [Array.from({ length: 20 }, (_, i) => `old caller line ${i}`).join('\n')],
+      project: 'alayashiki',
+    })
+    expect(written.items as unknown[]).toHaveLength(20)
+  })
+
+  it('takes fewer lines the more anchors they carry, and says so', async () => {
+    const lines = (count: number) =>
+      Array.from({ length: count }, (_, i) => `crowded line ${i}`).join('\n')
+
+    await expect(
+      call('capture', { items: [lines(17)], anchors: [repo, 'project:alayashiki'] }),
+    ).rejects.toThrow(/at most 16 lines .* with 2 routing tags/)
+    const fits = await call('capture', {
+      items: [lines(16)],
+      anchors: [repo, 'project:alayashiki'],
+    })
+    expect(fits.items as unknown[]).toHaveLength(16)
+  })
+
+  it('counts the compatibility argument against the same three', async () => {
+    await expect(
+      call('capture', {
+        items: ['too many places to file this'],
+        anchors: [repo, 'url:example.com/a', 'topic:cursor'],
+        project: 'alayashiki',
+      }),
+    ).rejects.toThrow(/at most 3 routing tags; this has 4/)
+  })
+
+  it('refuses to decide who does it', async () => {
+    await expect(
+      call('capture', { items: ['not yours to take yet'], anchors: [repo, 'context:agent'] }),
+    ).rejects.toThrow(/decides nothing/)
+  })
+})
