@@ -16,7 +16,9 @@ import {
   wsUpdatedPk,
   wsUpdatedSk,
 } from '../../shared/keys'
-import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
+import { startDdbProxy } from '../../testing/ddb'
+import type { DdbEvent, DdbProxy } from '../../testing/ddb'
+import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
 
 /**
@@ -39,6 +41,7 @@ const env = tableEnvironment(suffix)
 
 type Handler = (event: unknown) => Promise<Record<string, unknown>>
 let handler: Handler
+let proxy: DdbProxy
 
 const member = 'member-1'
 const other = 'member-2'
@@ -66,6 +69,16 @@ type Seed = {
   tags: string[]
   updatedAt: string
   status?: TaskStatus
+  /**
+   * Per tag, the time `byTag` still holds for it. Absent means it agrees.
+   *
+   * The one thing here a write path cannot produce: a tag row whose sort key
+   * disagrees with the object it names. That is what the index looks like while
+   * it is catching up with a write, and DynamoDB Local updates its indexes
+   * inside the call, so there is no way to catch it in the act. What a reader
+   * sees through `byTag` is the same either way.
+   */
+  projectedAt?: Record<string, string>
 }
 
 const objectItem = (seed: Seed) => ({
@@ -90,16 +103,19 @@ const objectItem = (seed: Seed) => ({
 })
 
 const tagItems = (seed: Seed) =>
-  seed.tags.map((tag) => ({
-    workspaceObjectId: workspaceObjectId(WORKSPACE_ID, seed.objectId),
-    tag,
-    workspaceId: WORKSPACE_ID,
-    objectId: seed.objectId,
-    tagPk: tagPk(WORKSPACE_ID, tag),
-    tagSk: tagSk(seed.updatedAt, seed.objectId),
-    updatedAt: seed.updatedAt,
-    __typename: 'ObjectTag',
-  }))
+  seed.tags.map((tag) => {
+    const projected = seed.projectedAt?.[tag] ?? seed.updatedAt
+    return {
+      workspaceObjectId: workspaceObjectId(WORKSPACE_ID, seed.objectId),
+      tag,
+      workspaceId: WORKSPACE_ID,
+      objectId: seed.objectId,
+      tagPk: tagPk(WORKSPACE_ID, tag),
+      tagSk: tagSk(projected, seed.objectId),
+      updatedAt: projected,
+      __typename: 'ObjectTag',
+    }
+  })
 
 const facetItem = (seed: Seed) => ({
   workspaceId: WORKSPACE_ID,
@@ -131,6 +147,8 @@ const at = (rank: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, 0) + rank * 100
 
 const machine = [`userId:${member}`]
 const AGENT = 'context:agent'
+/** Offered to agents, but on the probes, which the offer above must not reach. */
+const AGENT_LIKE = 'context:agent-probe'
 
 /**
  * The offer, with everything a reader of it must not be handed mixed in.
@@ -185,10 +203,46 @@ const inbox: Seed[] = [
   { objectId: 'q-inbox', kind: 'task', title: 'undecided', updatedAt: at(1), status: 'inbox', tags: [...machine] },
 ]
 
+/**
+ * Two probes under tags nothing else drives on: one settled, one still
+ * catching up.
+ *
+ * Kept off `context:agent` deliberately. A lagging row under that tag would
+ * make every assertion about the offer above depend on this one, and the fault
+ * being pinned here is about a single listing rather than about the offer.
+ */
+const SETTLED = 'project:settled-probe'
+const LAGGING = 'project:lagging-probe'
+const projections: Seed[] = [
+  {
+    objectId: 'p-settled',
+    kind: 'task',
+    title: 'the index agrees about this one',
+    updatedAt: at(200),
+    status: 'next',
+    tags: [SETTLED, AGENT_LIKE, ...machine],
+  },
+  {
+    objectId: 'p-lagging',
+    kind: 'task',
+    title: 'the index is a write behind on this one',
+    updatedAt: at(201),
+    status: 'next',
+    tags: [LAGGING, AGENT_LIKE, ...machine],
+    // The row `byTag` still holds, written before the update the object has.
+    projectedAt: { [LAGGING]: at(199) },
+  },
+]
+
 beforeAll(async () => {
   if (!available) return
   await createTables(client, suffix)
+  proxy = await startDdbProxy(LOCAL_ENDPOINT)
   useLocalEnvironment(env)
+  // The handler builds its client at import, so the proxy has to be the
+  // endpoint before that. `db` above talks to the real one, so the fixtures are
+  // never counted as the handler's reads.
+  process.env.AWS_ENDPOINT_URL_DYNAMODB = proxy.endpoint
   ;({ handler } = (await import('./handler')) as never)
 
   await db.send(
@@ -223,11 +277,19 @@ beforeAll(async () => {
     }),
   )
 
-  await seed([...offered, ...heldByOther, ...heldByMe, ...notInTheOffer, ...inbox])
+  await seed([
+    ...offered,
+    ...heldByOther,
+    ...heldByMe,
+    ...notInTheOffer,
+    ...inbox,
+    ...projections,
+  ])
 }, 180_000)
 
 afterAll(async () => {
   if (!available) return
+  await proxy.close()
   await dropTables(client, suffix)
 })
 
@@ -324,5 +386,90 @@ describe.skipIf(!available)('combinations that cannot mean anything', () => {
     await expect(call('listTasksByTag', { mine: true, unheld: true })).rejects.toThrow(
       /unheld cannot be combined with mine/,
     )
+  })
+})
+
+/**
+ * What happens when `byTag` is a write behind the object it names.
+ *
+ * The continuation this listing hands out promises no gaps and no repeats, and
+ * a stale projection is how it would break both. A base read that lags shows a
+ * task in the wrong status or in somebody's hands, and the row is then filtered
+ * out with the cursor stepped over it; a stale row returned beside a current
+ * one comes back again on the next page. So the base reads are strongly
+ * consistent, and a row whose key disagrees with its object fails the whole
+ * request rather than being passed by.
+ */
+describe.skipIf(!available)('a tag index that has not caught up', () => {
+  it('answers normally when the row and the object agree', async () => {
+    const answer = (await call('listTasksByTag', { tags: [SETTLED] })) as unknown as {
+      items: TaskRow[]
+    }
+    expect(answer.items.map((task) => task.objectId)).toEqual(['p-settled'])
+  })
+
+  it('refuses rather than skipping a row the index is behind on', async () => {
+    // Skipping is a gap nobody can see. Refusing is a retry the caller can make
+    // with the cursor already in its hand, which is what the message says.
+    await expect(call('listTasksByTag', { tags: [LAGGING] })).rejects.toThrow(
+      /still catching up.*ask again with the same cursor/s,
+    )
+  })
+
+  it('refuses on the unheld path too, which is the one orient continues', async () => {
+    await expect(
+      call('listTasksByTag', { tags: [LAGGING], status: 'next', unheld: true }),
+    ).rejects.toThrow(/still catching up/)
+  })
+
+  it('asks for the base rows strongly, on the wire', async () => {
+    /*
+     * Asserted against the request rather than the answer, because DynamoDB
+     * Local answers a consistent read and an eventually consistent one exactly
+     * the same way. A test that read the rows back would pass just as happily
+     * against code that had stopped asking — and asking is the whole of it,
+     * since the comparison below is against an index that may lag.
+     */
+    const seen: DdbEvent[] = []
+    proxy.onRequest = (event) => {
+      seen.push(event)
+    }
+    try {
+      await call('listTasksByTag', { tags: [SETTLED] })
+    } finally {
+      proxy.onRequest = undefined
+    }
+
+    const objects = seen.filter(
+      (event) =>
+        event.operation === 'BatchGetItem' && event.tables?.includes(tableName('Object', suffix)),
+    )
+    const facets = seen.filter(
+      (event) =>
+        event.operation === 'GetItem' && event.table === tableName('TaskFacet', suffix),
+    )
+    expect(objects.length).toBeGreaterThan(0)
+    expect(facets.length).toBeGreaterThan(0)
+    expect(objects.every((event) => event.consistentRead === true)).toBe(true)
+    expect(facets.every((event) => event.consistentRead === true)).toBe(true)
+  })
+
+  it('drives on an index that cannot be read strongly, which is why the check exists', async () => {
+    // Said here because it is the premise of the guard above: a GSI has no
+    // consistent read to ask for, so the only defence against a lagging one is
+    // to notice the disagreement and refuse.
+    const seen: DdbEvent[] = []
+    proxy.onRequest = (event) => {
+      seen.push(event)
+    }
+    try {
+      await call('listTasksByTag', { tags: [SETTLED] })
+    } finally {
+      proxy.onRequest = undefined
+    }
+
+    const queries = seen.filter((event) => event.operation === 'Query')
+    expect(queries.length).toBeGreaterThan(0)
+    expect(queries.every((event) => event.consistentRead !== true)).toBe(true)
   })
 })

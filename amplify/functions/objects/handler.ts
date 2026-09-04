@@ -2047,7 +2047,16 @@ const queryTasksByTag = async (args: {
     candidates.forEach((item) => seen.add(item.objectId))
 
     if (candidates.length > 0) {
-      const objects = await batchGetObjects(candidates.map((item) => item.objectId))
+      // Strongly consistent, for the same reason `find_context` reads this way:
+      // what happens to these rows below is a comparison against what `byTag`
+      // said, and an eventually consistent read can be the stale half of it. A
+      // base read that lags the index can show a task as held or in the wrong
+      // status, and this call would then filter it out and move the cursor past
+      // it — a gap in a continuation that promises none.
+      const objects = await batchGetObjects(
+        candidates.map((item) => item.objectId),
+        true,
+      )
       const byId = new Map(objects.map((object) => [String(object.objectId), object]))
       // Back into the order the index gave them: `BatchGetItem` does not
       // promise to answer in the order it was asked.
@@ -2061,11 +2070,47 @@ const queryTasksByTag = async (args: {
             driveTags.every((tag) => ((row.object!.tags ?? []) as string[]).includes(tag)),
         )
 
+      // Rows `byTag` has not finished updating, refused rather than skipped.
+      //
+      // The same guard `find_context` makes, and for the same reason. Every tag
+      // row is rewritten with the object it belongs to and carries that
+      // object's `updatedAt` in its sort key, so a row that disagrees is a
+      // projection still catching up. Passing it by looks safe and is not: the
+      // cursor handed back would sit below the old key while the new key, when
+      // it lands, sorts above it — above an `ExclusiveStartKey` read
+      // descending, and so out of that continuation's reach for good. Refusing
+      // is a retry the caller can make with the cursor it is already holding.
+      //
+      // Tombstones and tasks no longer carrying the drive tags were taken out
+      // above and stay out: their rows are on the way *out* of the index rather
+      // than up it, so passing them by loses nothing.
+      const behind = ordered.filter(
+        (row) =>
+          row.item.sortKey !== tagSk(String(row.object.updatedAt), String(row.object.objectId)),
+      )
+      if (behind.length > 0) {
+        console.error(
+          JSON.stringify({
+            event: 'tasks.index_behind',
+            tags: [...driveTags],
+            objectIds: behind.map((row) => String(row.object.objectId)),
+          }),
+        )
+        throw new Error(
+          `the tag index is still catching up with a write to ${behind.length} of these ` +
+            'tasks; ask again with the same cursor',
+        )
+      }
+
       for (const { item, object } of ordered) {
         const { Item: facet } = await client.send(
           new GetCommand({
             TableName: table('TASK_FACET_TABLE'),
             Key: { workspaceId: WORKSPACE_ID, objectId: String(object.objectId) },
+            // The status and the holder are what this filters on, and a filter
+            // that reads a stale status drops a live task and steps the cursor
+            // over it.
+            ConsistentRead: true,
           }),
         )
         const status = String(facet?.status ?? DEFAULT_TASK_STATUS)
