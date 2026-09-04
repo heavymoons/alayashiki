@@ -276,6 +276,20 @@ describe('captureProjectTag', () => {
     expect(captureProjectTag('project:alayashiki')).toBe('project:alayashiki')
   })
 
+  it('keeps a namespace that is not project:, rather than burying it', () => {
+    // The tag this used to write — `project:repo:github.com/...` — matches
+    // nothing anybody will search for. An old caller passing a repo tag is
+    // exactly the case that produced the one in the workspace already.
+    expect(captureProjectTag('repo:github.com/heavymoons/alayashiki')).toBe(
+      'repo:github.com/heavymoons/alayashiki',
+    )
+    expect(captureProjectTag('url:example.com/a')).toBe('url:example.com/a')
+  })
+
+  it('reads a name that merely contains a colon as a bare name', () => {
+    expect(captureProjectTag('10:00 standup')).toBe('project:10:00-standup')
+  })
+
   it('is absent when no project is given', () => {
     expect(captureProjectTag(undefined)).toBeUndefined()
     expect(captureProjectTag('  ')).toBeUndefined()

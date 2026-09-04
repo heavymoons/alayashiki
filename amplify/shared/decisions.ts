@@ -280,19 +280,25 @@ export const workLogTag = (project: string): string => {
 }
 
 /**
- * The `project:` tag a capture carries, from a name given either way round.
+ * The tag a capture carries when the caller named the work rather than the
+ * anchors — the argument old callers still arrive on.
  *
- * This is `capture`'s compatibility path, kept for callers written before it
- * took anchors. It means what it always meant — a bare project name, with the
- * namespace added here — and a caller with a `repo:` or `url:` tag in hand
- * wants `anchors`, which keeps a namespace it is given rather than burying it
- * under `project:`.
+ * A bare name gets `project:`. A value that already names a namespace keeps
+ * the one it has, as `workLogTag` does: prefixing
+ * `repo:github.com/owner/name` with `project:` writes a tag matching nothing
+ * anybody will search for, and it is no better on this path than on the new
+ * one. Existing callers keep working; they stop producing a tag nobody can
+ * find.
  */
 export const captureProjectTag = (project: string | null | undefined): string | undefined => {
   const trimmed = project?.trim()
   if (!trimmed) return undefined
-  const name = trimmed.startsWith('project:') ? trimmed.slice('project:'.length).trim() : trimmed
-  return name === '' ? undefined : `project:${name}`
+  // Split on the first colon the way `normalizeTags` does, so a name that
+  // merely contains one — `10:00 standup` — is still a bare name.
+  const namespaced = /^([a-z][a-z0-9-]*):(.*)$/i.exec(trimmed)
+  const namespace = namespaced ? namespaced[1]! : 'project'
+  const rest = namespaced ? namespaced[2]!.trim() : trimmed
+  return rest === '' ? undefined : `${normalizeTagValue(namespace)}:${normalizeTagValue(rest)}`
 }
 
 /**

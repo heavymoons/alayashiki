@@ -455,10 +455,10 @@ describe.skipIf(!available)('a file whose bytes have not arrived', () => {
 /**
  * What a capture can be found by afterwards.
  *
- * The tags are the whole point of the call: a line written with no anchor is
- * reachable through the `userId:` of whoever wrote it and through nothing else,
- * so this reads the tasks back the way an agent picking up the work would —
- * by the repo tag they were captured against.
+ * The tags are the whole point of the call: a line written with no anchor sits
+ * in the inbox, which anybody can read, and is reached from the work it came
+ * out of by nothing at all. So this reads the tasks back the way an agent
+ * picking up that work would — by the repo tag they were captured against.
  */
 describe.skipIf(!available)('capturing against anchors', () => {
   const repo = 'repo:github.com/heavymoons/alayashiki'
@@ -484,6 +484,20 @@ describe.skipIf(!available)('capturing against anchors', () => {
 
     const found = await call('listTasksByTag', { tags: ['project:alayashiki'] })
     expect((found.items as { objectId: string }[]).map((item) => item.objectId)).toContain(objectId)
+  })
+
+  it('keeps the namespace an old caller passed on the compatibility argument', async () => {
+    // The one broken tag in a real workspace came in this way round, and a
+    // caller still passing a repo tag here would keep making more of them.
+    const written = await call('capture', { items: ['the old argument, a repo tag'], project: repo })
+    const { objectId } = (written.items as { objectId: string }[])[0]!
+
+    const found = await call('listTasksByTag', { tags: [repo] })
+    const task = (found.items as { objectId: string; tags: string[] }[]).find(
+      (item) => item.objectId === objectId,
+    )
+    expect(task).toBeTruthy()
+    expect(task!.tags).not.toContain(`project:${repo}`)
   })
 
   it('accepts a full batch for that caller, as it always did', async () => {

@@ -565,9 +565,9 @@ export const tools: Tool[] = [
           items: { type: 'string' },
           description:
             'What these are about: repo:, url: or project: tags, the same ones find_context and ' +
-            'record_finding take, and kept as you give them. Up to 3. Without one a captured ' +
-            'line is findable only by whoever wrote it, so the work you meant to hand on comes ' +
-            'back to nobody.',
+            'record_finding take, and kept as you give them. Up to 3. Every member can read the ' +
+            'whole inbox without them; what an anchor adds is the route back — a line captured ' +
+            'without one never reaches whoever picks up that repo or project next.',
         },
       },
       required: ['items'],
