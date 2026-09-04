@@ -7,7 +7,7 @@ import {
   INLINE_CONTENT_LIMIT_BYTES,
   WORKSPACE_ID,
 } from '../../shared/constants'
-import { workspaceObjectId } from '../../shared/keys'
+import { tagSk, workspaceObjectId } from '../../shared/keys'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { startFakeS3 } from '../../testing/s3'
 import type { FakeS3 } from '../../testing/s3'
@@ -160,6 +160,39 @@ describe.skipIf(!available)('dropping a file', () => {
 
     const key = seen[0]!.s3Key!
     expect(await blobRow(String(dropped.objectId), key)).toMatchObject({ state: 'live' })
+  })
+
+  it('moves the tag rows with the object when the bytes land', async () => {
+    const dropped = await call('putFile', {
+      name: 'tagged-drop.txt',
+      contentBase64: Buffer.from('bytes').toString('base64'),
+      tags: ['repo:tag-move'],
+    })
+
+    const { Item: object } = await db.send(
+      new GetCommand({
+        TableName: tableName('Object', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: dropped.objectId },
+        ConsistentRead: true,
+      }),
+    )
+    const { Item: row } = await db.send(
+      new GetCommand({
+        TableName: tableName('ObjectTag', suffix),
+        Key: {
+          workspaceObjectId: workspaceObjectId(WORKSPACE_ID, String(dropped.objectId)),
+          tag: 'repo:tag-move',
+        },
+        ConsistentRead: true,
+      }),
+    )
+
+    // The node is written first and the bytes are recorded after, so the second
+    // write moves `updatedAt`. A tag row left at the first time sorts this file
+    // where it was rather than where it is — and, worse, disagrees with the
+    // object it names, which is the one signal a reader has for telling a
+    // projection that is still catching up from one that is current.
+    expect(row?.tagSk).toBe(tagSk(String(object?.updatedAt), String(dropped.objectId)))
   })
 })
 
