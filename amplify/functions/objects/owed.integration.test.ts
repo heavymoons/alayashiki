@@ -70,6 +70,14 @@ type Seed = {
   updatedAt: string
   status?: TaskStatus
   /**
+   * A task written without the facet row every write path creates with it.
+   *
+   * A strongly consistent read can still land here — it is a broken row rather
+   * than a slow one — and the listing used to render it as `inbox`, which is a
+   * claim about the task rather than an absence of one.
+   */
+  noFacet?: boolean
+  /**
    * Per tag, the time `byTag` still holds for it. Absent means it agrees.
    *
    * The one thing here a write path cannot produce: a tag row whose sort key
@@ -139,7 +147,7 @@ const writeAll = async (table: string, items: Record<string, unknown>[]) => {
 const seed = async (seeds: readonly Seed[]) => {
   await writeAll(tableName('Object', suffix), seeds.map(objectItem))
   await writeAll(tableName('ObjectTag', suffix), seeds.flatMap(tagItems))
-  const tasks = seeds.filter((s) => s.kind === 'task')
+  const tasks = seeds.filter((s) => s.kind === 'task' && !s.noFacet)
   if (tasks.length > 0) await writeAll(tableName('TaskFacet', suffix), tasks.map(facetItem))
 }
 
@@ -213,6 +221,7 @@ const inbox: Seed[] = [
  */
 const SETTLED = 'project:settled-probe'
 const LAGGING = 'project:lagging-probe'
+const FACETLESS = 'project:facetless-probe'
 const projections: Seed[] = [
   {
     objectId: 'p-settled',
@@ -231,6 +240,15 @@ const projections: Seed[] = [
     tags: [LAGGING, AGENT_LIKE, ...machine],
     // The row `byTag` still holds, written before the update the object has.
     projectedAt: { [LAGGING]: at(199) },
+  },
+  {
+    objectId: 'p-facetless',
+    kind: 'task',
+    title: 'the status row is not there at all',
+    updatedAt: at(202),
+    status: 'next',
+    noFacet: true,
+    tags: [FACETLESS, AGENT_LIKE, ...machine],
   },
 ]
 
@@ -471,5 +489,45 @@ describe.skipIf(!available)('a tag index that has not caught up', () => {
     const queries = seen.filter((event) => event.operation === 'Query')
     expect(queries.length).toBeGreaterThan(0)
     expect(queries.every((event) => event.consistentRead !== true)).toBe(true)
+  })
+})
+
+/**
+ * The same rule on both paths, said once and asserted twice.
+ *
+ * `find_context` and this listing read the same facet table to decide the same
+ * things — whether a task is `done`, what status it is in, whether it may be
+ * claimed — and until now they papered over a missing one the same wrong way,
+ * calling it `inbox`. One is a claim about the task; the other is the absence
+ * of one, and a caller cannot tell them apart from the answer.
+ */
+describe.skipIf(!available)('a task with no status row', () => {
+  it('is refused rather than reported as something nobody has decided', async () => {
+    await expect(call('listTasksByTag', { tags: [FACETLESS] })).rejects.toThrow(
+      /p-facetless has no status row/,
+    )
+  })
+
+  it('is refused in the same words by find_context, so the rule reads as one rule', async () => {
+    const throughContext = await call('findContext', {
+      anchors: [FACETLESS],
+      kinds: ['task'],
+      limit: 50,
+    }).catch((error: unknown) => (error as Error).message)
+    const throughListing = await call('listTasksByTag', { tags: [FACETLESS] }).catch(
+      (error: unknown) => (error as Error).message,
+    )
+
+    // Byte for byte. Two wordings would be two rules as far as a reader is
+    // concerned, and the next edit would only bring one of them along.
+    expect(throughContext).toBe(throughListing)
+    expect(throughContext).toMatch(/has no status row/)
+  })
+
+  it('does not spoil an answer about tasks that have one', async () => {
+    const answer = (await call('listTasksByTag', { tags: [SETTLED] })) as unknown as {
+      items: TaskRow[]
+    }
+    expect(answer.items.map((task) => task.objectId)).toEqual(['p-settled'])
   })
 })

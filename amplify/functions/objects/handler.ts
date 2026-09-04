@@ -2113,7 +2113,8 @@ const queryTasksByTag = async (args: {
             ConsistentRead: true,
           }),
         )
-        const status = String(facet?.status ?? DEFAULT_TASK_STATUS)
+        const read = facetOf(String(object.objectId), facet, 'listTasksByTag')
+        const status = String(read.status)
         if (args.statuses && !args.statuses.includes(status)) continue
         const tags = (object.tags ?? []) as string[]
         if (args.unheld && holdersOf(tags).length > 0) continue
@@ -2125,8 +2126,8 @@ const queryTasksByTag = async (args: {
             snippet: object.snippet ? String(object.snippet) : undefined,
             tags,
             status,
-            dueAt: facet?.dueAt ? String(facet.dueAt) : undefined,
-            priority: facet?.priority !== undefined ? Number(facet.priority) : undefined,
+            dueAt: read.dueAt ? String(read.dueAt) : undefined,
+            priority: read.priority !== undefined ? Number(read.priority) : undefined,
             currentRevisionId: String(object.currentRevisionId),
             updatedAt: String(object.updatedAt),
           },
@@ -2621,6 +2622,41 @@ const tagPager: AnchorPager = async (anchor, startKey) => {
 }
 
 /**
+ * What a task is waiting on, or a refusal — never a guess.
+ *
+ * The same rule as the one for a tag index that has fallen behind, and for the
+ * same reason: a companion row that does not answer is not evidence about the
+ * task, and every caller here would otherwise turn it into evidence. Both used
+ * to read `status ?? 'inbox'`, which says "captured, nobody has decided what
+ * this is" — so a task waiting on somebody, or offered to agents, or finished,
+ * came back as one a person must triage.
+ *
+ * In `find_context` the worse half is a facet read that lands on `done`: the
+ * row is dropped and the cursor moves past it, and that continuation never
+ * shows the task again. That is the gap the strongly consistent read below
+ * closes, and this is what closes the rest of it.
+ *
+ * There is no ordinary way to be here. Every write that creates a task writes
+ * its facet in the same transaction, deleting a task strips the facet's index
+ * keys and leaves the row, and both callers have already dropped tombstones by
+ * this point — so under a consistent read a missing facet is a broken row
+ * rather than a slow one, which is why this asks for a person as well as a
+ * retry.
+ */
+const facetOf = (
+  objectId: string,
+  facet: Record<string, unknown> | undefined,
+  where: string,
+): Record<string, unknown> => {
+  if (facet && typeof facet.status === 'string') return facet
+  console.error(JSON.stringify({ event: 'task.facet_unreadable', where, objectId }))
+  throw new Error(
+    `task ${objectId} has no status row, so this answer would have to guess at what it is ` +
+      'waiting on; ask again, and tell whoever runs this workspace if it keeps happening',
+  )
+}
+
+/**
  * The status and due date of several tasks at once.
  *
  * `TaskFacet` is a separate table, so what a task is waiting on is a second
@@ -2634,14 +2670,23 @@ const batchGetTaskFacets = async (
 ): Promise<Map<string, Record<string, unknown>>> => {
   if (objectIds.length === 0) return new Map()
 
-  // A facet that could not be read is not a task in the inbox, but that is what
-  // the caller below would make of it — and it would then be offered as
-  // something a person must clarify, whatever it was really waiting on.
   const found = await batchGetAll(
     objectIds.map((objectId) => ({ workspaceId: WORKSPACE_ID, objectId })),
     async (chunk) => {
       const response = await client.send(
-        new BatchGetCommand({ RequestItems: { [table('TASK_FACET_TABLE')]: { Keys: chunk } } }),
+        new BatchGetCommand({
+          RequestItems: {
+            [table('TASK_FACET_TABLE')]: {
+              Keys: chunk,
+              // Strongly, because what is done with these decides whether a row
+              // is returned at all: a stale `done` drops a live task and steps
+              // the cursor over it, and that continuation never comes back to
+              // it. The rows this is compared against were read consistently
+              // for the same reason.
+              ConsistentRead: true,
+            },
+          },
+        }),
       )
       return {
         found: (response.Responses?.[table('TASK_FACET_TABLE')] ?? []) as Record<string, unknown>[],
@@ -2800,12 +2845,17 @@ const findContext = async (event: ResolverEvent<ContextArgs>) => {
           status: tags.find((tag) => tag.startsWith('status:'))?.replace('status:', '') ?? 'current',
         })
       } else {
-        const status = String(facets.get(String(object.objectId))?.status ?? DEFAULT_TASK_STATUS)
+        const facet = facetOf(
+          String(object.objectId),
+          facets.get(String(object.objectId)),
+          'findContext',
+        )
+        const status = String(facet.status)
         // What is finished is not context. Everything else is, `inbox`
         // included: dropping it would hide exactly the lines an agent captured
         // against this anchor and asked a person to decide on.
         if (status === 'done') continue
-        const dueAt = facets.get(String(object.objectId))?.dueAt
+        const dueAt = facet.dueAt
         items.push({
           ...common,
           // A task's `status` is its GTD state, where a note's says whether
