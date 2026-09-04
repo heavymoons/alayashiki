@@ -12,6 +12,8 @@ import {
 import type { RateVerdict } from '../../shared/ratelimit'
 import { hashApiKey } from '../../shared/token'
 import { callAppSync } from './appsync'
+import { toolContent } from './content'
+import { answerWithinBody, bufferedJson } from './limits'
 import { identityQuery, orientQuery, toolByName, tools } from './tools'
 import type { ToolContext } from './tools'
 
@@ -279,6 +281,13 @@ const dispatch = async (
   request: JsonRpcRequest,
   caller: Caller,
   requestId: string,
+  /**
+   * How much of this response is still unspent, for a tool that answers with
+   * bytes. It is passed down rather than checked here because the tool is the
+   * one that knows how large its answer would be, and the only useful moment to
+   * decide is before it goes and fetches them.
+   */
+  budgetRemaining: number,
 ): Promise<unknown | null> => {
   const { id, method } = request
 
@@ -326,10 +335,11 @@ const dispatch = async (
 
       const started = Date.now()
       try {
-        const value = await tool.handler(params.arguments ?? {}, {
-          actorId: caller.actorId,
-          agent: caller.agent,
-        })
+        const value = await tool.handler(
+          params.arguments ?? {},
+          { actorId: caller.actorId, agent: caller.agent },
+          budgetRemaining,
+        )
         console.log(
           JSON.stringify({
             event: 'mcp.tool',
@@ -342,7 +352,10 @@ const dispatch = async (
             status: 'ok',
           }),
         )
-        return result(id, { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }] })
+        // Bytes when the tool has them, text otherwise. Every tool answered
+        // with text alone until now, which is why an agent could be handed a
+        // link to a screenshot and never see the screenshot.
+        return result(id, { content: toolContent(value) })
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         // Logged so a failure is diagnosable, and returned as a tool error so the
@@ -377,25 +390,19 @@ type FunctionUrlEvent = {
   isBase64Encoded?: boolean
 }
 
-const json = (statusCode: number, body: unknown) => ({
-  statusCode,
-  headers: { 'content-type': 'application/json' },
-  body: JSON.stringify(body),
-})
-
 export const handler = async (event: FunctionUrlEvent) => {
   // Carried into every log line: without it, two agents working at once are one
   // interleaved stream that nothing can be pulled apart from.
   const requestId = event.requestContext?.requestId ?? 'unknown'
   const method = event.requestContext?.http?.method ?? 'POST'
   if (method !== 'POST') {
-    return json(405, { error: 'this endpoint speaks JSON-RPC over POST' })
+    return bufferedJson(405, { error: 'this endpoint speaks JSON-RPC over POST' })
   }
 
   const caller = await authenticate(event.headers?.authorization ?? event.headers?.Authorization)
   if (!caller) {
     console.log(JSON.stringify({ event: 'mcp.unauthenticated', requestId }))
-    return json(401, { error: 'invalid credentials' })
+    return bufferedJson(401, { error: 'invalid credentials' })
   }
 
   const verdict = await withinRate(hashApiKey(caller.token), new Date())
@@ -421,7 +428,7 @@ export const handler = async (event: FunctionUrlEvent) => {
   try {
     payload = JSON.parse(raw)
   } catch {
-    return json(200, failure(null, -32700, 'parse error'))
+    return bufferedJson(200, failure(null, -32700, 'parse error'))
   }
 
   if (Array.isArray(payload)) {
@@ -429,17 +436,23 @@ export const handler = async (event: FunctionUrlEvent) => {
     // request into as many concurrent writes as the caller cares to name, which
     // is the cheapest way to overwhelm a workspace from a single key.
     if (payload.length > MAX_BATCH) {
-      return json(200, failure(null, -32600, `a batch may hold at most ${MAX_BATCH} requests`))
+      return bufferedJson(200, failure(null, -32600, `a batch may hold at most ${MAX_BATCH} requests`))
     }
-    const responses: unknown[] = []
-    for (const item of payload) {
-      const response = await dispatch(item, caller, requestId)
-      if (response !== null) responses.push(response)
-    }
-    return responses.length === 0 ? { statusCode: 202, body: '' } : json(200, responses)
+    // An array of answers, whatever went wrong inside it. A caller reading a
+    // batch is reading an array, and a malformed element is answered in place
+    // rather than replacing the whole reply with something it cannot pair up.
+    const responses = await answerWithinBody(payload, (item, budgetRemaining) =>
+      dispatch(item, caller, requestId, budgetRemaining),
+    )
+    return responses.length === 0 ? { statusCode: 202, body: '' } : bufferedJson(200, responses)
   }
 
-  const response = await dispatch(payload, caller, requestId)
+  // The same accounting for one request as for twenty. A single answer can be
+  // over the ceiling on its own, and the batch path is not where that stops
+  // being true.
+  const [response] = await answerWithinBody([payload], (item, budgetRemaining) =>
+    dispatch(item, caller, requestId, budgetRemaining),
+  )
   // A notification gets an acknowledgement with no body, per JSON-RPC.
-  return response === null ? { statusCode: 202, body: '' } : json(200, response)
+  return response === undefined ? { statusCode: 202, body: '' } : bufferedJson(200, response)
 }

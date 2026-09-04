@@ -119,6 +119,19 @@ describe('uploadMatchesDeclaration', () => {
     ).toEqual({ ok: true })
   })
 
+  it('refuses bytes that carry a Content-Encoding', () => {
+    // A presigned PUT signs the checksum, the length and the content type; a
+    // `content-encoding` added beside them is stored anyway and copied to the
+    // committed key. S3 then reports the stored length while handing a decoding
+    // client something else, so a few kilobytes become as much memory as the
+    // uploader arranged — and the recorded size stops meaning anything.
+    const result = uploadMatchesDeclaration(
+      { ContentLength: 10, ChecksumSHA256: 'abc=', VersionId: 'v1', ContentEncoding: 'gzip' },
+      declared,
+    )
+    expect(result).toEqual({ ok: false, reason: expect.stringContaining('Content-Encoding: gzip') })
+  })
+
   it('fails closed when S3 returned no checksum', () => {
     // "Absent" is the case the declared checksum exists to catch, not a pass.
     const result = uploadMatchesDeclaration({ ContentLength: 10, VersionId: 'v1' }, declared)

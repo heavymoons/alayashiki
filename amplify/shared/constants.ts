@@ -130,6 +130,79 @@ export const MAX_TAGS_PER_OBJECT = 40
 /** Single PUT only in the first slice. The cap is what makes deferring multipart safe. */
 export const MAX_ARTIFACT_BYTES = 100 * 1024 * 1024
 
+/**
+ * The largest file whose bytes are put in front of a model rather than linked.
+ *
+ * The MCP endpoint is a Function URL with no `InvokeMode` set, so it answers
+ * BUFFERED and its response may not exceed 6MB. Base64 turns three megabytes
+ * into four, and what is left over is room for the JSON around it — the
+ * metadata, the envelope, and the rest of a batch.
+ */
+export const MAX_VIEWABLE_IMAGE_BYTES = 3 * 1024 * 1024
+
+/**
+ * How much of one response the bytes of images may take up in total.
+ *
+ * A JSON-RPC batch gathers every response into a single body before any of it
+ * is sent, so a per-file limit bounds nothing: twenty files each under the cap
+ * are twenty times over the ceiling together. This is the running total, and a
+ * file that would push past it comes back as a link instead.
+ *
+ * The gap to the 6MB ceiling is the margin for everything that is not image
+ * bytes — the JSON envelope, the metadata beside each picture, and the other
+ * answers in the batch.
+ */
+export const VIEW_RESPONSE_BUDGET_BYTES = 4_500_000
+
+/**
+ * What a buffered Lambda invoke result may weigh. AWS's number, not ours.
+ *
+ * It is measured on the whole `{statusCode, headers, body}` object once
+ * serialised — not on `body`, which is a string inside it and is therefore
+ * escaped a second time on the way out.
+ */
+export const INVOKE_PAYLOAD_LIMIT_BYTES = 6 * 1024 * 1024
+
+/**
+ * The most any one response payload may come to, whatever it is made of.
+ *
+ * The budget above bounds pictures, and only pictures — it is read by the one
+ * tool that carries bytes. That leaves everything else unbounded: a batch could
+ * accept one image inside the budget and then stack large notes behind it until
+ * the result could not be returned at all, and an undeliverable batch is a worse
+ * answer than a large one. This applies to every answer, so the assembled
+ * payload is bounded whatever the batch was made of and in whatever order it
+ * arrived.
+ *
+ * The gap to `INVOKE_PAYLOAD_LIMIT_BYTES` is what the refusals live in — those
+ * are added past this ceiling, and are bounded by the limit on a request id
+ * below. The gap above the picture budget is so that an image degrades to a link
+ * before anything has to be refused outright.
+ */
+export const MAX_RESPONSE_PAYLOAD_BYTES = 5_500_000
+
+/**
+ * How large a JSON-RPC request id may be.
+ *
+ * An id says which answer belongs to which question and carries nothing else, so
+ * this is generous by any honest use — a number, a UUID, a short string. It is a
+ * limit at all because every answer repeats the id it belongs to, and a refusal
+ * repeats it too: without a bound here, the thing that keeps a payload
+ * deliverable is itself unbounded and set by whoever sent the request.
+ */
+export const MAX_REQUEST_ID_BYTES = 256
+
+/**
+ * The largest picture, in pixels, shown inline.
+ *
+ * The byte cap does not bound this and cannot: compression ratio is unbounded,
+ * so three megabytes of PNG may declare a header of any size it likes and a
+ * reader that believes it allocates four bytes per pixel before discovering
+ * otherwise. Thirty-two mebipixels covers 8K (33.2 million) and everything
+ * below it, and holds that allocation to around 134MB.
+ */
+export const MAX_VIEWABLE_PIXELS = 32 * 1024 * 1024
+
 /** The ancestor walk fails closed rather than reading unboundedly inside a Lambda. */
 export const MAX_ANCESTOR_HOPS = 64
 
