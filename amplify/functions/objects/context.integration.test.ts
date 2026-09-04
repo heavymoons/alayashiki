@@ -90,6 +90,8 @@ type Seed = {
   status?: TaskStatus
   dueAt?: string
   deleted?: boolean
+  /** Per tag, the time the index still holds for it. Absent means it agrees. */
+  projectedAt?: Record<string, string>
 }
 
 const objectItem = (seed: Seed) => ({
@@ -115,16 +117,25 @@ const objectItem = (seed: Seed) => ({
 })
 
 const tagItems = (seed: Seed) =>
-  seed.tags.map((tag) => ({
-    workspaceObjectId: workspaceObjectId(WORKSPACE_ID, seed.objectId),
-    tag,
-    workspaceId: WORKSPACE_ID,
-    objectId: seed.objectId,
-    tagPk: tagPk(WORKSPACE_ID, tag),
-    tagSk: tagSk(seed.updatedAt, seed.objectId),
-    updatedAt: seed.updatedAt,
-    __typename: 'ObjectTag',
-  }))
+  seed.tags.map((tag) => {
+    // `projectedAt` is the one thing here that a write path cannot produce: a
+    // tag row whose sort key disagrees with the object it names. That is what
+    // `byTag` looks like while it is still catching up with a write, and
+    // DynamoDB Local updates its indexes inside the call, so there is no way to
+    // catch it in the act. What a reader sees through `byTag` is the same
+    // either way, which is what this is standing in for.
+    const projected = seed.projectedAt?.[tag] ?? seed.updatedAt
+    return {
+      workspaceObjectId: workspaceObjectId(WORKSPACE_ID, seed.objectId),
+      tag,
+      workspaceId: WORKSPACE_ID,
+      objectId: seed.objectId,
+      tagPk: tagPk(WORKSPACE_ID, tag),
+      tagSk: tagSk(projected, seed.objectId),
+      updatedAt: projected,
+      __typename: 'ObjectTag',
+    }
+  })
 
 const facetItem = (seed: Seed) => ({
   workspaceId: WORKSPACE_ID,
@@ -249,6 +260,37 @@ const deep: Seed[] = [
   })),
 ]
 
+// --- Fixture: one anchor's row for an object is still catching up ------------
+
+/**
+ * The same object under two anchors, seen at two different times.
+ *
+ * Every tag row is rewritten with its object and carries the object's own
+ * update time, so in a settled workspace the two rows sit at the same key and
+ * the merge sees one row twice. While `byTag` is catching up they do not, and
+ * a cursor drawn between the current row and the stale one hands the object
+ * back a second time on the next call.
+ */
+const SKEW_A = 'repo:skew-a'
+const SKEW_B = 'repo:skew-b'
+const skew: Seed[] = [
+  {
+    objectId: 'skew-shared',
+    kind: 'note',
+    title: 'skew-shared',
+    updatedAt: at(80),
+    tags: [SKEW_A, SKEW_B, 'type:research', 'status:current', ...machine],
+    projectedAt: { [SKEW_B]: at(79) },
+  },
+  {
+    objectId: 'skew-behind',
+    kind: 'note',
+    title: 'skew-behind',
+    updatedAt: at(78),
+    tags: [SKEW_B, 'type:research', 'status:current', ...machine],
+  },
+]
+
 // --- Fixture: five anchors, each with more than one page ---------------------
 
 const WIDE = Array.from({ length: MAX_CONTEXT_ANCHORS }, (_, i) => `repo:wide-${i}`)
@@ -305,7 +347,7 @@ beforeAll(async () => {
     }),
   )
 
-  await seed([...overlap, ...fifty, ...dup, ...tasks, ...deep, ...wide])
+  await seed([...overlap, ...fifty, ...dup, ...tasks, ...deep, ...wide, ...skew])
 }, 180_000)
 
 afterAll(async () => {
@@ -561,6 +603,39 @@ describe.skipIf(!available)('what find_context will read to answer', () => {
   it('stops offering a cursor once the anchors have been read to the end', async () => {
     const answer = await find({ anchors: [OVERLAP_A, OVERLAP_B], types: ['research'], limit: 50 })
     expect(answer.cursor).toBeUndefined()
+  })
+
+  it('takes the same anchor twice as the one anchor it is', async () => {
+    // Nothing says an array's elements are distinct, so this is a real input.
+    // It used to die inside the merge: two passes of the loop, one buffer, and
+    // the second pass reading a head the first had already taken.
+    const twice = await find({ anchors: [OVERLAP_A, OVERLAP_A], types: ['research'], limit: 50 })
+    const once = await find({ anchors: [OVERLAP_A], types: ['research'], limit: 50 })
+
+    expect(twice.items.map((item) => item.title)).toEqual(once.items.map((item) => item.title))
+  })
+
+  it('counts the anchors it was given after uniquing them', async () => {
+    // Five distinct anchors written six times is still five streams to merge,
+    // and refusing it would be refusing a question that has an answer.
+    await expect(find({ anchors: [...WIDE, WIDE[0]!], limit: 5 })).resolves.toBeTruthy()
+  })
+
+  it('does not hand back an object a second time because one anchor lagged', async () => {
+    const first = await find({ anchors: [SKEW_A, SKEW_B], types: ['research'], limit: 1 })
+    expect(first.items.map((item) => item.title)).toEqual(['skew-shared'])
+    expect(first.cursor).toBeTruthy()
+
+    // The second anchor's row for `skew-shared` is still at the older key, so
+    // it is below the cursor and offered again. What must not happen is its
+    // being answered with — the caller has already been given that object.
+    const second = await find({
+      anchors: [SKEW_A, SKEW_B],
+      types: ['research'],
+      limit: 10,
+      cursor: first.cursor,
+    })
+    expect(second.items.map((item) => item.title)).toEqual(['skew-behind'])
   })
 
   it('fetches the facets of a page of tasks in one request', async () => {

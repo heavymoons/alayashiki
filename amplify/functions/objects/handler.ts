@@ -1690,9 +1690,33 @@ const putFile = async (event: ResolverEvent<PutFileArgs>) => {
   // call.
   const artifactExpiresAt = retentionExpiry(retention, at)
   const revisionId = newId()
+
+  // Every tag row's sort key carries the object's update time, and the write
+  // below moves that time. Leaving the rows behind puts this file in the wrong
+  // place in every tag listing — and, worse, makes the row disagree with the
+  // object it names, which is how a reader tells a projection that is still
+  // catching up from one that is current. `completeUpload` refreshes them for
+  // the same reason; this path had been the one that did not.
+  const { Items: tagRows } = await client.send(
+    new QueryCommand({
+      TableName: table('OBJECT_TAG_TABLE'),
+      KeyConditionExpression: 'workspaceObjectId = :k',
+      ExpressionAttributeValues: { ':k': workspaceObjectId(WORKSPACE_ID, created.objectId) },
+      ConsistentRead: true,
+    }),
+  )
+
   await client.send(
     new TransactWriteCommand({
       TransactItems: [
+        ...(tagRows ?? []).map((row) => ({
+          Update: {
+            TableName: table('OBJECT_TAG_TABLE'),
+            Key: { workspaceObjectId: String(row.workspaceObjectId), tag: String(row.tag) },
+            UpdateExpression: 'SET tagSk = :sk, updatedAt = :now',
+            ExpressionAttributeValues: { ':sk': tagSk(now, created.objectId), ':now': now },
+          },
+        })),
         {
           Put: {
             TableName: table('ARTIFACT_TABLE'),
@@ -2483,7 +2507,10 @@ const batchGetTaskFacets = async (
 ): Promise<Map<string, Record<string, unknown>>> => {
   if (objectIds.length === 0) return new Map()
 
-  const { found, missing } = await batchGetAll(
+  // A facet that could not be read is not a task in the inbox, but that is what
+  // the caller below would make of it — and it would then be offered as
+  // something a person must clarify, whatever it was really waiting on.
+  const found = await batchGetAll(
     objectIds.map((objectId) => ({ workspaceId: WORKSPACE_ID, objectId })),
     async (chunk) => {
       const response = await client.send(
@@ -2494,10 +2521,8 @@ const batchGetTaskFacets = async (
         unprocessed: (response.UnprocessedKeys?.[table('TASK_FACET_TABLE')]?.Keys ?? []) as BatchKey[],
       }
     },
+    'task facets',
   )
-  if (missing > 0) {
-    console.error(JSON.stringify({ event: 'facets.incomplete', missing }))
-  }
 
   return new Map(found.map((facet) => [String(facet.objectId), facet]))
 }
@@ -2525,7 +2550,12 @@ const batchGetTaskFacets = async (
  */
 const findContext = async (event: ResolverEvent<ContextArgs>) => {
   const member = await requireMember(event)
-  const anchors = event.arguments.anchors ?? []
+  // Counted after uniquing, and merged after uniquing. Neither GraphQL nor the
+  // tool schema says an array's elements are distinct, so the same anchor twice
+  // is something a caller may really send — and it asks for nothing a caller
+  // has not already asked for, so refusing it would be refusing a question that
+  // has an answer.
+  const anchors = Array.from(new Set(event.arguments.anchors ?? []))
   if (anchors.length > MAX_CONTEXT_ANCHORS) {
     throw new Error(`at most ${MAX_CONTEXT_ANCHORS} anchors: ${anchors.length} were given`)
   }
@@ -2565,6 +2595,19 @@ const findContext = async (event: ResolverEvent<ContextArgs>) => {
           // both: a pending file has no listing key anywhere else, but its tag
           // rows are written with it.
           row.object !== undefined && !row.object.deletedAt && !row.object.pendingUntil,
+      )
+      // Rows the index has not finished updating. Every tag row of an object is
+      // rewritten with the object, carrying the object's own `updatedAt` in its
+      // sort key, so a row that disagrees is a projection still catching up —
+      // and it is the one thing that can make the same object appear at two
+      // positions in two anchors' streams. Left in, the merge cannot see that
+      // they are the same row, and a cursor drawn between the two hands the
+      // object back a second time on the next call. The current row is reached
+      // first, because it sorts higher.
+      .filter(
+        (row) =>
+          row.item.sortKey ===
+          tagSk(String(row.object.updatedAt), String(row.object.objectId)),
       )
       .filter((row) =>
         matchesContext(
@@ -2732,11 +2775,13 @@ export const findingCandidates = async (args: {
 /**
  * Fetches objects by id, in batches, retrying what DynamoDB could not do.
  *
- * `UnprocessedKeys` are retried before anything is filtered: treating them as
- * absent would silently drop matching results, which is worse than being slow.
+ * `UnprocessedKeys` are retried before anything is filtered, and the request
+ * fails if any survive that: treating them as absent silently drops matching
+ * results, and a paged reader would move its cursor past them and never come
+ * back to them.
  */
-const batchGetObjects = async (objectIds: readonly string[]) => {
-  const { found, missing } = await batchGetAll(
+const batchGetObjects = async (objectIds: readonly string[]) =>
+  batchGetAll(
     objectIds.map((objectId) => ({ workspaceId: WORKSPACE_ID, objectId })),
     async (chunk) => {
       const response = await client.send(
@@ -2747,12 +2792,8 @@ const batchGetObjects = async (objectIds: readonly string[]) => {
         unprocessed: (response.UnprocessedKeys?.[table('OBJECT_TABLE')]?.Keys ?? []) as BatchKey[],
       }
     },
+    'objects',
   )
-  if (missing > 0) {
-    console.error(JSON.stringify({ event: 'hydrate.incomplete', missing }))
-  }
-  return found
-}
 
 type ChangesArgs = { since?: string | null; limit?: number | null; actorId?: string | null }
 

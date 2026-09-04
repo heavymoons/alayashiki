@@ -160,6 +160,22 @@ describe('anchorMerge', () => {
     expect(merge.exhausted).toBe(true)
   })
 
+  it('survives the same anchor given twice, and reads it once', async () => {
+    const log: string[] = []
+    const merge = anchorMerge({
+      // A repeated anchor is a valid public input: nothing in GraphQL or in the
+      // tool schema says an array's elements are distinct. Left as two, the
+      // second pass of the loop reads a head the first has already taken and
+      // the merge dies on it.
+      anchors: ['a', 'a'],
+      pager: pagerOver({ a: ['9', '6', '3'] }, 10, log),
+      budget: 10,
+    })
+
+    expect(ids(await merge.take(10))).toEqual(['9', '6', '3'])
+    expect(log).toEqual(['a'])
+  })
+
   it('says where the streams stood at each row, not only at the end of the page', async () => {
     const merge = anchorMerge({
       anchors: ['a', 'b'],

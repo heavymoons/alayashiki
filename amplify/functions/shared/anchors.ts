@@ -57,6 +57,8 @@ export type AnchorPositions = Record<string, Record<string, unknown>>
  */
 export type TakenItem = {
   objectId: string
+  /** The driving row's sort key, so a caller can tell a stale projection from a current one. */
+  sortKey: string
   positions: AnchorPositions
 }
 
@@ -82,7 +84,13 @@ export const anchorMerge = (args: {
   budget: number
   from?: AnchorPositions
 }): AnchorMerge => {
-  const { anchors, pager, budget } = args
+  // A repeated anchor is a valid public input — neither GraphQL nor JSON Schema
+  // says an array's elements are distinct — and repeating one buys nothing: the
+  // same query, the same rows. Left in, it is worse than useless, because one
+  // buffer is shared by two passes of the loop below and the second pass reads
+  // the head the first one has already taken.
+  const anchors = Array.from(new Set(args.anchors))
+  const { pager, budget } = args
 
   const buffers = new Map<string, DrivenItem[]>()
   const nextKey = new Map<string, Record<string, unknown> | undefined>()
@@ -161,7 +169,7 @@ export const anchorMerge = (args: {
       // but `byTag` is a projection, and it settles a row at a time.
       if (!emitted.has(best.objectId)) {
         emitted.add(best.objectId)
-        out.push({ objectId: best.objectId, positions: { ...positions } })
+        out.push({ objectId: best.objectId, sortKey: best.sortKey, positions: { ...positions } })
       }
     }
 
