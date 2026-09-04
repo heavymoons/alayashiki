@@ -818,6 +818,18 @@ const schema = a
     /** A short-lived link to exactly the bytes a revision names. */
     DownloadLink: a.customType({
       url: a.string().required(),
+      /**
+       * Which revision answered, resolved rather than echoed: a caller that
+       * asked for none still gets the one it got, and `describeFile` needs it.
+       */
+      revisionId: a.string().required(),
+      /**
+       * The bytes behind the link, named. A reader that has looked at a file
+       * and wants to write down what it is has to be able to say which stretch
+       * of bytes it looked at, and only this says so — a key is reused across
+       * versions and a revision id is not the bytes.
+       */
+      artifactId: a.string().required(),
       /** How long the link lives, which is never longer than the bytes do. */
       expiresInSeconds: a.integer().required(),
       /** When the bytes themselves go, or absent if they do not. Not the link's own life. */
@@ -1660,6 +1672,38 @@ const schema = a
         agent: a.string(),
       })
       .returns(a.ref('FileDrop'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Write back what a file turned out to be, against the bytes it is about.
+     *
+     * The one path that gives a file a body. Every upload path writes an empty
+     * one, so a file is opaque to the feed and to anything else that reads
+     * without opening; this is where that stops being true, and it is why the
+     * text is worth writing at all — the bytes may expire, and what was written
+     * about them does not.
+     *
+     * Two compare-and-swaps in one transaction, and both are load-bearing.
+     * `expectedRevisionId` says the object has not moved on; `artifactId` is
+     * checked against `FileFacet.currentArtifactId` and says the bytes have not
+     * been replaced. A caller that retries a conflict by re-reading the
+     * revision id would satisfy the first while still describing the bytes it
+     * looked at — and a replacement in between would publish that description
+     * as the snippet of bytes nobody has seen.
+     */
+    describeFile: a
+      .mutation()
+      .arguments({
+        objectId: a.string().required(),
+        /** The bytes being described — what the revision you read names. */
+        artifactId: a.string().required(),
+        expectedRevisionId: a.string().required(),
+        content: a.string().required(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('WriteResult'))
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),
 

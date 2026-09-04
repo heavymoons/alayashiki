@@ -58,7 +58,7 @@ const completeUpload = `mutation Complete($artifactId: String!, $objectId: Strin
 
 const getDownloadUrl = `query Download($objectId: String!, $revisionId: String, $actorId: String) {
   getDownloadUrl(objectId: $objectId, revisionId: $revisionId, actorId: $actorId) {
-    url expiresInSeconds expiresAt size checksumSha256 declaredMimeType
+    url revisionId artifactId expiresInSeconds expiresAt size checksumSha256 declaredMimeType
   }
 }`
 
@@ -69,6 +69,14 @@ const putFile = `mutation Put($name: String!, $contentBase64: String!, $tags: [S
     declaredMimeType: $declaredMimeType, retention: $retention, actorId: $actorId,
     agent: $agent) {
     objectId revisionId updatedAt bucket
+  }
+}`
+
+const describeFile = `mutation Describe($objectId: String!, $artifactId: String!,
+  $expectedRevisionId: String!, $content: String!, $actorId: String, $agent: String) {
+  describeFile(objectId: $objectId, artifactId: $artifactId,
+    expectedRevisionId: $expectedRevisionId, content: $content, actorId: $actorId, agent: $agent) {
+    objectId revisionId updatedAt
   }
 }`
 
@@ -245,6 +253,8 @@ const deleteObject = `mutation Delete($objectId: String!, $expectedRevisionId: S
 
 type DownloadLink = {
   url: string
+  revisionId: string
+  artifactId: string
   expiresInSeconds: number
   expiresAt?: string | null
   size: number
@@ -259,9 +269,16 @@ type DownloadLink = {
  * agent that asked for one and got a link instead has not lost the answer to
  * "what is this" — only the answer to "what does it look like".
  */
-const fileMetadata = (objectId: string, revisionId: string | undefined, link: DownloadLink) => ({
+const fileMetadata = (objectId: string, link: DownloadLink) => ({
   objectId,
-  revisionId: revisionId ?? null,
+  // Whichever revision answered, not whichever one was asked for. An agent that
+  // named none and then wants to write down what it saw would otherwise have
+  // nothing to pass as `expectedRevisionId` but a fresh read, which is a read
+  // of something that may by then be different bytes.
+  revisionId: link.revisionId,
+  // What `describe_file` is about. Without it the loop does not close: an agent
+  // can be shown a picture and have no way to say which picture it saw.
+  artifactId: link.artifactId,
   size: link.size,
   checksumSha256: link.checksumSha256 ?? null,
   // Recorded as claimed, and not what decided whether this was shown: the
@@ -759,7 +776,9 @@ export const tools: Tool[] = [
       'silently, so a link in the answer means the bytes exist and are not something to show. ' +
       'The declared MIME type decides nothing here; the format is read from the bytes. Use ' +
       'get_download_url when you want the link itself — to hand on, or to fetch with your own ' +
-      'tools. A revision whose bytes were ephemeral and have expired is refused by both.',
+      'tools. A revision whose bytes were ephemeral and have expired is refused by both. ' +
+      'The metadata names the revision that answered and the bytes it showed you, which is what ' +
+      'describe_file takes to write down what this turned out to be.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -785,7 +804,7 @@ export const tools: Tool[] = [
         getDownloadUrl,
         { objectId, revisionId, actorId: ctx.actorId },
       )
-      const metadata = fileMetadata(objectId, revisionId, link)
+      const metadata = fileMetadata(objectId, link)
       const asLink = (reason: string, message: string) => ({
         metadata,
         url: link.url,
@@ -815,6 +834,37 @@ export const tools: Tool[] = [
         metadata: { ...metadata, width: verdict.width, height: verdict.height },
       }
     },
+  },
+  {
+    name: 'describe_file',
+    description:
+      'Write back what a file turned out to be, once you have looked at it. Until somebody does, ' +
+      'a file is a name and nothing else: uploads leave its body empty, so the change feed shows ' +
+      'nothing about it and nobody can tell what it is without fetching the bytes again. What you ' +
+      'write here becomes its snippet, and it outlives the bytes — an ephemeral file stops being ' +
+      'readable after a week, and the description of it stays. Say what the file is and what is ' +
+      'in it, the way you would to somebody who will never open it. ' +
+      'Pass the artifactId you were shown alongside expectedRevisionId, because a description ' +
+      'belongs to one particular stretch of bytes: replacing a file writes a new version, and a ' +
+      'description that did not name which version it was about would sooner or later be read as ' +
+      'a description of bytes nobody has seen. Both are checked at once, so if either the file or ' +
+      'its bytes moved while you were looking, this fails as a conflict — look again and describe ' +
+      `what it names now, rather than re-sending what you wrote. ${STORAGE_RULES}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        objectId: { type: 'string' },
+        artifactId: {
+          type: 'string',
+          description: 'The bytes you looked at, from view_file or get_download_url.',
+        },
+        expectedRevisionId: { type: 'string', description: 'The revision you read.' },
+        content: { type: 'string', description: 'What the file is. Prose, not a label.' },
+      },
+      required: ['objectId', 'artifactId', 'expectedRevisionId', 'content'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(describeFile, { ...args, ...ctx }),
   },
   {
     name: 'find_context',

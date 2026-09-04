@@ -1,0 +1,106 @@
+/**
+ * A pass-through in front of DynamoDB Local, so a test can act between two of a
+ * handler's reads.
+ *
+ * The same trick `s3.ts` plays on the bucket, and for the same reason: what is
+ * worth testing about a read pair is whether anything can change between them,
+ * and that cannot be observed from outside. Asserting afterwards passes just as
+ * happily against code that read the two separately, because afterwards the
+ * rows agree either way.
+ *
+ * It forwards every request untouched. DynamoDB Local does not verify
+ * signatures, so a request signed for one host arrives here and goes on to the
+ * real endpoint unchanged — which is what keeps this a proxy rather than a
+ * second implementation with opinions of its own.
+ */
+import { createServer } from 'node:http'
+import type { IncomingMessage, Server, ServerResponse } from 'node:http'
+
+export type DdbEvent = {
+  /** The operation, as `X-Amz-Target` names it: GetItem, Query, TransactGetItems, … */
+  operation: string
+  /** The table, where the request names one at the top level. Absent on transactions. */
+  table?: string
+}
+
+export type DdbProxy = {
+  endpoint: string
+  /**
+   * Runs before the request is forwarded. Throwing from it fails that request.
+   *
+   * A hook that issues its own calls has to clear itself first, or it re-enters
+   * on the very requests it makes.
+   */
+  onRequest: ((event: DdbEvent) => Promise<void> | void) | undefined
+  close: () => Promise<void>
+}
+
+const readBody = async (request: IncomingMessage): Promise<Buffer> => {
+  const chunks: Buffer[] = []
+  for await (const chunk of request) chunks.push(chunk as Buffer)
+  return Buffer.concat(chunks)
+}
+
+export const startDdbProxy = async (upstream: string): Promise<DdbProxy> => {
+  const hooks: { onRequest: DdbProxy['onRequest'] } = { onRequest: undefined }
+
+  const handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
+    const body = await readBody(request)
+    const target = String(request.headers['x-amz-target'] ?? '')
+    let table: string | undefined
+    try {
+      table = (JSON.parse(body.toString('utf8')) as { TableName?: string }).TableName
+    } catch {
+      // A body that is not JSON is not something to hook on; forward it anyway.
+    }
+
+    await hooks.onRequest?.({ operation: target.split('.').pop() ?? '', table })
+
+    const upstreamResponse = await fetch(upstream, {
+      method: 'POST',
+      // Host and length belong to this hop, not the next one.
+      headers: Object.fromEntries(
+        Object.entries(request.headers)
+          .filter(([name]) => !['host', 'connection', 'content-length'].includes(name))
+          .map(([name, value]) => [name, Array.isArray(value) ? value.join(',') : String(value)]),
+      ),
+      // A view rather than the Buffer itself: `fetch` types accept the former.
+      body: new Uint8Array(body),
+    })
+
+    const answer = Buffer.from(await upstreamResponse.arrayBuffer())
+    response.writeHead(upstreamResponse.status, {
+      'content-type': upstreamResponse.headers.get('content-type') ?? 'application/x-amz-json-1.0',
+    })
+    response.end(answer)
+  }
+
+  const server: Server = createServer((request, response) => {
+    handle(request, response).catch((error: unknown) => {
+      // Shaped as DynamoDB shapes an error, so the SDK reports the message
+      // rather than a parse failure on top of it.
+      response.writeHead(500, { 'content-type': 'application/x-amz-json-1.0' })
+      response.end(
+        JSON.stringify({
+          __type: 'com.amazon.coral.service#InternalServerError',
+          message: error instanceof Error ? error.message : String(error),
+        }),
+      )
+    })
+  })
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('the proxy did not bind')
+
+  return {
+    endpoint: `http://127.0.0.1:${address.port}`,
+    get onRequest() {
+      return hooks.onRequest
+    },
+    set onRequest(handler: DdbProxy['onRequest']) {
+      hooks.onRequest = handler
+    },
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  }
+}
