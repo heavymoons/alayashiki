@@ -8,6 +8,17 @@
  *
  * The two agents want the same two events under different names and in
  * different files, so this writes both and says which it wrote.
+ *
+ * What it writes is a *copy*, which is the thing to know about upgrading. A
+ * `git pull` moves the file in this repository and does not touch either
+ * installed copy, so an upgrade that changes what the hook asks the server for
+ * leaves the old copy asking the old way — and nothing tells anybody. Two
+ * things are done about that, because neither alone is enough: the hook names
+ * every argument rather than relying on a server default, so an old copy keeps
+ * working rather than quietly changing meaning; and this prints the version it
+ * installed beside the one it replaced, so the question "am I running the copy
+ * I think I am" has a one-command answer. The upgrade instructions in SETUP say
+ * to run it.
  */
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -17,6 +28,29 @@ import { fileURLToPath } from 'node:url'
 const source = join(dirname(fileURLToPath(import.meta.url)), 'alayashiki-hook.mjs')
 const installed = []
 
+/**
+ * The version stamped in a copy of the hook, read from its text.
+ *
+ * Read rather than imported: the hook is a script, and importing it would run
+ * it — against whatever workspaces this machine is connected to, from inside
+ * the installer.
+ */
+const versionOf = (path) => {
+  try {
+    return /HOOK_VERSION = '([^']+)'/.exec(readFileSync(path, 'utf8'))?.[1] ?? 'unknown'
+  } catch {
+    return 'none'
+  }
+}
+
+const shipped = versionOf(source)
+
+/** What was there before, so an upgrade that did not take is visible. */
+const replacing = (script) => {
+  const before = versionOf(script)
+  return before === shipped ? `version ${shipped}` : `version ${shipped}, replacing ${before}`
+}
+
 /** Claude Code: hooks live in the same settings file as everything else. */
 const claude = () => {
   const home = join(homedir(), '.claude')
@@ -24,6 +58,7 @@ const claude = () => {
   const script = join(home, 'alayashiki-hook.mjs')
   const settingsPath = join(home, 'settings.json')
 
+  const was = replacing(script)
   copyFileSync(source, script)
 
   let settings = {}
@@ -46,7 +81,7 @@ const claude = () => {
   }
 
   writeFileSync(settingsPath, `${JSON.stringify(settings, null, 2)}\n`)
-  installed.push(`Claude Code: ${settingsPath}`)
+  installed.push(`Claude Code: ${settingsPath} — ${was}`)
 }
 
 /**
@@ -64,6 +99,7 @@ const codex = () => {
   const hooksPath = join(home, 'hooks.json')
 
   mkdirSync(hooksDir, { recursive: true })
+  const was = replacing(script)
   copyFileSync(source, script)
 
   let config = {}
@@ -92,7 +128,7 @@ const codex = () => {
   ]
 
   writeFileSync(hooksPath, `${JSON.stringify(config, null, 2)}\n`)
-  installed.push(`Codex: ${hooksPath} — run /hooks in Codex to trust it`)
+  installed.push(`Codex: ${hooksPath} — ${was}; run /hooks in Codex to trust it`)
 }
 
 claude()

@@ -228,7 +228,13 @@ git remote add upstream https://github.com/heavymoons/alayashiki.git   # once
 git fetch upstream
 git merge upstream/main        # or a tag
 git push                       # Amplify builds it
+pnpm hook:install              # the hook is a copy; this is what updates it
 ```
+
+**The last line is not optional.** `pnpm hook:install` copies the hook into `~/.claude` and
+`~/.codex/hooks`, and a `git pull` does not reach either copy. It prints the version it installed
+beside the one it replaced, so an upgrade that did not take is visible rather than silent. Running
+it again is safe: it replaces its own entries rather than adding a second set.
 
 Upgrading is `git pull upstream <tag>` followed by a push, and it is always a fast-forward:
 no owner-specific value is ever tracked in the repository, so there is nothing of yours for an

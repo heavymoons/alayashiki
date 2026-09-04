@@ -218,7 +218,13 @@ git remote add upstream https://github.com/heavymoons/alayashiki.git   # 最初�
 git fetch upstream
 git merge upstream/main        # あるいはタグ
 git push                       # Amplify がビルドします
+pnpm hook:install              # hook はコピーなので、更新するのはこの行です
 ```
+
+**最後の行は省略できません。** `pnpm hook:install` は hook を `~/.claude` と `~/.codex/hooks` へ
+**コピー**するため、`git pull` はどちらのコピーにも届きません。インストールしたバージョンと
+置き換えた側のバージョンを並べて表示するので、反映されなかったアップグレードが黙って残ることは
+ありません。再実行は安全です——自分の登録を置き換えるだけで、二重には増えません。
 
 アップグレードは `git pull upstream <tag>` と push で、常に fast-forward です。owner 固有の値は
 リポジトリで一切 track しないため、upstream の変更と衝突する自分の変更が存在しません。設定は

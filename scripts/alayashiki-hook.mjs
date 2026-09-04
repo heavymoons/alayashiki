@@ -14,11 +14,28 @@
  *
  * Failure is silent. Not reaching alayashiki should cost you its knowledge and
  * nothing else — never the turn, never the session.
+ *
+ * `pnpm hook:install` copies this file to `~/.claude` and `~/.codex/hooks`, so
+ * the copy that actually runs is not the one in this repository and an upgrade
+ * does not reach it. That is why every call below names what it wants rather
+ * than taking a server default: a default is a thing the server may redefine,
+ * and it would be redefining it under a copy of this file written months ago.
+ * `HOOK_VERSION` is what makes "which copy is running" answerable — the
+ * installer prints it, and the upgrade instructions say to run the installer.
  */
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+
+/**
+ * Bumped whenever this file starts depending on something the server does, or
+ * stops. It is not a compatibility check — an installed copy has no way to ask
+ * the server what it expects — it is a name for the copy, so that somebody
+ * looking at a session that reads wrongly can tell in one command whether they
+ * are running the copy they think they are.
+ */
+export const HOOK_VERSION = '2'
 
 /** Long enough for a cold Lambda, short enough to give up rather than hang. */
 const TIMEOUT_MS = 5000
@@ -292,12 +309,17 @@ const start = async (workspace) => {
   const out = []
 
   if (anchor) {
-    // Notes only, said rather than left to the default, which is notes and
-    // tasks together. What this prints is headed "already knows about" and ends
-    // by telling the reader to open these before planning — which is advice
-    // about findings, not about a task somebody may be holding. How the start
-    // of a session should show what is owed is #24's change 2, and until it
-    // lands this asks for what it knows how to print.
+    // Notes only, named rather than left to the default. What this prints is
+    // headed "already knows about" and ends by telling the reader to open these
+    // before planning — which is advice about findings, not about a task
+    // somebody else may be holding. How the start of a session should show what
+    // is owed is #24's change 2, and until it lands this asks for what it knows
+    // how to print.
+    //
+    // Naming it also keeps this copy honest about a server that has moved on.
+    // The default is notes and tasks together, and a copy installed before that
+    // was true would render tasks as findings and push notes out of the ten
+    // below — which is the whole reason nothing here relies on a default.
     const found = await call(workspace, 'find_context', {
       anchors: [anchor],
       kinds: ['note'],

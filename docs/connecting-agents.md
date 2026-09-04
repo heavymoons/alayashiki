@@ -89,6 +89,11 @@ pnpm hook:install     # installs into whichever of the two are on this machine
 Codex needs the hooks trusted before they run: `/hooks` inside Codex, again
 after any change to them.
 
+**Run it again after every upgrade.** What it installs is a copy, so a `git
+pull` moves the file here and not the one that runs. It prints the version it
+installed beside the one it replaced, which is how you tell whether an upgrade
+reached it.
+
 `SessionStart` brings back what each connected workspace already holds about
 the repository you are in. `UserPromptSubmit` reports what has been written
 since this session last looked, which is what matters when the same question is
