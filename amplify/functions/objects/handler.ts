@@ -34,6 +34,8 @@ import { storesInline, utf8ByteLength } from '../../shared/content'
 import { artifactKey, asRetention, epochSeconds, retentionExpiry } from '../../shared/retention'
 import { blobLive, blobReservation, reserveBlob } from '../shared/blobs'
 import { bumpTagPairs, updateTagStats } from '../shared/tagstats'
+import { artifactSnapshotOf, recoverSnapshot } from '../shared/snapshots'
+import type { ArtifactSnapshot } from '../shared/snapshots'
 import { isConflict } from '../shared/conflict'
 import { ensureWorkspaceRef } from '../shared/workspace'
 import { newId, snippetOf } from '../../shared/ids'
@@ -273,48 +275,31 @@ const tagActions = (
 }
 
 /**
- * Which bytes a revision is about — where they are, and until when.
+ * The snapshot the *current* revision of a file ought to carry.
  *
- * Carried on the revision rather than looked up, because `currentArtifactId`
- * says what the file is *now* and a revision has to keep saying what it was.
- * The artifact row expires on a TTL of its own, so a lookup would also stop
- * answering while the revision still means something.
- */
-type ArtifactSnapshot = {
-  artifactId: string
-  artifactVersionId?: string
-  artifactChecksumSha256?: string
-  artifactSize?: number
-  artifactDeclaredMimeType?: string
-  artifactS3Key?: string
-  artifactExpiresAt?: string
-}
-
-/**
- * The snapshot a revision carries, if it carries one.
+ * Its own, when it has one. When it has not — every file renamed or moved
+ * before those two learned to carry it — the one for the bytes the facet still
+ * names. Scoped to the current revision on purpose: the facet says what a file
+ * is now and says nothing about what an earlier revision named, so an older
+ * revision missing its snapshot stays missing rather than being handed the
+ * current bytes under a past date.
  *
- * A revision with no `artifactId` names no bytes — a file before its first
- * upload, or a tombstone — and that is not the same as a snapshot with empty
- * fields. Callers have to be able to tell the two apart, so this answers with
- * nothing rather than with a hollow one.
+ * Whatever comes back is written onto the revision the caller is about to
+ * produce, so a file needs recovering at most once.
  */
-const artifactSnapshotOf = (
+const currentSnapshot = async (
+  objectId: string,
+  kind: ObjectKind,
   revision: Record<string, unknown> | undefined,
-): ArtifactSnapshot | undefined => {
-  if (!revision?.artifactId) return undefined
-  return {
-    artifactId: String(revision.artifactId),
-    artifactVersionId: revision.artifactVersionId ? String(revision.artifactVersionId) : undefined,
-    artifactChecksumSha256: revision.artifactChecksumSha256
-      ? String(revision.artifactChecksumSha256)
-      : undefined,
-    artifactSize: revision.artifactSize === undefined ? undefined : Number(revision.artifactSize),
-    artifactDeclaredMimeType: revision.artifactDeclaredMimeType
-      ? String(revision.artifactDeclaredMimeType)
-      : undefined,
-    artifactS3Key: revision.artifactS3Key ? String(revision.artifactS3Key) : undefined,
-    artifactExpiresAt: revision.artifactExpiresAt ? String(revision.artifactExpiresAt) : undefined,
-  }
+): Promise<ArtifactSnapshot | undefined> => {
+  const carried = artifactSnapshotOf(revision)
+  // A directory names no bytes, and reading its facet to be told so is a round
+  // trip on every rename in the tree.
+  if (carried || kind !== 'file') return carried
+
+  const facet = await loadFacet(objectId)
+  if (!facet.currentArtifactId) return undefined
+  return recoverSnapshot(client, table('REVISION_TABLE'), objectId, String(facet.currentArtifactId))
 }
 
 const revisionItem = (args: {
@@ -1846,7 +1831,13 @@ const describeFile = async (event: ResolverEvent<DescribeFileArgs>) => {
    */
   const seen = await loadRevision(objectId, expectedRevisionId)
   if (!seen) throw new Error('conflict: no such revision of this file; read it again')
-  const snapshot = artifactSnapshotOf(seen)
+  // Recovered only when the caller holds the current revision, which is the
+  // only one the facet can speak for. A stale one that turns out to need
+  // recovering is refused by the compare-and-swap anyway.
+  const snapshot =
+    expectedRevisionId === current.currentRevisionId
+      ? await currentSnapshot(objectId, current.kind, seen)
+      : artifactSnapshotOf(seen)
   if (!snapshot) {
     throw new Error(
       'the revision you read names no bytes; read the file again and describe what it names',
@@ -3204,6 +3195,7 @@ const renameNode = async (event: ResolverEvent<RenameNodeArgs>) => {
 
   const current = await loadObject(objectId)
   const previous = await loadRevision(objectId, current.currentRevisionId)
+  const snapshot = await currentSnapshot(objectId, current.kind, previous)
   const now = new Date().toISOString()
   const normalizedName = normalizeName(title)
   const before = await loadTags(objectId)
@@ -3254,8 +3246,13 @@ const renameNode = async (event: ResolverEvent<RenameNodeArgs>) => {
        * left a file nobody could download and nobody could describe until
        * something uploaded to it again. The bytes never moved; only the
        * revision pointing at them stopped being current.
+       *
+       * For a file renamed before that was true, there is nothing on the
+       * previous revision to carry, and `currentSnapshot` goes and finds it.
+       * Writing it here is what makes the repair stick: the next rename has
+       * something to copy and needs no recovery.
        */
-      artifact: artifactSnapshotOf(previous),
+      artifact: snapshot,
       actorId: member.memberId,
       agent: agentOf(event),
       beforeTags: before,
@@ -3292,6 +3289,7 @@ const moveNode = async (event: ResolverEvent<MoveNodeArgs>) => {
   await assertNotDescendant(objectId, newParentObjectId)
 
   const previous = await loadRevision(objectId, current.currentRevisionId)
+  const snapshot = await currentSnapshot(objectId, current.kind, previous)
   const now = new Date().toISOString()
   const normalizedName = String(facet.normalizedName ?? normalizeName(current.title))
   const before = await loadTags(objectId)
@@ -3325,11 +3323,12 @@ const moveNode = async (event: ResolverEvent<MoveNodeArgs>) => {
       expectedRevisionId,
       kind: current.kind,
       title: current.title,
-      // Both for the same reasons as the rename above: a body in the bucket is
-      // not in `content`, and a revision without a snapshot names no bytes.
-      // Moving a file is no more a reason to empty it than renaming one is.
+      // Both for the same reasons as the rename above, recovery included: a
+      // body in the bucket is not in `content`, and a revision without a
+      // snapshot names no bytes. Moving a file is no more a reason to empty it
+      // than renaming one is.
       content: await readBody(previous),
-      artifact: artifactSnapshotOf(previous),
+      artifact: snapshot,
       actorId: member.memberId,
       agent: agentOf(event),
       beforeTags: before,

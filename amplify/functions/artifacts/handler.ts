@@ -38,6 +38,8 @@ import {
   wsUpdatedSk,
 } from '../../shared/keys'
 import { blobLive, reserveBlob } from '../shared/blobs'
+import { artifactSnapshotOf, recoverSnapshot } from '../shared/snapshots'
+import type { ArtifactSnapshot } from '../shared/snapshots'
 import { isConflict } from '../shared/conflict'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
@@ -596,6 +598,24 @@ const initiateUpload = async (event: ResolverEvent<InitiateArgs>) => {
 type DownloadArgs = { objectId: string; revisionId?: string | null; actorId?: string | null }
 
 /**
+ * The bytes a file still names, when its current revision has stopped saying so.
+ *
+ * Only reached on the way to refusing, so a file whose revision carries its own
+ * snapshot — every file written since — pays nothing for this.
+ */
+const recoverFromFacet = async (objectId: string): Promise<ArtifactSnapshot | undefined> => {
+  const { Item: facet } = await db.send(
+    new GetCommand({
+      TableName: table('FILE_FACET_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, objectId },
+      ConsistentRead: true,
+    }),
+  )
+  if (!facet?.currentArtifactId) return undefined
+  return recoverSnapshot(db, table('REVISION_TABLE'), objectId, String(facet.currentArtifactId))
+}
+
+/**
  * A short-lived link to the bytes a revision names, while they still exist.
  *
  * Always the version that revision recorded, never "whatever is current": a
@@ -633,11 +653,25 @@ const getDownloadUrl = async (event: ResolverEvent<DownloadArgs>) => {
       ConsistentRead: true,
     }),
   )
-  if (!revision?.artifactId) throw new Error('this revision has no uploaded body')
+  /*
+   * What this revision names — or, for the current one, what it should have
+   * named.
+   *
+   * `renameNode` and `moveNode` used to write a revision with no snapshot at
+   * all, so a file renamed before that was fixed reads as one whose bytes have
+   * vanished, while its facet still names them and the bucket still holds them.
+   * Recovery is confined to the current revision because the facet speaks only
+   * for what the file is now; an older revision that recorded nothing is left
+   * recording nothing rather than being handed today's bytes under its date.
+   */
+  const snapshot =
+    artifactSnapshotOf(revision) ??
+    (revisionId === String(object.currentRevisionId)
+      ? await recoverFromFacet(objectId)
+      : undefined)
+  if (!snapshot) throw new Error('this revision has no uploaded body')
 
-  const artifactExpiresAt = revision.artifactExpiresAt
-    ? String(revision.artifactExpiresAt)
-    : undefined
+  const artifactExpiresAt = snapshot.artifactExpiresAt
   const window = readWindow(artifactExpiresAt, new Date(), DOWNLOAD_TTL_SECONDS)
   if (!window.ok) throw new Error(window.reason)
 
@@ -648,10 +682,8 @@ const getDownloadUrl = async (event: ResolverEvent<DownloadArgs>) => {
       // What the revision recorded. There are two prefixes now, so the id no
       // longer says which one — and revisions written before there were two
       // carry no key, which is exactly the set that is all under `committed/`.
-      Key: revision.artifactS3Key
-        ? String(revision.artifactS3Key)
-        : `committed/${String(revision.artifactId)}`,
-      VersionId: String(revision.artifactVersionId),
+      Key: snapshot.artifactS3Key ?? `committed/${snapshot.artifactId}`,
+      VersionId: String(snapshot.artifactVersionId),
     }),
     // Capped by the deadline rather than merely checked against it. A
     // five-minute link issued a second before expiry would otherwise outlive
@@ -666,14 +698,12 @@ const getDownloadUrl = async (event: ResolverEvent<DownloadArgs>) => {
     // saw — `describeFile` is refused without both, and asking it to guess
     // would be asking it to describe whatever is current instead.
     revisionId,
-    artifactId: String(revision.artifactId),
+    artifactId: snapshot.artifactId,
     expiresInSeconds: window.expiresInSeconds,
     expiresAt: artifactExpiresAt,
-    size: Number(revision.artifactSize ?? 0),
-    checksumSha256: revision.artifactChecksumSha256 ? String(revision.artifactChecksumSha256) : undefined,
-    declaredMimeType: revision.artifactDeclaredMimeType
-      ? String(revision.artifactDeclaredMimeType)
-      : undefined,
+    size: snapshot.artifactSize ?? 0,
+    checksumSha256: snapshot.artifactChecksumSha256,
+    declaredMimeType: snapshot.artifactDeclaredMimeType,
   }
 }
 

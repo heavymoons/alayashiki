@@ -1,11 +1,26 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 
 import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
-import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb'
+import {
+  DynamoDBDocumentClient,
+  GetCommand,
+  PutCommand,
+  QueryCommand,
+  UpdateCommand,
+} from '@aws-sdk/lib-dynamodb'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { INLINE_CONTENT_LIMIT_BYTES, WORKSPACE_ID } from '../../shared/constants'
-import { tagSk, workspaceObjectId } from '../../shared/keys'
+import {
+  actorPk,
+  actorSk,
+  kindUpdatedSk,
+  normalizeName,
+  parentNameSk,
+  tagSk,
+  workspaceObjectId,
+  wsUpdatedSk,
+} from '../../shared/keys'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { startFakeS3 } from '../../testing/s3'
 import type { FakeS3 } from '../../testing/s3'
@@ -499,5 +514,208 @@ describe.skipIf(!available)('renaming and moving a file that has something to lo
     const link = await callArtifacts('getDownloadUrl', { objectId: file.objectId })
     expect(link.artifactId).toBe(file.artifactId)
     expect(link.revisionId).toBe(String(moved.revisionId))
+  })
+})
+
+/**
+ * Files that were renamed or moved before the revision carried what it named.
+ *
+ * Those writes copied no artifact fields, so the data already out there
+ * includes files whose facet names an artifact and whose current revision names
+ * nothing. Fixing the write path does not reach them: the fixed code would copy
+ * the same absence forward, and `get_download_url` and `describe_file` would go
+ * on refusing a file whose bytes are sitting in the bucket.
+ *
+ * The old shape is seeded directly, because the code that produced it is gone.
+ * What is seeded is only the part that code wrote — a revision with no artifact
+ * fields, the object pointed at it, the facet renamed — on top of a file made
+ * for real by `putFile`, so the earlier revision that does carry the snapshot
+ * is a genuine one.
+ */
+describe.skipIf(!available)('a file renamed before its revision carried what it named', () => {
+  /** A rename as the old code performed it: the artifact fields simply absent. */
+  const legacyRename = async (
+    file: { objectId: string; revisionId: string },
+    title: string,
+  ): Promise<string> => {
+    const revisionId = randomUUID()
+    const now = new Date().toISOString()
+    await db.send(
+      new PutCommand({
+        TableName: tableName('ObjectRevision', suffix),
+        Item: {
+          workspaceObjectId: workspaceObjectId(WORKSPACE_ID, file.objectId),
+          revisionId,
+          workspaceId: WORKSPACE_ID,
+          objectId: file.objectId,
+          parentRevisionId: file.revisionId,
+          content: '',
+          contentBytes: 0,
+          createdByActorId: member,
+          createdAt: now,
+          actorPk: actorPk(WORKSPACE_ID, member),
+          actorSk: actorSk(now, revisionId),
+          __typename: 'ObjectRevision',
+        },
+      }),
+    )
+    await db.send(
+      new UpdateCommand({
+        TableName: tableName('Object', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: file.objectId },
+        UpdateExpression:
+          'SET currentRevisionId = :rev, title = :title, normalizedTitle = :norm,' +
+          ' updatedAt = :now, wsUpdatedSk = :wsSk, kindUpdatedSk = :kindSk',
+        ExpressionAttributeValues: {
+          ':rev': revisionId,
+          ':title': title,
+          ':norm': normalizeName(title),
+          ':now': now,
+          ':wsSk': wsUpdatedSk(now, file.objectId),
+          ':kindSk': kindUpdatedSk(now, file.objectId),
+        },
+      }),
+    )
+    await db.send(
+      new UpdateCommand({
+        TableName: tableName('FileFacet', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: file.objectId },
+        UpdateExpression: 'SET normalizedName = :name, parentNameSk = :sk',
+        ExpressionAttributeValues: {
+          ':name': normalizeName(title),
+          ':sk': parentNameSk(normalizeName(title), file.objectId),
+        },
+      }),
+    )
+    return revisionId
+  }
+
+  /** A file in exactly the state the old rename left behind. */
+  const legacyFile = async (name: string) => {
+    const file = await drop(name, { retention: 'permanent' })
+    const revisionId = await legacyRename(file, `renamed-${name}`)
+    // The state this whole block is about: the facet still names the bytes, and
+    // the revision everything reads has forgotten them.
+    expect((await facetRow(file.objectId))?.currentArtifactId).toBe(file.artifactId)
+    expect((await revisionRow(file.objectId, revisionId))?.artifactId).toBeUndefined()
+    return { ...file, revisionId }
+  }
+
+  it('hands out a link again, without waiting for anything to be written', async () => {
+    const file = await legacyFile('legacy-link.png')
+
+    // The read path recovers on its own, so a file nobody ever renames or
+    // describes again is readable the moment this ships — which a migration
+    // would have made conditional on the migration having run.
+    const link = await callArtifacts('getDownloadUrl', { objectId: file.objectId })
+    expect(link.artifactId).toBe(file.artifactId)
+    expect(link.revisionId).toBe(file.revisionId)
+  })
+
+  it('lets it be described again, and writes back what it recovered', async () => {
+    const file = await legacyFile('legacy-describe.png')
+
+    const written = await call('describeFile', {
+      objectId: file.objectId,
+      artifactId: file.artifactId,
+      expectedRevisionId: file.revisionId,
+      content: 'Recovered, and described.',
+    })
+
+    const revision = await revisionRow(file.objectId, String(written.revisionId))
+    expect(revision?.artifactId).toBe(file.artifactId)
+    expect(revision?.artifactS3Key).toBeTruthy()
+  })
+
+  it('puts the snapshot back when it is renamed, and needs no recovery after that', async () => {
+    const file = await legacyFile('legacy-rename.png')
+
+    const first = await call('renameNode', {
+      objectId: file.objectId,
+      expectedRevisionId: file.revisionId,
+      title: 'repaired.png',
+    })
+    expect((await revisionRow(file.objectId, String(first.revisionId)))?.artifactId).toBe(
+      file.artifactId,
+    )
+
+    // Take the facet's answer away. Whatever the second rename carries now, it
+    // cannot have come from a recovery — which is what "self-healing" has to
+    // mean if it means anything: the repair is on the revision, not repeated.
+    await db.send(
+      new UpdateCommand({
+        TableName: tableName('FileFacet', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: file.objectId },
+        UpdateExpression: 'REMOVE currentArtifactId',
+      }),
+    )
+
+    const second = await call('renameNode', {
+      objectId: file.objectId,
+      expectedRevisionId: String(first.revisionId),
+      title: 'repaired-again.png',
+    })
+    expect((await revisionRow(file.objectId, String(second.revisionId)))?.artifactId).toBe(
+      file.artifactId,
+    )
+  })
+
+  it('puts the snapshot back when it is moved', async () => {
+    const elsewhere = await call('createNode', {
+      kind: 'directory',
+      parentObjectId: 'root',
+      title: 'legacy-destination',
+    })
+    const file = await legacyFile('legacy-move.png')
+
+    const moved = await call('moveNode', {
+      objectId: file.objectId,
+      expectedRevisionId: file.revisionId,
+      newParentObjectId: elsewhere.objectId,
+    })
+
+    expect((await revisionRow(file.objectId, String(moved.revisionId)))?.artifactId).toBe(
+      file.artifactId,
+    )
+  })
+
+  it('refuses rather than offering bytes no revision ever recorded', async () => {
+    const file = await legacyFile('legacy-mismatch.png')
+    await db.send(
+      new UpdateCommand({
+        TableName: tableName('FileFacet', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: file.objectId },
+        UpdateExpression: 'SET currentArtifactId = :a',
+        ExpressionAttributeValues: { ':a': 'an-artifact-nothing-recorded' },
+      }),
+    )
+
+    // Recovery matches the artifact id or gives up. Taking the newest snapshot
+    // lying about would answer with some other bytes under this file's name,
+    // which is worse than the refusal it replaced.
+    await expect(callArtifacts('getDownloadUrl', { objectId: file.objectId })).rejects.toThrow(
+      /no uploaded body/,
+    )
+  })
+
+  it('leaves an older revision recording what it recorded, which is nothing', async () => {
+    const file = await legacyFile('legacy-history.png')
+    const repaired = await call('renameNode', {
+      objectId: file.objectId,
+      expectedRevisionId: file.revisionId,
+      title: 'history-repaired.png',
+    })
+
+    // The facet says what the file is now and nothing about what it was. Asked
+    // for the revision that recorded no bytes, the honest answer is still that
+    // it recorded no bytes — handing over today's under its date would make the
+    // history say something that never happened.
+    await expect(
+      callArtifacts('getDownloadUrl', { objectId: file.objectId, revisionId: file.revisionId }),
+    ).rejects.toThrow(/no uploaded body/)
+
+    // While the current one, repaired, resolves.
+    const link = await callArtifacts('getDownloadUrl', { objectId: file.objectId })
+    expect(link.revisionId).toBe(String(repaired.revisionId))
   })
 })
