@@ -82,12 +82,56 @@ export const RESERVATION_MS = 60 * 60 * 1000
 export const personalGuideObjectId = (memberId: string): string => `guide-${memberId}`
 
 /**
- * How much of a guide is carried into every session.
+ * How much of a guide `orient` will hand back when it is asked directly.
  *
- * The orientation payload is paid at every connection, so this is a rule rather
- * than a preference — it is the failure mode CLAUDE.md files reach on their own.
+ * The instructions no longer carry a guide's body at all — they carry its title
+ * and its id, because two guides at four thousand characters each is eight
+ * thousand of a sixteen thousand byte payload, spent on text the session may
+ * never need. An agent that wants one calls `get_object`.
  */
 export const GUIDE_CHARACTER_CAP = 4000
+
+/**
+ * What a workspace's own description may come to, in UTF-8 bytes.
+ *
+ * The label and every project in the scope, added together. It is a limit on
+ * the *input* rather than on what is rendered, because the rendered form cannot
+ * be shortened without breaking what it is for: a session decides whether a
+ * project belongs to this workspace by reading the list, and "and 44 more"
+ * makes that undecidable for the projects it hides.
+ *
+ * Two thousand bytes is roughly fifty project names in Japanese, which is
+ * `MAX_PROJECT_SCOPE`, and far more in English.
+ */
+export const MAX_WORKSPACE_DESCRIPTION_BYTES = 2048
+
+/**
+ * What the whole of `initialize.instructions` may come to, in UTF-8 bytes.
+ *
+ * Clients truncate, and the one this was measured against cut at about ten
+ * thousand characters with two workspaces connected. A payload bounded here is
+ * a payload whose *own* order decides what a session keeps, rather than
+ * whichever client is on the other end.
+ */
+export const MAX_INSTRUCTIONS_BYTES = 16_384
+
+/**
+ * The three parts of that payload with a floor under them, and one line's cap.
+ *
+ * `identity` and `rules` are never cut: which workspace this is, and what is
+ * unsafe to store in it. They fit because the description above is bounded and
+ * the rules are fixed text — 2,560 + 5,120 + 4,096 is 11,776, comfortably
+ * inside the ceiling, so `context` gets what is left and gives it back first.
+ *
+ * A continuation line is exempt from the row cap and has its own. It carries a
+ * sealed cursor, which is four hundred bytes or so and is worth nothing cut in
+ * half — and it is the only way back to the rows that were not printed.
+ */
+export const MAX_IDENTITY_BYTES = 2560
+export const MAX_RULES_BYTES = 4096
+export const MAX_OWED_BYTES = 5120
+export const MAX_OWED_LINE_BYTES = 200
+export const MAX_OWED_CONTINUATION_BYTES = 600
 
 /** `Bootstrap` is a deployment singleton, older than any workspace. */
 export const BOOTSTRAP_PK = 'bootstrap'
@@ -270,39 +314,47 @@ export const CONTEXT_KINDS = ['note', 'task'] as const
 export type ContextKind = (typeof CONTEXT_KINDS)[number]
 
 /**
- * The hook version the mixed default is still being held back for.
+ * The hook version below which a copy names no `kinds`, and must not be handed
+ * tasks.
  *
  * `find_context` is meant to answer about notes and tasks together when a
- * caller names neither — asking an agent to opt in to tasks is asking it to
- * know they exist, which is why they went unused. That is where this ends up.
- * It cannot start there, because of how the session hook is distributed:
- * `pnpm hook:install` writes a *copy* into `~/.claude` and `~/.codex/hooks`, a
- * `git pull` reaches neither, and the copies live on the machines of everybody
- * who works here rather than on the one that deploys. A hook written before
- * tasks were answerable omits `kinds`, would be handed tasks, and would print
- * them under a heading saying what this workspace already knows — pushing the
+ * caller names neither: asking an agent to opt in to tasks is asking it to know
+ * they exist, which is why they went unused. It cannot start there, because of
+ * how the session hook is distributed. `pnpm hook:install` writes a *copy* into
+ * `~/.claude` and `~/.codex/hooks`, a `git pull` reaches neither, and the
+ * copies live on the machines of everybody who works here rather than on the
+ * one that deploys. A copy written before tasks were answerable — anything
+ * below version 2 — names no `kinds`, would be handed tasks, and would print
+ * them under a heading saying what this workspace already knows, pushing the
  * findings it exists to surface out of the ten lines it has.
  *
- * Nothing on the server can tell that hook from an agent that simply did not
+ * Nothing on the server can tell that copy from an agent that simply did not
  * name `kinds`: it sends no client identity, no `initialize`, nothing. So the
  * default is held back for everyone rather than for a caller nobody can pick
- * out. Callers that name `kinds` — the current hook, the search screen, any
- * agent following the tool description — are unaffected throughout.
+ * out. Callers that name `kinds` — every hook from version 2 on, the search
+ * screen, any agent following the tool description — are unaffected throughout.
  *
- * **When this ends.** When every machine that runs the hook has reinstalled it:
- * `pnpm hook:install` prints the version it wrote beside the one it replaced,
- * which is how that is established rather than assumed. Set this to `null` and
- * delete the branch it guards.
+ * **The value is a fact about the hook's own history, not about how far this
+ * repository has moved on.** Version 2 was the first copy to name its kinds, so
+ * this is 2 and stays 2 however many times the hook changes afterwards. An
+ * earlier version of this constant was keyed to the shipped `HOOK_VERSION`, on
+ * the reasoning that changing the hook forces everybody to reinstall. It does
+ * not: changing the hook here does nothing at all to a copy on somebody else's
+ * machine. It only makes that copy two versions old instead of one, and a v1
+ * copy still calls `find_context` without `kinds` either way. **A release that
+ * changes the hook is a reason the compatibility is still needed, not a reason
+ * it has expired.**
  *
- * **How you find out it is overdue.** A test fails once the shipped
- * `HOOK_VERSION` moves past this by more than one. Any further change to the
- * hook means everybody has to reinstall anyway, and that is the moment a
- * compatibility kept for the version before it has nobody left to protect.
+ * **How it ends.** A person confirms that every machine running the hook has
+ * reinstalled it — `pnpm hook:install` prints the version it wrote beside the
+ * one it replaced, which is how that is established rather than assumed — and
+ * then sets this to `null`. No test can make that call, because no test can see
+ * the other machines; the work is in the alayashiki inbox as `eee0cfa8`.
  */
-export const NOTES_ONLY_FOR_HOOK_VERSION: number | null = 1
+export const NOTES_ONLY_BELOW_HOOK_VERSION: number | null = 2
 
 /** Whether naming neither `kinds` nor `types` asks about tasks as well as notes. */
-export const CONTEXT_DEFAULT_INCLUDES_TASKS = NOTES_ONLY_FOR_HOOK_VERSION === null
+export const CONTEXT_DEFAULT_INCLUDES_TASKS = NOTES_ONLY_BELOW_HOOK_VERSION === null
 
 /**
  * How many anchors one `find_context` may merge.

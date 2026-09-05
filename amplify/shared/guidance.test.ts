@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
-import { agentsBlockText, instructionsText } from './guidance'
+import { withAgentsBlock } from '../../scripts/agents-block'
+import { agentsBlockText, instructionsText, renderInstructions } from './guidance'
 
 /**
  * The two deliveries say the same thing.
@@ -39,6 +40,14 @@ describe('guidance', () => {
     expect(onDisk).toBe(agentsBlockText(SEVERAL))
   })
 
+  it('keeps this repository\'s own AGENTS.md in step with the same source', () => {
+    // It is the copy the agents working here actually read, and it was kept by
+    // hand — so it was the copy that drifted. Regenerate with `pnpm
+    // docs:agents` rather than editing between the markers.
+    const onDisk = readFileSync(new URL('../../AGENTS.md', import.meta.url), 'utf8')
+    expect(onDisk).toBe(withAgentsBlock(onDisk, agentsBlockText()))
+  })
+
   it('names each connected workspace, since the placement rules speak of purpose', () => {
     const block = agentsBlockText(SEVERAL)
     for (const workspace of SEVERAL) {
@@ -51,11 +60,19 @@ describe('guidance', () => {
   })
 
   it('does not present a purpose as an access boundary', () => {
-    const personal = instructionsText({
-      label: 'you',
-      purpose: 'personal',
-      projectScope: [],
-      describedAt: '2026-08-30T00:00:00.000Z',
+    // Asked of the whole payload rather than of the rules alone: the sentence
+    // belongs beside the purpose it corrects, and the purpose is now in the
+    // identity block that leads the instructions.
+    const personal = renderInstructions({
+      identity: {
+        workspaceRef: 'ref-1',
+        label: 'you',
+        purpose: 'personal',
+        projectScope: [],
+        describedAt: '2026-08-30T00:00:00.000Z',
+      },
+      owed: [],
+      context: [],
     })
     // `personal` restricts nothing; saying it does would be a claim about
     // confidentiality that this system has no way to keep.
@@ -63,9 +80,35 @@ describe('guidance', () => {
     expect(personal).not.toContain('Nobody else reads')
   })
 
+  it('says which workspace this is before it says anything else', () => {
+    // R2b: an agent connected to two of these must be able to tell them apart,
+    // and a client that truncates instructions keeps a prefix. What is at the
+    // front is what survives.
+    const rendered = renderInstructions({
+      identity: {
+        workspaceRef: 'ref-1',
+        label: 'acme-b',
+        purpose: 'project',
+        projectScope: ['acme-b'],
+        describedAt: '2026-08-30T00:00:00.000Z',
+      },
+      owed: [{ heading: 'Addressed to you', lines: ['- [next] something — task-1'] }],
+      context: [{ heading: 'Tags in use', lines: ['- repo: repo:acme/b (1)'] }],
+    })
+
+    expect(rendered.indexOf('ref-1')).toBeLessThan(rendered.indexOf('## What is owed here'))
+    expect(rendered.indexOf('## What is owed here')).toBeLessThan(
+      rendered.indexOf('## What alayashiki is'),
+    )
+  })
+
   it('tells an agent both what to do and what it costs', () => {
+    // `get_updates` is no longer among them: when to call it is in its own tool
+    // description, which reaches an agent every time rather than once. What
+    // stays here is what no single tool can carry — see rules-moved.test.ts,
+    // which checks each dropped rule really is somewhere a caller will read it.
     const instructions = instructionsText()
-    for (const expected of ['find_context', 'record_finding', 'get_updates', 'never store credentials']) {
+    for (const expected of ['find_context', 'record_finding', 'never store credentials']) {
       expect(instructions.toLowerCase()).toContain(expected.toLowerCase())
     }
   })
@@ -96,7 +139,7 @@ describe('guidance', () => {
     // visibility invites an expectation this workspace cannot keep.
     for (const text of [instructionsText(), agentsBlockText()]) {
       expect(text).not.toContain('by whoever wrote it and by nobody else')
-      expect(text).toContain('every member can read the whole inbox')
+      expect(text).toContain('Every member reads the whole inbox')
     }
   })
 

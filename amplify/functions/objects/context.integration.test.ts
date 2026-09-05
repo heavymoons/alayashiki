@@ -97,6 +97,14 @@ type Seed = {
   deleted?: boolean
   /** Per tag, the time the index still holds for it. Absent means it agrees. */
   projectedAt?: Record<string, string>
+  /**
+   * A task written without the facet row every write path creates with it.
+   *
+   * The state a strongly consistent read can still land in — a broken row
+   * rather than a slow one — and the one the answer used to render as `inbox`,
+   * which is a claim about the task rather than an absence of one.
+   */
+  noFacet?: boolean
 }
 
 const objectItem = (seed: Seed) => ({
@@ -165,7 +173,7 @@ const writeAll = async (table: string, items: Record<string, unknown>[]) => {
 const seed = async (seeds: readonly Seed[]) => {
   await writeAll(tableName('Object', suffix), seeds.map(objectItem))
   await writeAll(tableName('ObjectTag', suffix), seeds.flatMap(tagItems))
-  const tasks = seeds.filter((s) => s.kind === 'task')
+  const tasks = seeds.filter((s) => s.kind === 'task' && !s.noFacet)
   if (tasks.length > 0) await writeAll(tableName('TaskFacet', suffix), tasks.map(facetItem))
 }
 
@@ -249,6 +257,14 @@ const tasks: Seed[] = [
   { objectId: 'tk-inbox', kind: 'task', title: 'inbox', updatedAt: at(55), status: 'inbox', tags: [TASKS, ...machine] },
   { objectId: 'tk-done', kind: 'task', title: 'done', updatedAt: at(54), status: 'done', tags: [TASKS, 'context:agent', ...machine] },
   { objectId: 'tk-finding', kind: 'note', title: 'a finding here', updatedAt: at(53), tags: [TASKS, 'type:research', 'status:current', ...machine] },
+]
+
+// --- Fixture: a task whose status row is not there ---------------------------
+
+const FACETLESS = 'repo:facetless'
+const facetless: Seed[] = [
+  { objectId: 'fl-note', kind: 'note', title: 'a finding beside it', updatedAt: at(71), tags: [FACETLESS, 'type:research', 'status:current', ...machine] },
+  { objectId: 'fl-task', kind: 'task', title: 'no status row', updatedAt: at(70), status: 'next', noFacet: true, tags: [FACETLESS, 'context:agent', ...machine] },
 ]
 
 // --- Fixture: nothing matches for ten pages ---------------------------------
@@ -373,7 +389,17 @@ beforeAll(async () => {
     }),
   )
 
-  await seed([...overlap, ...fifty, ...dup, ...tasks, ...deep, ...wide, ...skew, ...lag])
+  await seed([
+    ...overlap,
+    ...fifty,
+    ...dup,
+    ...tasks,
+    ...deep,
+    ...wide,
+    ...skew,
+    ...lag,
+    ...facetless,
+  ])
 }, 180_000)
 
 afterAll(async () => {
@@ -732,3 +758,60 @@ describe.skipIf(!available)('what find_context will read to answer', () => {
   })
 })
 
+
+/**
+ * The half of the lagging-projection contract that this path was missing.
+ *
+ * `find_context` refuses a tag row the index has not caught up with. It read
+ * the facet beside it eventually consistently and, when that read came back
+ * with nothing, called the task `inbox` — so a task waiting on somebody was
+ * offered as one to triage, and a read that landed on `done` dropped the row
+ * and moved the cursor past it, out of that continuation's reach for good.
+ */
+describe.skipIf(!available)('the status row a task answer depends on', () => {
+  it('is read strongly, on the wire', () => {
+    // The assertion has to be about the request. DynamoDB Local answers a
+    // consistent read and an eventually consistent one identically, so reading
+    // the rows back would pass just as happily against code that had stopped
+    // asking — which is the mistake this file's neighbour already documents for
+    // the object hydrate.
+    return (async () => {
+      const reads: (boolean | undefined)[] = []
+      proxy.onRequest = (event) => {
+        if (
+          event.operation === 'BatchGetItem' &&
+          event.tables?.includes(tableName('TaskFacet', suffix))
+        ) {
+          reads.push(event.consistentRead)
+        }
+      }
+      await find({ anchors: [TASKS], kinds: ['task'], limit: 50 })
+      proxy.onRequest = undefined
+
+      expect(reads.length).toBeGreaterThan(0)
+      expect(reads.every((consistent) => consistent === true)).toBe(true)
+    })()
+  })
+
+  it('refuses the whole answer when a task has none, rather than calling it inbox', async () => {
+    await expect(find({ anchors: [FACETLESS], kinds: ['task'], limit: 50 })).rejects.toThrow(
+      /fl-task has no status row/,
+    )
+  })
+
+  it('refuses a mixed answer too, rather than returning the findings without it', async () => {
+    // Half an answer is the same fault one step smaller: the caller cannot tell
+    // that a task was left out of it. Kinds named, because a caller that names
+    // none is still being answered about notes alone.
+    await expect(find({ anchors: [FACETLESS], kinds: ['note', 'task'], limit: 50 })).rejects.toThrow(
+      /has no status row/,
+    )
+  })
+
+  it('answers about the findings on that anchor when no task was asked for', async () => {
+    // The refusal is scoped to what it is actually about. A notes-only caller
+    // never reads a facet, so nothing here is its problem.
+    const found = await find({ anchors: [FACETLESS], kinds: ['note'], limit: 50 })
+    expect(found.items.map((item) => item.title)).toEqual(['a finding beside it'])
+  })
+})

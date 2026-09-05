@@ -2,8 +2,8 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
 import { DynamoDBDocumentClient, GetCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
 
 import { WORKSPACE_ID } from '../../shared/constants'
-import { instructionsText } from '../../shared/guidance'
-import type { WorkspaceIdentity } from '../../shared/guidance'
+import { renderInstructions } from '../../shared/guidance'
+import type { ContextSection, OwedSection, WorkspaceIdentity } from '../../shared/guidance'
 import {
   RATE_LIMIT_PER_MINUTE,
   rateWindowOf,
@@ -43,7 +43,7 @@ const MAX_BATCH = 20
  * `orient` returns the same identity, so a long one can notice without
  * reconnecting.
  */
-const identityFor = async (caller: Caller): Promise<WorkspaceIdentity | undefined> => {
+const identityFor = async (caller: ToolContext): Promise<WorkspaceIdentity | undefined> => {
   try {
     const { readWorkspaceIdentity } = await callAppSync<{ readWorkspaceIdentity: WorkspaceIdentity }>(
       identityQuery,
@@ -118,13 +118,17 @@ const authenticate = async (authorization: string | undefined): Promise<Caller |
   }
 }
 
+type OwedRow = { objectId: string; title: string; status: string; dueAt?: string | null }
+type OwedList = { items: OwedRow[]; hasMore: boolean; cursor?: string | null }
+
 type OrientationPayload = {
   orient: {
-    workspaceGuide?: { title: string; content: string; truncated: boolean } | null
-    personalGuide?: { title: string; content: string; truncated: boolean } | null
+    workspaceGuide?: { objectId: string; title: string } | null
+    personalGuide?: { objectId: string; title: string } | null
     identity?: WorkspaceIdentity | null
-    myTasks?: { items: { title: string; status: string; dueAt?: string | null }[]; hasMore: boolean } | null
-    inbox?: { items: { title: string; status: string; dueAt?: string | null }[]; hasMore: boolean } | null
+    myTasks?: OwedList | null
+    agentQueue?: OwedList | null
+    inbox?: OwedList | null
     myRecent: { title: string; tags: string[]; updatedAt: string }[]
     recentElsewhere: { title: string; tags: string[]; updatedAt: string }[]
     vocabulary: { namespace: string; tags: { tag: string; count: number }[] }[]
@@ -132,70 +136,118 @@ type OrientationPayload = {
 }
 
 /**
- * The workspace's own conventions, read at connection time.
+ * One owed list as a section, or nothing at all.
+ *
+ * The condition is rows *or* a way to reach them, and not rows alone. A
+ * tag-driven list walks a bounded number of index pages and then stops: four
+ * pages of tasks somebody else already holds come back with no rows, `hasMore`
+ * true, and a cursor pointing past them. Gating the section on the row count
+ * throws that cursor away, and the offer behind it is then unreachable from
+ * this session for good — the same fault as a heading dropped because its page
+ * of findings happened to be all superseded.
+ *
+ * Nothing is printed only when there is neither a row nor a continuation, which
+ * is the one case where "there is none of this" is a true thing to say.
+ */
+const owedSection = (
+  heading: string,
+  list: OwedList | null | undefined,
+  continuation: (cursor?: string | null) => string,
+): OwedSection | undefined => {
+  const items = list?.items ?? []
+  const more = list?.hasMore ? continuation(list.cursor) : undefined
+  if (items.length === 0 && !more) return undefined
+  return { heading, lines: items.map(owedLine), continuation: more }
+}
+
+/**
+ * One owed row: its state, the id that opens it, and what it is.
+ *
+ * The id comes before the title because a row is cut from the right when it is
+ * over its budget, and the id is the actionable half — a title with no id names
+ * something the reader cannot open, claim or finish.
+ */
+const owedLine = (row: OwedRow): string =>
+  `- [${row.status}] ${row.objectId} — ${row.title}${row.dueAt ? ` (due ${row.dueAt})` : ''}`
+
+/**
+ * What is owed, and what is going on, as two sets of sections.
+ *
+ * Two, because they are treated differently once they are rendered: what is
+ * owed is why the session was told anything at all, and what is going on is
+ * what makes room for it. They are read in one query all the same — the whole
+ * point of `orient` is that it costs one call.
  *
  * A failure here must not stop a session: an agent with the shipped rules and
  * no local conventions is worse off than one with both, and far better off than
- * one that cannot connect.
+ * one that cannot connect. It costs the two sections below and nothing above
+ * them, which is why the workspace's own identity is read separately.
  */
-const orientation = async (caller: Caller): Promise<string> => {
+const orientationParts = async (
+  caller: ToolContext,
+): Promise<{ owed: OwedSection[]; context: ContextSection[] }> => {
   try {
     const { orient } = await callAppSync<OrientationPayload>(orientQuery, {
       limit: 10,
       actorId: caller.actorId,
     })
 
-    const lines: string[] = ['## This workspace']
-    if (orient.identity?.describedAt) {
-      lines.push(
-        `Label ${orient.identity.label ?? '(unnamed)'} · shared with ${orient.identity.purpose} · covers ${
-          (orient.identity.projectScope ?? []).join(', ') || 'all work'
-        }`,
-      )
-    }
+    // Three lists, in the order a reader should act on them: what is already
+    // yours, what is anyone's to take, and what nobody has decided about.
+    const owed = [
+      owedSection(
+        'Addressed to you',
+        orient.myTasks,
+        () => '- … more: list_tasks({mine: true, status: "next"}) or "waiting"',
+      ),
+      owedSection(
+        // The one heading that invites a claim. Everything else here is owed
+        // by somebody already, or is not decided enough to be owed at all.
+        'Offered to agents — claim_task one of these before starting it',
+        orient.agentQueue,
+        // With the cursor, because without it the call named here starts at the
+        // top and re-offers the rows just printed.
+        (cursor) =>
+          `- … more: list_tasks({tags: ["context:agent"], status: "next", unheld: true${
+            cursor ? `, cursor: "${cursor}"` : ''
+          }})`,
+      ),
+      owedSection(
+        'Waiting to be sorted — longest first',
+        orient.inbox,
+        () => '- … more: list_tasks({status: "inbox"})',
+      ),
+    ].filter((section): section is OwedSection => section !== undefined)
+
+    const list = (rows: { title: string; tags: string[]; updatedAt: string }[]) =>
+      rows.map((row) => `- ${row.title} [${row.tags.filter((t) => !t.startsWith('userId:')).join(' ')}]`)
+
+    const context: ContextSection[] = []
     for (const [label, guide] of [
       ['Workspace guide', orient.workspaceGuide],
       ['Your guide', orient.personalGuide],
     ] as const) {
       if (!guide) continue
-      lines.push(`### ${label}: ${guide.title}`)
-      lines.push(guide.content + (guide.truncated ? '\n… (truncated; read it in full with get_object)' : ''))
+      // Its name and its id, not its body. Two guides at four thousand
+      // characters each is half the payload spent on text this session may
+      // never need, and a guide is one `get_object` away from whoever does.
+      context.push({ heading: `${label}: ${guide.title}`, lines: [`get_object: ${guide.objectId}`] })
     }
-
-    const list = (rows: { title: string; tags: string[]; updatedAt: string }[]) =>
-      rows.map((row) => `- ${row.title} [${row.tags.filter((t) => !t.startsWith('userId:')).join(' ')}]`)
-
-    // What is owed comes before what happened. A session told only what was
-    // recently written knows the news and not its own obligations.
-    const owed = (rows: { title: string; status: string; dueAt?: string | null }[]) =>
-      rows.map((row) => `- [${row.status}] ${row.title}${row.dueAt ? ` (due ${row.dueAt})` : ''}`)
-
-    if (orient.myTasks && orient.myTasks.items.length > 0) {
-      lines.push('### Addressed to you', ...owed(orient.myTasks.items))
-      if (orient.myTasks.hasMore) {
-        lines.push('- … more: list_tasks({mine: true, status: "next"}) or "waiting"')
-      }
-    }
-    if (orient.inbox && orient.inbox.items.length > 0) {
-      lines.push('### Waiting to be sorted — longest first', ...owed(orient.inbox.items))
-      if (orient.inbox.hasMore) {
-        lines.push('- … more: list_tasks({status: "inbox"})')
-      }
-    }
-
     if (orient.myRecent.length > 0) {
-      lines.push('### What you worked on recently', ...list(orient.myRecent))
+      context.push({ heading: 'What you worked on recently', lines: list(orient.myRecent) })
     }
     if (orient.recentElsewhere.length > 0) {
-      lines.push('### What others changed recently', ...list(orient.recentElsewhere))
+      context.push({ heading: 'What others changed recently', lines: list(orient.recentElsewhere) })
     }
     if (orient.vocabulary.length > 0) {
-      lines.push('### Tags in use — prefer these over new ones')
-      for (const group of orient.vocabulary) {
-        lines.push(`- ${group.namespace}: ${group.tags.map((t) => `${t.tag} (${t.count})`).join(', ')}`)
-      }
+      context.push({
+        heading: 'Tags in use — prefer these over new ones',
+        lines: orient.vocabulary.map(
+          (group) => `- ${group.namespace}: ${group.tags.map((t) => `${t.tag} (${t.count})`).join(', ')}`,
+        ),
+      })
     }
-    return lines.join('\n')
+    return { owed, context }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     console.error(JSON.stringify({ event: 'orientation.failed', message }))
@@ -204,11 +256,49 @@ const orientation = async (caller: Caller): Promise<string> => {
     // instructions rather than only in the logs — silence here looks exactly
     // like a workspace that has no conventions yet, which is why this went
     // unnoticed from the first slice until somebody called `orient` directly.
-    return [
-      '## This workspace',
-      `Its guides, recent activity and tag vocabulary could not be read: ${message}`,
-      'Work without them, and tell whoever runs this workspace.',
-    ].join('\n')
+    //
+    // It is said here, in the part this call was responsible for. The identity
+    // above it came from a different query and is still true.
+    return {
+      owed: [],
+      context: [
+        {
+          lines: [
+            `Its guides, recent activity, tag vocabulary and open tasks could not be read: ${message}`,
+            'Work without them, and tell whoever runs this workspace.',
+          ],
+        },
+      ],
+    }
+  }
+}
+
+/**
+ * Everything a connecting session is told, and what this deployment calls
+ * itself.
+ *
+ * One function so that the order of the two queries is one fact in one place.
+ * `identityFor` is awaited first and rendered first; `orientationParts` catches
+ * its own failures, so the workspace's ref, label, readers and scope reach the
+ * session whether or not the second query answered. Merging them into a single
+ * query would trade that away for one round trip.
+ *
+ * Exported so a test can drive both halves through the boundary they actually
+ * cross — the AppSync call — rather than re-assembling them itself and proving
+ * only that the assembly it wrote works.
+ */
+export const connectionInstructions = async (
+  caller: ToolContext,
+): Promise<{ identity: WorkspaceIdentity | undefined; instructions: string }> => {
+  const identity = await identityFor(caller)
+  const oriented = await orientationParts(caller)
+  return {
+    identity,
+    instructions: renderInstructions({
+      identity,
+      owed: oriented.owed,
+      context: oriented.context,
+    }),
   }
 }
 
@@ -293,7 +383,7 @@ const dispatch = async (
 
   switch (method) {
     case 'initialize': {
-      const identity = await identityFor(caller)
+      const { identity, instructions } = await connectionInstructions(caller)
       return result(id, {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: { tools: {} },
@@ -307,7 +397,7 @@ const dispatch = async (
         // The shared model an agent cannot infer from the tool list, plus how
         // this particular workspace is being used. Guidance that has to be
         // asked for gets skipped; guidance that arrives unasked does not.
-        instructions: `${instructionsText(identity)}\n\n${await orientation(caller)}`,
+        instructions,
       })
     }
 

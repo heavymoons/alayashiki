@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest'
 
+import { MAX_WORKSPACE_DESCRIPTION_BYTES } from './constants'
 import {
   MAX_PROJECT_SCOPE,
+  descriptionBytes,
+  descriptionOversize,
   addressedTo,
   attributedActor,
   attributedAgent,
@@ -224,7 +227,7 @@ describe('what find_context is being asked for', () => {
     const { contextKinds } = await import('./decisions')
     // Held back for hooks installed before tasks were answerable, which omit
     // `kinds` and would print tasks as findings. See
-    // NOTES_ONLY_FOR_HOOK_VERSION for when it ends.
+    // NOTES_ONLY_BELOW_HOOK_VERSION for when it ends.
     expect(contextKinds(undefined, undefined, false)).toEqual(['note'])
   })
 
@@ -572,6 +575,73 @@ describe('placementAdvice', () => {
       expect(advice.copyTo).toEqual([])
       expect(advice.advice).toMatch(/not been described/)
     }
+  })
+
+  it('admits it cannot tell when the scope it would read is too large to be shown', () => {
+    // Every row of the table below reads the scope, and the session was not
+    // shown one. `here` is the case that matters most: it would otherwise
+    // answer "this is that project" about a project nobody could see named.
+    for (const purpose of WORKSPACE_PURPOSES) {
+      for (const holds of FINDING_HOLDS) {
+        const advice = placementAdvice({ purpose, holds, isCopy: false, descriptionOversize: true })
+        expect(advice.determined).toBe(false)
+        expect(advice.canonicalIn).toEqual([])
+        expect(advice.copyTo).toEqual([])
+        expect(advice.advice).toMatch(/ask a person/)
+      }
+    }
+  })
+
+  it('reads the oversize description before it reads the origin', () => {
+    // A copy is still being placed somewhere. Answering "nothing further to
+    // place" would settle, on the strength of the origin alone, a question the
+    // missing scope is what makes unanswerable.
+    const advice = placementAdvice({
+      purpose: 'project',
+      holds: 'here',
+      isCopy: true,
+      originRef: 'ref-x',
+      descriptionOversize: true,
+    })
+    expect(advice.determined).toBe(false)
+    expect(advice.advice).toMatch(/ask a person/)
+  })
+
+  it('says nothing about the size when the description fits', () => {
+    expect(placementAdvice({ purpose: 'project', holds: 'here', isCopy: false }).determined).toBe(true)
+    expect(
+      placementAdvice({ purpose: 'project', holds: 'here', isCopy: false, descriptionOversize: false })
+        .determined,
+    ).toBe(true)
+  })
+})
+
+describe('how large a workspace may say it is', () => {
+  const ok = { label: 'heavymoons-acme-b', purpose: 'project' }
+
+  it('counts the label and every project, in UTF-8 bytes', () => {
+    // Characters would make the limit mean three different things in three
+    // scripts, and the payload it protects is measured in bytes.
+    expect(descriptionBytes({ label: 'ab', projectScope: ['cd', 'e'] })).toBe(5)
+    expect(descriptionBytes({ label: '案', projectScope: ['件'] })).toBe(6)
+    expect(descriptionBytes({})).toBe(0)
+  })
+
+  it('refuses a description that would not fit what every session is told', () => {
+    const scope = Array.from({ length: MAX_PROJECT_SCOPE }, (_, i) => `${i}-${'長'.repeat(60)}`)
+    expect(() => validateWorkspaceDescription({ ...ok, projectScope: scope })).toThrow(
+      new RegExp(String(MAX_WORKSPACE_DESCRIPTION_BYTES)),
+    )
+  })
+
+  it('accepts one that fills the limit exactly', () => {
+    const project = 'a'.repeat(60)
+    const room = MAX_WORKSPACE_DESCRIPTION_BYTES - ok.label.length
+    const scope = Array.from({ length: Math.floor(room / project.length) }, (_, i) =>
+      `${project.slice(0, project.length - 2)}${String(i).padStart(2, '0')}`,
+    )
+    expect(() => validateWorkspaceDescription({ ...ok, projectScope: scope })).not.toThrow()
+    expect(descriptionOversize({ label: ok.label, projectScope: scope })).toBe(false)
   })
 })
 

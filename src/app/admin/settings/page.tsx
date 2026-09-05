@@ -3,7 +3,8 @@
 import Link from 'next/link'
 import { useEffect, useState } from 'react'
 
-import { scopeFromForm } from '@/../amplify/shared/decisions'
+import { MAX_WORKSPACE_DESCRIPTION_BYTES } from '@/../amplify/shared/constants'
+import { descriptionBytes, scopeFromForm } from '@/../amplify/shared/decisions'
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { formatMoment } from '@/lib/dates'
@@ -95,6 +96,22 @@ await load()
 
   const isAdmin = viewer.role === 'admin'
   const undescribed = !identity?.describedAt
+  /*
+   * What this description costs the payload every agent session is handed.
+   *
+   * Shown while it is being typed rather than only refused on save, because the
+   * fix is to shorten names and that is easier with a number in front of you.
+   * The scope is read from the form rather than from what was saved: the point
+   * is to say whether *this* would be accepted.
+   */
+  const size = descriptionBytes({ label, projectScope: scopeFromForm(scope) })
+  const overSize = size > MAX_WORKSPACE_DESCRIPTION_BYTES
+  // A row saved before the limit existed. Agents connecting to it are told the
+  // scope is not being shown and to ask a person before placing anything by it.
+  const savedOverSize = descriptionBytes({
+    label: identity?.label ?? '',
+    projectScope: identity?.projectScope ?? [],
+  }) > MAX_WORKSPACE_DESCRIPTION_BYTES
   // A passkey is bound to a relying party, and the relying party must be a
   // registrable suffix of the host the page is served from. When it is not,
   // registration simply fails, at sign-in, with nothing saying why — so say it
@@ -112,6 +129,17 @@ await load()
         <p className="hint">
           Nobody has said what this workspace is for. Until they do, agents connecting to it are
           told to treat it as the only one they are on — which is wrong as soon as there are two.
+        </p>
+      ) : null}
+
+      {savedOverSize ? (
+        <p role="alert">
+          The label and projects saved here come to more than{' '}
+          {MAX_WORKSPACE_DESCRIPTION_BYTES} bytes, so <strong>agents are not being shown what
+          this workspace covers at all</strong> — a shortened list would read as a complete one
+          and send work about the projects it dropped somewhere else. Until this is shortened,
+          they are told to ask a person before writing, copying or capturing anything here on the
+          strength of its scope.
         </p>
       ) : null}
 
@@ -194,6 +222,11 @@ await load()
               Leave it empty to cover all work. Bare names — `acme-b`, not `project:acme-b`,
               though both are accepted.
             </p>
+            <p className={overSize ? undefined : 'hint'} role={overSize ? 'alert' : undefined}>
+              {overSize
+                ? `The label and projects come to ${size} bytes of UTF-8, and at most ${MAX_WORKSPACE_DESCRIPTION_BYTES} fit in what every agent session is told. Shorten the names, or name fewer projects.`
+                : `${size} of ${MAX_WORKSPACE_DESCRIPTION_BYTES} bytes. Every agent session is handed this list in full, so that it can tell whether a project belongs here.`}
+            </p>
             <p className="hint">
               <strong>None of this restricts access.</strong> Every active member of this workspace
               reads everything in it, whichever purpose you pick. What you are describing is what the
@@ -202,7 +235,7 @@ await load()
               <Link href="/admin/members">Members</Link> is where that is decided.
             </p>
 
-            <button type="submit" disabled={busy}>
+            <button type="submit" disabled={busy || overSize}>
               {busy ? 'Saving…' : 'Save'}
             </button>
           </form>
