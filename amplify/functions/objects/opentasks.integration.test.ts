@@ -250,6 +250,23 @@ const quiet: Seed[] = [
   { objectId: 'quiet-done', kind: 'task', title: 'closed already', updatedAt: at(19), status: 'done', tags: [QUIET, ...machine] },
 ]
 
+// --- Fixture: an anchor as a person types it, beside the tag it is stored as -
+
+/**
+ * A pull request URL with the owner's name capitalised, which is how GitHub
+ * prints it and how a caller passes it.
+ *
+ * Every tag reaches storage case-folded, so the row is the lowercase one. An
+ * anchor driven raw reads a partition that has never existed — and an empty
+ * partition ends at once, so the merge reports itself exhausted and the answer
+ * becomes "nothing is open here", stated as a fact.
+ */
+const TYPED = 'url:https://github.com/HeavyMoons/alayashiki/pull/39'
+const STORED = 'url:https://github.com/heavymoons/alayashiki/pull/39'
+const cased: Seed[] = [
+  { objectId: 'cased-task', kind: 'task', title: 'open under the stored form', updatedAt: at(35), status: 'next', tags: [STORED, ...machine] },
+]
+
 // --- Fixture: a task whose status row is not there ---------------------------
 
 const BROKEN = 'repo:broken'
@@ -257,12 +274,20 @@ const broken: Seed[] = [
   { objectId: 'broken-task', kind: 'task', title: 'no status row', updatedAt: at(30), status: 'next', noFacet: true, tags: [BROKEN, ...machine] },
 ]
 
-// --- Fixture: what a project-only record_progress should reach ---------------
+// --- What a project-only record_progress should reach ------------------------
 
 const PROJECT = 'opentasks-project'
-const logged: Seed[] = [
-  { objectId: 'log-task', kind: 'task', title: 'captured against the project', updatedAt: at(25), status: 'inbox', tags: [workLogTag(PROJECT), ...machine] },
-]
+
+/**
+ * A project name the two project-tag functions disagree about.
+ *
+ * `workLogTag` folds the whole string, so the space after the colon becomes a
+ * hyphen and the tag is `repo:-foo-bar`. `captureProjectTag` splits on the
+ * first colon and trims, so `capture` files the line under `repo:foo-bar`. An
+ * ordinary name hides the difference; this one does not, which is the point of
+ * choosing it.
+ */
+const CAPTURED_PROJECT = 'Repo: Foo Bar'
 
 beforeAll(async () => {
   if (!available) return
@@ -303,7 +328,7 @@ beforeAll(async () => {
     }),
   )
 
-  await seed([...union, ...merged, ...deep, ...quiet, ...broken, ...logged])
+  await seed([...union, ...merged, ...deep, ...quiet, ...cased, ...broken])
 }, 300_000)
 
 afterEach(() => {
@@ -435,7 +460,7 @@ describe.skipIf(!available)('the anchors a phase was filed under', () => {
     // Nothing matched in ten pages, and the task below them was never reached.
     // "None found" and "none there" are different statements, and only the
     // second one may be made here.
-    expect(result.openTasks).toEqual([])
+    expect(result.openTasks).toBeUndefined()
     expect(result.moreOpenTasks).toBe(true)
   })
 
@@ -469,8 +494,21 @@ describe.skipIf(!available)('the anchors a phase was filed under', () => {
     // `find_context` refuses the whole answer here. This one cannot — the write
     // it is replying to has already happened — so the row is left out of the
     // list and kept out of the claim that there is nothing more.
-    expect(result.openTasks).toEqual([])
+    expect(result.openTasks).toBeUndefined()
     expect(result.moreOpenTasks).toBe(true)
+  })
+
+  it('drives on the form the tags are stored in, not the form they were typed in', async () => {
+    // The fixture holds the stored, folded form — which is the only form a
+    // write can produce.
+    const row = await seeded('cased-task')
+    expect({ status: row.status, tags: row.tags.includes(STORED) }).toEqual({ status: 'next', tags: true })
+
+    const result = await finding([TYPED], 'the typed anchor')
+    // Driven raw, this reads an empty partition, ends at once, and answers
+    // `moreOpenTasks: false` — "nothing is open under this anchor", said about
+    // an anchor it never looked under.
+    expect(ids(result)).toEqual(['cased-task'])
   })
 
   it('cannot rule out anchors it was given but had no head for', async () => {
@@ -512,11 +550,23 @@ describe.skipIf(!available)('a log entry, and what is still open on it', () => {
     expect(tags).toContain(workLogTag(PROJECT))
   })
 
-  it('falls back to the project tag, which is where capture files a line', async () => {
-    const result = await write('recordProgress', { project: PROJECT, summary: 'no anchors' })
+  it('falls back to the tag capture files under, not the one the log is filed under', async () => {
+    // Through the real `capture`, because the claim is that the two agree —
+    // and a fixture built with either function would be the test agreeing with
+    // itself. `Repo: Foo Bar` is a name they disagree about, so a fallback
+    // built with `workLogTag` looks under `repo:-foo-bar` and finds nothing.
+    const captured = (await handler({
+      typeName: 'Mutation',
+      fieldName: 'capture',
+      arguments: { items: ['left over from the same project'], project: CAPTURED_PROJECT },
+      identity,
+    })) as unknown as { items: { objectId: string; title: string }[] }
+    const line = captured.items[0]!
+
+    const result = await write('recordProgress', { project: CAPTURED_PROJECT, summary: 'no anchors' })
     // The call every session hook installed so far makes. It reaches the lines
     // those same sessions captured against the project, and nothing else would.
-    expect(ids(result)).toContain('log-task')
+    expect(ids(result)).toContain(line.objectId)
   })
 
   it('still writes the entry when the listing behind the reply fails', async () => {

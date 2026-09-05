@@ -99,6 +99,7 @@ import {
   captureRoutingTags,
   isoWeek,
   namespaceOf,
+  normalizeTags,
   weekAttribute,
 } from '../../shared/vocabulary'
 
@@ -2803,7 +2804,22 @@ type OpenTasks = { openTasks?: OpenTask[]; moreOpenTasks?: boolean }
  * led to it is stale. The most it costs is an ordering a beat out of date.
  */
 const openTasksUnder = async (anchors: readonly string[]): Promise<OpenTasks> => {
-  const unique = Array.from(new Set(anchors))
+  /*
+   * Normalised before anything is driven on them, because that is the form the
+   * rows are in.
+   *
+   * Every tag reaches storage through `mergeMachineTags`, which case-folds it
+   * and turns runs of whitespace into hyphens — so `url:.../HeavyMoons/...` is
+   * stored lowercased while the anchor the caller passed is not. Driving
+   * `byTag` on the raw string reads a partition that does not exist, and an
+   * empty partition ends immediately: the merge would report itself exhausted
+   * and this would answer that nothing is open, which is the one claim here
+   * that must never be made without having looked.
+   *
+   * `normalizeTags` also dedupes, so the count below is a count of distinct
+   * anchors.
+   */
+  const unique = normalizeTags(anchors)
   // Past the cap the merge cannot hold a head for them all, so the anchors
   // beyond it are not read — and what is not read cannot be ruled out.
   const searched = unique.slice(0, MAX_CONTEXT_ANCHORS)
@@ -2866,10 +2882,18 @@ const openTasksUnder = async (anchors: readonly string[]): Promise<OpenTasks> =>
   // where the budget did, not where the tasks did.
   if (found.length > OPEN_TASKS_SHOWN || !merge.exhausted) more = true
   if (found.length === 0 && !more) return {}
-  // Not filtered by who holds them. The task this caller is most likely to be
-  // finishing is the one it is holding itself, and a list of only unheld work
-  // would leave that one out.
-  return { openTasks: found.slice(0, OPEN_TASKS_SHOWN), moreOpenTasks: more }
+  // Absent rather than empty, whichever way the list came to be empty: a search
+  // that found none and a search that failed say the same thing about what is
+  // open here, and giving them two shapes invites a reader to tell them apart
+  // by a difference that means nothing.
+  //
+  // Not filtered by who holds them, either. The task this caller is most likely
+  // to be finishing is the one it is holding itself, and a list of only unheld
+  // work would leave that one out.
+  return {
+    ...(found.length > 0 ? { openTasks: found.slice(0, OPEN_TASKS_SHOWN) } : {}),
+    moreOpenTasks: more,
+  }
 }
 
 /**
@@ -3434,15 +3458,18 @@ const appendToLog = async (event: ResolverEvent<ProgressArgs>): Promise<{ object
  * start failing every write — the log's own filing stays `workLogTag(project)`,
  * which is what it has always been.
  *
- * With none given, the project's own tag stands in. That is the tag `capture`
- * files a line under when it is given a project rather than anchors, so the
- * callers that have only ever passed a project — every session hook installed
- * so far — see the inbox lines they wrote themselves.
+ * With none given, the project's tag stands in — built with
+ * `captureProjectTag`, which is the function `capture` files a line under, and
+ * not `workLogTag`, which is where the log itself is filed. The two agree on an
+ * ordinary name and part company on `Repo: Foo Bar`, where one keeps the space
+ * after the colon as a hyphen and the other trims it. What is being looked for
+ * here is a line `capture` wrote, so it is built the way `capture` built it.
  */
 const recordProgress = async (event: ResolverEvent<ProgressArgs>) => {
   const written = await appendToLog(event)
   const asked = event.arguments.anchors ?? []
-  const anchors = asked.length > 0 ? asked : [workLogTag(event.arguments.project)]
+  const fallback = captureProjectTag(event.arguments.project)
+  const anchors = asked.length > 0 ? asked : fallback ? [fallback] : []
   return { ...written, ...(await openTasksAfterWrite(anchors, 'recordProgress')) }
 }
 
