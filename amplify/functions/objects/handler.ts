@@ -89,6 +89,7 @@ import {
   claimableByAgent,
   clarifiableBy,
   clarifiedTags,
+  contentKeepsCriteria,
   contextKinds,
   descriptionOversize,
   holdersOf,
@@ -692,8 +693,20 @@ const updateObject = async (event: ResolverEvent<UpdateArgs>) => {
   assertWritableKind(current.kind)
 
   const previous = await loadRevision(objectId, current.currentRevisionId)
-  const content = event.arguments.content ?? (await readBody(previous))
+  const body = await readBody(previous)
+  const content = event.arguments.content ?? body
   const title = event.arguments.title ?? current.title
+
+  // What would finish a task is not a paragraph of its body that any writer may
+  // rewrite. `clarify_task` is what changes it, and this is the route every
+  // other client reaches the body through — so the rule is checked here rather
+  // than on the screen, where a raw call, an old client or a concurrent edit
+  // would go straight past it. The compare-and-swap below is what makes the
+  // body read here the one being written over.
+  if (current.kind === 'task') {
+    const kept = contentKeepsCriteria(body, content)
+    if (!kept.ok) throw new Error(kept.reason)
+  }
 
   const now = new Date().toISOString()
   const before = await loadTags(objectId)

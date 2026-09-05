@@ -1072,3 +1072,77 @@ describe('where what would finish a task lives in its body', () => {
     expect((await write('a body', '   \n ')).ok).toBe(false)
   })
 })
+
+/**
+ * The half of the criteria rule that is not `clarify_task`'s.
+ *
+ * A marker somebody agreed to is only an invariant if every route to the body
+ * keeps it, and `clarify_task` is not every route: the generic GraphQL update
+ * stays open to the web screen, to old clients, and to anything else holding a
+ * revision id. So the same parse answers the opposite question here — not
+ * "where do the criteria go" but "did this edit take them away".
+ */
+describe('an edit to a task body that is not a clarification', () => {
+  const CRITERIA_OPEN = '<!-- criteria -->'
+  const CRITERIA_CLOSE = '<!-- /criteria -->'
+  const clarified = `${CRITERIA_OPEN}\ndone when it is green\n${CRITERIA_CLOSE}`
+  const keeps = async (before: string, after: string) => {
+    const { contentKeepsCriteria } = await import('./decisions')
+    return contentKeepsCriteria(before, after)
+  }
+
+  it('takes an edit that leaves the block alone and rewrites the prose under it', async () => {
+    expect(await keeps(`${clarified}\n\nold notes`, `${clarified}\n\nnotes taken since`)).toEqual({
+      ok: true,
+    })
+  })
+
+  it('refuses an edit that drops the block', async () => {
+    const verdict = await keeps(`${clarified}\n\nnotes`, 'notes')
+    expect(verdict.ok).toBe(false)
+    expect(verdict.ok === false && verdict.reason).toContain('drops what would finish this task')
+  })
+
+  it('refuses an edit that rewrites what the block says', async () => {
+    // Not a broken marker: a well-formed block saying something the holder
+    // never agreed to, which is the quieter half of the same theft.
+    const verdict = await keeps(
+      clarified,
+      `${CRITERIA_OPEN}\ndone when somebody says so\n${CRITERIA_CLOSE}`,
+    )
+    expect(verdict.ok).toBe(false)
+    expect(verdict.ok === false && verdict.reason).toContain('clarify_task')
+  })
+
+  it('refuses an edit that pushes the block below new prose', async () => {
+    // Still one complete pair, and still unreadable to the next clarification:
+    // a block below prose is one this refuses to rewrite.
+    const verdict = await keeps(clarified, `a paragraph first\n\n${clarified}`)
+    expect(verdict.ok).toBe(false)
+    expect(verdict.ok === false && verdict.reason).toContain('exactly one criteria block')
+  })
+
+  it('refuses an edit that leaves half a pair behind', async () => {
+    const verdict = await keeps(clarified, `${CRITERIA_OPEN}\ndone when it is green`)
+    expect(verdict.ok).toBe(false)
+  })
+
+  it('ignores whitespace around the criteria, which the writer trims anyway', async () => {
+    expect(
+      await keeps(clarified, `${CRITERIA_OPEN}\n  done when it is green  \n${CRITERIA_CLOSE}`),
+    ).toEqual({ ok: true })
+  })
+
+  it('lets a body that never carried a block be written however it likes', async () => {
+    // Including into a shape this cannot read. There is nothing here to
+    // defend, and refusing would mean a task could never be given a body
+    // containing the markers as text.
+    expect(await keeps('just notes', `${CRITERIA_OPEN}\nhalf a pair`)).toEqual({ ok: true })
+  })
+
+  it('lets a body whose markers were already unreadable be repaired', async () => {
+    // The refusal `bodyWithCriteria` gives tells the reader to fix the markers
+    // by hand. Refusing that edit here would leave them nowhere to do it.
+    expect(await keeps(`${CRITERIA_OPEN}\nhalf a pair`, clarified)).toEqual({ ok: true })
+  })
+})
