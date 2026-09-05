@@ -639,7 +639,9 @@ export const tools: Tool[] = [
     description:
       'Stop, and hand the task to whoever can unblock it. It moves to waiting and is addressed to ' +
       'them. This is how you escalate: ask the question here rather than guessing, and rather than ' +
-      'leaving the task looking as though it is still moving. Without waitingOn it simply waits.',
+      'leaving the task looking as though it is still moving. Without waitingOn it simply waits. A ' +
+      'task that is already done is refused: what it closed with is already on record, and a question ' +
+      'about it belongs in a new task.',
     inputSchema: {
       type: 'object',
       properties: {
