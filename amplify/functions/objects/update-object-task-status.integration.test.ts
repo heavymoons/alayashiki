@@ -72,7 +72,8 @@ beforeAll(async () => {
 }, 60_000)
 
 afterAll(async () => {
-  if (!available) await dropTables(client, suffix)
+  if (!available) return
+  await dropTables(client, suffix)
 })
 
 describe.skipIf(!available)('updateObject still carries a task through status and dueAt', () => {

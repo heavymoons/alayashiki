@@ -14,6 +14,12 @@ import { tools } from './tools'
  * every tool that is not read-only must contain the one canonical string,
  * verbatim — checked here rather than by eye, so a new write tool that
  * forgets it fails the moment it is registered.
+ *
+ * The string below is a deliberate copy of the constant in `tools.ts`, not an
+ * import of it. Importing would make this test agree with whatever the
+ * constant became, which is the one thing it must not do: its job is to hold
+ * the wording still. When the canonical wording changes, change it in both
+ * places, on purpose.
  */
 const STORAGE_RULES =
   'Everything stored here is visible to every member of this workspace and to their agents. ' +
