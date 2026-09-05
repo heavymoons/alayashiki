@@ -403,7 +403,7 @@ export const tools: Tool[] = [
       'per subset. Every object touched gets a revision: tidying is work, and it belongs in the ' +
       'history like any other. An object somebody changed mid-pass is skipped and reported, not ' +
       'forced. One pass rewrites a bounded number and tells you when more carry the tag, so a ' +
-      'large merge is several calls — run it again and what was missed is still there.',
+      `large merge is several calls — run it again and what was missed is still there. ${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -515,7 +515,7 @@ export const tools: Tool[] = [
       'The bytes stop being readable exactly a week later unless you pass retention: permanent, ' +
       'and are deleted soon after. The file itself does not go: its name, its tags and its ' +
       'revisions stay. That is what makes dropping something here cost no thought, and it is also ' +
-      'why it is no place to put a secret, since what is written about a file outlives the file.',
+      `why it is no place to put a secret, since what is written about a file outlives the file. ${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -553,7 +553,7 @@ export const tools: Tool[] = [
       'written into the task is kept. Not for waiting, which is block_task and names who can ' +
       'answer, and not for done, which is complete_task and takes the evidence. Refused while ' +
       'another member holds it: what it is and what would finish it were agreed when they took ' +
-      'it.',
+      `it. ${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -595,7 +595,7 @@ export const tools: Tool[] = [
       'clarified, and scheduled and someday both mean not now. Refused if it was never offered ' +
       'to agents (context:agent), since silence is not an invitation, and refused if another ' +
       'member holds it. Holding is by member: it stops somebody else starting the same work, ' +
-      'and it does not stop a second agent of your own.',
+      `and it does not stop a second agent of your own. ${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -615,7 +615,7 @@ export const tools: Tool[] = [
       'evidence when something here came of it — the finding you just wrote, the file you left ' +
       'behind. If you cannot tell whether it is finished, it did not say what finished meant — ' +
       'block_task instead and ask. A task that is already done is refused: what it closed ' +
-      'against is recorded, and a second closing would say it closed against two things.',
+      `against is recorded, and a second closing would say it closed against two things. ${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -641,7 +641,7 @@ export const tools: Tool[] = [
       'them. This is how you escalate: ask the question here rather than guessing, and rather than ' +
       'leaving the task looking as though it is still moving. Without waitingOn it simply waits. A ' +
       'task that is already done is refused: what it closed with is already on record, and a question ' +
-      'about it belongs in a new task.',
+      `about it belongs in a new task. ${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -664,7 +664,7 @@ export const tools: Tool[] = [
       'tell someone what is left: that list is the list that belongs here, and it belongs here ' +
       'before the message, not after. All or nothing, and at most 20 lines — fewer the more ' +
       'anchors you pass, since every anchor costs a row on every line; the refusal names the ' +
-      'number that applied.',
+      `number that applied. ${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -782,7 +782,7 @@ export const tools: Tool[] = [
     name: 'rename_node',
     description:
       'Rename a file or directory. The display name and the key it is found by change together. ' +
-      'The root cannot be renamed.',
+      `The root cannot be renamed. ${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -800,7 +800,7 @@ export const tools: Tool[] = [
     description:
       'Move a file or directory into another directory. A directory cannot be moved inside itself ' +
       'or its own descendants, and the check holds even if another agent is moving something at ' +
-      'the same time. The root cannot be moved.',
+      `the same time. The root cannot be moved. ${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -817,7 +817,7 @@ export const tools: Tool[] = [
     name: 'delete_node',
     description:
       'Delete a file, or an empty directory. A directory with anything in it is refused — empty it ' +
-      'first. Deletion leaves a tombstone: the revisions remain readable.',
+      `first. Deletion leaves a tombstone: the revisions remain readable. ${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -838,7 +838,7 @@ export const tools: Tool[] = [
       'or the signature will not match. Up to 100MB, one request — no multipart yet. Then call ' +
       'complete_upload: until you do, nothing points at the bytes and they are cleaned up. ' +
       'The bytes are kept indefinitely unless you pass retention: ephemeral, which stops them ' +
-      'being readable exactly a week later and leaves the file, its name and its revisions behind.',
+      `being readable exactly a week later and leaves the file, its name and its revisions behind. ${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -867,7 +867,7 @@ export const tools: Tool[] = [
     description:
       'Commit an upload once the bytes are in place. Verifies what was actually stored against ' +
       'what you declared, then writes a revision naming that exact version — so this revision ' +
-      'keeps resolving to these bytes even after the file is replaced later.',
+      `keeps resolving to these bytes even after the file is replaced later. ${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -1270,7 +1270,7 @@ export const tools: Tool[] = [
     name: 'delete_object',
     description:
       'Mark a note or task deleted. It leaves the listings but its revisions remain readable — ' +
-      'nothing here erases history.',
+      `nothing here erases history. ${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {
