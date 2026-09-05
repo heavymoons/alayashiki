@@ -78,3 +78,65 @@ describe('list_tasks refuses what a drive cannot answer', () => {
     expect(schema.properties?.unheld).toBeDefined()
   })
 })
+
+/**
+ * What the reply to a phase ending tells an agent to do with it.
+ *
+ * The open tasks come back whether or not anybody asks; what makes them close
+ * the loop is the one line saying which call finishes one, and the one line
+ * saying where the rest of them are. Neither is inferable from a field name.
+ */
+describe('the writes that end a phase say what to do with what came back', () => {
+  const enders = ['record_finding', 'record_progress'] as const
+
+  it('names the call that closes one of them', () => {
+    for (const name of enders) {
+      expect(toolByName.get(name)?.description).toContain('close it with complete_task')
+    }
+  })
+
+  it('names the call that reaches the ones left out', () => {
+    for (const name of enders) {
+      const description = toolByName.get(name)?.description ?? ''
+      // The whole sentence, not the tool name: `record_finding` already
+      // mentions `find_context` for another reason entirely, and a test that
+      // looked anywhere in the text would pass without this line ever being
+      // written.
+      expect(description).toContain('call find_context with the same anchors')
+      expect(description).toContain('moreOpenTasks')
+    }
+  })
+
+  it('does not push a finished phase towards taking on more', () => {
+    // This is the end of a piece of work. An agent told here to claim
+    // something takes another task rather than closing the one it just did,
+    // which is the failure this whole reply exists to fix.
+    for (const name of enders) {
+      expect(toolByName.get(name)?.description).not.toContain('claim_task')
+    }
+  })
+
+  it('lets record_progress be told what the step was about', () => {
+    const schema = toolByName.get('record_progress')?.inputSchema as {
+      properties?: { anchors?: { maxItems?: number } }
+      required?: string[]
+    }
+    expect(schema.properties?.anchors).toBeDefined()
+    // `project` stays required: it is the log's identity, not a description of
+    // the work, and a call carrying only anchors names no object to append to.
+    expect(schema.required).toContain('project')
+  })
+})
+
+describe('complete_task can name what came of the task', () => {
+  it('offers evidence in its schema', () => {
+    const schema = toolByName.get('complete_task')?.inputSchema as {
+      properties?: Record<string, unknown>
+    }
+    expect(schema.properties?.evidence).toBeDefined()
+  })
+
+  it('says what to point it at, rather than leaving an id field unexplained', () => {
+    expect(toolByName.get('complete_task')?.description).toContain('evidence')
+  })
+})

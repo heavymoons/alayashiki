@@ -724,6 +724,26 @@ const schema = a
       objectId: a.string().required(),
       revisionId: a.string().required(),
       updatedAt: a.string().required(),
+      /**
+       * Tasks still open under the same anchors, for the writes that end a
+       * phase. Absent everywhere else, and absent when there are none.
+       */
+      openTasks: a.ref('OpenTask').array(),
+      moreOpenTasks: a.boolean(),
+    }),
+
+    /**
+     * A task still open under the anchors a write was filed against.
+     *
+     * Three fields rather than a `TaskRow`: what this answers is "is one of
+     * these the thing you just finished", and a due date or a priority does not
+     * help with that. Everything else is a `find_context` away, under the
+     * anchors the caller has already named.
+     */
+    OpenTask: a.customType({
+      objectId: a.string().required(),
+      title: a.string().required(),
+      status: a.string().required(),
     }),
 
     /**
@@ -1072,6 +1092,21 @@ const schema = a
        */
       mayReplace: a.string().array(),
       placement: a.ref('PlacementAdvice'),
+      /**
+       * Tasks still open under these anchors, newest first, and whether any
+       * were left out.
+       *
+       * Here because a phase ending is exactly when somebody would close one,
+       * and closing it is a second act that does not happen on its own. Absent
+       * when there are none: an empty heading is a thing to read past.
+       */
+      openTasks: a.ref('OpenTask').array(),
+      /**
+       * True when a fourth open task was actually seen, or when the search
+       * could not rule one out. False only after every stream was read to its
+       * end without meeting one.
+       */
+      moreOpenTasks: a.boolean(),
     }),
 
     /**
@@ -1846,7 +1881,23 @@ const schema = a
     /** Finish a task, releasing whoever held it. */
     completeTask: a
       .mutation()
-      .arguments({ objectId: a.string().required(), note: a.string(), actorId: a.string(), agent: a.string() })
+      .arguments({
+        objectId: a.string().required(),
+        note: a.string(),
+        /**
+         * The objectId of what came of it — usually the finding written at the
+         * end of the work. Stored as an `objectId:` tag, which is the same
+         * vocabulary a retired finding uses to name what replaced it, so the
+         * link can be read back rather than only read.
+         *
+         * Checked inside the write's own transaction: an object read a moment
+         * earlier can be deleted before the tag naming it lands, and a tag
+         * pointing at nothing is worse than no tag.
+         */
+        evidence: a.string(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
       .returns(a.ref('TaskWriteResult'))
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),
@@ -1923,9 +1974,21 @@ const schema = a
     recordProgress: a
       .mutation()
       .arguments({
+        /**
+         * Which log to append to. Still required, and still a single name: it
+         * is the log's identity — `log-{project}` — rather than a description
+         * of the work, so a call carrying only anchors would not say which
+         * object to write into.
+         */
         project: a.string().required(),
         summary: a.string().required(),
         detail: a.string(),
+        /**
+         * What this step was about, for finding the tasks still open on it.
+         * Read, never stored: a log is one object appended to for the life of a
+         * project, and a tag per call would reach the forty-tag cap.
+         */
+        anchors: a.string().array(),
         actorId: a.string(),
         agent: a.string(),
       })

@@ -143,6 +143,17 @@ describe('guidance', () => {
     }
   })
 
+  it('draws the line between a task and a finding, in both deliveries', () => {
+    // The inbox filled with things that were not tasks: a note to whoever
+    // starts the purge work, sitting in a list of unfinished work and counted
+    // there every session. Which of the two to write is a judgement made
+    // before capturing, so it has to arrive unasked rather than in the
+    // description of one of the tools.
+    for (const text of [instructionsText(), agentsBlockText()]) {
+      expect(text).toContain('A task is for what has no such place')
+    }
+  })
+
   it('states the premise that decides where this may be connected', () => {
     // The judgement is made once per environment by a person, and both
     // deliveries have to say so — it is the thing that makes the rest safe.

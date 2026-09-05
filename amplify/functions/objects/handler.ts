@@ -26,6 +26,7 @@ import {
   MAX_CONTEXT_ANCHORS,
   MAX_DRIVE_PAGES,
   MAX_INLINE_FILE_BYTES,
+  OPEN_TASKS_SHOWN,
   RESERVATION_MS,
   ROOT_OBJECT_ID,
   TEMP_DIRECTORY_OBJECT_ID,
@@ -45,7 +46,7 @@ import { blobLive, blobReservation, reserveBlob } from '../shared/blobs'
 import { bumpTagPairs, updateTagStats } from '../shared/tagstats'
 import { artifactSnapshotOf, recoverSnapshot } from '../shared/snapshots'
 import type { ArtifactSnapshot } from '../shared/snapshots'
-import { isConflict } from '../shared/conflict'
+import { cancelledGuard, isConflict } from '../shared/conflict'
 import { ensureWorkspaceRef } from '../shared/workspace'
 import { newId, snippetOf } from '../../shared/ids'
 import {
@@ -55,6 +56,7 @@ import {
   kindTitlePk,
   kindUpdatedPk,
   kindUpdatedSk,
+  linkTag,
   normalizeName,
   parentNamePk,
   parentNameSk,
@@ -97,6 +99,7 @@ import {
   captureRoutingTags,
   isoWeek,
   namespaceOf,
+  normalizeTags,
   weekAttribute,
 } from '../../shared/vocabulary'
 
@@ -591,6 +594,23 @@ const writeRevision = async (args: {
   kind: ObjectKind
   facet?: NonNullable<TransactWriteCommandInput['TransactItems']>
   /**
+   * Conditions this write must not proceed without, each with what to say when
+   * it is the one that refused.
+   *
+   * A row this write only *refers* to — an object named as evidence — cannot be
+   * checked by reading it first: between the read and the write it can be
+   * deleted, and what is left behind is a reference to nothing. Checking it in
+   * the same transaction is the only way the reference and the row it names are
+   * decided together.
+   *
+   * They lead the transaction because `CancellationReasons` is positional, and
+   * their position is how a refusal here is told apart from a lost race.
+   */
+  guards?: readonly {
+    check: NonNullable<TransactWriteCommandInput['TransactItems']>[number]
+    failure: string
+  }[]
+  /**
    * Carried forward onto the new revision, for a write about a file's bytes
    * rather than about its body. Without it a revision would say the file has
    * no bytes, which is what every reader takes "no snapshot" to mean.
@@ -601,7 +621,10 @@ const writeRevision = async (args: {
   const { objectId, now } = args
   const body = await storeBody(objectId, revisionId, args.content)
 
+  const guards = args.guards ?? []
   const items: NonNullable<TransactWriteCommandInput['TransactItems']> = [
+    // First, so that a cancelled transaction can be read by position.
+    ...guards.map((guard) => guard.check),
     revisionItem({
       objectId,
       revisionId,
@@ -643,7 +666,15 @@ const writeRevision = async (args: {
     ...tagActions(objectId, now, args.beforeTags, args.afterTags),
   ]
 
-  await client.send(new TransactWriteCommand({ TransactItems: items }))
+  try {
+    await client.send(new TransactWriteCommand({ TransactItems: items }))
+  } catch (error) {
+    const refused = cancelledGuard(error, guards.length)
+    // Thrown as itself rather than as a conflict: nothing about retrying this
+    // would make the missing row appear.
+    if (refused !== undefined) throw new Error(guards[refused]!.failure)
+    throw error
+  }
   const changed = diffTags(args.beforeTags, args.afterTags)
   await updateTagStats(client, changed.added, changed.removed, now)
   await bumpTagPairs(client, args.beforeTags, args.afterTags, now)
@@ -1353,6 +1384,7 @@ type TaskActionArgs = {
   objectId: string
   note?: string | null
   waitingOn?: string | null
+  evidence?: string | null
   actorId?: string | null
   agent?: string | null
 }
@@ -1374,11 +1406,31 @@ const transitionTask = async (
     status: TaskStatus
     address?: 'self' | 'argument' | 'release'
     requireClaimable?: boolean
+    /** Whether this transition is one an object can be named as the outcome of. */
+    acceptsEvidence?: boolean
     line?: (actor: string) => string
   },
 ) => {
   const member = await requireMember(event)
   const { objectId } = event.arguments
+
+  /*
+   * What came of the task, as a link rather than a sentence.
+   *
+   * `objectId:` is the vocabulary a retired finding already uses to point at
+   * what replaced it, so a task closed against a finding is reachable the same
+   * way. A line in the body would read as well and index as nothing: the point
+   * is that somebody later can ask what this finding closed.
+   */
+  const evidence = intent.acceptsEvidence
+    ? event.arguments.evidence?.trim() || undefined
+    : undefined
+  if (evidence === objectId) {
+    // "The evidence that this is finished is this task" states nothing. It is
+    // also a second action on the same key, which a transaction refuses in
+    // words about DynamoDB rather than about the task.
+    throw new Error('a task cannot be its own evidence: name what came of it')
+  }
 
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const current = await loadObject(objectId)
@@ -1415,11 +1467,14 @@ const transitionTask = async (
           ? (event.arguments.waitingOn?.trim() || undefined)
           : undefined
     const after = mergeMachineTags(
-      addressedTo(
-        before.filter((tag) => !tag.startsWith('userId:')),
-        addressed,
-        intent.address !== undefined,
-      ),
+      [
+        ...addressedTo(
+          before.filter((tag) => !tag.startsWith('userId:')),
+          addressed,
+          intent.address !== undefined,
+        ),
+        ...(evidence ? [linkTag(evidence)] : []),
+      ],
       member.memberId,
     )
 
@@ -1454,6 +1509,24 @@ const transitionTask = async (
             String(current.createdAt),
           ),
         ],
+        // Checked here rather than read first. A read says the object was there
+        // a moment ago; this says it is there as the tag naming it is written,
+        // which is the only claim the tag is worth making.
+        guards: evidence
+          ? [
+              {
+                check: {
+                  ConditionCheck: {
+                    TableName: table('OBJECT_TABLE'),
+                    Key: { workspaceId: WORKSPACE_ID, objectId: evidence },
+                    ConditionExpression:
+                      'attribute_exists(objectId) AND attribute_not_exists(deletedAt)',
+                  },
+                },
+                failure: `no object ${evidence} to point at: evidence must name something that exists and has not been deleted`,
+              },
+            ]
+          : undefined,
       })
       console.log(
         JSON.stringify({
@@ -2699,6 +2772,159 @@ const batchGetTaskFacets = async (
   return new Map(found.map((facet) => [String(facet.objectId), facet]))
 }
 
+type OpenTask = { objectId: string; title: string; status: string }
+type OpenTasks = { openTasks?: OpenTask[]; moreOpenTasks?: boolean }
+
+/**
+ * What is still open under the anchors a phase was just written against.
+ *
+ * The end of a phase is when somebody would close a task, and closing it is a
+ * second act nobody performs: a workspace can hold a fortnight of findings, a
+ * dozen captured lines and not one `complete_task`. The only cure is for the
+ * thing already being called to say what is open, so that finishing is a reply
+ * to something in front of the caller rather than something to remember.
+ *
+ * The anchors are a union, not an intersection. A finding filed under `repo:R`
+ * and `url:PR` sits beside a task carrying only `repo:R`, and that is the
+ * ordinary case rather than the corner one — requiring every anchor would drop
+ * exactly the task most likely to be the one this write finished.
+ * `queryTasksByTag` cannot answer it: it drives on the first tag and then keeps
+ * only rows carrying all of them. So this drives every anchor and merges, the
+ * way `find_context` does.
+ *
+ * Cutting to three happens after the merge, never per stream: three from each
+ * of two anchors, cut afterwards, is the newest three; three taken from each
+ * stream first is the newest three *of the six that survived*, which is a
+ * different and usually wrong list.
+ *
+ * The tag rows a stream is behind on are not refused here, as they are in
+ * `find_context`. There is no cursor to be stepped over — this answers once and
+ * hands back no continuation — and every row is hydrated and its status read
+ * strongly, so what is shown is what is true now even when the index row that
+ * led to it is stale. The most it costs is an ordering a beat out of date.
+ */
+const openTasksUnder = async (anchors: readonly string[]): Promise<OpenTasks> => {
+  /*
+   * Normalised before anything is driven on them, because that is the form the
+   * rows are in.
+   *
+   * Every tag reaches storage through `mergeMachineTags`, which case-folds it
+   * and turns runs of whitespace into hyphens — so `url:.../HeavyMoons/...` is
+   * stored lowercased while the anchor the caller passed is not. Driving
+   * `byTag` on the raw string reads a partition that does not exist, and an
+   * empty partition ends immediately: the merge would report itself exhausted
+   * and this would answer that nothing is open, which is the one claim here
+   * that must never be made without having looked.
+   *
+   * `normalizeTags` also dedupes, so the count below is a count of distinct
+   * anchors.
+   */
+  const unique = normalizeTags(anchors)
+  // Past the cap the merge cannot hold a head for them all, so the anchors
+  // beyond it are not read — and what is not read cannot be ruled out.
+  const searched = unique.slice(0, MAX_CONTEXT_ANCHORS)
+  if (searched.length === 0) return {}
+  let more = searched.length < unique.length
+
+  const merge = anchorMerge({ anchors: searched, pager: tagPager, budget: MAX_DRIVE_PAGES })
+  const wanted = new Set(searched)
+  const found: OpenTask[] = []
+
+  // One past what is shown. The extra row is the whole of the difference
+  // between "there are more" and "there might be": it is a task that was
+  // actually read and actually open, rather than a guess from a stream that had
+  // not ended.
+  while (found.length <= OPEN_TASKS_SHOWN && !merge.exhausted) {
+    const taken = await merge.take(DRIVE_PAGE_SIZE)
+    // Empty means stalled or ended; `merge.exhausted` below says which.
+    if (taken.length === 0) break
+
+    const objects = await batchGetObjects(
+      taken.map((item) => item.objectId),
+      true,
+    )
+    const byId = new Map(objects.map((object) => [String(object.objectId), object]))
+    const tasks = taken
+      .map((item) => byId.get(item.objectId))
+      .filter(
+        (object): object is Record<string, unknown> =>
+          object !== undefined &&
+          !object.deletedAt &&
+          object.kind === 'task' &&
+          // The tags as the object itself holds them, not as `byTag` remembers
+          // them: a tag row on its way out of the index still drives a stream.
+          ((object.tags ?? []) as string[]).some((tag) => wanted.has(tag)),
+      )
+
+    const facets = await batchGetTaskFacets(tasks.map((object) => String(object.objectId)))
+    for (const object of tasks) {
+      const objectId = String(object.objectId)
+      const facet = facets.get(objectId)
+      if (!facet || typeof facet.status !== 'string') {
+        // A task whose status row does not answer. `find_context` refuses the
+        // whole answer here; this one cannot, because the write it is replying
+        // to has already happened. So it is left out and counted as not ruled
+        // out, which is the difference between an incomplete list and a wrong
+        // one.
+        console.error(JSON.stringify({ event: 'task.facet_unreadable', where: 'openTasksUnder', objectId }))
+        more = true
+        continue
+      }
+      const status = facet.status
+      if (status === 'done') continue
+      found.push({ objectId, title: String(object.title), status })
+      if (found.length > OPEN_TASKS_SHOWN) break
+    }
+  }
+
+  // Only a merge read to its end, with the fourth open task never met, can say
+  // there is nothing more. Running out of page budget cannot: the streams stop
+  // where the budget did, not where the tasks did.
+  if (found.length > OPEN_TASKS_SHOWN || !merge.exhausted) more = true
+  if (found.length === 0 && !more) return {}
+  // Absent rather than empty, whichever way the list came to be empty: a search
+  // that found none and a search that failed say the same thing about what is
+  // open here, and giving them two shapes invites a reader to tell them apart
+  // by a difference that means nothing.
+  //
+  // Not filtered by who holds them, either. The task this caller is most likely
+  // to be finishing is the one it is holding itself, and a list of only unheld
+  // work would leave that one out.
+  return {
+    ...(found.length > 0 ? { openTasks: found.slice(0, OPEN_TASKS_SHOWN) } : {}),
+    moreOpenTasks: more,
+  }
+}
+
+/**
+ * The same, for a reply that must survive this failing.
+ *
+ * Every caller runs this *after* its write has committed. Letting a listing
+ * failure throw would lose the reply to a write that happened, and the caller
+ * would write it again — a second finding, a second log entry — which is a
+ * worse outcome than an incomplete reply. So the failure is logged and
+ * answered with the conservative half of the contract: something may be open,
+ * and here is where to look.
+ */
+const openTasksAfterWrite = async (
+  anchors: readonly string[],
+  where: string,
+): Promise<OpenTasks> => {
+  try {
+    return await openTasksUnder(anchors)
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        event: 'open_tasks.failed',
+        where,
+        anchors: [...anchors],
+        message: error instanceof Error ? error.message : String(error),
+      }),
+    )
+    return { moreOpenTasks: true }
+  }
+}
+
 /**
  * What is already known about something, and what is still owed on it.
  *
@@ -3115,6 +3341,7 @@ type ProgressArgs = {
   project: string
   summary: string
   detail?: string | null
+  anchors?: string[] | null
   actorId?: string | null
   agent?: string | null
 }
@@ -3134,7 +3361,7 @@ const LOG_TRIM_BYTES = 48 * 1024
  * record that is never written is worth nothing. A conflict means another agent
  * wrote first, so the entry is re-applied on top of theirs.
  */
-const recordProgress = async (event: ResolverEvent<ProgressArgs>): Promise<{ objectId: string; revisionId: string; updatedAt: string }> => {
+const appendToLog = async (event: ResolverEvent<ProgressArgs>): Promise<{ objectId: string; revisionId: string; updatedAt: string }> => {
   const member = await requireMember(event)
   const { project, summary } = event.arguments
   const agent = event.arguments.agent ?? 'unknown-agent'
@@ -3221,6 +3448,29 @@ const recordProgress = async (event: ResolverEvent<ProgressArgs>): Promise<{ obj
   }
 
   throw new Error('could not append to the log: it is being written to faster than this can retry')
+}
+
+/**
+ * The log entry, and what is still open on the thing it was about.
+ *
+ * The anchors are read and not written. A log is one object appended to for the
+ * life of a project, so a tag added per call would reach the forty-tag cap and
+ * start failing every write — the log's own filing stays `workLogTag(project)`,
+ * which is what it has always been.
+ *
+ * With none given, the project's tag stands in — built with
+ * `captureProjectTag`, which is the function `capture` files a line under, and
+ * not `workLogTag`, which is where the log itself is filed. The two agree on an
+ * ordinary name and part company on `Repo: Foo Bar`, where one keeps the space
+ * after the colon as a hyphen and the other trims it. What is being looked for
+ * here is a line `capture` wrote, so it is built the way `capture` built it.
+ */
+const recordProgress = async (event: ResolverEvent<ProgressArgs>) => {
+  const written = await appendToLog(event)
+  const asked = event.arguments.anchors ?? []
+  const fallback = captureProjectTag(event.arguments.project)
+  const anchors = asked.length > 0 ? asked : fallback ? [fallback] : []
+  return { ...written, ...(await openTasksAfterWrite(anchors, 'recordProgress')) }
 }
 
 type FindingArgs = {
@@ -3388,6 +3638,10 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
         projectScope: (workspace.projectScope ?? []) as string[],
       }),
     }),
+    // Last, and after the write: a phase that just ended is when a task under
+    // the same anchors is finished, and nothing else would put it in front of
+    // whoever could finish it.
+    ...(await openTasksAfterWrite(anchors, 'recordFinding')),
   }
 }
 
@@ -4059,6 +4313,9 @@ export const handler = async (event: ResolverEvent<never>) => {
         // Nobody holds a finished task. Leaving the address on would keep it in
         // the holder's own queries forever.
         address: 'release',
+        // The one transition with an outcome to point at. Taking a task and
+        // getting stuck on one produce nothing to name.
+        acceptsEvidence: true,
         line: (actor) => `Finished by ${actor}`,
       })
     case 'blockTask':

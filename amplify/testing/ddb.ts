@@ -35,6 +35,14 @@ export type DdbEvent = {
    * and consistency is exactly what a comparison against an index depends on.
    */
   consistentRead?: boolean
+  /**
+   * The secondary index a query drives on, where it names one.
+   *
+   * What separates a listing from the reads around it: a handler that queries
+   * `byTag` also queries the same table by primary key, and a hook that could
+   * not tell them apart would have to break both to break either.
+   */
+  index?: string
 }
 
 export type DdbProxy = {
@@ -64,13 +72,16 @@ export const startDdbProxy = async (upstream: string): Promise<DdbProxy> => {
     let table: string | undefined
     let tables: string[] | undefined
     let consistentRead: boolean | undefined
+    let index: string | undefined
     try {
       const parsed = JSON.parse(body.toString('utf8')) as {
         TableName?: string
         ConsistentRead?: boolean
+        IndexName?: string
         RequestItems?: Record<string, { ConsistentRead?: boolean }>
       }
       table = parsed.TableName
+      index = parsed.IndexName
       consistentRead = parsed.ConsistentRead
       if (parsed.RequestItems) {
         tables = Object.keys(parsed.RequestItems)
@@ -82,7 +93,13 @@ export const startDdbProxy = async (upstream: string): Promise<DdbProxy> => {
       // A body that is not JSON is not something to hook on; forward it anyway.
     }
 
-    await hooks.onRequest?.({ operation: target.split('.').pop() ?? '', table, tables, consistentRead })
+    await hooks.onRequest?.({
+      operation: target.split('.').pop() ?? '',
+      table,
+      tables,
+      consistentRead,
+      index,
+    })
 
     const upstreamResponse = await fetch(upstream, {
       method: 'POST',

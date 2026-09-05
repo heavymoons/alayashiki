@@ -87,15 +87,16 @@ const describeFile = `mutation Describe($objectId: String!, $artifactId: String!
   }
 }`
 
-const taskTransition = (field: string, extra = '') =>
-  `mutation Transition($objectId: String!, $note: String, ${extra ? '$waitingOn: String, ' : ''}$actorId: String, $agent: String) {
-  ${field}(objectId: $objectId, note: $note, ${extra ? 'waitingOn: $waitingOn, ' : ''}actorId: $actorId, agent: $agent) {
+/** The three transitions differ by one optional argument each, and by nothing else. */
+const taskTransition = (field: string, extra?: 'waitingOn' | 'evidence') =>
+  `mutation Transition($objectId: String!, $note: String, ${extra ? `$${extra}: String, ` : ''}$actorId: String, $agent: String) {
+  ${field}(objectId: $objectId, note: $note, ${extra ? `${extra}: $${extra}, ` : ''}actorId: $actorId, agent: $agent) {
     objectId revisionId updatedAt status
   }
 }`
 
 const claimTask = taskTransition('claimTask')
-const completeTask = taskTransition('completeTask')
+const completeTask = taskTransition('completeTask', 'evidence')
 const blockTask = taskTransition('blockTask', 'waitingOn')
 
 const listTasksByTag = `query TaggedTasks($tags: [String], $mine: Boolean, $status: String,
@@ -175,6 +176,8 @@ const recordFinding = `mutation Finding($anchors: [String]!, $type: String!, $ti
     actorId: $actorId, agent: $agent) {
     objectId revisionId updatedAt supersededObjectIds supersededTitles mayReplace
     placement { advice canonicalIn copyTo determined }
+    openTasks { objectId title status }
+    moreOpenTasks
   }
 }`
 
@@ -226,9 +229,13 @@ const listChanges = `query Changes($since: String, $limit: Int, $actorId: String
 }`
 
 const recordProgress = `mutation Progress($project: String!, $summary: String!, $detail: String,
-  $actorId: String, $agent: String) {
-  recordProgress(project: $project, summary: $summary, detail: $detail,
-    actorId: $actorId, agent: $agent) { objectId revisionId updatedAt }
+  $anchors: [String], $actorId: String, $agent: String) {
+  recordProgress(project: $project, summary: $summary, detail: $detail, anchors: $anchors,
+    actorId: $actorId, agent: $agent) {
+    objectId revisionId updatedAt
+    openTasks { objectId title status }
+    moreOpenTasks
+  }
 }`
 
 const listObjects = `query List($kind: String!, $limit: Int, $cursor: String, $actorId: String) {
@@ -523,14 +530,22 @@ export const tools: Tool[] = [
     name: 'complete_task',
     description:
       'Finish a task, in one call. It moves to done and stops being held by anyone. Say in the ' +
-      'note what actually came of it, so the next reader need not reconstruct it. If you cannot ' +
-      'tell whether it is finished, it did not say what finished meant — block_task instead and ' +
-      'ask.',
+      'note what actually came of it, so the next reader need not reconstruct it, and pass ' +
+      'evidence when something here came of it — the finding you just wrote, the file you left ' +
+      'behind. If you cannot tell whether it is finished, it did not say what finished meant — ' +
+      'block_task instead and ask.',
     inputSchema: {
       type: 'object',
       properties: {
         objectId: { type: 'string' },
         note: { type: 'string', description: 'What came of it, in a sentence or two.' },
+        evidence: {
+          type: 'string',
+          description:
+            'The objectId of what came of it, usually the finding you wrote at the end of the ' +
+            'work. Kept as a link rather than a sentence, so somebody can later ask what this ' +
+            'finding closed. It must exist and must not be the task itself.',
+        },
       },
       required: ['objectId'],
     },
@@ -964,6 +979,10 @@ export const tools: Tool[] = [
       'is what find_context shows, and what another agent judges before spending a read on the ' +
       'rest. If it grows past one sitting, split it by a narrower anchor rather than letting it ' +
       'sprawl. ' +
+      'The reply names the tasks still open under the same anchors. If this is what finished one of ' +
+      'them, close it with complete_task and say what came of it — nothing else will bring it back up. ' +
+      'When moreOpenTasks is true, others were left out: call find_context with the same anchors to ' +
+      'see them all. ' +
       `${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
@@ -1054,6 +1073,10 @@ export const tools: Tool[] = [
       'turn: a summary another agent could act on, rather than a transcript. Entries are events: ' +
       'keep them short and never revise them. What is true rather than what happened belongs in ' +
       'record_finding instead. ' +
+      'The reply names the tasks still open under the same anchors. If this is what finished one of ' +
+      'them, close it with complete_task and say what came of it — nothing else will bring it back up. ' +
+      'When moreOpenTasks is true, others were left out: call find_context with the same anchors to ' +
+      'see them all. ' +
       `${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
@@ -1061,6 +1084,15 @@ export const tools: Tool[] = [
         project: { type: 'string', description: 'Which project this belongs to. Reused across sessions and agents.' },
         summary: { type: 'string', description: 'One or two sentences another agent could act on.' },
         detail: { type: 'string', description: 'Optional specifics: decisions made, what is left, what to avoid.' },
+        anchors: {
+          type: 'array',
+          items: { type: 'string' },
+          maxItems: 5,
+          description:
+            'What this step was about: repo:, url: or project: tags, the same ones find_context ' +
+            'takes. They decide which open tasks come back, and are not stored on the log — a tag ' +
+            'per call would fill it. Without them the project name stands in.',
+        },
       },
       required: ['project', 'summary'],
     },
