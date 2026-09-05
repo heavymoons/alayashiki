@@ -292,9 +292,9 @@ const createObject = `mutation Create($kind: String!, $title: String!, $content:
 }`
 
 const updateObject = `mutation Update($objectId: String!, $expectedRevisionId: String!, $title: String,
-  $content: String, $tags: [String], $status: String, $dueAt: String, $actorId: String, $agent: String) {
+  $content: String, $tags: [String], $actorId: String, $agent: String) {
   updateObject(objectId: $objectId, expectedRevisionId: $expectedRevisionId, title: $title,
-    content: $content, tags: $tags, status: $status, dueAt: $dueAt, actorId: $actorId, agent: $agent) {
+    content: $content, tags: $tags, actorId: $actorId, agent: $agent) {
     objectId revisionId updatedAt
   }
 }`
@@ -1247,9 +1247,12 @@ export const tools: Tool[] = [
   {
     name: 'update_object',
     description:
-      `Write a new revision of a note or task. Pass the currentRevisionId you last read as ` +
-      `expectedRevisionId: if someone else changed it since, the call fails as a conflict instead ` +
-      `of overwriting their work. ${STORAGE_RULES}`,
+      `Write a new revision of a note or task's title, content or tags. Pass the currentRevisionId ` +
+      `you last read as expectedRevisionId: if someone else changed it since, the call fails as a ` +
+      `conflict instead of overwriting their work. Does not take a task's status or dueAt — those ` +
+      `move through claim_task, complete_task, block_task and clarify_task instead, and each of ` +
+      `those is also where the task's holder is checked; a status carried in here would skip that ` +
+      `check. ${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -1258,13 +1261,31 @@ export const tools: Tool[] = [
         title: { type: 'string' },
         content: { type: 'string' },
         tags: { type: 'array', items: { type: 'string' } },
-        status: { type: 'string', enum: [...TASK_STATUSES] },
-        dueAt: { type: 'string' },
       },
       required: ['objectId', 'expectedRevisionId'],
     },
     readOnly: false,
-    handler: async (args, ctx) => callAppSync(updateObject, { ...args, ...ctx }),
+    handler: async (args, ctx) => {
+      // The schema already leaves these out, but a caller can send whatever it
+      // likes: `tools/call` hands `arguments` to this handler unexamined, so an
+      // agent copying an older call, or a client that never looked at the
+      // schema, would otherwise change a task's status here and skip the
+      // holder check that claim_task, complete_task, block_task and
+      // clarify_task each make before they allow it — done, waiting, and
+      // next/scheduled/someday all have a tool of their own for exactly this
+      // reason, and letting either field through here would duplicate one of
+      // them without its guard.
+      if ('status' in args) {
+        throw new Error(
+          'update_object does not take status: use complete_task for done, block_task for ' +
+            'waiting, or clarify_task for next, scheduled or someday.',
+        )
+      }
+      if ('dueAt' in args) {
+        throw new Error('update_object does not take dueAt: use clarify_task to set it.')
+      }
+      return callAppSync(updateObject, { ...args, ...ctx })
+    },
   },
   {
     name: 'delete_object',

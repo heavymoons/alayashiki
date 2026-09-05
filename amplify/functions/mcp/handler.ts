@@ -367,7 +367,7 @@ const failure = (id: unknown, code: number, message: string) => ({
   error: { code, message },
 })
 
-const dispatch = async (
+export const dispatch = async (
   request: JsonRpcRequest,
   caller: Caller,
   requestId: string,
