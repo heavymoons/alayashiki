@@ -87,15 +87,16 @@ const describeFile = `mutation Describe($objectId: String!, $artifactId: String!
   }
 }`
 
-const taskTransition = (field: string, extra = '') =>
-  `mutation Transition($objectId: String!, $note: String, ${extra ? '$waitingOn: String, ' : ''}$actorId: String, $agent: String) {
-  ${field}(objectId: $objectId, note: $note, ${extra ? 'waitingOn: $waitingOn, ' : ''}actorId: $actorId, agent: $agent) {
+/** The three transitions differ by one optional argument each, and by nothing else. */
+const taskTransition = (field: string, extra?: 'waitingOn' | 'evidence') =>
+  `mutation Transition($objectId: String!, $note: String, ${extra ? `$${extra}: String, ` : ''}$actorId: String, $agent: String) {
+  ${field}(objectId: $objectId, note: $note, ${extra ? `${extra}: $${extra}, ` : ''}actorId: $actorId, agent: $agent) {
     objectId revisionId updatedAt status
   }
 }`
 
 const claimTask = taskTransition('claimTask')
-const completeTask = taskTransition('completeTask')
+const completeTask = taskTransition('completeTask', 'evidence')
 const blockTask = taskTransition('blockTask', 'waitingOn')
 
 const listTasksByTag = `query TaggedTasks($tags: [String], $mine: Boolean, $status: String,
@@ -529,14 +530,22 @@ export const tools: Tool[] = [
     name: 'complete_task',
     description:
       'Finish a task, in one call. It moves to done and stops being held by anyone. Say in the ' +
-      'note what actually came of it, so the next reader need not reconstruct it. If you cannot ' +
-      'tell whether it is finished, it did not say what finished meant — block_task instead and ' +
-      'ask.',
+      'note what actually came of it, so the next reader need not reconstruct it, and pass ' +
+      'evidence when something here came of it — the finding you just wrote, the file you left ' +
+      'behind. If you cannot tell whether it is finished, it did not say what finished meant — ' +
+      'block_task instead and ask.',
     inputSchema: {
       type: 'object',
       properties: {
         objectId: { type: 'string' },
         note: { type: 'string', description: 'What came of it, in a sentence or two.' },
+        evidence: {
+          type: 'string',
+          description:
+            'The objectId of what came of it, usually the finding you wrote at the end of the ' +
+            'work. Kept as a link rather than a sentence, so somebody can later ask what this ' +
+            'finding closed. It must exist and must not be the task itself.',
+        },
       },
       required: ['objectId'],
     },

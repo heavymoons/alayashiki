@@ -46,7 +46,7 @@ import { blobLive, blobReservation, reserveBlob } from '../shared/blobs'
 import { bumpTagPairs, updateTagStats } from '../shared/tagstats'
 import { artifactSnapshotOf, recoverSnapshot } from '../shared/snapshots'
 import type { ArtifactSnapshot } from '../shared/snapshots'
-import { isConflict } from '../shared/conflict'
+import { cancelledGuard, isConflict } from '../shared/conflict'
 import { ensureWorkspaceRef } from '../shared/workspace'
 import { newId, snippetOf } from '../../shared/ids'
 import {
@@ -56,6 +56,7 @@ import {
   kindTitlePk,
   kindUpdatedPk,
   kindUpdatedSk,
+  linkTag,
   normalizeName,
   parentNamePk,
   parentNameSk,
@@ -592,6 +593,23 @@ const writeRevision = async (args: {
   kind: ObjectKind
   facet?: NonNullable<TransactWriteCommandInput['TransactItems']>
   /**
+   * Conditions this write must not proceed without, each with what to say when
+   * it is the one that refused.
+   *
+   * A row this write only *refers* to — an object named as evidence — cannot be
+   * checked by reading it first: between the read and the write it can be
+   * deleted, and what is left behind is a reference to nothing. Checking it in
+   * the same transaction is the only way the reference and the row it names are
+   * decided together.
+   *
+   * They lead the transaction because `CancellationReasons` is positional, and
+   * their position is how a refusal here is told apart from a lost race.
+   */
+  guards?: readonly {
+    check: NonNullable<TransactWriteCommandInput['TransactItems']>[number]
+    failure: string
+  }[]
+  /**
    * Carried forward onto the new revision, for a write about a file's bytes
    * rather than about its body. Without it a revision would say the file has
    * no bytes, which is what every reader takes "no snapshot" to mean.
@@ -602,7 +620,10 @@ const writeRevision = async (args: {
   const { objectId, now } = args
   const body = await storeBody(objectId, revisionId, args.content)
 
+  const guards = args.guards ?? []
   const items: NonNullable<TransactWriteCommandInput['TransactItems']> = [
+    // First, so that a cancelled transaction can be read by position.
+    ...guards.map((guard) => guard.check),
     revisionItem({
       objectId,
       revisionId,
@@ -644,7 +665,15 @@ const writeRevision = async (args: {
     ...tagActions(objectId, now, args.beforeTags, args.afterTags),
   ]
 
-  await client.send(new TransactWriteCommand({ TransactItems: items }))
+  try {
+    await client.send(new TransactWriteCommand({ TransactItems: items }))
+  } catch (error) {
+    const refused = cancelledGuard(error, guards.length)
+    // Thrown as itself rather than as a conflict: nothing about retrying this
+    // would make the missing row appear.
+    if (refused !== undefined) throw new Error(guards[refused]!.failure)
+    throw error
+  }
   const changed = diffTags(args.beforeTags, args.afterTags)
   await updateTagStats(client, changed.added, changed.removed, now)
   await bumpTagPairs(client, args.beforeTags, args.afterTags, now)
@@ -1354,6 +1383,7 @@ type TaskActionArgs = {
   objectId: string
   note?: string | null
   waitingOn?: string | null
+  evidence?: string | null
   actorId?: string | null
   agent?: string | null
 }
@@ -1375,11 +1405,31 @@ const transitionTask = async (
     status: TaskStatus
     address?: 'self' | 'argument' | 'release'
     requireClaimable?: boolean
+    /** Whether this transition is one an object can be named as the outcome of. */
+    acceptsEvidence?: boolean
     line?: (actor: string) => string
   },
 ) => {
   const member = await requireMember(event)
   const { objectId } = event.arguments
+
+  /*
+   * What came of the task, as a link rather than a sentence.
+   *
+   * `objectId:` is the vocabulary a retired finding already uses to point at
+   * what replaced it, so a task closed against a finding is reachable the same
+   * way. A line in the body would read as well and index as nothing: the point
+   * is that somebody later can ask what this finding closed.
+   */
+  const evidence = intent.acceptsEvidence
+    ? event.arguments.evidence?.trim() || undefined
+    : undefined
+  if (evidence === objectId) {
+    // "The evidence that this is finished is this task" states nothing. It is
+    // also a second action on the same key, which a transaction refuses in
+    // words about DynamoDB rather than about the task.
+    throw new Error('a task cannot be its own evidence: name what came of it')
+  }
 
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const current = await loadObject(objectId)
@@ -1416,11 +1466,14 @@ const transitionTask = async (
           ? (event.arguments.waitingOn?.trim() || undefined)
           : undefined
     const after = mergeMachineTags(
-      addressedTo(
-        before.filter((tag) => !tag.startsWith('userId:')),
-        addressed,
-        intent.address !== undefined,
-      ),
+      [
+        ...addressedTo(
+          before.filter((tag) => !tag.startsWith('userId:')),
+          addressed,
+          intent.address !== undefined,
+        ),
+        ...(evidence ? [linkTag(evidence)] : []),
+      ],
       member.memberId,
     )
 
@@ -1455,6 +1508,24 @@ const transitionTask = async (
             String(current.createdAt),
           ),
         ],
+        // Checked here rather than read first. A read says the object was there
+        // a moment ago; this says it is there as the tag naming it is written,
+        // which is the only claim the tag is worth making.
+        guards: evidence
+          ? [
+              {
+                check: {
+                  ConditionCheck: {
+                    TableName: table('OBJECT_TABLE'),
+                    Key: { workspaceId: WORKSPACE_ID, objectId: evidence },
+                    ConditionExpression:
+                      'attribute_exists(objectId) AND attribute_not_exists(deletedAt)',
+                  },
+                },
+                failure: `no object ${evidence} to point at: evidence must name something that exists and has not been deleted`,
+              },
+            ]
+          : undefined,
       })
       console.log(
         JSON.stringify({
@@ -4215,6 +4286,9 @@ export const handler = async (event: ResolverEvent<never>) => {
         // Nobody holds a finished task. Leaving the address on would keep it in
         // the holder's own queries forever.
         address: 'release',
+        // The one transition with an outcome to point at. Taking a task and
+        // getting stuck on one produce nothing to name.
+        acceptsEvidence: true,
         line: (actor) => `Finished by ${actor}`,
       })
     case 'blockTask':

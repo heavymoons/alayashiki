@@ -1881,7 +1881,23 @@ const schema = a
     /** Finish a task, releasing whoever held it. */
     completeTask: a
       .mutation()
-      .arguments({ objectId: a.string().required(), note: a.string(), actorId: a.string(), agent: a.string() })
+      .arguments({
+        objectId: a.string().required(),
+        note: a.string(),
+        /**
+         * The objectId of what came of it — usually the finding written at the
+         * end of the work. Stored as an `objectId:` tag, which is the same
+         * vocabulary a retired finding uses to name what replaced it, so the
+         * link can be read back rather than only read.
+         *
+         * Checked inside the write's own transaction: an object read a moment
+         * earlier can be deleted before the tag naming it lands, and a tag
+         * pointing at nothing is worse than no tag.
+         */
+        evidence: a.string(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
       .returns(a.ref('TaskWriteResult'))
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),

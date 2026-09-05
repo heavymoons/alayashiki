@@ -128,3 +128,15 @@ describe('the writes that end a phase say what to do with what came back', () =>
   })
 })
 
+describe('complete_task can name what came of the task', () => {
+  it('offers evidence in its schema', () => {
+    const schema = toolByName.get('complete_task')?.inputSchema as {
+      properties?: Record<string, unknown>
+    }
+    expect(schema.properties?.evidence).toBeDefined()
+  })
+
+  it('says what to point it at, rather than leaving an id field unexplained', () => {
+    expect(toolByName.get('complete_task')?.description).toContain('evidence')
+  })
+})
