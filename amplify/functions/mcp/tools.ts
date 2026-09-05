@@ -1,6 +1,7 @@
 import { namespaceOf, similarTags, suggestTags } from '../../shared/vocabulary'
 import { STATUSES, TYPES } from '../../shared/vocabulary'
 import type { KnownTag } from '../../shared/vocabulary'
+import { CLARIFIABLE_STATUSES } from '../../shared/decisions'
 import {
   CONTEXT_DEFAULT_INCLUDES_TASKS,
   CONTEXT_KINDS,
@@ -99,11 +100,23 @@ const claimTask = taskTransition('claimTask')
 const completeTask = taskTransition('completeTask', 'evidence')
 const blockTask = taskTransition('blockTask', 'waitingOn')
 
+/** The fourth is not a transition: it decides what the task is, so it carries its own state. */
+const clarifyTask = `mutation Clarify($objectId: String!, $status: String!, $criteria: String!,
+  $forAgent: Boolean, $dueAt: String, $actorId: String, $agent: String) {
+  clarifyTask(objectId: $objectId, status: $status, criteria: $criteria, forAgent: $forAgent,
+    dueAt: $dueAt, actorId: $actorId, agent: $agent) {
+    objectId revisionId updatedAt status
+  }
+}`
+
 const listTasksByTag = `query TaggedTasks($tags: [String], $mine: Boolean, $status: String,
   $unheld: Boolean, $limit: Int, $cursor: String, $actorId: String) {
   listTasksByTag(tags: $tags, mine: $mine, status: $status, unheld: $unheld, limit: $limit,
     cursor: $cursor, actorId: $actorId) {
-    items { objectId title snippet tags status dueAt priority currentRevisionId updatedAt }
+    items {
+      objectId title snippet tags status dueAt priority holders availability
+      currentRevisionId updatedAt
+    }
     cursor
   }
 }`
@@ -111,7 +124,10 @@ const listTasksByTag = `query TaggedTasks($tags: [String], $mine: Boolean, $stat
 const listTasksByStatus = `query StatusTasks($status: String!, $limit: Int, $cursor: String,
   $actorId: String) {
   listTasks(status: $status, limit: $limit, cursor: $cursor, actorId: $actorId) {
-    items { objectId title snippet tags status dueAt priority currentRevisionId updatedAt }
+    items {
+      objectId title snippet tags status dueAt priority holders availability
+      currentRevisionId updatedAt
+    }
     cursor
   }
 }`
@@ -192,14 +208,31 @@ export const orientQuery = `query Orient($limit: Int, $actorId: String) {
     identity { workspaceRef label purpose projectScope describedAt }
     workspaceGuide { objectId title content truncated updatedAt }
     personalGuide { objectId title content truncated updatedAt }
-    myTasks { hasMore items { objectId title status dueAt } }
-    agentQueue { hasMore cursor items { objectId title status dueAt } }
-    inbox { hasMore items { objectId title status dueAt } }
+    myTasks { hasMore items { objectId title status dueAt tags holders availability } }
+    agentQueue { hasMore cursor items { objectId title status dueAt tags holders availability } }
+    inbox { hasMore items { objectId title status dueAt tags holders availability } }
     myRecent { objectId kind title snippet tags updatedAt lastEditedByActorId }
     recentElsewhere { objectId kind title snippet tags updatedAt lastEditedByActorId }
     vocabulary { namespace tags { tag count } }
   }
 }`
+
+/**
+ * Every query that answers with `TaskRow`s, kept in one place so a test can
+ * hold them all to the same selection.
+ *
+ * The resolver fills `holders` and `availability` on every row it builds, and
+ * that is worth nothing on a query that does not ask for them: the agent gets
+ * an empty `holders` and no way to tell "nobody is holding this" from "this
+ * listing did not look". `orient` was wired first and the two `list_tasks`
+ * drives were not, which is exactly that gap, in the one place an agent reads
+ * a whole inbox from. A new query answering with `TaskRow`s belongs here.
+ */
+export const TASK_ROW_QUERIES: Record<string, string> = {
+  listTasksByTag,
+  listTasksByStatus,
+  orient: orientQuery,
+}
 
 const reviewVocabulary = `query Review($limit: Int, $actorId: String) {
   reviewVocabulary(limit: $limit, actorId: $actorId) {
@@ -510,11 +543,59 @@ export const tools: Tool[] = [
     handler: async (args, ctx) => callAppSync(putFile, { ...args, ...ctx }),
   },
   {
+    name: 'clarify_task',
+    description:
+      'Say what a captured line actually is: which state it belongs in, and what would make it ' +
+      'finished. This is the step between capture and claim, and until it happens the task sits ' +
+      'in inbox saying nothing about who does it or when it is done — claim_task refuses it ' +
+      'there. The criteria go at the top of the body between markers, so clarifying again ' +
+      'replaces them rather than leaving two answers to one question, and everything else ' +
+      'written into the task is kept. Not for waiting, which is block_task and names who can ' +
+      'answer, and not for done, which is complete_task and takes the evidence. Refused while ' +
+      'another member holds it: what it is and what would finish it were agreed when they took ' +
+      'it.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        objectId: { type: 'string' },
+        status: {
+          type: 'string',
+          enum: [...CLARIFIABLE_STATUSES],
+          description:
+            'next is actionable now, scheduled is not until its date, someday is not now and ' +
+            'not forgotten. Putting a task away with someday releases your own hold on it.',
+        },
+        criteria: {
+          type: 'string',
+          description:
+            'What would make this finished, concretely enough that somebody else could tell. A ' +
+            'task whose completion only its author can judge is one only its author can do.',
+        },
+        forAgent: {
+          type: 'boolean',
+          description:
+            'Whether an agent may take this (context:agent). Leave it out and the offer stands ' +
+            'as it was — clarifying a date should neither make an offer nor withdraw one.',
+        },
+        dueAt: {
+          type: 'string',
+          description: 'Required by scheduled, which says nothing without it. ISO 8601.',
+        },
+      },
+      required: ['objectId', 'status', 'criteria'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(clarifyTask, { ...args, ...ctx }),
+  },
+  {
     name: 'claim_task',
     description:
-      'Take a task, in one call. It moves to next and is addressed to you, so nobody else starts ' +
-      'the same work — claim before you begin, not after. Refused if somebody else already holds ' +
-      'it, or if it was never offered to agents (context:agent); silence is not an invitation.',
+      'Take a task, in one call. It moves to next and is addressed to you — claim before you ' +
+      'begin, not after. Only a task already in next can be taken: one in inbox has not been ' +
+      'clarified, and scheduled and someday both mean not now. Refused if it was never offered ' +
+      'to agents (context:agent), since silence is not an invitation, and refused if another ' +
+      'member holds it. Holding is by member: it stops somebody else starting the same work, ' +
+      'and it does not stop a second agent of your own.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -533,7 +614,8 @@ export const tools: Tool[] = [
       'note what actually came of it, so the next reader need not reconstruct it, and pass ' +
       'evidence when something here came of it — the finding you just wrote, the file you left ' +
       'behind. If you cannot tell whether it is finished, it did not say what finished meant — ' +
-      'block_task instead and ask.',
+      'block_task instead and ask. A task that is already done is refused: what it closed ' +
+      'against is recorded, and a second closing would say it closed against two things.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -557,7 +639,9 @@ export const tools: Tool[] = [
     description:
       'Stop, and hand the task to whoever can unblock it. It moves to waiting and is addressed to ' +
       'them. This is how you escalate: ask the question here rather than guessing, and rather than ' +
-      'leaving the task looking as though it is still moving. Without waitingOn it simply waits.',
+      'leaving the task looking as though it is still moving. Without waitingOn it simply waits. A ' +
+      'task that is already done is refused: what it closed with is already on record, and a question ' +
+      'about it belongs in a new task.',
     inputSchema: {
       type: 'object',
       properties: {

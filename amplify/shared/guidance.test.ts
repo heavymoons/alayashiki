@@ -154,6 +154,17 @@ describe('guidance', () => {
     }
   })
 
+  it('names the tool that moves a task out of inbox, in both deliveries', () => {
+    // A sequence again: decide what the line is, then take it. An agent told
+    // only that "moving a task out of inbox is where the deciding happens" has
+    // to guess that a tool for it exists, and the one thing this workspace has
+    // measured is that it does not guess — the inbox stood still while the
+    // tools around it were used.
+    for (const text of [instructionsText(), agentsBlockText()]) {
+      expect(text).toContain('clarify_task')
+    }
+  })
+
   it('states the premise that decides where this may be connected', () => {
     // The judgement is made once per environment by a person, and both
     // deliveries have to say so — it is the thing that makes the rest safe.

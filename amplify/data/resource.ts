@@ -1000,6 +1000,21 @@ const schema = a
       /** Absent means undated; those sort last rather than disappearing. */
       dueAt: a.string(),
       priority: a.integer(),
+      /**
+       * Who the task is addressed to. Empty means nobody holds it.
+       *
+       * The same pair `ContextItem` carries, and here for the same reason: a
+       * session is offered these rows and has to be able to tell what it may
+       * take. Every listing that returns a `TaskRow` fills both in, so an empty
+       * `holders` says nobody holds it rather than that this query did not look.
+       */
+      holders: a.string().array(),
+      /**
+       * What a reader may do with it — `available`, `needsClarification`,
+       * `notOffered`, `notNow`, `heldBySelf`, `heldByOther`. Only `available` is
+       * an invitation to claim.
+       */
+      availability: a.string(),
       currentRevisionId: a.string().required(),
       updatedAt: a.string().required(),
     }),
@@ -1895,6 +1910,45 @@ const schema = a
          * pointing at nothing is worse than no tag.
          */
         evidence: a.string(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('TaskWriteResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Say what a captured line actually is: which state it belongs in, and what
+     * would make it finished.
+     *
+     * The step between capture and claim, and the one that had no tool. Without
+     * it the only way out of `inbox` was a generic update carrying the whole
+     * body and the revision it was read at — which is not a step performed in
+     * passing, so it was not performed, and nothing ever left the inbox.
+     *
+     * `waiting` and `done` are refused: those are `block_task` and
+     * `complete_task`, each of which takes something this does not carry — the
+     * member who can answer, and the evidence of what came of it.
+     */
+    clarifyTask: a
+      .mutation()
+      .arguments({
+        objectId: a.string().required(),
+        /** One of `next`, `scheduled` or `someday`. */
+        status: a.string().required(),
+        /**
+         * What would make this finished, concretely enough that somebody else
+         * could tell. Required, because a task whose completion only its author
+         * can judge is one only its author can do.
+         *
+         * Kept as a marked paragraph at the top of the body, so clarifying again
+         * replaces it rather than leaving two answers to one question.
+         */
+        criteria: a.string().required(),
+        /** Whether an agent may take it: sets or clears `context:agent`. Omitted leaves it. */
+        forAgent: a.boolean(),
+        /** Required by `scheduled`, which says nothing without it. */
+        dueAt: a.string(),
         actorId: a.string(),
         agent: a.string(),
       })

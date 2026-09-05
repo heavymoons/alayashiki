@@ -85,12 +85,16 @@ import {
   openCursor,
   sealCursor,
   captureProjectTag,
+  bodyWithCriteria,
   claimableByAgent,
+  clarifiableBy,
+  clarifiedTags,
   contextKinds,
   descriptionOversize,
   holdersOf,
   matchesContext,
   taskAvailability,
+  validateClarification,
   vocabularySignals,
 } from '../../shared/decisions'
 import { diffTags, mergeMachineTags } from '../../shared/tags'
@@ -1191,7 +1195,7 @@ type TasksArgs = {
  * index, so "undated" still appears — at the end, where it belongs.
  */
 const listTasks = async (event: ResolverEvent<TasksArgs>) => {
-  await requireMember(event)
+  const member = await requireMember(event)
   const status = event.arguments.status as TaskStatus
   const limit = Math.min(event.arguments.limit ?? 50, DRIVE_PAGE_SIZE)
 
@@ -1220,17 +1224,26 @@ const listTasks = async (event: ResolverEvent<TasksArgs>) => {
       // and a listing must not show one.
       .map((facet) => ({ facet, object: byId.get(String(facet.objectId)) }))
       .filter((row) => row.object && !row.object.deletedAt)
-      .map(({ facet, object }) => ({
-        objectId: String(facet.objectId),
-        title: String(object!.title),
-        snippet: object!.snippet ? String(object!.snippet) : undefined,
-        tags: (object!.tags ?? []) as string[],
-        status: String(facet.status),
-        dueAt: facet.dueAt ? String(facet.dueAt) : undefined,
-        priority: facet.priority !== undefined ? Number(facet.priority) : undefined,
-        currentRevisionId: String(object!.currentRevisionId),
-        updatedAt: String(object!.updatedAt),
-      })),
+      .map(({ facet, object }) => {
+        const tags = (object!.tags ?? []) as string[]
+        const status = String(facet.status)
+        return {
+          objectId: String(facet.objectId),
+          title: String(object!.title),
+          snippet: object!.snippet ? String(object!.snippet) : undefined,
+          tags,
+          status,
+          dueAt: facet.dueAt ? String(facet.dueAt) : undefined,
+          priority: facet.priority !== undefined ? Number(facet.priority) : undefined,
+          // Every producer of a `TaskRow` answers these, so that a row without
+          // them means "nobody holds it" rather than "this listing did not
+          // look" — which are the two readings a null would have.
+          holders: holdersOf(tags),
+          availability: taskAvailability({ status, tags, memberId: member.memberId }),
+          currentRevisionId: String(object!.currentRevisionId),
+          updatedAt: String(object!.updatedAt),
+        }
+      }),
     cursor: LastEvaluatedKey ? sealCursor(ref, LastEvaluatedKey) : undefined,
   }
 }
@@ -1385,6 +1398,11 @@ type TaskActionArgs = {
   note?: string | null
   waitingOn?: string | null
   evidence?: string | null
+  /** Clarifying only; see `clarifyTask`, which is what fills these in. */
+  status?: string | null
+  criteria?: string | null
+  forAgent?: boolean | null
+  dueAt?: string | null
   actorId?: string | null
   agent?: string | null
 }
@@ -1408,6 +1426,26 @@ const transitionTask = async (
     requireClaimable?: boolean
     /** Whether this transition is one an object can be named as the outcome of. */
     acceptsEvidence?: boolean
+    /**
+     * The states this transition refuses to move a task out of.
+     *
+     * `done` wherever it is set, for one reason in two shapes: a finished task
+     * has already said what came of it. Finishing it again with other evidence
+     * leaves two `objectId:` tags and nothing saying which closing was the real
+     * one, and clarifying it reopens work nobody said was unfinished — from a
+     * tool whose job is to say what a task is, not to decide it is not done.
+     * Claiming a task that is already `next` is the ordinary path, which is why
+     * that transition sets none of this.
+     */
+    refuseFrom?: readonly TaskStatus[]
+    /**
+     * Deciding what the task is, rather than moving it between states somebody
+     * has already decided.
+     *
+     * It writes the body and the tags where the other three write a line and an
+     * address, so it is the one intent that carries arguments of its own.
+     */
+    clarify?: { criteria: string; forAgent?: boolean | null; dueAt?: string | null }
     line?: (actor: string) => string
   },
 ) => {
@@ -1437,47 +1475,15 @@ const transitionTask = async (
     if (current.kind !== 'task') throw new Error('this is not a task')
 
     const before = await loadTags(objectId)
-    if (intent.requireClaimable && !claimableByAgent(before, member.memberId)) {
-      // Either it was not offered to agents, or somebody else is holding it.
-      // Both are refusals a caller can act on, and neither is a conflict.
-      const holders = holdersOf(before)
-      throw new Error(
-        holders.length > 0 && !holders.includes(member.memberId)
-          ? `this task is held by ${holders.join(', ')}`
-          : 'this task is not marked for agents (context:agent)',
-      )
-    }
 
-    const previous = await loadRevision(objectId, current.currentRevisionId)
-    const body = await readBody(previous)
-    const now = new Date().toISOString()
-    const note = event.arguments.note?.trim()
-    const content = intent.line
-      ? [body, `${intent.line(member.memberId)}${note ? `: ${note}` : ''} (${now})`]
-          .filter(Boolean)
-          .join('\n\n')
-      : body
-
-    // Who the task is addressed to is the whole of who holds it, so a transition
-    // that changes hands must replace the address rather than add to it.
-    const addressed =
-      intent.address === 'self'
-        ? member.memberId
-        : intent.address === 'argument'
-          ? (event.arguments.waitingOn?.trim() || undefined)
-          : undefined
-    const after = mergeMachineTags(
-      [
-        ...addressedTo(
-          before.filter((tag) => !tag.startsWith('userId:')),
-          addressed,
-          intent.address !== undefined,
-        ),
-        ...(evidence ? [linkTag(evidence)] : []),
-      ],
-      member.memberId,
-    )
-
+    /*
+     * What state the task is in, read before anything is decided about it.
+     *
+     * Every guard below is about where the task already is, and until this was
+     * read there was nothing to guard with: `claim_task` took tasks straight out
+     * of `inbox`, and `complete_task` finished a finished task a second time.
+     * Consistently, because a stale status here would let both back in.
+     */
     const facet = (
       await client.send(
         new GetCommand({
@@ -1487,6 +1493,68 @@ const transitionTask = async (
         }),
       )
     ).Item
+    const status = String(facetOf(objectId, facet, 'transitionTask').status)
+
+    if (intent.refuseFrom?.includes(status as TaskStatus)) {
+      throw new Error(`this task is already ${status}, and what came of it is already recorded`)
+    }
+
+    if (intent.requireClaimable) {
+      // Not offered to agents, not actionable now, or somebody else is holding
+      // it. All three are refusals a caller can act on, and none is a conflict.
+      const claimable = claimableByAgent({ status, tags: before, memberId: member.memberId })
+      if (!claimable.ok) throw new Error(claimable.reason)
+    }
+
+    if (intent.clarify) {
+      const allowed = clarifiableBy(before, member.memberId)
+      if (!allowed.ok) throw new Error(allowed.reason)
+    }
+
+    const previous = await loadRevision(objectId, current.currentRevisionId)
+    const body = await readBody(previous)
+    const now = new Date().toISOString()
+    const note = event.arguments.note?.trim()
+    let content = intent.line
+      ? [body, `${intent.line(member.memberId)}${note ? `: ${note}` : ''} (${now})`]
+          .filter(Boolean)
+          .join('\n\n')
+      : body
+
+    if (intent.clarify) {
+      const rewritten = bodyWithCriteria(body, intent.clarify.criteria)
+      // Refused rather than repaired, and refused before anything is written:
+      // the body is the only place the task says what it is.
+      if (!rewritten.ok) throw new Error(rewritten.reason)
+      content = rewritten.content
+    }
+
+    // Who the task is addressed to is the whole of who holds it, so a transition
+    // that changes hands must replace the address rather than add to it.
+    const addressed =
+      intent.address === 'self'
+        ? member.memberId
+        : intent.address === 'argument'
+          ? (event.arguments.waitingOn?.trim() || undefined)
+          : undefined
+    const kept = before.filter((tag) => !tag.startsWith('userId:'))
+    // Clarifying says who a task is *offered* to and, putting it away, that the
+    // caller no longer owes it. The other three say who holds it now.
+    const routed = intent.clarify
+      ? clarifiedTags({
+          tags: kept,
+          status: intent.status,
+          forAgent: intent.clarify.forAgent,
+          memberId: member.memberId,
+        })
+      : addressedTo(kept, addressed, intent.address !== undefined)
+    const after = mergeMachineTags(
+      [...routed, ...(evidence ? [linkTag(evidence)] : [])],
+      member.memberId,
+    )
+
+    // Omitted means unchanged, as everywhere else a task is edited in part.
+    const dueAt = intent.clarify?.dueAt?.trim() || (facet?.dueAt as string | undefined)
 
     try {
       const written = await writeRevision({
@@ -1504,7 +1572,7 @@ const transitionTask = async (
           taskFacetItem(
             objectId,
             intent.status,
-            facet?.dueAt as string | undefined,
+            dueAt,
             facet?.priority as number | undefined,
             String(current.createdAt),
           ),
@@ -1544,6 +1612,42 @@ const transitionTask = async (
   }
 
   throw new Error('this task is being changed faster than this can retry')
+}
+
+type ClarifyArgs = TaskActionArgs & { status: string; criteria: string }
+
+/**
+ * Deciding what a captured line actually is, in one call.
+ *
+ * This is the step that was missing, and its absence is why nothing ever left
+ * the inbox: a line is captured with no owner and no completion condition, and
+ * every route out of that state was a generic edit that asked the caller to
+ * read the object, hold its revision id and re-send its whole body. That is not
+ * a step an agent performs in passing, so it was not performed at all — the
+ * same reason the three transitions resolve their own compare-and-swap, and
+ * this resolves it the same way, through `transitionTask`.
+ *
+ * What it will not do is `waiting` or `done`. Handing a task to whoever can
+ * answer is `block_task`, which also asks them the question; finishing it is
+ * `complete_task`, which takes the evidence of what came of it. Two tools
+ * answering the same request means one of them is writing a record of something
+ * that did not happen.
+ */
+const clarifyTask = async (event: ResolverEvent<ClarifyArgs>) => {
+  const status = String(event.arguments.status ?? '')
+  const decided = validateClarification({ status, dueAt: event.arguments.dueAt })
+  if (!decided.ok) throw new Error(decided.reason)
+
+  return transitionTask(event as unknown as ResolverEvent<TaskActionArgs>, {
+    status: status as TaskStatus,
+    // Refused rather than reopened: see `refuseFrom`.
+    refuseFrom: ['done'],
+    clarify: {
+      criteria: String(event.arguments.criteria ?? ''),
+      forAgent: event.arguments.forAgent,
+      dueAt: event.arguments.dueAt,
+    },
+  })
 }
 
 type PutFileArgs = {
@@ -2075,6 +2179,11 @@ const queryTasksByTag = async (args: {
   driveTags: readonly string[]
   statuses?: readonly string[]
   /**
+   * Who is asking, which is half of what `availability` means: the same task is
+   * `heldBySelf` to one caller and `heldByOther` to the next.
+   */
+  memberId: string
+  /**
    * Only tasks nobody holds.
    *
    * What `orient` offers to agents is exactly this set, and without it there is
@@ -2201,6 +2310,12 @@ const queryTasksByTag = async (args: {
             status,
             dueAt: read.dueAt ? String(read.dueAt) : undefined,
             priority: read.priority !== undefined ? Number(read.priority) : undefined,
+            // Said here rather than left to the reader, for the reason
+            // `find_context` says it: a caller handed a status and a bag of
+            // tags has to re-derive the rule about who may take what, and a
+            // reader that derives it differently claims what is not on offer.
+            holders: holdersOf(tags),
+            availability: taskAvailability({ status, tags, memberId: args.memberId }),
             currentRevisionId: String(object.currentRevisionId),
             updatedAt: String(object.updatedAt),
           },
@@ -2267,6 +2382,7 @@ const listTasksByTag = async (event: ResolverEvent<TaggedTasksArgs>) => {
     unheld: Boolean(event.arguments.unheld),
     limit,
     cursor: event.arguments.cursor,
+    memberId: member.memberId,
     workspaceRef: await workspaceRef(),
   })
   return { items, cursor }
@@ -2474,6 +2590,7 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
     driveTags: [addressedTag(member.memberId)],
     statuses: ['next', 'waiting'],
     limit: ORIENT_TASK_LIMIT,
+    memberId: member.memberId,
     workspaceRef: ref,
   })
 
@@ -2494,6 +2611,7 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
     statuses: ['next'],
     unheld: true,
     limit: ORIENT_TASK_LIMIT,
+    memberId: member.memberId,
     workspaceRef: ref,
   })
   // The two lists are disjoint while holding is said by addressing: a task in
@@ -2525,17 +2643,23 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
     .map((facet) => ({ facet, object: inboxById.get(String(facet.objectId)) }))
     // Hydrate, then filter: the index knows nothing about tombstones.
     .filter((row) => row.object && !row.object.deletedAt)
-    .map(({ facet, object }) => ({
-      objectId: String(facet.objectId),
-      title: String(object!.title),
-      snippet: object!.snippet ? String(object!.snippet) : undefined,
-      tags: (object!.tags ?? []) as string[],
-      status: String(facet.status),
-      dueAt: facet.dueAt ? String(facet.dueAt) : undefined,
-      priority: facet.priority !== undefined ? Number(facet.priority) : undefined,
-      currentRevisionId: String(object!.currentRevisionId),
-      updatedAt: String(object!.updatedAt),
-    }))
+    .map(({ facet, object }) => {
+      const tags = (object!.tags ?? []) as string[]
+      const status = String(facet.status)
+      return {
+        objectId: String(facet.objectId),
+        title: String(object!.title),
+        snippet: object!.snippet ? String(object!.snippet) : undefined,
+        tags,
+        status,
+        dueAt: facet.dueAt ? String(facet.dueAt) : undefined,
+        priority: facet.priority !== undefined ? Number(facet.priority) : undefined,
+        holders: holdersOf(tags),
+        availability: taskAvailability({ status, tags, memberId: member.memberId }),
+        currentRevisionId: String(object!.currentRevisionId),
+        updatedAt: String(object!.updatedAt),
+      }
+    })
 
   // Mine leads: a member reads mostly what they themselves changed.
   const { Items: mine } = await client.send(
@@ -4316,14 +4440,24 @@ export const handler = async (event: ResolverEvent<never>) => {
         // The one transition with an outcome to point at. Taking a task and
         // getting stuck on one produce nothing to name.
         acceptsEvidence: true,
+        // Which is also why finishing twice is refused: the second call would
+        // add a second `objectId:` tag beside the first.
+        refuseFrom: ['done'],
         line: (actor) => `Finished by ${actor}`,
       })
+    case 'clarifyTask':
+      return clarifyTask(event as unknown as ResolverEvent<ClarifyArgs>)
     case 'blockTask':
       return transitionTask(event as unknown as ResolverEvent<TaskActionArgs>, {
         status: 'waiting',
         // Handing it to whoever can unblock it — an agent escalating to a person
         // is exactly this call.
         address: 'argument',
+        // And not out of `done`, for the reason the other two refuse it: a
+        // finished task has already recorded what came of it, and this would
+        // quietly make it unfinished again — while addressing it to somebody
+        // who was never asked anything.
+        refuseFrom: ['done'],
         line: (actor) => `Blocked, raised by ${actor}`,
       })
     case 'putFile':
