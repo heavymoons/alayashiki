@@ -202,9 +202,9 @@ export const orientQuery = `query Orient($limit: Int, $actorId: String) {
     identity { workspaceRef label purpose projectScope describedAt }
     workspaceGuide { objectId title content truncated updatedAt }
     personalGuide { objectId title content truncated updatedAt }
-    myTasks { hasMore items { objectId title status dueAt } }
-    agentQueue { hasMore cursor items { objectId title status dueAt } }
-    inbox { hasMore items { objectId title status dueAt } }
+    myTasks { hasMore items { objectId title status dueAt tags holders availability } }
+    agentQueue { hasMore cursor items { objectId title status dueAt tags holders availability } }
+    inbox { hasMore items { objectId title status dueAt tags holders availability } }
     myRecent { objectId kind title snippet tags updatedAt lastEditedByActorId }
     recentElsewhere { objectId kind title snippet tags updatedAt lastEditedByActorId }
     vocabulary { namespace tags { tag count } }

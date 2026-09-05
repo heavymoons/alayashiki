@@ -144,3 +144,51 @@ describe.skipIf(!available)('finishing a task that is already finished', () => {
   })
 })
 
+describe.skipIf(!available)('what orientation says about who holds what', () => {
+  type OrientTask = { objectId: string; holders?: string[]; availability?: string }
+  type Orientation = {
+    myTasks: { items: OrientTask[] }
+    agentQueue: { items: OrientTask[] }
+    inbox: { items: OrientTask[] }
+  }
+
+  it('names the holder and what the caller may do, on every list it returns', async () => {
+    const mine = await aTask('taken by the caller', 'next', ['context:agent'])
+    await call('claimTask', { objectId: mine.objectId })
+    const offered = await aTask('nobody has taken this', 'next', ['context:agent'])
+    await aTask('still undecided')
+
+    const orientation = (await query('orient', {})) as unknown as Orientation
+
+    const held = orientation.myTasks.items.find((row) => row.objectId === mine.objectId)
+    expect(held?.holders).toEqual([me])
+    expect(held?.availability).toBe('heldBySelf')
+
+    // The one list that invites a claim has to be able to say so, and an empty
+    // holders here means nobody holds it rather than that orient did not look.
+    const free = orientation.agentQueue.items.find((row) => row.objectId === offered.objectId)
+    expect(free?.holders).toEqual([])
+    expect(free?.availability).toBe('available')
+
+    // The inbox shows the longest-waiting few rather than the newest, so this
+    // asks about the rows it did return: every one of them is a captured line
+    // nobody has decided about, and that is what the field has to say.
+    expect(orientation.inbox.items.length).toBeGreaterThan(0)
+    for (const row of orientation.inbox.items) {
+      expect(row.availability).toBe('needsClarification')
+    }
+  })
+
+  it('calls the same task somebody else\'s when somebody else has it', async () => {
+    const task = await aTask('theirs, not yours', 'next', ['context:agent'])
+    await call('claimTask', { objectId: task.objectId }, other)
+
+    const theirs = (await query('listTasksByTag', {
+      tags: ['context:agent'],
+      status: 'next',
+    })) as unknown as { items: OrientTask[] }
+    const row = theirs.items.find((item) => item.objectId === task.objectId)
+    expect(row?.holders).toEqual([other])
+    expect(row?.availability).toBe('heldByOther')
+  })
+})

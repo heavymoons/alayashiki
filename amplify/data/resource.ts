@@ -1000,6 +1000,21 @@ const schema = a
       /** Absent means undated; those sort last rather than disappearing. */
       dueAt: a.string(),
       priority: a.integer(),
+      /**
+       * Who the task is addressed to. Empty means nobody holds it.
+       *
+       * The same pair `ContextItem` carries, and here for the same reason: a
+       * session is offered these rows and has to be able to tell what it may
+       * take. Every listing that returns a `TaskRow` fills both in, so an empty
+       * `holders` says nobody holds it rather than that this query did not look.
+       */
+      holders: a.string().array(),
+      /**
+       * What a reader may do with it — `available`, `needsClarification`,
+       * `notOffered`, `notNow`, `heldBySelf`, `heldByOther`. Only `available` is
+       * an invitation to claim.
+       */
+      availability: a.string(),
       currentRevisionId: a.string().required(),
       updatedAt: a.string().required(),
     }),

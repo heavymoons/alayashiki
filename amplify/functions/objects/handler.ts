@@ -1195,7 +1195,7 @@ type TasksArgs = {
  * index, so "undated" still appears — at the end, where it belongs.
  */
 const listTasks = async (event: ResolverEvent<TasksArgs>) => {
-  await requireMember(event)
+  const member = await requireMember(event)
   const status = event.arguments.status as TaskStatus
   const limit = Math.min(event.arguments.limit ?? 50, DRIVE_PAGE_SIZE)
 
@@ -1224,17 +1224,26 @@ const listTasks = async (event: ResolverEvent<TasksArgs>) => {
       // and a listing must not show one.
       .map((facet) => ({ facet, object: byId.get(String(facet.objectId)) }))
       .filter((row) => row.object && !row.object.deletedAt)
-      .map(({ facet, object }) => ({
-        objectId: String(facet.objectId),
-        title: String(object!.title),
-        snippet: object!.snippet ? String(object!.snippet) : undefined,
-        tags: (object!.tags ?? []) as string[],
-        status: String(facet.status),
-        dueAt: facet.dueAt ? String(facet.dueAt) : undefined,
-        priority: facet.priority !== undefined ? Number(facet.priority) : undefined,
-        currentRevisionId: String(object!.currentRevisionId),
-        updatedAt: String(object!.updatedAt),
-      })),
+      .map(({ facet, object }) => {
+        const tags = (object!.tags ?? []) as string[]
+        const status = String(facet.status)
+        return {
+          objectId: String(facet.objectId),
+          title: String(object!.title),
+          snippet: object!.snippet ? String(object!.snippet) : undefined,
+          tags,
+          status,
+          dueAt: facet.dueAt ? String(facet.dueAt) : undefined,
+          priority: facet.priority !== undefined ? Number(facet.priority) : undefined,
+          // Every producer of a `TaskRow` answers these, so that a row without
+          // them means "nobody holds it" rather than "this listing did not
+          // look" — which are the two readings a null would have.
+          holders: holdersOf(tags),
+          availability: taskAvailability({ status, tags, memberId: member.memberId }),
+          currentRevisionId: String(object!.currentRevisionId),
+          updatedAt: String(object!.updatedAt),
+        }
+      }),
     cursor: LastEvaluatedKey ? sealCursor(ref, LastEvaluatedKey) : undefined,
   }
 }
@@ -2170,6 +2179,11 @@ const queryTasksByTag = async (args: {
   driveTags: readonly string[]
   statuses?: readonly string[]
   /**
+   * Who is asking, which is half of what `availability` means: the same task is
+   * `heldBySelf` to one caller and `heldByOther` to the next.
+   */
+  memberId: string
+  /**
    * Only tasks nobody holds.
    *
    * What `orient` offers to agents is exactly this set, and without it there is
@@ -2296,6 +2310,12 @@ const queryTasksByTag = async (args: {
             status,
             dueAt: read.dueAt ? String(read.dueAt) : undefined,
             priority: read.priority !== undefined ? Number(read.priority) : undefined,
+            // Said here rather than left to the reader, for the reason
+            // `find_context` says it: a caller handed a status and a bag of
+            // tags has to re-derive the rule about who may take what, and a
+            // reader that derives it differently claims what is not on offer.
+            holders: holdersOf(tags),
+            availability: taskAvailability({ status, tags, memberId: args.memberId }),
             currentRevisionId: String(object.currentRevisionId),
             updatedAt: String(object.updatedAt),
           },
@@ -2362,6 +2382,7 @@ const listTasksByTag = async (event: ResolverEvent<TaggedTasksArgs>) => {
     unheld: Boolean(event.arguments.unheld),
     limit,
     cursor: event.arguments.cursor,
+    memberId: member.memberId,
     workspaceRef: await workspaceRef(),
   })
   return { items, cursor }
@@ -2569,6 +2590,7 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
     driveTags: [addressedTag(member.memberId)],
     statuses: ['next', 'waiting'],
     limit: ORIENT_TASK_LIMIT,
+    memberId: member.memberId,
     workspaceRef: ref,
   })
 
@@ -2589,6 +2611,7 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
     statuses: ['next'],
     unheld: true,
     limit: ORIENT_TASK_LIMIT,
+    memberId: member.memberId,
     workspaceRef: ref,
   })
   // The two lists are disjoint while holding is said by addressing: a task in
@@ -2620,17 +2643,23 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
     .map((facet) => ({ facet, object: inboxById.get(String(facet.objectId)) }))
     // Hydrate, then filter: the index knows nothing about tombstones.
     .filter((row) => row.object && !row.object.deletedAt)
-    .map(({ facet, object }) => ({
-      objectId: String(facet.objectId),
-      title: String(object!.title),
-      snippet: object!.snippet ? String(object!.snippet) : undefined,
-      tags: (object!.tags ?? []) as string[],
-      status: String(facet.status),
-      dueAt: facet.dueAt ? String(facet.dueAt) : undefined,
-      priority: facet.priority !== undefined ? Number(facet.priority) : undefined,
-      currentRevisionId: String(object!.currentRevisionId),
-      updatedAt: String(object!.updatedAt),
-    }))
+    .map(({ facet, object }) => {
+      const tags = (object!.tags ?? []) as string[]
+      const status = String(facet.status)
+      return {
+        objectId: String(facet.objectId),
+        title: String(object!.title),
+        snippet: object!.snippet ? String(object!.snippet) : undefined,
+        tags,
+        status,
+        dueAt: facet.dueAt ? String(facet.dueAt) : undefined,
+        priority: facet.priority !== undefined ? Number(facet.priority) : undefined,
+        holders: holdersOf(tags),
+        availability: taskAvailability({ status, tags, memberId: member.memberId }),
+        currentRevisionId: String(object!.currentRevisionId),
+        updatedAt: String(object!.updatedAt),
+      }
+    })
 
   // Mine leads: a member reads mostly what they themselves changed.
   const { Items: mine } = await client.send(
