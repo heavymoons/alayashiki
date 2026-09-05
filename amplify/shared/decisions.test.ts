@@ -1133,11 +1133,20 @@ describe('an edit to a task body that is not a clarification', () => {
     ).toEqual({ ok: true })
   })
 
-  it('lets a body that never carried a block be written however it likes', async () => {
-    // Including into a shape this cannot read. There is nothing here to
-    // defend, and refusing would mean a task could never be given a body
-    // containing the markers as text.
+  it('lets a body that never carried a block be written a shape this cannot read', async () => {
+    // There is nothing here to defend, and refusing would mean a task could
+    // never be given a body containing the markers as text.
     expect(await keeps('just notes', `${CRITERIA_OPEN}\nhalf a pair`)).toEqual({ ok: true })
+  })
+
+  it('refuses to write a whole block where there was none', async () => {
+    // The other direction of the same theft. Left open, clarify_task would be
+    // the one route that can take criteria away and no route at all that has
+    // to be used to put them there — anybody could type the markers into a
+    // body and walk out with a task that looks agreed.
+    const verdict = await keeps('just notes', `${clarified}\n\njust notes`)
+    expect(verdict.ok).toBe(false)
+    expect(verdict.ok === false && verdict.reason).toContain('clarify_task decides')
   })
 
   it('lets a body whose markers were already unreadable be repaired', async () => {

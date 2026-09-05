@@ -468,15 +468,33 @@ export const bodyWithCriteria = (
  * A body whose markers were already unreadable is left alone. There is nothing
  * intact there to defend, and refusing would leave nobody able to repair it —
  * which is exactly what `bodyWithCriteria` tells whoever hits that case to do.
+ *
+ * Writing a block where there was none is refused all the same. Keeping only
+ * the losing direction would leave `clarify_task` the one route that can take
+ * criteria away and no route at all that has to be used to put them there:
+ * anybody could type the markers into a body and walk out with a task that
+ * looks agreed, on which this guard then closes. Deciding what would finish a
+ * task and deciding it is ready to be worked on are the same act, and that act
+ * is `clarify_task`.
  */
 export const contentKeepsCriteria = (
   before: string,
   after: string,
 ): { ok: true } | { ok: false; reason: string } => {
   const had = criteriaIn(before)
-  if (!had.ok || had.criteria === null) return { ok: true }
+  if (!had.ok) return { ok: true }
 
   const now = criteriaIn(after)
+  if (had.criteria === null) {
+    if (!now.ok || now.criteria === null) return { ok: true }
+    return {
+      ok: false,
+      reason:
+        'this edit writes what would finish this task, which clarify_task decides: it settles the ' +
+        'criteria and the status together, so a body cannot arrive carrying criteria on its own',
+    }
+  }
+
   if (!now.ok) {
     return {
       ok: false,
