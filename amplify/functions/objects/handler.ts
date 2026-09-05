@@ -507,6 +507,23 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
   assertWritableKind(kind)
   const content = event.arguments.content ?? ''
 
+  // The same door `updateObject` closes, on the way in. A body arriving with a
+  // criteria block already in it would be a task that looks agreed without
+  // `clarify_task` having agreed it — and from the next edit onwards the guard
+  // there would defend it. Refusing on both sides is what makes "criteria are
+  // written by one route" a fact rather than a habit of the update path.
+  if (kind === 'task') {
+    const arriving = contentKeepsCriteria('', content)
+    if (!arriving.ok) throw new Error(arriving.reason)
+  }
+
+  // The same door `updateObject` closes, on the way in. A body arriving with a
+  // criteria block already in it would be a task that looks agreed without
+  // `clarify_task` having agreed it — and from the next edit onwards the guard
+  // there would defend it. Refusing on both sides is what makes "criteria are
+  // written by one route" a fact rather than a habit of the update path.
+
+
   // Callers that must find the object again without a lookup — the per-project
   // work log — supply the id; everything else gets a fresh one.
   const objectId = explicitObjectId ?? newId()

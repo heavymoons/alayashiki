@@ -338,6 +338,42 @@ describe.skipIf(!available)('a task somebody else is holding', () => {
  * block somebody agreed to finish against. Checked here against the resolver,
  * because a rule the screen keeps is a rule only the screen keeps.
  */
+describe.skipIf(!available)('a task created with a body of its own', () => {
+  it('refuses one that arrives already carrying criteria', async () => {
+    // The same door the generic update closes. Left open here, a task could be
+    // made to look agreed in one call, and every edit after it would be
+    // defended as though somebody had agreed it.
+    await expect(
+      call('createObject', {
+        kind: 'task',
+        title: 'agreed by nobody',
+        status: 'next',
+        content: `${CRITERIA_OPEN}\ndone when I say so\n${CRITERIA_CLOSE}`,
+      }),
+    ).rejects.toThrow(/clarify_task decides/)
+  })
+
+  it('takes one whose body merely mentions the markers', async () => {
+    // Refusing this would mean a task could never be given a body that talks
+    // about how criteria are written.
+    const made = await call('createObject', {
+      kind: 'task',
+      title: 'about the markers',
+      content: `the block starts with ${CRITERIA_OPEN} and that is all I know`,
+    })
+    expect((await read(made.objectId)).content).toContain(CRITERIA_OPEN)
+  })
+
+  it('leaves a note alone, whatever its body carries', async () => {
+    const made = await call('createObject', {
+      kind: 'note',
+      title: 'a note quoting a task',
+      content: `${CRITERIA_OPEN}\nnot a task, not criteria\n${CRITERIA_CLOSE}`,
+    })
+    expect((await read(made.objectId)).content).toContain('not a task, not criteria')
+  })
+})
+
 describe.skipIf(!available)('a task body written through the generic update', () => {
   const clarified = async (title: string, criteria: string) => {
     const task = await aTask(title)
