@@ -92,6 +92,7 @@ import {
   contentKeepsCriteria,
   contextKinds,
   descriptionOversize,
+  finishedTags,
   holdersOf,
   matchesContext,
   taskAvailability,
@@ -727,10 +728,6 @@ const updateObject = async (event: ResolverEvent<UpdateArgs>) => {
 
   const now = new Date().toISOString()
   const before = await loadTags(objectId)
-  const after = mergeMachineTags(
-    event.arguments.tags ?? before.filter((tag) => !tag.startsWith('userId:')),
-    member.memberId,
-  )
   // Read the facet before writing it: an update that only changes the title
   // must not send a `done` task back to `todo`, and an omitted due date means
   // "unchanged", not "cleared".
@@ -749,6 +746,25 @@ const updateObject = async (event: ResolverEvent<UpdateArgs>) => {
   const merged = mergedTaskFacet(facet, event.arguments)
   const status = merged.status as TaskStatus
   const { dueAt, priority } = merged
+  const was = facet?.status === undefined ? undefined : String(facet.status)
+
+  /*
+   * Arriving at `done` here is finishing, and is written down as such.
+   *
+   * The task screen saves its status field through this mutation, so this was
+   * the one path that could leave a finished task with its holder still on it —
+   * where `list_tasks(mine: true)` went on reporting it as that member's, since
+   * that listing is only filtered by status when a caller asks for one.
+   *
+   * Only on the way in. A later edit to a task that was already done would
+   * otherwise sign it over to whoever last touched its title.
+   */
+  const finishing = current.kind === 'task' && status === 'done' && was !== 'done'
+  const asked = event.arguments.tags ?? before.filter((tag) => !tag.startsWith('userId:'))
+  const after = mergeMachineTags(
+    finishing ? finishedTags(asked, member.memberId) : asked,
+    member.memberId,
+  )
 
   let written
   try {
@@ -1453,6 +1469,14 @@ const transitionTask = async (
   intent: {
     status: TaskStatus
     address?: 'self' | 'argument' | 'release'
+    /**
+     * The task is over: nobody holds it any more, and this member is who
+     * finished it.
+     *
+     * It stands where `address: 'release'` used to, because releasing was only
+     * half of what finishing does to the address — see `finishedTags`.
+     */
+    finished?: boolean
     requireClaimable?: boolean
     /** Whether this transition is one an object can be named as the outcome of. */
     acceptsEvidence?: boolean
@@ -1569,7 +1593,9 @@ const transitionTask = async (
           : undefined
     const kept = before.filter((tag) => !tag.startsWith('userId:'))
     // Clarifying says who a task is *offered* to and, putting it away, that the
-    // caller no longer owes it. The other three say who holds it now.
+    // caller no longer owes it. Finishing says who did it, which is the one
+    // thing releasing the address used to throw away. The rest say who holds it
+    // now.
     const routed = intent.clarify
       ? clarifiedTags({
           tags: kept,
@@ -1577,7 +1603,9 @@ const transitionTask = async (
           forAgent: intent.clarify.forAgent,
           memberId: member.memberId,
         })
-      : addressedTo(kept, addressed, intent.address !== undefined)
+      : intent.finished
+        ? finishedTags(kept, member.memberId)
+        : addressedTo(kept, addressed, intent.address !== undefined)
     const after = mergeMachineTags(
       [...routed, ...(evidence ? [linkTag(evidence)] : [])],
       member.memberId,
@@ -2749,7 +2777,7 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
     const tag = String(row.tag)
     // Machine-maintained namespaces name people and objects rather than
     // vocabulary; listing them would drown the part an agent has to choose from.
-    if (/^(userId|objectId|user):/.test(tag)) continue
+    if (/^(userId|objectId|user|finishedBy):/.test(tag)) continue
     const namespace = namespaceOf(tag)
     const bucket = grouped.get(namespace) ?? []
     bucket.push({ tag, count: Number(row.count ?? 0) })
@@ -4464,9 +4492,11 @@ export const handler = async (event: ResolverEvent<never>) => {
     case 'completeTask':
       return transitionTask(event as unknown as ResolverEvent<TaskActionArgs>, {
         status: 'done',
-        // Nobody holds a finished task. Leaving the address on would keep it in
-        // the holder's own queries forever.
-        address: 'release',
+        // Nobody holds a finished task, and leaving the address on would keep
+        // it in the holder's own queries forever — but releasing it alone threw
+        // away the only tag saying who did the work, which is why this writes
+        // `finishedBy:` in the same move.
+        finished: true,
         // The one transition with an outcome to point at. Taking a task and
         // getting stuck on one produce nothing to name.
         acceptsEvidence: true,

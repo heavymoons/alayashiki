@@ -146,3 +146,15 @@ export const normalizeName = (value: string): string => value.normalize('NFKC').
 export const participantTag = (memberId: string): string => `userId:${memberId}`
 export const addressedTag = (memberId: string): string => `user:${memberId}`
 export const linkTag = (objectId: string): string => `objectId:${objectId}`
+
+/**
+ * Who finished a task, as against `user:`, who owes one.
+ *
+ * One tag said both until now, and the two answers it gave were both wrong.
+ * Released on completion, the record of who did the work went with it; left in
+ * place, the task stayed in its holder's `list_tasks(mine: true)` forever. A
+ * namespace of its own is what lets a finished task be found by who finished
+ * it while driving neither the owed query nor the offer to agents — both of
+ * which read `user:`.
+ */
+export const finishedByTag = (memberId: string): string => `finishedBy:${memberId}`

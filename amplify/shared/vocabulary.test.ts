@@ -97,7 +97,15 @@ describe('normalizeTags', () => {
 
   it('leaves machine-maintained namespaces untouched', () => {
     // These carry ids. Folding their case would break the row they point at.
-    const machine = ['userId:87542A98-3051', 'objectId:AB-CD', 'agent:Claude Code', 'user:XY']
+    const machine = [
+      'userId:87542A98-3051',
+      'objectId:AB-CD',
+      'agent:Claude Code',
+      'user:XY',
+      // And the namespace itself has a capital in it, so folding would file
+      // every finished task under a tag nothing queries.
+      'finishedBy:87542A98-3051',
+    ]
     expect(normalizeTags(machine)).toEqual(machine)
   })
 })
@@ -127,6 +135,9 @@ describe('captureRoutingTags', () => {
     expect(() => captureRoutingTags(['project:x', 'context:agent'])).toThrow(/context:agent/)
     expect(() => captureRoutingTags(['user:member-1'])).toThrow(/decides nothing/)
     expect(() => captureRoutingTags(['userId:member-1'])).toThrow(/decides nothing/)
+    // Nothing is finished at the moment it is written down, and this tag is
+    // written by the transaction that finishes it rather than by a caller.
+    expect(() => captureRoutingTags(['finishedBy:member-1'])).toThrow(/decides nothing/)
   })
 })
 

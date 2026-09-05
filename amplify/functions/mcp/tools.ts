@@ -610,7 +610,9 @@ export const tools: Tool[] = [
   {
     name: 'complete_task',
     description:
-      'Finish a task, in one call. It moves to done and stops being held by anyone. Say in the ' +
+      'Finish a task, in one call. It moves to done, stops being held by anyone, and is tagged ' +
+      'finishedBy: with your member id — releasing the hold is what takes it out of what you owe, ' +
+      'and that tag is what keeps it findable as something you did. Say in the ' +
       'note what actually came of it, so the next reader need not reconstruct it, and pass ' +
       'evidence when something here came of it — the finding you just wrote, the file you left ' +
       'behind. If you cannot tell whether it is finished, it did not say what finished meant — ' +
@@ -702,7 +704,10 @@ export const tools: Tool[] = [
         tags: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Every one must be present. E.g. ["context:agent", "project:alayashiki"].',
+          description:
+            'Every one must be present. E.g. ["context:agent", "project:alayashiki"]. ' +
+            '"finishedBy:<memberId>" is what that member has finished, which mine cannot answer: ' +
+            'mine is an address, and a finished task is addressed to nobody.',
         },
         mine: { type: 'boolean', description: 'Only tasks addressed to you.' },
         status: {
