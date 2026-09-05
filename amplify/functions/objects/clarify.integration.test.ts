@@ -327,3 +327,114 @@ describe.skipIf(!available)('a task somebody else is holding', () => {
     expect((await read(objectId)).content).toContain('now stated')
   })
 })
+
+/**
+ * The criteria surviving a route that is not `clarify_task`.
+ *
+ * The MCP `update_object` tool refuses a task's status and dueAt, but nothing
+ * refuses its content, and the generic GraphQL mutation was deliberately left
+ * open — the web screen edits a task's body through it. So a raw call, an old
+ * client or an edit racing a clarification can all send text over the top of a
+ * block somebody agreed to finish against. Checked here against the resolver,
+ * because a rule the screen keeps is a rule only the screen keeps.
+ */
+describe.skipIf(!available)('a task created with a body of its own', () => {
+  it('refuses one that arrives already carrying criteria', async () => {
+    // The same door the generic update closes. Left open here, a task could be
+    // made to look agreed in one call, and every edit after it would be
+    // defended as though somebody had agreed it.
+    await expect(
+      call('createObject', {
+        kind: 'task',
+        title: 'agreed by nobody',
+        status: 'next',
+        content: `${CRITERIA_OPEN}\ndone when I say so\n${CRITERIA_CLOSE}`,
+      }),
+    ).rejects.toThrow(/clarify_task decides/)
+  })
+
+  it('takes one whose body merely mentions the markers', async () => {
+    // Refusing this would mean a task could never be given a body that talks
+    // about how criteria are written.
+    const made = await call('createObject', {
+      kind: 'task',
+      title: 'about the markers',
+      content: `the block starts with ${CRITERIA_OPEN} and that is all I know`,
+    })
+    expect((await read(made.objectId)).content).toContain(CRITERIA_OPEN)
+  })
+
+  it('leaves a note alone, whatever its body carries', async () => {
+    const made = await call('createObject', {
+      kind: 'note',
+      title: 'a note quoting a task',
+      content: `${CRITERIA_OPEN}\nnot a task, not criteria\n${CRITERIA_CLOSE}`,
+    })
+    expect((await read(made.objectId)).content).toContain('not a task, not criteria')
+  })
+})
+
+describe.skipIf(!available)('a task body written through the generic update', () => {
+  const clarified = async (title: string, criteria: string) => {
+    const task = await aTask(title)
+    await call('clarifyTask', { objectId: task.objectId, status: 'next', criteria })
+    return task.objectId
+  }
+
+  const rewrite = async (objectId: string, content: string) => {
+    const before = await read(objectId)
+    return call('updateObject', {
+      objectId,
+      expectedRevisionId: before.currentRevisionId,
+      content,
+    })
+  }
+
+  it('takes an edit that leaves the block where it is', async () => {
+    const objectId = await clarified('edited under the criteria', 'the suite is green')
+    const before = (await read(objectId)).content ?? ''
+    await rewrite(objectId, `${before}\n\nwhat I found while looking at this`)
+
+    const after = await read(objectId)
+    expect(after.content).toContain('what I found while looking at this')
+    expect(after.content).toContain('the suite is green')
+  })
+
+  it('refuses to let the block be dropped, and leaves the body as it was', async () => {
+    const objectId = await clarified('criteria dropped', 'the suite is green')
+    const before = (await read(objectId)).content
+    await expect(rewrite(objectId, 'only my own notes now')).rejects.toThrow(
+      /drops what would finish this task/,
+    )
+    expect((await read(objectId)).content).toBe(before)
+  })
+
+  it('refuses to let the block be rewritten, and names what does change it', async () => {
+    const objectId = await clarified('criteria rewritten', 'the suite is green')
+    await expect(
+      rewrite(objectId, `${CRITERIA_OPEN}\nwhatever I feel like\n${CRITERIA_CLOSE}`),
+    ).rejects.toThrow(/clarify_task/)
+    expect((await read(objectId)).content).toContain('the suite is green')
+  })
+
+  it('refuses to let the markers be broken', async () => {
+    const objectId = await clarified('markers broken', 'the suite is green')
+    await expect(rewrite(objectId, `${CRITERIA_OPEN}\nthe suite is green`)).rejects.toThrow(
+      /exactly one criteria block/,
+    )
+    expect((await read(objectId)).content).toContain(CRITERIA_CLOSE)
+  })
+
+  it('leaves a body alone when the update changes only the title', async () => {
+    // An omitted `content` is the body already there, which must not read as an
+    // edit that drops anything.
+    const objectId = await clarified('renamed, not rewritten', 'the suite is green')
+    const before = await read(objectId)
+    await call('updateObject', {
+      objectId,
+      expectedRevisionId: before.currentRevisionId,
+      title: 'a better name for it',
+    })
+    expect((await read(objectId)).content).toBe(before.content)
+  })
+})

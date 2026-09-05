@@ -370,15 +370,55 @@ export const CRITERIA_CLOSE = '<!-- /criteria -->'
 const occurrences = (text: string, needle: string): number => text.split(needle).length - 1
 
 /**
+ * What criteria a body carries, and what else is in it.
+ *
+ * `criteria: null` is a body with no markers at all, which is every task until
+ * somebody clarifies it. Anything other than exactly one complete pair at the
+ * very start is unreadable rather than repairable: one marker alone, two pairs,
+ * or a pair below prose is either a body somebody hand-edited or a rewrite that
+ * half-landed, and picking which pair is "the" criteria would move or delete
+ * text nobody asked to touch.
+ *
+ * Read here, in one place, because two callers ask the same question of a body
+ * from opposite ends — one about to write criteria into it, one about to let
+ * somebody else write over it — and a second copy of this parse is a second
+ * answer waiting to disagree with the first.
+ */
+export type CriteriaBlock =
+  | { ok: true; criteria: string | null; rest: string }
+  | { ok: false; reason: string }
+
+export const criteriaIn = (body: string): CriteriaBlock => {
+  const opens = occurrences(body, CRITERIA_OPEN)
+  const closes = occurrences(body, CRITERIA_CLOSE)
+  if (opens === 0 && closes === 0) return { ok: true, criteria: null, rest: body }
+
+  const open = body.indexOf(CRITERIA_OPEN)
+  const close = body.indexOf(CRITERIA_CLOSE)
+  if (opens !== 1 || closes !== 1 || close < open || body.slice(0, open).trim() !== '') {
+    return {
+      ok: false,
+      reason: 'this body does not carry exactly one criteria block at the top of it',
+    }
+  }
+
+  return {
+    ok: true,
+    criteria: body.slice(open + CRITERIA_OPEN.length, close).trim(),
+    // Everything after the closing marker, separators included: what a rewrite
+    // replaces is the criteria, not the task.
+    rest: body.slice(close + CRITERIA_CLOSE.length),
+  }
+}
+
+/**
  * A body carrying these criteria at the top of it, or a refusal that changes
  * nothing.
  *
- * Exactly one complete pair, at the very start, is what this manages. One
- * marker alone, two pairs, or a pair further down the body is refused rather
- * than repaired: each of those is either a body somebody hand-edited or a
- * rewrite that half-landed, and picking which pair is "the" criteria would move
- * or delete text nobody asked to touch. A refusal costs a call; a wrong guess
- * costs the body, and the body is the only place the task says anything.
+ * Exactly one complete pair, at the very start, is what this manages. Any other
+ * arrangement of markers is refused rather than repaired — see `criteriaIn` for
+ * why. A refusal costs a call; a wrong guess costs the body, and the body is
+ * the only place the task says anything.
  */
 export const bodyWithCriteria = (
   body: string,
@@ -397,15 +437,8 @@ export const bodyWithCriteria = (
   }
 
   const block = `${CRITERIA_OPEN}\n${text}\n${CRITERIA_CLOSE}`
-  const opens = occurrences(body, CRITERIA_OPEN)
-  const closes = occurrences(body, CRITERIA_CLOSE)
-  if (opens === 0 && closes === 0) {
-    return { ok: true, content: body.trim() === '' ? block : `${block}\n\n${body}` }
-  }
-
-  const open = body.indexOf(CRITERIA_OPEN)
-  const close = body.indexOf(CRITERIA_CLOSE)
-  if (opens !== 1 || closes !== 1 || close < open || body.slice(0, open).trim() !== '') {
+  const found = criteriaIn(body)
+  if (!found.ok) {
     return {
       ok: false,
       reason:
@@ -414,10 +447,79 @@ export const bodyWithCriteria = (
         'and clarify it again',
     }
   }
+  if (found.criteria === null) {
+    return { ok: true, content: body.trim() === '' ? block : `${block}\n\n${body}` }
+  }
 
-  // Everything after the closing marker is kept exactly as it was, separators
-  // included: what is being replaced is the criteria, not the task.
-  return { ok: true, content: `${block}${body.slice(close + CRITERIA_CLOSE.length)}` }
+  return { ok: true, content: `${block}${found.rest}` }
+}
+
+/**
+ * Whether an edit to a task's body leaves what would finish it where it was.
+ *
+ * `clarify_task` is the one route that writes criteria. It is not the one route
+ * that writes a body: the generic GraphQL update stays open to the web screen
+ * and to every other caller, so a raw `updateObject(content)`, an old client or
+ * a concurrent edit can send whatever text it likes over the top of a block
+ * somebody agreed to. A rule enforced only by the screen is not an invariant,
+ * so it is enforced where the body is written instead, and it says the same
+ * thing to all of them: keep the block, at the top, saying what it said.
+ *
+ * A body whose markers were already unreadable is left alone. There is nothing
+ * intact there to defend, and refusing would leave nobody able to repair it —
+ * which is exactly what `bodyWithCriteria` tells whoever hits that case to do.
+ *
+ * Writing a block where there was none is refused all the same. Keeping only
+ * the losing direction would leave `clarify_task` the one route that can take
+ * criteria away and no route at all that has to be used to put them there:
+ * anybody could type the markers into a body and walk out with a task that
+ * looks agreed, on which this guard then closes. Deciding what would finish a
+ * task and deciding it is ready to be worked on are the same act, and that act
+ * is `clarify_task`.
+ */
+export const contentKeepsCriteria = (
+  before: string,
+  after: string,
+): { ok: true } | { ok: false; reason: string } => {
+  const had = criteriaIn(before)
+  if (!had.ok) return { ok: true }
+
+  const now = criteriaIn(after)
+  if (had.criteria === null) {
+    if (!now.ok || now.criteria === null) return { ok: true }
+    return {
+      ok: false,
+      reason:
+        'this edit writes what would finish this task, which clarify_task decides: it settles the ' +
+        'criteria and the status together, so a body cannot arrive carrying criteria on its own',
+    }
+  }
+
+  if (!now.ok) {
+    return {
+      ok: false,
+      reason:
+        `${now.reason}, and it carried one before this edit: leave ${CRITERIA_OPEN} and ` +
+        `${CRITERIA_CLOSE} as the first thing in the body, with the criteria between them`,
+    }
+  }
+  if (now.criteria === null) {
+    return {
+      ok: false,
+      reason:
+        'this edit drops what would finish this task: the criteria block belongs at the top of ' +
+        'the body, and clarify_task is what changes what it says',
+    }
+  }
+  if (now.criteria !== had.criteria) {
+    return {
+      ok: false,
+      reason:
+        'what would finish this task is not edited along with the rest of the body: it was ' +
+        'agreed when the task was clarified, and clarify_task is what changes it',
+    }
+  }
+  return { ok: true }
 }
 
 /**

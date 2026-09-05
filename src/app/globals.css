@@ -66,7 +66,8 @@ label {
   color: var(--quiet);
 }
 
-input {
+input,
+select {
   font: inherit;
   padding: 0.5rem 0.6rem;
   border: 1px solid var(--line);
@@ -184,6 +185,12 @@ textarea {
   gap: 0.5rem;
 }
 
+/* A row of choices rather than of controls: six task states are six words, and
+   on a phone they belong on two lines rather than off the edge of one. */
+.row.wrap {
+  flex-wrap: wrap;
+}
+
 .notes {
   list-style: none;
   margin: 0;
@@ -284,11 +291,24 @@ button.link {
   padding-top: 0.5rem;
 }
 
-.rows li > span:first-child {
+/* One long unbroken word — a pasted URL, a title nobody put spaces in — must
+   not push a row wider than the screen. A flex item refuses to shrink below its
+   own content until it is told it may, and the page scrolls sideways instead. */
+.rows li > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Whatever names the row takes the slack. */
+.rows li > span:first-child,
+.rows.stack li > :first-child {
   flex: 1;
 }
 
-section h2 {
+/* Also `.detail` on its own: the task screen's detail is the form itself, so
+   its heading has no `section` above it to be quiet inside. */
+section h2,
+.detail h2 {
   font-size: 0.85rem;
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -491,6 +511,17 @@ section h2 {
   .chrome {
     gap: 0.5rem;
     padding: 0.5rem 0.75rem;
+  }
+
+  /* A task's row is a title, a date and the state it is in. Side by side those
+     fit a desktop and not a phone, where the title takes what is left and the
+     rest leaves the screen. `stack` rather than every `.rows`: a file's row
+     carries five things and already wraps, and five lines per file is a listing
+     nobody can scan. */
+  .rows.stack li {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.25rem;
   }
 }
 

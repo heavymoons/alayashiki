@@ -42,7 +42,12 @@ const read = (objectId: string) =>
     fieldName: 'readObject',
     arguments: { objectId },
     identity: { sub: member },
-  }) as unknown as Promise<{ status?: string; dueAt?: string }>
+  }) as unknown as Promise<{
+    status?: string
+    dueAt?: string
+    content?: string
+    currentRevisionId: string
+  }>
 
 beforeAll(async () => {
   if (!available) return
@@ -97,5 +102,91 @@ describe.skipIf(!available)('updateObject still carries a task through status an
       dueAt: '2026-09-10',
     })
     expect((await read(task.objectId)).dueAt).toBe('2026-09-10')
+  })
+})
+
+/**
+ * What the task screen could not do until it had a detail to do it in.
+ *
+ * A task was created with a title and a date and nothing else: `createObject`
+ * was called without `content`, and there was no way to open one afterwards, so
+ * no task written from the web ever had a body. A date could be set at creation
+ * and never changed, because the only write the screen made re-sent whatever
+ * date was already there. Both go through this same generic mutation, so both
+ * are checked against the resolver rather than against the screen.
+ */
+describe.skipIf(!available)('a task edited after it was created', () => {
+  it('takes a body written after creation, and reads it back', async () => {
+    const task = await call('createObject', {
+      kind: 'task',
+      title: 'captured with nothing in it',
+      status: 'inbox',
+    })
+    expect((await read(task.objectId)).content).toBe('')
+
+    await call('updateObject', {
+      objectId: task.objectId,
+      expectedRevisionId: task.revisionId,
+      content: 'what this is actually about',
+    })
+    expect((await read(task.objectId)).content).toBe('what this is actually about')
+  })
+
+  it('takes a due date on a task that was created without one', async () => {
+    const task = await call('createObject', {
+      kind: 'task',
+      title: 'no date when it was written down',
+      content: '',
+      status: 'next',
+    })
+    expect((await read(task.objectId)).dueAt).toBeUndefined()
+
+    await call('updateObject', {
+      objectId: task.objectId,
+      expectedRevisionId: task.revisionId,
+      dueAt: '2026-09-02T00:00:00.000Z',
+    })
+    expect((await read(task.objectId)).dueAt).toBe('2026-09-02T00:00:00.000Z')
+  })
+
+  it('changes a due date that was already set', async () => {
+    const task = await call('createObject', {
+      kind: 'task',
+      title: 'a date that moved',
+      content: '',
+      status: 'next',
+      dueAt: '2026-09-02T00:00:00.000Z',
+    })
+
+    const first = await read(task.objectId)
+    await call('updateObject', {
+      objectId: task.objectId,
+      expectedRevisionId: first.currentRevisionId,
+      dueAt: '2026-09-09T00:00:00.000Z',
+    })
+    expect((await read(task.objectId)).dueAt).toBe('2026-09-09T00:00:00.000Z')
+  })
+
+  it('carries title, body, date and state in one write, as the detail saves them', async () => {
+    const task = await call('createObject', {
+      kind: 'task',
+      title: 'everything at once',
+      content: '',
+      status: 'inbox',
+    })
+
+    await call('updateObject', {
+      objectId: task.objectId,
+      expectedRevisionId: task.revisionId,
+      title: 'renamed while being decided about',
+      content: 'and given a body',
+      dueAt: '2026-10-01T00:00:00.000Z',
+      status: 'scheduled',
+    })
+
+    const after = await read(task.objectId)
+    expect(after.status).toBe('scheduled')
+    expect(after.dueAt).toBe('2026-10-01T00:00:00.000Z')
+    expect(after.content).toBe('and given a body')
   })
 })
