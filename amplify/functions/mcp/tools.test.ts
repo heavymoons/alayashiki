@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { CONTEXT_DEFAULT_INCLUDES_TASKS } from '../../shared/constants'
-import { toolByName } from './tools'
+import { TASK_ROW_QUERIES, toolByName } from './tools'
 
 /**
  * What a tool's description promises, against what the code does.
@@ -139,4 +139,48 @@ describe('complete_task can name what came of the task', () => {
   it('says what to point it at, rather than leaving an id field unexplained', () => {
     expect(toolByName.get('complete_task')?.description).toContain('evidence')
   })
+})
+
+/**
+ * What every listing of tasks asks the server for.
+ *
+ * The resolver answers `holders` and `availability` on every `TaskRow` it
+ * builds, and a query that does not select them throws that away — the agent
+ * gets rows with an empty `holders` and no way to tell "nobody is holding this"
+ * from "this listing did not look for a holder". That is the reading a missing
+ * field would have, and it is the one that makes an agent claim what somebody
+ * else is already working on.
+ *
+ * Held over the query strings rather than over one of them, because that gap
+ * appeared by wiring `orient` and leaving the two `list_tasks` drives behind.
+ * Whatever answers with `TaskRow`s next is caught by the same test the moment
+ * it is registered.
+ */
+describe('every listing that returns tasks asks who holds them', () => {
+  /** Each `items { ... }` selection in a query, which is where a row is named. */
+  const selections = (query: string) =>
+    [...query.matchAll(/items\s*\{([^{}]*)\}/g)].map((match) => match[1]!)
+
+  it('covers the three queries that answer with task rows', () => {
+    // Named rather than counted so that dropping one from the record is a
+    // failure here rather than a silent hole in the coverage below.
+    expect(Object.keys(TASK_ROW_QUERIES).sort()).toEqual([
+      'listTasksByStatus',
+      'listTasksByTag',
+      'orient',
+    ])
+  })
+
+  for (const [name, query] of Object.entries(TASK_ROW_QUERIES)) {
+    it(`selects holders and availability in every row ${name} returns`, () => {
+      const rows = selections(query)
+      // orient answers with three lists of them, and all three are read by a
+      // session deciding what to take.
+      expect(rows.length).toBeGreaterThan(0)
+      for (const row of rows) {
+        expect(row).toContain('holders')
+        expect(row).toContain('availability')
+      }
+    })
+  }
 })

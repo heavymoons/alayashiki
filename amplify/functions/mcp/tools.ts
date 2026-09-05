@@ -113,7 +113,10 @@ const listTasksByTag = `query TaggedTasks($tags: [String], $mine: Boolean, $stat
   $unheld: Boolean, $limit: Int, $cursor: String, $actorId: String) {
   listTasksByTag(tags: $tags, mine: $mine, status: $status, unheld: $unheld, limit: $limit,
     cursor: $cursor, actorId: $actorId) {
-    items { objectId title snippet tags status dueAt priority currentRevisionId updatedAt }
+    items {
+      objectId title snippet tags status dueAt priority holders availability
+      currentRevisionId updatedAt
+    }
     cursor
   }
 }`
@@ -121,7 +124,10 @@ const listTasksByTag = `query TaggedTasks($tags: [String], $mine: Boolean, $stat
 const listTasksByStatus = `query StatusTasks($status: String!, $limit: Int, $cursor: String,
   $actorId: String) {
   listTasks(status: $status, limit: $limit, cursor: $cursor, actorId: $actorId) {
-    items { objectId title snippet tags status dueAt priority currentRevisionId updatedAt }
+    items {
+      objectId title snippet tags status dueAt priority holders availability
+      currentRevisionId updatedAt
+    }
     cursor
   }
 }`
@@ -210,6 +216,23 @@ export const orientQuery = `query Orient($limit: Int, $actorId: String) {
     vocabulary { namespace tags { tag count } }
   }
 }`
+
+/**
+ * Every query that answers with `TaskRow`s, kept in one place so a test can
+ * hold them all to the same selection.
+ *
+ * The resolver fills `holders` and `availability` on every row it builds, and
+ * that is worth nothing on a query that does not ask for them: the agent gets
+ * an empty `holders` and no way to tell "nobody is holding this" from "this
+ * listing did not look". `orient` was wired first and the two `list_tasks`
+ * drives were not, which is exactly that gap, in the one place an agent reads
+ * a whole inbox from. A new query answering with `TaskRow`s belongs here.
+ */
+export const TASK_ROW_QUERIES: Record<string, string> = {
+  listTasksByTag,
+  listTasksByStatus,
+  orient: orientQuery,
+}
 
 const reviewVocabulary = `query Review($limit: Int, $actorId: String) {
   reviewVocabulary(limit: $limit, actorId: $actorId) {

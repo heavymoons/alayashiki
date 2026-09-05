@@ -4453,6 +4453,11 @@ export const handler = async (event: ResolverEvent<never>) => {
         // Handing it to whoever can unblock it — an agent escalating to a person
         // is exactly this call.
         address: 'argument',
+        // And not out of `done`, for the reason the other two refuse it: a
+        // finished task has already recorded what came of it, and this would
+        // quietly make it unfinished again — while addressing it to somebody
+        // who was never asked anything.
+        refuseFrom: ['done'],
         line: (actor) => `Blocked, raised by ${actor}`,
       })
     case 'putFile':

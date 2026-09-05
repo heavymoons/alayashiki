@@ -144,6 +144,52 @@ describe.skipIf(!available)('finishing a task that is already finished', () => {
   })
 })
 
+describe.skipIf(!available)('a task that stopped on somebody\'s answer', () => {
+  type Orientation = { agentQueue: { items: { objectId: string }[] } }
+
+  it('is not offered again to the next session that looks', async () => {
+    // The whole of what block_task is for: an agent that stops has to be able
+    // to say so without the task looking as though it is still moving. Called
+    // with no waitingOn it simply waits — which releases the address, and an
+    // unheld task offered to agents is precisely the shape the agent queue
+    // drives on. Only the status keeps it out, so this walks the real route
+    // rather than trusting that it does.
+    const task = await aTask('stopped on a question', 'next', ['context:agent'])
+    await call('claimTask', { objectId: task.objectId })
+    await call('blockTask', { objectId: task.objectId, note: 'which of the two did you mean?' })
+
+    const blocked = await read(task.objectId)
+    expect(blocked.status).toBe('waiting')
+    // Nobody holds it: waitingOn was left out, so it is addressed to no one.
+    expect(blocked.tags.filter((tag) => tag.startsWith('user:'))).toEqual([])
+    expect(blocked.tags).toContain('context:agent')
+
+    const orientation = (await query('orient', {})) as unknown as Orientation
+    expect(orientation.agentQueue.items.map((row) => row.objectId)).not.toContain(task.objectId)
+
+    // And is refused if a session reaches for it anyway.
+    await expect(call('claimTask', { objectId: task.objectId })).rejects.toThrow(
+      /waiting, not next/,
+    )
+  })
+
+  it('cannot be a finished task, made unfinished by asking about it', async () => {
+    // The third transition out of done, left behind when the other two closed
+    // it: this would reopen work that already recorded what came of it, and
+    // address it to somebody who was never asked anything.
+    const task = await aTask('finished, then queried', 'next', ['context:agent'])
+    await call('completeTask', { objectId: task.objectId, note: 'done' })
+
+    await expect(
+      call('blockTask', { objectId: task.objectId, waitingOn: other, note: 'about this' }),
+    ).rejects.toThrow(/already done/)
+
+    const after = await read(task.objectId)
+    expect(after.status).toBe('done')
+    expect(after.tags).not.toContain(`user:${other}`)
+  })
+})
+
 describe.skipIf(!available)('what orientation says about who holds what', () => {
   type OrientTask = { objectId: string; holders?: string[]; availability?: string }
   type Orientation = {
