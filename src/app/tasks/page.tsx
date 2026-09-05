@@ -53,10 +53,15 @@ export default function Tasks() {
   const locale = useLocale()
   const [status, setStatus] = useState<(typeof STATUSES)[number]>('inbox')
   const [tasks, setTasks] = useState<Task[]>([])
+  // The form for capturing and the form for editing keep their own fields.
+  // Shared, tapping a row to check something threw away a half-typed capture.
   const [title, setTitle] = useState('')
   const [content, setContent] = useState('')
   const [dueAt, setDueAt] = useState('')
   const [editing, setEditing] = useState<Editing | null>(null)
+  const [editTitle, setEditTitle] = useState('')
+  const [editContent, setEditContent] = useState('')
+  const [editDueAt, setEditDueAt] = useState('')
   const [editStatus, setEditStatus] = useState<(typeof STATUSES)[number]>('inbox')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -101,9 +106,9 @@ export default function Tasks() {
   const closeDetail = () => {
     opened.current = null
     setEditing(null)
-    setTitle('')
-    setContent('')
-    setDueAt('')
+    setEditTitle('')
+    setEditContent('')
+    setEditDueAt('')
   }
 
   /**
@@ -129,9 +134,9 @@ export default function Tasks() {
       hasCriteria: found.ok && found.criteria !== null,
       hadDueAt: Boolean(data.dueAt),
     })
-    setTitle(data.title)
-    setContent(data.content)
-    setDueAt(dueAtInputValue(data.dueAt))
+    setEditTitle(data.title)
+    setEditContent(data.content)
+    setEditDueAt(dueAtInputValue(data.dueAt))
     setEditStatus((data.status ?? task.status) as (typeof STATUSES)[number])
   }
 
@@ -154,7 +159,9 @@ export default function Tasks() {
         setError(errors[0]?.message ?? 'createObject failed')
         return
       }
-      closeDetail()
+      setTitle('')
+      setContent('')
+      setDueAt('')
       await show('inbox')
     } finally {
       setBusy(false)
@@ -175,7 +182,7 @@ export default function Tasks() {
 
     // Said here so the reader is told before a round trip. The resolver checks
     // the same rule, and that is the one that holds.
-    const kept = contentKeepsCriteria(editing.body, content)
+    const kept = contentKeepsCriteria(editing.body, editContent)
     if (!kept.ok) {
       setError(kept.reason)
       return
@@ -186,10 +193,10 @@ export default function Tasks() {
       const { errors } = await client.mutations.updateObject({
         objectId: editing.objectId,
         expectedRevisionId: editing.revisionId,
-        title,
-        content,
+        title: editTitle,
+        content: editContent,
         status: editStatus,
-        dueAt: dueAtFromInput(dueAt),
+        dueAt: dueAtFromInput(editDueAt),
       })
       if (errors?.length) {
         setError(errors[0]?.message ?? 'updateObject failed')
@@ -223,11 +230,15 @@ export default function Tasks() {
           <h2>Task</h2>
           <label>
             What needs doing
-            <input value={title} required onChange={(e) => setTitle(e.target.value)} />
+            <input value={editTitle} required onChange={(e) => setEditTitle(e.target.value)} />
           </label>
           <label>
             Body
-            <textarea rows={8} value={content} onChange={(e) => setContent(e.target.value)} />
+            <textarea
+              rows={8}
+              value={editContent}
+              onChange={(e) => setEditContent(e.target.value)}
+            />
           </label>
           {editing.hasCriteria ? (
             <p className="hint">
@@ -237,7 +248,7 @@ export default function Tasks() {
           ) : null}
           <label>
             Due
-            <input type="date" value={dueAt} onChange={(e) => setDueAt(e.target.value)} />
+            <input type="date" value={editDueAt} onChange={(e) => setEditDueAt(e.target.value)} />
           </label>
           {editing.hadDueAt ? (
             <p className="hint">
