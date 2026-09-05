@@ -512,9 +512,12 @@ export const tools: Tool[] = [
   {
     name: 'claim_task',
     description:
-      'Take a task, in one call. It moves to next and is addressed to you, so nobody else starts ' +
-      'the same work — claim before you begin, not after. Refused if somebody else already holds ' +
-      'it, or if it was never offered to agents (context:agent); silence is not an invitation.',
+      'Take a task, in one call. It moves to next and is addressed to you — claim before you ' +
+      'begin, not after. Only a task already in next can be taken: one in inbox has not been ' +
+      'clarified, and scheduled and someday both mean not now. Refused if it was never offered ' +
+      'to agents (context:agent), since silence is not an invitation, and refused if another ' +
+      'member holds it. Holding is by member: it stops somebody else starting the same work, ' +
+      'and it does not stop a second agent of your own.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -533,7 +536,8 @@ export const tools: Tool[] = [
       'note what actually came of it, so the next reader need not reconstruct it, and pass ' +
       'evidence when something here came of it — the finding you just wrote, the file you left ' +
       'behind. If you cannot tell whether it is finished, it did not say what finished meant — ' +
-      'block_task instead and ask.',
+      'block_task instead and ask. A task that is already done is refused: what it closed ' +
+      'against is recorded, and a second closing would say it closed against two things.',
     inputSchema: {
       type: 'object',
       properties: {

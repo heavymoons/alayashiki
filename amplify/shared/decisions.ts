@@ -182,22 +182,6 @@ export const holdersOf = (tags: readonly string[]): string[] =>
   tags.filter((tag) => tag.startsWith('user:')).map((tag) => tag.slice('user:'.length))
 
 /**
- * Whether an agent should pick this up.
- *
- * Explicitly for agents, and not already held by someone else. Silence is not
- * consent: a task that says nothing about who does it is a task a person wrote
- * for themselves.
- */
-export const claimableByAgent = (
-  tags: readonly string[],
-  memberId: string,
-): boolean => {
-  if (!tags.includes('context:agent')) return false
-  const holders = holdersOf(tags)
-  return holders.length === 0 || holders.includes(memberId)
-}
-
-/**
  * What a reader may do with a task it can see, in one word.
  *
  * `find_context` returns tasks a caller has no business claiming — captured but
@@ -231,6 +215,51 @@ export const taskAvailability = (args: {
   if (holders.includes(args.memberId)) return 'heldBySelf'
   if (holders.length > 0) return 'heldByOther'
   return 'available'
+}
+
+/**
+ * Whether an agent should pick this up, and what to say when it should not.
+ *
+ * Explicitly for agents, actionable now, and not already held by someone else.
+ * Silence is not consent: a task that says nothing about who does it is a task
+ * a person wrote for themselves.
+ *
+ * The status is read here, and used to be ignored. Without it an agent could
+ * take a task straight out of `inbox` — skipping the one step where somebody
+ * says what the line actually is and what would finish it — and out of
+ * `scheduled` and `someday`, which are the two states whose whole content is
+ * "not now".
+ *
+ * Answered from `taskAvailability` rather than by testing the same tags again,
+ * so that what a reader was told about a task and what `claim_task` does with
+ * it cannot come apart.
+ */
+export const claimableByAgent = (args: {
+  status: string
+  tags: readonly string[]
+  memberId: string
+}): { ok: true } | { ok: false; reason: string } => {
+  switch (taskAvailability(args)) {
+    case 'available':
+    case 'heldBySelf':
+      return { ok: true }
+    case 'needsClarification':
+      return {
+        ok: false,
+        reason:
+          'this task is still in inbox: nobody has said what it is or what would finish it — ' +
+          'clarify_task it first',
+      }
+    case 'notOffered':
+      return { ok: false, reason: 'this task is not marked for agents (context:agent)' }
+    case 'heldByOther':
+      return { ok: false, reason: `this task is held by ${holdersOf(args.tags).join(', ')}` }
+    case 'notNow':
+      return {
+        ok: false,
+        reason: `this task is ${args.status}, not next: only what is actionable now is there to be taken`,
+      }
+  }
 }
 
 /**

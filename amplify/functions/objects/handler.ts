@@ -1408,6 +1408,18 @@ const transitionTask = async (
     requireClaimable?: boolean
     /** Whether this transition is one an object can be named as the outcome of. */
     acceptsEvidence?: boolean
+    /**
+     * The states this transition refuses to move a task out of.
+     *
+     * `done` wherever it is set, for one reason in two shapes: a finished task
+     * has already said what came of it. Finishing it again with other evidence
+     * leaves two `objectId:` tags and nothing saying which closing was the real
+     * one, and clarifying it reopens work nobody said was unfinished — from a
+     * tool whose job is to say what a task is, not to decide it is not done.
+     * Claiming a task that is already `next` is the ordinary path, which is why
+     * that transition sets none of this.
+     */
+    refuseFrom?: readonly TaskStatus[]
     line?: (actor: string) => string
   },
 ) => {
@@ -1437,15 +1449,35 @@ const transitionTask = async (
     if (current.kind !== 'task') throw new Error('this is not a task')
 
     const before = await loadTags(objectId)
-    if (intent.requireClaimable && !claimableByAgent(before, member.memberId)) {
-      // Either it was not offered to agents, or somebody else is holding it.
-      // Both are refusals a caller can act on, and neither is a conflict.
-      const holders = holdersOf(before)
-      throw new Error(
-        holders.length > 0 && !holders.includes(member.memberId)
-          ? `this task is held by ${holders.join(', ')}`
-          : 'this task is not marked for agents (context:agent)',
+
+    /*
+     * What state the task is in, read before anything is decided about it.
+     *
+     * Every guard below is about where the task already is, and until this was
+     * read there was nothing to guard with: `claim_task` took tasks straight out
+     * of `inbox`, and `complete_task` finished a finished task a second time.
+     * Consistently, because a stale status here would let both back in.
+     */
+    const facet = (
+      await client.send(
+        new GetCommand({
+          TableName: table('TASK_FACET_TABLE'),
+          Key: { workspaceId: WORKSPACE_ID, objectId },
+          ConsistentRead: true,
+        }),
       )
+    ).Item
+    const status = String(facetOf(objectId, facet, 'transitionTask').status)
+
+    if (intent.refuseFrom?.includes(status as TaskStatus)) {
+      throw new Error(`this task is already ${status}, and what came of it is already recorded`)
+    }
+
+    if (intent.requireClaimable) {
+      // Not offered to agents, not actionable now, or somebody else is holding
+      // it. All three are refusals a caller can act on, and none is a conflict.
+      const claimable = claimableByAgent({ status, tags: before, memberId: member.memberId })
+      if (!claimable.ok) throw new Error(claimable.reason)
     }
 
     const previous = await loadRevision(objectId, current.currentRevisionId)
@@ -1477,16 +1509,6 @@ const transitionTask = async (
       ],
       member.memberId,
     )
-
-    const facet = (
-      await client.send(
-        new GetCommand({
-          TableName: table('TASK_FACET_TABLE'),
-          Key: { workspaceId: WORKSPACE_ID, objectId },
-          ConsistentRead: true,
-        }),
-      )
-    ).Item
 
     try {
       const written = await writeRevision({
@@ -4316,6 +4338,9 @@ export const handler = async (event: ResolverEvent<never>) => {
         // The one transition with an outcome to point at. Taking a task and
         // getting stuck on one produce nothing to name.
         acceptsEvidence: true,
+        // Which is also why finishing twice is refused: the second call would
+        // add a second `objectId:` tag beside the first.
+        refuseFrom: ['done'],
         line: (actor) => `Finished by ${actor}`,
       })
     case 'blockTask':

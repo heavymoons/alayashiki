@@ -1,0 +1,146 @@
+import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+
+import { WORKSPACE_ID } from '../../shared/constants'
+import { linkTag } from '../../shared/keys'
+import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
+import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
+
+/**
+ * Who holds a task, what state it is in, and what those two together allow.
+ *
+ * None of it is provable against a fixture. Every guard here reads rows a
+ * previous call wrote — the status a task was left in, the address a claim
+ * put on it — and a hand-built row would be standing in for exactly the
+ * agreement being tested. So the tasks are created, claimed and finished
+ * through the resolver, against a real table.
+ */
+const suffix = `hold${Date.now()}`
+const available = await localAvailable()
+const client = localClient()
+const db = DynamoDBDocumentClient.from(client)
+const env = tableEnvironment(suffix)
+
+type Handler = (event: unknown) => Promise<Record<string, unknown>>
+let handler: Handler
+
+const me = 'member-1'
+const other = 'member-2'
+
+type Written = { objectId: string; revisionId: string; status?: string }
+type Read = { status?: string; content?: string; tags: string[]; currentRevisionId: string }
+
+const call = (fieldName: string, args: Record<string, unknown>, actor = me) =>
+  handler({
+    typeName: 'Mutation',
+    fieldName,
+    arguments: args,
+    identity: { sub: actor },
+  }) as unknown as Promise<Written>
+
+const query = (fieldName: string, args: Record<string, unknown>, actor = me) =>
+  handler({
+    typeName: 'Query',
+    fieldName,
+    arguments: args,
+    identity: { sub: actor },
+  }) as unknown as Promise<Record<string, unknown>>
+
+const read = (objectId: string) =>
+  query('readObject', { objectId }) as unknown as Promise<Read>
+
+const aTask = (title: string, status = 'inbox', tags: string[] = []) =>
+  call('createObject', { kind: 'task', title, content: '', status, tags })
+
+beforeAll(async () => {
+  if (!available) return
+  await createTables(client, suffix)
+  useLocalEnvironment(env)
+  process.env.AWS_ENDPOINT_URL_DYNAMODB = LOCAL_ENDPOINT
+  ;({ handler } = (await import('./handler')) as never)
+
+  for (const memberId of [me, other]) {
+    await db.send(
+      new PutCommand({
+        TableName: tableName('Member', suffix),
+        Item: {
+          workspaceId: WORKSPACE_ID,
+          memberId,
+          role: 'admin',
+          status: 'active',
+          createdAt: 'now',
+          updatedAt: 'now',
+        },
+      }),
+    )
+  }
+  await db.send(
+    new PutCommand({
+      TableName: tableName('Workspace', suffix),
+      Item: { workspaceId: WORKSPACE_ID, adminCount: 2, treeVersion: 0, createdAt: 'now' },
+    }),
+  )
+}, 120_000)
+
+afterAll(async () => {
+  if (!available) return
+  await dropTables(client, suffix)
+})
+
+describe.skipIf(!available)('what claim_task will and will not take', () => {
+  it('takes a task that is offered, actionable and unheld', async () => {
+    const task = await aTask('there to be taken', 'next', ['context:agent'])
+    const claimed = await call('claimTask', { objectId: task.objectId })
+    expect(claimed.status).toBe('next')
+    expect((await read(task.objectId)).tags).toContain(`user:${me}`)
+  })
+
+  it('refuses every state but next, whatever the tags say', async () => {
+    // The hole: the guard read the tags and never the status, so a captured
+    // line tagged for agents could be taken straight out of inbox — skipping
+    // the one step where somebody says what it is.
+    for (const status of ['inbox', 'scheduled', 'someday', 'waiting']) {
+      const task = await aTask(`offered but ${status}`, status, ['context:agent'])
+      await expect(call('claimTask', { objectId: task.objectId })).rejects.toThrow(
+        status === 'inbox' ? /clarify_task/ : new RegExp(`${status}, not next`),
+      )
+      const after = await read(task.objectId)
+      expect(after.status).toBe(status)
+      expect(after.tags).not.toContain(`user:${me}`)
+    }
+  })
+
+  it('still refuses what was never offered, and what somebody else holds', async () => {
+    const unoffered = await aTask('written by a person for themselves', 'next')
+    await expect(call('claimTask', { objectId: unoffered.objectId })).rejects.toThrow(
+      /context:agent/,
+    )
+
+    const held = await aTask('somebody else has it', 'next', ['context:agent'])
+    await call('claimTask', { objectId: held.objectId }, other)
+    await expect(call('claimTask', { objectId: held.objectId })).rejects.toThrow(
+      /held by member-2/,
+    )
+  })
+})
+
+describe.skipIf(!available)('finishing a task that is already finished', () => {
+  it('is refused, so one closing does not become two', async () => {
+    const task = await aTask('closed once', 'next', ['context:agent'])
+    const first = await call('createObject', { kind: 'note', title: 'what came of it' })
+    const second = await call('createObject', { kind: 'note', title: 'something else' })
+
+    await call('completeTask', { objectId: task.objectId, evidence: first.objectId })
+    await expect(
+      call('completeTask', { objectId: task.objectId, evidence: second.objectId }),
+    ).rejects.toThrow(/already done/)
+
+    // Two `objectId:` tags would say the task closed against two different
+    // things, with nothing to say which closing was the real one.
+    const after = await read(task.objectId)
+    expect(after.tags).toContain(linkTag(first.objectId))
+    expect(after.tags).not.toContain(linkTag(second.objectId))
+    expect(after.tags.filter((tag) => tag.startsWith('objectId:'))).toHaveLength(1)
+  })
+})
+

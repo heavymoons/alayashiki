@@ -207,11 +207,44 @@ describe('task states and holding', () => {
 
   it('lets an agent take only what was offered to agents and is unheld', async () => {
     const { claimableByAgent } = await import('./decisions')
-    expect(claimableByAgent(['context:agent'], 'me')).toBe(true)
-    expect(claimableByAgent(['context:agent', 'user:me'], 'me')).toBe(true)
-    expect(claimableByAgent(['context:agent', 'user:someone-else'], 'me')).toBe(false)
+    const claim = (status: string, tags: string[]) =>
+      claimableByAgent({ status, tags, memberId: 'me' })
+    expect(claim('next', ['context:agent']).ok).toBe(true)
+    expect(claim('next', ['context:agent', 'user:me']).ok).toBe(true)
+    expect(claim('next', ['context:agent', 'user:someone-else']).ok).toBe(false)
     // Silence is not consent: an untagged task is one a person wrote for themselves.
-    expect(claimableByAgent(['project:x'], 'me')).toBe(false)
+    expect(claim('next', ['project:x']).ok).toBe(false)
+  })
+
+  it('refuses a task in any state but next, which is where deciding has happened', async () => {
+    const { claimableByAgent } = await import('./decisions')
+    const claim = (status: string) =>
+      claimableByAgent({ status, tags: ['context:agent'], memberId: 'me' })
+
+    // The hole this closes: the guard read the tags and never the status, so a
+    // captured line tagged for agents could be taken straight out of inbox —
+    // with nobody having said what it is or what would finish it — and one put
+    // off to scheduled or someday could be taken as though it were now.
+    expect(claim('inbox').ok).toBe(false)
+    expect(claim('scheduled').ok).toBe(false)
+    expect(claim('someday').ok).toBe(false)
+    expect(claim('waiting').ok).toBe(false)
+    expect(claim('done').ok).toBe(false)
+    expect(claim('next').ok).toBe(true)
+  })
+
+  it('says which of the refusals it is, in words the caller can act on', async () => {
+    const { claimableByAgent } = await import('./decisions')
+    const reason = (status: string, tags: string[]) => {
+      const answer = claimableByAgent({ status, tags, memberId: 'me' })
+      return answer.ok ? '' : answer.reason
+    }
+    // Four different things to do about it: clarify it, leave it alone, wait
+    // for its date, or talk to whoever has it.
+    expect(reason('inbox', ['context:agent'])).toContain('clarify_task')
+    expect(reason('next', ['repo:x'])).toContain('context:agent')
+    expect(reason('someday', ['context:agent'])).toContain('someday')
+    expect(reason('next', ['context:agent', 'user:you'])).toContain('you')
   })
 })
 
@@ -864,3 +897,4 @@ describe('vocabularySignals leaves machine namespaces alone', () => {
     expect(out).toEqual([])
   })
 })
+
