@@ -109,10 +109,10 @@ const clarifyTask = `mutation Clarify($objectId: String!, $status: String!, $cri
   }
 }`
 
-const listTasksByTag = `query TaggedTasks($tags: [String], $mine: Boolean, $status: String,
-  $unheld: Boolean, $limit: Int, $cursor: String, $actorId: String) {
-  listTasksByTag(tags: $tags, mine: $mine, status: $status, unheld: $unheld, limit: $limit,
-    cursor: $cursor, actorId: $actorId) {
+const listTasksByTag = `query TaggedTasks($tags: [String], $mine: Boolean, $finished: Boolean,
+  $status: String, $unheld: Boolean, $limit: Int, $cursor: String, $actorId: String) {
+  listTasksByTag(tags: $tags, mine: $mine, finished: $finished, status: $status, unheld: $unheld,
+    limit: $limit, cursor: $cursor, actorId: $actorId) {
     items {
       objectId title snippet tags status dueAt priority holders availability
       currentRevisionId updatedAt
@@ -696,8 +696,8 @@ export const tools: Tool[] = [
       'Tasks, either by tag or by status. With tags (or mine), the most recently touched come ' +
       'first — what is next *here*: in a context, on a project, addressed to you. With status ' +
       'alone it is the whole workspace in that status, due first and undated last; this is how ' +
-      'you read a whole inbox. Pass mine to mean "addressed to me" without needing to know your ' +
-      'own member id. Pass back the cursor to continue.',
+      'you read a whole inbox. Pass mine to mean "addressed to me", or finished to mean "finished ' +
+      'by me", without needing to know your own member id. Pass back the cursor to continue.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -707,13 +707,21 @@ export const tools: Tool[] = [
           description:
             'Every one must be present. E.g. ["context:agent", "project:alayashiki"]. ' +
             '"finishedBy:<memberId>" is what that member has finished, which mine cannot answer: ' +
-            'mine is an address, and a finished task is addressed to nobody.',
+            'mine is an address, and a finished task is addressed to nobody. For your own, pass ' +
+            'finished rather than this — your member id is not something you are told.',
         },
         mine: { type: 'boolean', description: 'Only tasks addressed to you.' },
+        finished: {
+          type: 'boolean',
+          description:
+            'Only tasks you finished. The server builds the finishedBy: tag from your member id, ' +
+            'which you are never told — this is the only way to ask it. Cannot be combined with ' +
+            'mine: finishing a task releases your hold on it, so nothing is ever both.',
+        },
         status: {
           type: 'string',
           enum: [...TASK_STATUSES],
-          description: 'One status. Required when you give neither tags nor mine.',
+          description: 'One status. Required when you give none of tags, mine or finished.',
         },
         unheld: {
           type: 'boolean',
@@ -728,14 +736,21 @@ export const tools: Tool[] = [
     },
     readOnly: true,
     handler: async (args, ctx) => {
-      const { tags, mine, unheld } = args as { tags?: string[]; mine?: boolean; unheld?: boolean }
+      const { tags, mine, finished, unheld } = args as {
+        tags?: string[]
+        mine?: boolean
+        finished?: boolean
+        unheld?: boolean
+      }
       // Two drives, one tool: a second listing tool would only make the caller
-      // choose between them, and choosing wrong is silent.
-      if ((tags && tags.length > 0) || mine) {
+      // choose between them, and choosing wrong is silent. `mine` and
+      // `finished` are tags the server builds, so both belong to the tag drive
+      // even when the caller named no tag of its own.
+      if ((tags && tags.length > 0) || mine || finished) {
         return callAppSync(listTasksByTag, { ...args, actorId: ctx.actorId })
       }
       if (!(args as { status?: string }).status) {
-        throw new Error('give tags, or mine: true, or a status')
+        throw new Error('give tags, or mine: true, or finished: true, or a status')
       }
       // The status-only drive is `byStatusDue`, which hydrates and filters
       // elsewhere and knows nothing about who holds what. Answering as though

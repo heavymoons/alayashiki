@@ -241,6 +241,50 @@ describe.skipIf(!available)('what the signature is and is not read by', () => {
     expect(found.items.find((row) => row.objectId === task.objectId)?.status).toBe('done')
   })
 
+  it('answers it to a caller that was never told its own member id', async () => {
+    // Which is every agent. `finished` is the server building the same tag the
+    // test above spells out — without it the signature answers only to whoever
+    // can look a member id up, and half of what it is for is gone.
+    const task = await aHeldTask('found without knowing who I am')
+    await call('completeTask', { objectId: task.objectId })
+
+    const found = await list({ finished: true })
+    expect(found.items.map((row) => row.objectId)).toContain(task.objectId)
+  })
+
+  it('answers only what this member finished, not what another did', async () => {
+    const mine = await aHeldTask('finished by me')
+    const theirs = await aHeldTask('finished by them')
+    await call('completeTask', { objectId: mine.objectId })
+    await as(other)('completeTask', { objectId: theirs.objectId })
+
+    const found = await list({ finished: true })
+    expect(found.items.map((row) => row.objectId)).toContain(mine.objectId)
+    expect(found.items.map((row) => row.objectId)).not.toContain(theirs.objectId)
+  })
+
+  it('narrows by the tags it is given as well, rather than replacing them', async () => {
+    const here = await aHeldTask('finished, and about this', ['project:somewhere'])
+    const elsewhere = await aHeldTask('finished, and about nothing in particular')
+    await call('completeTask', { objectId: here.objectId })
+    await call('completeTask', { objectId: elsewhere.objectId })
+
+    const found = await list({ finished: true, tags: ['project:somewhere'] })
+    expect(found.items.map((row) => row.objectId)).toEqual([here.objectId])
+  })
+
+  it('refuses finished beside mine rather than answering with nothing', async () => {
+    // Finishing releases the address, so the two can never both be true. An
+    // empty page would read as "you have finished none of your tasks".
+    await expect(list({ finished: true, mine: true })).rejects.toThrow(
+      /finished cannot be combined with mine/,
+    )
+  })
+
+  it('still refuses a call that names no drive at all', async () => {
+    await expect(list({})).rejects.toThrow(/mine: true, or finished: true/)
+  })
+
   it('leaves what the member owes, which is what the hold was in the way of', async () => {
     // The symptom, stated as the query that showed it: `mine` with no status
     // returns every state, so a finished task that kept its holder sat in this

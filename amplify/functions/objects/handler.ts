@@ -53,6 +53,7 @@ import {
   actorPk,
   actorSk,
   addressedTag,
+  finishedByTag,
   kindTitlePk,
   kindUpdatedPk,
   kindUpdatedSk,
@@ -2212,6 +2213,7 @@ const describeFile = async (event: ResolverEvent<DescribeFileArgs>) => {
 type TaggedTasksArgs = {
   tags?: string[] | null
   mine?: boolean | null
+  finished?: boolean | null
   status?: string | null
   unheld?: boolean | null
   limit?: number | null
@@ -2430,16 +2432,38 @@ const queryTasksByTag = async (args: {
 const listTasksByTag = async (event: ResolverEvent<TaggedTasksArgs>) => {
   const member = await requireMember(event)
   const asked = event.arguments.tags ?? []
-  // `mine` is how a caller says "addressed to me" without being told its own
-  // member id: the address stays a fact the server holds.
-  const driveTags = event.arguments.mine ? [addressedTag(member.memberId), ...asked] : asked
-  if (driveTags.length === 0) throw new Error('at least one tag is required, or mine: true')
+  /*
+   * `mine` and `finished` are the two tags the server builds for the caller.
+   *
+   * Both name the caller's own member id, and a caller is never told what that
+   * id is — the address and the signature stay facts the server holds. Which
+   * means an agent that cannot spell `finishedBy:<itself>` has no other way to
+   * ask what it has finished, and the tag would answer only to people.
+   */
+  const driveTags = [
+    ...(event.arguments.mine ? [addressedTag(member.memberId)] : []),
+    ...(event.arguments.finished ? [finishedByTag(member.memberId)] : []),
+    ...asked,
+  ]
+  if (driveTags.length === 0) {
+    throw new Error('at least one tag is required, or mine: true, or finished: true')
+  }
   // Refused rather than ignored. Holding is said by addressing, so "addressed
   // to me and held by nobody" is the empty set by construction — and an empty
   // answer reads as "there is none of that", which is a different and false
   // statement. A combination that cannot mean anything is a mistake to name.
   if (event.arguments.unheld && event.arguments.mine) {
     throw new Error('unheld cannot be combined with mine: a task addressed to you is one you hold')
+  }
+  // The same mistake in the other direction: finishing a task releases the
+  // address, so nothing is ever both. Answered with an empty page, it would
+  // read as "you have finished none of the tasks you hold", which is a claim
+  // about the work rather than about the question.
+  if (event.arguments.finished && event.arguments.mine) {
+    throw new Error(
+      'finished cannot be combined with mine: finishing a task releases your hold on it, ' +
+        'so nothing is ever both',
+    )
   }
   const limit = Math.min(event.arguments.limit ?? 25, DRIVE_PAGE_SIZE)
   const wantedStatus = event.arguments.status
