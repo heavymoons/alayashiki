@@ -1,12 +1,16 @@
 'use client'
 
 import Link from 'next/link'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { formatDay } from '@/lib/dates'
 import { useLocale, useT } from '@/lib/locale'
+import { contentKeepsCriteria, criteriaIn, dueAtFromInput, dueAtInputValue } from '@/lib/tasks'
+// The same token check the file screen uses, and deliberately the same one: two
+// copies of "is this answer still the one being waited for" is two rules.
+import { applies } from '@/lib/uploads'
 import { useViewer } from '@/lib/viewer'
 
 type Task = {
@@ -15,6 +19,15 @@ type Task = {
   status: string
   dueAt?: string | null
   currentRevisionId: string
+}
+
+/** A task open in the detail, and the revision the edit started from. */
+type Editing = {
+  objectId: string
+  revisionId: string
+  body: string
+  hasCriteria: boolean
+  hadDueAt: boolean
 }
 
 /**
@@ -41,20 +54,36 @@ export default function Tasks() {
   const [status, setStatus] = useState<(typeof STATUSES)[number]>('inbox')
   const [tasks, setTasks] = useState<Task[]>([])
   const [title, setTitle] = useState('')
+  const [content, setContent] = useState('')
   const [dueAt, setDueAt] = useState('')
+  const [editing, setEditing] = useState<Editing | null>(null)
+  const [editStatus, setEditStatus] = useState<(typeof STATUSES)[number]>('inbox')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+
+  /*
+   * Which listing and which task the screen is waiting for.
+   *
+   * Refs rather than state, for the reason the file screen gives: a fetch
+   * started before the current render closed over the old value, which is the
+   * value it would be comparing against. Tapping through the tabs and tapping
+   * one row after another are both ordinary here, and the answers come back in
+   * whatever order the network gives them.
+   */
+  const listed = useRef(0)
+  const opened = useRef<string | null>(null)
 
   useEffect(() => {
     if (!viewer) return
     void (async () => {
-await load(status)
+      await load(status, listed.current)
     })()
     // The status filter drives its own reload below.
   }, [viewer])
 
-  const load = async (which: (typeof STATUSES)[number]) => {
+  const load = async (which: (typeof STATUSES)[number], token: number) => {
     const { data, errors } = await client.queries.listTasks({ status: which, limit: 50 })
+    if (!applies(token, listed.current)) return
     if (errors?.length) {
       setError(errors[0]?.message ?? 'listTasks failed')
       return
@@ -63,9 +92,47 @@ await load(status)
   }
 
   const show = async (which: (typeof STATUSES)[number]) => {
+    listed.current += 1
     setStatus(which)
     setError(null)
-    await load(which)
+    await load(which, listed.current)
+  }
+
+  const closeDetail = () => {
+    opened.current = null
+    setEditing(null)
+    setTitle('')
+    setContent('')
+    setDueAt('')
+  }
+
+  /**
+   * The whole of a task, fetched when a row is tapped.
+   *
+   * The listing carries a title, a date and a status; the body is only in the
+   * object itself, and the body is what there was previously no way to write.
+   */
+  const open = async (task: Task) => {
+    setError(null)
+    opened.current = task.objectId
+    const { data, errors } = await client.queries.readObject({ objectId: task.objectId })
+    if (!applies(task.objectId, opened.current)) return
+    if (errors?.length || !data) {
+      setError(errors?.[0]?.message ?? 'readObject failed')
+      return
+    }
+    const found = criteriaIn(data.content)
+    setEditing({
+      objectId: data.objectId,
+      revisionId: data.currentRevisionId,
+      body: data.content,
+      hasCriteria: found.ok && found.criteria !== null,
+      hadDueAt: Boolean(data.dueAt),
+    })
+    setTitle(data.title)
+    setContent(data.content)
+    setDueAt(dueAtInputValue(data.dueAt))
+    setEditStatus((data.status ?? task.status) as (typeof STATUSES)[number])
   }
 
   const create = async (event: React.FormEvent) => {
@@ -76,37 +143,65 @@ await load(status)
       const { errors } = await client.mutations.createObject({
         kind: 'task',
         title,
+        content,
         // Capture first, decide later: everything lands in the inbox.
         status: 'inbox',
         // An empty due date is left unset; the server sorts those under a
         // sentinel so they stay in the index rather than vanishing from it.
-        dueAt: dueAt ? new Date(dueAt).toISOString() : undefined,
+        dueAt: dueAtFromInput(dueAt),
       })
       if (errors?.length) {
         setError(errors[0]?.message ?? 'createObject failed')
         return
       }
-      setTitle('')
-      setDueAt('')
+      closeDetail()
       await show('inbox')
     } finally {
       setBusy(false)
     }
   }
 
-  const moveTo = async (task: Task, next: string) => {
+  /**
+   * Title, body, date and state in one write.
+   *
+   * One compare-and-swap rather than one per field: they are read together and
+   * changed together, and a screen that saved them separately would leave a
+   * half-applied task behind whenever the second call lost the swap.
+   */
+  const save = async (event: React.FormEvent) => {
+    event.preventDefault()
+    if (!editing) return
     setError(null)
-    const { errors } = await client.mutations.updateObject({
-      objectId: task.objectId,
-      expectedRevisionId: task.currentRevisionId,
-      status: next,
-      dueAt: task.dueAt ?? undefined,
-    })
-    if (errors?.length) {
-      setError(errors[0]?.message ?? 'updateObject failed')
+
+    // Said here so the reader is told before a round trip. The resolver checks
+    // the same rule, and that is the one that holds.
+    const kept = contentKeepsCriteria(editing.body, content)
+    if (!kept.ok) {
+      setError(kept.reason)
       return
     }
-    await load(status)
+
+    setBusy(true)
+    try {
+      const { errors } = await client.mutations.updateObject({
+        objectId: editing.objectId,
+        expectedRevisionId: editing.revisionId,
+        title,
+        content,
+        status: editStatus,
+        dueAt: dueAtFromInput(dueAt),
+      })
+      if (errors?.length) {
+        setError(errors[0]?.message ?? 'updateObject failed')
+        return
+      }
+      closeDetail()
+      // Reload the tab that is showing, which a status change may have just
+      // taken the task out of.
+      await load(status, listed.current)
+    } finally {
+      setBusy(false)
+    }
   }
 
   if (!viewer) {
@@ -123,21 +218,77 @@ await load(status)
 
   return (
     <Chrome title={t('nav.tasks')} wide>
-      <form onSubmit={create}>
-        <label>
-          What needs doing
-          <input value={title} required onChange={(e) => setTitle(e.target.value)} />
-        </label>
-        <label>
-          Due (optional)
-          <input type="date" value={dueAt} onChange={(e) => setDueAt(e.target.value)} />
-        </label>
-        <button type="submit" disabled={busy}>
-          {busy ? 'Adding…' : 'Add task'}
-        </button>
-      </form>
+      {editing ? (
+        <form onSubmit={save} className="detail">
+          <h2>Task</h2>
+          <label>
+            What needs doing
+            <input value={title} required onChange={(e) => setTitle(e.target.value)} />
+          </label>
+          <label>
+            Body
+            <textarea rows={8} value={content} onChange={(e) => setContent(e.target.value)} />
+          </label>
+          {editing.hasCriteria ? (
+            <p className="hint">
+              The marked block at the top is what would finish this task. Leave it as it is —
+              clarify_task is what changes it.
+            </p>
+          ) : null}
+          <label>
+            Due
+            <input type="date" value={dueAt} onChange={(e) => setDueAt(e.target.value)} />
+          </label>
+          {editing.hadDueAt ? (
+            <p className="hint">
+              Emptying this leaves the date as it was. Nothing can remove one yet.
+            </p>
+          ) : null}
+          <label>
+            State
+            <select
+              value={editStatus}
+              onChange={(e) => setEditStatus(e.target.value as (typeof STATUSES)[number])}
+            >
+              {STATUSES.map((which) => (
+                <option key={which} value={which}>
+                  {which}
+                </option>
+              ))}
+            </select>
+          </label>
+          <p className="hint">{EXPLANATION[editStatus]}</p>
+          {error ? <p className="error">{error}</p> : null}
+          <div className="row">
+            <button type="submit" disabled={busy}>
+              {busy ? 'Saving…' : t('common.save')}
+            </button>
+            <button type="button" onClick={closeDetail}>
+              {t('common.cancel')}
+            </button>
+          </div>
+        </form>
+      ) : (
+        <form onSubmit={create}>
+          <label>
+            What needs doing
+            <input value={title} required onChange={(e) => setTitle(e.target.value)} />
+          </label>
+          <label>
+            Body (optional)
+            <textarea rows={3} value={content} onChange={(e) => setContent(e.target.value)} />
+          </label>
+          <label>
+            Due (optional)
+            <input type="date" value={dueAt} onChange={(e) => setDueAt(e.target.value)} />
+          </label>
+          <button type="submit" disabled={busy}>
+            {busy ? 'Adding…' : 'Add task'}
+          </button>
+        </form>
+      )}
 
-      <nav className="row">
+      <nav className="row wrap">
         {STATUSES.map((which) => (
           <button
             key={which}
@@ -152,21 +303,20 @@ await load(status)
 
       <p className="hint">{EXPLANATION[status]}</p>
 
-      {error ? <p className="error">{error}</p> : null}
+      {error && !editing ? <p className="error">{error}</p> : null}
 
-      <ul className="rows">
+      {/* A title, a date and the state it is in. Where a task goes next is
+          decided in the detail, because six states are six buttons on every
+          row, and six buttons do not fit a phone. */}
+      <ul className="rows stack">
         {tasks.length === 0 ? <p className="hint">Nothing here.</p> : null}
         {tasks.map((task) => (
           <li key={task.objectId}>
-            <span>{task.title}</span>
-            <span className="hint">
-              {task.dueAt ? formatDay(task.dueAt, locale) : 'no date'}
-            </span>
-            {STATUSES.filter((which) => which !== task.status).map((which) => (
-              <button key={which} type="button" className="link" onClick={() => moveTo(task, which)}>
-                → {which}
-              </button>
-            ))}
+            <button type="button" className="link" onClick={() => open(task)}>
+              {task.title}
+            </button>
+            <span className="hint">{task.dueAt ? formatDay(task.dueAt, locale) : 'no date'}</span>
+            <span className="hint">{task.status}</span>
           </li>
         ))}
       </ul>
