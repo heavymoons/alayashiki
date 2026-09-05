@@ -96,6 +96,7 @@ import {
   holdersOf,
   matchesContext,
   taskAvailability,
+  taskStatusEditable,
   validateClarification,
   vocabularySignals,
 } from '../../shared/decisions'
@@ -747,6 +748,15 @@ const updateObject = async (event: ResolverEvent<UpdateArgs>) => {
   const status = merged.status as TaskStatus
   const { dueAt, priority } = merged
   const was = facet?.status === undefined ? undefined : String(facet.status)
+
+  // A finished task stays finished on this door too. `complete_task`,
+  // `block_task` and `clarify_task` each refuse to move one out of `done`, and
+  // this is the only route that did not — which made the refusal a property of
+  // which tool a caller reached for rather than of the task.
+  if (current.kind === 'task') {
+    const moved = taskStatusEditable(was, status)
+    if (!moved.ok) throw new Error(moved.reason)
+  }
 
   /*
    * Arriving at `done` here is finishing, and is written down as such.

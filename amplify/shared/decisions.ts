@@ -616,6 +616,30 @@ export const finishedTags = (tags: readonly string[], memberId: string): string[
 }
 
 /**
+ * Whether an edit may move a task from the status it has to the one it names.
+ *
+ * `complete_task`, `block_task` and `clarify_task` each refuse to move a task
+ * out of `done`, for a reason that is about the task rather than about the
+ * tool: a finished task has already recorded what came of it, and reopening it
+ * from an edit leaves that record standing against work that is under way
+ * again. The generic update reaches the same facet by another door, so until
+ * this existed the rule held only for callers who happened to use a task tool.
+ *
+ * Finishing through the generic update is allowed, and so is editing a finished
+ * task's title or body: what is refused is the transition out.
+ */
+export const taskStatusEditable = (
+  from: string | undefined,
+  to: string,
+): { ok: true } | { ok: false; reason: string } =>
+  from === 'done' && to !== 'done'
+    ? {
+        ok: false,
+        reason: `this task is already ${from}, and what came of it is already recorded`,
+      }
+    : { ok: true }
+
+/**
  * The lines a `capture` request actually becomes.
  *
  * Capture has to be cheap or it does not happen, so this forgives what a person

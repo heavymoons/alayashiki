@@ -22,6 +22,7 @@ import {
   uploadMatchesDeclaration,
   validateFinding,
   validateLocale,
+  taskStatusEditable,
   validateWorkspaceDescription,
   vocabularySignals,
   workLogTag,
@@ -428,6 +429,24 @@ describe('finishedTags', () => {
     const signed = finishedTags([], 'alice')
     expect(signed.some((tag) => tag.startsWith('user:'))).toBe(false)
     expect(signed).toEqual([finishedByTag('alice')])
+  })
+})
+
+describe('taskStatusEditable', () => {
+  it('refuses to move a task out of done', () => {
+    const moved = taskStatusEditable('done', 'next')
+    expect(moved.ok).toBe(false)
+    expect(moved.ok === false && moved.reason).toMatch(/already done/)
+  })
+
+  it('lets a finished task be edited while it stays finished', () => {
+    // A title or a body corrected after the fact is not reopening the work.
+    expect(taskStatusEditable('done', 'done').ok).toBe(true)
+  })
+
+  it('lets a task be finished through this door, which is the one the screen uses', () => {
+    expect(taskStatusEditable('next', 'done').ok).toBe(true)
+    expect(taskStatusEditable(undefined, 'done').ok).toBe(true)
   })
 })
 

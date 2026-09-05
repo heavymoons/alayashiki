@@ -195,6 +195,40 @@ describe.skipIf(!available)('finishing a task from the detail screen', () => {
     expect(edited.tags).toContain(finishedByTag(member))
     expect(edited.tags).not.toContain(finishedByTag(other))
   })
+
+  it('refuses to move a task out of done, as the task tools already did', async () => {
+    const task = await aHeldTask('finished, and not to be reopened here')
+    await call('completeTask', { objectId: task.objectId })
+    const closed = await read(task.objectId)
+
+    await expect(
+      call('updateObject', {
+        objectId: task.objectId,
+        expectedRevisionId: closed.currentRevisionId,
+        status: 'next',
+      }),
+    ).rejects.toThrow(/already done/)
+
+    // Refused before anything was written, rather than half-applied.
+    const after = await read(task.objectId)
+    expect(after.status).toBe('done')
+    expect(after.currentRevisionId).toBe(closed.currentRevisionId)
+  })
+
+  it('still lets a finished task be corrected while it stays finished', async () => {
+    const task = await aHeldTask('finished with a typo')
+    await call('completeTask', { objectId: task.objectId })
+    const closed = await read(task.objectId)
+
+    await call('updateObject', {
+      objectId: task.objectId,
+      expectedRevisionId: closed.currentRevisionId,
+      title: 'finished without a typo',
+      status: 'done',
+    })
+
+    expect((await read(task.objectId)).status).toBe('done')
+  })
 })
 
 describe.skipIf(!available)('what the signature is and is not read by', () => {
