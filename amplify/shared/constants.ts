@@ -120,15 +120,20 @@ export const MAX_INSTRUCTIONS_BYTES = 16_384
  *
  * `identity` and `rules` are never cut: which workspace this is, and what is
  * unsafe to store in it. They fit because the description above is bounded and
- * the rules are fixed text — 2,560 + 5,120 + 4,096 is 11,776, comfortably
+ * the rules are fixed text — 2,560 + 5,120 + 4,352 is 12,032, comfortably
  * inside the ceiling, so `context` gets what is left and gives it back first.
+ *
+ * The rules' floor moves when a rule is added to them, and only then: it is
+ * what the fixed text actually comes to plus a line's headroom, which is what
+ * makes the test that measures it worth failing. Read it as a budget somebody
+ * has to spend deliberately rather than as room to grow into.
  *
  * A continuation line is exempt from the row cap and has its own. It carries a
  * sealed cursor, which is four hundred bytes or so and is worth nothing cut in
  * half — and it is the only way back to the rows that were not printed.
  */
 export const MAX_IDENTITY_BYTES = 2560
-export const MAX_RULES_BYTES = 4096
+export const MAX_RULES_BYTES = 4352
 export const MAX_OWED_BYTES = 5120
 export const MAX_OWED_LINE_BYTES = 200
 export const MAX_OWED_CONTINUATION_BYTES = 600

@@ -33,6 +33,7 @@ Purpose says what a workspace is kept for, not who may read it: every active mem
 
 - A task is in one of six states: inbox (captured, undecided), next (actionable now), waiting (on someone's answer), scheduled (not until its date), someday (not now, not forgotten), done.
 - Moving a task out of inbox is where the deciding happens: open the body with what would make it finished, concretely enough that someone else could tell, and tag it context:agent if an agent may take it.
+- Where whoever starts that work will certainly read it — the finding on the same subject — write it there. A task is for what has no such place.
 - Work nobody has written down: capture it rather than doing it silently or dropping it. Every member reads the whole inbox; what an anchor adds is the route back to the repo or project it came out of.
 
 ### What holds for everything stored here
