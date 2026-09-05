@@ -85,12 +85,16 @@ import {
   openCursor,
   sealCursor,
   captureProjectTag,
+  bodyWithCriteria,
   claimableByAgent,
+  clarifiableBy,
+  clarifiedTags,
   contextKinds,
   descriptionOversize,
   holdersOf,
   matchesContext,
   taskAvailability,
+  validateClarification,
   vocabularySignals,
 } from '../../shared/decisions'
 import { diffTags, mergeMachineTags } from '../../shared/tags'
@@ -1385,6 +1389,11 @@ type TaskActionArgs = {
   note?: string | null
   waitingOn?: string | null
   evidence?: string | null
+  /** Clarifying only; see `clarifyTask`, which is what fills these in. */
+  status?: string | null
+  criteria?: string | null
+  forAgent?: boolean | null
+  dueAt?: string | null
   actorId?: string | null
   agent?: string | null
 }
@@ -1420,6 +1429,14 @@ const transitionTask = async (
      * that transition sets none of this.
      */
     refuseFrom?: readonly TaskStatus[]
+    /**
+     * Deciding what the task is, rather than moving it between states somebody
+     * has already decided.
+     *
+     * It writes the body and the tags where the other three write a line and an
+     * address, so it is the one intent that carries arguments of its own.
+     */
+    clarify?: { criteria: string; forAgent?: boolean | null; dueAt?: string | null }
     line?: (actor: string) => string
   },
 ) => {
@@ -1480,15 +1497,28 @@ const transitionTask = async (
       if (!claimable.ok) throw new Error(claimable.reason)
     }
 
+    if (intent.clarify) {
+      const allowed = clarifiableBy(before, member.memberId)
+      if (!allowed.ok) throw new Error(allowed.reason)
+    }
+
     const previous = await loadRevision(objectId, current.currentRevisionId)
     const body = await readBody(previous)
     const now = new Date().toISOString()
     const note = event.arguments.note?.trim()
-    const content = intent.line
+    let content = intent.line
       ? [body, `${intent.line(member.memberId)}${note ? `: ${note}` : ''} (${now})`]
           .filter(Boolean)
           .join('\n\n')
       : body
+
+    if (intent.clarify) {
+      const rewritten = bodyWithCriteria(body, intent.clarify.criteria)
+      // Refused rather than repaired, and refused before anything is written:
+      // the body is the only place the task says what it is.
+      if (!rewritten.ok) throw new Error(rewritten.reason)
+      content = rewritten.content
+    }
 
     // Who the task is addressed to is the whole of who holds it, so a transition
     // that changes hands must replace the address rather than add to it.
@@ -1498,17 +1528,24 @@ const transitionTask = async (
         : intent.address === 'argument'
           ? (event.arguments.waitingOn?.trim() || undefined)
           : undefined
+    const kept = before.filter((tag) => !tag.startsWith('userId:'))
+    // Clarifying says who a task is *offered* to and, putting it away, that the
+    // caller no longer owes it. The other three say who holds it now.
+    const routed = intent.clarify
+      ? clarifiedTags({
+          tags: kept,
+          status: intent.status,
+          forAgent: intent.clarify.forAgent,
+          memberId: member.memberId,
+        })
+      : addressedTo(kept, addressed, intent.address !== undefined)
     const after = mergeMachineTags(
-      [
-        ...addressedTo(
-          before.filter((tag) => !tag.startsWith('userId:')),
-          addressed,
-          intent.address !== undefined,
-        ),
-        ...(evidence ? [linkTag(evidence)] : []),
-      ],
+      [...routed, ...(evidence ? [linkTag(evidence)] : [])],
       member.memberId,
     )
+
+    // Omitted means unchanged, as everywhere else a task is edited in part.
+    const dueAt = intent.clarify?.dueAt?.trim() || (facet?.dueAt as string | undefined)
 
     try {
       const written = await writeRevision({
@@ -1526,7 +1563,7 @@ const transitionTask = async (
           taskFacetItem(
             objectId,
             intent.status,
-            facet?.dueAt as string | undefined,
+            dueAt,
             facet?.priority as number | undefined,
             String(current.createdAt),
           ),
@@ -1566,6 +1603,42 @@ const transitionTask = async (
   }
 
   throw new Error('this task is being changed faster than this can retry')
+}
+
+type ClarifyArgs = TaskActionArgs & { status: string; criteria: string }
+
+/**
+ * Deciding what a captured line actually is, in one call.
+ *
+ * This is the step that was missing, and its absence is why nothing ever left
+ * the inbox: a line is captured with no owner and no completion condition, and
+ * every route out of that state was a generic edit that asked the caller to
+ * read the object, hold its revision id and re-send its whole body. That is not
+ * a step an agent performs in passing, so it was not performed at all — the
+ * same reason the three transitions resolve their own compare-and-swap, and
+ * this resolves it the same way, through `transitionTask`.
+ *
+ * What it will not do is `waiting` or `done`. Handing a task to whoever can
+ * answer is `block_task`, which also asks them the question; finishing it is
+ * `complete_task`, which takes the evidence of what came of it. Two tools
+ * answering the same request means one of them is writing a record of something
+ * that did not happen.
+ */
+const clarifyTask = async (event: ResolverEvent<ClarifyArgs>) => {
+  const status = String(event.arguments.status ?? '')
+  const decided = validateClarification({ status, dueAt: event.arguments.dueAt })
+  if (!decided.ok) throw new Error(decided.reason)
+
+  return transitionTask(event as unknown as ResolverEvent<TaskActionArgs>, {
+    status: status as TaskStatus,
+    // Refused rather than reopened: see `refuseFrom`.
+    refuseFrom: ['done'],
+    clarify: {
+      criteria: String(event.arguments.criteria ?? ''),
+      forAgent: event.arguments.forAgent,
+      dueAt: event.arguments.dueAt,
+    },
+  })
 }
 
 type PutFileArgs = {
@@ -4343,6 +4416,8 @@ export const handler = async (event: ResolverEvent<never>) => {
         refuseFrom: ['done'],
         line: (actor) => `Finished by ${actor}`,
       })
+    case 'clarifyTask':
+      return clarifyTask(event as unknown as ResolverEvent<ClarifyArgs>)
     case 'blockTask':
       return transitionTask(event as unknown as ResolverEvent<TaskActionArgs>, {
         status: 'waiting',

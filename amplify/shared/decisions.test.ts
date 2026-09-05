@@ -898,3 +898,177 @@ describe('vocabularySignals leaves machine namespaces alone', () => {
   })
 })
 
+describe('what clarifying a task decides, and what it refuses to', () => {
+  it('handles the three states where deciding is the whole of the act', async () => {
+    const { validateClarification } = await import('./decisions')
+    expect(validateClarification({ status: 'next' }).ok).toBe(true)
+    expect(validateClarification({ status: 'someday' }).ok).toBe(true)
+    expect(validateClarification({ status: 'scheduled', dueAt: '2026-09-30' }).ok).toBe(true)
+  })
+
+  it('sends waiting and done to the tools that carry what they need', async () => {
+    const { validateClarification } = await import('./decisions')
+    // Two tools answering one request means one of them records something that
+    // did not happen: block_task names who can answer, complete_task takes the
+    // evidence, and neither is anything this call has.
+    const waiting = validateClarification({ status: 'waiting' })
+    expect(waiting.ok).toBe(false)
+    expect(waiting.ok === false && waiting.reason).toContain('block_task')
+    const done = validateClarification({ status: 'done' })
+    expect(done.ok).toBe(false)
+    expect(done.ok === false && done.reason).toContain('complete_task')
+  })
+
+  it('refuses to put a task back where it started, or into a state that is not one', async () => {
+    const { validateClarification } = await import('./decisions')
+    expect(validateClarification({ status: 'inbox' }).ok).toBe(false)
+    expect(validateClarification({ status: 'todo' }).ok).toBe(false)
+  })
+
+  it('refuses scheduled with no date, which says nothing at all', async () => {
+    const { validateClarification } = await import('./decisions')
+    // It would leave the task in a state meaning "not until", with no until —
+    // out of every list `next` is read by, and back in nobody's sight.
+    expect(validateClarification({ status: 'scheduled' }).ok).toBe(false)
+    expect(validateClarification({ status: 'scheduled', dueAt: '  ' }).ok).toBe(false)
+  })
+})
+
+describe('who may clarify a task', () => {
+  it('leaves an unheld task, and one the caller holds, to the caller', async () => {
+    const { clarifiableBy } = await import('./decisions')
+    expect(clarifiableBy(['context:agent'], 'me').ok).toBe(true)
+    expect(clarifiableBy(['context:agent', 'user:me'], 'me').ok).toBe(true)
+  })
+
+  it('refuses while another member holds it, status and criteria alike', async () => {
+    const { clarifiableBy } = await import('./decisions')
+    // Not only the criteria. Moving a held `next` to `scheduled` leaves the
+    // holder's user: tag exactly where it was while the task drops out of what
+    // they are shown as owing — taken from them without being released.
+    const answer = clarifiableBy(['context:agent', 'user:you'], 'me')
+    expect(answer.ok).toBe(false)
+    expect(answer.ok === false && answer.reason).toContain('you')
+  })
+})
+
+describe('the tags a clarified task carries', () => {
+  const clarified = async (args: {
+    tags: string[]
+    status: string
+    forAgent?: boolean | null
+  }) => {
+    const { clarifiedTags } = await import('./decisions')
+    return clarifiedTags({ ...args, memberId: 'me' })
+  }
+
+  it('makes the offer when asked, and does not make it twice', async () => {
+    expect(await clarified({ tags: ['repo:x'], status: 'next', forAgent: true })).toEqual([
+      'repo:x',
+      'context:agent',
+    ])
+    expect(
+      await clarified({ tags: ['context:agent'], status: 'next', forAgent: true }),
+    ).toEqual(['context:agent'])
+  })
+
+  it('withdraws the offer when told to', async () => {
+    expect(
+      await clarified({ tags: ['repo:x', 'context:agent'], status: 'next', forAgent: false }),
+    ).toEqual(['repo:x'])
+  })
+
+  it('leaves the offer alone when nothing was said about it', async () => {
+    // Clarifying a date should neither make an offer nor withdraw one.
+    expect(await clarified({ tags: ['context:agent'], status: 'scheduled' })).toEqual([
+      'context:agent',
+    ])
+    expect(await clarified({ tags: ['repo:x'], status: 'scheduled' })).toEqual(['repo:x'])
+  })
+
+  it('releases the caller\'s own hold when the task is put away, and nobody else\'s', async () => {
+    // "Not now" and "owed by me" cannot both be true. Somebody else's hold is
+    // theirs; clarifiableBy is what refuses that case before this is reached.
+    expect(
+      await clarified({ tags: ['user:me', 'user:you', 'context:agent'], status: 'someday' }),
+    ).toEqual(['user:you', 'context:agent'])
+    expect(await clarified({ tags: ['user:me'], status: 'next' })).toEqual(['user:me'])
+  })
+})
+
+describe('where what would finish a task lives in its body', () => {
+  const write = async (body: string, criteria: string) => {
+    const { bodyWithCriteria } = await import('./decisions')
+    return bodyWithCriteria(body, criteria)
+  }
+  // Written out rather than imported: these two strings are a stored format,
+  // already sitting in bodies nobody is going to rewrite. Changing them orphans
+  // every criteria block that exists, so the test says what they are.
+  const CRITERIA_OPEN = '<!-- criteria -->'
+  const CRITERIA_CLOSE = '<!-- /criteria -->'
+
+  it('puts the criteria at the top of an empty body', async () => {
+    const written = await write('', 'the migration runs twice with the same result')
+    expect(written.ok).toBe(true)
+    expect(written.ok === true && written.content).toBe(
+      `${CRITERIA_OPEN}\nthe migration runs twice with the same result\n${CRITERIA_CLOSE}`,
+    )
+  })
+
+  it('puts them above a body that was already written, keeping every word of it', async () => {
+    const written = await write('what somebody found out about this\n\nand a second paragraph', 'done when it is green')
+    expect(written.ok === true && written.content).toBe(
+      `${CRITERIA_OPEN}\ndone when it is green\n${CRITERIA_CLOSE}\n\n` +
+        'what somebody found out about this\n\nand a second paragraph',
+    )
+  })
+
+  it('replaces the block in place, leaving one of them and the rest of the body', async () => {
+    // The case that decided the shape: clarifying happens more than once, and
+    // prepending would accumulate answers while replacing the body would throw
+    // away everything written into the task since.
+    const first = await write('notes taken while working on it', 'done when it is green')
+    const again = await write(
+      first.ok === true ? first.content : '',
+      'done when it is green and deployed',
+    )
+    expect(again.ok).toBe(true)
+    const content = again.ok === true ? again.content : ''
+    expect(content.split(CRITERIA_OPEN)).toHaveLength(2)
+    expect(content.split(CRITERIA_CLOSE)).toHaveLength(2)
+    expect(content).toContain('done when it is green and deployed')
+    expect(content).not.toContain('done when it is green\n')
+    expect(content).toContain('notes taken while working on it')
+  })
+
+  it('refuses a body carrying half a pair', async () => {
+    // Either somebody hand-edited it or a rewrite half-landed. Both are bodies
+    // where guessing at the boundary would delete text nobody asked to touch.
+    expect((await write(`${CRITERIA_OPEN}\nno close`, 'x')).ok).toBe(false)
+    expect((await write(`no open\n${CRITERIA_CLOSE}`, 'x')).ok).toBe(false)
+  })
+
+  it('refuses a body carrying two pairs', async () => {
+    const two = `${CRITERIA_OPEN}\na\n${CRITERIA_CLOSE}\n\n${CRITERIA_OPEN}\nb\n${CRITERIA_CLOSE}`
+    expect((await write(two, 'x')).ok).toBe(false)
+  })
+
+  it('refuses a pair that is not at the top, rather than moving the text above it', async () => {
+    const below = `a paragraph first\n\n${CRITERIA_OPEN}\na\n${CRITERIA_CLOSE}`
+    expect((await write(below, 'x')).ok).toBe(false)
+    // And a closing marker before its opening one is not a pair either.
+    expect((await write(`${CRITERIA_CLOSE}\n${CRITERIA_OPEN}`, 'x')).ok).toBe(false)
+  })
+
+  it('refuses criteria that carry the markers themselves', async () => {
+    // Otherwise the next rewrite reads its own markers back and finds several,
+    // which is the refusal above — with the body already overwritten.
+    expect((await write('', `done ${CRITERIA_OPEN} when`)).ok).toBe(false)
+    expect((await write('', `done ${CRITERIA_CLOSE} when`)).ok).toBe(false)
+  })
+
+  it('refuses criteria that say nothing', async () => {
+    expect((await write('a body', '')).ok).toBe(false)
+    expect((await write('a body', '   \n ')).ok).toBe(false)
+  })
+})

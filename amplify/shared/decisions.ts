@@ -263,6 +263,164 @@ export const claimableByAgent = (args: {
 }
 
 /**
+ * The states clarifying a task may put it in.
+ *
+ * Not `waiting`: handing a task to whoever can answer is `block_task`, which
+ * also says who and asks them the question. Two tools answering one request is
+ * one of them being wrong about what happened. Not `done` either — finishing
+ * takes the evidence of what came of it, which this does not carry.
+ */
+export const CLARIFIABLE_STATUSES = ['next', 'scheduled', 'someday'] as const
+
+/** Why a status this does not handle is somebody else's call, said in that status's own terms. */
+const CLARIFY_REFUSALS: Record<string, string> = {
+  inbox: 'inbox is where a task starts; clarifying is how it leaves',
+  waiting:
+    'waiting is block_task, which also names who can answer and asks them the question',
+  done: 'done is complete_task, which takes the evidence of what came of it',
+}
+
+export const validateClarification = (args: {
+  status: string
+  dueAt?: string | null
+}): { ok: true } | { ok: false; reason: string } => {
+  if (!(CLARIFIABLE_STATUSES as readonly string[]).includes(args.status)) {
+    return {
+      ok: false,
+      reason:
+        CLARIFY_REFUSALS[args.status] ??
+        `status must be one of: ${CLARIFIABLE_STATUSES.join(', ')}`,
+    }
+  }
+  // A date is the whole of what `scheduled` says. Without one the task is in a
+  // state that means "not until", with nothing to say until when — and it drops
+  // out of everything `next` is read by, so nobody sees it again.
+  if (args.status === 'scheduled' && !args.dueAt?.trim()) {
+    return { ok: false, reason: 'scheduled needs dueAt: the date is the whole of what it says' }
+  }
+  return { ok: true }
+}
+
+/**
+ * Whether this member may clarify a task, given who is holding it.
+ *
+ * Refused while another member holds it, and refused for the status as much as
+ * for the criteria — which was not obvious, and is the safe half of the two
+ * readings. Moving a held `next` to `scheduled` leaves the holder's `user:` tag
+ * exactly where it was while the task drops out of what that holder is shown as
+ * owing: taken from them without ever being released. Rewriting the criteria of
+ * work already under way changes, behind the holder's back, what they agreed to
+ * finish.
+ *
+ * This is the default until the authorization table decides who may act on what
+ * somebody else holds; it is deliberately stricter than that table is likely to
+ * be, because the wrong answer here is silent.
+ */
+export const clarifiableBy = (
+  tags: readonly string[],
+  memberId: string,
+): { ok: true } | { ok: false; reason: string } => {
+  const others = holdersOf(tags).filter((holder) => holder !== memberId)
+  if (others.length === 0) return { ok: true }
+  return {
+    ok: false,
+    reason:
+      `this task is held by ${others.join(', ')}: what it is and what would finish it were ` +
+      'agreed when they took it, and neither is yours to change while they hold it',
+  }
+}
+
+/**
+ * The tags a task carries after it is clarified.
+ *
+ * `forAgent` omitted leaves `context:agent` as it was: clarifying a task to
+ * move its date should not quietly withdraw an offer, and should not make one.
+ *
+ * `someday` drops the caller's own address and nobody else's. "Not now" and
+ * "owed by me" cannot both be true, so a member putting a task away releases
+ * it — but releasing somebody else's hold is taking their work off them, which
+ * is why `clarifiableBy` refuses that case before this is reached.
+ */
+export const clarifiedTags = (args: {
+  tags: readonly string[]
+  status: string
+  forAgent?: boolean | null
+  memberId: string
+}): string[] => {
+  const kept = args.tags.filter(
+    (tag) => !(args.status === 'someday' && tag === `user:${args.memberId}`),
+  )
+  if (args.forAgent === false) return kept.filter((tag) => tag !== 'context:agent')
+  if (args.forAgent === true && !kept.includes('context:agent')) return [...kept, 'context:agent']
+  return kept
+}
+
+/**
+ * Where what would finish a task lives in its body, and how it is marked.
+ *
+ * At the top, between markers, because clarifying happens more than once: a
+ * task moved to `next` and later put off to `scheduled` is clarified again.
+ * Appending would leave two answers to one question with nothing saying which
+ * is current, and replacing the body would throw away everything written into
+ * the task since.
+ */
+export const CRITERIA_OPEN = '<!-- criteria -->'
+export const CRITERIA_CLOSE = '<!-- /criteria -->'
+
+const occurrences = (text: string, needle: string): number => text.split(needle).length - 1
+
+/**
+ * A body carrying these criteria at the top of it, or a refusal that changes
+ * nothing.
+ *
+ * Exactly one complete pair, at the very start, is what this manages. One
+ * marker alone, two pairs, or a pair further down the body is refused rather
+ * than repaired: each of those is either a body somebody hand-edited or a
+ * rewrite that half-landed, and picking which pair is "the" criteria would move
+ * or delete text nobody asked to touch. A refusal costs a call; a wrong guess
+ * costs the body, and the body is the only place the task says anything.
+ */
+export const bodyWithCriteria = (
+  body: string,
+  criteria: string,
+): { ok: true; content: string } | { ok: false; reason: string } => {
+  const text = criteria.trim()
+  if (text === '') {
+    return { ok: false, reason: 'criteria is required: say what would make this task finished' }
+  }
+  // Otherwise the next rewrite reads its own markers back and finds several.
+  if (text.includes(CRITERIA_OPEN) || text.includes(CRITERIA_CLOSE)) {
+    return {
+      ok: false,
+      reason: `criteria may not contain ${CRITERIA_OPEN} or ${CRITERIA_CLOSE}: those mark where it goes`,
+    }
+  }
+
+  const block = `${CRITERIA_OPEN}\n${text}\n${CRITERIA_CLOSE}`
+  const opens = occurrences(body, CRITERIA_OPEN)
+  const closes = occurrences(body, CRITERIA_CLOSE)
+  if (opens === 0 && closes === 0) {
+    return { ok: true, content: body.trim() === '' ? block : `${block}\n\n${body}` }
+  }
+
+  const open = body.indexOf(CRITERIA_OPEN)
+  const close = body.indexOf(CRITERIA_CLOSE)
+  if (opens !== 1 || closes !== 1 || close < open || body.slice(0, open).trim() !== '') {
+    return {
+      ok: false,
+      reason:
+        'this task does not carry exactly one criteria block at the top of its body, so ' +
+        'rewriting it would move or drop text nobody asked to touch; read it, fix the markers, ' +
+        'and clarify it again',
+    }
+  }
+
+  // Everything after the closing marker is kept exactly as it was, separators
+  // included: what is being replaced is the criteria, not the task.
+  return { ok: true, content: `${block}${body.slice(close + CRITERIA_CLOSE.length)}` }
+}
+
+/**
  * Which kinds a `find_context` call is asking about.
  *
  * Both omitted is the case worth designing for: an agent that says nothing

@@ -1,6 +1,7 @@
 import { namespaceOf, similarTags, suggestTags } from '../../shared/vocabulary'
 import { STATUSES, TYPES } from '../../shared/vocabulary'
 import type { KnownTag } from '../../shared/vocabulary'
+import { CLARIFIABLE_STATUSES } from '../../shared/decisions'
 import {
   CONTEXT_DEFAULT_INCLUDES_TASKS,
   CONTEXT_KINDS,
@@ -98,6 +99,15 @@ const taskTransition = (field: string, extra?: 'waitingOn' | 'evidence') =>
 const claimTask = taskTransition('claimTask')
 const completeTask = taskTransition('completeTask', 'evidence')
 const blockTask = taskTransition('blockTask', 'waitingOn')
+
+/** The fourth is not a transition: it decides what the task is, so it carries its own state. */
+const clarifyTask = `mutation Clarify($objectId: String!, $status: String!, $criteria: String!,
+  $forAgent: Boolean, $dueAt: String, $actorId: String, $agent: String) {
+  clarifyTask(objectId: $objectId, status: $status, criteria: $criteria, forAgent: $forAgent,
+    dueAt: $dueAt, actorId: $actorId, agent: $agent) {
+    objectId revisionId updatedAt status
+  }
+}`
 
 const listTasksByTag = `query TaggedTasks($tags: [String], $mine: Boolean, $status: String,
   $unheld: Boolean, $limit: Int, $cursor: String, $actorId: String) {
@@ -508,6 +518,51 @@ export const tools: Tool[] = [
     },
     readOnly: false,
     handler: async (args, ctx) => callAppSync(putFile, { ...args, ...ctx }),
+  },
+  {
+    name: 'clarify_task',
+    description:
+      'Say what a captured line actually is: which state it belongs in, and what would make it ' +
+      'finished. This is the step between capture and claim, and until it happens the task sits ' +
+      'in inbox saying nothing about who does it or when it is done — claim_task refuses it ' +
+      'there. The criteria go at the top of the body between markers, so clarifying again ' +
+      'replaces them rather than leaving two answers to one question, and everything else ' +
+      'written into the task is kept. Not for waiting, which is block_task and names who can ' +
+      'answer, and not for done, which is complete_task and takes the evidence. Refused while ' +
+      'another member holds it: what it is and what would finish it were agreed when they took ' +
+      'it.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        objectId: { type: 'string' },
+        status: {
+          type: 'string',
+          enum: [...CLARIFIABLE_STATUSES],
+          description:
+            'next is actionable now, scheduled is not until its date, someday is not now and ' +
+            'not forgotten. Putting a task away with someday releases your own hold on it.',
+        },
+        criteria: {
+          type: 'string',
+          description:
+            'What would make this finished, concretely enough that somebody else could tell. A ' +
+            'task whose completion only its author can judge is one only its author can do.',
+        },
+        forAgent: {
+          type: 'boolean',
+          description:
+            'Whether an agent may take this (context:agent). Leave it out and the offer stands ' +
+            'as it was — clarifying a date should neither make an offer nor withdraw one.',
+        },
+        dueAt: {
+          type: 'string',
+          description: 'Required by scheduled, which says nothing without it. ISO 8601.',
+        },
+      },
+      required: ['objectId', 'status', 'criteria'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(clarifyTask, { ...args, ...ctx }),
   },
   {
     name: 'claim_task',

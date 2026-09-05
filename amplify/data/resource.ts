@@ -1903,6 +1903,45 @@ const schema = a
       .authorization((allow) => [allow.authenticated()]),
 
     /**
+     * Say what a captured line actually is: which state it belongs in, and what
+     * would make it finished.
+     *
+     * The step between capture and claim, and the one that had no tool. Without
+     * it the only way out of `inbox` was a generic update carrying the whole
+     * body and the revision it was read at — which is not a step performed in
+     * passing, so it was not performed, and nothing ever left the inbox.
+     *
+     * `waiting` and `done` are refused: those are `block_task` and
+     * `complete_task`, each of which takes something this does not carry — the
+     * member who can answer, and the evidence of what came of it.
+     */
+    clarifyTask: a
+      .mutation()
+      .arguments({
+        objectId: a.string().required(),
+        /** One of `next`, `scheduled` or `someday`. */
+        status: a.string().required(),
+        /**
+         * What would make this finished, concretely enough that somebody else
+         * could tell. Required, because a task whose completion only its author
+         * can judge is one only its author can do.
+         *
+         * Kept as a marked paragraph at the top of the body, so clarifying again
+         * replaces it rather than leaving two answers to one question.
+         */
+        criteria: a.string().required(),
+        /** Whether an agent may take it: sets or clears `context:agent`. Omitted leaves it. */
+        forAgent: a.boolean(),
+        /** Required by `scheduled`, which says nothing without it. */
+        dueAt: a.string(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('TaskWriteResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
      * Hand a task to whoever can unblock it, with the question that stopped it.
      * An agent escalating to a person is this call.
      */
