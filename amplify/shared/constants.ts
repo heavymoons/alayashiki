@@ -254,6 +254,16 @@ export const MAX_ANCESTOR_HOPS = 64
 export const DRIVE_PAGE_SIZE = 100
 export const MAX_DRIVE_PAGES = 10
 
+/**
+ * How many open tasks a write's reply names before it stops naming them.
+ *
+ * Few, because this is a reminder at the end of a phase and not a listing: an
+ * agent that has just written a finding is about to move on, and three rows it
+ * reads beats twenty it skips. Whether anything was left out is said in the
+ * same reply, so a short list is never mistaken for a complete one.
+ */
+export const OPEN_TASKS_SHOWN = 3
+
 export const OBJECT_KINDS = ['note', 'task', 'file', 'directory'] as const
 export type ObjectKind = (typeof OBJECT_KINDS)[number]
 
