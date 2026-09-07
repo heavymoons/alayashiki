@@ -402,8 +402,60 @@ describe.skipIf(!available)('a task created as already done', () => {
     expect(after.tags).toContain(finishedByTag(member))
   })
 
+  it('releases a hold however the caller spelled it', async () => {
+    /*
+     * The order the release and the normalisation happen in, which was wrong.
+     *
+     * `finishedTags` drops `user:` tags as they are stored. Handed what a
+     * caller typed, ` User:member-1 ` walked straight past the release and was
+     * *then* normalised into `user:member-1` by the tag merge — so the task was
+     * signed, and sat in that member's owed list for good, which is the one
+     * thing splitting the two namespaces was for.
+     */
+    const task = await create({
+      title: 'written down against a shouted address',
+      status: 'done',
+      tags: [` User:${member} `, ' Context:Somewhere '],
+    })
+
+    const after = await read(task.objectId)
+    expect(after.tags).not.toContain(addressedTag(member))
+    expect(after.tags).toContain(finishedByTag(member))
+    // The tag that was not an address is still normalised and still there:
+    // what changed is the order, not what normalisation does.
+    expect(after.tags).toContain('context:somewhere')
+
+    const owed = await list({ mine: true })
+    expect(owed.items.map((row) => row.objectId)).not.toContain(task.objectId)
+  })
+
   it('leaves a task that is not done unsigned', async () => {
     const task = await create({ title: 'still to do', status: 'next' })
     expect((await read(task.objectId)).tags).not.toContain(finishedByTag(member))
+  })
+})
+
+/**
+ * The same order, on the door the task screen saves through.
+ *
+ * `updateObject` builds its tags the same way and had the same hole: an address
+ * spelled any other way survived the release and became one afterwards.
+ */
+describe.skipIf(!available)('finishing through the generic update with a shouted address', () => {
+  it('releases it there too', async () => {
+    const task = await aHeldTask('finished from the screen, against a shouted address')
+    const before = await read(task.objectId)
+
+    await call('updateObject', {
+      objectId: task.objectId,
+      expectedRevisionId: before.currentRevisionId,
+      status: 'done',
+      tags: [` User:${other} `, 'context:agent'],
+    })
+
+    const closed = await read(task.objectId)
+    expect(closed.tags).not.toContain(addressedTag(other))
+    expect(closed.tags).not.toContain(addressedTag(member))
+    expect(closed.tags).toContain(finishedByTag(member))
   })
 })

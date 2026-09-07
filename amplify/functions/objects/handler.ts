@@ -532,10 +532,14 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
    * outside `list_tasks(finished: true)` forever. That listing is the whole
    * reason the namespace is separate from `user:`.
    *
-   * Signed before the tags are normalised and counted, so the signature is
-   * inside the cap rather than added past it, as it is on the finishing paths.
+   * Normalised first, and that order is the whole of it. `finishedTags`
+   * releases the hold by dropping `user:` tags, and it reads them as they are
+   * stored; handed what a caller typed, ` User:someone ` walks past the release
+   * and *then* becomes `user:someone` in `mergeMachineTags` — a finished task
+   * sitting in that member's owed list for good. Signed before the cap is
+   * counted too, so the signature is inside the budget rather than past it.
    */
-  const asked = event.arguments.tags ?? []
+  const asked = normalizeTags(event.arguments.tags ?? [])
   const tags = mergeMachineTags(
     kind === 'task' && status === 'done' ? finishedTags(asked, member.memberId) : asked,
     member.memberId,
@@ -791,7 +795,13 @@ const updateObject = async (event: ResolverEvent<UpdateArgs>) => {
    * otherwise sign it over to whoever last touched its title.
    */
   const finishing = current.kind === 'task' && status === 'done' && was !== 'done'
-  const asked = event.arguments.tags ?? before.filter((tag) => !tag.startsWith('userId:'))
+  // Normalised before `finishedTags` reads them, for the reason `createObject`
+  // gives: the release drops `user:` as it is stored, so a hold spelled any
+  // other way survives it and is normalised into one afterwards. Tags already
+  // on the object came out of storage in that form; only the argument has not.
+  const asked = event.arguments.tags
+    ? normalizeTags(event.arguments.tags)
+    : before.filter((tag) => !tag.startsWith('userId:'))
   const after = mergeMachineTags(
     finishing ? finishedTags(asked, member.memberId) : asked,
     member.memberId,
