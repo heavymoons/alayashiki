@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { offerableAtCreation } from '../../shared/decisions'
+import { OFFER_EXITS, offerNeedsCriteria } from '../../shared/decisions'
 
 /**
  * An offered task is refused the same way whichever door it arrives at.
@@ -54,7 +54,10 @@ describe('create_object leaves the offer for the resolver to judge', () => {
   })
 
   it('hands the resolver refusal back to the agent, word for word', async () => {
-    const refusal = offerableAtCreation({ status: 'next', tags: ['context:agent'] })
+    const refusal = offerNeedsCriteria(
+      { status: 'next', tags: ['context:agent'], body: '' },
+      OFFER_EXITS.creating,
+    )
     const reason = refusal.ok ? '' : refusal.reason
     expect(reason).not.toBe('')
 

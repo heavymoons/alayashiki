@@ -264,52 +264,6 @@ export const claimableByAgent = (args: {
 }
 
 /**
- * Whether a task may be created already offered to agents.
- *
- * A task whose completion only its author can judge is a task only its author
- * can do, so anything somebody else may take has to say what would finish it.
- * `claim_task` takes exactly what is `context:agent`, `next` and unheld — the
- * offered set is already defined, and it is precisely the set that needs the
- * criteria.
- *
- * Which makes this a flat refusal rather than a check for criteria. They are
- * written by `clarify_task` and by nothing else: a body arriving with the block
- * already in it is refused on the way in, so no creation call can carry them,
- * and telling a caller to add criteria here would be asking for something it
- * has no way to give. The refusal names the route that exists instead.
- *
- * `inbox` passes with the tag on it, because a captured line is not yet offered
- * — `claim_task` refuses it, and clarifying is still where somebody says what
- * it is. Every other status is refused, `done` included: work recorded after
- * the fact is nobody's to take.
- */
-export const offerableAtCreation = (args: {
-  status: string
-  tags: readonly string[]
-}): { ok: true } | { ok: false; reason: string } => {
-  if (!args.tags.includes('context:agent') || args.status === 'inbox') return { ok: true }
-  // Finished work is not work to offer, so the way out of this one is to drop
-  // the tag rather than to route the task through a clarification it is past.
-  if (args.status === 'done') {
-    return {
-      ok: false,
-      reason:
-        'a task cannot be created done and offered to agents at once: there is nothing left in it ' +
-        'for anybody to take. Leave context:agent off — the record of what was finished stands ' +
-        'without it.',
-    }
-  }
-  return {
-    ok: false,
-    reason:
-      `a task cannot be created ${args.status} and offered to agents at once: what would finish ` +
-      'it is written by clarify_task and by no other route, so there is nothing this call could ' +
-      'carry to satisfy that. Create it in inbox and clarify_task it out, or leave context:agent ' +
-      'off — then it is yours to do, and yours to judge finished.',
-  }
-}
-
-/**
  * The states clarifying a task may put it in.
  *
  * Not `waiting`: handing a task to whoever can answer is `block_task`, which
@@ -567,6 +521,117 @@ export const contentKeepsCriteria = (
     }
   }
   return { ok: true }
+}
+
+/**
+ * What a route can do about a task this rule refuses, in that route's own words.
+ *
+ * A refusal that names a way out the caller does not have is worse than none:
+ * it reads as an instruction and cannot be followed. The routes differ in what
+ * they can change — creating chooses the tags freely, editing sends tags and
+ * status in one call, retagging rewrites one tag across many objects, and a
+ * transition carries neither tags nor body — so each supplies its own.
+ *
+ * Two exits, because there are two ways to be wrong. A task with work left in
+ * it is missing its criteria; a finished one is not missing anything, and the
+ * offer is what does not belong. Sending somebody to clarify a task that is
+ * over would be advice nobody can take.
+ */
+export type OfferExits = { unfinished: string; finished: string }
+
+/**
+ * The one rule: a task somebody else may take has to say what would finish it.
+ *
+ * A task whose completion only its author can judge is a task only its author
+ * can do — #6 — so the moment a task is held out to agents, what would finish
+ * it has to be written down. `claim_task` takes what is `context:agent`, `next`
+ * and unheld, so the offered set is already defined and this is precisely it.
+ *
+ * `inbox` passes with the tag on it: a captured line is not an offer, and
+ * `claim_task` refuses it in the state it is in. Every other status is held to
+ * the rule, `done` included — not because a finished task could be taken, but
+ * because the tag on one says it is there to take when it is not.
+ *
+ * Read as a property of the resulting state rather than of the call, which is
+ * what lets every write path ask the same question. It was a habit of one door
+ * before that: `createObject` refused an offered task, and then `updateObject`
+ * moved a captured one to `next`, `retag` renamed a tag into `context:agent`,
+ * and the whole rule was gone. A rule kept in one place is not an invariant.
+ */
+export const offerNeedsCriteria = (
+  args: { status: string; tags: readonly string[]; body: string },
+  exits: OfferExits,
+): { ok: true } | { ok: false; reason: string } => {
+  if (!args.tags.includes('context:agent') || args.status === 'inbox') return { ok: true }
+  // A block nobody can read is not a statement of anything, so an unreadable
+  // body counts as carrying no criteria rather than as carrying some.
+  const found = criteriaIn(args.body)
+  if (found.ok && found.criteria) return { ok: true }
+
+  if (args.status === 'done') {
+    return {
+      ok: false,
+      reason:
+        'this would leave the task done and offered to agents with nothing saying what would ' +
+        `have finished it: there is nothing left in it for anybody to take. ${exits.finished}`,
+    }
+  }
+  return {
+    ok: false,
+    reason:
+      `this would leave the task ${args.status} and offered to agents with nothing saying what ` +
+      'would finish it, and a task only its author can judge finished is one only its author ' +
+      `can do. ${exits.unfinished}`,
+  }
+}
+
+/**
+ * The way out of the rule that each write path actually has.
+ *
+ * Together in one place so that the wording of a refusal is read beside the
+ * others, and so that adding a route means adding an entry here rather than
+ * inventing a sentence at the call site.
+ */
+export const OFFER_EXITS: Record<
+  'creating' | 'editing' | 'renaming' | 'transitioning',
+  OfferExits
+> = {
+  // The tags are the caller's to choose here, and the criteria are not: a body
+  // arriving with the block already in it is refused a few lines earlier, so
+  // there is no argument this call could have carried them in.
+  creating: {
+    unfinished:
+      'What would finish it is written by clarify_task and by no other route, so there is ' +
+      'nothing this call could carry to satisfy that. Create it in inbox and clarify_task it ' +
+      'out, or leave context:agent off — then it is yours to do, and yours to judge finished.',
+    finished: 'Leave context:agent off — the record of what was finished stands without it.',
+  },
+  // One call carries the tags and the status together, so either of them can be
+  // the thing that changes.
+  editing: {
+    unfinished:
+      'clarify_task moves a task and writes what would finish it in the same call; this one can ' +
+      'leave the status where it is instead, or send context:agent away with the change.',
+    finished:
+      'Take context:agent off in this same edit — what was finished is recorded without it.',
+  },
+  // One tag across whatever carries it. The objects are not this caller's
+  // subject, so the way out is to leave this one out of the rewrite.
+  renaming: {
+    unfinished:
+      'clarify_task it first, or name what to rewrite with objectIds and leave this one out.',
+    finished: 'Name what to rewrite with objectIds and leave this one out.',
+  },
+  // Neither the tags nor the body are arguments to a transition, so both ways
+  // out are a call before this one.
+  transitioning: {
+    unfinished:
+      'clarify_task says what would finish it without disturbing anything else, and takes one ' +
+      'call.',
+    finished:
+      'Take context:agent off with update_object or retag first: this call carries no tags of ' +
+      'its own.',
+  },
 }
 
 /**

@@ -96,7 +96,8 @@ import {
   finishedTags,
   holdersOf,
   matchesContext,
-  offerableAtCreation,
+  OFFER_EXITS,
+  offerNeedsCriteria,
   taskAvailability,
   taskStatusEditable,
   validateClarification,
@@ -545,11 +546,11 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
     member.memberId,
   )
 
-  // Read from the normalised tags rather than from what the caller typed: the
-  // offer is `context:agent` as it is stored and queried, and `Context:Agent`
-  // becomes that a line above.
+  // The rule, at the door a task comes in by. Creation is the one route that
+  // cannot satisfy it: the criteria block is refused a few lines above, so
+  // there is no body this call could carry that would pass.
   if (kind === 'task') {
-    const offer = offerableAtCreation({ status, tags })
+    const offer = offerNeedsCriteria({ status, tags, body: content }, OFFER_EXITS.creating)
     if (!offer.ok) throw new Error(offer.reason)
   }
 
@@ -806,6 +807,21 @@ const updateObject = async (event: ResolverEvent<UpdateArgs>) => {
     finishing ? finishedTags(asked, member.memberId) : asked,
     member.memberId,
   )
+
+  /*
+   * The same rule, on the door the task screen and raw GraphQL save through.
+   *
+   * This is where it was walked past: a task captured into `inbox` carrying
+   * `context:agent` — which is allowed, and is not yet an offer — moved to
+   * `next` here and became one, with nothing saying what would finish it. The
+   * body is the one written by this call, and `contentKeepsCriteria` above has
+   * already refused to let an existing block be dropped or rewritten, so what
+   * is read here is what the task will say.
+   */
+  if (current.kind === 'task') {
+    const offer = offerNeedsCriteria({ status, tags: after, body: content }, OFFER_EXITS.editing)
+    if (!offer.ok) throw new Error(offer.reason)
+  }
 
   let written
   try {
@@ -1196,13 +1212,48 @@ const retag = async (event: ResolverEvent<RetagArgs>) => {
       )
 
       const revision = await loadRevision(objectId, String(current.currentRevisionId))
+      const body = await readBody(revision)
+
+      /*
+       * The same rule, on the door that adds the tag without touching the task.
+       *
+       * `retag('project:x' -> 'context:agent')` offers every task carrying the
+       * old name, and none of them was ever clarified. The status is read only
+       * when the rewrite would leave the tag on — the rule cannot fire
+       * otherwise, and a retag of an ordinary tag should not pay for a facet
+       * read per object.
+       *
+       * Skipped rather than thrown, like the kind check above: a tidying pass
+       * that abandons the rest of the workspace over one task is worse than one
+       * that says which task it left alone.
+       */
+      if (current.kind === 'task' && after.includes('context:agent')) {
+        const facet = (
+          await client.send(
+            new GetCommand({
+              TableName: table('TASK_FACET_TABLE'),
+              Key: { workspaceId: WORKSPACE_ID, objectId },
+              ConsistentRead: true,
+            }),
+          )
+        ).Item
+        const offer = offerNeedsCriteria(
+          { status: String(facetOf(objectId, facet, 'retag').status), tags: after, body },
+          OFFER_EXITS.renaming,
+        )
+        if (!offer.ok) {
+          skipped.push(`${objectId}: ${offer.reason}`)
+          continue
+        }
+      }
+
       const now = new Date().toISOString()
       await writeRevision({
         objectId,
         expectedRevisionId: String(current.currentRevisionId),
         kind: current.kind as WritableKind,
         title: String(current.title),
-        content: await readBody(revision),
+        content: body,
         actorId: member.memberId,
         agent: agentOf(event),
         beforeTags: before,
@@ -1668,6 +1719,27 @@ const transitionTask = async (
       }
       throw error
     }
+
+    /*
+     * The same rule, on the four transitions.
+     *
+     * Every one of them writes a status: `claim_task` moves a task to `next`,
+     * `block_task` to `waiting`, `complete_task` to `done`, `clarify_task` to
+     * whichever of the three it was asked for. So each can leave a task offered
+     * and not in `inbox`, and each has to answer for the state it leaves.
+     *
+     * `clarify_task` satisfies it by construction — the criteria it writes are
+     * already in `content` by this point, and `forAgent: false` has already
+     * taken the tag off. What this catches is the other three moving a task
+     * that was offered without criteria ever being written: those exist only
+     * from before this rule, and the point is that they stay put until somebody
+     * says what they are, rather than spreading through the states.
+     */
+    const offer = offerNeedsCriteria(
+      { status: intent.status, tags: after, body: content },
+      OFFER_EXITS.transitioning,
+    )
+    if (!offer.ok) throw new Error(offer.reason)
 
     // Omitted means unchanged, as everywhere else a task is edited in part.
     const dueAt = intent.clarify?.dueAt?.trim() || (facet?.dueAt as string | undefined)
