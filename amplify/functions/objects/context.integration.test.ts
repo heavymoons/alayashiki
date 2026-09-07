@@ -173,7 +173,12 @@ const objectItem = (seed: Seed) => ({
   title: seed.title,
   normalizedTitle: normalizeName(seed.title),
   currentRevisionId: fileRevisionId(seed.objectId),
-  snippet: seed.snippet ?? seed.title,
+  // What the writers really put here. A note's is its first line; a file's is
+  // `snippetOf('')` — empty — until `describe_file` writes one, and falling
+  // back to the title instead would give every undescribed file a snippet
+  // production never wrote, in exactly the tests that ask what an undescribed
+  // file looks like.
+  snippet: seed.snippet ?? (seed.kind === 'file' ? '' : seed.title),
   createdByActorId: member,
   lastEditedByActorId: member,
   tags: seed.tags,
@@ -237,8 +242,14 @@ const fileFacetItem = (seed: Seed) => {
           declaredMimeType: seed.file.mimeType ?? null,
         }
       : {}),
-    parentNamePk: parentNamePk(WORKSPACE_ID, ROOT_OBJECT_ID),
-    parentNameSk: parentNameSk(normalizedName, seed.objectId),
+    // `deleteNode` removes exactly these two, which is what takes a tombstone
+    // out of its parent's listing while the rest of the facet stays.
+    ...(seed.deleted
+      ? {}
+      : {
+          parentNamePk: parentNamePk(WORKSPACE_ID, ROOT_OBJECT_ID),
+          parentNameSk: parentNameSk(normalizedName, seed.objectId),
+        }),
     __typename: 'FileFacet',
   }
 }
@@ -1115,6 +1126,20 @@ describe.skipIf(!available)('find_context answers about files', () => {
     // asking somebody about, the other is worth nothing at all.
     expect(empty?.status).toBe('empty')
     expect(empty?.sizeBytes).toBeUndefined()
+  })
+
+  it('answers with a file nobody has described, and says nothing about it', async () => {
+    const found = await find({ anchors: [FILES], kinds: ['file'], limit: 50 })
+    const undescribed = found.items.find((item) => item.title === 'reserved.bin')
+
+    // Every upload path writes the snippet empty, so this is what a file looks
+    // like until somebody calls `describe_file` on it: a title, a kind, and no
+    // sentence about what it is. It is still what the tag knows about — leaving
+    // it out would hide the files most worth describing — and the answer says
+    // nothing rather than repeating the filename back as though it were a
+    // description.
+    expect(undescribed).toBeDefined()
+    expect(undescribed?.snippet).toBeUndefined()
   })
 
   it('finds the snapshot an earlier revision still carries, deadline and all', async () => {

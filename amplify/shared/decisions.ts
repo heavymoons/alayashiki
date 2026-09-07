@@ -700,6 +700,13 @@ export const matchesContext = (
  *
  * A caller that asked for files alone is the one route with nothing to share
  * with: files take the whole limit, and files decide the end of the page.
+ *
+ * **The file budget sits beside `limit` rather than inside it**, so a mixed
+ * page may come to `limit` notes and tasks plus five files. Inside it, the
+ * files would be spending the number the caller asked for the findings with,
+ * which is the push-out this exists to prevent. `Math.min` matters only to a
+ * caller asking for fewer than five: without it `limit: 1` would answer with
+ * six rows.
  */
 export type ContextQuota = {
   /** How many notes and tasks this page may carry. */

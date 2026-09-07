@@ -475,8 +475,22 @@ describe('how much of a page each kind may have', () => {
       files: MIXED_ANSWER_FILE_LIMIT,
       endsOn: 'notesAndTasks',
     })
-    // And never more than was asked for altogether.
+    // A caller that asked for two gets at most two files. The cap has an
+    // effect only below five, and without it `limit: 1` would come back with
+    // six rows.
     expect(contextQuota(['note', 'file'], 2).files).toBe(2)
+  })
+
+  it('lets a mixed page come to more than the limit, which is what the budget is for', async () => {
+    const { contextQuota } = await import('./decisions')
+    const { MIXED_ANSWER_FILE_LIMIT } = await import('./constants')
+    const quota = contextQuota(['note', 'file'], 20)
+
+    // The files are beside the limit, not inside it, so a mixed page really can
+    // carry twenty findings and five files. Inside it, a stretch of files would
+    // be spending exactly what the caller asked for the findings — which is the
+    // thing this whole arrangement exists to stop.
+    expect(quota.notesAndTasks + quota.files).toBe(20 + MIXED_ANSWER_FILE_LIMIT)
   })
 
   it('gives the whole limit to files when nothing else was asked for', async () => {

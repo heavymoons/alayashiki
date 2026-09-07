@@ -3371,10 +3371,15 @@ const fileBytesOf = async (
    * The bytes an earlier revision still names, for the files whose current one
    * does not.
    *
-   * Together rather than one after another: there is one search per file that
-   * needed one, and what bounds them is the file quota — a page carries five
-   * of these beside notes and tasks, and the caller's limit when files are what
-   * was asked for.
+   * Together rather than one after another, and bounded before it starts: one
+   * search per file that needed one, and the file quota decides how many files
+   * a page carries — five beside notes and tasks, the caller's limit when files
+   * are what was asked for, and that limit is capped at a hundred. So this is a
+   * hundred searches at the very most, which is why it fans out rather than
+   * being chunked.
+   *
+   * On a workspace whose files have all been written since renames learned to
+   * carry the snapshot forward, the set is empty and this costs nothing.
    */
   const recovered = new Map<string, ArtifactSnapshot>()
   await Promise.all(

@@ -1067,7 +1067,13 @@ export const tools: Tool[] = [
               'for notes alone, while session hooks installed before tasks were answerable ' +
               'are still in use.',
         },
-        limit: { type: 'integer', description: 'Up to 100. Defaults to 20.' },
+        limit: {
+          type: 'integer',
+          description:
+            'How many notes and tasks. Up to 100, and 20 by default. Files ride along beside ' +
+            `it rather than inside it, so a mixed page may come back with up to ${MIXED_ANSWER_FILE_LIMIT} ` +
+            'more rows than this.',
+        },
         cursor: { type: 'string', description: 'The cursor from the previous page.' },
       },
       required: ['anchors'],
