@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { CONTEXT_DEFAULT_INCLUDES_TASKS } from '../../shared/constants'
+import {
+  CONTEXT_DEFAULT_INCLUDES_TASKS,
+  CONTEXT_KINDS,
+  MIXED_ANSWER_FILE_LIMIT,
+} from '../../shared/constants'
 
 /**
  * Mocked so that a routing question can be asked without a live endpoint.
@@ -54,6 +58,43 @@ describe('find_context describes the answer it actually gives', () => {
     // Naming both kinds is the one call that means the same thing before and
     // after the transition, so it is what the description leads with.
     expect(findContext?.description).toContain('kinds: ["note","task"]')
+  })
+
+  it('says that files come back only when they are asked for', () => {
+    // The description is the only place an agent learns that naming nothing
+    // leaves the files out; the resolver's default is invisible to it.
+    expect(findContext?.description).toContain('answered only when kinds names them')
+    expect(findContext?.description).toContain('kinds: ["file"]')
+  })
+
+  it('says how many files a mixed page carries, from the constant that decides it', () => {
+    // Written from the number rather than beside it: an agent told five and
+    // handed three would take the answer for the whole of what is there.
+    expect(findContext?.description).toContain(`at most ${MIXED_ANSWER_FILE_LIMIT} of them`)
+    expect(findContext?.description).toContain('drops the rest')
+  })
+
+  it('offers every kind the resolver can answer about', () => {
+    const schema = findContext?.inputSchema as {
+      properties?: { kinds?: { items?: { enum?: string[] } } }
+    }
+    // Generated from the constant, so a kind added there is offered here
+    // without anybody remembering to widen a list written out by hand.
+    expect(schema.properties?.kinds?.items?.enum).toEqual([...CONTEXT_KINDS])
+  })
+
+  it('asks for the fields only a file carries', async () => {
+    callAppSync.mockClear()
+    callAppSync.mockResolvedValue({ items: [] })
+    await findContext!.handler({ anchors: ['repo:x'], kinds: ['file'] }, ctx, 0)
+
+    // Asserted on the query, because a field missing from the selection comes
+    // back absent rather than as an error: the agent would be told nothing
+    // about the bytes and have no way to tell that from a file with none.
+    const query = String(callAppSync.mock.calls[0]?.[0])
+    for (const field of ['mimeType', 'sizeBytes', 'retention', 'bytesExpireAt']) {
+      expect(query).toContain(field)
+    }
   })
 
   it('holds anchors to what the merge can keep a head for', () => {

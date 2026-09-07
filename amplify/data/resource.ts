@@ -1049,8 +1049,8 @@ const schema = a
     }),
 
     /**
-     * Something an anchor knows about: a finding, or a task still owed on the
-     * same subject.
+     * Something an anchor knows about: a finding, a task still owed on the same
+     * subject, or a file somebody put there.
      *
      * One shape for both, rather than two lists. What a caller wants is "what
      * is the state of this thing", and splitting that by kind makes every
@@ -1059,15 +1059,16 @@ const schema = a
      */
     ContextItem: a.customType({
       objectId: a.string().required(),
-      /** `note` or `task`. The fields below that only tasks carry say which. */
+      /** `note`, `task` or `file`. The fields below that only one kind carries say which. */
       kind: a.string().required(),
       title: a.string().required(),
       snippet: a.string(),
       tags: a.string().array(),
       updatedAt: a.string().required(),
       /**
-       * A note's `current` or `superseded`; a task's GTD state. One field,
-       * carrying whichever of the two means something for the kind.
+       * A note's `current` or `superseded`; a task's GTD state; a file's
+       * `readable`, `expired` or `empty`. One field, carrying whichever of them
+       * means something for the kind.
        */
       status: a.string().required(),
       /** Tasks only, and only when dated. */
@@ -1080,6 +1081,14 @@ const schema = a
        * `heldByOther`. Only `available` is an invitation to claim.
        */
       availability: a.string(),
+      /** Files only: what the uploader said the bytes are. Never verified. */
+      mimeType: a.string(),
+      /** Files only: how long the bytes are, as S3 stored them. */
+      sizeBytes: a.integer(),
+      /** Files only: `ephemeral` or `permanent`. Absent when nothing names the bytes. */
+      retention: a.string(),
+      /** Files only, and only when ephemeral: when the bytes stop being readable. */
+      bytesExpireAt: a.string(),
       lastEditedByActorId: a.string(),
     }),
 

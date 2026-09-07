@@ -6,6 +6,7 @@ import {
   BatchGetCommand,
   PutCommand,
   QueryCommand,
+  TransactGetCommand,
   TransactWriteCommand,
 } from '@aws-sdk/lib-dynamodb'
 import type { TransactWriteCommandInput } from '@aws-sdk/lib-dynamodb'
@@ -35,9 +36,15 @@ import {
   captureMaxItems,
   personalGuideObjectId,
 } from '../../shared/constants'
-import type { ObjectKind, TaskStatus } from '../../shared/constants'
+import type { ObjectKind, Retention, TaskStatus } from '../../shared/constants'
 import { storesInline, utf8ByteLength } from '../../shared/content'
-import { artifactKey, asRetention, epochSeconds, retentionExpiry } from '../../shared/retention'
+import {
+  artifactKey,
+  asRetention,
+  epochSeconds,
+  readWindow,
+  retentionExpiry,
+} from '../../shared/retention'
 import { anchorMerge } from '../shared/anchors'
 import type { AnchorPager, AnchorPositions, DrivenItem } from '../shared/anchors'
 import { batchGetAll } from '../shared/batches'
@@ -92,6 +99,7 @@ import {
   clarifiedTags,
   contentKeepsCriteria,
   contextKinds,
+  contextQuota,
   descriptionOversize,
   finishedTags,
   holdersOf,
@@ -3268,6 +3276,183 @@ const openTasksAfterWrite = async (
   }
 }
 
+/** What a file in a context answer is made of, and whether its bytes can still be read. */
+type FileBytes = {
+  mimeType?: string
+  sizeBytes?: number
+  /** Absent on a file whose bytes nothing names: there are none to keep or collect. */
+  retention?: Retention
+  bytesExpireAt?: string
+  status: 'readable' | 'expired' | 'empty'
+}
+
+/**
+ * Where a file's metadata is read from, in the order `getDownloadUrl` reads it.
+ *
+ * The snapshot the current revision carries; failing that, the one an earlier
+ * revision still carries, found by `recoverSnapshot` against the artifact the
+ * facet names. That second step is not an optimisation and not a nicety: a file
+ * uploaded ephemerally and then renamed has a current revision that names no
+ * bytes and an upload revision that names them with their deadline, and a read
+ * path that stopped at the facet would call those bytes permanent and readable
+ * while `getDownloadUrl` refuses them for having expired. Both go through the
+ * same function for that reason — a rule about what a revision means that is
+ * implemented twice is a rule that gets fixed in one of them.
+ *
+ * A file nothing resolves is `empty`, which covers both a file nobody has
+ * uploaded to and one whose facet names bytes no revision ever recorded. They
+ * are the same answer to a reader: there is nothing any path can hand over —
+ * `getDownloadUrl` says so in those words. What the facet knows about the file
+ * itself, its type and its length, is still true and is still returned.
+ *
+ * The facets are fetched for the files whose revision said nothing, and for no
+ * others: on a settled workspace that is none of them.
+ */
+const fileBytesOf = async (
+  objects: readonly Record<string, unknown>[],
+  at: Date,
+): Promise<Map<string, FileBytes>> => {
+  const answer = new Map<string, FileBytes>()
+  if (objects.length === 0) return answer
+
+  const revisions = await batchGetAll(
+    objects.map((object) => ({
+      workspaceObjectId: workspaceObjectId(WORKSPACE_ID, String(object.objectId)),
+      revisionId: String(object.currentRevisionId),
+    })),
+    async (chunk) => {
+      const response = await client.send(
+        new BatchGetCommand({
+          // Strongly, like the objects these came from: a revision written a
+          // moment ago reads as one naming no bytes, which is the same answer
+          // as a file nobody has uploaded to.
+          RequestItems: { [table('REVISION_TABLE')]: { Keys: chunk, ConsistentRead: true } },
+        }),
+      )
+      return {
+        found: (response.Responses?.[table('REVISION_TABLE')] ?? []) as Record<string, unknown>[],
+        unprocessed: (response.UnprocessedKeys?.[table('REVISION_TABLE')]?.Keys ?? []) as BatchKey[],
+      }
+    },
+    'file revisions',
+  )
+
+  const snapshots = new Map<string, ArtifactSnapshot>()
+  for (const revision of revisions) {
+    const snapshot = artifactSnapshotOf(revision)
+    if (snapshot) snapshots.set(String(revision.objectId), snapshot)
+  }
+
+  const unsaid = objects.filter((object) => !snapshots.has(String(object.objectId)))
+
+  /*
+   * The facet, and the bytes an earlier revision still names — read the way
+   * `getDownloadUrl` reads them, which is one `TransactGetItems` per file and
+   * a check that the file has not moved.
+   *
+   * A batch of facets beside the revisions above would be cheaper and would be
+   * a different version. `ConsistentRead` makes each read current; it does not
+   * make two reads the same moment. A replacement committing between them is
+   * ordinary — `completeUpload` writes the object, the facet and the revision
+   * together — and the answer would then carry the description and the
+   * `updatedAt` of the version this call hydrated beside the type, the length
+   * and the deadline of bytes nobody has looked at, which is an old sentence
+   * published as a description of new bytes. So the object is read again in the
+   * same transaction as the facet, and a `currentRevisionId` that has moved is
+   * refused rather than mixed.
+   *
+   * The carried path needs none of this: a revision that names its own bytes is
+   * already of one version with the row beside it, and this call answers with
+   * that version whatever has happened since.
+   *
+   * Refusing the whole answer is what this function's caller already does when
+   * an object and its tag row disagree at the same moment, and it heals itself:
+   * the write that moved the file wrote a revision carrying its snapshot, so
+   * the call the caller makes next does not come down here at all.
+   *
+   * Together rather than one after another, and bounded before it starts: one
+   * of these per file whose revision said nothing, and the file quota decides
+   * how many files a page carries — five beside notes and tasks, the caller's
+   * limit when files are what was asked for, and that limit is capped at a
+   * hundred. So a hundred at the very most, which is why it fans out rather
+   * than being chunked. On a workspace whose files have all been written since
+   * renames learned to carry the snapshot forward, the set is empty and this
+   * costs nothing.
+   */
+  const byObject = new Map<string, Record<string, unknown>>()
+  const recovered = new Map<string, ArtifactSnapshot>()
+  await Promise.all(
+    unsaid.map(async (object) => {
+      const objectId = String(object.objectId)
+      const { Responses } = await client.send(
+        new TransactGetCommand({
+          TransactItems: [
+            {
+              Get: {
+                TableName: table('OBJECT_TABLE'),
+                Key: { workspaceId: WORKSPACE_ID, objectId },
+              },
+            },
+            {
+              Get: {
+                TableName: table('FILE_FACET_TABLE'),
+                Key: { workspaceId: WORKSPACE_ID, objectId },
+              },
+            },
+          ],
+        }),
+      )
+      const current = Responses?.[0]?.Item
+      const facet = Responses?.[1]?.Item
+
+      if (String(current?.currentRevisionId) !== String(object.currentRevisionId)) {
+        console.error(JSON.stringify({ event: 'context.file_moved', objectId }))
+        throw new Error('this file changed while the answer was being made; ask again')
+      }
+
+      if (facet) byObject.set(objectId, facet)
+      if (!facet?.currentArtifactId) return
+      const snapshot = await recoverSnapshot(
+        client,
+        table('REVISION_TABLE'),
+        objectId,
+        String(facet.currentArtifactId),
+      )
+      if (snapshot) recovered.set(objectId, snapshot)
+    }),
+  )
+
+  for (const object of objects) {
+    const objectId = String(object.objectId)
+    const snapshot = snapshots.get(objectId) ?? recovered.get(objectId)
+    if (snapshot) {
+      const expiry = snapshot.artifactExpiresAt
+      answer.set(objectId, {
+        mimeType: snapshot.artifactDeclaredMimeType,
+        sizeBytes: snapshot.artifactSize,
+        retention: expiry ? 'ephemeral' : 'permanent',
+        bytesExpireAt: expiry,
+        // The deadline decides this, not the lifecycle rule that eventually
+        // collects the bytes — the same call every read path asks. Nothing is
+        // being handed out here, so there is no link life to cap.
+        status: readWindow(expiry, at, 0).ok ? 'readable' : 'expired',
+      })
+      continue
+    }
+    const facet = byObject.get(objectId)
+    answer.set(objectId, {
+      // Still true about the file, whatever became of the bytes.
+      mimeType: facet?.declaredMimeType ? String(facet.declaredMimeType) : undefined,
+      sizeBytes: facet?.size === undefined ? undefined : Number(facet.size),
+      // No retention and no deadline, because there are no bytes to keep: the
+      // facet says what this file is, never how long anything lasts.
+      status: 'empty',
+    })
+  }
+
+  return answer
+}
+
 /**
  * What is already known about something, and what is still owed on it.
  *
@@ -3308,6 +3493,7 @@ const findContext = async (event: ResolverEvent<ContextArgs>) => {
     CONTEXT_DEFAULT_INCLUDES_TASKS,
   )
   const limit = Math.min(event.arguments.limit ?? 20, DRIVE_PAGE_SIZE)
+  const quota = contextQuota(kinds, limit)
   const ref = await workspaceRef()
   const opened = openCursor(ref, event.arguments.cursor)
   const from = opened.kind === 'ours' ? (opened.k as AnchorPositions) : undefined
@@ -3323,6 +3509,22 @@ const findContext = async (event: ResolverEvent<ContextArgs>) => {
    */
   let after: AnchorPositions | undefined
   let full = false
+  /**
+   * What each pool has spent, kept apart from `items.length`.
+   *
+   * The notes and tasks are what the caller asked a number of; the files ride
+   * along in a budget of their own, so counting the answer as one list would
+   * let a stretch of files end the page the findings were being read for.
+   */
+  let notesAndTasks = 0
+  let files = 0
+  /**
+   * The files this page kept, and the item each one is going into.
+   *
+   * Their metadata is a revision away and sometimes a facet after that, and
+   * resolving it inside the walk would pay for the files the budget drops.
+   */
+  const takenFiles: { object: Record<string, unknown>; built: Record<string, unknown> }[] = []
 
   while (!full && !merge.exhausted) {
     // A page's worth at a time. Taking exactly what is still wanted would cost
@@ -3371,8 +3573,10 @@ const findContext = async (event: ResolverEvent<ContextArgs>) => {
     // Tombstones and pending files were taken out above, and stay out: their
     // rows are on the way out of the index rather than on the way up it, so
     // passing them by loses nothing. (A pending file's row does move up when
-    // the bytes land — which will matter to whoever puts files in this answer,
-    // and does not matter while the kinds here are notes and tasks.)
+    // the bytes land, and a continuation drawn below it will not show it. That
+    // is what every edit made while somebody pages does, and it is not the
+    // disagreement this refusal is about: here the object and its row are
+    // saying different things at the same moment.)
     const behind = eligible.filter(
       (row) =>
         row.item.sortKey !== tagSk(String(row.object.updatedAt), String(row.object.objectId)),
@@ -3408,11 +3612,29 @@ const findContext = async (event: ResolverEvent<ContextArgs>) => {
           : undefined,
       }
 
-      if (object.kind !== 'task') {
+      if (object.kind === 'file') {
+        /*
+         * Over the budget, and dropped — the cursor moves past it with
+         * everything else this page consumed, and nothing comes back to it.
+         *
+         * Deliberate. Carrying it to the next page needs a second position to
+         * read files from, and the call after that re-reads the stretch the
+         * findings have already been through; on a tag dense with files that
+         * spends the page budget without the findings moving at all. A caller
+         * that wants every file asks with `kinds: ["file"]`, where they take
+         * the whole limit and none are lost.
+         */
+        if (files >= quota.files) continue
+        files += 1
+        const built: Record<string, unknown> = { ...common }
+        items.push(built)
+        takenFiles.push({ object, built })
+      } else if (object.kind !== 'task') {
         items.push({
           ...common,
           status: tags.find((tag) => tag.startsWith('status:'))?.replace('status:', '') ?? 'current',
         })
+        notesAndTasks += 1
       } else {
         const facet = facetOf(
           String(object.objectId),
@@ -3435,13 +3657,29 @@ const findContext = async (event: ResolverEvent<ContextArgs>) => {
           holders: holdersOf(tags),
           availability: taskAvailability({ status, tags, memberId: member.memberId }),
         })
+        notesAndTasks += 1
       }
 
-      if (items.length >= limit) {
+      // One pool ends the page, and files are not it unless they were the only
+      // thing asked for. That is what keeps the findings on a tag with a
+      // thousand files the same findings as on a tag with none.
+      const ended =
+        quota.endsOn === 'files' ? files >= quota.files : notesAndTasks >= quota.notesAndTasks
+      if (ended) {
         after = item.positions
         full = true
         break
       }
+    }
+  }
+
+  if (takenFiles.length > 0) {
+    const bytes = await fileBytesOf(
+      takenFiles.map(({ object }) => object),
+      new Date(),
+    )
+    for (const { object, built } of takenFiles) {
+      Object.assign(built, bytes.get(String(object.objectId)))
     }
   }
 

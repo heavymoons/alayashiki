@@ -382,11 +382,31 @@ describe('what find_context is being asked for', () => {
     }
   })
 
+  it('answers about files, and only to a caller that named them', async () => {
+    const { contextKinds } = await import('./decisions')
+    expect(contextKinds(['file'], undefined, true)).toEqual(['file'])
+    expect(contextKinds(['note', 'file'], undefined, true)).toEqual(['note', 'file'])
+    // Named by nobody, answered to nobody. The session hook's ten lines are for
+    // the findings, and a workspace full of files would spend them on files for
+    // every caller that said nothing at all.
+    for (const mixed of [true, false]) {
+      expect(contextKinds(undefined, undefined, mixed)).not.toContain('file')
+      expect(contextKinds(undefined, ['plan'], mixed)).not.toContain('file')
+    }
+  })
+
   it('refuses a kind it cannot answer about', async () => {
     const { contextKinds } = await import('./decisions')
-    // `file` is a real kind and deliberately not one of these; answering it
+    // A directory is a real kind of object and not one of these; answering it
     // with nothing would look like an empty workspace.
-    expect(() => contextKinds(['file'], undefined, true)).toThrow(/note, task/)
+    expect(() => contextKinds(['directory'], undefined, true)).toThrow(/note, task, file/)
+  })
+
+  it('is the default that decides this, not the whole of what is answerable', async () => {
+    const { CONTEXT_DEFAULT_KINDS, CONTEXT_KINDS } = await import('./constants')
+    // The two are separate constants precisely because a kind becoming
+    // answerable must not put it in front of a caller that asked for nothing.
+    expect([...CONTEXT_DEFAULT_KINDS]).not.toEqual([...CONTEXT_KINDS])
   })
 })
 
@@ -395,6 +415,7 @@ describe('what belongs in a find_context answer', () => {
   const untyped = { kind: 'note', tags: ['repo:x'] }
   const task = { kind: 'task', tags: ['repo:x', 'context:agent'] }
   const file = { kind: 'file', tags: ['repo:x', 'type:plan'] }
+  const untypedFile = { kind: 'file', tags: ['repo:x'] }
 
   it('applies types to notes and to nothing else', async () => {
     const { matchesContext } = await import('./decisions')
@@ -416,11 +437,68 @@ describe('what belongs in a find_context answer', () => {
     expect(matchesContext(task, ['note'], ['plan'])).toBe(false)
   })
 
-  it('answers about no other kind', async () => {
+  it('leaves files out unless they were asked for', async () => {
     const { matchesContext } = await import('./decisions')
-    // How a file should appear here is #23's to settle, and a shape guessed at
-    // now would be the one that stuck.
     expect(matchesContext(file, ['note', 'task'], ['plan'])).toBe(false)
+    expect(matchesContext(file, ['file'], ['plan'])).toBe(true)
+  })
+
+  it('does not apply types to files', async () => {
+    const { matchesContext } = await import('./decisions')
+    // A file carries no `type:` tag — the one above has one only because a
+    // caller may tag anything — so a filter applied to files as well as notes
+    // would leave every real file out of an answer that named types.
+    expect(matchesContext(untypedFile, ['file'], ['plan'])).toBe(true)
+    expect(matchesContext(untypedFile, ['file'], [])).toBe(true)
+  })
+})
+
+describe('how much of a page each kind may have', () => {
+  it('gives the whole limit to the notes and tasks, and ends the page on them', async () => {
+    const { contextQuota } = await import('./decisions')
+
+    expect(contextQuota(['note'], 20)).toEqual({
+      notesAndTasks: 20,
+      files: 0,
+      endsOn: 'notesAndTasks',
+    })
+  })
+
+  it('lets files ride along in a budget of their own', async () => {
+    const { contextQuota } = await import('./decisions')
+    const { MIXED_ANSWER_FILE_LIMIT } = await import('./constants')
+
+    // The findings keep the whole limit: what a tag knows is the same whether
+    // one file was uploaded under it or a thousand.
+    expect(contextQuota(['note', 'task', 'file'], 20)).toEqual({
+      notesAndTasks: 20,
+      files: MIXED_ANSWER_FILE_LIMIT,
+      endsOn: 'notesAndTasks',
+    })
+    // A caller that asked for two gets at most two files. The cap has an
+    // effect only below five, and without it `limit: 1` would come back with
+    // six rows.
+    expect(contextQuota(['note', 'file'], 2).files).toBe(2)
+  })
+
+  it('lets a mixed page come to more than the limit, which is what the budget is for', async () => {
+    const { contextQuota } = await import('./decisions')
+    const { MIXED_ANSWER_FILE_LIMIT } = await import('./constants')
+    const quota = contextQuota(['note', 'file'], 20)
+
+    // The files are beside the limit, not inside it, so a mixed page really can
+    // carry twenty findings and five files. Inside it, a stretch of files would
+    // be spending exactly what the caller asked for the findings — which is the
+    // thing this whole arrangement exists to stop.
+    expect(quota.notesAndTasks + quota.files).toBe(20 + MIXED_ANSWER_FILE_LIMIT)
+  })
+
+  it('gives the whole limit to files when nothing else was asked for', async () => {
+    const { contextQuota } = await import('./decisions')
+
+    // The route that loses nothing: files take the limit and decide the end of
+    // the page, so a cursor reaches every one of them.
+    expect(contextQuota(['file'], 20)).toEqual({ notesAndTasks: 0, files: 20, endsOn: 'files' })
   })
 })
 
