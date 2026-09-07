@@ -77,17 +77,25 @@ const orient = () =>
 /**
  * A task somebody is holding, through the calls that really produce one.
  *
- * Offered to agents and actionable, then claimed: `claim_task` is what writes
+ * Captured, clarified into the offer, then claimed: `claim_task` is what writes
  * a `user:` tag in production, and a fixture that wrote one itself would be
- * asserting against a shape no caller can reach.
+ * asserting against a shape no caller can reach. The clarification is not a
+ * detour either — `createObject` refuses `context:agent` outside `inbox`, so
+ * these three calls are the whole route an offered task exists by.
  */
 const aHeldTask = async (title: string, extraTags: string[] = []) => {
   const task = await call('createObject', {
     kind: 'task',
     title,
     content: '',
-    status: 'next',
+    status: 'inbox',
     tags: ['context:agent', ...extraTags],
+  })
+  await call('clarifyTask', {
+    objectId: task.objectId,
+    status: 'next',
+    criteria: `what would finish "${title}"`,
+    forAgent: true,
   })
   await call('claimTask', { objectId: task.objectId })
   const held = await read(task.objectId)
