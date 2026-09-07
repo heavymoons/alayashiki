@@ -131,6 +131,21 @@ describe.skipIf(!available)('a task offered to agents as it is created', () => {
     expect(reason).toContain('leave context:agent off')
   })
 
+  it('tells a finished one to drop the tag, not to go and be clarified', async () => {
+    // The same rule, said in the terms of the status it met. Routing a finished
+    // task through a clarification it is past would be advice nobody can take.
+    const reason = await create({
+      title: 'written down after the fact, and offered',
+      status: 'done',
+      tags: ['context:agent'],
+    }).then(
+      () => '',
+      (error: Error) => error.message,
+    )
+    expect(reason).toContain('nothing left in it for anybody to take')
+    expect(reason).not.toContain('clarify_task')
+  })
+
   it('is refused however the caller spelled the tag', async () => {
     // Tags are normalised on the way in, so the offer is `context:agent` as it
     // is stored and queried. A guard reading what was typed would let this one

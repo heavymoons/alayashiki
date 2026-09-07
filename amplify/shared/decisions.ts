@@ -288,6 +288,17 @@ export const offerableAtCreation = (args: {
   tags: readonly string[]
 }): { ok: true } | { ok: false; reason: string } => {
   if (!args.tags.includes('context:agent') || args.status === 'inbox') return { ok: true }
+  // Finished work is not work to offer, so the way out of this one is to drop
+  // the tag rather than to route the task through a clarification it is past.
+  if (args.status === 'done') {
+    return {
+      ok: false,
+      reason:
+        'a task cannot be created done and offered to agents at once: there is nothing left in it ' +
+        'for anybody to take. Leave context:agent off — the record of what was finished stands ' +
+        'without it.',
+    }
+  }
   return {
     ok: false,
     reason:
