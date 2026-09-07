@@ -1085,7 +1085,7 @@ const schema = a
       mimeType: a.string(),
       /** Files only: how long the bytes are, as S3 stored them. */
       sizeBytes: a.integer(),
-      /** Files only: `ephemeral` or `permanent`. */
+      /** Files only: `ephemeral` or `permanent`. Absent when nothing names the bytes. */
       retention: a.string(),
       /** Files only, and only when ephemeral: when the bytes stop being readable. */
       bytesExpireAt: a.string(),

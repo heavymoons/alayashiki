@@ -3279,7 +3279,8 @@ const openTasksAfterWrite = async (
 type FileBytes = {
   mimeType?: string
   sizeBytes?: number
-  retention: Retention
+  /** Absent on a file whose bytes nothing names: there are none to keep or collect. */
+  retention?: Retention
   bytesExpireAt?: string
   status: 'readable' | 'expired' | 'empty'
 }
@@ -3287,13 +3288,21 @@ type FileBytes = {
 /**
  * Where a file's metadata is read from, in the order `getDownloadUrl` reads it.
  *
- * The snapshot the current revision carries first, and `FileFacet` for the
- * revisions `renameNode` and `moveNode` used to write without one. Only the
- * snapshot carries a deadline: the facet says what the file is now and nothing
- * about how long it lasts, and the `Artifact` row it names expires on a TTL, so
- * a facet cannot tell bytes that ran out from bytes that were never there. A
- * revision from before retention existed reads as permanent, which is what it
- * is — nothing collects those bytes.
+ * The snapshot the current revision carries; failing that, the one an earlier
+ * revision still carries, found by `recoverSnapshot` against the artifact the
+ * facet names. That second step is not an optimisation and not a nicety: a file
+ * uploaded ephemerally and then renamed has a current revision that names no
+ * bytes and an upload revision that names them with their deadline, and a read
+ * path that stopped at the facet would call those bytes permanent and readable
+ * while `getDownloadUrl` refuses them for having expired. Both go through the
+ * same function for that reason — a rule about what a revision means that is
+ * implemented twice is a rule that gets fixed in one of them.
+ *
+ * A file nothing resolves is `empty`, which covers both a file nobody has
+ * uploaded to and one whose facet names bytes no revision ever recorded. They
+ * are the same answer to a reader: there is nothing any path can hand over —
+ * `getDownloadUrl` says so in those words. What the facet knows about the file
+ * itself, its type and its length, is still true and is still returned.
  *
  * The facets are fetched for the files whose revision said nothing, and for no
  * others: on a settled workspace that is none of them.
@@ -3358,9 +3367,34 @@ const fileBytesOf = async (
         )
   const byObject = new Map(facets.map((facet) => [String(facet.objectId), facet]))
 
+  /*
+   * The bytes an earlier revision still names, for the files whose current one
+   * does not.
+   *
+   * Together rather than one after another: there is one search per file that
+   * needed one, and what bounds them is the file quota — a page carries five
+   * of these beside notes and tasks, and the caller's limit when files are what
+   * was asked for.
+   */
+  const recovered = new Map<string, ArtifactSnapshot>()
+  await Promise.all(
+    unsaid.map(async (object) => {
+      const objectId = String(object.objectId)
+      const artifactId = byObject.get(objectId)?.currentArtifactId
+      if (!artifactId) return
+      const snapshot = await recoverSnapshot(
+        client,
+        table('REVISION_TABLE'),
+        objectId,
+        String(artifactId),
+      )
+      if (snapshot) recovered.set(objectId, snapshot)
+    }),
+  )
+
   for (const object of objects) {
     const objectId = String(object.objectId)
-    const snapshot = snapshots.get(objectId)
+    const snapshot = snapshots.get(objectId) ?? recovered.get(objectId)
     if (snapshot) {
       const expiry = snapshot.artifactExpiresAt
       answer.set(objectId, {
@@ -3377,12 +3411,12 @@ const fileBytesOf = async (
     }
     const facet = byObject.get(objectId)
     answer.set(objectId, {
+      // Still true about the file, whatever became of the bytes.
       mimeType: facet?.declaredMimeType ? String(facet.declaredMimeType) : undefined,
       sizeBytes: facet?.size === undefined ? undefined : Number(facet.size),
-      retention: 'permanent',
-      // A file that never had bytes, and one whose only record of them is a
-      // facet, are told apart by the artifact the facet names.
-      status: facet?.currentArtifactId ? 'readable' : 'empty',
+      // No retention and no deadline, because there are no bytes to keep: the
+      // facet says what this file is, never how long anything lasts.
+      status: 'empty',
     })
   }
 

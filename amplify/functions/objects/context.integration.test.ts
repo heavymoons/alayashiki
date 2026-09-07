@@ -152,6 +152,16 @@ type FileSeed = {
    * reason every read path falls back to the facet.
    */
   noSnapshot?: boolean
+  /**
+   * An earlier revision that still names the bytes.
+   *
+   * The half of the rename fault that is recoverable: the upload wrote a
+   * snapshot, the rename wrote a revision without one, and the facet still
+   * names the same artifact. `recoverSnapshot` goes and finds it, which is how
+   * the deadline survives a rename — and a fixture that only ever wrote the
+   * unrecoverable half would let a read path skip the search and pass.
+   */
+  recoverable?: boolean
 }
 
 const fileRevisionId = (objectId: string) => `${objectId}-initial`
@@ -267,6 +277,40 @@ const fileRevisionItem = (seed: Seed) => {
   }
 }
 
+/**
+ * The revision the upload wrote, kept behind the current one.
+ *
+ * `put_file`'s own shape rather than `describe_file`'s: no description, and
+ * the snapshot that names the bytes. It is what `recoverSnapshot` searches the
+ * file's history for, matching on the artifact the facet still names.
+ */
+const fileParentRevisionItem = (seed: Seed) => {
+  const file = seed.file ?? {}
+  const retention: Retention = file.retention ?? (file.expiresAt ? 'ephemeral' : 'permanent')
+  const revisionId = `${seed.objectId}-created`
+  return {
+    workspaceObjectId: workspaceObjectId(WORKSPACE_ID, seed.objectId),
+    revisionId,
+    workspaceId: WORKSPACE_ID,
+    objectId: seed.objectId,
+    parentRevisionId: `${seed.objectId}-first`,
+    content: '',
+    createdByActorId: member,
+    createdByAgent: 'web',
+    createdAt: seed.updatedAt,
+    actorPk: actorPk(WORKSPACE_ID, member),
+    actorSk: actorSk(seed.updatedAt, revisionId),
+    artifactId: file.artifactId,
+    artifactVersionId: `${file.artifactId}-v1`,
+    artifactChecksumSha256: 'zjJeVv0Uzp1JYPRkZJlSQ2eUJnRhIVLLpEzKrIkYFrE=',
+    artifactSize: file.size,
+    artifactDeclaredMimeType: file.mimeType,
+    artifactS3Key: artifactKey(retention, String(file.artifactId)),
+    ...(file.expiresAt ? { artifactExpiresAt: file.expiresAt } : {}),
+    __typename: 'ObjectRevision',
+  }
+}
+
 const writeAll = async (table: string, items: Record<string, unknown>[]) => {
   for (let i = 0; i < items.length; i += 25) {
     await db.send(
@@ -286,6 +330,10 @@ const seed = async (seeds: readonly Seed[]) => {
   if (files.length > 0) {
     await writeAll(tableName('FileFacet', suffix), files.map(fileFacetItem))
     await writeAll(tableName('ObjectRevision', suffix), files.map(fileRevisionItem))
+    const recoverable = files.filter((s) => s.file?.recoverable)
+    if (recoverable.length > 0) {
+      await writeAll(tableName('ObjectRevision', suffix), recoverable.map(fileParentRevisionItem))
+    }
   }
 }
 
@@ -521,7 +569,29 @@ const files: Seed[] = [
     snippet: 'a transcript somebody renamed before renames carried a snapshot',
     updatedAt: at(496),
     tags: [FILES, ...machine],
+    // No revision of this one ever carried a snapshot: a file uploaded before
+    // there was such a thing. Nothing can date these bytes, or hand them over.
     file: { artifactId: 'art-legacy', size: 4096, mimeType: 'text/plain', noSnapshot: true },
+  },
+  {
+    objectId: 'file-recovered',
+    kind: 'file',
+    title: 'moved.json',
+    snippet: 'an export somebody moved after uploading it',
+    updatedAt: at(494),
+    tags: [FILES, ...machine],
+    // The current revision lost the snapshot to a rename; the upload's revision
+    // still carries it, deadline and all, and the facet still names that
+    // artifact. This is the file whose bytes really are gone, and the one a
+    // read path that stops at the facet calls permanent and readable.
+    file: {
+      artifactId: 'art-recovered',
+      size: 8192,
+      mimeType: 'application/json',
+      expiresAt: at(2),
+      noSnapshot: true,
+      recoverable: true,
+    },
   },
   // A finding under the same anchor, so a files-only answer can be told from an
   // anchor nothing was written against.
@@ -798,6 +868,32 @@ describe.skipIf(!available)('the fixtures are the shape the handlers write', () 
     // And the snapshot really is a snapshot: the fields the read path reads.
     expect(realRevision?.artifactS3Key).toBeTruthy()
     expect(realRevision?.artifactExpiresAt).toBeTruthy()
+
+    // The upload's own revision, which is the row `recoverSnapshot` searches
+    // for once a rename has written a current one without a snapshot. It is a
+    // different shape from the described revision above — no description on it
+    // — so the seeded parent is held to `put_file` rather than to that.
+    const { Item: realUpload } = await db.send(
+      new GetCommand({
+        TableName: tableName('ObjectRevision', suffix),
+        Key: {
+          workspaceObjectId: workspaceObjectId(WORKSPACE_ID, put.objectId),
+          revisionId: put.revisionId,
+        },
+        ConsistentRead: true,
+      }),
+    )
+    const { Item: seededUpload } = await db.send(
+      new GetCommand({
+        TableName: tableName('ObjectRevision', suffix),
+        Key: {
+          workspaceObjectId: workspaceObjectId(WORKSPACE_ID, 'file-recovered'),
+          revisionId: 'file-recovered-created',
+        },
+        ConsistentRead: true,
+      }),
+    )
+    expect(Object.keys(seededUpload ?? {}).sort()).toEqual(Object.keys(realUpload ?? {}).sort())
   })
 
   it('seeds a tag row the driving index can be read from', async () => {
@@ -1021,15 +1117,32 @@ describe.skipIf(!available)('find_context answers about files', () => {
     expect(empty?.sizeBytes).toBeUndefined()
   })
 
-  it('takes the metadata off the facet when the revision carries no snapshot', async () => {
+  it('finds the snapshot an earlier revision still carries, deadline and all', async () => {
+    const found = await find({ anchors: [FILES], kinds: ['file'], limit: 50 })
+    const recovered = found.items.find((item) => item.title === 'moved.json')
+
+    // The rename wrote a revision naming no bytes, so reading the current one
+    // alone says nothing. `get_download_url` searches the history for the
+    // revision that named the artifact the facet still points at, and this has
+    // to give the same answer it does — otherwise one read path calls bytes
+    // permanent while the other refuses them for having expired.
+    expect(recovered?.status).toBe('expired')
+    expect(recovered?.retention).toBe('ephemeral')
+    expect(recovered?.bytesExpireAt).toBe(at(2))
+    expect(recovered?.mimeType).toBe('application/json')
+    expect(recovered?.sizeBytes).toBe(8192)
+  })
+
+  it('calls a file whose bytes no revision ever recorded empty, and still says what it was', async () => {
     const found = await find({ anchors: [FILES], kinds: ['file'], limit: 50 })
     const legacy = found.items.find((item) => item.title === 'renamed.txt')
 
-    // A file renamed before renames carried a snapshot. The facet still names
-    // the artifact, and those bytes predate retention, so they are permanent —
-    // which is not a guess: nothing collects them.
-    expect(legacy?.status).toBe('readable')
-    expect(legacy?.retention).toBe('permanent')
+    // Nothing in this file's history names the artifact its facet does, so
+    // there is nothing to date the bytes by and nothing to hand a reader:
+    // `get_download_url` refuses it in those words, and `empty` is the same
+    // answer. The type and the length are still true about the file, so they
+    // stay.
+    expect(legacy?.status).toBe('empty')
     expect(legacy?.mimeType).toBe('text/plain')
     expect(legacy?.sizeBytes).toBe(4096)
     expect(legacy?.bytesExpireAt).toBeUndefined()
