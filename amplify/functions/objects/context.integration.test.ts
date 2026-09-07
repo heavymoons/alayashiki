@@ -1,4 +1,9 @@
-import { DynamoDBDocumentClient, BatchWriteCommand, GetCommand } from '@aws-sdk/lib-dynamodb'
+import {
+  DynamoDBDocumentClient,
+  BatchWriteCommand,
+  GetCommand,
+  TransactWriteCommand,
+} from '@aws-sdk/lib-dynamodb'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import {
@@ -110,6 +115,8 @@ type Seed = {
   updatedAt: string
   /** What a reader is shown without opening it. `describe_file` writes a file's. */
   snippet?: string
+  /** Only where a test replaces a file: the revision its object points at now. */
+  revisionId?: string
   status?: TaskStatus
   dueAt?: string
   deleted?: boolean
@@ -164,7 +171,16 @@ type FileSeed = {
   recoverable?: boolean
 }
 
-const fileRevisionId = (objectId: string) => `${objectId}-initial`
+/**
+ * The revision a seeded file is currently at.
+ *
+ * Named by the seed only where a test replaces a file: what says a file has
+ * moved is that its object points at a different revision than the one a reader
+ * hydrated, so a replacement that reused the id would be a replacement nothing
+ * could detect — including the check being tested.
+ */
+const fileRevisionId = (seed: Pick<Seed, 'objectId' | 'revisionId'>) =>
+  seed.revisionId ?? `${seed.objectId}-initial`
 
 const objectItem = (seed: Seed) => ({
   workspaceId: WORKSPACE_ID,
@@ -172,7 +188,7 @@ const objectItem = (seed: Seed) => ({
   kind: seed.kind,
   title: seed.title,
   normalizedTitle: normalizeName(seed.title),
-  currentRevisionId: fileRevisionId(seed.objectId),
+  currentRevisionId: fileRevisionId(seed),
   // What the writers really put here. A note's is its first line; a file's is
   // `snippetOf('')` — empty — until `describe_file` writes one, and falling
   // back to the title instead would give every undescribed file a snippet
@@ -256,7 +272,7 @@ const fileFacetItem = (seed: Seed) => {
 
 /** The revision `describe_file` leaves current: the description, and the snapshot carried onto it. */
 const fileRevisionItem = (seed: Seed) => {
-  const revisionId = fileRevisionId(seed.objectId)
+  const revisionId = fileRevisionId(seed)
   const content = seed.snippet ?? ''
   const file = seed.file ?? {}
   const retention: Retention = file.retention ?? (file.expiresAt ? 'ephemeral' : 'permanent')
@@ -346,6 +362,47 @@ const seed = async (seeds: readonly Seed[]) => {
       await writeAll(tableName('ObjectRevision', suffix), recoverable.map(fileParentRevisionItem))
     }
   }
+}
+
+/**
+ * A file replaced the way an upload replaces one: the object, the facet, the
+ * revision and the tag rows in a single transaction.
+ *
+ * Called from inside a proxy hook, so it lands between two of the handler's
+ * reads. It is a whole replacement rather than a poke at one row, because that
+ * is what the read pair is exposed to — and the new revision carries its own
+ * snapshot, which is what makes the call after it take the carried path and
+ * answer whole.
+ */
+const replaceFile = async (seed: Seed): Promise<Seed> => {
+  const replaced: Seed = {
+    ...seed,
+    revisionId: `${seed.objectId}-replaced`,
+    // Nobody has described the new bytes yet, which is what an upload leaves.
+    snippet: '',
+    updatedAt: at(900),
+    file: { artifactId: `${seed.objectId}-new`, size: 777, mimeType: 'image/png' },
+  }
+  await db.send(
+    new TransactWriteCommand({
+      TransactItems: [
+        { Put: { TableName: tableName('Object', suffix), Item: objectItem(replaced) } },
+        { Put: { TableName: tableName('FileFacet', suffix), Item: fileFacetItem(replaced) } },
+        {
+          Put: {
+            TableName: tableName('ObjectRevision', suffix),
+            Item: fileRevisionItem(replaced),
+          },
+        },
+        // The sort keys move with the object, as every writer moves them: a tag
+        // row left behind is a row the next call refuses for being out of date.
+        ...tagItems(replaced).map((Item) => ({
+          Put: { TableName: tableName('ObjectTag', suffix), Item },
+        })),
+      ],
+    }),
+  )
+  return replaced
 }
 
 /**
@@ -652,6 +709,45 @@ const crowded: Seed[] = [
   })),
 ]
 
+// --- Fixture: a file replaced while an answer about it is being made --------
+
+/**
+ * Two files under two anchors, told apart by where their bytes are recorded.
+ *
+ * One is answered from the facet and needs the check; the other carries its own
+ * snapshot and cannot be mixed, whatever happens underneath. A single seed
+ * would have proved whichever half it happened to be.
+ */
+const RACE_FALLBACK = 'repo:race-fallback'
+const RACE_CARRIED = 'repo:race-carried'
+const raced: Seed[] = [
+  {
+    objectId: 'race-fallback',
+    kind: 'file',
+    title: 'moving.json',
+    snippet: 'what the old bytes were',
+    updatedAt: at(700),
+    tags: [RACE_FALLBACK, ...machine],
+    file: {
+      artifactId: 'art-race-old',
+      size: 8192,
+      mimeType: 'application/json',
+      expiresAt: at(2),
+      noSnapshot: true,
+      recoverable: true,
+    },
+  },
+  {
+    objectId: 'race-carried',
+    kind: 'file',
+    title: 'steady.csv',
+    snippet: 'what these bytes were when this answer started',
+    updatedAt: at(699),
+    tags: [RACE_CARRIED, ...machine],
+    file: { artifactId: 'art-race-carried', size: 300, mimeType: 'text/csv' },
+  },
+]
+
 beforeAll(async () => {
   if (!available) return
   await createTables(client, suffix)
@@ -747,6 +843,7 @@ beforeAll(async () => {
     ...facetless,
     ...files,
     ...crowded,
+    ...raced,
   ])
 }, 180_000)
 
@@ -860,7 +957,7 @@ describe.skipIf(!available)('the fixtures are the shape the handlers write', () 
         TableName: tableName('ObjectRevision', suffix),
         Key: {
           workspaceObjectId: workspaceObjectId(WORKSPACE_ID, 'file-expired'),
-          revisionId: fileRevisionId('file-expired'),
+          revisionId: fileRevisionId({ objectId: 'file-expired' }),
         },
         ConsistentRead: true,
       }),
@@ -1228,6 +1325,80 @@ describe.skipIf(!available)('find_context answers about files', () => {
         .map((item) => item.objectId)
         .sort(),
     )
+  })
+})
+
+describe.skipIf(!available)('a file replaced while an answer about it is being made', () => {
+  it('refuses rather than joining one version to another', async () => {
+    let replaced = false
+    /*
+     * The moment the fallback goes to the facet.
+     *
+     * Nothing else in this call reads a transaction, so the operation alone
+     * names the window — after the object and its revision were read, before
+     * the facet the snapshot is recovered from. Asserting on the answer
+     * afterwards could not have shown this: by then the rows agree again.
+     */
+    proxy.onRequest = async (event) => {
+      if (replaced || event.operation !== 'TransactGetItems') return
+      replaced = true
+      // Cleared before writing, which is the rule for a hook that issues calls.
+      proxy.onRequest = undefined
+      await replaceFile(raced[0]!)
+    }
+
+    await expect(find({ anchors: [RACE_FALLBACK], kinds: ['file'], limit: 50 })).rejects.toThrow(
+      /this file changed while the answer was being made/,
+    )
+    proxy.onRequest = undefined
+    // The replacement really happened inside the call, rather than the refusal
+    // coming from somewhere else.
+    expect(replaced).toBe(true)
+
+    // And nothing carrying the mixture is ever produced. The next call is not a
+    // retry of the same reads: the replacement wrote a revision that names its
+    // own bytes, so this one answers off the snapshot and never reaches the
+    // path that refused.
+    const after = await find({ anchors: [RACE_FALLBACK], kinds: ['file'], limit: 50 })
+    const item = after.items.find((row) => row.objectId === 'race-fallback')
+    expect(item?.mimeType).toBe('image/png')
+    expect(item?.sizeBytes).toBe(777)
+    expect(item?.status).toBe('readable')
+    expect(item?.retention).toBe('permanent')
+    // The old description did not survive the new bytes, which is the join the
+    // refusal exists to prevent.
+    expect(item?.snippet).toBeUndefined()
+  })
+
+  it('answers whole when the file it read carried its own snapshot', async () => {
+    let replaced = false
+    // Between the object hydrate and the revision read, which is the same
+    // window one step earlier: this file's bytes are named by the revision, so
+    // there is nothing here for a second read to disagree with.
+    proxy.onRequest = async (event) => {
+      if (replaced || event.operation !== 'BatchGetItem') return
+      if (!event.tables?.includes(tableName('ObjectRevision', suffix))) return
+      replaced = true
+      proxy.onRequest = undefined
+      await replaceFile(raced[1]!)
+    }
+
+    const found = await find({ anchors: [RACE_CARRIED], kinds: ['file'], limit: 50 })
+    proxy.onRequest = undefined
+    expect(replaced).toBe(true)
+
+    const item = found.items.find((row) => row.objectId === 'race-carried')
+    // One version all the way through: the description and the bytes are both
+    // the ones this call hydrated, which is a true answer about a moment that
+    // has passed rather than a mixture of two.
+    expect(item?.snippet).toBe('what these bytes were when this answer started')
+    expect(item?.mimeType).toBe('text/csv')
+    expect(item?.sizeBytes).toBe(300)
+    expect(item?.status).toBe('readable')
+
+    // The replacement did land, and the call after it says so.
+    const after = await find({ anchors: [RACE_CARRIED], kinds: ['file'], limit: 50 })
+    expect(after.items.find((row) => row.objectId === 'race-carried')?.mimeType).toBe('image/png')
   })
 })
 

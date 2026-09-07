@@ -6,6 +6,7 @@ import {
   BatchGetCommand,
   PutCommand,
   QueryCommand,
+  TransactGetCommand,
   TransactWriteCommand,
 } from '@aws-sdk/lib-dynamodb'
 import type { TransactWriteCommandInput } from '@aws-sdk/lib-dynamodb'
@@ -3343,55 +3344,79 @@ const fileBytesOf = async (
   }
 
   const unsaid = objects.filter((object) => !snapshots.has(String(object.objectId)))
-  const facets =
-    unsaid.length === 0
-      ? []
-      : await batchGetAll(
-          unsaid.map((object) => ({ workspaceId: WORKSPACE_ID, objectId: String(object.objectId) })),
-          async (chunk) => {
-            const response = await client.send(
-              new BatchGetCommand({
-                RequestItems: { [table('FILE_FACET_TABLE')]: { Keys: chunk, ConsistentRead: true } },
-              }),
-            )
-            return {
-              found: (response.Responses?.[table('FILE_FACET_TABLE')] ?? []) as Record<
-                string,
-                unknown
-              >[],
-              unprocessed: (response.UnprocessedKeys?.[table('FILE_FACET_TABLE')]?.Keys ??
-                []) as BatchKey[],
-            }
-          },
-          'file facets',
-        )
-  const byObject = new Map(facets.map((facet) => [String(facet.objectId), facet]))
 
   /*
-   * The bytes an earlier revision still names, for the files whose current one
-   * does not.
+   * The facet, and the bytes an earlier revision still names — read the way
+   * `getDownloadUrl` reads them, which is one `TransactGetItems` per file and
+   * a check that the file has not moved.
+   *
+   * A batch of facets beside the revisions above would be cheaper and would be
+   * a different version. `ConsistentRead` makes each read current; it does not
+   * make two reads the same moment. A replacement committing between them is
+   * ordinary — `completeUpload` writes the object, the facet and the revision
+   * together — and the answer would then carry the description and the
+   * `updatedAt` of the version this call hydrated beside the type, the length
+   * and the deadline of bytes nobody has looked at, which is an old sentence
+   * published as a description of new bytes. So the object is read again in the
+   * same transaction as the facet, and a `currentRevisionId` that has moved is
+   * refused rather than mixed.
+   *
+   * The carried path needs none of this: a revision that names its own bytes is
+   * already of one version with the row beside it, and this call answers with
+   * that version whatever has happened since.
+   *
+   * Refusing the whole answer is what this function's caller already does when
+   * an object and its tag row disagree at the same moment, and it heals itself:
+   * the write that moved the file wrote a revision carrying its snapshot, so
+   * the call the caller makes next does not come down here at all.
    *
    * Together rather than one after another, and bounded before it starts: one
-   * search per file that needed one, and the file quota decides how many files
-   * a page carries — five beside notes and tasks, the caller's limit when files
-   * are what was asked for, and that limit is capped at a hundred. So this is a
-   * hundred searches at the very most, which is why it fans out rather than
-   * being chunked.
-   *
-   * On a workspace whose files have all been written since renames learned to
-   * carry the snapshot forward, the set is empty and this costs nothing.
+   * of these per file whose revision said nothing, and the file quota decides
+   * how many files a page carries — five beside notes and tasks, the caller's
+   * limit when files are what was asked for, and that limit is capped at a
+   * hundred. So a hundred at the very most, which is why it fans out rather
+   * than being chunked. On a workspace whose files have all been written since
+   * renames learned to carry the snapshot forward, the set is empty and this
+   * costs nothing.
    */
+  const byObject = new Map<string, Record<string, unknown>>()
   const recovered = new Map<string, ArtifactSnapshot>()
   await Promise.all(
     unsaid.map(async (object) => {
       const objectId = String(object.objectId)
-      const artifactId = byObject.get(objectId)?.currentArtifactId
-      if (!artifactId) return
+      const { Responses } = await client.send(
+        new TransactGetCommand({
+          TransactItems: [
+            {
+              Get: {
+                TableName: table('OBJECT_TABLE'),
+                Key: { workspaceId: WORKSPACE_ID, objectId },
+              },
+            },
+            {
+              Get: {
+                TableName: table('FILE_FACET_TABLE'),
+                Key: { workspaceId: WORKSPACE_ID, objectId },
+              },
+            },
+          ],
+        }),
+      )
+      const current = Responses?.[0]?.Item
+      const facet = Responses?.[1]?.Item
+
+      if (String(current?.currentRevisionId) !== String(object.currentRevisionId)) {
+        console.error(JSON.stringify({ event: 'context.file_moved', objectId }))
+        throw new Error('this file changed while the answer was being made; ask again')
+      }
+
+      if (facet) byObject.set(objectId, facet)
+      if (!facet?.currentArtifactId) return
       const snapshot = await recoverSnapshot(
         client,
         table('REVISION_TABLE'),
         objectId,
-        String(artifactId),
+        String(facet.currentArtifactId),
       )
       if (snapshot) recovered.set(objectId, snapshot)
     }),
