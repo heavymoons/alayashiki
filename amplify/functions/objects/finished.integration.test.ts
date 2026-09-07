@@ -361,3 +361,49 @@ describe.skipIf(!available)('a task carrying as many tags as it may', () => {
     expect(still.tags).not.toContain(linkTag(finding.objectId))
   })
 })
+
+/**
+ * The one task that could never be signed: the one that was born `done`.
+ *
+ * `finishedBy:` is written on the way *into* `done`, and every route back out
+ * is closed, so a task created there had no way in and no way round. Writing
+ * finished work down after the fact is a legitimate thing to do — what was
+ * wrong was that the record of it stayed outside the query the namespace
+ * exists to answer, for good.
+ */
+describe.skipIf(!available)('a task created as already done', () => {
+  const create = (args: Record<string, unknown>, actor = member) =>
+    as(actor)('createObject', { kind: 'task', content: '', ...args })
+
+  it('is signed by whoever wrote it down, and answers list_tasks(finished)', async () => {
+    const task = await create({ title: 'done before it was written down', status: 'done' })
+
+    const after = await read(task.objectId)
+    expect(after.status).toBe('done')
+    expect(after.tags).toContain(finishedByTag(member))
+
+    const finished = await list({ finished: true })
+    expect(finished.items.map((row) => row.objectId)).toContain(task.objectId)
+  })
+
+  it('signs the writer, not whoever the tags addressed it to', async () => {
+    // `user:` is what a member is shown as owing, and a task that is over is
+    // owed by nobody. Every other route to `done` releases the address in the
+    // same move as it signs; arriving there has to leave the same shape rather
+    // than one that sits in somebody's owed list forever.
+    const task = await create({
+      title: 'written down against somebody else',
+      status: 'done',
+      tags: [addressedTag(other)],
+    })
+
+    const after = await read(task.objectId)
+    expect(after.tags).not.toContain(addressedTag(other))
+    expect(after.tags).toContain(finishedByTag(member))
+  })
+
+  it('leaves a task that is not done unsigned', async () => {
+    const task = await create({ title: 'still to do', status: 'next' })
+    expect((await read(task.objectId)).tags).not.toContain(finishedByTag(member))
+  })
+})

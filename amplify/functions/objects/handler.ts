@@ -522,7 +522,24 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
     if (!arriving.ok) throw new Error(arriving.reason)
   }
 
-  const tags = mergeMachineTags(event.arguments.tags ?? [], member.memberId)
+  /*
+   * A task written down as already finished is signed by whoever wrote it.
+   *
+   * Recording work after the fact is a legitimate thing to do, so this is not
+   * refused. What was wrong is that `finishedBy:` is only ever written on the
+   * way *into* `done`, and every route back out of `done` is closed — so a task
+   * born there was the one kind that could never be signed at all, and stayed
+   * outside `list_tasks(finished: true)` forever. That listing is the whole
+   * reason the namespace is separate from `user:`.
+   *
+   * Signed before the tags are normalised and counted, so the signature is
+   * inside the cap rather than added past it, as it is on the finishing paths.
+   */
+  const asked = event.arguments.tags ?? []
+  const tags = mergeMachineTags(
+    kind === 'task' && status === 'done' ? finishedTags(asked, member.memberId) : asked,
+    member.memberId,
+  )
 
   // Read from the normalised tags rather than from what the caller typed: the
   // offer is `context:agent` as it is stored and queried, and `Context:Agent`
