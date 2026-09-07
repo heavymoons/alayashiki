@@ -342,9 +342,11 @@ describe.skipIf(!available)('a task carrying as many tags as it may', () => {
       content: 'the conclusion',
     })
 
+    // Both ways out, named. The generic cap refusal says the number and stops,
+    // which leaves a caller that used to be able to do this with nowhere to go.
     await expect(
       call('completeTask', { objectId: task.objectId, evidence: finding.objectId }),
-    ).rejects.toThrow(/at most 40 tags/)
+    ).rejects.toThrow(/close it without evidence and add the link with retag, or retag a tag away/)
 
     const still = await read(task.objectId)
     expect(still.status).toBe('next')

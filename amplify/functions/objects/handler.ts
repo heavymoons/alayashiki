@@ -1617,10 +1617,27 @@ const transitionTask = async (
       : intent.finished
         ? finishedTags(kept, member.memberId)
         : addressedTo(kept, addressed, intent.address !== undefined)
-    const after = mergeMachineTags(
-      [...routed, ...(evidence ? [linkTag(evidence)] : [])],
-      member.memberId,
-    )
+    let after: string[]
+    try {
+      after = mergeMachineTags(
+        [...routed, ...(evidence ? [linkTag(evidence)] : [])],
+        member.memberId,
+      )
+    } catch (error) {
+      // The cap is the caller's to resolve, and the generic refusal does not say
+      // how. Finishing signs the task, which needs the slot the released hold
+      // gives up — so a task at the cap can still be finished, and only one
+      // carrying evidence as well is one tag over. Naming both ways out is the
+      // difference between a caller that can carry on and one that cannot.
+      if (evidence && intent.finished && error instanceof Error) {
+        throw new Error(
+          `${error.message}. Finishing signs this task with finishedBy:, so evidence needs one ` +
+            'more slot than there is: close it without evidence and add the link with retag, or ' +
+            'retag a tag away first.',
+        )
+      }
+      throw error
+    }
 
     // Omitted means unchanged, as everywhere else a task is edited in part.
     const dueAt = intent.clarify?.dueAt?.trim() || (facet?.dueAt as string | undefined)
@@ -2466,6 +2483,11 @@ const listTasksByTag = async (event: ResolverEvent<TaggedTasksArgs>) => {
     )
   }
   const limit = Math.min(event.arguments.limit ?? 25, DRIVE_PAGE_SIZE)
+  // `finished` beside a status other than `done` is left to answer emptily
+  // rather than refused, and the difference from the pair above is that it is
+  // not empty by construction: the signature is written on the way into `done`
+  // and nothing takes a task back out, but `retag` can put the tag on anything.
+  // A refusal here would deny a question that has a real, if unusual, answer.
   const wantedStatus = event.arguments.status
 
   const { items, cursor } = await queryTasksByTag({
