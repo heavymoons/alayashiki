@@ -39,6 +39,8 @@ const available = await localAvailable()
 const client = localClient()
 const db = DynamoDBDocumentClient.from(client)
 const env = tableEnvironment(suffix)
+/** The worker, driven directly but reaching the database through the proxy. */
+let viaProxy: DynamoDBDocumentClient
 
 type Handler = (event: unknown) => Promise<Record<string, unknown>>
 type Resume = (
@@ -118,7 +120,11 @@ const openJobs = async (): Promise<Record<string, unknown>[]> => {
   return (Items ?? []) as Record<string, unknown>[]
 }
 
-/** Forty-one subjects: 41 tag rows and 820 pairs, so the worker needs more than one chunk. */
+/**
+ * Eleven subjects: with the `userId:` tag every object carries, 12 tag rows and
+ * the 55 pairs the topics make — 67 corrections against a chunk of 50, so the
+ * worker takes two of them and a run can be cut off between.
+ */
 const manySubjects = (mark: string): string[] =>
   Array.from({ length: 11 }, (_, i) => `topic:${mark}-${String(i).padStart(2, '0')}`)
 
@@ -239,6 +245,7 @@ beforeAll(async () => {
   // DynamoDB Local directly: a resumption must not be subject to the failure
   // that produced the job it is resuming.
   process.env.AWS_ENDPOINT_URL_DYNAMODB = proxy.endpoint
+  viaProxy = DynamoDBDocumentClient.from(localClient(proxy.endpoint))
   ;({ handler } = (await import('./handler')) as never)
   ;({ resumeCleanupJobs, cleanupJobItem, withheldTags } = (await import('../shared/cleanup')) as never)
 
@@ -432,12 +439,20 @@ describe.skipIf(!available)('what a reader is told while a job is open', () => {
     expect(fromPairs).not.toContain('topic:aay')
   })
 
-  it('says it could not see the whole list rather than answering from part of it', async () => {
-    // One more job than the read will look at. A reader that excluded from half
-    // a list would answer with a tag it had simply not reached, which is the
-    // same failure as a share measured against a partial count — and this
-    // report already refuses to make that one.
+  /**
+   * More open jobs than one read of the list will look at, and the tag that
+   * matters on the far side of the last page.
+   *
+   * The last job is the only one naming `topic:beyond`, and it sits past the
+   * tenth page — so a reader that takes what it reached and answers from that
+   * hands the tag straight back. Every job naming the same tag would hide
+   * that: the one on page one answers for the thousand behind it, and the
+   * fixture, not the guard, is what keeps the tag out of the answer.
+   */
+  const crowd = async (): Promise<() => Promise<void>> => {
     const total = MAX_OPEN_CLEANUP_PAGES * OPEN_CLEANUP_PAGE + 1
+    const jobId = (n: number) => `crowd-${String(n).padStart(5, '0')}`
+
     for (let from = 0; from < total; from += 25) {
       await db.send(
         new BatchWriteCommand({
@@ -447,10 +462,10 @@ describe.skipIf(!available)('what a reader is told while a job is open', () => {
               (_, i) => ({
                 PutRequest: {
                   Item: cleanupJobItem({
-                    jobId: `crowd-${String(from + i).padStart(5, '0')}`,
+                    jobId: jobId(from + i),
                     objectId: 'obj-crowded',
                     kind: 'purge',
-                    tags: ['topic:crowded'],
+                    tags: [from + i === total - 1 ? 'topic:beyond' : 'topic:crowded'],
                     now: new Date().toISOString(),
                   }).Put!.Item,
                 },
@@ -460,6 +475,44 @@ describe.skipIf(!available)('what a reader is told while a job is open', () => {
         }),
       )
     }
+    await db.send(
+      new PutCommand({
+        TableName: tableName('TagStat', suffix),
+        Item: { workspaceId: WORKSPACE_ID, tag: 'topic:beyond', count: 1, namespace: 'topic' },
+      }),
+    )
+
+    return async () => {
+      for (let from = 0; from < total; from += 25) {
+        await db.send(
+          new BatchWriteCommand({
+            RequestItems: {
+              [tableName('CleanupJob', suffix)]: Array.from(
+                { length: Math.min(25, total - from) },
+                (_, i) => ({
+                  DeleteRequest: {
+                    Key: { jobPk: cleanupOpenPk(WORKSPACE_ID), jobId: jobId(from + i) },
+                  },
+                }),
+              ),
+            },
+          }),
+        )
+      }
+      await db.send(
+        new DeleteCommand({
+          TableName: tableName('TagStat', suffix),
+          Key: { workspaceId: WORKSPACE_ID, tag: 'topic:beyond' },
+        }),
+      )
+    }
+  }
+
+  it('says it could not see the whole list rather than answering from part of it', async () => {
+    // A reader that excluded from half a list would answer with a tag it had
+    // simply not reached, which is the same failure as a share measured against
+    // a partial count — and this report already refuses to make that one.
+    const done = await crowd()
 
     const review = (await call('Query', 'reviewVocabulary', {})) as unknown as {
       complete: boolean
@@ -468,25 +521,36 @@ describe.skipIf(!available)('what a reader is told while a job is open', () => {
     expect(review.complete).toBe(false)
     expect(review.signals).toEqual([])
 
-    for (let from = 0; from < total; from += 25) {
-      await db.send(
-        new BatchWriteCommand({
-          RequestItems: {
-            [tableName('CleanupJob', suffix)]: Array.from(
-              { length: Math.min(25, total - from) },
-              (_, i) => ({
-                DeleteRequest: {
-                  Key: {
-                    jobPk: cleanupOpenPk(WORKSPACE_ID),
-                    jobId: `crowd-${String(from + i).padStart(5, '0')}`,
-                  },
-                },
-              }),
-            ),
-          },
-        }),
-      )
+    await done()
+  }, 60_000)
+
+  it('answers listTags with nothing rather than with what it reached', async () => {
+    // There is no field on this answer to say the list was short, and
+    // `suggest_tags` stands on this call: a tag that leaks here comes back to
+    // an agent as a name the workspace already uses.
+    const done = await crowd()
+
+    const listed = (await call('Query', 'listTags', {})) as unknown as { items: { tag: string }[] }
+    expect(listed.items.map((item) => item.tag)).not.toContain('topic:beyond')
+    expect(listed.items).toEqual([])
+
+    await done()
+  }, 60_000)
+
+  it('drops the vocabulary out of orient rather than naming part of it', async () => {
+    // Orientation is what every session starts from, so a name that leaks here
+    // reaches further than from anywhere else that reads this table. The rest
+    // of the answer — the guides, what is owed, what changed — is unaffected.
+    const done = await crowd()
+
+    const oriented = (await call('Query', 'orient', {})) as unknown as {
+      vocabulary: { namespace: string; tags: { tag: string }[] }[]
+      inbox: unknown
     }
+    expect(oriented.vocabulary).toEqual([])
+    expect(oriented.inbox).toBeDefined()
+
+    await done()
   }, 60_000)
 
   it('asks the open jobs strongly consistently, because absence is the answer', async () => {
@@ -586,6 +650,63 @@ describe.skipIf(!available)('two workers, one job', () => {
       }),
     )
     expect(await resume()).toMatchObject({ finished: 1 })
+  })
+})
+
+describe.skipIf(!available)('what a worker may still do when its five minutes are up', () => {
+  it('does not close a job whose lease lapsed while it was finishing', async () => {
+    const jobId = await stalled('lapsing', ['topic:lapsing'])
+
+    // Every chunk is applied — the loop never consults the deadline once the
+    // list is short enough — and the lease runs out inside the sweep for
+    // emptied rows, which is the one stretch of the job with no clock on it.
+    // Somebody else may already have taken the job by then, so what this run
+    // must not do is close it.
+    proxy.onRequest = (event) => {
+      if (event.operation !== 'BatchGetItem') return undefined
+      if (!event.tables?.includes(tableName('TagStat', suffix))) return undefined
+      proxy.onRequest = undefined
+      return expireLease(jobId).then(() => undefined)
+    }
+
+    expect(
+      await resumeCleanupJobs(viaProxy, { now: new Date(), deadline: Date.now() + 30_000 }),
+    ).toMatchObject({ held: 1, finished: 0 })
+    // Still open, for whoever holds it now. The corrections are all made and
+    // repeating them costs nothing: what is refused is the closing.
+    expect((await openJobs()).map((job) => job.jobId)).toContain(jobId)
+  })
+
+  it('keeps a row that was written back between the read and the delete', async () => {
+    const doomed = await create('restorable', ['topic:restored'])
+
+    proxy.onRequest = (event) => {
+      if (event.operation !== 'DeleteItem') return undefined
+      if (event.table !== tableName('TagStat', suffix)) return undefined
+      proxy.onRequest = undefined
+      // Another request tags something with it again, in the window between the
+      // read that saw zero and the delete that acts on what it saw. A plain
+      // `ADD` outside any transaction, which is what every create and edit
+      // does — so this window is open in ordinary use and not only under a bug.
+      return db
+        .send(
+          new UpdateCommand({
+            TableName: tableName('TagStat', suffix),
+            Key: { workspaceId: WORKSPACE_ID, tag: 'topic:restored' },
+            UpdateExpression: 'ADD #count :one',
+            ExpressionAttributeNames: { '#count': 'count' },
+            ExpressionAttributeValues: { ':one': 1 },
+          }),
+        )
+        .then(() => undefined)
+    }
+
+    await remove(doomed)
+    proxy.onRequest = undefined
+
+    // The row belongs to whatever carries it now. Deleting it would take a
+    // live object's tag out of every listing, with nothing to put it back.
+    expect(await tagCount('topic:restored')).toBe(1)
   })
 })
 

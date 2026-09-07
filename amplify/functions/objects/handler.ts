@@ -1381,6 +1381,23 @@ const listTags = async (event: ResolverEvent<TagsArgs>) => {
   // destroyed. It comes back when the job that owns it is done.
   const withheld = await withheldTags(client)
 
+  /*
+   * A list of what to withhold that ran out of pages is not a list.
+   *
+   * There is no field here to say so — `reviewVocabulary` has `complete` and
+   * this does not — so the answer is no tags rather than the tags it happened
+   * to reach. That is the same choice made there, at the only volume this
+   * answer has: a caller offered a name that should have been withheld cannot
+   * tell, and `suggest_tags` stands on exactly this call, so the name comes
+   * back to an agent as one the workspace already uses. Answering nothing costs
+   * a suggestion; answering from half the list costs the thing the withholding
+   * is for.
+   */
+  if (!withheld.complete) {
+    console.error(JSON.stringify({ event: 'listtags.withheld_incomplete' }))
+    return { items: [] }
+  }
+
   // "Recent" is summed on read, so the window can change without rewriting
   // anything: the buckets are the record, the window is a question about them.
   const recentWeeks = new Set(
@@ -3023,6 +3040,11 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
   // what a session is oriented by, so a name here is a name agents will reuse —
   // and the object that carried it has already gone.
   const withheld = await withheldTags(client)
+  // And where that list ran out of pages, no vocabulary at all. This section is
+  // one part of a larger answer, so dropping it costs a session its list of
+  // names and nothing else — while a half-excluded list would put a name in
+  // front of every agent that starts here, which is the widest reach any
+  // reader of this table has.
   const grouped = new Map<string, { tag: string; count: number }[]>()
   for (const row of tagRows ?? []) {
     if (Number(row.count ?? 0) <= 0) continue
@@ -3078,12 +3100,14 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
       .filter((object) => !object.deletedAt && String(object.lastEditedByActorId) !== member.memberId)
       .slice(0, limit)
       .map(summarise),
-    vocabulary: Array.from(grouped.entries())
-      .map(([namespace, tags]) => ({
-        namespace,
-        tags: tags.sort((a, b) => b.count - a.count).slice(0, 25),
-      }))
-      .sort((a, b) => a.namespace.localeCompare(b.namespace)),
+    vocabulary: withheld.complete
+      ? Array.from(grouped.entries())
+          .map(([namespace, tags]) => ({
+            namespace,
+            tags: tags.sort((a, b) => b.count - a.count).slice(0, 25),
+          }))
+          .sort((a, b) => a.namespace.localeCompare(b.namespace))
+      : [],
   }
 }
 

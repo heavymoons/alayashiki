@@ -918,6 +918,15 @@ describe.skipIf(!available)('a file whose upload never arrived', () => {
         },
       }),
     )
+    // Something else carries it too, so what the count comes to says whether
+    // one carrier was taken off it — rather than whether a row was removed,
+    // which is a different guard's to say.
+    await db.send(
+      new PutCommand({
+        TableName: tableName('TagStat', suffix),
+        Item: { workspaceId: WORKSPACE_ID, tag: 'userId:member-1', count: 2 },
+      }),
+    )
 
     const result = await handler()
     expect(Number(result.pendingBuried)).toBeGreaterThan(0)
@@ -944,9 +953,11 @@ describe.skipIf(!available)('a file whose upload never arrived', () => {
     )
     expect(Items).toEqual([])
 
-    // And the count that tag was carried in comes down with them. Nothing else
-    // recounts, so a burial that skipped this would leave the vocabulary naming
-    // a word nothing carries, for good.
+    // And the count that tag was carried in comes down with them — through a
+    // cleanup job written by this same transaction, which the pass after this
+    // one carries out in this same invocation. This is the third door on the
+    // rule the other two deletes go through, and a burial that only tried
+    // would leave the vocabulary naming a word one fewer object carries.
     const { Item: stat } = await db.send(
       new GetCommand({
         TableName: tableName('TagStat', suffix),
@@ -954,7 +965,7 @@ describe.skipIf(!available)('a file whose upload never arrived', () => {
         ConsistentRead: true,
       }),
     )
-    expect(Number(stat?.count)).toBe(-1)
+    expect(Number(stat?.count)).toBe(1)
   })
 
   it('leaves one that is still being waited for', async () => {
@@ -1037,5 +1048,42 @@ describe.skipIf(!available)('a cleanup job whose worker never came back', () => 
       }),
     )
     expect(job).toBeUndefined()
+  })
+})
+
+describe.skipIf(!available)('a cleanup job that fails every time', () => {
+  it('costs the run that job and no more of it', async () => {
+    /*
+     * A job that cannot succeed, made by the delete's own builder.
+     *
+     * Two corrections for one tag is one `TransactWriteItems` naming the same
+     * item twice, which DynamoDB refuses outright and forever. What it stands
+     * in for is the ordinary case: two deletions sharing a `topic:` tag land
+     * close together, both transactions touch that row, and one is cancelled
+     * with `TransactionConflict` — which nothing retries. That one cannot be
+     * produced on demand; this one fails in the same place, every time.
+     */
+    const action = cleanupJobItem({
+      jobId: 'job-poisoned',
+      objectId: 'obj-poisoned',
+      kind: 'vocabulary',
+      tags: ['topic:twice', 'topic:twice'],
+      now: longAgo,
+    })
+    await db.send(new PutCommand({ TableName: tableName('CleanupJob', suffix), Item: action.Put!.Item }))
+
+    // The run reaches its end and says what happened. Without the job being
+    // caught here, this invocation would end inside the fifth pass — and the
+    // pass that walks `committed/`, the only thing that collects a version no
+    // object can reach, comes after it.
+    const result = await handler()
+    expect(Number(result.cleanupFailed)).toBe(1)
+
+    await db.send(
+      new DeleteCommand({
+        TableName: tableName('CleanupJob', suffix),
+        Key: { jobPk: cleanupOpenPk(WORKSPACE_ID), jobId: 'job-poisoned' },
+      }),
+    )
   })
 })

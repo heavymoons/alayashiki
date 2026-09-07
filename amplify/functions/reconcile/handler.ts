@@ -15,8 +15,8 @@ import {
 } from '@aws-sdk/lib-dynamodb'
 
 import { BACKFILL_COMPLETE_PHASE, WORKSPACE_ID } from '../../shared/constants'
-import { resumeCleanupJobs } from '../shared/cleanup'
-import { bumpTagPairs, updateTagStats } from '../shared/tagstats'
+import { cleanupJobItem, resumeCleanupJobs } from '../shared/cleanup'
+import { newId } from '../../shared/ids'
 import {
   blobExpiryPk,
   blobStatePk,
@@ -927,21 +927,23 @@ const buryAbandoned = async (objectId: string, now: string): Promise<boolean> =>
               Key: { workspaceObjectId: String(row.workspaceObjectId), tag: String(row.tag) },
             },
           })),
+          // And what those rows were counted in, written down here because
+          // here is the last moment anything knows. This is the third door on
+          // the same rule — `deleteObject` and `deleteNode` are the other two —
+          // and it is the same door: the tallies are wrong the instant this
+          // commits, and a best-effort correction beside it would be a wrong
+          // number nothing ever finds. The job is picked up by the pass after
+          // this one, in this same invocation.
+          cleanupJobItem({
+            jobId: newId(),
+            objectId,
+            kind: 'vocabulary',
+            tags: (tagRows ?? []).map((row) => String(row.tag)),
+            now,
+          }),
         ],
       }),
     )
-
-    // The tallies follow the rows out. An ordinary delete lowers them, and a
-    // burial that did not would leave the workspace's vocabulary claiming a
-    // word nothing carries any more — permanently, since nothing else
-    // recounts. Best-effort, exactly as the ordinary path is: the transaction
-    // above is what settled the file, and a failed tally is a wrong number
-    // rather than a lost record.
-    const buried = (tagRows ?? []).map((row) => String(row.tag))
-    if (buried.length > 0) {
-      await updateTagStats(db, [], buried, now)
-      await bumpTagPairs(db, buried, [], now)
-    }
 
     return true
   } catch (error) {
@@ -1107,6 +1109,7 @@ export const handler = async () => {
       cleanupFinished: cleanup.finished,
       cleanupSuspended: cleanup.suspended,
       cleanupHeld: cleanup.held,
+      cleanupFailed: cleanup.failed,
     }),
   )
   return {
@@ -1128,5 +1131,6 @@ export const handler = async () => {
     cleanupFinished: cleanup.finished,
     cleanupSuspended: cleanup.suspended,
     cleanupHeld: cleanup.held,
+    cleanupFailed: cleanup.failed,
   }
 }

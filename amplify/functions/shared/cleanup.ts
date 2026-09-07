@@ -274,8 +274,11 @@ const correction = (target: VocabularyTarget, now: string): Action =>
  * shares with another, that is another object's count made wrong by this
  * object's deletion, permanently and invisibly.
  *
- * The condition is both halves of who may write it: still holding the lease,
- * and still at the position this chunk was built from.
+ * What the condition really turns on is the owner and the position. The lease's
+ * deadline is compared against the run's own `now` — the same one `acquire`
+ * measured the lease from — so for the run that took it, that half is an
+ * assertion rather than a check. It is enough: a lease lost is a lease held by
+ * a different owner, and `leaseOwner = :me` is what says so.
  */
 const applyChunk = async (
   client: DynamoDBDocumentClient,
@@ -496,15 +499,59 @@ export const runCleanupJob = async (
 export const resumeCleanupJobs = async (
   client: DynamoDBDocumentClient,
   options: { now: Date; deadline: number },
-): Promise<{ finished: number; suspended: number; held: number; waiting: number; later: number; complete: boolean }> => {
+): Promise<{
+  finished: number
+  suspended: number
+  held: number
+  waiting: number
+  later: number
+  failed: number
+  complete: boolean
+}> => {
   const open = await openCleanupJobs(client)
-  const tally = { finished: 0, suspended: 0, held: 0, waiting: 0, later: 0, complete: open.complete }
+  const tally = {
+    finished: 0,
+    suspended: 0,
+    held: 0,
+    waiting: 0,
+    later: 0,
+    failed: 0,
+    complete: open.complete,
+  }
 
   for (const job of open.jobs) {
-    const outcome = await runCleanupJob(client, job, {
-      now: options.now,
-      deadline: options.deadline,
-    })
+    let outcome: CleanupOutcome
+    try {
+      outcome = await runCleanupJob(client, job, {
+        now: options.now,
+        deadline: options.deadline,
+      })
+    } catch (error) {
+      /*
+       * One job's failure is one job's, which is the rule every other pass of
+       * the sweep already follows.
+       *
+       * The ordinary way to get here is not a bug: two deletions sharing a
+       * `topic:` tag land close together, both transactions touch that
+       * `TagStat` row, and one is cancelled with `TransactionConflict` — which
+       * nothing retries. Letting it out would end the invocation, and the pass
+       * that walks `committed/` runs after this one, so an hour's sweep would
+       * go with it. It is also the wrong way round: jobs pile up when the sweep
+       * is failing, and piled-up jobs are what collide.
+       */
+      tally.failed += 1
+      console.error(
+        JSON.stringify({
+          event: 'cleanup.job_failed',
+          jobId: job.jobId,
+          objectId: job.objectId,
+          message: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+        }),
+      )
+      if (Date.now() >= options.deadline) break
+      continue
+    }
+
     if (outcome === 'finished') tally.finished += 1
     else if (outcome === 'suspended') tally.suspended += 1
     else if (outcome === 'taken') tally.held += 1
