@@ -262,31 +262,37 @@ describe('a task offered to agents without saying what would finish it', () => {
     return offer(status, tags, `${CRITERIA_OPEN}\nthe suite is green\n${CRITERIA_CLOSE}`)
   }
 
-  it('is refused in every state but inbox', async () => {
-    // The set claim_task can take is context:agent, next and unheld, so that is
-    // the set that has to say what would finish it.
-    for (const status of ['next', 'waiting', 'scheduled', 'someday', 'done']) {
-      expect((await offer(status, ['context:agent'])).ok).toBe(false)
-    }
+  it('is refused at next, which is the whole of what claim_task can take', async () => {
+    expect((await offer('next', ['context:agent'])).ok).toBe(false)
   })
 
-  it('is taken in every one of those states once the body says it', async () => {
+  it('is taken at next once the body says it', async () => {
     // Which is what makes this a rule about the task rather than about the
     // call: the same state passes or fails on what the body carries.
-    for (const status of ['next', 'waiting', 'scheduled', 'someday', 'done']) {
-      expect((await withCriteria(status, ['context:agent'])).ok).toBe(true)
+    expect((await withCriteria('next', ['context:agent'])).ok).toBe(true)
+  })
+
+  it('leaves every state nobody can take alone, tag or no tag', async () => {
+    /*
+     * The rule is exactly the takeable set and not one state wider.
+     *
+     * `inbox` is a captured line rather than an offer. `waiting`, `scheduled`
+     * and `someday` are nobody's to take, and the only route out of them into
+     * `next` is clarify_task, which writes the criteria itself. `done` is over.
+     * Holding those to the rule bought nothing and would have refused to close
+     * or park a task written before any of this — stopping whoever is tidying
+     * up rather than whoever is taking work nobody defined.
+     */
+    for (const status of ['inbox', 'waiting', 'scheduled', 'someday', 'done']) {
+      expect((await offer(status, ['context:agent', 'repo:x'])).ok, status).toBe(true)
     }
   })
 
-  it('takes inbox with the tag on it, because a captured line is not yet offered', async () => {
-    expect((await offer('inbox', ['context:agent', 'repo:x'])).ok).toBe(true)
-  })
-
-  it('leaves a task nobody offered alone, whatever state it is in', async () => {
+  it('leaves a task nobody offered alone, next included', async () => {
     // Decided by its author, judged finished by its author. Nothing here is
     // about tasks in general; it is about the ones somebody else may take.
-    for (const status of ['next', 'waiting', 'scheduled', 'someday', 'done']) {
-      expect((await offer(status, ['repo:x', 'project:y'])).ok).toBe(true)
+    for (const status of ['inbox', 'next', 'waiting', 'scheduled', 'someday', 'done']) {
+      expect((await offer(status, ['repo:x', 'project:y'])).ok, status).toBe(true)
     }
   })
 
@@ -314,16 +320,9 @@ describe('a task offered to agents without saying what would finish it', () => {
     expect(reason).toContain('clarify_task')
     expect(reason).toContain('context:agent')
     expect(reason).toContain('inbox')
-    // The state asked for, so a caller reading the message knows which call
+    // The state it is about, so a caller reading the message knows which call
     // of several was the one refused.
     expect(reason).toContain('next')
-  })
-
-  it('tells a finished task to drop the tag, and does not send it to be clarified', async () => {
-    const answer = await offer('done', ['context:agent'])
-    const reason = answer.ok ? '' : answer.reason
-    expect(reason).toContain('nothing left in it for anybody to take')
-    expect(reason).not.toContain('clarify_task')
   })
 
   it('gives every write path a way out that path actually has', async () => {
@@ -336,16 +335,13 @@ describe('a task offered to agents without saying what would finish it', () => {
       'renaming',
       'transitioning',
     ])
-    for (const [route, exits] of Object.entries(OFFER_EXITS)) {
-      for (const status of ['next', 'done']) {
-        const answer = offerNeedsCriteria({ status, tags: ['context:agent'], body: '' }, exits)
-        const reason = answer.ok ? '' : answer.reason
-        expect(reason, route).toContain(status === 'done' ? exits.finished : exits.unfinished)
-      }
-      // A transition carries no tags of its own, so it must not be told to
-      // drop one; every other route sends both arguments in the same call.
-      expect(exits.finished, route).not.toBe('')
-      expect(exits.unfinished, route).not.toBe('')
+    for (const [route, exit] of Object.entries(OFFER_EXITS)) {
+      const answer = offerNeedsCriteria({ status: 'next', tags: ['context:agent'], body: '' }, exit)
+      const reason = answer.ok ? '' : answer.reason
+      expect(reason, route).toContain(exit)
+      // Every one of them names the call that writes the criteria, because
+      // that is the only thing that satisfies the rule from any direction.
+      expect(exit, route).toContain('clarify_task')
     }
   })
 })

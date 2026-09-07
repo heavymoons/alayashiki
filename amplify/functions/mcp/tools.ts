@@ -1241,10 +1241,10 @@ export const tools: Tool[] = [
     description:
       'Create a note or a task. Writing a task, open the body with what would make it finished, ' +
       'concretely enough that someone else could tell — a task whose completion only its author ' +
-      'can judge is one only its author can do. Offering one to agents is clarify_task rather ' +
-      'than a tag passed here: context:agent is refused on anything but inbox, because what ' +
-      'would finish a task is written by clarify_task and by no other route. Without it a task ' +
-      `reads as someone's own. ${STORAGE_RULES}`,
+      'can judge is one only its author can do. Offering one for an agent to take is clarify_task ' +
+      'rather than a tag passed here: a task that is next and context:agent is refused, because ' +
+      'what would finish it is written by clarify_task and by no other route. Without the tag a ' +
+      `task reads as someone's own. ${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {

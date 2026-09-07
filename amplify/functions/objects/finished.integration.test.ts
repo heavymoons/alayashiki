@@ -80,8 +80,8 @@ const orient = () =>
  * Captured, clarified into the offer, then claimed: `claim_task` is what writes
  * a `user:` tag in production, and a fixture that wrote one itself would be
  * asserting against a shape no caller can reach. The clarification is not a
- * detour either — `createObject` refuses `context:agent` outside `inbox`, so
- * these three calls are the whole route an offered task exists by.
+ * detour either — `createObject` refuses a task that is `next` and offered, so
+ * these three calls are the whole route a takeable task exists by.
  */
 const aHeldTask = async (title: string, extraTags: string[] = []) => {
   const task = await call('createObject', {

@@ -289,10 +289,10 @@ describe.skipIf(!available)('a task somebody else is holding', () => {
   /**
    * Offered and then taken, through the calls that really produce that state.
    *
-   * `createObject` will not make an offered task outside `inbox` — what would
-   * finish one is written by `clarify_task` and by nothing else — so this is
-   * the same two steps an agent takes, and the hold is written by `claim_task`
-   * rather than by a fixture asserting the shape it is about to check.
+   * `createObject` will not make a task that is `next` and offered — what
+   * would finish one is written by `clarify_task` and by nothing else — so this
+   * is the same two steps an agent takes, and the hold is written by
+   * `claim_task` rather than by a fixture asserting the shape it checks.
    */
   const heldByOther = async (title: string) => {
     const task = await aTask(title, 'inbox', ['context:agent'])

@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { WORKSPACE_ID } from '../../shared/constants'
 import { CRITERIA_CLOSE, CRITERIA_OPEN } from '../../shared/decisions'
-import { addressedTag, statusDuePk, statusDueSk } from '../../shared/keys'
+import { addressedTag, finishedByTag, statusDuePk, statusDueSk } from '../../shared/keys'
 import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
 
@@ -98,22 +98,38 @@ afterAll(async () => {
 })
 
 describe.skipIf(!available)('a task offered to agents as it is created', () => {
-  it('is refused in every state but inbox, and writes nothing', async () => {
+  it('is refused straight into next, and writes nothing', async () => {
     // Driven on a probe of its own rather than on `context:agent`, so that what
     // the rest of this file legitimately creates cannot make the assertion
     // pass or fail for a reason that has nothing to do with it.
     const probe = 'project:refused-probe'
-    for (const status of ['next', 'waiting', 'scheduled', 'someday']) {
-      await expect(
-        create({
-          title: `offered straight into ${status}`,
-          status,
-          tags: ['context:agent', probe],
-        }),
-      ).rejects.toThrow(/clarify_task/)
-    }
+    await expect(
+      create({ title: 'offered straight into next', status: 'next', tags: ['context:agent', probe] }),
+    ).rejects.toThrow(/clarify_task/)
 
     expect((await list({ tags: [probe] })).items).toEqual([])
+  })
+
+  it('is taken into every state nobody can claim from', async () => {
+    /*
+     * The rule is the takeable set and not one state wider.
+     *
+     * None of these can be claimed, and the only route out of them into `next`
+     * is clarify_task, which writes the criteria itself — so refusing them
+     * bought nothing. `done` is here because a finished task carrying the tag
+     * is pointless rather than harmful, and refusing it at creation while
+     * complete_task produced the same state was the inconsistency.
+     */
+    for (const status of ['waiting', 'scheduled', 'someday', 'done']) {
+      const task = await create({
+        title: `offered, and ${status}`,
+        status,
+        tags: ['context:agent'],
+      })
+      const after = await read(task.objectId)
+      expect(after.status, status).toBe(status)
+      expect(after.tags, status).toContain('context:agent')
+    }
   })
 
   it('says to create it and clarify it, not to supply criteria it cannot take', async () => {
@@ -129,21 +145,6 @@ describe.skipIf(!available)('a task offered to agents as it is created', () => {
     )
     expect(reason).toContain('Create it in inbox and clarify_task it out')
     expect(reason).toContain('leave context:agent off')
-  })
-
-  it('tells a finished one to drop the tag, not to go and be clarified', async () => {
-    // The same rule, said in the terms of the status it met. Routing a finished
-    // task through a clarification it is past would be advice nobody can take.
-    const reason = await create({
-      title: 'written down after the fact, and offered',
-      status: 'done',
-      tags: ['context:agent'],
-    }).then(
-      () => '',
-      (error: Error) => error.message,
-    )
-    expect(reason).toContain('nothing left in it for anybody to take')
-    expect(reason).not.toContain('clarify_task')
   })
 
   it('is refused however the caller spelled the tag', async () => {
@@ -210,8 +211,8 @@ describe.skipIf(!available)('a task offered to agents as it is created', () => {
  * This is where it was walked past. Refusing an offered task at creation was a
  * habit of one door, not an invariant: a task captured into `inbox` carrying
  * `context:agent` — which is allowed, because a captured line is not an offer —
- * could be moved to `next` here and become one, with nothing saying what would
- * finish it.
+ * could be moved to `next` here and become takeable, with nothing saying what
+ * would finish it. Everywhere else this call can move it to is still open.
  */
 describe.skipIf(!available)('a captured task offered by a generic edit', () => {
   const captured = async (title: string) =>
@@ -228,27 +229,28 @@ describe.skipIf(!available)('a captured task offered by a generic edit', () => {
     expect((await read(task.objectId)).status).toBe('inbox')
   })
 
-  it('cannot be moved to waiting or scheduled or someday either', async () => {
-    for (const status of ['waiting', 'scheduled', 'someday']) {
+  it('is moved anywhere nobody can claim it from', async () => {
+    // Parking it and closing it are not offering it. The only route out of any
+    // of these into `next` is clarify_task, which writes the criteria itself.
+    for (const status of ['waiting', 'scheduled', 'someday', 'done']) {
       const task = await captured(`captured, then moved to ${status}`)
-      await expect(edit(task.objectId, { status })).rejects.toThrow(/clarify_task/)
-      expect((await read(task.objectId)).status).toBe('inbox')
+      await edit(task.objectId, { status })
+
+      const after = await read(task.objectId)
+      expect(after.status, status).toBe(status)
+      expect(after.tags, status).toContain('context:agent')
     }
   })
 
-  it('is told to drop the tag when the edit finishes it, not to go and be clarified', async () => {
+  it('is still signed when the edit finishes it', async () => {
+    // Which is the state refusing `done` would have made unreachable from
+    // here, while complete_task produced it anyway.
     const task = await captured('captured, then written off as done')
-    const reason = await edit(task.objectId, { status: 'done' }).then(
-      () => '',
-      (error: Error) => error.message,
-    )
-    expect(reason).toContain('nothing left in it for anybody to take')
-    expect(reason).not.toContain('clarify_task')
-    // And it stayed where it was: refused before the transaction, so nothing
-    // was signed and nothing was released.
+    await edit(task.objectId, { status: 'done' })
+
     const after = await read(task.objectId)
-    expect(after.status).toBe('inbox')
-    expect(after.tags.some((tag) => tag.startsWith('finishedBy:'))).toBe(false)
+    expect(after.status).toBe('done')
+    expect(after.tags).toContain(finishedByTag(me))
   })
 
   it('moves once the same edit takes the offer off', async () => {
@@ -338,33 +340,38 @@ describe.skipIf(!available)('a task offered by a tag rename', () => {
 })
 
 /**
- * The same rule on the four transitions.
+ * The same rule on the two transitions that can reach `next`.
  *
- * Each of them writes a status, so each can leave a task offered and out of
- * `inbox`. `clarify_task` satisfies it by construction; the other three have to
- * answer for the state they leave.
+ * All four are asked, because what is checked is the state a transition leaves
+ * rather than which tool asked for it — but only `claim_task` and
+ * `clarify_task` move a task to `next`. `block_task` and `complete_task` move
+ * it somewhere nobody can take it from, and the tests below are as much about
+ * those two still working as about the two that are stopped: a rule that
+ * refused to let a task written before it be parked or closed would be stopping
+ * whoever is tidying up rather than whoever is taking undefined work.
  */
 describe.skipIf(!available)('a captured task offered by a transition', () => {
   const captured = async (title: string) =>
     create({ title, status: 'inbox', tags: ['context:agent'] })
 
-  it('cannot be stopped on a question, which would leave it waiting and offered', async () => {
+  it('can still be stopped on a question, which leaves it waiting', async () => {
+    // `waiting` is nobody's to take, so nothing here is being handed to anyone.
+    // Refusing it would have stopped the person saying they are stuck.
     const task = await captured('blocked before anybody said what it was')
-    await expect(
-      call('blockTask', { objectId: task.objectId, note: 'which of the two did you mean?' }),
-    ).rejects.toThrow(/clarify_task/)
-    expect((await read(task.objectId)).status).toBe('inbox')
+    await call('blockTask', { objectId: task.objectId, note: 'which of the two did you mean?' })
+    expect((await read(task.objectId)).status).toBe('waiting')
   })
 
-  it('is told to take the tag off when it is being finished', async () => {
+  it('can still be closed, and is signed for it', async () => {
+    // The case that decided how wide the rule should be: a task written before
+    // any of this can be tidied away without being clarified first, because
+    // closing it is not offering it to anybody.
     const task = await captured('closed before anybody said what it was')
-    const reason = await call('completeTask', { objectId: task.objectId }).then(
-      () => '',
-      (error: Error) => error.message,
-    )
-    expect(reason).toContain('nothing left in it for anybody to take')
-    expect(reason).toContain('update_object or retag')
-    expect((await read(task.objectId)).status).toBe('inbox')
+    await call('completeTask', { objectId: task.objectId })
+
+    const after = await read(task.objectId)
+    expect(after.status).toBe('done')
+    expect(after.tags).toContain(finishedByTag(me))
   })
 
   it('cannot be claimed once its status alone says next', async () => {

@@ -55,11 +55,11 @@ const aTask = (title: string, status = 'inbox', tags: string[] = []) =>
 /**
  * A task offered to agents, made the only way one can be made.
  *
- * `createObject` refuses `context:agent` outside `inbox`, because what would
- * finish a task is written by `clarify_task` and by nothing else — so these
- * are captured and then clarified rather than conjured in a single call. That
- * is not a detour around the guard: it is the route agents take, and a helper
- * that skipped it would be standing in for the step the guard exists to force.
+ * `createObject` refuses a task that is `next` and offered, because what would
+ * finish one is written by `clarify_task` and by nothing else — so these are
+ * captured and then clarified rather than conjured in a single call. That is
+ * not a detour around the guard: it is the route agents take, and a helper that
+ * skipped it would be standing in for the step the guard exists to force.
  *
  * `waiting` has no clarification of its own — that is `block_task`, which also
  * says who was asked — so it is reached by clarifying and then blocking.

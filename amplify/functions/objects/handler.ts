@@ -546,9 +546,10 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
     member.memberId,
   )
 
-  // The rule, at the door a task comes in by. Creation is the one route that
-  // cannot satisfy it: the criteria block is refused a few lines above, so
-  // there is no body this call could carry that would pass.
+  // The rule, at the door a task comes in by, where it can never be satisfied:
+  // the criteria block is refused a few lines above, so no body this call could
+  // carry would pass. Creating a task straight into `next` and offered is
+  // therefore refused outright, and everything else is let through.
   if (kind === 'task') {
     const offer = offerNeedsCriteria({ status, tags, body: content }, OFFER_EXITS.creating)
     if (!offer.ok) throw new Error(offer.reason)
@@ -1217,11 +1218,11 @@ const retag = async (event: ResolverEvent<RetagArgs>) => {
       /*
        * The same rule, on the door that adds the tag without touching the task.
        *
-       * `retag('project:x' -> 'context:agent')` offers every task carrying the
-       * old name, and none of them was ever clarified. The status is read only
-       * when the rewrite would leave the tag on — the rule cannot fire
-       * otherwise, and a retag of an ordinary tag should not pay for a facet
-       * read per object.
+       * `retag('project:x' -> 'context:agent')` offers every `next` task
+       * carrying the old name, and none of them was ever clarified. The status
+       * is read only when the rewrite would leave the tag on — the rule cannot
+       * fire otherwise, and a retag of an ordinary tag should not pay for a
+       * facet read per object.
        *
        * Skipped rather than thrown, like the kind check above: a tidying pass
        * that abandons the rest of the workspace over one task is worse than one
@@ -1721,19 +1722,21 @@ const transitionTask = async (
     }
 
     /*
-     * The same rule, on the four transitions.
+     * The same rule, on the two transitions that can reach `next`.
      *
-     * Every one of them writes a status: `claim_task` moves a task to `next`,
-     * `block_task` to `waiting`, `complete_task` to `done`, `clarify_task` to
-     * whichever of the three it was asked for. So each can leave a task offered
-     * and not in `inbox`, and each has to answer for the state it leaves.
+     * Asked of all four, because what is checked is the state the transition
+     * leaves rather than which tool asked for it — but only `claim_task` and
+     * `clarify_task` move a task to `next`, so only those two can trip it.
+     * `block_task` leaves it `waiting` and `complete_task` leaves it `done`,
+     * and neither of those is anybody's to take, so a task written before this
+     * rule can still be parked or closed. Stopping the person tidying up is not
+     * what this is for.
      *
-     * `clarify_task` satisfies it by construction — the criteria it writes are
-     * already in `content` by this point, and `forAgent: false` has already
-     * taken the tag off. What this catches is the other three moving a task
-     * that was offered without criteria ever being written: those exist only
-     * from before this rule, and the point is that they stay put until somebody
-     * says what they are, rather than spreading through the states.
+     * `clarify_task` satisfies it with the criteria it just wrote — they are
+     * already in `content` by this point — and `forAgent: false` has already
+     * taken the tag off. What is left for this to catch is `claim_task` on a
+     * task that is `next` and offered and says nothing, which nothing reachable
+     * produces any more.
      */
     const offer = offerNeedsCriteria(
       { status: intent.status, tags: after, body: content },
