@@ -96,6 +96,8 @@ import {
   finishedTags,
   holdersOf,
   matchesContext,
+  OFFER_EXITS,
+  offerNeedsCriteria,
   taskAvailability,
   taskStatusEditable,
   validateClarification,
@@ -509,6 +511,7 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
   const { kind, title } = event.arguments
   assertWritableKind(kind)
   const content = event.arguments.content ?? ''
+  const status = (event.arguments.status ?? DEFAULT_TASK_STATUS) as TaskStatus
 
   // The same door `updateObject` closes, on the way in. A body arriving with a
   // criteria block already in it would be a task that looks agreed without
@@ -520,12 +523,37 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
     if (!arriving.ok) throw new Error(arriving.reason)
   }
 
-  // The same door `updateObject` closes, on the way in. A body arriving with a
-  // criteria block already in it would be a task that looks agreed without
-  // `clarify_task` having agreed it — and from the next edit onwards the guard
-  // there would defend it. Refusing on both sides is what makes "criteria are
-  // written by one route" a fact rather than a habit of the update path.
+  /*
+   * A task written down as already finished is signed by whoever wrote it.
+   *
+   * Recording work after the fact is a legitimate thing to do, so this is not
+   * refused. What was wrong is that `finishedBy:` is only ever written on the
+   * way *into* `done`, and every route back out of `done` is closed — so a task
+   * born there was the one kind that could never be signed at all, and stayed
+   * outside `list_tasks(finished: true)` forever. That listing is the whole
+   * reason the namespace is separate from `user:`.
+   *
+   * Normalised first, and that order is the whole of it. `finishedTags`
+   * releases the hold by dropping `user:` tags, and it reads them as they are
+   * stored; handed what a caller typed, ` User:someone ` walks past the release
+   * and *then* becomes `user:someone` in `mergeMachineTags` — a finished task
+   * sitting in that member's owed list for good. Signed before the cap is
+   * counted too, so the signature is inside the budget rather than past it.
+   */
+  const asked = normalizeTags(event.arguments.tags ?? [])
+  const tags = mergeMachineTags(
+    kind === 'task' && status === 'done' ? finishedTags(asked, member.memberId) : asked,
+    member.memberId,
+  )
 
+  // The rule, at the door a task comes in by, where it can never be satisfied:
+  // the criteria block is refused a few lines above, so no body this call could
+  // carry would pass. Creating a task straight into `next` and offered is
+  // therefore refused outright, and everything else is let through.
+  if (kind === 'task') {
+    const offer = offerNeedsCriteria({ status, tags, body: content }, OFFER_EXITS.creating)
+    if (!offer.ok) throw new Error(offer.reason)
+  }
 
   // Callers that must find the object again without a lookup — the per-project
   // work log — supply the id; everything else gets a fresh one.
@@ -533,8 +561,6 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
   const revisionId = newId()
   const body = await storeBody(objectId, revisionId, content)
   const now = new Date().toISOString()
-  const tags = mergeMachineTags(event.arguments.tags ?? [], member.memberId)
-  const status = (event.arguments.status ?? DEFAULT_TASK_STATUS) as TaskStatus
 
   const items: NonNullable<TransactWriteCommandInput['TransactItems']> = [
     revisionItem({
@@ -771,11 +797,32 @@ const updateObject = async (event: ResolverEvent<UpdateArgs>) => {
    * otherwise sign it over to whoever last touched its title.
    */
   const finishing = current.kind === 'task' && status === 'done' && was !== 'done'
-  const asked = event.arguments.tags ?? before.filter((tag) => !tag.startsWith('userId:'))
+  // Normalised before `finishedTags` reads them, for the reason `createObject`
+  // gives: the release drops `user:` as it is stored, so a hold spelled any
+  // other way survives it and is normalised into one afterwards. Tags already
+  // on the object came out of storage in that form; only the argument has not.
+  const asked = event.arguments.tags
+    ? normalizeTags(event.arguments.tags)
+    : before.filter((tag) => !tag.startsWith('userId:'))
   const after = mergeMachineTags(
     finishing ? finishedTags(asked, member.memberId) : asked,
     member.memberId,
   )
+
+  /*
+   * The same rule, on the door the task screen and raw GraphQL save through.
+   *
+   * This is where it was walked past: a task captured into `inbox` carrying
+   * `context:agent` — which is allowed, and is not yet an offer — moved to
+   * `next` here and became one, with nothing saying what would finish it. The
+   * body is the one written by this call, and `contentKeepsCriteria` above has
+   * already refused to let an existing block be dropped or rewritten, so what
+   * is read here is what the task will say.
+   */
+  if (current.kind === 'task') {
+    const offer = offerNeedsCriteria({ status, tags: after, body: content }, OFFER_EXITS.editing)
+    if (!offer.ok) throw new Error(offer.reason)
+  }
 
   let written
   try {
@@ -1166,13 +1213,48 @@ const retag = async (event: ResolverEvent<RetagArgs>) => {
       )
 
       const revision = await loadRevision(objectId, String(current.currentRevisionId))
+      const body = await readBody(revision)
+
+      /*
+       * The same rule, on the door that adds the tag without touching the task.
+       *
+       * `retag('project:x' -> 'context:agent')` offers every `next` task
+       * carrying the old name, and none of them was ever clarified. The status
+       * is read only when the rewrite would leave the tag on — the rule cannot
+       * fire otherwise, and a retag of an ordinary tag should not pay for a
+       * facet read per object.
+       *
+       * Skipped rather than thrown, like the kind check above: a tidying pass
+       * that abandons the rest of the workspace over one task is worse than one
+       * that says which task it left alone.
+       */
+      if (current.kind === 'task' && after.includes('context:agent')) {
+        const facet = (
+          await client.send(
+            new GetCommand({
+              TableName: table('TASK_FACET_TABLE'),
+              Key: { workspaceId: WORKSPACE_ID, objectId },
+              ConsistentRead: true,
+            }),
+          )
+        ).Item
+        const offer = offerNeedsCriteria(
+          { status: String(facetOf(objectId, facet, 'retag').status), tags: after, body },
+          OFFER_EXITS.renaming,
+        )
+        if (!offer.ok) {
+          skipped.push(`${objectId}: ${offer.reason}`)
+          continue
+        }
+      }
+
       const now = new Date().toISOString()
       await writeRevision({
         objectId,
         expectedRevisionId: String(current.currentRevisionId),
         kind: current.kind as WritableKind,
         title: String(current.title),
-        content: await readBody(revision),
+        content: body,
         actorId: member.memberId,
         agent: agentOf(event),
         beforeTags: before,
@@ -1638,6 +1720,29 @@ const transitionTask = async (
       }
       throw error
     }
+
+    /*
+     * The same rule, on the two transitions that can reach `next`.
+     *
+     * Asked of all four, because what is checked is the state the transition
+     * leaves rather than which tool asked for it — but only `claim_task` and
+     * `clarify_task` move a task to `next`, so only those two can trip it.
+     * `block_task` leaves it `waiting` and `complete_task` leaves it `done`,
+     * and neither of those is anybody's to take, so a task written before this
+     * rule can still be parked or closed. Stopping the person tidying up is not
+     * what this is for.
+     *
+     * `clarify_task` satisfies it with the criteria it just wrote — they are
+     * already in `content` by this point — and `forAgent: false` has already
+     * taken the tag off. What is left for this to catch is `claim_task` on a
+     * task that is `next` and offered and says nothing, which nothing reachable
+     * produces any more.
+     */
+    const offer = offerNeedsCriteria(
+      { status: intent.status, tags: after, body: content },
+      OFFER_EXITS.transitioning,
+    )
+    if (!offer.ok) throw new Error(offer.reason)
 
     // Omitted means unchanged, as everywhere else a task is edited in part.
     const dueAt = intent.clarify?.dueAt?.trim() || (facet?.dueAt as string | undefined)

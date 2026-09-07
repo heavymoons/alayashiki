@@ -251,6 +251,101 @@ describe('task states and holding', () => {
   })
 })
 
+describe('a task offered to agents without saying what would finish it', () => {
+  const offer = async (status: string, tags: string[], body = '') => {
+    const { OFFER_EXITS, offerNeedsCriteria } = await import('./decisions')
+    return offerNeedsCriteria({ status, tags, body }, OFFER_EXITS.creating)
+  }
+
+  const withCriteria = async (status: string, tags: string[]) => {
+    const { CRITERIA_CLOSE, CRITERIA_OPEN } = await import('./decisions')
+    return offer(status, tags, `${CRITERIA_OPEN}\nthe suite is green\n${CRITERIA_CLOSE}`)
+  }
+
+  it('is refused at next, which is the whole of what claim_task can take', async () => {
+    expect((await offer('next', ['context:agent'])).ok).toBe(false)
+  })
+
+  it('is taken at next once the body says it', async () => {
+    // Which is what makes this a rule about the task rather than about the
+    // call: the same state passes or fails on what the body carries.
+    expect((await withCriteria('next', ['context:agent'])).ok).toBe(true)
+  })
+
+  it('leaves every state nobody can take alone, tag or no tag', async () => {
+    /*
+     * The rule is exactly the takeable set and not one state wider.
+     *
+     * `inbox` is a captured line rather than an offer. `waiting`, `scheduled`
+     * and `someday` are nobody's to take, and the only route out of them into
+     * `next` is clarify_task, which writes the criteria itself. `done` is over.
+     * Holding those to the rule bought nothing and would have refused to close
+     * or park a task written before any of this — stopping whoever is tidying
+     * up rather than whoever is taking work nobody defined.
+     */
+    for (const status of ['inbox', 'waiting', 'scheduled', 'someday', 'done']) {
+      expect((await offer(status, ['context:agent', 'repo:x'])).ok, status).toBe(true)
+    }
+  })
+
+  it('leaves a task nobody offered alone, next included', async () => {
+    // Decided by its author, judged finished by its author. Nothing here is
+    // about tasks in general; it is about the ones somebody else may take.
+    for (const status of ['inbox', 'next', 'waiting', 'scheduled', 'someday', 'done']) {
+      expect((await offer(status, ['repo:x', 'project:y'])).ok, status).toBe(true)
+    }
+  })
+
+  it('counts a body whose markers do not parse as saying nothing', async () => {
+    const { CRITERIA_OPEN } = await import('./decisions')
+    // Half a block states no condition. Reading it as one would let a broken
+    // body stand in for an agreement nobody made.
+    expect((await offer('next', ['context:agent'], `${CRITERIA_OPEN}\nthe suite is green`)).ok).toBe(
+      false,
+    )
+  })
+
+  it('counts an empty block as saying nothing either', async () => {
+    const { CRITERIA_CLOSE, CRITERIA_OPEN } = await import('./decisions')
+    expect(
+      (await offer('next', ['context:agent'], `${CRITERIA_OPEN}\n\n${CRITERIA_CLOSE}`)).ok,
+    ).toBe(false)
+  })
+
+  it('names the route that exists rather than asking for criteria it cannot take', async () => {
+    const answer = await offer('next', ['context:agent'])
+    const reason = answer.ok ? '' : answer.reason
+    // Both ways out, and neither of them "add criteria here": there is no
+    // argument creation would have carried them in.
+    expect(reason).toContain('clarify_task')
+    expect(reason).toContain('context:agent')
+    expect(reason).toContain('inbox')
+    // The state it is about, so a caller reading the message knows which call
+    // of several was the one refused.
+    expect(reason).toContain('next')
+  })
+
+  it('gives every write path a way out that path actually has', async () => {
+    const { OFFER_EXITS, offerNeedsCriteria } = await import('./decisions')
+    // The enumeration, so that a route added without an exit is a failure here
+    // rather than a refusal naming something the caller cannot do.
+    expect(Object.keys(OFFER_EXITS).sort()).toEqual([
+      'creating',
+      'editing',
+      'renaming',
+      'transitioning',
+    ])
+    for (const [route, exit] of Object.entries(OFFER_EXITS)) {
+      const answer = offerNeedsCriteria({ status: 'next', tags: ['context:agent'], body: '' }, exit)
+      const reason = answer.ok ? '' : answer.reason
+      expect(reason, route).toContain(exit)
+      // Every one of them names the call that writes the criteria, because
+      // that is the only thing that satisfies the rule from any direction.
+      expect(exit, route).toContain('clarify_task')
+    }
+  })
+})
+
 describe('what find_context is being asked for', () => {
   it('answers about findings and tasks together when neither is named', async () => {
     const { contextKinds } = await import('./decisions')

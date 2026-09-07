@@ -213,7 +213,7 @@ describe.skipIf(!available)('deciding what a captured line is', () => {
   })
 
   it('refuses to reopen a finished task', async () => {
-    const task = await aTask('already finished', 'next', ['context:agent'])
+    const task = await aTask('already finished', 'next')
     await call('completeTask', { objectId: task.objectId, note: 'done' })
 
     await expect(
@@ -286,8 +286,22 @@ describe.skipIf(!available)('a criteria block that is not the one this manages',
 })
 
 describe.skipIf(!available)('a task somebody else is holding', () => {
+  /**
+   * Offered and then taken, through the calls that really produce that state.
+   *
+   * `createObject` will not make a task that is `next` and offered — what
+   * would finish one is written by `clarify_task` and by nothing else — so this
+   * is the same two steps an agent takes, and the hold is written by
+   * `claim_task` rather than by a fixture asserting the shape it checks.
+   */
   const heldByOther = async (title: string) => {
-    const task = await aTask(title, 'next', ['context:agent'])
+    const task = await aTask(title, 'inbox', ['context:agent'])
+    await call('clarifyTask', {
+      objectId: task.objectId,
+      status: 'next',
+      criteria: `what would finish "${title}", agreed before it was taken`,
+      forAgent: true,
+    })
     await call('claimTask', { objectId: task.objectId }, other)
     return task.objectId
   }

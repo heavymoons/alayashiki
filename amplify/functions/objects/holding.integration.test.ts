@@ -52,6 +52,32 @@ const read = (objectId: string) =>
 const aTask = (title: string, status = 'inbox', tags: string[] = []) =>
   call('createObject', { kind: 'task', title, content: '', status, tags })
 
+/**
+ * A task offered to agents, made the only way one can be made.
+ *
+ * `createObject` refuses a task that is `next` and offered, because what would
+ * finish one is written by `clarify_task` and by nothing else — so these are
+ * captured and then clarified rather than conjured in a single call. That is
+ * not a detour around the guard: it is the route agents take, and a helper that
+ * skipped it would be standing in for the step the guard exists to force.
+ *
+ * `waiting` has no clarification of its own — that is `block_task`, which also
+ * says who was asked — so it is reached by clarifying and then blocking.
+ */
+const anOffer = async (title: string, status = 'next', tags: string[] = []) => {
+  const task = await aTask(title, 'inbox', ['context:agent', ...tags])
+  if (status === 'inbox') return task
+  await call('clarifyTask', {
+    objectId: task.objectId,
+    status: status === 'waiting' ? 'next' : status,
+    criteria: `what would finish "${title}", said by whoever offered it`,
+    forAgent: true,
+    ...(status === 'scheduled' ? { dueAt: '2026-12-24T00:00:00.000Z' } : {}),
+  })
+  if (status === 'waiting') await call('blockTask', { objectId: task.objectId })
+  return task
+}
+
 beforeAll(async () => {
   if (!available) return
   await createTables(client, suffix)
@@ -89,7 +115,7 @@ afterAll(async () => {
 
 describe.skipIf(!available)('what claim_task will and will not take', () => {
   it('takes a task that is offered, actionable and unheld', async () => {
-    const task = await aTask('there to be taken', 'next', ['context:agent'])
+    const task = await anOffer('there to be taken')
     const claimed = await call('claimTask', { objectId: task.objectId })
     expect(claimed.status).toBe('next')
     expect((await read(task.objectId)).tags).toContain(`user:${me}`)
@@ -100,7 +126,7 @@ describe.skipIf(!available)('what claim_task will and will not take', () => {
     // line tagged for agents could be taken straight out of inbox — skipping
     // the one step where somebody says what it is.
     for (const status of ['inbox', 'scheduled', 'someday', 'waiting']) {
-      const task = await aTask(`offered but ${status}`, status, ['context:agent'])
+      const task = await anOffer(`offered but ${status}`, status)
       await expect(call('claimTask', { objectId: task.objectId })).rejects.toThrow(
         status === 'inbox' ? /clarify_task/ : new RegExp(`${status}, not next`),
       )
@@ -116,7 +142,7 @@ describe.skipIf(!available)('what claim_task will and will not take', () => {
       /context:agent/,
     )
 
-    const held = await aTask('somebody else has it', 'next', ['context:agent'])
+    const held = await anOffer('somebody else has it')
     await call('claimTask', { objectId: held.objectId }, other)
     await expect(call('claimTask', { objectId: held.objectId })).rejects.toThrow(
       /held by member-2/,
@@ -126,7 +152,7 @@ describe.skipIf(!available)('what claim_task will and will not take', () => {
 
 describe.skipIf(!available)('finishing a task that is already finished', () => {
   it('is refused, so one closing does not become two', async () => {
-    const task = await aTask('closed once', 'next', ['context:agent'])
+    const task = await anOffer('closed once')
     const first = await call('createObject', { kind: 'note', title: 'what came of it' })
     const second = await call('createObject', { kind: 'note', title: 'something else' })
 
@@ -154,7 +180,7 @@ describe.skipIf(!available)('a task that stopped on somebody\'s answer', () => {
     // unheld task offered to agents is precisely the shape the agent queue
     // drives on. Only the status keeps it out, so this walks the real route
     // rather than trusting that it does.
-    const task = await aTask('stopped on a question', 'next', ['context:agent'])
+    const task = await anOffer('stopped on a question')
     await call('claimTask', { objectId: task.objectId })
     await call('blockTask', { objectId: task.objectId, note: 'which of the two did you mean?' })
 
@@ -177,7 +203,7 @@ describe.skipIf(!available)('a task that stopped on somebody\'s answer', () => {
     // The third transition out of done, left behind when the other two closed
     // it: this would reopen work that already recorded what came of it, and
     // address it to somebody who was never asked anything.
-    const task = await aTask('finished, then queried', 'next', ['context:agent'])
+    const task = await anOffer('finished, then queried')
     await call('completeTask', { objectId: task.objectId, note: 'done' })
 
     await expect(
@@ -199,9 +225,9 @@ describe.skipIf(!available)('what orientation says about who holds what', () => 
   }
 
   it('names the holder and what the caller may do, on every list it returns', async () => {
-    const mine = await aTask('taken by the caller', 'next', ['context:agent'])
+    const mine = await anOffer('taken by the caller')
     await call('claimTask', { objectId: mine.objectId })
-    const offered = await aTask('nobody has taken this', 'next', ['context:agent'])
+    const offered = await anOffer('nobody has taken this')
     await aTask('still undecided')
 
     const orientation = (await query('orient', {})) as unknown as Orientation
@@ -226,7 +252,7 @@ describe.skipIf(!available)('what orientation says about who holds what', () => 
   })
 
   it('calls the same task somebody else\'s when somebody else has it', async () => {
-    const task = await aTask('theirs, not yours', 'next', ['context:agent'])
+    const task = await anOffer('theirs, not yours')
     await call('claimTask', { objectId: task.objectId }, other)
 
     const theirs = (await query('listTasksByTag', {

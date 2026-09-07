@@ -524,6 +524,112 @@ export const contentKeepsCriteria = (
 }
 
 /**
+ * The one rule: a task somebody else may take has to say what would finish it.
+ *
+ * A task whose completion only its author can judge is a task only its author
+ * can do — #6 — so the moment a task is somebody else's to take, what would
+ * finish it has to be written down. `claim_task` takes what is `next`,
+ * `context:agent` and unheld, and that is the whole of the takeable set: this
+ * is exactly it, and no wider.
+ *
+ * No wider on purpose. `waiting`, `scheduled`, `someday` and `done` carrying
+ * the tag are nobody's to take either, so holding them to the rule bought
+ * nothing and cost something real — `complete_task` and `block_task` would have
+ * refused to close or park a task written before any of this, which is stopping
+ * the person tidying up rather than the person taking work nobody defined. The
+ * only route out of those states and into `next` is `clarify_task`, and that
+ * writes the criteria itself.
+ *
+ * `inbox` passes with the tag on it for the same reason it always did: a
+ * captured line is not an offer.
+ *
+ * Read as a property of the resulting state rather than of the call, which is
+ * what lets every write path ask the same question. It was a habit of one door
+ * before that: `createObject` refused an offered task, and then `updateObject`
+ * moved a captured one to `next`, `retag` renamed a tag into `context:agent`,
+ * and the whole rule was gone. A rule kept in one place is not an invariant.
+ *
+ * The write paths, counted rather than guessed at — the question being "how
+ * many paths can leave a task `next`", not "is there anywhere else":
+ *
+ * - `createObject` writes the status and the tags. Checked, and it can never
+ *   pass with the tag on: a body arriving with a criteria block is refused a
+ *   few lines earlier, so no creation call can carry what this asks for.
+ * - `updateObject` writes both. Checked; this is the door the rule was walked
+ *   past, by moving a captured `inbox` task to `next`.
+ * - `retag` writes tags and no status. Checked: it can rename any tag into
+ *   `context:agent` across a whole project, offering tasks nobody clarified.
+ * - `transitionTask` writes both, on four transitions, of which two reach
+ *   `next` — `claim_task` and `clarify_task`. Checked once, on the state the
+ *   transition leaves, so `block_task` (to `waiting`) and `complete_task` (to
+ *   `done`) pass through it without it ever firing, and `clarify_task`
+ *   satisfies it with the criteria it just wrote.
+ * - `capture` writes tasks into `inbox` and refuses `context:agent` outright,
+ *   so it cannot reach the rule from either side.
+ * - `deleteObject` leaves no tags at all.
+ * - `renameNode` rewrites only the machine tag: neither status nor offer.
+ * - `moveNode` and `deleteNode` read a facet a task does not have;
+ *   `describeFile` refuses any kind but `file`; `putFile` and `createNode`
+ *   fix the kind to file or directory; `saveGuide`, `appendToLog` and
+ *   `recordFinding` write notes at ids no task can occupy; the artifact
+ *   handlers refuse anything but a file. None of them touches a task.
+ */
+export const offerNeedsCriteria = (
+  args: { status: string; tags: readonly string[]; body: string },
+  /**
+   * What this route can do about it, in that route's own words.
+   *
+   * A refusal naming a way out the caller does not have is worse than none: it
+   * reads as an instruction and cannot be followed. The routes differ in what
+   * they can change, so each supplies its own — see `OFFER_EXITS`.
+   */
+  exit: string,
+): { ok: true } | { ok: false; reason: string } => {
+  if (args.status !== 'next' || !args.tags.includes('context:agent')) return { ok: true }
+  // A block nobody can read is not a statement of anything, so an unreadable
+  // body counts as carrying no criteria rather than as carrying some.
+  const found = criteriaIn(args.body)
+  if (found.ok && found.criteria) return { ok: true }
+
+  return {
+    ok: false,
+    reason:
+      'this would leave the task next and offered to agents with nothing saying what would ' +
+      'finish it, and a task only its author can judge finished is one only its author can ' +
+      `do. ${exit}`,
+  }
+}
+
+/**
+ * The way out of the rule that each write path actually has.
+ *
+ * Together in one place so that the wording of a refusal is read beside the
+ * others, and so that adding a route means adding an entry here rather than
+ * inventing a sentence at the call site.
+ */
+export const OFFER_EXITS: Record<'creating' | 'editing' | 'renaming' | 'transitioning', string> = {
+  // The tags are the caller's to choose here, and the criteria are not: a body
+  // arriving with the block already in it is refused a few lines earlier, so
+  // there is no argument this call could have carried them in.
+  creating:
+    'What would finish it is written by clarify_task and by no other route, so there is nothing ' +
+    'this call could carry to satisfy that. Create it in inbox and clarify_task it out, or leave ' +
+    'context:agent off — then it is yours to do, and yours to judge finished.',
+  // One call carries the tags and the status together, so either of them can be
+  // the thing that changes.
+  editing:
+    'clarify_task moves a task to next and writes what would finish it in the same call; this ' +
+    'one can leave the status where it is instead, or send context:agent away with the change.',
+  // One tag across whatever carries it. The objects are not this caller's
+  // subject, so the way out is to leave this one out of the rewrite.
+  renaming: 'clarify_task it first, or name what to rewrite with objectIds and leave this one out.',
+  // Neither the tags nor the body are arguments to a transition, so the way out
+  // is a call before this one.
+  transitioning:
+    'clarify_task says what would finish it without disturbing anything else, and takes one call.',
+}
+
+/**
  * Which kinds a `find_context` call is asking about.
  *
  * Both omitted is the case worth designing for: an agent that says nothing
