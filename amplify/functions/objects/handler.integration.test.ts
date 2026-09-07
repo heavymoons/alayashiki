@@ -239,14 +239,22 @@ describe.skipIf(!available)('a file whose bytes are still coming', () => {
     })
 
     // The tag rows are written with the node, so `byTag` is the one index a
-    // pending file is still in. `find_context` answers about notes and tasks,
-    // so what stops this one is its kind — and when #23 puts files into the
-    // answer, the pending rule becomes the thing that stops it, and this is
-    // where that has to be checked again.
-    const found = (await call('findContext', { anchors: ['repo:pending-probe'] })) as {
-      items?: { objectId: string; kind: string }[]
-    }
-    expect((found.items ?? []).map((item) => item.objectId)).toEqual([note.objectId])
+    // pending file is still in — and `find_context` now answers about files,
+    // so the kind is no longer what keeps this one out of the answer. Asked for
+    // by kind, `pendingUntil` is the only thing left that can exclude it.
+    const files = (await call('findContext', {
+      anchors: ['repo:pending-probe'],
+      kinds: ['file'],
+    })) as { items?: { objectId: string; kind: string }[] }
+    expect(files.items ?? []).toEqual([])
+
+    // The same anchor, answering. Without this the page above could be an
+    // anchor nothing was ever written against.
+    const both = (await call('findContext', {
+      anchors: ['repo:pending-probe'],
+      kinds: ['note', 'file'],
+    })) as { items?: { objectId: string; kind: string }[] }
+    expect((both.items ?? []).map((item) => item.objectId)).toEqual([note.objectId])
   })
 })
 

@@ -120,7 +120,7 @@ export const MAX_INSTRUCTIONS_BYTES = 16_384
  *
  * `identity` and `rules` are never cut: which workspace this is, and what is
  * unsafe to store in it. They fit because the description above is bounded and
- * the rules are fixed text — 2,560 + 5,120 + 4,352 is 12,032, comfortably
+ * the rules are fixed text — 2,560 + 5,120 + 4,480 is 12,160, comfortably
  * inside the ceiling, so `context` gets what is left and gives it back first.
  *
  * The rules' floor moves when a rule is added to them, and only then: it is
@@ -133,7 +133,7 @@ export const MAX_INSTRUCTIONS_BYTES = 16_384
  * half — and it is the only way back to the rows that were not printed.
  */
 export const MAX_IDENTITY_BYTES = 2560
-export const MAX_RULES_BYTES = 4352
+export const MAX_RULES_BYTES = 4480
 export const MAX_OWED_BYTES = 5120
 export const MAX_OWED_LINE_BYTES = 200
 export const MAX_OWED_CONTINUATION_BYTES = 600
@@ -321,12 +321,40 @@ export const DURABLE_TYPES = ['research', 'plan', 'decision', 'review'] as const
  *
  * Notes are the findings; tasks are what is still owed on the same subject, and
  * an agent that reads one without the other is told what was decided and not
- * what is left. Files are deliberately absent: how a file should appear in an
- * answer is settled in #23, and a shape guessed at now would be the shape that
- * stuck.
+ * what is left. Files are what somebody uploaded under the same tag and wrote
+ * a description of, which is the only thing that says what a file is without
+ * fetching it.
+ *
+ * A file is answered only to a caller that names it — see
+ * `CONTEXT_DEFAULT_KINDS` — and it shares a page with the other two under
+ * `MIXED_ANSWER_FILE_LIMIT`.
  */
-export const CONTEXT_KINDS = ['note', 'task'] as const
+export const CONTEXT_KINDS = ['note', 'task', 'file'] as const
 export type ContextKind = (typeof CONTEXT_KINDS)[number]
+
+/**
+ * What a caller that names neither `kinds` nor `types` is answered about, once
+ * the mixed default is in force.
+ *
+ * Not `CONTEXT_KINDS`, which is everything answerable. The session hook's ten
+ * lines are for the findings, and a workspace with many files would spend them
+ * on files for every caller that named nothing — the same thing
+ * `NOTES_ONLY_BELOW_HOOK_VERSION` is holding back, arriving by another route.
+ * Files are asked for.
+ */
+export const CONTEXT_DEFAULT_KINDS: readonly ContextKind[] = ['note', 'task']
+
+/**
+ * How many files one page of a mixed answer may carry.
+ *
+ * Notes and tasks share the caller's `limit` and decide where the page ends;
+ * files ride along beside them and never extend it. Past this the rest of the
+ * files in that stretch are dropped and the cursor moves over them, because
+ * one stream read at one position cannot both hold them back and keep the
+ * findings' place — a caller that wants every file asks for
+ * `kinds: ["file"]`, where files take the whole limit and none are lost.
+ */
+export const MIXED_ANSWER_FILE_LIMIT = 5
 
 /**
  * The hook version below which a copy names no `kinds`, and must not be handed

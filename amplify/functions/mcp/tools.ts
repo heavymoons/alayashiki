@@ -8,6 +8,7 @@ import {
   FINDING_HOLDS,
   MAX_CONTEXT_ANCHORS,
   MAX_VIEWABLE_IMAGE_BYTES,
+  MIXED_ANSWER_FILE_LIMIT,
   TASK_STATUSES,
 } from '../../shared/constants'
 import { carryableBytes, inspectImage } from '../../shared/images'
@@ -178,7 +179,7 @@ const findContext = `query Context($anchors: [String]!, $types: [String], $kinds
     cursor: $cursor, actorId: $actorId) {
     items {
       objectId kind title snippet tags updatedAt status dueAt holders availability
-      lastEditedByActorId
+      mimeType sizeBytes retention bytesExpireAt lastEditedByActorId
     }
     cursor
   }
@@ -1030,9 +1031,15 @@ export const tools: Tool[] = [
       'or already be somebody\'s. ' +
       'A task row says what you may do with it in availability — claim_task only what says ' +
       'available; needsClarification is in the inbox and wants a person, notOffered was never ' +
-      'offered to agents, notNow is not actionable yet, heldByOther is somebody else\'s. Titles ' +
-      'and snippets only; use get_object for the ones that matter. If a cursor comes back there ' +
-      'is more behind it — pass it here again to read on.',
+      'offered to agents, notNow is not actionable yet, heldByOther is somebody else\'s. ' +
+      'Files are answered only when kinds names them, and a row for one carries what ' +
+      'describe_file wrote about it in snippet, its mimeType and sizeBytes, and status: ' +
+      'readable, expired (the record and the description remain, the bytes are gone) or empty. ' +
+      `Asked for beside notes or tasks, a page carries at most ${MIXED_ANSWER_FILE_LIMIT} of ` +
+      'them and drops the rest of that page\'s files rather than push a finding out; ' +
+      'kinds: ["file"] pages through every one of them. Titles ' +
+      'and snippets only; use get_object for the ones that matter, get_download_url for the ' +
+      'bytes. If a cursor comes back there is more behind it — pass it here again to read on.',
     inputSchema: {
       type: 'object',
       properties: {

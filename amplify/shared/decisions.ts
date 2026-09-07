@@ -7,10 +7,12 @@
  */
 
 import {
+  CONTEXT_DEFAULT_KINDS,
   CONTEXT_KINDS,
   DEFAULT_TASK_STATUS,
   DURABLE_TYPES,
   MAX_WORKSPACE_DESCRIPTION_BYTES,
+  MIXED_ANSWER_FILE_LIMIT,
   TASK_STATUSES,
   WORKSPACE_PURPOSES,
 } from './constants'
@@ -646,6 +648,10 @@ export const OFFER_EXITS: Record<'creating' | 'editing' | 'renaming' | 'transiti
  * no `type:` tag, so answering one with tasks would be answering a question it
  * did not ask. What is preserved is the *kind* — the order and the paging
  * deliberately changed.
+ *
+ * Neither default reaches files. `CONTEXT_DEFAULT_KINDS` says which kinds a
+ * caller that named nothing gets, and it is not every kind this can answer
+ * about: a file is answered to a caller that asked for one.
  */
 export const contextKinds = (
   kinds: readonly string[] | null | undefined,
@@ -660,16 +666,16 @@ export const contextKinds = (
     return CONTEXT_KINDS.filter((kind) => kinds.includes(kind))
   }
   if (types?.length) return ['note']
-  return mixedByDefault ? [...CONTEXT_KINDS] : ['note']
+  return mixedByDefault ? [...CONTEXT_DEFAULT_KINDS] : ['note']
 }
 
 /**
  * Whether a hydrated row belongs in a `find_context` answer.
  *
- * `types` applies to notes and to nothing else. A task carries no `type:` tag,
- * so the filter that selects findings excludes every task by construction —
- * which is why the two conditions are separate branches rather than one
- * conjunction with `kinds` bolted on.
+ * `types` applies to notes and to nothing else. Neither a task nor a file
+ * carries a `type:` tag, so the filter that selects findings excludes every one
+ * of them by construction — which is why they are separate branches rather than
+ * one conjunction with `kinds` bolted on.
  */
 export const matchesContext = (
   row: { kind: string; tags: readonly string[] },
@@ -677,7 +683,42 @@ export const matchesContext = (
   types: readonly string[],
 ): boolean =>
   (kinds.includes('task') && row.kind === 'task') ||
+  (kinds.includes('file') && row.kind === 'file') ||
   (kinds.includes('note') && row.kind === 'note' && types.some((type) => row.tags.includes(`type:${type}`)))
+
+/**
+ * How many of each a page of a `find_context` answer may carry, and which of
+ * them ends it.
+ *
+ * One stream is read at one position, so three things cannot hold at once:
+ * that files never push a finding out, that no file is lost, and that there is
+ * a single cursor. Holding a file back for the next page needs a position of
+ * its own, and the next call then re-reads the stretch the findings have
+ * already passed — on a tag dense with files that spends the page budget
+ * without the findings moving at all. So a file over the budget is dropped
+ * rather than carried, and the page ends where the notes and tasks say it does.
+ *
+ * A caller that asked for files alone is the one route with nothing to share
+ * with: files take the whole limit, and files decide the end of the page.
+ */
+export type ContextQuota = {
+  /** How many notes and tasks this page may carry. */
+  notesAndTasks: number
+  /** How many files, beyond which the rest of them on this page are dropped. */
+  files: number
+  /** Which pool, once full, ends the page. */
+  endsOn: 'notesAndTasks' | 'files'
+}
+
+export const contextQuota = (kinds: readonly ContextKind[], limit: number): ContextQuota => {
+  const records = kinds.includes('note') || kinds.includes('task')
+  if (!records) return { notesAndTasks: 0, files: limit, endsOn: 'files' }
+  return {
+    notesAndTasks: limit,
+    files: kinds.includes('file') ? Math.min(limit, MIXED_ANSWER_FILE_LIMIT) : 0,
+    endsOn: 'notesAndTasks',
+  }
+}
 
 /**
  * The tags a task carries after it changes hands.

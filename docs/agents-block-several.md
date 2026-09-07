@@ -20,6 +20,7 @@ Purpose says what a workspace is kept for, not who may read it: every active mem
 - Tag what a record is *about* with topic:, the only namespace that says so — every other one says where it is filed. A topic is worth tagging when "not about it" describes a real set: not about technology is nothing at all.
 - Take tags from the vocabulary orient reports rather than minting a second name for something already named.
 - Looked inside a file somebody will ask about again: say what it was, with describe_file. Nothing else writes that down, so until you do the next reader has to fetch the bytes to find out what they are.
+- Files are answered only when asked for: find_context with kinds: ["file"] and an anchor shows what was put there, and what it is.
 
 ### What belongs where, and why they differ
 

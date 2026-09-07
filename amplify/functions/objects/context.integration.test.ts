@@ -5,14 +5,20 @@ import {
   CONTEXT_DEFAULT_INCLUDES_TASKS,
   MAX_CONTEXT_ANCHORS,
   MAX_DRIVE_PAGES,
+  MIXED_ANSWER_FILE_LIMIT,
+  ROOT_OBJECT_ID,
   WORKSPACE_ID,
 } from '../../shared/constants'
-import type { TaskStatus } from '../../shared/constants'
+import type { Retention, TaskStatus } from '../../shared/constants'
 import {
+  actorPk,
+  actorSk,
   kindTitlePk,
   kindUpdatedPk,
   kindUpdatedSk,
   normalizeName,
+  parentNamePk,
+  parentNameSk,
   statusDuePk,
   statusDueSk,
   tagPk,
@@ -21,9 +27,12 @@ import {
   wsUpdatedPk,
   wsUpdatedSk,
 } from '../../shared/keys'
+import { artifactKey } from '../../shared/retention'
 import { startDdbProxy } from '../../testing/ddb'
 import type { DdbProxy } from '../../testing/ddb'
 import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
+import { startFakeS3 } from '../../testing/s3'
+import type { FakeS3 } from '../../testing/s3'
 import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
 
 /**
@@ -49,6 +58,8 @@ let findingCandidates: (args: {
   limit: number
 }) => Promise<{ objectId: string; title: string }[]>
 let proxy: DdbProxy
+let fakeS3: FakeS3
+const bucketName = 'alayashiki-context-test'
 
 const member = 'member-1'
 const other = 'member-2'
@@ -62,10 +73,15 @@ type ContextResult = {
     objectId: string
     kind: string
     title: string
+    snippet?: string
     status: string
     dueAt?: string
     holders?: string[]
     availability?: string
+    mimeType?: string
+    sizeBytes?: number
+    retention?: string
+    bytesExpireAt?: string
   }[]
   cursor?: string
 }
@@ -88,13 +104,17 @@ const find = (args: Record<string, unknown>) =>
  */
 type Seed = {
   objectId: string
-  kind: 'note' | 'task'
+  kind: 'note' | 'task' | 'file'
   title: string
   tags: string[]
   updatedAt: string
+  /** What a reader is shown without opening it. `describe_file` writes a file's. */
+  snippet?: string
   status?: TaskStatus
   dueAt?: string
   deleted?: boolean
+  /** Files only: the bytes the file names, if it names any. */
+  file?: FileSeed
   /** Per tag, the time the index still holds for it. Absent means it agrees. */
   projectedAt?: Record<string, string>
   /**
@@ -107,14 +127,43 @@ type Seed = {
   noFacet?: boolean
 }
 
+/**
+ * The bytes a seeded file names, as the writers really record them.
+ *
+ * Two rows say it and they do not say the same thing. `FileFacet` carries what
+ * the file is now — the artifact it names, its length, the type the uploader
+ * declared — and the revision carries a snapshot of the same bytes plus the one
+ * thing the facet never has: when they stop being readable. A fixture that
+ * wrote only the first would be a file no read path can date, and the tests
+ * about expiry would be passing against a shape production never writes.
+ */
+type FileSeed = {
+  /** Absent on a file nobody has uploaded to: the facet names no artifact. */
+  artifactId?: string
+  size?: number
+  mimeType?: string
+  retention?: Retention
+  /** Only ephemeral bytes have one, and only the revision records it. */
+  expiresAt?: string
+  /**
+   * A current revision with no snapshot on it.
+   *
+   * What `renameNode` and `moveNode` wrote before they carried one, and the
+   * reason every read path falls back to the facet.
+   */
+  noSnapshot?: boolean
+}
+
+const fileRevisionId = (objectId: string) => `${objectId}-initial`
+
 const objectItem = (seed: Seed) => ({
   workspaceId: WORKSPACE_ID,
   objectId: seed.objectId,
   kind: seed.kind,
   title: seed.title,
   normalizedTitle: normalizeName(seed.title),
-  currentRevisionId: `${seed.objectId}-initial`,
-  snippet: seed.title,
+  currentRevisionId: fileRevisionId(seed.objectId),
+  snippet: seed.snippet ?? seed.title,
   createdByActorId: member,
   lastEditedByActorId: member,
   tags: seed.tags,
@@ -160,6 +209,64 @@ const facetItem = (seed: Seed) => ({
   __typename: 'TaskFacet',
 })
 
+/** The tree row, as `createNode` writes it and `put_file` then fills in. */
+const fileFacetItem = (seed: Seed) => {
+  const normalizedName = normalizeName(seed.title)
+  return {
+    workspaceId: WORKSPACE_ID,
+    objectId: seed.objectId,
+    parentObjectId: ROOT_OBJECT_ID,
+    normalizedName,
+    // Written by the upload, so a file that never had bytes carries none of the
+    // three — which is what tells "nothing was ever uploaded" from "the bytes
+    // ran out".
+    ...(seed.file?.artifactId
+      ? {
+          currentArtifactId: seed.file.artifactId,
+          size: seed.file.size,
+          declaredMimeType: seed.file.mimeType ?? null,
+        }
+      : {}),
+    parentNamePk: parentNamePk(WORKSPACE_ID, ROOT_OBJECT_ID),
+    parentNameSk: parentNameSk(normalizedName, seed.objectId),
+    __typename: 'FileFacet',
+  }
+}
+
+/** The revision `describe_file` leaves current: the description, and the snapshot carried onto it. */
+const fileRevisionItem = (seed: Seed) => {
+  const revisionId = fileRevisionId(seed.objectId)
+  const content = seed.snippet ?? ''
+  const file = seed.file ?? {}
+  const retention: Retention = file.retention ?? (file.expiresAt ? 'ephemeral' : 'permanent')
+  return {
+    workspaceObjectId: workspaceObjectId(WORKSPACE_ID, seed.objectId),
+    revisionId,
+    workspaceId: WORKSPACE_ID,
+    objectId: seed.objectId,
+    parentRevisionId: `${seed.objectId}-created`,
+    content,
+    contentBytes: Buffer.byteLength(content, 'utf8'),
+    createdByActorId: member,
+    createdByAgent: 'web',
+    createdAt: seed.updatedAt,
+    actorPk: actorPk(WORKSPACE_ID, member),
+    actorSk: actorSk(seed.updatedAt, revisionId),
+    ...(file.artifactId && !file.noSnapshot
+      ? {
+          artifactId: file.artifactId,
+          artifactVersionId: `${file.artifactId}-v1`,
+          artifactChecksumSha256: 'zjJeVv0Uzp1JYPRkZJlSQ2eUJnRhIVLLpEzKrIkYFrE=',
+          artifactSize: file.size,
+          artifactDeclaredMimeType: file.mimeType,
+          artifactS3Key: artifactKey(retention, file.artifactId),
+          ...(file.expiresAt ? { artifactExpiresAt: file.expiresAt } : {}),
+        }
+      : {}),
+    __typename: 'ObjectRevision',
+  }
+}
+
 const writeAll = async (table: string, items: Record<string, unknown>[]) => {
   for (let i = 0; i < items.length; i += 25) {
     await db.send(
@@ -175,6 +282,11 @@ const seed = async (seeds: readonly Seed[]) => {
   await writeAll(tableName('ObjectTag', suffix), seeds.flatMap(tagItems))
   const tasks = seeds.filter((s) => s.kind === 'task' && !s.noFacet)
   if (tasks.length > 0) await writeAll(tableName('TaskFacet', suffix), tasks.map(facetItem))
+  const files = seeds.filter((s) => s.kind === 'file')
+  if (files.length > 0) {
+    await writeAll(tableName('FileFacet', suffix), files.map(fileFacetItem))
+    await writeAll(tableName('ObjectRevision', suffix), files.map(fileRevisionItem))
+  }
 }
 
 /**
@@ -346,15 +458,132 @@ const wide: Seed[] = WIDE.flatMap((anchor, a) =>
   })),
 )
 
+// --- Fixture: files, in each state their bytes can be in --------------------
+
+/**
+ * One anchor, and every answer a file can give about its bytes.
+ *
+ * The bytes are what expire; the file is not. A record that stops being
+ * answered when its bytes are collected would take the description with it,
+ * which is the one thing about a file that a reader can use without fetching
+ * it.
+ */
+const FILES = 'repo:files'
+const files: Seed[] = [
+  {
+    objectId: 'file-permanent',
+    kind: 'file',
+    title: 'diagram.png',
+    snippet: 'a diagram of the four writers that reach the bucket',
+    updatedAt: at(500),
+    tags: [FILES, ...machine],
+    file: { artifactId: 'art-permanent', size: 2048, mimeType: 'image/png' },
+  },
+  {
+    objectId: 'file-expired',
+    kind: 'file',
+    title: 'rows.json',
+    snippet: 'the twelve rows that failed, with their keys',
+    updatedAt: at(499),
+    tags: [FILES, ...machine],
+    // A deadline in the past: put here ephemeral, and read here after it ran
+    // out.
+    file: {
+      artifactId: 'art-expired',
+      size: 512,
+      mimeType: 'application/json',
+      expiresAt: at(1),
+    },
+  },
+  {
+    objectId: 'file-empty',
+    kind: 'file',
+    title: 'reserved.bin',
+    updatedAt: at(498),
+    tags: [FILES, ...machine],
+    // The facet names no artifact, which is a file nobody ever uploaded to.
+    file: {},
+  },
+  {
+    objectId: 'file-deleted',
+    kind: 'file',
+    title: 'gone.bin',
+    snippet: 'what used to be here',
+    updatedAt: at(497),
+    deleted: true,
+    tags: [FILES, ...machine],
+    file: { artifactId: 'art-deleted', size: 64, mimeType: 'application/octet-stream' },
+  },
+  {
+    objectId: 'file-legacy',
+    kind: 'file',
+    title: 'renamed.txt',
+    snippet: 'a transcript somebody renamed before renames carried a snapshot',
+    updatedAt: at(496),
+    tags: [FILES, ...machine],
+    file: { artifactId: 'art-legacy', size: 4096, mimeType: 'text/plain', noSnapshot: true },
+  },
+  // A finding under the same anchor, so a files-only answer can be told from an
+  // anchor nothing was written against.
+  {
+    objectId: 'file-note',
+    kind: 'note',
+    title: 'what is known about these files',
+    updatedAt: at(495),
+    tags: [FILES, 'type:research', 'status:current', ...machine],
+  },
+]
+
+// --- Fixture: the same findings, with fifty files in the way and without -----
+
+/**
+ * Sixty findings under two anchors; fifty files under only one of them.
+ *
+ * The pair is the whole test. What a tag knows has to be the same whether one
+ * file was dropped under it or a thousand, and the only way to say that without
+ * writing a number down is to ask the same question twice and compare the two
+ * answers.
+ */
+const CROWDED = 'repo:crowded'
+const CALM = 'repo:uncrowded'
+const crowded: Seed[] = [
+  ...Array.from({ length: 60 }, (_, i) => ({
+    objectId: `crowd-note-${String(i).padStart(2, '0')}`,
+    kind: 'note' as const,
+    title: `crowd-note-${String(i).padStart(2, '0')}`,
+    updatedAt: at(600 + i * 2),
+    tags: [CROWDED, CALM, 'type:research', 'status:current', ...machine],
+  })),
+  // Interleaved with them, so the files are really in the way rather than
+  // sitting below everything the page would have reached anyway.
+  ...Array.from({ length: 50 }, (_, i) => ({
+    objectId: `crowd-file-${String(i).padStart(2, '0')}`,
+    kind: 'file' as const,
+    title: `crowd-file-${String(i).padStart(2, '0')}.png`,
+    snippet: `a screenshot, number ${i}`,
+    updatedAt: at(601 + i * 2),
+    tags: [CROWDED, ...machine],
+    file: {
+      artifactId: `art-crowd-${String(i).padStart(2, '0')}`,
+      size: 1024 + i,
+      mimeType: 'image/png',
+    },
+  })),
+]
+
 beforeAll(async () => {
   if (!available) return
   await createTables(client, suffix)
   proxy = await startDdbProxy(LOCAL_ENDPOINT)
-  useLocalEnvironment(env)
+  fakeS3 = await startFakeS3(bucketName)
+  useLocalEnvironment({ ...env, ARTIFACT_BUCKET: bucketName })
   // The handler builds its client at import, so the proxy has to be the
   // endpoint before that. `db` above talks to the real one, so the fixtures are
   // never counted as the handler's reads.
   process.env.AWS_ENDPOINT_URL_DYNAMODB = proxy.endpoint
+  // Read by the SDK at construction, for the same reason. A real `put_file` is
+  // what the seeded file rows are checked against.
+  process.env.AWS_ENDPOINT_URL_S3 = fakeS3.endpoint
   ;({ handler, findingCandidates } = (await import('./handler')) as never)
 
   await db.send(
@@ -389,6 +618,42 @@ beforeAll(async () => {
     }),
   )
 
+  // The tree's root, which `put_file` needs before it can make a directory to
+  // drop anything into. The seeded files below sit under it directly.
+  await db.send(
+    new BatchWriteCommand({
+      RequestItems: {
+        [tableName('Object', suffix)]: [
+          {
+            PutRequest: {
+              Item: {
+                workspaceId: WORKSPACE_ID,
+                objectId: ROOT_OBJECT_ID,
+                kind: 'directory',
+                title: 'root',
+                currentRevisionId: 'root-initial',
+                createdAt: at(0),
+                updatedAt: at(0),
+              },
+            },
+          },
+        ],
+        [tableName('FileFacet', suffix)]: [
+          {
+            PutRequest: {
+              Item: {
+                workspaceId: WORKSPACE_ID,
+                objectId: ROOT_OBJECT_ID,
+                normalizedName: 'root',
+                childCount: 0,
+              },
+            },
+          },
+        ],
+      },
+    }),
+  )
+
   await seed([
     ...overlap,
     ...fifty,
@@ -399,12 +664,15 @@ beforeAll(async () => {
     ...skew,
     ...lag,
     ...facetless,
+    ...files,
+    ...crowded,
   ])
 }, 180_000)
 
 afterAll(async () => {
   if (!available) return
   await proxy.close()
+  await fakeS3.close()
   await dropTables(client, suffix)
 })
 
@@ -436,6 +704,100 @@ describe.skipIf(!available)('the fixtures are the shape the handlers write', () 
     )
 
     expect(Object.keys(seeded ?? {}).sort()).toEqual(Object.keys(real ?? {}).sort())
+  })
+
+  it('seeds a file the way put_file and describe_file leave one', async () => {
+    // The hazard this file already names, in the one place it bites hardest. A
+    // bare object row with `kind: 'file'` would answer every test below and
+    // prove nothing: what the read path actually goes to is the facet and the
+    // snapshot on the revision, and neither exists on a file a fixture merely
+    // called a file.
+    const put = (await handler({
+      typeName: 'Mutation',
+      fieldName: 'putFile',
+      arguments: {
+        name: 'probe.bin',
+        contentBase64: Buffer.from('a real upload').toString('base64'),
+        declaredMimeType: 'application/octet-stream',
+        tags: ['repo:file-shape'],
+      },
+      identity,
+    })) as { objectId: string; revisionId: string }
+
+    const facetOf = async (objectId: string) => {
+      const { Item } = await db.send(
+        new GetCommand({
+          TableName: tableName('FileFacet', suffix),
+          Key: { workspaceId: WORKSPACE_ID, objectId },
+          ConsistentRead: true,
+        }),
+      )
+      return Item
+    }
+
+    // Described, because that is the state these fixtures are in: a file
+    // somebody looked inside and wrote back what it was.
+    await handler({
+      typeName: 'Mutation',
+      fieldName: 'describeFile',
+      arguments: {
+        objectId: put.objectId,
+        artifactId: String((await facetOf(put.objectId))?.currentArtifactId),
+        expectedRevisionId: put.revisionId,
+        content: 'what the probe turned out to be',
+      },
+      identity,
+    })
+
+    const { Item: realObject } = await db.send(
+      new GetCommand({
+        TableName: tableName('Object', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: put.objectId },
+        ConsistentRead: true,
+      }),
+    )
+    const { Item: realRevision } = await db.send(
+      new GetCommand({
+        TableName: tableName('ObjectRevision', suffix),
+        Key: {
+          workspaceObjectId: workspaceObjectId(WORKSPACE_ID, put.objectId),
+          revisionId: String(realObject?.currentRevisionId),
+        },
+        ConsistentRead: true,
+      }),
+    )
+
+    const { Item: seededObject } = await db.send(
+      new GetCommand({
+        TableName: tableName('Object', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: 'file-expired' },
+        ConsistentRead: true,
+      }),
+    )
+    const { Item: seededRevision } = await db.send(
+      new GetCommand({
+        TableName: tableName('ObjectRevision', suffix),
+        Key: {
+          workspaceObjectId: workspaceObjectId(WORKSPACE_ID, 'file-expired'),
+          revisionId: fileRevisionId('file-expired'),
+        },
+        ConsistentRead: true,
+      }),
+    )
+
+    expect(Object.keys(seededObject ?? {}).sort()).toEqual(Object.keys(realObject ?? {}).sort())
+    // `put_file` keeps bytes ephemerally unless told otherwise, so the seeded
+    // file compared against it is the ephemeral one — the deadline is an
+    // attribute, and a permanent revision simply does not carry it.
+    expect(Object.keys(seededRevision ?? {}).sort()).toEqual(
+      Object.keys(realRevision ?? {}).sort(),
+    )
+    expect(Object.keys((await facetOf('file-expired')) ?? {}).sort()).toEqual(
+      Object.keys((await facetOf(put.objectId)) ?? {}).sort(),
+    )
+    // And the snapshot really is a snapshot: the fields the read path reads.
+    expect(realRevision?.artifactS3Key).toBeTruthy()
+    expect(realRevision?.artifactExpiresAt).toBeTruthy()
   })
 
   it('seeds a tag row the driving index can be read from', async () => {
@@ -599,6 +961,135 @@ describe.skipIf(!available)('find_context answers about tasks', () => {
     expect(byTitle(withTypes)).toEqual(byTitle(without))
     expect(withTypes.items).not.toHaveLength(0)
     expect(withTypes.items.every((item) => item.kind === 'task')).toBe(true)
+  })
+})
+
+describe.skipIf(!available)('find_context answers about files', () => {
+  const byTitle = (result: ContextResult) => result.items.map((item) => item.title)
+
+  it('shows what a file was described as, under the anchor it carries', async () => {
+    const found = await find({ anchors: [FILES], kinds: ['note', 'file'], limit: 50 })
+    const described = found.items.find((item) => item.title === 'diagram.png')
+
+    // The description, not the bytes. It is the whole of what a reader can use
+    // without fetching the file, and nothing else writes it down.
+    expect(described?.kind).toBe('file')
+    expect(described?.snippet).toBe('a diagram of the four writers that reach the bucket')
+    expect(described?.mimeType).toBe('image/png')
+    expect(described?.sizeBytes).toBe(2048)
+  })
+
+  it('says nothing about files to a caller that did not name them', async () => {
+    const notes = await find({ anchors: [FILES], kinds: ['note'], limit: 50 })
+
+    // The same anchor answers, so an absence here is the kind and not an
+    // anchor nothing was written against.
+    expect(byTitle(notes)).toEqual(['what is known about these files'])
+  })
+
+  it('calls bytes that are still there readable, and dates the ones that will go', async () => {
+    const found = await find({ anchors: [FILES], kinds: ['file'], limit: 50 })
+    const permanent = found.items.find((item) => item.title === 'diagram.png')
+
+    expect(permanent?.status).toBe('readable')
+    expect(permanent?.retention).toBe('permanent')
+    // No sentinel date: permanent bytes have no moment, and one far in the
+    // future is a deadline every reader has to know to disbelieve.
+    expect(permanent?.bytesExpireAt).toBeUndefined()
+  })
+
+  it('keeps the record and the description after the bytes have run out', async () => {
+    const found = await find({ anchors: [FILES], kinds: ['file'], limit: 50 })
+    const expired = found.items.find((item) => item.title === 'rows.json')
+
+    // What expires is the bytes. Dropping the row would take the description
+    // with it, which is the part that was still worth having.
+    expect(expired?.status).toBe('expired')
+    expect(expired?.retention).toBe('ephemeral')
+    expect(expired?.bytesExpireAt).toBe(at(1))
+    expect(expired?.snippet).toBe('the twelve rows that failed, with their keys')
+    expect(expired?.sizeBytes).toBe(512)
+  })
+
+  it('calls a file nobody uploaded to empty rather than expired', async () => {
+    const found = await find({ anchors: [FILES], kinds: ['file'], limit: 50 })
+    const empty = found.items.find((item) => item.title === 'reserved.bin')
+
+    // Two different facts, and a reader acts differently on each: one is worth
+    // asking somebody about, the other is worth nothing at all.
+    expect(empty?.status).toBe('empty')
+    expect(empty?.sizeBytes).toBeUndefined()
+  })
+
+  it('takes the metadata off the facet when the revision carries no snapshot', async () => {
+    const found = await find({ anchors: [FILES], kinds: ['file'], limit: 50 })
+    const legacy = found.items.find((item) => item.title === 'renamed.txt')
+
+    // A file renamed before renames carried a snapshot. The facet still names
+    // the artifact, and those bytes predate retention, so they are permanent —
+    // which is not a guess: nothing collects them.
+    expect(legacy?.status).toBe('readable')
+    expect(legacy?.retention).toBe('permanent')
+    expect(legacy?.mimeType).toBe('text/plain')
+    expect(legacy?.sizeBytes).toBe(4096)
+    expect(legacy?.bytesExpireAt).toBeUndefined()
+  })
+
+  it('leaves a deleted file out', async () => {
+    const found = await find({ anchors: [FILES], kinds: ['file'], limit: 50 })
+
+    expect(byTitle(found)).not.toContain('gone.bin')
+  })
+
+  it('answers the same findings whether or not fifty files are in the way', async () => {
+    const calm = await find({ anchors: [CALM], kinds: ['note', 'file'], limit: 20 })
+    const crowded = await find({ anchors: [CROWDED], kinds: ['note', 'file'], limit: 20 })
+
+    // The same sixty notes, asked for twice: once where fifty files are
+    // interleaved with them and once where there are none. Compared against
+    // the other answer rather than against a number, because a number written
+    // here is a number that can be edited to match whatever the code does.
+    expect(calm.items.every((item) => item.kind === 'note')).toBe(true)
+    expect(crowded.items.filter((item) => item.kind === 'note').map((item) => item.objectId)).toEqual(
+      calm.items.map((item) => item.objectId),
+    )
+    // And the files really were there to push them out.
+    expect(crowded.items.some((item) => item.kind === 'file')).toBe(true)
+  })
+
+  it('drops the files past the ride-along budget rather than the findings', async () => {
+    const crowded = await find({ anchors: [CROWDED], kinds: ['note', 'file'], limit: 20 })
+
+    expect(crowded.items.filter((item) => item.kind === 'file')).toHaveLength(
+      MIXED_ANSWER_FILE_LIMIT,
+    )
+  })
+
+  it('reaches every file through the cursor when files are what was asked for', async () => {
+    const seen: string[] = []
+    let cursor: string | undefined
+    for (let page = 0; page < 20; page += 1) {
+      const answer: ContextResult = await find({
+        anchors: [CROWDED],
+        kinds: ['file'],
+        limit: 7,
+        cursor,
+      })
+      seen.push(...answer.items.map((item) => item.objectId))
+      cursor = answer.cursor
+      if (!cursor) break
+    }
+
+    // The route that loses nothing, and the reason the mixed answer may drop:
+    // asked for on their own, files take the limit and the cursor walks all
+    // fifty without a gap or a repeat.
+    expect(new Set(seen).size).toBe(seen.length)
+    expect(seen.sort()).toEqual(
+      crowded
+        .filter((item) => item.kind === 'file')
+        .map((item) => item.objectId)
+        .sort(),
+    )
   })
 })
 
