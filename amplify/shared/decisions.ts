@@ -16,6 +16,7 @@ import {
 } from './constants'
 import type { ContextKind } from './constants'
 import { utf8ByteLength } from './content'
+import { finishedByTag } from './keys'
 import {
   TOPIC_NAMESPACE,
   isOverBroad,
@@ -593,6 +594,52 @@ export const addressedTo = (
 }
 
 /**
+ * The tags a task carries once it is finished: released, and signed.
+ *
+ * Two facts that one namespace was being asked to state at once. `user:` is
+ * what a member is shown as owing, so a finished task has to leave it or sit in
+ * that list forever; but dropping it was also dropping the only record that
+ * this member is the one who did the work. `finishedBy:` is that record, and it
+ * is a separate namespace precisely so that it answers "what have I finished"
+ * without answering "what do I owe" — the owed list and the offer to agents
+ * both drive on `user:` and neither can see this.
+ *
+ * Written wherever a task reaches `done`, which is two paths: `complete_task`,
+ * and the generic update the task screen saves through. One of them releasing
+ * and the other not is how the holders piled up on finished tasks in the first
+ * place, so both call this rather than each doing half of it.
+ */
+export const finishedTags = (tags: readonly string[], memberId: string): string[] => {
+  const released = addressedTo(tags, undefined, true)
+  const signature = finishedByTag(memberId)
+  return released.includes(signature) ? released : [...released, signature]
+}
+
+/**
+ * Whether an edit may move a task from the status it has to the one it names.
+ *
+ * `complete_task`, `block_task` and `clarify_task` each refuse to move a task
+ * out of `done`, for a reason that is about the task rather than about the
+ * tool: a finished task has already recorded what came of it, and reopening it
+ * from an edit leaves that record standing against work that is under way
+ * again. The generic update reaches the same facet by another door, so until
+ * this existed the rule held only for callers who happened to use a task tool.
+ *
+ * Finishing through the generic update is allowed, and so is editing a finished
+ * task's title or body: what is refused is the transition out.
+ */
+export const taskStatusEditable = (
+  from: string | undefined,
+  to: string,
+): { ok: true } | { ok: false; reason: string } =>
+  from === 'done' && to !== 'done'
+    ? {
+        ok: false,
+        reason: `this task is already ${from}, and what came of it is already recorded`,
+      }
+    : { ok: true }
+
+/**
  * The lines a `capture` request actually becomes.
  *
  * Capture has to be cheap or it does not happen, so this forgives what a person
@@ -1152,7 +1199,7 @@ export const vocabularySignals = (input: {
   // `retag` refuses to touch it — reporting it would be advice nobody can act
   // on. `userId:` in particular is on everything by construction, so it would
   // otherwise be the loudest signal here and the least useful.
-  const MACHINE = /^(userId|objectId|origin|at|holds|status|user|agent):/
+  const MACHINE = /^(userId|objectId|origin|at|holds|status|user|agent|finishedBy):/
   for (const entry of input.tags) {
     if (MACHINE.test(entry.tag)) continue
     if (isOverBroad(entry.count, input.totalObjects)) {

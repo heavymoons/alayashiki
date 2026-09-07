@@ -11,6 +11,7 @@ import {
   captureLines,
   captureProjectTag,
   findingsToSupersede,
+  finishedTags,
   localeFromAcceptLanguage,
   mergedTaskFacet,
   normalizeProjectScope,
@@ -21,11 +22,13 @@ import {
   uploadMatchesDeclaration,
   validateFinding,
   validateLocale,
+  taskStatusEditable,
   validateWorkspaceDescription,
   vocabularySignals,
   workLogTag,
 } from './decisions'
 import { FINDING_HOLDS, WORKSPACE_PURPOSES } from './constants'
+import { finishedByTag } from './keys'
 
 const cognito = { sub: 'member-1' }
 const iam = { userArn: 'arn:aws:sts::1:assumed-role/mcp' }
@@ -383,6 +386,67 @@ describe('addressedTo', () => {
 
   it('does not duplicate an address the task already carries', () => {
     expect(addressedTo(['user:bob'], 'bob', true)).toEqual(['user:bob'])
+  })
+})
+
+/**
+ * The two things finishing says, which one namespace was saying badly.
+ *
+ * Releasing alone lost the record of who did the work; keeping the address left
+ * the task in that member's owed list for good. Both are said here, in the one
+ * place both paths to `done` go through.
+ */
+describe('finishedTags', () => {
+  it('releases whoever held it and records who finished it', () => {
+    expect(finishedTags(['project:x', 'user:alice'], 'alice')).toEqual([
+      'project:x',
+      finishedByTag('alice'),
+    ])
+  })
+
+  it('signs the member who finished it, not the one who was holding it', () => {
+    // Finishing somebody else's task is releasing theirs, not inheriting it.
+    expect(finishedTags(['user:alice'], 'bob')).toEqual([finishedByTag('bob')])
+  })
+
+  it('does not write a second signature when it is applied twice', () => {
+    const once = finishedTags(['project:x', 'user:alice'], 'alice')
+    expect(finishedTags(once, 'alice')).toEqual(once)
+  })
+
+  it('leaves what the task is about alone', () => {
+    expect(finishedTags(['repo:github.com/o/n', 'context:agent'], 'alice')).toEqual([
+      'repo:github.com/o/n',
+      'context:agent',
+      finishedByTag('alice'),
+    ])
+  })
+
+  it('signs with a namespace neither the owed list nor the offer can see', () => {
+    // `user:` drives what a member owes, and `unheld` — the offer to agents —
+    // is the absence of one. A signature that started with it would put every
+    // finished task back into both.
+    const signed = finishedTags([], 'alice')
+    expect(signed.some((tag) => tag.startsWith('user:'))).toBe(false)
+    expect(signed).toEqual([finishedByTag('alice')])
+  })
+})
+
+describe('taskStatusEditable', () => {
+  it('refuses to move a task out of done', () => {
+    const moved = taskStatusEditable('done', 'next')
+    expect(moved.ok).toBe(false)
+    expect(moved.ok === false && moved.reason).toMatch(/already done/)
+  })
+
+  it('lets a finished task be edited while it stays finished', () => {
+    // A title or a body corrected after the fact is not reopening the work.
+    expect(taskStatusEditable('done', 'done').ok).toBe(true)
+  })
+
+  it('lets a task be finished through this door, which is the one the screen uses', () => {
+    expect(taskStatusEditable('next', 'done').ok).toBe(true)
+    expect(taskStatusEditable(undefined, 'done').ok).toBe(true)
   })
 })
 

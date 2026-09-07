@@ -1983,6 +1983,14 @@ const schema = a
          * told its own member id, so the address stays a fact the server holds.
          */
         mine: a.boolean(),
+        /**
+         * Finished by the caller. The other half of `mine`, and built by the
+         * server for the same reason: `finishedBy:` names a member id the
+         * caller is never told, so without this the tag answers to people and
+         * not to agents. Refused alongside `mine` — finishing releases the
+         * address, so nothing is ever both.
+         */
+        finished: a.boolean(),
         status: a.string(),
         /**
          * Only tasks nobody holds — what `orient` offers to agents, and the

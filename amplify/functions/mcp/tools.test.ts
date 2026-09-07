@@ -1,7 +1,18 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { CONTEXT_DEFAULT_INCLUDES_TASKS } from '../../shared/constants'
-import { TASK_ROW_QUERIES, toolByName } from './tools'
+
+/**
+ * Mocked so that a routing question can be asked without a live endpoint.
+ *
+ * Which drive a call lands on is decided in the tool's handler, and the only
+ * evidence of the decision is the query it hands to AppSync — so the assertion
+ * has to be made there rather than on an answer.
+ */
+const { callAppSync } = vi.hoisted(() => ({ callAppSync: vi.fn() }))
+vi.mock('./appsync', () => ({ callAppSync }))
+
+const { TASK_ROW_QUERIES, toolByName } = await import('./tools')
 
 /**
  * What a tool's description promises, against what the code does.
@@ -76,6 +87,41 @@ describe('list_tasks refuses what a drive cannot answer', () => {
   it('offers unheld in its schema, so the continuation orient names can be made', () => {
     const schema = listTasks?.inputSchema as { properties?: Record<string, unknown> }
     expect(schema.properties?.unheld).toBeDefined()
+  })
+
+  /**
+   * `finished` belongs to the tag drive even when the caller named no tag.
+   *
+   * It is a tag the server builds — `finishedBy:` carries a member id the
+   * caller is never told — so a call that gave only `finished` used to fall
+   * through to the status drive and be refused for naming no status. The
+   * refusal was about the wrong thing, and the tag was unreachable by the
+   * agents it exists for.
+   */
+  it('takes finished as a drive of its own, not as a call that named nothing', async () => {
+    callAppSync.mockClear()
+    callAppSync.mockResolvedValue({ listTasksByTag: { items: [], cursor: null } })
+
+    await listTasks!.handler({ finished: true }, ctx, 0)
+
+    expect(callAppSync).toHaveBeenCalledTimes(1)
+    const [query, variables] = callAppSync.mock.calls[0] as [string, Record<string, unknown>]
+    expect(query).toContain('listTasksByTag')
+    // Carried through rather than dropped on the way: the resolver is what
+    // turns it into a tag, and it cannot do that from an argument it never got.
+    expect(variables).toMatchObject({ finished: true, actorId: ctx.actorId })
+  })
+
+  it('says finished is one of the drives when a call names none of them', async () => {
+    await expect(listTasks!.handler({}, ctx, 0)).rejects.toThrow(/finished: true/)
+  })
+
+  it('offers finished in its schema, and says what mine cannot answer', () => {
+    const schema = listTasks?.inputSchema as {
+      properties?: { finished?: { description?: string } }
+    }
+    expect(schema.properties?.finished).toBeDefined()
+    expect(schema.properties?.finished?.description).toContain('Cannot be combined with mine')
   })
 })
 

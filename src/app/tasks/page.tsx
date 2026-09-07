@@ -28,6 +28,16 @@ type Editing = {
   body: string
   hasCriteria: boolean
   hadDueAt: boolean
+  /**
+   * The state the task was in when it was opened, which is not the state the
+   * select is showing.
+   *
+   * The two part company the moment somebody picks a different one, and it is
+   * the stored state that decides whether this task may move at all — reading
+   * the select instead would freeze the form as soon as anyone chose `done`,
+   * with no way back.
+   */
+  status: string
 }
 
 /**
@@ -133,6 +143,7 @@ export default function Tasks() {
       body: data.content,
       hasCriteria: found.ok && found.criteria !== null,
       hadDueAt: Boolean(data.dueAt),
+      status: String(data.status ?? task.status),
     })
     setEditTitle(data.title)
     setEditContent(data.content)
@@ -259,6 +270,7 @@ export default function Tasks() {
             State
             <select
               value={editStatus}
+              disabled={editing.status === 'done'}
               onChange={(e) => setEditStatus(e.target.value as (typeof STATUSES)[number])}
             >
               {STATUSES.map((which) => (
@@ -268,7 +280,18 @@ export default function Tasks() {
               ))}
             </select>
           </label>
-          <p className="hint">{EXPLANATION[editStatus]}</p>
+          {/*
+            The resolver refuses to move a task out of `done` — see
+            `taskStatusEditable` — and this says so before somebody finds out by
+            being refused. Auxiliary, as with the criteria markers: the rule
+            that holds is the server's, because every other client reaches this
+            mutation without passing through the screen.
+          */}
+          <p className="hint">
+            {editing.status === 'done'
+              ? 'A finished task cannot be moved: what came of it is already recorded.'
+              : EXPLANATION[editStatus]}
+          </p>
           {error ? <p className="error">{error}</p> : null}
           <div className="row">
             <button type="submit" disabled={busy}>

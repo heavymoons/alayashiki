@@ -226,7 +226,7 @@ export const suggestTags = (candidates: Candidates): Suggestion => {
  * Machine-maintained namespaces are left alone: they are written by the
  * transaction, not by a caller, and re-normalising them would corrupt ids.
  */
-const MACHINE = /^(userId|user|objectId|agent):/
+const MACHINE = /^(userId|user|objectId|agent|finishedBy):/
 
 export const normalizeTags = (tags: readonly string[]): string[] =>
   Array.from(
@@ -253,7 +253,7 @@ export const normalizeTags = (tags: readonly string[]): string[] =>
  * triage that `claim_task` exists to require. The rest are written by the
  * transaction rather than by a caller.
  */
-const DECIDING = /^(context|user|userId|objectId|agent):/
+const DECIDING = /^(context|user|userId|objectId|agent|finishedBy):/
 
 /**
  * The tags a capture files its lines under.

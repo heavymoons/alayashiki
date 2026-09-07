@@ -53,6 +53,7 @@ import {
   actorPk,
   actorSk,
   addressedTag,
+  finishedByTag,
   kindTitlePk,
   kindUpdatedPk,
   kindUpdatedSk,
@@ -92,9 +93,11 @@ import {
   contentKeepsCriteria,
   contextKinds,
   descriptionOversize,
+  finishedTags,
   holdersOf,
   matchesContext,
   taskAvailability,
+  taskStatusEditable,
   validateClarification,
   vocabularySignals,
 } from '../../shared/decisions'
@@ -727,10 +730,6 @@ const updateObject = async (event: ResolverEvent<UpdateArgs>) => {
 
   const now = new Date().toISOString()
   const before = await loadTags(objectId)
-  const after = mergeMachineTags(
-    event.arguments.tags ?? before.filter((tag) => !tag.startsWith('userId:')),
-    member.memberId,
-  )
   // Read the facet before writing it: an update that only changes the title
   // must not send a `done` task back to `todo`, and an omitted due date means
   // "unchanged", not "cleared".
@@ -749,6 +748,34 @@ const updateObject = async (event: ResolverEvent<UpdateArgs>) => {
   const merged = mergedTaskFacet(facet, event.arguments)
   const status = merged.status as TaskStatus
   const { dueAt, priority } = merged
+  const was = facet?.status === undefined ? undefined : String(facet.status)
+
+  // A finished task stays finished on this door too. `complete_task`,
+  // `block_task` and `clarify_task` each refuse to move one out of `done`, and
+  // this is the only route that did not — which made the refusal a property of
+  // which tool a caller reached for rather than of the task.
+  if (current.kind === 'task') {
+    const moved = taskStatusEditable(was, status)
+    if (!moved.ok) throw new Error(moved.reason)
+  }
+
+  /*
+   * Arriving at `done` here is finishing, and is written down as such.
+   *
+   * The task screen saves its status field through this mutation, so this was
+   * the one path that could leave a finished task with its holder still on it —
+   * where `list_tasks(mine: true)` went on reporting it as that member's, since
+   * that listing is only filtered by status when a caller asks for one.
+   *
+   * Only on the way in. A later edit to a task that was already done would
+   * otherwise sign it over to whoever last touched its title.
+   */
+  const finishing = current.kind === 'task' && status === 'done' && was !== 'done'
+  const asked = event.arguments.tags ?? before.filter((tag) => !tag.startsWith('userId:'))
+  const after = mergeMachineTags(
+    finishing ? finishedTags(asked, member.memberId) : asked,
+    member.memberId,
+  )
 
   let written
   try {
@@ -1453,6 +1480,14 @@ const transitionTask = async (
   intent: {
     status: TaskStatus
     address?: 'self' | 'argument' | 'release'
+    /**
+     * The task is over: nobody holds it any more, and this member is who
+     * finished it.
+     *
+     * It stands where `address: 'release'` used to, because releasing was only
+     * half of what finishing does to the address — see `finishedTags`.
+     */
+    finished?: boolean
     requireClaimable?: boolean
     /** Whether this transition is one an object can be named as the outcome of. */
     acceptsEvidence?: boolean
@@ -1569,7 +1604,9 @@ const transitionTask = async (
           : undefined
     const kept = before.filter((tag) => !tag.startsWith('userId:'))
     // Clarifying says who a task is *offered* to and, putting it away, that the
-    // caller no longer owes it. The other three say who holds it now.
+    // caller no longer owes it. Finishing says who did it, which is the one
+    // thing releasing the address used to throw away. The rest say who holds it
+    // now.
     const routed = intent.clarify
       ? clarifiedTags({
           tags: kept,
@@ -1577,11 +1614,30 @@ const transitionTask = async (
           forAgent: intent.clarify.forAgent,
           memberId: member.memberId,
         })
-      : addressedTo(kept, addressed, intent.address !== undefined)
-    const after = mergeMachineTags(
-      [...routed, ...(evidence ? [linkTag(evidence)] : [])],
-      member.memberId,
-    )
+      : intent.finished
+        ? finishedTags(kept, member.memberId)
+        : addressedTo(kept, addressed, intent.address !== undefined)
+    let after: string[]
+    try {
+      after = mergeMachineTags(
+        [...routed, ...(evidence ? [linkTag(evidence)] : [])],
+        member.memberId,
+      )
+    } catch (error) {
+      // The cap is the caller's to resolve, and the generic refusal does not say
+      // how. Finishing signs the task, which needs the slot the released hold
+      // gives up — so a task at the cap can still be finished, and only one
+      // carrying evidence as well is one tag over. Naming both ways out is the
+      // difference between a caller that can carry on and one that cannot.
+      if (evidence && intent.finished && error instanceof Error) {
+        throw new Error(
+          `${error.message}. Finishing signs this task with finishedBy:, so evidence needs one ` +
+            'more slot than there is: close it without evidence and add the link with retag, or ' +
+            'retag a tag away first.',
+        )
+      }
+      throw error
+    }
 
     // Omitted means unchanged, as everywhere else a task is edited in part.
     const dueAt = intent.clarify?.dueAt?.trim() || (facet?.dueAt as string | undefined)
@@ -2174,6 +2230,7 @@ const describeFile = async (event: ResolverEvent<DescribeFileArgs>) => {
 type TaggedTasksArgs = {
   tags?: string[] | null
   mine?: boolean | null
+  finished?: boolean | null
   status?: string | null
   unheld?: boolean | null
   limit?: number | null
@@ -2392,10 +2449,22 @@ const queryTasksByTag = async (args: {
 const listTasksByTag = async (event: ResolverEvent<TaggedTasksArgs>) => {
   const member = await requireMember(event)
   const asked = event.arguments.tags ?? []
-  // `mine` is how a caller says "addressed to me" without being told its own
-  // member id: the address stays a fact the server holds.
-  const driveTags = event.arguments.mine ? [addressedTag(member.memberId), ...asked] : asked
-  if (driveTags.length === 0) throw new Error('at least one tag is required, or mine: true')
+  /*
+   * `mine` and `finished` are the two tags the server builds for the caller.
+   *
+   * Both name the caller's own member id, and a caller is never told what that
+   * id is — the address and the signature stay facts the server holds. Which
+   * means an agent that cannot spell `finishedBy:<itself>` has no other way to
+   * ask what it has finished, and the tag would answer only to people.
+   */
+  const driveTags = [
+    ...(event.arguments.mine ? [addressedTag(member.memberId)] : []),
+    ...(event.arguments.finished ? [finishedByTag(member.memberId)] : []),
+    ...asked,
+  ]
+  if (driveTags.length === 0) {
+    throw new Error('at least one tag is required, or mine: true, or finished: true')
+  }
   // Refused rather than ignored. Holding is said by addressing, so "addressed
   // to me and held by nobody" is the empty set by construction — and an empty
   // answer reads as "there is none of that", which is a different and false
@@ -2403,7 +2472,22 @@ const listTasksByTag = async (event: ResolverEvent<TaggedTasksArgs>) => {
   if (event.arguments.unheld && event.arguments.mine) {
     throw new Error('unheld cannot be combined with mine: a task addressed to you is one you hold')
   }
+  // The same mistake in the other direction: finishing a task releases the
+  // address, so nothing is ever both. Answered with an empty page, it would
+  // read as "you have finished none of the tasks you hold", which is a claim
+  // about the work rather than about the question.
+  if (event.arguments.finished && event.arguments.mine) {
+    throw new Error(
+      'finished cannot be combined with mine: finishing a task releases your hold on it, ' +
+        'so nothing is ever both',
+    )
+  }
   const limit = Math.min(event.arguments.limit ?? 25, DRIVE_PAGE_SIZE)
+  // `finished` beside a status other than `done` is left to answer emptily
+  // rather than refused, and the difference from the pair above is that it is
+  // not empty by construction: the signature is written on the way into `done`
+  // and nothing takes a task back out, but `retag` can put the tag on anything.
+  // A refusal here would deny a question that has a real, if unusual, answer.
   const wantedStatus = event.arguments.status
 
   const { items, cursor } = await queryTasksByTag({
@@ -2749,7 +2833,7 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
     const tag = String(row.tag)
     // Machine-maintained namespaces name people and objects rather than
     // vocabulary; listing them would drown the part an agent has to choose from.
-    if (/^(userId|objectId|user):/.test(tag)) continue
+    if (/^(userId|objectId|user|finishedBy):/.test(tag)) continue
     const namespace = namespaceOf(tag)
     const bucket = grouped.get(namespace) ?? []
     bucket.push({ tag, count: Number(row.count ?? 0) })
@@ -4464,9 +4548,11 @@ export const handler = async (event: ResolverEvent<never>) => {
     case 'completeTask':
       return transitionTask(event as unknown as ResolverEvent<TaskActionArgs>, {
         status: 'done',
-        // Nobody holds a finished task. Leaving the address on would keep it in
-        // the holder's own queries forever.
-        address: 'release',
+        // Nobody holds a finished task, and leaving the address on would keep
+        // it in the holder's own queries forever — but releasing it alone threw
+        // away the only tag saying who did the work, which is why this writes
+        // `finishedBy:` in the same move.
+        finished: true,
         // The one transition with an outcome to point at. Taking a task and
         // getting stuck on one produce nothing to name.
         acceptsEvidence: true,
