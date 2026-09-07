@@ -251,6 +251,47 @@ describe('task states and holding', () => {
   })
 })
 
+describe('creating a task already offered to agents', () => {
+  const offer = async (status: string, tags: string[]) => {
+    const { offerableAtCreation } = await import('./decisions')
+    return offerableAtCreation({ status, tags })
+  }
+
+  it('is refused in every state but inbox', async () => {
+    // The set claim_task can take is context:agent, next and unheld, so that is
+    // the set that has to say what would finish it — and none of it can be
+    // said in this call.
+    for (const status of ['next', 'waiting', 'scheduled', 'someday', 'done']) {
+      expect((await offer(status, ['context:agent'])).ok).toBe(false)
+    }
+  })
+
+  it('takes inbox with the tag on it, because a captured line is not yet offered', async () => {
+    expect((await offer('inbox', ['context:agent', 'repo:x'])).ok).toBe(true)
+  })
+
+  it('leaves a task nobody offered alone, whatever state it is created in', async () => {
+    // Decided by its author, judged finished by its author. Nothing here is
+    // about tasks in general; it is about the ones somebody else may take.
+    for (const status of ['next', 'waiting', 'scheduled', 'someday', 'done']) {
+      expect((await offer(status, ['repo:x', 'project:y'])).ok).toBe(true)
+    }
+  })
+
+  it('names the route that exists rather than asking for criteria it cannot take', async () => {
+    const answer = await offer('next', ['context:agent'])
+    const reason = answer.ok ? '' : answer.reason
+    // Both ways out, and neither of them "add criteria here": there is no
+    // argument that would have carried them.
+    expect(reason).toContain('clarify_task')
+    expect(reason).toContain('context:agent')
+    expect(reason).toContain('inbox')
+    // The state asked for, so a caller reading the message knows which call
+    // of several was the one refused.
+    expect(reason).toContain('next')
+  })
+})
+
 describe('what find_context is being asked for', () => {
   it('answers about findings and tasks together when neither is named', async () => {
     const { contextKinds } = await import('./decisions')

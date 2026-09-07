@@ -96,6 +96,7 @@ import {
   finishedTags,
   holdersOf,
   matchesContext,
+  offerableAtCreation,
   taskAvailability,
   taskStatusEditable,
   validateClarification,
@@ -509,6 +510,7 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
   const { kind, title } = event.arguments
   assertWritableKind(kind)
   const content = event.arguments.content ?? ''
+  const status = (event.arguments.status ?? DEFAULT_TASK_STATUS) as TaskStatus
 
   // The same door `updateObject` closes, on the way in. A body arriving with a
   // criteria block already in it would be a task that looks agreed without
@@ -520,12 +522,15 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
     if (!arriving.ok) throw new Error(arriving.reason)
   }
 
-  // The same door `updateObject` closes, on the way in. A body arriving with a
-  // criteria block already in it would be a task that looks agreed without
-  // `clarify_task` having agreed it — and from the next edit onwards the guard
-  // there would defend it. Refusing on both sides is what makes "criteria are
-  // written by one route" a fact rather than a habit of the update path.
+  const tags = mergeMachineTags(event.arguments.tags ?? [], member.memberId)
 
+  // Read from the normalised tags rather than from what the caller typed: the
+  // offer is `context:agent` as it is stored and queried, and `Context:Agent`
+  // becomes that a line above.
+  if (kind === 'task') {
+    const offer = offerableAtCreation({ status, tags })
+    if (!offer.ok) throw new Error(offer.reason)
+  }
 
   // Callers that must find the object again without a lookup — the per-project
   // work log — supply the id; everything else gets a fresh one.
@@ -533,8 +538,6 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
   const revisionId = newId()
   const body = await storeBody(objectId, revisionId, content)
   const now = new Date().toISOString()
-  const tags = mergeMachineTags(event.arguments.tags ?? [], member.memberId)
-  const status = (event.arguments.status ?? DEFAULT_TASK_STATUS) as TaskStatus
 
   const items: NonNullable<TransactWriteCommandInput['TransactItems']> = [
     revisionItem({

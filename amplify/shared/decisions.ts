@@ -264,6 +264,41 @@ export const claimableByAgent = (args: {
 }
 
 /**
+ * Whether a task may be created already offered to agents.
+ *
+ * A task whose completion only its author can judge is a task only its author
+ * can do, so anything somebody else may take has to say what would finish it.
+ * `claim_task` takes exactly what is `context:agent`, `next` and unheld — the
+ * offered set is already defined, and it is precisely the set that needs the
+ * criteria.
+ *
+ * Which makes this a flat refusal rather than a check for criteria. They are
+ * written by `clarify_task` and by nothing else: a body arriving with the block
+ * already in it is refused on the way in, so no creation call can carry them,
+ * and telling a caller to add criteria here would be asking for something it
+ * has no way to give. The refusal names the route that exists instead.
+ *
+ * `inbox` passes with the tag on it, because a captured line is not yet offered
+ * — `claim_task` refuses it, and clarifying is still where somebody says what
+ * it is. Every other status is refused, `done` included: work recorded after
+ * the fact is nobody's to take.
+ */
+export const offerableAtCreation = (args: {
+  status: string
+  tags: readonly string[]
+}): { ok: true } | { ok: false; reason: string } => {
+  if (!args.tags.includes('context:agent') || args.status === 'inbox') return { ok: true }
+  return {
+    ok: false,
+    reason:
+      `a task cannot be created ${args.status} and offered to agents at once: what would finish ` +
+      'it is written by clarify_task and by no other route, so there is nothing this call could ' +
+      'carry to satisfy that. Create it in inbox and clarify_task it out, or leave context:agent ' +
+      'off — then it is yours to do, and yours to judge finished.',
+  }
+}
+
+/**
  * The states clarifying a task may put it in.
  *
  * Not `waiting`: handing a task to whoever can answer is `block_task`, which
