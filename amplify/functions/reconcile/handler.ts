@@ -15,6 +15,7 @@ import {
 } from '@aws-sdk/lib-dynamodb'
 
 import { BACKFILL_COMPLETE_PHASE, WORKSPACE_ID } from '../../shared/constants'
+import { resumeCleanupJobs } from '../shared/cleanup'
 import { bumpTagPairs, updateTagStats } from '../shared/tagstats'
 import {
   blobExpiryPk,
@@ -59,6 +60,13 @@ const RESERVATION_BUDGET_MS = 80 * 1000
 const EPHEMERAL_BUDGET_MS = 80 * 1000
 /** Cheapest of the three: a query and a transaction each, and no bucket at all. */
 const PENDING_BUDGET_MS = 30 * 1000
+/**
+ * Usually nothing at all: the request that deleted the object runs its own job
+ * to the end, so what reaches here is what died halfway. It is a share rather
+ * than the rest of the run because one job is bounded — a tag list, and the
+ * pairs it makes — while what follows it is not.
+ */
+const CLEANUP_BUDGET_MS = 30 * 1000
 
 /** One query's worth of work list. Not a cap on the run — the run is capped by the clock. */
 const WORK_PAGE = 200
@@ -994,7 +1002,7 @@ const collectAbandonedUploads = async (
 /**
  * The daily sweep: bytes nothing names, from both directions.
  *
- * Four passes, because things stop being wanted in four different ways. A
+ * Five passes, because things stop being wanted in five different ways. A
  * reservation left behind is the writer's own record that it meant to write
  * something and did not, and settling it deletes the key it named. An expired
  * ephemeral upload was wanted and its week is up — that one is a promise being
@@ -1008,6 +1016,11 @@ const collectAbandonedUploads = async (
  * something to be reserved against, and then abandoned, is a record rather than
  * a stretch of bytes — nothing shows it, because the keys that would were
  * withheld, and nothing removes it either until this does.
+ *
+ * The fifth is about no bytes at all. A delete records what it owes the
+ * vocabulary and the request carries it out; this is where a job whose request
+ * died is picked up, which is the only reason a delete is allowed to hand work
+ * to somebody who is not there yet.
  */
 export const handler = async () => {
   const bucket = table('ARTIFACT_BUCKET')
@@ -1052,6 +1065,14 @@ export const handler = async () => {
     share(PENDING_BUDGET_MS),
   )
 
+  // Cleanup jobs whose worker never finished. The lease is what keeps this from
+  // walking into one still going: it reads the job, cannot take it, and moves
+  // on rather than correcting the same counts a second time.
+  const cleanup = await resumeCleanupJobs(db, {
+    now: new Date(),
+    deadline: share(CLEANUP_BUDGET_MS),
+  })
+
   // The same cutoff the versions are judged by. The rows the backfill wrote have
   // to have had as long to reach the index as the bytes have had to sit there.
   const finishedAt = await backfillFinishedAt()
@@ -1083,6 +1104,9 @@ export const handler = async () => {
       expiredDrained: ephemeral.drained,
       pendingBuried: pending.buried,
       pendingDrained: pending.drained,
+      cleanupFinished: cleanup.finished,
+      cleanupSuspended: cleanup.suspended,
+      cleanupHeld: cleanup.held,
     }),
   )
   return {
@@ -1101,5 +1125,8 @@ export const handler = async () => {
     expiredDrained: ephemeral.drained,
     pendingBuried: pending.buried,
     pendingDrained: pending.drained,
+    cleanupFinished: cleanup.finished,
+    cleanupSuspended: cleanup.suspended,
+    cleanupHeld: cleanup.held,
   }
 }

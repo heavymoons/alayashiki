@@ -10,7 +10,7 @@ import {
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { BACKFILL_COMPLETE_PHASE, WORKSPACE_ID } from '../../shared/constants'
-import { blobExpiryPk, blobStatePk, pendingPk, workspaceObjectId } from '../../shared/keys'
+import { blobExpiryPk, blobStatePk, cleanupOpenPk, pendingPk, workspaceObjectId } from '../../shared/keys'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { startFakeS3 } from '../../testing/s3'
 import type { FakeS3 } from '../../testing/s3'
@@ -56,7 +56,16 @@ type LegacyPass = (
   skipped: boolean
 }>
 
+type JobItem = (args: {
+  jobId: string
+  objectId: string
+  kind: 'vocabulary' | 'purge'
+  tags: readonly string[]
+  now: string
+}) => { Put?: { TableName: string; Item: Record<string, unknown> } }
+
 let handler: Handler
+let cleanupJobItem: JobItem
 let collectUnnamedCommitted: LegacyPass
 let collectExpiredEphemeral: ExpirySweep
 let collectLapsedReservations: ReservationSweep
@@ -120,6 +129,7 @@ beforeAll(async () => {
     collectExpiredEphemeral,
     collectLapsedReservations,
   } = (await import('./handler')) as never)
+  ;({ cleanupJobItem } = (await import('../shared/cleanup')) as never)
   s3 = new S3Client({})
 }, 60_000)
 
@@ -981,5 +991,51 @@ describe.skipIf(!available)('a file whose upload never arrived', () => {
     await handler()
 
     expect((await objectRow('obj-published'))?.deletedAt).toBeUndefined()
+  })
+})
+
+describe.skipIf(!available)('a cleanup job whose worker never came back', () => {
+  it('finishes it, which is why a delete may hand work to somebody else', async () => {
+    // Written by the delete's own builder rather than by hand: what this pass
+    // has to work on is the row a real delete leaves, and a fixture shaped by
+    // the test would be a fixture shaped to pass.
+    const action = cleanupJobItem({
+      jobId: 'job-stalled',
+      objectId: 'obj-deleted',
+      kind: 'vocabulary',
+      tags: ['topic:left-behind'],
+      now: longAgo,
+    })
+    await db.send(new PutCommand({ TableName: tableName('CleanupJob', suffix), Item: action.Put!.Item }))
+    await db.send(
+      new PutCommand({
+        TableName: tableName('TagStat', suffix),
+        Item: { workspaceId: WORKSPACE_ID, tag: 'topic:left-behind', count: 1 },
+      }),
+    )
+
+    const result = await handler()
+    expect(Number(result.cleanupFinished)).toBe(1)
+
+    // The count came down. What becomes of a row that reaches zero is the
+    // worker's own test to make; what this one says is that the schedule
+    // reaches the worker at all.
+    const { Item: stat } = await db.send(
+      new GetCommand({
+        TableName: tableName('TagStat', suffix),
+        Key: { workspaceId: WORKSPACE_ID, tag: 'topic:left-behind' },
+        ConsistentRead: true,
+      }),
+    )
+    expect(Number(stat?.count ?? 0)).toBe(0)
+
+    const { Item: job } = await db.send(
+      new GetCommand({
+        TableName: tableName('CleanupJob', suffix),
+        Key: { jobPk: cleanupOpenPk(WORKSPACE_ID), jobId: 'job-stalled' },
+        ConsistentRead: true,
+      }),
+    )
+    expect(job).toBeUndefined()
   })
 })

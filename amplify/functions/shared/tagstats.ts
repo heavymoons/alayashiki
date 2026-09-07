@@ -5,9 +5,16 @@
  * They live here rather than beside the writes because the daily sweep changes
  * tags too: burying an upload nobody finished removes its rows, and a count
  * that was not lowered with them says the workspace still uses a word nothing
- * carries. Both are best-effort — a failure is logged and swallowed — which is
- * the behaviour every ordinary write already had, and the reason a purge will
- * need something stronger than this.
+ * carries.
+ *
+ * The two functions are best-effort — a failure is logged and swallowed, and a
+ * count that reaches zero keeps its row. That is what a create or an edit gets,
+ * where the cost of being exact is two transaction actions per tag against a
+ * budget already spent. **Deletion no longer comes here**: it is the case where
+ * the counts are certain to be wrong and the rows certain to be dead, and it
+ * goes through `cleanup.ts`, which records what it owes and can be resumed. The
+ * expression builders below are shared with it, so both spell the same
+ * arithmetic.
  */
 import { UpdateCommand } from '@aws-sdk/lib-dynamodb'
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb'
@@ -19,6 +26,71 @@ const table = (variable: string): string => {
   const name = process.env[variable]
   if (!name) throw new Error(`${variable} is not set`)
   return name
+}
+
+/** What an `Update` needs beyond the table and the key. */
+export type Delta = {
+  UpdateExpression: string
+  ExpressionAttributeNames: Record<string, string>
+  ExpressionAttributeValues: Record<string, unknown>
+}
+
+/**
+ * Moving a pair's count, as an expression rather than as a call.
+ *
+ * The cleanup worker makes the same change inside a transaction, where a
+ * command object is no use to it. Written once and shared, because two spellings
+ * of one arithmetic is the shape of a bug that gets fixed in one of them: the
+ * row this creates carries `__typename` and `lastSeenAt`, and a second copy
+ * that forgot either would leave rows the first would not recognise.
+ */
+export const tagPairDelta = (delta: number, now: string): Delta => ({
+  UpdateExpression: 'ADD #count :delta SET lastSeenAt = :now, #typename = :type',
+  ExpressionAttributeNames: { '#count': 'count', '#typename': '__typename' },
+  ExpressionAttributeValues: { ':delta': delta, ':now': now, ':type': 'TagPair' },
+})
+
+/**
+ * Moving a tag's count and this week's bucket, as an expression.
+ *
+ * The week is the run's own, not the tag's last use, which is what keeps the
+ * buckets finite: a horizon that moved with the data would leave one attribute
+ * per week the workspace has ever seen. `REMOVE` on an attribute that is not
+ * there is a no-op, so pruning the bucket falling out of the window needs no
+ * read.
+ */
+export const tagStatDelta = (tag: string, delta: number, now: string): Delta => {
+  const at = new Date(now)
+  const thisWeek = weekAttribute(isoWeek(at))
+  const expired = weekAttribute(isoWeek(new Date(at.getTime() - WEEKS_KEPT * 7 * 86_400_000)))
+
+  return {
+    // Weekly counts are flat attributes rather than a map: `ADD` creates one
+    // that does not exist yet, while a nested path would need the map
+    // initialised in a separate write first.
+    UpdateExpression:
+      'ADD #count :delta, #week :delta SET lastUsedAt = :now, #namespace = :ns,' +
+      ' tagNamespacePk = :nsPk, tagNamespaceSk = :nsSk, #typename = :type' +
+      (expired === thisWeek ? '' : ' REMOVE #expired'),
+    // `__typename` cannot appear in an expression directly: an identifier there
+    // has to start with a letter, so it needs a name alias like the reserved
+    // words beside it.
+    ExpressionAttributeNames: {
+      '#count': 'count',
+      '#namespace': 'namespace',
+      '#typename': '__typename',
+      '#week': thisWeek,
+      ...(expired === thisWeek ? {} : { '#expired': expired }),
+    },
+    ExpressionAttributeValues: {
+      ':delta': delta,
+      ':now': now,
+      ':ns': namespaceOf(tag),
+      ':nsPk': `WS#${WORKSPACE_ID}#NS#${namespaceOf(tag)}`,
+      ':nsSk': `${now}#${tag}`,
+      ':type': 'TagStat',
+    },
+  }
 }
 
 /**
@@ -52,9 +124,7 @@ export const bumpTagPairs = async (
       new UpdateCommand({
         TableName: table('TAG_PAIR_TABLE'),
         Key: { workspaceId: WORKSPACE_ID, pair },
-        UpdateExpression: 'ADD #count :delta SET lastSeenAt = :now, #typename = :type',
-        ExpressionAttributeNames: { '#count': 'count', '#typename': '__typename' },
-        ExpressionAttributeValues: { ':delta': delta, ':now': now, ':type': 'TagPair' },
+        ...tagPairDelta(delta, now),
       }),
     )
 
@@ -83,44 +153,12 @@ export const updateTagStats = async (
   removed: readonly string[],
   now: string,
 ): Promise<void> => {
-  const at = new Date(now)
-  const thisWeek = weekAttribute(isoWeek(at))
-  // The bucket that falls out of the window as this one enters it. REMOVE on an
-  // absent attribute is a no-op, so pruning needs no read.
-  const expired = weekAttribute(
-    isoWeek(new Date(at.getTime() - WEEKS_KEPT * 7 * 86_400_000)),
-  )
-
   const bump = async (tag: string, delta: number) => {
     await client.send(
       new UpdateCommand({
         TableName: table('TAG_STAT_TABLE'),
         Key: { workspaceId: WORKSPACE_ID, tag },
-        // Weekly counts are flat attributes rather than a map: `ADD` creates one
-        // that does not exist yet, while a nested path would need the map
-        // initialised in a separate write first.
-        UpdateExpression:
-          'ADD #count :delta, #week :delta SET lastUsedAt = :now, #namespace = :ns,' +
-          ' tagNamespacePk = :nsPk, tagNamespaceSk = :nsSk, #typename = :type' +
-          (expired === thisWeek ? '' : ' REMOVE #expired'),
-        // `__typename` cannot appear in an expression directly: an identifier
-        // there has to start with a letter, so it needs a name alias like the
-        // reserved words beside it.
-        ExpressionAttributeNames: {
-          '#count': 'count',
-          '#namespace': 'namespace',
-          '#typename': '__typename',
-          '#week': thisWeek,
-          ...(expired === thisWeek ? {} : { '#expired': expired }),
-        },
-        ExpressionAttributeValues: {
-          ':delta': delta,
-          ':now': now,
-          ':ns': namespaceOf(tag),
-          ':nsPk': `WS#${WORKSPACE_ID}#NS#${namespaceOf(tag)}`,
-          ':nsSk': `${now}#${tag}`,
-          ':type': 'TagStat',
-        },
+        ...tagStatDelta(tag, delta, now),
       }),
     )
   }

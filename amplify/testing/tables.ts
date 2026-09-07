@@ -96,6 +96,10 @@ export const DEFINITIONS: Definition[] = [
     ],
   },
   { model: 'MembershipEvent', pk: 'workspaceId', sk: 'eventSk' },
+  { model: 'AuditEvent', pk: 'workspaceId', sk: 'eventSk' },
+  // No index, and that is the design: the open jobs are one partition of the
+  // base table, so that reading none of them proves there are none.
+  { model: 'CleanupJob', pk: 'jobPk', sk: 'jobId' },
   { model: 'SweepCursor', pk: 'sweep' },
   { model: 'BackfillState', pk: 'phase' },
 ]
@@ -167,4 +171,6 @@ export const tableEnvironment = (suffix: string): Record<string, string> => ({
   MEMBERSHIP_EVENT_TABLE: tableName('MembershipEvent', suffix),
   SWEEP_CURSOR_TABLE: tableName('SweepCursor', suffix),
   BACKFILL_STATE_TABLE: tableName('BackfillState', suffix),
+  CLEANUP_JOB_TABLE: tableName('CleanupJob', suffix),
+  AUDIT_EVENT_TABLE: tableName('AuditEvent', suffix),
 })

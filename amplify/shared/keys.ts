@@ -55,6 +55,16 @@ export const blobExpiryPk = (workspaceId: string): string => `WS#${workspaceId}#
  */
 export const pendingPk = (workspaceId: string): string => `WS#${workspaceId}#PENDING`
 
+/**
+ * The partition every unfinished cleanup job is in.
+ *
+ * Not an index key — the base table's own partition, so that "is there an open
+ * job" can be read strongly consistently. An index would be cheaper and could
+ * not answer it: the question is about absence, and an index that has not
+ * caught up says nothing about that.
+ */
+export const cleanupOpenPk = (workspaceId: string): string => `WS#${workspaceId}#CLEANUP`
+
 /** `byWorkspaceUpdated` — the change feed. Tombstones stay in it deliberately. */
 export const wsUpdatedPk = (workspaceId: string): string => `WS#${workspaceId}`
 export const wsUpdatedSk = (updatedAt: string, objectId: string): string =>

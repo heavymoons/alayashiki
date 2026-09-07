@@ -216,6 +216,9 @@ const objectTables = {
   ARTIFACT_TABLE: 'Artifact',
   // Every key this writer puts bytes under is reserved here first.
   OBJECT_BLOB_TABLE: 'ObjectBlob',
+  // What a delete still owes the vocabulary, written by the same transaction
+  // that empties the tags and carried out before the request answers.
+  CLEANUP_JOB_TABLE: 'CleanupJob',
 } as const
 
 for (const [variable, model] of Object.entries(objectTables)) {
@@ -441,6 +444,17 @@ for (const [variable, model] of Object.entries({
   backend.reconcile.addEnvironment(variable, table.tableName)
   table.grantReadWriteData(backend.reconcile.resources.lambda)
 }
+
+/**
+ * The fifth pass, which owns no bytes.
+ *
+ * A delete carries out its own cleanup job in the request that made it, so what
+ * is left here is what died halfway. No index is granted because none is read:
+ * the open jobs are one strongly consistent `Query` over the base table's own
+ * partition, which is the only kind of read that can say there are none.
+ */
+backend.reconcile.addEnvironment('CLEANUP_JOB_TABLE', tables['CleanupJob']!.tableName)
+tables['CleanupJob']!.grantReadWriteData(backend.reconcile.resources.lambda)
 
 /**
  * The backfill reaches almost everything, because its question is "every row".

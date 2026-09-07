@@ -43,6 +43,16 @@ export type DdbEvent = {
    * not tell them apart would have to break both to break either.
    */
   index?: string
+  /**
+   * The tables a transaction writes, in the order its actions arrive.
+   *
+   * A transaction names its tables per action rather than at the top level, so
+   * without this a hook sees `TransactWriteItems` and nothing about what is in
+   * it. What that hides is exactly the property several rules here rest on:
+   * that two rows are written together. Asserting it afterwards cannot tell
+   * one transaction from two that both succeeded.
+   */
+  transactTables?: string[]
 }
 
 export type DdbProxy = {
@@ -73,16 +83,25 @@ export const startDdbProxy = async (upstream: string): Promise<DdbProxy> => {
     let tables: string[] | undefined
     let consistentRead: boolean | undefined
     let index: string | undefined
+    let transactTables: string[] | undefined
     try {
       const parsed = JSON.parse(body.toString('utf8')) as {
         TableName?: string
         ConsistentRead?: boolean
         IndexName?: string
         RequestItems?: Record<string, { ConsistentRead?: boolean }>
+        TransactItems?: Record<string, { TableName?: string }>[]
       }
       table = parsed.TableName
       index = parsed.IndexName
       consistentRead = parsed.ConsistentRead
+      if (parsed.TransactItems) {
+        transactTables = parsed.TransactItems.flatMap((action) =>
+          Object.values(action)
+            .map((operation) => operation?.TableName)
+            .filter((name): name is string => Boolean(name)),
+        )
+      }
       if (parsed.RequestItems) {
         tables = Object.keys(parsed.RequestItems)
         // A batch asks per table. Every table in one request is asked the same
@@ -99,6 +118,7 @@ export const startDdbProxy = async (upstream: string): Promise<DdbProxy> => {
       tables,
       consistentRead,
       index,
+      transactTables,
     })
 
     const upstreamResponse = await fetch(upstream, {

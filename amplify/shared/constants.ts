@@ -438,6 +438,85 @@ export const BLOB_STATES = ['reserved', 'reaping', 'live'] as const
 export type BlobState = (typeof BLOB_STATES)[number]
 
 /**
+ * What a cleanup job is the aftermath of.
+ *
+ * `vocabulary` follows an ordinary delete: the tag rows went with the object,
+ * and the counts that were maintained from them have to come down. `purge`
+ * follows a redaction and does the same first, then destroys bytes. One
+ * vocabulary is two kinds of job and not two kinds of model — see the note on
+ * `CleanupJob`.
+ */
+export const CLEANUP_KINDS = ['vocabulary', 'purge'] as const
+export type CleanupKind = (typeof CLEANUP_KINDS)[number]
+
+/**
+ * Where a job has got to, in the order the phases run.
+ *
+ * Every job starts in `vocabulary`, and a `vocabulary` job ends there — its row
+ * is deleted, because a finished job is one with no row. The three after it
+ * belong to purge: the bytes a strongly consistent relation names, the
+ * revisions redacted a page at a time, and the re-scan that may not be reached
+ * before `notBefore`. They are named here rather than added later so that a job
+ * written today says where it would go.
+ */
+export const CLEANUP_PHASES = ['vocabulary', 'bytes', 'revisions', 'verify'] as const
+export type CleanupPhase = (typeof CLEANUP_PHASES)[number]
+
+/**
+ * How long a worker's claim on a job holds without being renewed.
+ *
+ * Long enough that an invocation working steadily is never overtaken, short
+ * enough that a worker that died is not waited on for an hour. The holder is a
+ * Lambda that may simply stop existing, which is why this is a lease with a
+ * deadline rather than a lock somebody has to release.
+ */
+export const CLEANUP_LEASE_MS = 5 * 60 * 1000
+
+/**
+ * How many corrections share one transaction.
+ *
+ * Each costs one action and the marker that accounts for them costs one more,
+ * so this is `MAX_TRANSACT_ACTIONS` minus that one, with room left rather than
+ * spent to the last: an object at the tag limit owes 820 corrections, and the
+ * arithmetic that decides how many go together should not be the thing that
+ * fails first.
+ */
+export const CLEANUP_CHUNK_ITEMS = 50
+
+/**
+ * How long the request that deleted something spends finishing the job.
+ *
+ * The work was already being done in that request — worse, best-effort — so
+ * this is not new latency; what is new is that running out of it costs nothing.
+ * The job stays open and the scheduled sweep carries it on, which is the whole
+ * reason it is a job.
+ */
+export const CLEANUP_REQUEST_BUDGET_MS = 10 * 1000
+
+/** One page of the open jobs. Small because the list is a working set, not a history. */
+export const OPEN_CLEANUP_PAGE = 100
+
+/**
+ * How many pages of open jobs one read will take.
+ *
+ * A thousand open jobs is a sweep that has been broken for a long time, and the
+ * readers that consult this list say so rather than quietly answering from half
+ * of it — `reviewVocabulary` reports itself incomplete, exactly as it does for
+ * a vocabulary it could not read whole.
+ */
+export const MAX_OPEN_CLEANUP_PAGES = 10
+
+/**
+ * What an audit row records. One value, and it is the one act that destroys.
+ *
+ * Deletion is not here and does not belong here: a tombstone adds a revision
+ * saying who wrote it, and history already answers "who deleted this". Purge
+ * is the act that leaves nothing behind to be asked.
+ */
+export const AUDIT_ACTIONS = ['purge'] as const
+export type AuditAction = (typeof AUDIT_ACTIONS)[number]
+
+/**
  * The phase row that says the backfill finished.
  *
  * It is read by anything that may only delete once every key laid down before
