@@ -5322,17 +5322,34 @@ const purgeObject = async (event: ResolverEvent<PurgeArgs>) => {
         Key: { workspaceId: WORKSPACE_ID, objectId },
         UpdateExpression: strip,
         /*
-         * No compare-and-swap on the revision, and that is deliberate. A
-         * purge's unit is the object with all of its revisions — partial
-         * redaction is refused — so "destroy this version and not the one after
-         * it" is not a thing a caller may ask for. What is conditioned is the
-         * state this branch was chosen for, and that the fence is not already
-         * up: re-sending must answer with the first job rather than write a
-         * second one.
+         * The revision this destruction was built from, held to.
+         *
+         * A caller passes no `expectedRevisionId` and should not have to: a
+         * purge's unit is the object with all of its revisions, so "destroy
+         * this version and not the one after it" is not a thing to ask for.
+         * That is about *which* revisions go, and it is not what this
+         * condition is about. This one is about the list of actions beside it
+         * still describing the object: the `ObjectTag` deletes and the job's
+         * copy of the tags were both built from a read, and a write that lands
+         * between that read and this transaction leaves a row nothing deletes
+         * and a tag no job will ever correct.
+         *
+         * `treeVersion` does not cover it. `describeFile` writes a revision
+         * and can add the writer's `userId:` tag without touching the tree, so
+         * an ordinary member's ordinary write grows the tag set of a file they
+         * did not place — and that tag is exactly the one that would survive.
+         *
+         * A conflict refuses rather than rebuilding. Retrying inside would put
+         * unbounded destruction work against an active writer, and a purge is
+         * a person's deliberate act: asking again is something they can do.
+         *
+         * The rest is the state this branch was chosen for, and that the fence
+         * is not already up — re-sending answers with the first job rather
+         * than writing a second.
          */
         ConditionExpression:
           (deleted ? 'attribute_exists(deletedAt)' : 'attribute_not_exists(deletedAt)') +
-          ' AND attribute_not_exists(purgeState)',
+          ' AND attribute_not_exists(purgeState) AND currentRevisionId = :expected',
         ExpressionAttributeValues: {
           ':purged': PURGED_TITLE,
           ':state': PURGE_STATE_REQUESTED,
@@ -5340,6 +5357,7 @@ const purgeObject = async (event: ResolverEvent<PurgeArgs>) => {
           ':actor': member.memberId,
           ':wsSk': wsUpdatedSk(now, objectId),
           ':tags': [],
+          ':expected': current.currentRevisionId,
           ...(deleted ? {} : { ':rev': purgeRevisionId }),
         },
       },

@@ -778,6 +778,88 @@ describe.skipIf(!available)('a tally still on its way when the purge lands', () 
   })
 })
 
+describe.skipIf(!available)('a write that lands while the purge is being prepared', () => {
+  it('refuses rather than leaving behind the tag it never saw', async () => {
+    const target = await file({ bucket, title: 'straddled.txt', tags: ['topic:straddled'] })
+    const artifactId = String((await facetRow(target.objectId))?.currentArtifactId)
+
+    let release = () => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let reached = false
+    /*
+     * The purge's own transaction, held on its way out.
+     *
+     * Named by the two tables only it writes together. Nothing else in this
+     * test writes `Object` and `CleanupJob` in one transaction, so the hook
+     * cannot fire on the `describeFile` below or on the tallies either of them
+     * sends.
+     */
+    proxy.onRequest = (event: DdbEvent) => {
+      const named = event.transactTables ?? []
+      if (
+        event.operation === 'TransactWriteItems' &&
+        named.includes(tableName('Object', suffix)) &&
+        named.includes(tableName('CleanupJob', suffix))
+      ) {
+        reached = true
+        proxy.onRequest = undefined
+        return held
+      }
+      return undefined
+    }
+
+    const purging = call('Mutation', 'purgeObject', { objectId: target.objectId })
+    for (let attempt = 0; attempt < 200 && !reached; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    // Waited for rather than assumed: releasing before the hook was reached
+    // would test nothing and still pass.
+    expect(reached).toBe(true)
+
+    /*
+     * Somebody else describes the file, which is an ordinary thing for an
+     * ordinary member to do.
+     *
+     * It writes a revision and adds `userId:member-stranger` — a tag the purge
+     * read before it existed, so nothing in the transaction being held deletes
+     * that row or carries it into the job. `treeVersion` does not move, so the
+     * workspace CAS does not see it either.
+     */
+    await call(
+      'Mutation',
+      'describeFile',
+      {
+        objectId: target.objectId,
+        artifactId,
+        expectedRevisionId: target.revisionId,
+        content: 'what somebody else saw in it',
+      },
+      stranger,
+    )
+
+    release()
+    expect(await refusal(purging)).toMatch(/changed while the purge was being prepared/)
+
+    // Refused whole. A half-applied purge is the thing this is for: the title
+    // and the tag cache gone while a row nothing will delete stays behind.
+    const after = await objectRow(target.objectId)
+    expect(after?.purgeState).toBeUndefined()
+    expect(after?.title).toBe('straddled.txt')
+    expect((await tagRows(target.objectId)).map((row) => String(row.tag))).toContain(
+      `userId:${stranger}`,
+    )
+    expect(await openJobs(target.objectId)).toHaveLength(0)
+
+    // And asking again, which is what the refusal says to do, destroys all of
+    // it — the stranger's tag included.
+    await call('Mutation', 'purgeObject', { objectId: target.objectId })
+    expect(await tagRows(target.objectId)).toHaveLength(0)
+    expect((await objectRow(target.objectId))?.purgeState).toBe(PURGE_STATE_REQUESTED)
+  })
+})
+
 describe.skipIf(!available)('who may destroy content', () => {
   it('refuses an agent, whoever its key belongs to', async () => {
     const target = await file({ bucket: 'purge-agent', title: 'agent.txt', tags: ['topic:agent'] })
