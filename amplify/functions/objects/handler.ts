@@ -30,10 +30,12 @@ import {
   MAX_INLINE_FILE_BYTES,
   OPEN_TASKS_SHOWN,
   PURGED_TITLE,
+  PURGE_ENABLED,
   PURGE_SETTLE_MS,
   PURGE_STATE_REQUESTED,
   RESERVATION_MS,
   ROOT_OBJECT_ID,
+  SWEEP_GRACE_MS,
   TEMP_DIRECTORY_OBJECT_ID,
   WORKSPACE_GUIDE_OBJECT_ID,
   WORKSPACE_ID,
@@ -54,6 +56,7 @@ import type { AnchorPager, AnchorPositions, DrivenItem } from '../shared/anchors
 import { batchGetAll } from '../shared/batches'
 import type { BatchKey } from '../shared/batches'
 import { blobLive, blobReservation, reserveBlob } from '../shared/blobs'
+import { backfillFinishedAt, backfillHasSettled } from '../shared/backfill'
 import {
   cleanupJobItem,
   openCleanupJobs,
@@ -5058,6 +5061,25 @@ const purgeAuditItem = (args: {
  * unreachable, and the worker is what makes it gone.
  */
 const purgeObject = async (event: ResolverEvent<PurgeArgs>) => {
+  /*
+   * The outer of two refusals: whether this deployment's *code* can finish one.
+   *
+   * Before anything is read and long before anything is written, because what a
+   * half-done purge leaves behind is not a failed request — it is a committed
+   * one with no second half. The title and the tags are gone, the job never
+   * closes, every S3 version stays in the bucket, and that object's tags stay
+   * withheld from the vocabulary for ever. `PURGE_ENABLED` says whether the
+   * worker that carries one out exists, and the change that lands it flips it.
+   */
+  if (!PURGE_ENABLED) {
+    console.log(JSON.stringify({ event: 'purge.refused', reason: 'not-enabled' }))
+    throw new Error(
+      'purge is not enabled in this deployment: the worker that carries one out has not been' +
+        ' deployed, and a request without it would destroy what a reader can see and leave the' +
+        ' bytes in place for ever',
+    )
+  }
+
   const member = await purgeCaller(event)
   const { objectId } = event.arguments
   refuseRoot(objectId, 'purged')
@@ -5097,6 +5119,34 @@ const purgeObject = async (event: ResolverEvent<PurgeArgs>) => {
       JSON.stringify({ event: 'purge.refused', reason: 'not-creator-or-admin', objectId, memberId: member.memberId }),
     )
     throw new Error('a purge is for whoever placed this file, or for an administrator')
+  }
+
+  /*
+   * The inner of the two: whether this deployment's *data* can be purged.
+   *
+   * `ObjectBlob` arrived after bytes had already been written, so a file stored
+   * before it names nothing at all. The worker walks that relation with a
+   * strongly consistent query, reads zero, and completes with every version of
+   * every artifact still in the bucket — a purge that reported success and
+   * destroyed none of the bytes. The backfill is what gives those keys their
+   * rows, and its flag has to have stood long enough for them to be readable
+   * everywhere the worker will look: the same question the daily sweep asks
+   * before it deletes on an absence, answered in `shared/backfill.ts` so the
+   * two cannot come to different conclusions about one deployment.
+   *
+   * Said separately from the switch above on purpose. One is about code that
+   * does not exist yet and the other about data that has not caught up, and
+   * whoever flips the switch and is refused anyway has to be told which.
+   */
+  const finishedAt = await backfillFinishedAt(client, table('BACKFILL_STATE_TABLE'))
+  if (!backfillHasSettled(finishedAt, new Date(Date.now() - SWEEP_GRACE_MS).toISOString())) {
+    console.log(
+      JSON.stringify({ event: 'purge.refused', reason: 'backfill-unsettled', objectId, finishedAt }),
+    )
+    throw new Error(
+      'purge cannot run until the ObjectBlob backfill has finished and settled: a file stored' +
+        ' before those rows existed would be purged with its bytes left in the bucket',
+    )
   }
 
   /*

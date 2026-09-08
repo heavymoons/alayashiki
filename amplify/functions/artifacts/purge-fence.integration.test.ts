@@ -2,9 +2,9 @@ import { createHash } from 'node:crypto'
 
 import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb'
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
-import { WORKSPACE_ID } from '../../shared/constants'
+import { BACKFILL_COMPLETE_PHASE, SWEEP_GRACE_MS, WORKSPACE_ID } from '../../shared/constants'
 import { parentNamePk, parentNameSk, workspaceObjectId, wsUpdatedPk } from '../../shared/keys'
 import { startDdbProxy } from '../../testing/ddb'
 import type { DdbEvent, DdbProxy } from '../../testing/ddb'
@@ -157,6 +157,19 @@ beforeAll(async () => {
   useLocalEnvironment({ ...env, ARTIFACT_BUCKET: bucket })
   process.env.AWS_ENDPOINT_URL_DYNAMODB = proxy.endpoint
   process.env.AWS_ENDPOINT_URL_S3 = fake.endpoint
+  /*
+   * The switch flipped for this file, and only for this file.
+   *
+   * `PURGE_ENABLED` is `false` until the worker lands, and a request without a
+   * worker is worse than no purge at all — so the shipped value refuses. These
+   * tests are about what the request does when it is allowed to run, which
+   * means turning it on out loud rather than leaving the suite to pass because
+   * a gate answered first. The gates have their own file, and their own tests.
+   */
+  vi.doMock('../../shared/constants', async () => ({
+    ...(await vi.importActual<Record<string, unknown>>('../../shared/constants')),
+    PURGE_ENABLED: true,
+  }))
   ;({ handler: objects } = (await import('../objects/handler')) as never)
   ;({ handler: artifacts } = (await import('./handler')) as never)
   s3 = new S3Client({ endpoint: fake.endpoint })
@@ -205,6 +218,23 @@ beforeAll(async () => {
         childCount: 0,
         parentNamePk: parentNamePk(WORKSPACE_ID, 'root'),
         parentNameSk: parentNameSk('root', 'root'),
+      },
+    }),
+  )
+  /*
+   * The other gate, satisfied the way a real deployment satisfies it.
+   *
+   * `purgeObject` refuses until the `ObjectBlob` backfill has finished *and*
+   * settled, because a file stored before those rows existed would be purged
+   * with its bytes still in the bucket. The row is the backfill's own, and the
+   * moment is old enough to have settled.
+   */
+  await db.send(
+    new PutCommand({
+      TableName: tableName('BackfillState', suffix),
+      Item: {
+        phase: BACKFILL_COMPLETE_PHASE,
+        finishedAt: new Date(Date.now() - SWEEP_GRACE_MS - 60_000).toISOString(),
       },
     }),
   )

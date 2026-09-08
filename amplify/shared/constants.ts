@@ -611,6 +611,47 @@ export const TALLY_CHUNK_ITEMS = 24
 export const PURGE_SETTLE_MS = RESERVATION_MS + VOCABULARY_GRACE_MS
 
 /**
+ * How long a lapsed thing is left alone before its absence is acted on.
+ *
+ * One number for the daily sweep and for the purge gate, because they ask one
+ * question. The sweep collects an upload's leftovers and the `committed/`
+ * versions nothing names; the purge refuses to start until the backfill that
+ * wrote those names has stood for this long. Both are decisions taken on an
+ * absence, and an absence is only evidence once whatever should have written a
+ * row has had time to — which is the same length of time in both cases, and a
+ * day is several orders of magnitude clear of an index that lags by
+ * milliseconds.
+ */
+export const SWEEP_GRACE_MS = 24 * 60 * 60 * 1000
+
+/**
+ * Whether this deployment will carry out a purge at all.
+ *
+ * **It is `false`, and the thing that makes it `true` is the worker.** A purge
+ * request makes the content unreachable and writes down the job; a worker
+ * destroys the bytes, redacts the revisions and closes the job. Without the
+ * second half the first half is worse than nothing: the request commits, the
+ * title and the tags are gone, and then the job stays open for ever — the S3
+ * versions stay in the bucket, the revisions keep saying what they said, and
+ * the vocabulary withholds that object's tags from every reader until somebody
+ * notices. Refusing outright is the honest state to be in until there is
+ * something to finish it.
+ *
+ * **How it ends.** Work D of issue #23 lands the worker — the `bytes`,
+ * `revisions` and `verify` phases and the removal of `runCleanupJob`'s refusal
+ * to run a `purge` job — and whoever ships it flips this in the same change.
+ * Step 5 of the rollout in `DEVELOPMENT.md` is that moment. No test can decide
+ * it, because what it turns on is whether other code exists; the tests that
+ * exercise the request path say so out loud by turning it on for themselves.
+ *
+ * It is the outer of two refusals and says so, because the other one — the
+ * backfill gate — is about this deployment's data rather than about its code,
+ * and the day somebody flips this and is still refused, the message has to say
+ * which of the two answered.
+ */
+export const PURGE_ENABLED: boolean = false
+
+/**
  * What a captured task costs before any of its tags: a revision, the object
  * and the task facet. Every tag is a further row on top of these three.
  */

@@ -232,6 +232,17 @@ for (const [variable, model] of Object.entries(objectTables)) {
   grantIndexQuery(backend.objects.resources.lambda, model)
 }
 
+/*
+ * Read-only, and the one table in this function's reach that it never writes.
+ *
+ * `purgeObject` refuses until the backfill that gave every pre-existing key an
+ * `ObjectBlob` row has finished and settled — without it a purge walks the
+ * relation, reads nothing, and completes with the bytes still in the bucket.
+ * Asking is a read; writing the flag is the backfill's alone.
+ */
+backend.objects.addEnvironment('BACKFILL_STATE_TABLE', tables['BackfillState']!.tableName)
+tables['BackfillState']!.grantReadData(backend.objects.resources.lambda)
+
 // The workspace's own identity: its row, and the membership that says who may
 // change it.
 // So the settings page can say which domain passkeys bind to, and notice when

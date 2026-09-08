@@ -15,10 +15,11 @@ import {
 } from '@aws-sdk/lib-dynamodb'
 
 import {
-  BACKFILL_COMPLETE_PHASE,
+  SWEEP_GRACE_MS,
   VOCABULARY_GRACE_MS,
   WORKSPACE_ID,
 } from '../../shared/constants'
+import { backfillFinishedAt, backfillHasSettled } from '../shared/backfill'
 import { cleanupJobItem, resumeCleanupJobs } from '../shared/cleanup'
 import { newId } from '../../shared/ids'
 import {
@@ -30,8 +31,13 @@ import {
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
 const s3 = new S3Client({})
 
-/** How long after an upload lapses before its leftovers are collected. */
-const GRACE_MS = 24 * 60 * 60 * 1000
+/**
+ * How long after an upload lapses before its leftovers are collected.
+ *
+ * The purge gate waits out the same period for the same reason, which is why
+ * the number is `SWEEP_GRACE_MS` and lives where both can reach it.
+ */
+const GRACE_MS = SWEEP_GRACE_MS
 
 /**
  * How the invocation is divided, and why it is divided by time.
@@ -128,33 +134,6 @@ const clearSweepCursor = async (): Promise<void> => {
   await db.send(
     new DeleteCommand({ TableName: table('SWEEP_CURSOR_TABLE'), Key: { sweep: COMMITTED_SWEEP } }),
   )
-}
-
-/**
- * When the backfill finished, if it has.
- *
- * Until it does, a version with no `Artifact` row is indistinguishable from one
- * whose relation has simply not been written yet, and the only safe reading of
- * that is to leave it alone. The flag is what turns "I cannot tell" into "there
- * is nothing that names this", and it is read fresh on every run rather than
- * cached: a sweeper that had been running for a week would otherwise still be
- * acting on what was true when it started.
- *
- * The moment is returned rather than a yes, because the flag is not usable the
- * instant it goes up. The backfill verifies against the base table and writes
- * the flag as soon as that agrees — while the rows it wrote seconds earlier may
- * not yet be in the index the sweep asks. Its caller waits out the same grace
- * period it applies to everything else.
- */
-const backfillFinishedAt = async (): Promise<string | undefined> => {
-  const { Item } = await db.send(
-    new GetCommand({
-      TableName: table('BACKFILL_STATE_TABLE'),
-      Key: { phase: BACKFILL_COMPLETE_PHASE },
-      ConsistentRead: true,
-    }),
-  )
-  return Item?.finishedAt ? String(Item.finishedAt) : undefined
 }
 
 /**
@@ -1254,8 +1233,8 @@ export const handler = async () => {
 
   // The same cutoff the versions are judged by. The rows the backfill wrote have
   // to have had as long to reach the index as the bytes have had to sit there.
-  const finishedAt = await backfillFinishedAt()
-  const backfillSettled = finishedAt !== undefined && finishedAt <= cutoff
+  const finishedAt = await backfillFinishedAt(db, table('BACKFILL_STATE_TABLE'))
+  const backfillSettled = backfillHasSettled(finishedAt, cutoff)
 
   // Last, and given the rest of the run. It reads every version under
   // `committed/` and asks DynamoDB about each, so it has no end of its own —
