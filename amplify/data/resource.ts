@@ -232,9 +232,27 @@ const schema = a
       .authorization((allow) => [allow.authenticated()]),
 
     /**
-     * Never modified after creation, and no path exists that edits or deletes
-     * one — not through a tool, an API or an admin screen. History being
-     * unerasable is the security property standing in place of access control.
+     * A row nothing deletes, and only one thing edits.
+     *
+     * **No path deletes one** — not through a tool, an API or an admin screen —
+     * and no path edits one either, with a single exception the canon names:
+     * *purge is the single exception, and it is not a delete*. It destroys what
+     * a revision **said** — the body, the key a body over the inline limit was
+     * spilled to, and the snapshot of the artifact it pointed at — and leaves
+     * everything that says the revision happened: `revisionId`,
+     * `parentRevisionId` and so the whole chain, `createdAt`, and
+     * `createdByActorId`. And it adds rather than only removing: see
+     * `redactedAt` below, which is what keeps "the content is gone" and "there
+     * never was any" two different states.
+     *
+     * History being unerasable is the security property standing in place of
+     * access control, and that is what survives the exception. What it forbids
+     * is the past being *quietly rewritten* — a revision saying something other
+     * than what it said, with nothing to show for it. A destruction that leaves
+     * the shape of the history intact, records itself on every row it touched,
+     * and writes an `AuditEvent` nothing can purge does not do that. **Nothing
+     * else may write here.** A field added to this model is a field only a
+     * create sets, unless it is part of that one exception.
      */
     ObjectRevision: a
       .model({

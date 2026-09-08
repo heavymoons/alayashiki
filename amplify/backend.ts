@@ -415,16 +415,32 @@ backend.reconcile.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
 tables['Artifact']!.grantReadWriteData(backend.reconcile.resources.lambda)
 
 /**
- * And the revisions, which only the purge phases touch.
+ * And the revisions, which only the purge phases touch — two actions, named.
  *
- * A redaction is a write to every revision of one object: the body and the
- * artifact snapshot come off, and `redactedAt`, `redactedByActorId` and
- * `purgeJobId` go on. No index is granted because none is read — the walk is
- * over the object's own partition, which is the only read that can say it has
- * seen every revision there is.
+ * A redaction is a `Query` over the object's own partition and an `UpdateItem`
+ * per revision: the body and the artifact snapshot come off, and `redactedAt`,
+ * `redactedByActorId` and `purgeJobId` go on. That is the whole of it.
+ *
+ * **`grantReadWriteData` would include `DeleteItem`, and the canon says no path
+ * deletes a revision.** A capability nothing calls is still a capability, and
+ * this is the one table where its existence contradicts something the design
+ * promises rather than merely exceeding what the code needs. So the statement
+ * is written out instead of asked for by name — the same thing `grantIndexQuery`
+ * does above, for the same reason: the helper grants the shape it is named
+ * after, not the shape that is wanted.
+ *
+ * No index, because none is read: the walk is over the base table's own
+ * partition, which is the only read that can say it has seen every revision
+ * there is. `PutItem` is absent too — a purge writes no revision; the tombstone
+ * one belongs to the request, and the request is a different function.
  */
 backend.reconcile.addEnvironment('REVISION_TABLE', tables['ObjectRevision']!.tableName)
-tables['ObjectRevision']!.grantReadWriteData(backend.reconcile.resources.lambda)
+backend.reconcile.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:Query', 'dynamodb:UpdateItem'],
+    resources: [tables['ObjectRevision']!.tableArn],
+  }),
+)
 
 /**
  * Settling reservations is a write, not a read.

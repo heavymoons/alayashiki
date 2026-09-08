@@ -832,6 +832,17 @@ const runRevisions = async (
  * No cursor. Each row is deleted as its key is confirmed empty, so what is left
  * to do is what is left in the partition — the walk resumes by being a walk of
  * a shorter list, which is a place that cannot be stale.
+ *
+ * **And no lease condition, which is the one phase without one.** `bytes`
+ * conditions on the lease per key and `revisions` per revision, because both
+ * write down a place and a place written by a worker that has been overtaken is
+ * a place the new one did not reach. This phase writes no place, so there is
+ * nothing to be stale: two workers here are both in `verify`, both delete only
+ * a row whose key they have just seen come back empty, and deleting a row that
+ * is already gone succeeds. What must happen exactly once is the closing, and
+ * that is `finish`, which is conditioned. The asymmetry is worth reading twice,
+ * so the reason it is not the fault it looks like is written here rather than
+ * inferred.
  */
 const runVerify = async (
   client: DynamoDBDocumentClient,
@@ -1096,8 +1107,28 @@ export const runCleanupJob = async (
    * empty and a row that is not visible are not evidence that nothing is
    * coming — that is precisely what an eventually consistent read cannot tell
    * you — so the job carries a time the request worked out from the fence.
+   *
+   * **And a job carrying none does not finish.** Only a purge reaches this
+   * line — a `vocabulary` job ends at its first phase — and every purge request
+   * writes the moment, on both of its branches. So there is no such row today;
+   * what there could be is one written by something that has not been told, and
+   * reading a missing deadline as "nothing to wait for" would be the one
+   * direction this phase cannot fail in. The absence of a reason to wait is not
+   * a reason to stop waiting. It is refused rather than passed, and loudly,
+   * because nothing else will ever notice: the job simply stays open.
    */
-  if (held.notBefore && held.notBefore > stamp) {
+  if (!held.notBefore) {
+    console.error(
+      JSON.stringify({
+        event: 'cleanup.no_deadline',
+        jobId: held.jobId,
+        objectId: held.objectId,
+        kind: held.kind,
+      }),
+    )
+    return 'waiting'
+  }
+  if (held.notBefore > stamp) {
     console.log(
       JSON.stringify({ event: 'cleanup.waiting', jobId: held.jobId, until: held.notBefore }),
     )

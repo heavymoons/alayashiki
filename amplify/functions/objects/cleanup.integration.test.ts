@@ -806,7 +806,24 @@ describe.skipIf(!available)('what a reader is told while a job is open', () => {
       tags: ['topic:not-yours'],
       now: new Date().toISOString(),
     })
-    await db.send(new PutCommand({ TableName: tableName('CleanupJob', suffix), Item: action.Put!.Item }))
+    /*
+     * `notBefore`, because a purge request always writes one and this row has
+     * to be a row a request would write.
+     *
+     * `cleanupJobItem` does not add it — a `vocabulary` job owes no such wait,
+     * and `purgeObject` puts it on afterwards on both of its branches. A purge
+     * job without one is a shape production never produces, and the worker now
+     * refuses to finish it rather than reading a missing deadline as "nothing
+     * to wait for". Past, because what this test is about is a job whose wait
+     * is over: that is the state the sweep finds seventy minutes after the
+     * request, and it is what lets the run below close it.
+     */
+    await db.send(
+      new PutCommand({
+        TableName: tableName('CleanupJob', suffix),
+        Item: { ...action.Put!.Item, notBefore: '2020-01-01T00:00:00.000Z' },
+      }),
+    )
     await db.send(
       new UpdateCommand({
         TableName: tableName('TagStat', suffix),
@@ -1006,11 +1023,20 @@ describe.skipIf(!available)('two workers, one job', () => {
     for (const subject of subjects) expect(await tagRow(subject)).toBeUndefined()
     expect([...(await withheldTags(db)).tags]).not.toContain(subjects[0]!)
 
+    /*
+     * The moment passes, which is the only thing that ends this wait.
+     *
+     * Moved rather than removed. A purge job with no `notBefore` is a request
+     * that never happened properly, and the worker refuses to finish one — so
+     * taking the attribute away would not be "the hour is up", it would be the
+     * other thing this phase must never do.
+     */
     await db.send(
       new UpdateCommand({
         TableName: tableName('CleanupJob', suffix),
         Key: { jobPk: cleanupOpenPk(WORKSPACE_ID), jobId },
-        UpdateExpression: 'REMOVE notBefore',
+        UpdateExpression: 'SET notBefore = :past',
+        ExpressionAttributeValues: { ':past': '2020-01-01T00:00:00.000Z' },
       }),
     )
     // A job that did work held the lease while it did, and still holds it when

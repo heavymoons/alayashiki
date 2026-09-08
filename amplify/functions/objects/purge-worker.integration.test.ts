@@ -1058,6 +1058,54 @@ describe.skipIf(!available)('what appears after the sweep that looked for it', (
     await expireLease(String(job!.jobId))
     expect(await workOn(target.objectId, { now: settled() })).toBe('finished')
   }, 120_000)
+
+  it('refuses to finish a purge job that carries no moment at all', async () => {
+    /*
+     * The direction this phase may not fail in.
+     *
+     * `verify` exists to wait on a moment the request computed, because nothing
+     * observable can stand in for it. So a job with no moment is not a job with
+     * nothing to wait for — it is a request that did not happen properly, and
+     * reading the absence as permission would let a purge complete inside the
+     * window a presigned PUT can still write in.
+     *
+     * The shape is made here rather than found, because no writer produces one:
+     * `purgeObject` writes the moment on both of its branches. That is what a
+     * guard for a shape nothing writes has to be tested against — the row is
+     * the malformed input, not a stand-in for the guard.
+     */
+    const target = await file({ parent: 'root', title: 'no-moment.txt' })
+    const { jobId } = await purgeAndHandOver(target.objectId)
+    await db.send(
+      new UpdateCommand({
+        TableName: tableName('CleanupJob', suffix),
+        Key: { jobPk: cleanupOpenPk(WORKSPACE_ID), jobId },
+        UpdateExpression: 'REMOVE notBefore',
+      }),
+    )
+
+    // However far past every reservation the clock is, and however empty the
+    // bucket already is.
+    expect(await workOn(target.objectId, { now: settled() })).toBe('waiting')
+    const [held] = await openJobs(target.objectId)
+    expect(held).toBeDefined()
+    expect(held?.notBefore).toBeUndefined()
+    expect(await blobRows(target.objectId)).not.toEqual([])
+
+    // And with a moment on it, the same run finishes.
+    await expireLease(jobId)
+    await db.send(
+      new UpdateCommand({
+        TableName: tableName('CleanupJob', suffix),
+        Key: { jobPk: cleanupOpenPk(WORKSPACE_ID), jobId },
+        UpdateExpression: 'SET notBefore = :past',
+        ExpressionAttributeValues: { ':past': '2020-01-01T00:00:00.000Z' },
+      }),
+    )
+    expect(await workOn(target.objectId)).toBe('finished')
+    expect(await openJobs(target.objectId)).toEqual([])
+    expect(await blobRows(target.objectId)).toEqual([])
+  }, 120_000)
 })
 
 describe.skipIf(!available)('a delete whose vocabulary job never finished', () => {
@@ -1133,6 +1181,20 @@ describe.skipIf(!available)('a delete whose vocabulary job never finished', () =
     for (const row of await revisionRows(target.objectId)) {
       expect(row.content).toBeUndefined()
       expect(row.redactedAt).toBeTruthy()
+      /*
+       * And who took it away, on the branch that does not write the job.
+       *
+       * A job taken over is updated rather than put, so the actor has to be
+       * added to a row that already exists — a second place, easy to leave out
+       * and impossible to notice afterwards. The worker writes
+       * `redactedByActorId` only when the job carries one, so an inherited job
+       * without it redacts every revision unsigned and nothing complains. The
+       * schema promises a revision can say who destroyed its content without
+       * anybody going and finding the audit row; here is where that promise is
+       * kept or quietly dropped.
+       */
+      expect(row.redactedByActorId).toBe(owner)
+      expect(row.purgeJobId).toBe(jobId)
     }
   }, 120_000)
 })
