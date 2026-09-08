@@ -61,12 +61,17 @@ type WithheldAround = <T>(
   client: DynamoDBDocumentClient,
   read: () => Promise<T>,
 ) => Promise<{ value: T; tags: Set<string>; complete: boolean }>
+type VocabularySweep = (
+  cutoff: string,
+  deadline: number,
+) => Promise<{ examined: number; removed: number; drained: boolean }>
 
 let handler: Handler
 let resumeCleanupJobs: Resume
 let cleanupJobItem: JobItem
 let withheldTags: Withheld
 let withheldAround: WithheldAround
+let collectDeadVocabulary: VocabularySweep
 let proxy: DdbProxy
 
 const member = 'member-1'
@@ -298,6 +303,9 @@ beforeAll(async () => {
   ;({ resumeCleanupJobs, cleanupJobItem, withheldTags, withheldAround } = (await import(
     '../shared/cleanup'
   )) as never)
+  // The sweep that takes the emptied rows lives with the other sweeps, and this
+  // is the suite that has the writers and the readers it races with.
+  ;({ collectDeadVocabulary } = (await import('../reconcile/handler')) as never)
 
   await db.send(
     new PutCommand({
@@ -406,6 +414,87 @@ describe.skipIf(!available)('an add that was still on its way', () => {
     expect(object?.tags).toEqual([])
     const listed = (await call('Query', 'listTags', {})) as unknown as { items: { tag: string }[] }
     expect(listed.items.map((item) => item.tag)).not.toContain('topic:resurrect')
+  })
+})
+
+describe.skipIf(!available)('a sweep that decided before the row moved', () => {
+  it('does not take a row that was written again while it waited', async () => {
+    /*
+     * The order the owner found, with the real writers, the real cleanup and
+     * the real sweep.
+     *
+     * The sweep reads a row that is dead and settled and stops before its
+     * delete. In that gap the tag is used again and deleted again: the cleanup
+     * writes the count further down and stamps the row *now*, which starts its
+     * grace window over. The count is still not above zero, so a delete
+     * conditioned on the count alone takes it — and the create's add, still on
+     * its way, then writes the row back at one for an object that is a
+     * tombstone with no open job. What has to be asked of the row is everything
+     * the walk decided about it, the stamp included.
+     */
+    const ancient = '2020-01-01T00:00:00.000Z'
+    const cutoff = '2021-01-01T00:00:00.000Z'
+    await db.send(
+      new PutCommand({
+        TableName: tableName('TagStat', suffix),
+        Item: {
+          workspaceId: WORKSPACE_ID,
+          tag: 'topic:stamped',
+          count: 0,
+          lastUsedAt: ancient,
+          namespace: 'topic',
+        },
+      }),
+    )
+
+    let releaseDelete = () => {}
+    let releaseAdd = () => {}
+    const heldDelete = new Promise<void>((resolve) => {
+      releaseDelete = resolve
+    })
+    const heldAdd = new Promise<void>((resolve) => {
+      releaseAdd = resolve
+    })
+    let deleteReached = false
+    proxy.onRequest = (event) => {
+      if (event.table !== tableName('TagStat', suffix)) return undefined
+      // The sweep's own delete, held after it decided and before it acts.
+      if (event.operation === 'DeleteItem') {
+        deleteReached = true
+        return heldDelete
+      }
+      // A create's tally, which lands after the transaction that ordered it —
+      // the whole reason the row has to survive to absorb it.
+      if (event.operation === 'UpdateItem') return heldAdd
+      return undefined
+    }
+
+    // Old enough only for the row this test seeded: every other dead row in the
+    // table was stamped by this suite, minutes ago at most.
+    const sweeping = collectDeadVocabulary(cutoff, Date.now() + 30_000)
+    for (let waited = 0; waited < 200 && !deleteReached; waited += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    expect(deleteReached).toBe(true)
+
+    const creating = create('stamped again', ['topic:stamped'])
+    const doomed = await untilTagged('topic:stamped')
+    await remove(doomed)
+    // The cleanup took it further down and stamped it now: not above zero, and
+    // touched a moment ago.
+    expect(await tagCount('topic:stamped')).toBe(-1)
+    expect(await openJobs()).toEqual([])
+
+    releaseDelete()
+    await sweeping
+    releaseAdd()
+    await creating
+    proxy.onRequest = undefined
+
+    // The add landed on the row that was still there, and cancelled against it.
+    expect(await tagCount('topic:stamped')).toBe(0)
+    const listed = (await call('Query', 'listTags', {})) as unknown as { items: { tag: string }[] }
+    expect(listed.items.map((item) => item.tag)).not.toContain('topic:stamped')
   })
 })
 

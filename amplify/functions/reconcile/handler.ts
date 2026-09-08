@@ -1109,13 +1109,27 @@ export const collectDeadVocabulary = async (
               new DeleteCommand({
                 TableName: table(spec.table),
                 Key: { workspaceId: WORKSPACE_ID, [spec.key]: key },
-                // Between the read and this, an ordinary write can put the tag
-                // back — a plain `ADD` from any create or edit, outside every
-                // transaction. Without the condition that write loses its row
-                // and a live object's tag leaves every listing.
-                ConditionExpression: '#count <= :zero',
-                ExpressionAttributeNames: { '#count': 'count' },
-                ExpressionAttributeValues: { ':zero': 0 },
+                /*
+                 * Everything the walk decided, asked again of the row itself.
+                 *
+                 * Between the read and this, an ordinary write can put the tag
+                 * back — a plain `ADD` from any create or edit, outside every
+                 * transaction — and a cleanup job can lower it further while
+                 * stamping it now. The first leaves a count above zero; the
+                 * second leaves the count where it was and moves only the
+                 * stamp, which is a row that has just been touched and whose
+                 * grace window starts again. Conditioning on the count alone
+                 * would take that one, and the window derived from the writing
+                 * function's timeout would not be enforced at the moment it
+                 * decides anything.
+                 *
+                 * The same `cutoff` the walk filtered on, so the two cannot
+                 * come to different conclusions about the same row.
+                 */
+                ConditionExpression:
+                  '#count <= :zero AND (attribute_not_exists(#stamp) OR #stamp <= :cutoff)',
+                ExpressionAttributeNames: { '#count': 'count', '#stamp': spec.stamp },
+                ExpressionAttributeValues: { ':zero': 0, ':cutoff': cutoff },
               }),
             )
             removed += 1
