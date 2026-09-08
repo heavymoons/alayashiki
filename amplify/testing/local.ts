@@ -10,9 +10,17 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
 
 export const LOCAL_ENDPOINT = process.env.DDB_LOCAL_ENDPOINT ?? 'http://localhost:8123'
 
-export const localClient = (): DynamoDBClient =>
+/**
+ * A client for the local database, or for something standing in front of it.
+ *
+ * The endpoint is a parameter because a test that drives a handler's own code
+ * has to reach it the way the handler does — through the proxy, where a hook
+ * can act between two of its requests. Everything else about the client is the
+ * same, and saying it twice is how the two come to differ.
+ */
+export const localClient = (endpoint: string = LOCAL_ENDPOINT): DynamoDBClient =>
   new DynamoDBClient({
-    endpoint: LOCAL_ENDPOINT,
+    endpoint,
     region: 'ap-northeast-1',
     credentials: { accessKeyId: 'local', secretAccessKey: 'local' },
   })

@@ -16,6 +16,7 @@ import { createHash } from 'node:crypto'
 import {
   CAPTURE_MAX_ROUTING_TAGS,
   CAPTURE_MAX_TITLE_LENGTH,
+  CLEANUP_REQUEST_BUDGET_MS,
   CONTEXT_DEFAULT_INCLUDES_TASKS,
   DEFAULT_TASK_STATUS,
   DRIVE_PAGE_SIZE,
@@ -50,6 +51,7 @@ import type { AnchorPager, AnchorPositions, DrivenItem } from '../shared/anchors
 import { batchGetAll } from '../shared/batches'
 import type { BatchKey } from '../shared/batches'
 import { blobLive, blobReservation, reserveBlob } from '../shared/blobs'
+import { cleanupJobItem, pairWithheld, runCleanupJob, withheldAround } from '../shared/cleanup'
 import { bumpTagPairs, updateTagStats } from '../shared/tagstats'
 import { artifactSnapshotOf, recoverSnapshot } from '../shared/snapshots'
 import type { ArtifactSnapshot } from '../shared/snapshots'
@@ -307,6 +309,61 @@ const tagActions = (
       Delete: { TableName: table('OBJECT_TAG_TABLE'), Key: { workspaceObjectId: key, tag } },
     })),
   ]
+}
+
+/**
+ * What a deletion owes the vocabulary, written into the deletion itself.
+ *
+ * The action goes into the caller's transaction, beside the `ObjectTag` deletes
+ * whose consequences it describes. It cannot follow them — after that
+ * transaction commits, `ObjectTag` is empty and `Object.tags` is empty, and no
+ * read of this workspace could say which counts had just become wrong.
+ *
+ * Every object carries at least its `userId:` tag, so there is no case where
+ * nothing is owed and no branch here for one.
+ */
+const cleanupAfterDelete = (
+  objectId: string,
+  tags: readonly string[],
+  now: string,
+): { jobId: string; action: NonNullable<TransactWriteCommandInput['TransactItems']>[number] } => {
+  const jobId = newId()
+  return { jobId, action: cleanupJobItem({ jobId, objectId, kind: 'vocabulary', tags, now }) }
+}
+
+/**
+ * Carries the job the delete just wrote, without making the caller wait for a
+ * sweep.
+ *
+ * The same request, right after its transaction: this is work that request was
+ * already doing — badly, outside any transaction — so the latency is not new,
+ * and a job carried here is a job the schedule never sees. What is new is what
+ * happens when it does not finish. A failure is logged and left, because the
+ * delete has committed and telling the caller it failed would be a lie; the row
+ * is still open, and the sweep picks it up.
+ */
+const startCleanup = async (
+  job: { jobId: string },
+  objectId: string,
+  tags: readonly string[],
+  now: Date,
+): Promise<void> => {
+  try {
+    await runCleanupJob(
+      client,
+      { jobId: job.jobId, objectId, kind: 'vocabulary', phase: 'vocabulary', tags: [...tags], processed: 0 },
+      { now, deadline: Date.now() + CLEANUP_REQUEST_BUDGET_MS },
+    )
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        event: 'cleanup.request_failed',
+        jobId: job.jobId,
+        objectId,
+        message: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+      }),
+    )
+  }
 }
 
 /**
@@ -882,8 +939,10 @@ const deleteObject = async (event: ResolverEvent<DeleteArgs>) => {
   assertWritableKind(current.kind)
 
   const revisionId = newId()
-  const now = new Date().toISOString()
+  const at = new Date()
+  const now = at.toISOString()
   const before = await loadTags(objectId)
+  const cleanup = cleanupAfterDelete(objectId, before, now)
   const previous = await loadRevision(objectId, current.currentRevisionId)
 
   const items: NonNullable<TransactWriteCommandInput['TransactItems']> = [
@@ -929,6 +988,7 @@ const deleteObject = async (event: ResolverEvent<DeleteArgs>) => {
         ]
       : []),
     ...tagActions(objectId, now, before, []),
+    cleanup.action,
   ]
 
   try {
@@ -940,8 +1000,7 @@ const deleteObject = async (event: ResolverEvent<DeleteArgs>) => {
     throw error
   }
 
-  await updateTagStats(client, [], before, now)
-  await bumpTagPairs(client, before, [], now)
+  await startCleanup(cleanup, objectId, before, at)
   console.log(JSON.stringify({ event: 'object.deleted', objectId, actorId: member.memberId }))
   return { objectId, revisionId, updatedAt: now }
 }
@@ -996,10 +1055,10 @@ type TagsArgs = { prefix?: string | null; limit?: number | null; actorId?: strin
 /**
  * The tags in use, in order, optionally within one namespace.
  *
- * One Query over one partition. Rows whose count has fallen to zero are left
- * out rather than deleted: a tag that was used and then removed everywhere is
- * still a name someone chose, and re-suggesting it is better than inventing a
- * near-duplicate.
+ * One Query over one partition. A row whose count is not above zero is left out
+ * here and deleted by nothing on this path: a cleanup job lowers the count and
+ * leaves the row, because an add from a create can still be on its way to it,
+ * and the sweep takes the row once none can be.
  */
 /**
  * How many objects one pass will rewrite.
@@ -1099,12 +1158,23 @@ const countObjects = async (): Promise<{ total: number; complete: boolean }> => 
 const reviewVocabulary = async (event: ResolverEvent<{ limit?: number | null; actorId?: string | null }>) => {
   await requireMember(event)
 
-  const [tagRows, pairRows] = await Promise.all([
-    readAll(table('TAG_STAT_TABLE')),
-    readAll(table('TAG_PAIR_TABLE')),
-  ])
-
-  const tags = tagRows.rows.map((row) => ({ tag: String(row.tag), count: Number(row.count ?? 0) }))
+  // A tag an open job is about to correct is counted wrongly right now, and
+  // reporting it would put a number nobody can act on into the one report that
+  // exists to be acted on. A pair is as wrong as either of its tags. Read on
+  // both sides of the vocabulary, for the reason `withheldAround` gives.
+  const withheld = await withheldAround(client, async () =>
+    Promise.all([readAll(table('TAG_STAT_TABLE')), readAll(table('TAG_PAIR_TABLE'))]),
+  )
+  const [tagRows, pairRows] = withheld.value
+  const tags = tagRows.rows
+    // A name nothing carries is not vocabulary to tidy, whatever it once was.
+    // The rows outlive their last carrier now — a cleanup job lowers the count
+    // and leaves the row for the sweep — so this is what keeps a dead name from
+    // being reported as a near-duplicate of a live one, which is advice the
+    // reader cannot act on.
+    .filter((row) => Number(row.count ?? 0) > 0)
+    .filter((row) => !withheld.tags.has(String(row.tag)))
+    .map((row) => ({ tag: String(row.tag), count: Number(row.count ?? 0) }))
   // What the shares are measured against. The `userId:` counts were a tempting
   // stand-in and a wrong one: with more than one member each counts a share of
   // the objects, not the whole, and a share against the wrong denominator is
@@ -1117,11 +1187,16 @@ const reviewVocabulary = async (event: ResolverEvent<{ limit?: number | null; ac
   // fetched reads as two tags never recorded together, and a share against a
   // partial count is not a share. An incomplete read reports nothing and says
   // so, rather than reporting what it half-saw.
-  const complete = counted.complete && tagRows.complete && pairRows.complete
+  // The list of what to withhold counts the same way: half of it would leave a
+  // tag in the answer whose count is about to change, which is the case this
+  // whole report is not allowed to guess at.
+  const complete = counted.complete && tagRows.complete && pairRows.complete && withheld.complete
   const signals = complete
     ? vocabularySignals({
         tags,
-        pairs: pairRows.rows.map((row) => ({ pair: String(row.pair), count: Number(row.count ?? 0) })),
+        pairs: pairRows.rows
+          .filter((row) => !pairWithheld(String(row.pair), withheld.tags))
+          .map((row) => ({ pair: String(row.pair), count: Number(row.count ?? 0) })),
         totalObjects: counted.total,
       })
     : []
@@ -1291,18 +1366,47 @@ const listTags = async (event: ResolverEvent<TagsArgs>) => {
   const prefix = event.arguments.prefix
   const limit = Math.min(event.arguments.limit ?? 200, 500)
 
-  const { Items } = await client.send(
-    new QueryCommand({
-      TableName: table('TAG_STAT_TABLE'),
-      KeyConditionExpression: prefix
-        ? 'workspaceId = :ws AND begins_with(tag, :prefix)'
-        : 'workspaceId = :ws',
-      ExpressionAttributeValues: prefix
-        ? { ':ws': WORKSPACE_ID, ':prefix': prefix }
-        : { ':ws': WORKSPACE_ID },
-      Limit: limit,
-    }),
-  )
+  // A tag whose object has just been deleted still has a row here, with a count
+  // nothing has corrected yet. Suggesting it would offer a name for what was
+  // removed — and where the removal was a purge, the name is the thing being
+  // destroyed. It comes back when the job that owns it is done.
+  //
+  // Read on both sides of the rows it excludes from: a job that finished while
+  // they were being fetched is in neither the rows themselves nor a set read
+  // after them.
+  const withheld = await withheldAround(client, async () => {
+    const answer = await client.send(
+      new QueryCommand({
+        TableName: table('TAG_STAT_TABLE'),
+        KeyConditionExpression: prefix
+          ? 'workspaceId = :ws AND begins_with(tag, :prefix)'
+          : 'workspaceId = :ws',
+        ExpressionAttributeValues: prefix
+          ? { ':ws': WORKSPACE_ID, ':prefix': prefix }
+          : { ':ws': WORKSPACE_ID },
+        Limit: limit,
+      }),
+    )
+    return answer.Items
+  })
+  const Items = withheld.value
+
+  /*
+   * A list of what to withhold that ran out of pages is not a list.
+   *
+   * There is no field here to say so — `reviewVocabulary` has `complete` and
+   * this does not — so the answer is no tags rather than the tags it happened
+   * to reach. That is the same choice made there, at the only volume this
+   * answer has: a caller offered a name that should have been withheld cannot
+   * tell, and `suggest_tags` stands on exactly this call, so the name comes
+   * back to an agent as one the workspace already uses. Answering nothing costs
+   * a suggestion; answering from half the list costs the thing the withholding
+   * is for.
+   */
+  if (!withheld.complete) {
+    console.error(JSON.stringify({ event: 'listtags.withheld_incomplete' }))
+    return { items: [] }
+  }
 
   // "Recent" is summed on read, so the window can change without rewriting
   // anything: the buckets are the record, the window is a question about them.
@@ -1315,6 +1419,7 @@ const listTags = async (event: ResolverEvent<TagsArgs>) => {
   return {
     items: (Items ?? [])
       .filter((item) => Number(item.count ?? 0) > 0)
+      .filter((item) => !withheld.tags.has(String(item.tag)))
       .map((item) => ({
         tag: String(item.tag),
         count: Number(item.count ?? 0),
@@ -2928,22 +3033,38 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
     lastEditedByActorId: object.lastEditedByActorId ? String(object.lastEditedByActorId) : undefined,
   })
 
-  const { Items: tagRows } = await client.send(
-    new QueryCommand({
-      TableName: table('TAG_STAT_TABLE'),
-      KeyConditionExpression: 'workspaceId = :ws',
-      ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
-      Limit: 500,
-    }),
-  )
-
   // Workspace-wide, never per-member: tags exist for cross-agent retrieval, and
   // a vocabulary that differed by member would encourage the divergence they
   // are there to prevent.
+  //
+  // Except for the tags an open cleanup job still owes a correction on. This is
+  // what a session is oriented by, so a name here is a name agents will reuse —
+  // and the object that carried it has already gone. Read on both sides of the
+  // rows, as everywhere the vocabulary is answered from: a job that closed
+  // while they were being fetched is in the first set, one that opened is in
+  // the second.
+  const withheld = await withheldAround(client, async () => {
+    const answer = await client.send(
+      new QueryCommand({
+        TableName: table('TAG_STAT_TABLE'),
+        KeyConditionExpression: 'workspaceId = :ws',
+        ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+        Limit: 500,
+      }),
+    )
+    return answer.Items
+  })
+  const tagRows = withheld.value
+  // And where that list ran out of pages, no vocabulary at all. This section is
+  // one part of a larger answer, so dropping it costs a session its list of
+  // names and nothing else — while a half-excluded list would put a name in
+  // front of every agent that starts here, which is the widest reach any
+  // reader of this table has.
   const grouped = new Map<string, { tag: string; count: number }[]>()
   for (const row of tagRows ?? []) {
     if (Number(row.count ?? 0) <= 0) continue
     const tag = String(row.tag)
+    if (withheld.tags.has(tag)) continue
     // Machine-maintained namespaces name people and objects rather than
     // vocabulary; listing them would drown the part an agent has to choose from.
     if (/^(userId|objectId|user|finishedBy):/.test(tag)) continue
@@ -2994,12 +3115,14 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
       .filter((object) => !object.deletedAt && String(object.lastEditedByActorId) !== member.memberId)
       .slice(0, limit)
       .map(summarise),
-    vocabulary: Array.from(grouped.entries())
-      .map(([namespace, tags]) => ({
-        namespace,
-        tags: tags.sort((a, b) => b.count - a.count).slice(0, 25),
-      }))
-      .sort((a, b) => a.namespace.localeCompare(b.namespace)),
+    vocabulary: withheld.complete
+      ? Array.from(grouped.entries())
+          .map(([namespace, tags]) => ({
+            namespace,
+            tags: tags.sort((a, b) => b.count - a.count).slice(0, 25),
+          }))
+          .sort((a, b) => a.namespace.localeCompare(b.namespace))
+      : [],
   }
 }
 
@@ -4723,8 +4846,10 @@ const deleteNode = async (event: ResolverEvent<DeleteNodeArgs>) => {
 
   const workspace = await loadWorkspace()
   const previous = await loadRevision(objectId, current.currentRevisionId)
-  const now = new Date().toISOString()
+  const at = new Date()
+  const now = at.toISOString()
   const before = await loadTags(objectId)
+  const cleanup = cleanupAfterDelete(objectId, before, now)
 
   const deleteRevisionId = newId()
   const items: NonNullable<TransactWriteCommandInput['TransactItems']> = [
@@ -4784,6 +4909,7 @@ const deleteNode = async (event: ResolverEvent<DeleteNodeArgs>) => {
     ...(facet.parentNamePk ? [childCountDelta(parentObjectId, -1)] : []),
     treeVersionCas(Number(workspace.treeVersion ?? 0)),
     ...tagActions(objectId, now, before, []),
+    cleanup.action,
   ]
 
   try {
@@ -4799,8 +4925,7 @@ const deleteNode = async (event: ResolverEvent<DeleteNodeArgs>) => {
     throw error
   }
 
-  await updateTagStats(client, [], before, now)
-  await bumpTagPairs(client, before, [], now)
+  await startCleanup(cleanup, objectId, before, at)
   console.log(JSON.stringify({ event: 'node.deleted', objectId, kind: current.kind, actorId: member.memberId }))
   return { objectId, revisionId: deleteRevisionId, updatedAt: now }
 }

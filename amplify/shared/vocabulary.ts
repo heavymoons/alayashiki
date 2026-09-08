@@ -396,3 +396,26 @@ export const topicPairs = (tags: readonly string[]): string[] => {
   }
   return pairs
 }
+
+/** One row a delete has made wrong, and which table it is in. */
+export type VocabularyTarget = { kind: 'tag' | 'pair'; key: string }
+
+/**
+ * Everything one object's tags oblige a cleanup job to correct, in a fixed
+ * order.
+ *
+ * The order is the whole point: a job's progress is a position in this list, so
+ * the same list has to come back from the same tags on the next invocation, in
+ * another Lambda, days later. Both halves are already deterministic — the tags
+ * in the order the job stored them, then `topicPairs`, which sorts — and this
+ * says so in one place rather than leaving each caller to concatenate them the
+ * same way and hope.
+ *
+ * Tags come first because they are what the object had; the pairs are derived
+ * from them, and forty tags derive up to seven hundred and eighty pairs. That
+ * ratio is why this is a job at all.
+ */
+export const vocabularyTargets = (tags: readonly string[]): VocabularyTarget[] => [
+  ...tags.map((tag) => ({ kind: 'tag' as const, key: tag })),
+  ...topicPairs(tags).map((pair) => ({ kind: 'pair' as const, key: pair })),
+]

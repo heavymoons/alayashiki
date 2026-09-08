@@ -1,5 +1,7 @@
 import { defineFunction } from '@aws-amplify/backend'
 
+import { WRITE_REQUEST_TIMEOUT_SECONDS } from '../../shared/constants'
+
 /**
  * Every write to an Object, and the reads that page over them.
  *
@@ -12,6 +14,10 @@ export const objects = defineFunction({
   name: 'objects',
   entry: './handler.ts',
   runtime: 22,
-  timeoutSeconds: 30,
+  // The sweep that removes dead vocabulary rows waits out a multiple of this,
+  // because a create's tally lands after its transaction and may still be on
+  // its way when the object is already deleted. The two have to be the same
+  // number, so there is one of it.
+  timeoutSeconds: WRITE_REQUEST_TIMEOUT_SECONDS,
   resourceGroupName: 'data',
 })

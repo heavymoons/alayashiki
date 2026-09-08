@@ -244,6 +244,19 @@ is what makes the next one safe.
    If it ever answers with `missing` above zero, the flag will never go up: something the writing
    passes should have covered was not. Delete the `BackfillState` rows and run it from the start
    rather than pressing on.
+
+   **The vocabulary passes are also the repair for the drift that came before them.** Counts were
+   maintained best-effort by every write, so they are short wherever one of those failed, and a row
+   that fell to zero was never removed. Deletion no longer works that way — it records what it owes
+   in the same transaction and a worker carries it out — but nothing retroactively corrects what
+   drifted while it did. These passes are the correction, and they are re-runnable for exactly that
+   reason: delete the `BackfillState` rows and invoke it again, which recounts every tag from the
+   `ObjectTag` rows that are actually there and drops the rows whose carriers are gone.
+
+   **Check that no cleanup job is open before running them.** They write counts as absolute values,
+   and a half-applied `vocabulary` job applies the rest of its decrements afterwards — which would
+   take a shared tag below what its objects say. The `CleanupJob` partition answers that question
+   strongly consistently, and `reconcile-artifacts` empties it within the hour.
 4. **The sweep for ownerless versions opens itself, a day later.** `reconcile-artifacts` reads the
    flag on every run, and acts on it only once the flag has stood for the same grace period it
    applies to bytes. The backfill verifies against the base table and raises the flag the moment

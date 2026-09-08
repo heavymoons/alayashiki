@@ -14,8 +14,13 @@ import {
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb'
 
-import { BACKFILL_COMPLETE_PHASE, WORKSPACE_ID } from '../../shared/constants'
-import { bumpTagPairs, updateTagStats } from '../shared/tagstats'
+import {
+  BACKFILL_COMPLETE_PHASE,
+  VOCABULARY_GRACE_MS,
+  WORKSPACE_ID,
+} from '../../shared/constants'
+import { cleanupJobItem, resumeCleanupJobs } from '../shared/cleanup'
+import { newId } from '../../shared/ids'
 import {
   blobExpiryPk,
   blobStatePk,
@@ -54,11 +59,25 @@ const GRACE_MS = 24 * 60 * 60 * 1000
  * run past it. The overshoot is one row, and the headroom below is what absorbs
  * it.
  */
-const RUN_BUDGET_MS = 240 * 1000
+const RUN_BUDGET_MS = 260 * 1000
 const RESERVATION_BUDGET_MS = 80 * 1000
 const EPHEMERAL_BUDGET_MS = 80 * 1000
 /** Cheapest of the three: a query and a transaction each, and no bucket at all. */
 const PENDING_BUDGET_MS = 30 * 1000
+/**
+ * Usually nothing at all: the request that deleted the object runs its own job
+ * to the end, so what reaches here is what died halfway. It is a share rather
+ * than the rest of the run because one job is bounded — a tag list, and the
+ * pairs it makes — while what follows it is not.
+ */
+const CLEANUP_BUDGET_MS = 30 * 1000
+/**
+ * Two partitions read in key order, a conditional delete on the few rows that
+ * qualify, and a place kept between runs — so time spent here is never time
+ * lost. Small because in the ordinary hour there is nothing at or below zero
+ * that is also older than the grace window.
+ */
+const VOCABULARY_BUDGET_MS = 20 * 1000
 
 /** One query's worth of work list. Not a cap on the run — the run is capped by the clock. */
 const WORK_PAGE = 200
@@ -919,21 +938,23 @@ const buryAbandoned = async (objectId: string, now: string): Promise<boolean> =>
               Key: { workspaceObjectId: String(row.workspaceObjectId), tag: String(row.tag) },
             },
           })),
+          // And what those rows were counted in, written down here because
+          // here is the last moment anything knows. This is the third door on
+          // the same rule — `deleteObject` and `deleteNode` are the other two —
+          // and it is the same door: the tallies are wrong the instant this
+          // commits, and a best-effort correction beside it would be a wrong
+          // number nothing ever finds. The job is picked up by the pass after
+          // this one, in this same invocation.
+          cleanupJobItem({
+            jobId: newId(),
+            objectId,
+            kind: 'vocabulary',
+            tags: (tagRows ?? []).map((row) => String(row.tag)),
+            now,
+          }),
         ],
       }),
     )
-
-    // The tallies follow the rows out. An ordinary delete lowers them, and a
-    // burial that did not would leave the workspace's vocabulary claiming a
-    // word nothing carries any more — permanently, since nothing else
-    // recounts. Best-effort, exactly as the ordinary path is: the transaction
-    // above is what settled the file, and a failed tally is a wrong number
-    // rather than a lost record.
-    const buried = (tagRows ?? []).map((row) => String(row.tag))
-    if (buried.length > 0) {
-      await updateTagStats(db, [], buried, now)
-      await bumpTagPairs(db, buried, [], now)
-    }
 
     return true
   } catch (error) {
@@ -992,9 +1013,161 @@ const collectAbandonedUploads = async (
 }
 
 /**
+ * The vocabulary rows nothing carries any more.
+ *
+ * A cleanup job lowers a count and leaves the row, deliberately: a create adds
+ * to `TagStat` after its own transaction, so an add can be on its way while the
+ * job runs, and the negative the job left is what cancels it. Removing the row
+ * there would let that add recreate it — a tag in the vocabulary whose only
+ * object is a tombstone. So the removal waits here, until nothing can still be
+ * on its way to the row.
+ *
+ * `VOCABULARY_GRACE_MS` is what "nothing can still be on its way" means, and it
+ * is derived from the write function's own timeout rather than chosen. The
+ * stamp it is measured against is the one every `ADD` writes, so a row somebody
+ * touched is a row this leaves alone by construction.
+ *
+ * A row with no stamp at all is old by definition: every write of these rows
+ * sets one, so an unstamped row predates all of them and no add is on its way
+ * to it.
+ *
+ * This is also what finally clears the drift from before any of this existed —
+ * counts that fell to zero under the best-effort updates and were never taken
+ * away.
+ */
+const VOCABULARY_SWEEPS = [
+  { sweep: 'tagstat', table: 'TAG_STAT_TABLE', key: 'tag', stamp: 'lastUsedAt' },
+  { sweep: 'tagpair', table: 'TAG_PAIR_TABLE', key: 'pair', stamp: 'lastSeenAt' },
+] as const
+
+/** Where a partition walk carries on from: the last key it finished, which is a key. */
+const readVocabularyCursor = async (sweep: string): Promise<string | undefined> => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: table('SWEEP_CURSOR_TABLE'),
+      Key: { sweep },
+      ConsistentRead: true,
+    }),
+  )
+  return Item?.keyMarker ? String(Item.keyMarker) : undefined
+}
+
+const saveVocabularyCursor = async (sweep: string, keyMarker: string): Promise<void> => {
+  await db.send(
+    new PutCommand({
+      TableName: table('SWEEP_CURSOR_TABLE'),
+      Item: { sweep, keyMarker, updatedAt: new Date().toISOString(), __typename: 'SweepCursor' },
+    }),
+  )
+}
+
+const clearVocabularyCursor = async (sweep: string): Promise<void> => {
+  await db.send(new DeleteCommand({ TableName: table('SWEEP_CURSOR_TABLE'), Key: { sweep } }))
+}
+
+/**
+ * Walks both tallies and takes the rows that are dead and settled.
+ *
+ * Exported so a test can hand it a deadline and a cutoff of its own; the
+ * boundaries worth pinning — a row inside the window, a row written back
+ * between the read and the delete — are otherwise only reachable by waiting.
+ */
+export const collectDeadVocabulary = async (
+  cutoff: string,
+  deadline: number,
+): Promise<{ examined: number; removed: number; drained: boolean }> => {
+  let examined = 0
+  let removed = 0
+  let drained = true
+
+  for (const spec of VOCABULARY_SWEEPS) {
+    const from = await readVocabularyCursor(spec.sweep)
+    let startKey: Record<string, unknown> | undefined = from
+      ? { workspaceId: WORKSPACE_ID, [spec.key]: from }
+      : undefined
+    let suspended = false
+
+    do {
+      const page = await db.send(
+        new QueryCommand({
+          TableName: table(spec.table),
+          KeyConditionExpression: 'workspaceId = :ws',
+          ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+          ExclusiveStartKey: startKey,
+          Limit: WORK_PAGE,
+        }),
+      )
+
+      for (const row of page.Items ?? []) {
+        examined += 1
+        const key = String(row[spec.key])
+        const stamp = row[spec.stamp] ? String(row[spec.stamp]) : ''
+
+        if (Number(row.count ?? 0) <= 0 && stamp <= cutoff) {
+          try {
+            await db.send(
+              new DeleteCommand({
+                TableName: table(spec.table),
+                Key: { workspaceId: WORKSPACE_ID, [spec.key]: key },
+                /*
+                 * Everything the walk decided, asked again of the row itself.
+                 *
+                 * Between the read and this, an ordinary write can put the tag
+                 * back — a plain `ADD` from any create or edit, outside every
+                 * transaction — and a cleanup job can lower it further while
+                 * stamping it now. The first leaves a count above zero; the
+                 * second leaves the count where it was and moves only the
+                 * stamp, which is a row that has just been touched and whose
+                 * grace window starts again. Conditioning on the count alone
+                 * would take that one, and the window derived from the writing
+                 * function's timeout would not be enforced at the moment it
+                 * decides anything.
+                 *
+                 * The same `cutoff` the walk filtered on, so the two cannot
+                 * come to different conclusions about the same row.
+                 */
+                ConditionExpression:
+                  '#count <= :zero AND (attribute_not_exists(#stamp) OR #stamp <= :cutoff)',
+                ExpressionAttributeNames: { '#count': 'count', '#stamp': spec.stamp },
+                ExpressionAttributeValues: { ':zero': 0, ':cutoff': cutoff },
+              }),
+            )
+            removed += 1
+          } catch (error) {
+            if (!(error instanceof Error && error.name === 'ConditionalCheckFailedException')) {
+              throw error
+            }
+            console.log(JSON.stringify({ event: 'reconcile.vocabulary_spared', key }))
+          }
+        }
+
+        // After the row, so a run with any budget at all advances by one, and
+        // the place saved is a key that outlives whatever it named.
+        if (Date.now() >= deadline) {
+          await saveVocabularyCursor(spec.sweep, key)
+          suspended = true
+          break
+        }
+      }
+
+      startKey = suspended ? undefined : (page.LastEvaluatedKey as Record<string, unknown> | undefined)
+    } while (startKey)
+
+    // Reaching the end is said by having no row, as everywhere else here.
+    if (!suspended && from) await clearVocabularyCursor(spec.sweep)
+    if (suspended) {
+      drained = false
+      break
+    }
+  }
+
+  return { examined, removed, drained }
+}
+
+/**
  * The daily sweep: bytes nothing names, from both directions.
  *
- * Four passes, because things stop being wanted in four different ways. A
+ * Six passes, because things stop being wanted in six different ways. A
  * reservation left behind is the writer's own record that it meant to write
  * something and did not, and settling it deletes the key it named. An expired
  * ephemeral upload was wanted and its week is up — that one is a promise being
@@ -1008,6 +1181,16 @@ const collectAbandonedUploads = async (
  * something to be reserved against, and then abandoned, is a record rather than
  * a stretch of bytes — nothing shows it, because the keys that would were
  * withheld, and nothing removes it either until this does.
+ *
+ * The fifth is about no bytes at all. A delete records what it owes the
+ * vocabulary and the request carries it out; this is where a job whose request
+ * died is picked up, which is the only reason a delete is allowed to hand work
+ * to somebody who is not there yet.
+ *
+ * The sixth takes the rows those jobs emptied. It is separate from them, and
+ * later than them by a window, because a create's tally lands after its own
+ * transaction: the row has to stay to absorb an add that is still on its way,
+ * and only time can say that none is.
  */
 export const handler = async () => {
   const bucket = table('ARTIFACT_BUCKET')
@@ -1052,6 +1235,23 @@ export const handler = async () => {
     share(PENDING_BUDGET_MS),
   )
 
+  // Cleanup jobs whose worker never finished. The lease is what keeps this from
+  // walking into one still going: it reads the job, cannot take it, and moves
+  // on rather than correcting the same counts a second time.
+  const cleanup = await resumeCleanupJobs(db, {
+    now: new Date(),
+    deadline: share(CLEANUP_BUDGET_MS),
+  })
+
+  // The tallies a cleanup job emptied and left, once nothing can still be on its
+  // way to them. It runs after the pass that empties them so that a row settled
+  // this hour is judged by this hour's clock, and its own grace window is what
+  // keeps it from taking one too early.
+  const vocabulary = await collectDeadVocabulary(
+    new Date(Date.now() - VOCABULARY_GRACE_MS).toISOString(),
+    share(VOCABULARY_BUDGET_MS),
+  )
+
   // The same cutoff the versions are judged by. The rows the backfill wrote have
   // to have had as long to reach the index as the bytes have had to sit there.
   const finishedAt = await backfillFinishedAt()
@@ -1083,6 +1283,13 @@ export const handler = async () => {
       expiredDrained: ephemeral.drained,
       pendingBuried: pending.buried,
       pendingDrained: pending.drained,
+      cleanupFinished: cleanup.finished,
+      cleanupSuspended: cleanup.suspended,
+      cleanupHeld: cleanup.held,
+      cleanupFailed: cleanup.failed,
+      vocabularyExamined: vocabulary.examined,
+      vocabularyRemoved: vocabulary.removed,
+      vocabularyDrained: vocabulary.drained,
     }),
   )
   return {
@@ -1101,5 +1308,12 @@ export const handler = async () => {
     expiredDrained: ephemeral.drained,
     pendingBuried: pending.buried,
     pendingDrained: pending.drained,
+    cleanupFinished: cleanup.finished,
+    cleanupSuspended: cleanup.suspended,
+    cleanupHeld: cleanup.held,
+    cleanupFailed: cleanup.failed,
+    vocabularyExamined: vocabulary.examined,
+    vocabularyRemoved: vocabulary.removed,
+    vocabularyDrained: vocabulary.drained,
   }
 }

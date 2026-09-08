@@ -12,7 +12,7 @@ import { objects } from '../functions/objects/resource'
 import { preferences } from '../functions/preferences/resource'
 import { viewer } from '../functions/viewer/resource'
 import { workspace } from '../functions/workspace/resource'
-import { TASK_STATUSES } from '../shared/constants'
+import { AUDIT_ACTIONS, CLEANUP_KINDS, CLEANUP_PHASES, TASK_STATUSES } from '../shared/constants'
 
 /**
  * A Cognito group nobody is ever placed in.
@@ -551,9 +551,18 @@ const schema = a
      * Only `topic:` tags pair. Every other namespace says where a record is
      * filed, and two records sharing a project are not thereby related.
      *
-     * Counts only ever rise. A pair records that things were seen together,
-     * and removing a tag later does not unmake the occasion — keeping it
-     * monotonic also means no drift to reconcile.
+     * Counted as a difference and not as an occasion: a pair rises when a write
+     * forms it and falls when a write breaks it, so the number says how many
+     * objects carry both subjects now. Anything else is not comparable with a
+     * tag's count, and redundancy divides one by the other.
+     *
+     * A row that falls to nothing is left at nothing, and taken later by the
+     * daily sweep. Not by the cleanup job that emptied it: a create adds to
+     * these tallies after its own transaction, so an add can still be on its
+     * way while the job runs, and the row's negative is what cancels it when it
+     * lands. Removing the row there lets that add write it back — a subject in
+     * the vocabulary whose only object is a tombstone. Readers hide anything
+     * not above zero, so nothing shows in the meantime.
      */
     TagPair: a
       .model({
@@ -688,6 +697,135 @@ const schema = a
         updatedAt: a.string().required(),
       })
       .identifier(['sweep'])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * What a deletion still owes, written by the transaction that deletes.
+     *
+     * Removing an object is bounded and happens in one transaction; putting the
+     * workspace back in order afterwards is not. Forty tags make seven hundred
+     * and eighty pairs, and a purge adds every S3 version of every artifact the
+     * object's revisions ever named — none of which fits beside the delete. So
+     * the delete records what is owed and something else carries it out, which
+     * is what makes the second half survive a Lambda dying in the middle of it.
+     *
+     * **One model for both kinds.** `vocabulary` is the after-work of an
+     * ordinary delete and `purge` is a redaction, and they differ only in what
+     * the phases after the first do. A second model would have its own lease,
+     * its own resumption and its own sweep — and one of the two would sit
+     * stopped while everybody watched the other.
+     *
+     * **The partition is the work list.** `jobPk` is one value for the
+     * workspace, so every open job is one strongly consistent `Query` away. A
+     * secondary index would have been cheaper and would not do: an index is
+     * eventually consistent, reading no rows from one proves nothing, and what
+     * is asked here — is there an open job holding a copy of this tag — is a
+     * question about absence. A finished job has no row, which is why nothing
+     * marks one as done.
+     */
+    CleanupJob: a
+      .model({
+        /** `WS#{workspaceId}#CLEANUP` — every open job, in one partition. */
+        jobPk: a.id().required(),
+        jobId: a.id().required(),
+        workspaceId: a.string().required(),
+        /** What the job is the aftermath of. Its object may already be a tombstone. */
+        objectId: a.string().required(),
+        kind: a.enum([...CLEANUP_KINDS]),
+        phase: a.enum([...CLEANUP_PHASES]),
+        /**
+         * The job's own copy of what the object was tagged with.
+         *
+         * The delete removes the `ObjectTag` rows and empties the cache on the
+         * object in the same transaction, so afterwards this is the only record
+         * of which counts are wrong — and it is written by that transaction for
+         * exactly that reason. It is dropped the moment the vocabulary phase
+         * ends: until then a reader is kept away from these tags, and past then
+         * nothing needs the strings again.
+         */
+        tags: a.string().array(),
+        /**
+         * How far into the job's own list of corrections it has got.
+         *
+         * A decrement is not idempotent, so this moves in the same
+         * `TransactWriteItems` as the decrements it accounts for — a place
+         * saved afterwards would let a resumption take a shared tag down twice
+         * and corrupt another object's count. It is a position and never a tag:
+         * a marker naming what is being erased would be the leak the erasure is
+         * for.
+         */
+        processed: a.integer(),
+        /** How many times a worker has taken this job. Nothing reads it; a person does. */
+        attempts: a.integer(),
+        /**
+         * Who is working on it, and until when.
+         *
+         * The scheduled resumption and a worker started by the delete itself
+         * both reach for the same job, and every write the worker makes is
+         * conditioned on still holding this. A lease rather than a lock,
+         * because the holder is a Lambda that may simply stop existing.
+         */
+        leaseOwner: a.string(),
+        leaseUntil: a.string(),
+        /**
+         * Before this moment the job cannot be finished, whatever it has done.
+         *
+         * A purge fences writes at a moment and then has to outlast the
+         * presigned PUTs handed out before it — bytes appear after the sweep
+         * that looked for them. Nothing sets it on a vocabulary job, which owes
+         * no such wait, and the worker honours it whoever wrote it.
+         */
+        notBefore: a.string(),
+        /** DynamoDB's own `LastEvaluatedKey`, handed back to it verbatim. Filled by purge. */
+        cursor: a.json(),
+        /**
+         * Where a walk of the bucket carries on from. Filled by purge.
+         *
+         * S3 pages by a pair of markers and not by a token, and nothing bounds
+         * how many versions one key has — so a purge that stops inside a key
+         * has to be able to say where inside it.
+         */
+        keyMarker: a.string(),
+        versionIdMarker: a.string(),
+        createdAt: a.string().required(),
+        updatedAt: a.string().required(),
+      })
+      .identifier(['jobPk', 'jobId'])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * That content was destroyed, who asked, and when.
+     *
+     * A purge is the one act in this system that takes something out of history
+     * rather than adding to it, and the record of it is what keeps that honest:
+     * "the past cannot be quietly rewritten" survives destroying content only
+     * while the destruction itself is written down where it cannot be
+     * destroyed. Nothing purges the purges.
+     *
+     * The shape follows `MembershipEvent`, which answers the same kind of
+     * question about who was let in. Nothing writes rows here yet — a deletion
+     * is a tombstone, and the revision that carries it already records who and
+     * when — so the first writer will be the purge request.
+     */
+    AuditEvent: a
+      .model({
+        workspaceId: a.id().required(),
+        /** `{occurredAt}#{eventId}`, so one workspace's record reads in order. */
+        eventSk: a.id().required(),
+        eventId: a.string().required(),
+        occurredAt: a.string().required(),
+        /** Never taken from the arguments — see "Audit fields cannot be supplied by the caller". */
+        actorId: a.string().required(),
+        action: a.enum([...AUDIT_ACTIONS]),
+        /** What was acted on, and the job that carried it out. */
+        objectId: a.string(),
+        jobId: a.string(),
+        /** What the actor said the reason was, where anything said it. */
+        note: a.string(),
+      })
+      .identifier(['workspaceId', 'eventSk'])
       .disableOperations(['queries', 'mutations', 'subscriptions'])
       .authorization((allow) => [allow.authenticated()]),
 

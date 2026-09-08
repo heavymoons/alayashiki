@@ -11,6 +11,7 @@ import {
   suggestTags,
   topicPairs,
   urlTag,
+  vocabularyTargets,
   weekAttribute,
 } from './vocabulary'
 
@@ -287,5 +288,38 @@ describe('topicPairs as a difference', () => {
       added: [],
       removed: [],
     })
+  })
+})
+
+describe('vocabularyTargets', () => {
+  it('names the tags first and the pairs they make after', () => {
+    expect(vocabularyTargets(['topic:b', 'topic:a'])).toEqual([
+      { kind: 'tag', key: 'topic:b' },
+      { kind: 'tag', key: 'topic:a' },
+      { kind: 'pair', key: 'topic:a|topic:b' },
+    ])
+  })
+
+  it('answers the same list to the same tags, which is what a position means', () => {
+    // A job's progress is an index into this. Two invocations days apart have
+    // nothing but the stored tags to rebuild it from, so a list that depended on
+    // anything else would resume somewhere it had never been.
+    const tags = ['project:x', 'topic:a', 'topic:b', 'topic:c']
+    expect(vocabularyTargets(tags)).toEqual(vocabularyTargets([...tags]))
+  })
+
+  it('counts what a delete at the tag limit owes', () => {
+    // Forty tags, all of them subjects: 40 rows and the 780 pairs they form.
+    // This is the number that decides the work cannot happen in the request's
+    // own transaction.
+    const tags = Array.from({ length: 40 }, (_, i) => `topic:t${String(i).padStart(2, '0')}`)
+    expect(vocabularyTargets(tags)).toHaveLength(40 + 780)
+  })
+
+  it('leaves filing tags without pairs', () => {
+    expect(vocabularyTargets(['project:x', 'type:decision'])).toEqual([
+      { kind: 'tag', key: 'project:x' },
+      { kind: 'tag', key: 'type:decision' },
+    ])
   })
 })

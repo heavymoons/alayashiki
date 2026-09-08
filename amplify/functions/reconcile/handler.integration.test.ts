@@ -7,11 +7,13 @@ import {
   QueryCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 
 import { BACKFILL_COMPLETE_PHASE, WORKSPACE_ID } from '../../shared/constants'
-import { blobExpiryPk, blobStatePk, pendingPk, workspaceObjectId } from '../../shared/keys'
-import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
+import { blobExpiryPk, blobStatePk, cleanupOpenPk, pendingPk, workspaceObjectId } from '../../shared/keys'
+import { startDdbProxy } from '../../testing/ddb'
+import type { DdbProxy } from '../../testing/ddb'
+import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { startFakeS3 } from '../../testing/s3'
 import type { FakeS3 } from '../../testing/s3'
 import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
@@ -56,12 +58,27 @@ type LegacyPass = (
   skipped: boolean
 }>
 
+type JobItem = (args: {
+  jobId: string
+  objectId: string
+  kind: 'vocabulary' | 'purge'
+  tags: readonly string[]
+  now: string
+}) => { Put?: { TableName: string; Item: Record<string, unknown> } }
+
 let handler: Handler
+let cleanupJobItem: JobItem
 let collectUnnamedCommitted: LegacyPass
 let collectExpiredEphemeral: ExpirySweep
 let collectLapsedReservations: ReservationSweep
 let fake: FakeS3
 let s3: S3Client
+let proxy: DdbProxy
+type VocabularySweep = (
+  cutoff: string,
+  deadline: number,
+) => Promise<{ examined: number; removed: number; drained: boolean }>
+let collectDeadVocabulary: VocabularySweep
 
 const longAgo = '2020-01-01T00:00:00.000Z'
 const wellAhead = '2999-01-01T00:00:00.000Z'
@@ -112,19 +129,30 @@ beforeAll(async () => {
   if (!available) return
   await createTables(client, suffix)
   fake = await startFakeS3(bucket)
+  proxy = await startDdbProxy(LOCAL_ENDPOINT)
   useLocalEnvironment({ ...env, ARTIFACT_BUCKET: bucket })
   process.env.AWS_ENDPOINT_URL_S3 = fake.endpoint
+  // The handler builds its client at import, so the proxy has to be the
+  // endpoint before that. It forwards everything until a test hooks it.
+  process.env.AWS_ENDPOINT_URL_DYNAMODB = proxy.endpoint
   ;({
     handler,
     collectUnnamedCommitted,
     collectExpiredEphemeral,
     collectLapsedReservations,
+    collectDeadVocabulary,
   } = (await import('./handler')) as never)
+  ;({ cleanupJobItem } = (await import('../shared/cleanup')) as never)
   s3 = new S3Client({})
 }, 60_000)
 
+afterEach(() => {
+  proxy.onRequest = undefined
+})
+
 afterAll(async () => {
   if (!available) return
+  await proxy.close()
   await dropTables(client, suffix)
   await fake.close()
 })
@@ -908,6 +936,15 @@ describe.skipIf(!available)('a file whose upload never arrived', () => {
         },
       }),
     )
+    // Something else carries it too, so what the count comes to says whether
+    // one carrier was taken off it — rather than whether a row was removed,
+    // which is a different guard's to say.
+    await db.send(
+      new PutCommand({
+        TableName: tableName('TagStat', suffix),
+        Item: { workspaceId: WORKSPACE_ID, tag: 'userId:member-1', count: 2 },
+      }),
+    )
 
     const result = await handler()
     expect(Number(result.pendingBuried)).toBeGreaterThan(0)
@@ -934,9 +971,11 @@ describe.skipIf(!available)('a file whose upload never arrived', () => {
     )
     expect(Items).toEqual([])
 
-    // And the count that tag was carried in comes down with them. Nothing else
-    // recounts, so a burial that skipped this would leave the vocabulary naming
-    // a word nothing carries, for good.
+    // And the count that tag was carried in comes down with them — through a
+    // cleanup job written by this same transaction, which the pass after this
+    // one carries out in this same invocation. This is the third door on the
+    // rule the other two deletes go through, and a burial that only tried
+    // would leave the vocabulary naming a word one fewer object carries.
     const { Item: stat } = await db.send(
       new GetCommand({
         TableName: tableName('TagStat', suffix),
@@ -944,7 +983,7 @@ describe.skipIf(!available)('a file whose upload never arrived', () => {
         ConsistentRead: true,
       }),
     )
-    expect(Number(stat?.count)).toBe(-1)
+    expect(Number(stat?.count)).toBe(1)
   })
 
   it('leaves one that is still being waited for', async () => {
@@ -981,5 +1020,201 @@ describe.skipIf(!available)('a file whose upload never arrived', () => {
     await handler()
 
     expect((await objectRow('obj-published'))?.deletedAt).toBeUndefined()
+  })
+})
+
+describe.skipIf(!available)('a cleanup job whose worker never came back', () => {
+  it('finishes it, which is why a delete may hand work to somebody else', async () => {
+    // Written by the delete's own builder rather than by hand: what this pass
+    // has to work on is the row a real delete leaves, and a fixture shaped by
+    // the test would be a fixture shaped to pass.
+    const action = cleanupJobItem({
+      jobId: 'job-stalled',
+      objectId: 'obj-deleted',
+      kind: 'vocabulary',
+      tags: ['topic:left-behind'],
+      now: longAgo,
+    })
+    await db.send(new PutCommand({ TableName: tableName('CleanupJob', suffix), Item: action.Put!.Item }))
+    await db.send(
+      new PutCommand({
+        TableName: tableName('TagStat', suffix),
+        Item: { workspaceId: WORKSPACE_ID, tag: 'topic:left-behind', count: 1 },
+      }),
+    )
+
+    const result = await handler()
+    expect(Number(result.cleanupFinished)).toBe(1)
+
+    // The count came down. What becomes of a row that reaches zero is the
+    // worker's own test to make; what this one says is that the schedule
+    // reaches the worker at all.
+    const { Item: stat } = await db.send(
+      new GetCommand({
+        TableName: tableName('TagStat', suffix),
+        Key: { workspaceId: WORKSPACE_ID, tag: 'topic:left-behind' },
+        ConsistentRead: true,
+      }),
+    )
+    expect(Number(stat?.count ?? 0)).toBe(0)
+
+    const { Item: job } = await db.send(
+      new GetCommand({
+        TableName: tableName('CleanupJob', suffix),
+        Key: { jobPk: cleanupOpenPk(WORKSPACE_ID), jobId: 'job-stalled' },
+        ConsistentRead: true,
+      }),
+    )
+    expect(job).toBeUndefined()
+  })
+})
+
+describe.skipIf(!available)('a cleanup job that fails every time', () => {
+  it('costs the run that job and no more of it', async () => {
+    /*
+     * A job that cannot succeed, made by the delete's own builder.
+     *
+     * Two corrections for one tag is one `TransactWriteItems` naming the same
+     * item twice, which DynamoDB refuses outright and forever. What it stands
+     * in for is the ordinary case: two deletions sharing a `topic:` tag land
+     * close together, both transactions touch that row, and one is cancelled
+     * with `TransactionConflict` — which nothing retries. That one cannot be
+     * produced on demand; this one fails in the same place, every time.
+     */
+    const action = cleanupJobItem({
+      jobId: 'job-poisoned',
+      objectId: 'obj-poisoned',
+      kind: 'vocabulary',
+      tags: ['topic:twice', 'topic:twice'],
+      now: longAgo,
+    })
+    await db.send(new PutCommand({ TableName: tableName('CleanupJob', suffix), Item: action.Put!.Item }))
+
+    // The run reaches its end and says what happened. Without the job being
+    // caught here, this invocation would end inside the fifth pass — and the
+    // pass that walks `committed/`, the only thing that collects a version no
+    // object can reach, comes after it.
+    const result = await handler()
+    expect(Number(result.cleanupFailed)).toBe(1)
+
+    await db.send(
+      new DeleteCommand({
+        TableName: tableName('CleanupJob', suffix),
+        Key: { jobPk: cleanupOpenPk(WORKSPACE_ID), jobId: 'job-poisoned' },
+      }),
+    )
+  })
+})
+
+describe.skipIf(!available)('vocabulary rows nothing carries any more', () => {
+  const stat = (tag: string, count: number, lastUsedAt: string) =>
+    db.send(
+      new PutCommand({
+        TableName: tableName('TagStat', suffix),
+        Item: { workspaceId: WORKSPACE_ID, tag, count, lastUsedAt, namespace: 'topic' },
+      }),
+    )
+
+  const statRow = async (tag: string) => {
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: tableName('TagStat', suffix),
+        Key: { workspaceId: WORKSPACE_ID, tag },
+        ConsistentRead: true,
+      }),
+    )
+    return Item
+  }
+
+  const drop = (tag: string) =>
+    db.send(
+      new DeleteCommand({
+        TableName: tableName('TagStat', suffix),
+        Key: { workspaceId: WORKSPACE_ID, tag },
+      }),
+    )
+
+  it('takes the settled ones and leaves everything else', async () => {
+    await stat('topic:dead-and-settled', 0, longAgo)
+    await stat('topic:dead-but-recent', 0, wellAhead)
+    await stat('topic:alive', 3, longAgo)
+
+    const result = await collectDeadVocabulary(new Date().toISOString(), Date.now() + 30_000)
+    expect(result.drained).toBe(true)
+
+    // Nothing carries it and nothing can still be on its way to it.
+    expect(await statRow('topic:dead-and-settled')).toBeUndefined()
+    // Inside the window, where an add from a create may still land — the
+    // negative is what that add cancels against, so the row stays.
+    expect(await statRow('topic:dead-but-recent')).toBeDefined()
+    // And a row something carries is not this pass's business at any age.
+    expect(Number((await statRow('topic:alive'))?.count)).toBe(3)
+
+    await drop('topic:dead-but-recent')
+    await drop('topic:alive')
+  })
+
+  it('keeps a row that was written back between the read and the delete', async () => {
+    await stat('topic:written-back', 0, longAgo)
+
+    proxy.onRequest = (event) => {
+      if (event.operation !== 'DeleteItem') return undefined
+      if (event.table !== tableName('TagStat', suffix)) return undefined
+      proxy.onRequest = undefined
+      // Another request tags something with it again, in the window between the
+      // read that saw nothing and the delete that acts on what it saw. A plain
+      // `ADD` outside any transaction, which is what every create and edit
+      // does — so this window is open in ordinary use and not only under a bug.
+      return db
+        .send(
+          new UpdateCommand({
+            TableName: tableName('TagStat', suffix),
+            Key: { workspaceId: WORKSPACE_ID, tag: 'topic:written-back' },
+            UpdateExpression: 'ADD #count :one',
+            ExpressionAttributeNames: { '#count': 'count' },
+            ExpressionAttributeValues: { ':one': 1 },
+          }),
+        )
+        .then(() => undefined)
+    }
+
+    await collectDeadVocabulary(new Date().toISOString(), Date.now() + 30_000)
+
+    // The row belongs to whatever carries it now. Deleting it would take a live
+    // object's tag out of every listing, with nothing to put it back.
+    expect(Number((await statRow('topic:written-back'))?.count)).toBe(1)
+    await drop('topic:written-back')
+  })
+
+  it('keeps its place inside the walk, not only between runs', async () => {
+    // Emptied first, so that what the walk meets in key order is what this test
+    // put there — the assertion below is about which row a run with no budget
+    // gets to, and every other row in the partition is noise in front of it.
+    const { Items } = await db.send(
+      new QueryCommand({
+        TableName: tableName('TagStat', suffix),
+        KeyConditionExpression: 'workspaceId = :ws',
+        ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+      }),
+    )
+    for (const row of Items ?? []) await drop(String(row.tag))
+
+    for (const tag of ['topic:dead-a', 'topic:dead-b', 'topic:dead-c']) await stat(tag, 0, longAgo)
+
+    // A budget already spent. Every pass here has to advance by at least one
+    // row whatever the clock says, and record where it got to — a walk that
+    // saved its place only at the end of a page would read the same opening
+    // range for ever.
+    const first = await collectDeadVocabulary(new Date().toISOString(), Date.now())
+    expect(first.removed).toBe(1)
+    expect(first.drained).toBe(false)
+
+    const second = await collectDeadVocabulary(new Date().toISOString(), Date.now())
+    expect(second.removed).toBe(1)
+
+    await collectDeadVocabulary(new Date().toISOString(), Date.now() + 30_000)
+    for (const tag of ['topic:dead-a', 'topic:dead-b', 'topic:dead-c']) {
+      expect(await statRow(tag)).toBeUndefined()
+    }
   })
 })
