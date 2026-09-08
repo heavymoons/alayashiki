@@ -532,11 +532,47 @@ describe.skipIf(!available)('a backlog larger than one run', () => {
     expect(fake.versions(keyOf(0))).toEqual([])
     expect(fake.versions(keyOf(backlog - 1))).toHaveLength(1)
 
-    let runs = 1
-    let result = first
-    while (!result.drained && runs < 200) {
+    /*
+     * The bound is the backlog, and it used to be a number of tries.
+     *
+     * Two hundred was a bound on the machine rather than on the code, and it
+     * was measured to be one: this suite run on its own collects seven to nine
+     * rows in a 50ms run, and the same code inside the full parallel
+     * integration run collects **two**, because every other suite is competing
+     * for the same processor, the same DynamoDB Local and the same loopback.
+     * Six hundred rows at two a run is three hundred, and the cap was two
+     * hundred — so the test failed for being run beside more work, which is
+     * not a fact about the sweep.
+     *
+     * What the sweep actually promises is that a run with any budget at all
+     * takes at least one row: it consults the clock *after* a row rather than
+     * before it. So six hundred rows cannot need more than six hundred runs
+     * however slow the machine is, and that is a cap the code guarantees. The
+     * assertion inside the loop is the same promise stated per run — every run
+     * either advances or finishes — which is strictly more than the old cap
+     * said, and it fails on the run that stalls rather than a hundred runs
+     * later on a number.
+     */
+    /*
+     * The promise the bound below rests on, asked of a run with nothing to
+     * spend at all.
+     *
+     * The sweep consults the clock *after* a row rather than before one, so
+     * every run takes at least one however little time it is given. That is
+     * what makes "six hundred rows need at most six hundred runs" a fact about
+     * the code — and without it the loop below would not merely be slow, it
+     * would not terminate, because a run that collects nothing leaves exactly
+     * as much to do as it found.
+     */
+    const spent = await collectExpiredEphemeral(bucket, now, Date.now())
+    expect(spent.collected).toBeGreaterThan(0)
+
+    let runs = 2
+    let result = spent
+    while (!result.drained && runs <= backlog) {
       result = await collectExpiredEphemeral(bucket, now, Date.now() + 50)
       runs += 1
+      expect(result.collected > 0 || result.drained).toBe(true)
     }
 
     // The point of the whole change: more than one run was needed, and the runs

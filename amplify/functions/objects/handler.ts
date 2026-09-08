@@ -42,7 +42,7 @@ import {
   captureMaxItems,
   personalGuideObjectId,
 } from '../../shared/constants'
-import type { ObjectKind, Retention, TaskStatus } from '../../shared/constants'
+import type { CleanupKind, ObjectKind, Retention, TaskStatus } from '../../shared/constants'
 import { storesInline, utf8ByteLength } from '../../shared/content'
 import {
   artifactKey,
@@ -345,26 +345,42 @@ const cleanupAfterDelete = (
 }
 
 /**
- * Carries the job the delete just wrote, without making the caller wait for a
+ * Carries the job the request just wrote, without making the caller wait for a
  * sweep.
  *
  * The same request, right after its transaction: this is work that request was
  * already doing — badly, outside any transaction — so the latency is not new,
  * and a job carried here is a job the schedule never sees. What is new is what
  * happens when it does not finish. A failure is logged and left, because the
- * delete has committed and telling the caller it failed would be a lie; the row
+ * write has committed and telling the caller it failed would be a lie; the row
  * is still open, and the sweep picks it up.
+ *
+ * **A purge comes here for the same reason and stops sooner.** Leaving it to
+ * the hourly sweep would mean the tag strings a purge exists to destroy sat in
+ * `TagStat`'s keys for up to an hour, and — because a reader withholds the tags
+ * of every open job whatever its kind — a shared tag that live objects carry
+ * would be missing from `list_tags`, `orient` and `review_vocabulary` for that
+ * hour too. The bounded half of the correction is the same size as the one a
+ * delete does here already. What it cannot do is finish: a purge may not
+ * complete before `notBefore`, which is an hour away by construction, so the
+ * best this run reaches is the wait. Everything after that is the sweep's, and
+ * the budget is what hands it over.
+ *
+ * Only the id and the kind are the caller's. Everything the run acts on — the
+ * phase, the position, the tags, `notBefore` — is read back inside the
+ * conditional write that takes the lease, because a job may have been inherited
+ * from a delete and be part-way through its list already.
  */
 const startCleanup = async (
   job: { jobId: string },
   objectId: string,
-  tags: readonly string[],
+  kind: CleanupKind,
   now: Date,
 ): Promise<void> => {
   try {
     await runCleanupJob(
       client,
-      { jobId: job.jobId, objectId, kind: 'vocabulary', phase: 'vocabulary', tags: [...tags], processed: 0 },
+      { jobId: job.jobId, objectId, kind, phase: 'vocabulary', tags: [], processed: 0 },
       { now, deadline: Date.now() + CLEANUP_REQUEST_BUDGET_MS },
     )
   } catch (error) {
@@ -373,6 +389,7 @@ const startCleanup = async (
         event: 'cleanup.request_failed',
         jobId: job.jobId,
         objectId,
+        kind,
         message: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
       }),
     )
@@ -1022,7 +1039,7 @@ const deleteObject = async (event: ResolverEvent<DeleteArgs>) => {
     throw error
   }
 
-  await startCleanup(cleanup, objectId, before, at)
+  await startCleanup(cleanup, objectId, 'vocabulary', at)
   console.log(JSON.stringify({ event: 'object.deleted', objectId, actorId: member.memberId }))
   return { objectId, revisionId, updatedAt: now }
 }
@@ -4967,7 +4984,7 @@ const deleteNode = async (event: ResolverEvent<DeleteNodeArgs>) => {
     throw error
   }
 
-  await startCleanup(cleanup, objectId, before, at)
+  await startCleanup(cleanup, objectId, 'vocabulary', at)
   console.log(JSON.stringify({ event: 'node.deleted', objectId, kind: current.kind, actorId: member.memberId }))
   return { objectId, revisionId: deleteRevisionId, updatedAt: now }
 }
@@ -5420,6 +5437,27 @@ const purgeObject = async (event: ResolverEvent<PurgeArgs>) => {
       actorId: member.memberId,
     }),
   )
+
+  /*
+   * And the job starts here rather than at the top of the next hour.
+   *
+   * The vocabulary correction is what cannot wait. Until it runs, the tag
+   * strings this purge exists to destroy are still in `TagStat`'s and
+   * `TagPair`'s keys — and every reader of the vocabulary withholds the tags of
+   * an open job whatever its kind, so a tag this file shared with live objects
+   * is missing from `list_tags`, `orient` and `review_vocabulary` for as long
+   * as the job is open. An hour of both, for work the delete path already does
+   * inside its own request.
+   *
+   * It will not finish. `notBefore` is the fence plus the longest reservation,
+   * so the most this reaches is the wait at `verify`, and on a large file it
+   * spends its budget somewhere before that. Either way the job stays open with
+   * its phase and its place written down, which is what the sweep is for — and
+   * a failure here is logged rather than raised, because the transaction above
+   * has committed and the purge has happened.
+   */
+  await startCleanup({ jobId }, objectId, 'purge', at)
+
   return { objectId, jobId, requestedAt: now, alreadyRequested: false }
 }
 

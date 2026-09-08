@@ -32,6 +32,12 @@ import { createTables, dropTables, tableEnvironment, tableName } from '../../tes
  * back from any reader — and are the two shapes of the request, a live file and
  * a tombstone, each doing the arithmetic their own state calls for. The worker
  * is deliberately never invoked: every one of these has to hold without it.
+ *
+ * **The request now carries its own job before it answers**, exactly as
+ * `deleteNode` does, so "before anything else has run" has to be arranged
+ * rather than assumed — `requestPurge` below kills that run where a worker
+ * really dies, at the write that takes the lease. What the run gets through
+ * when it is allowed to is a different claim with a suite of its own.
  */
 const suffix = `purge${Date.now()}`
 const bucket = 'alayashiki-purge-test'
@@ -74,6 +80,35 @@ const refusal = async (promise: Promise<unknown>): Promise<string> => {
 }
 
 type Written = { objectId: string; revisionId: string }
+
+/**
+ * The request, and nothing after it.
+ *
+ * `purgeObject` runs the job it writes before it answers — the vocabulary
+ * correction cannot wait an hour, because until it has run the tag strings a
+ * purge exists to destroy are still in `TagStat`'s keys. On a small file that
+ * run gets a good deal further than the vocabulary, which would answer half the
+ * questions below before they were asked: the job's phase, its copy of the
+ * tags, and whether a revision the request wrote is still the way it wrote it.
+ *
+ * So it is killed at the one write that stands between the transaction and the
+ * work — the `UpdateItem` that takes the lease. Nothing after it happens, the
+ * job is left exactly as the transaction wrote it, and a failure there is
+ * swallowed and logged by the handler, which is what it does in life too.
+ */
+const requestPurge = async (objectId: string, as = owner): Promise<{ jobId: string }> => {
+  const before = proxy.onRequest
+  proxy.onRequest = (event: DdbEvent) => {
+    if (event.operation === 'UpdateItem' && event.table === tableName('CleanupJob', suffix)) {
+      throw new Error('the request’s own run could not take the job')
+    }
+  }
+  try {
+    return (await call('Mutation', 'purgeObject', { objectId }, as)) as unknown as { jobId: string }
+  } finally {
+    proxy.onRequest = before
+  }
+}
 
 const objectRow = async (objectId: string): Promise<Record<string, unknown> | undefined> => {
   const { Item } = await db.send(
@@ -354,7 +389,7 @@ describe.skipIf(!available)('a purge requested on a live file', () => {
     const parent = target.parentObjectId
     const before = await treeVersion()
 
-    const requested = (await call('Mutation', 'purgeObject', { objectId: target.objectId })) as {
+    const requested = (await requestPurge(target.objectId)) as {
       objectId: string
       jobId: string
       alreadyRequested: boolean
@@ -433,7 +468,7 @@ describe.skipIf(!available)('a purge requested on a live file', () => {
       tags: ['topic:audited-alpha', 'topic:audited-beta'],
     })
 
-    const requested = (await call('Mutation', 'purgeObject', { objectId: target.objectId })) as {
+    const requested = (await requestPurge(target.objectId)) as {
       jobId: string
       requestedAt: string
     }
@@ -473,7 +508,7 @@ describe.skipIf(!available)('a purge requested on a live file', () => {
     })
 
     const wasThere = await revisions(target.objectId)
-    await call('Mutation', 'purgeObject', { objectId: target.objectId })
+    await requestPurge(target.objectId)
 
     const now = await revisions(target.objectId)
     expect(now).toHaveLength(wasThere.length + 1)
@@ -504,7 +539,7 @@ describe.skipIf(!available)('a purge requested on a file that was already delete
     const afterDelete = await treeVersion()
     const revisionsAfterDelete = (await revisions(target.objectId)).length
 
-    await call('Mutation', 'purgeObject', { objectId: target.objectId })
+    await requestPurge(target.objectId)
 
     /*
      * The whole reason the two shapes are separate.
@@ -603,7 +638,7 @@ describe.skipIf(!available)('a file that was never shown', () => {
     })) as unknown as Written
     expect(Number((await facetRow(home.objectId))?.childCount ?? -1)).toBe(0)
 
-    await call('Mutation', 'purgeObject', { objectId: waiting.objectId })
+    await requestPurge(waiting.objectId)
 
     expect((await objectRow(waiting.objectId))?.purgeState).toBe(PURGE_STATE_REQUESTED)
     expect(Number((await facetRow(home.objectId))?.childCount ?? -1)).toBe(0)
@@ -618,11 +653,11 @@ describe.skipIf(!available)('the same request, sent again', () => {
       tags: ['topic:resent'],
     })
 
-    const first = (await call('Mutation', 'purgeObject', { objectId: target.objectId })) as {
+    const first = (await requestPurge(target.objectId)) as {
       jobId: string
       alreadyRequested: boolean
     }
-    const second = (await call('Mutation', 'purgeObject', { objectId: target.objectId })) as {
+    const second = (await requestPurge(target.objectId)) as {
       jobId: string
       alreadyRequested: boolean
     }
@@ -681,7 +716,7 @@ describe.skipIf(!available)('a delete whose vocabulary job failed and stayed ope
     // The strings are in `TagStat`'s key, which is where a purge has to reach.
     expect(await tagStat(secretTag)).toBeDefined()
 
-    const requested = (await call('Mutation', 'purgeObject', { objectId: target.objectId })) as {
+    const requested = (await requestPurge(target.objectId)) as {
       jobId: string
     }
 
@@ -854,7 +889,7 @@ describe.skipIf(!available)('a write that lands while the purge is being prepare
 
     // And asking again, which is what the refusal says to do, destroys all of
     // it — the stranger's tag included.
-    await call('Mutation', 'purgeObject', { objectId: target.objectId })
+    await requestPurge(target.objectId)
     expect(await tagRows(target.objectId)).toHaveLength(0)
     expect((await objectRow(target.objectId))?.purgeState).toBe(PURGE_STATE_REQUESTED)
   })

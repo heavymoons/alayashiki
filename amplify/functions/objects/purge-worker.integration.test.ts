@@ -327,6 +327,21 @@ const purge = (objectId: string, as = owner) =>
   call('Mutation', 'purgeObject', { objectId }, as) as unknown as Promise<{ jobId: string }>
 
 /**
+ * The request, and then the hour before a sweep sees what it left.
+ *
+ * The request carries the job itself and holds the lease while it does, so a
+ * job it could not finish is a job nobody else may touch for five minutes.
+ * That is what stops the hourly sweep walking into a worker still going, and
+ * in life the hour passes on its own. Here it is skipped, which is the only
+ * part of the sequence a test has to fake.
+ */
+const purgeAndHandOver = async (objectId: string, as = owner): Promise<{ jobId: string }> => {
+  const requested = await purge(objectId, as)
+  await expireLease(requested.jobId)
+  return requested
+}
+
+/**
  * A moment past every reservation the fence has to outlive.
  *
  * The wait is a computed value and the worker holds to it, so a test that
@@ -410,16 +425,27 @@ beforeAll(async () => {
   })
 
   /*
-   * Said out loud, as every purge suite but the gates' one does.
+   * Two constants, said out loud, because both decide what these tests see.
    *
-   * `PURGE_ENABLED` ships `true` now that this worker exists, so this changes
-   * nothing today — and that is exactly why it is here. The day somebody turns
-   * it off for a deployment, these tests must fail because the worker broke,
-   * never because the request in front of them was refused.
+   * `PURGE_ENABLED` ships `true` now that this worker exists, so naming it
+   * changes nothing today — and that is exactly why it is here. The day
+   * somebody turns it off for a deployment, these tests must fail because the
+   * worker broke, never because the request in front of them was refused.
+   *
+   * `CLEANUP_REQUEST_BUDGET_MS` is nought, which is how this suite gets a job
+   * that has not been carried out yet. The request runs the job before it
+   * answers, exactly as a delete does, and with a real budget a small file's
+   * purge is all but finished by the time the caller has their answer — there
+   * would be nothing left here to resume, suspend or race. With no budget the
+   * run does what it may not put off (the vocabulary phase, whose strings are
+   * in `TagStat`'s keys until it has run) and hands the rest over, which is the
+   * state a sweep really finds. What the request gets through when it *does*
+   * have a budget has a describe of its own at the end, with the shipped value.
    */
   vi.doMock('../../shared/constants', async () => ({
     ...(await vi.importActual<Record<string, unknown>>('../../shared/constants')),
     PURGE_ENABLED: true,
+    CLEANUP_REQUEST_BUDGET_MS: 0,
   }))
   ;({ handler: objects } = (await import('./handler')) as never)
   ;({ handler: artifacts } = (await import('../artifacts/handler')) as never)
@@ -545,7 +571,7 @@ describe.skipIf(!available)('what a finished purge leaves', () => {
     await bytes.send(new DeleteObjectCommand({ Bucket: bucket, Key: `committed/${firstArtifact}` }))
     expect(fake.versions(`committed/${firstArtifact}`).some((v) => v.deleteMarker)).toBe(true)
 
-    const { jobId } = await purge(first.objectId)
+    const { jobId } = await purgeAndHandOver(first.objectId)
     expect(await workOn(first.objectId)).toBe('finished')
 
     // Gone: every version and every delete marker of every key it ever named.
@@ -605,7 +631,7 @@ describe.skipIf(!available)('what a finished purge leaves', () => {
     // It works while the bytes are there, so what changes below is the bytes.
     expect((await fetch(url)).status).toBe(200)
 
-    await purge(target.objectId)
+    await purgeAndHandOver(target.objectId)
     expect(await workOn(target.objectId)).toBe('finished')
 
     /*
@@ -628,7 +654,7 @@ describe.skipIf(!available)('stopping, and carrying on', () => {
     }
     expect(fake.versions(key).length).toBeGreaterThan(1_000)
 
-    await purge(target.objectId)
+    await purgeAndHandOver(target.objectId)
 
     // Killed partway through that one key, twice, at points chosen so that
     // neither lands on a page boundary.
@@ -676,7 +702,7 @@ describe.skipIf(!available)('stopping, and carrying on', () => {
       const keys = (await blobRows(target.objectId)).map((row) => String(row.s3Key))
       expect(keys.some((key) => key.startsWith(prefix))).toBe(true)
 
-      await purge(target.objectId)
+      await purgeAndHandOver(target.objectId)
 
       fake.onRequest = (event) => {
         if (event.operation === 'delete' && event.key.startsWith(prefix)) {
@@ -715,7 +741,7 @@ describe.skipIf(!available)('stopping, and carrying on', () => {
     expect(before.length).toBeGreaterThan(120)
     expect(before.some((row) => String(row.content ?? '').length > 9_000)).toBe(true)
 
-    await purge(target.objectId)
+    await purgeAndHandOver(target.objectId)
     expect(await workOn(target.objectId)).toBe('finished')
 
     // One more than there were: the request writes its own tombstone revision,
@@ -731,7 +757,7 @@ describe.skipIf(!available)('stopping, and carrying on', () => {
     const target = await file({ parent: 'root', title: 'suspending.txt' })
     let head: Written = target
     for (let i = 0; i < 6; i += 1) head = await describe_(head, `pass ${i}`)
-    await purge(target.objectId)
+    await purgeAndHandOver(target.objectId)
 
     /*
      * A budget already spent, over and over.
@@ -752,7 +778,10 @@ describe.skipIf(!available)('stopping, and carrying on', () => {
       await workOn(target.objectId, { deadline: Date.now() - 1 })
     }
 
-    expect([...seen].sort()).toEqual(['bytes', 'revisions', 'verify', 'vocabulary'])
+    // `vocabulary` is not among them: the request runs that phase itself before
+    // it answers, whatever budget it was given, because the tag strings are in
+    // `TagStat`'s keys until it has. What is left to resume is what follows.
+    expect([...seen].sort()).toEqual(['bytes', 'revisions', 'verify'])
     expect(await openJobs(target.objectId)).toEqual([])
     expect(await blobRows(target.objectId)).toEqual([])
     expect((await revisionRows(target.objectId)).every((row) => row.redactedAt)).toBe(true)
@@ -774,17 +803,28 @@ describe.skipIf(!available)('stopping, and carrying on', () => {
    * is the `bytes` phase writing down the key it has just finished. Each is
    * conditioned separately, so each is arrived at too late separately.
    */
-  for (const [nth, write, phase] of [
-    [2, 'the phase it has finished', 'vocabulary'],
-    [3, 'the key it has emptied', 'bytes'],
+  for (const [nth, write, marked] of [
+    [2, 'the key it has emptied', false],
+    [3, 'the phase it has finished', true],
   ] as const) {
     it(`does not write down ${write} once its five minutes have run out`, async () => {
+      /*
+       * One stretch of bytes, so the writes can be counted.
+       *
+       * The request has already done the vocabulary phase and left the job in
+       * `bytes`, so this run's `UpdateItem`s on the job's table are: the lease,
+       * then one `keyMarker` per key finished, then the advance out of `bytes`.
+       * A file with a single `committed/` key makes that sequence exactly three
+       * — which is what lets the second and the third be arrived at too late
+       * separately.
+       */
       const target = await file({
         parent: 'root',
-        title: `lapsing-${phase}.txt`,
-        tags: [`topic:lapsing-${phase}`],
+        title: `lapsing-${String(nth)}.txt`,
+        tags: [`topic:lapsing-${String(nth)}`],
       })
-      const { jobId } = await purge(target.objectId)
+      expect(await blobRows(target.objectId)).toHaveLength(1)
+      const { jobId } = await purgeAndHandOver(target.objectId)
 
       let updates = 0
       proxy.onRequest = (event: DdbEvent) => {
@@ -800,8 +840,10 @@ describe.skipIf(!available)('stopping, and carrying on', () => {
       proxy.onRequest = undefined
 
       const [job] = await openJobs(target.objectId)
-      expect(job?.phase).toBe(phase)
-      if (phase === 'bytes') expect(job?.keyMarker).toBeUndefined()
+      // Still in `bytes` either way, and what tells the two apart is whether
+      // the key it emptied was written down before the lease went.
+      expect(job?.phase).toBe('bytes')
+      expect(job?.keyMarker === undefined).toBe(!marked)
 
       // And it is still finishable by whoever comes next.
       await expireLease(jobId)
@@ -824,7 +866,7 @@ describe.skipIf(!available)('stopping, and carrying on', () => {
      * nothing from one proves nothing, which is the question both of these ask.
      */
     const target = await file({ parent: 'root', title: 'read-strongly.txt' })
-    await purge(target.objectId)
+    await purgeAndHandOver(target.objectId)
 
     const queries: DdbEvent[] = []
     proxy.onRequest = (event: DdbEvent) => {
@@ -853,7 +895,7 @@ describe.skipIf(!available)('stopping, and carrying on', () => {
      * get this wrong and the reason the check is not on the exception's name.
      */
     const target = await file({ parent: 'root', title: 'lapsing-revisions.txt' })
-    const { jobId } = await purge(target.objectId)
+    const { jobId } = await purgeAndHandOver(target.objectId)
 
     proxy.onRequest = (event: DdbEvent) => {
       if (event.operation !== 'TransactWriteItems') return undefined
@@ -886,7 +928,28 @@ describe.skipIf(!available)('stopping, and carrying on', () => {
     })
     expect(Number((await tagStat('topic:shared-count'))?.count)).toBe(2)
 
-    await purge(target.objectId)
+    /*
+     * The one test that needs the vocabulary phase still to do.
+     *
+     * Everywhere else this suite lets the request run that phase, because it
+     * always does. Here the hazard *is* that phase: a decrement is not
+     * idempotent, and two workers applying the same one takes a shared tag
+     * below what its objects say. So the request's own run is killed at its
+     * first chunk — the transaction that carries a correction and the position
+     * accounting for it together — and what is left is a job with its list
+     * untouched, which is what the two runs below then reach for.
+     */
+    proxy.onRequest = (event: DdbEvent) => {
+      if (event.operation !== 'TransactWriteItems') return undefined
+      const named = event.transactTables ?? []
+      if (!named.includes(tableName('CleanupJob', suffix))) return undefined
+      if (!named.includes(tableName('TagStat', suffix))) return undefined
+      throw new Error('the request’s own run died')
+    }
+    const { jobId } = await purge(target.objectId)
+    proxy.onRequest = undefined
+    expect(Number((await tagStat('topic:shared-count'))?.count)).toBe(2)
+    await expireLease(jobId)
 
     /*
      * Two runs of the same pass, started together.
@@ -913,7 +976,7 @@ describe.skipIf(!available)('what appears after the sweep that looked for it', (
     const target = await file({ parent: 'root', title: 'reappearing.txt' })
     const key = `committed/${await currentArtifact(target.objectId)}`
 
-    await purge(target.objectId)
+    await purgeAndHandOver(target.objectId)
 
     /*
      * The first run, taken before the wait is over.
@@ -968,7 +1031,7 @@ describe.skipIf(!available)('what appears after the sweep that looked for it', (
 
   it('will not finish before the moment the request worked out, whatever it can see', async () => {
     const target = await file({ parent: 'root', title: 'not-yet.txt' })
-    await purge(target.objectId)
+    await purgeAndHandOver(target.objectId)
 
     const [job] = await openJobs(target.objectId)
     expect(job?.notBefore).toBeTruthy()
@@ -1052,7 +1115,7 @@ describe.skipIf(!available)('a delete whose vocabulary job never finished', () =
     expect(await tagStat(secret)).toBeDefined()
 
     await expireLease(String(stranded!.jobId))
-    const { jobId } = await purge(target.objectId)
+    const { jobId } = await purgeAndHandOver(target.objectId)
     // The same job, taken over rather than a second one beside it.
     expect(jobId).toBe(String(stranded!.jobId))
     const [inherited] = await openJobs(target.objectId)
@@ -1071,5 +1134,116 @@ describe.skipIf(!available)('a delete whose vocabulary job never finished', () =
       expect(row.content).toBeUndefined()
       expect(row.redactedAt).toBeTruthy()
     }
+  }, 120_000)
+})
+
+/**
+ * What the request itself gets through, before it answers.
+ *
+ * Everything above runs with no request budget, so that there is a job left to
+ * resume. This is the other half: the request carries its own job, exactly as a
+ * delete does, and what it must not do is leave the vocabulary correction to an
+ * hourly sweep. Until that phase has run, the tag strings the purge exists to
+ * destroy are in `TagStat`'s and `TagPair`'s keys — and because a reader
+ * withholds the tags of every open job whatever its kind, a tag this file
+ * shared with objects that are still there is missing from `list_tags`,
+ * `orient` and `review_vocabulary` for as long as the job is open.
+ *
+ * It is a separate handler with the shipped budget and nothing else changed.
+ */
+describe.skipIf(!available)('the request carries its own job', () => {
+  let carried: Handler
+
+  beforeAll(async () => {
+    if (!available) return
+    vi.resetModules()
+    vi.doMock('../../shared/constants', async () => ({
+      ...(await vi.importActual<Record<string, unknown>>('../../shared/constants')),
+      PURGE_ENABLED: true,
+    }))
+    ;({ handler: carried } = (await import('./handler')) as never)
+  })
+
+  const withBudget = (fieldName: string, args: Record<string, unknown>) =>
+    carried({ typeName: 'Mutation', fieldName, arguments: args, identity: { sub: owner } })
+
+  it('corrects the vocabulary before it answers, rather than an hour later', async () => {
+    const mine = 'topic:carried-alone'
+    const shared = 'topic:carried-shared'
+    await withBudget('putFile', {
+      name: 'carried-bystander.txt',
+      bucket: 'root',
+      contentBase64: Buffer.from('bystander').toString('base64'),
+      tags: [shared],
+      declaredMimeType: 'text/plain',
+      retention: 'permanent',
+    })
+    const target = (await withBudget('putFile', {
+      name: 'carried.txt',
+      bucket: 'root',
+      contentBase64: Buffer.from('carried').toString('base64'),
+      tags: [mine, shared],
+      declaredMimeType: 'text/plain',
+      retention: 'permanent',
+    })) as unknown as Written
+
+    expect(await tagStat(mine)).toBeDefined()
+    expect(Number((await tagStat(shared))?.count)).toBe(2)
+    expect(await tagPair(mine, shared)).toBeDefined()
+
+    await withBudget('purgeObject', { objectId: target.objectId })
+
+    /*
+     * No worker is driven here. This is what a reader finds the instant the
+     * caller has their answer.
+     */
+    expect(await tagStat(mine)).toBeUndefined()
+    expect(await tagPair(mine, shared)).toBeUndefined()
+    // The shared one comes down rather than away, because something still
+    // carries it — and it stops being withheld, because the job no longer
+    // holds a copy of the tags.
+    expect(Number((await tagStat(shared))?.count)).toBe(1)
+
+    const [job] = await openJobs(target.objectId)
+    expect(job).toBeDefined()
+    expect(job?.tags).toBeUndefined()
+    expect(String(job?.phase)).not.toBe('vocabulary')
+  }, 120_000)
+
+  it('cannot finish one, and leaves what is left where the sweep will find it', async () => {
+    const target = (await withBudget('putFile', {
+      name: 'carried-unfinished.txt',
+      bucket: 'root',
+      contentBase64: Buffer.from('unfinished').toString('base64'),
+      declaredMimeType: 'text/plain',
+      retention: 'permanent',
+    })) as unknown as Written
+    const { jobId } = (await withBudget('purgeObject', {
+      objectId: target.objectId,
+    })) as unknown as { jobId: string }
+
+    /*
+     * However much budget it had, it may not complete: `notBefore` is the fence
+     * plus the longest reservation, an hour away by construction. So the job is
+     * always still here when the caller is answered, holding the lease it took
+     * — which is what stops the next sweep walking into a worker still going.
+     */
+    const [job] = await openJobs(target.objectId)
+    expect(job).toBeDefined()
+    expect(job?.notBefore).toBeTruthy()
+    expect(job?.leaseUntil).toBeTruthy()
+    // Asked of this job rather than of the sweep's tally: other suites above
+    // leave jobs of their own open, and a count over all of them would say
+    // nothing about this one.
+    // On the real clock, because that is the clock the lease was measured from:
+    // a run reading from an hour in the future would find it lapsed, which is
+    // exactly what the next line arranges on purpose.
+    expect(await workOn(target.objectId, { now: new Date() })).toBe('taken')
+
+    // And an hour later it is anybody's, and finishable.
+    await expireLease(jobId)
+    expect(await workOn(target.objectId)).toBe('finished')
+    expect(await openJobs(target.objectId)).toEqual([])
+    expect(await blobRows(target.objectId)).toEqual([])
   }, 120_000)
 })
