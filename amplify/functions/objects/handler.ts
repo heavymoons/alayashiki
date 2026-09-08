@@ -29,8 +29,13 @@ import {
   MAX_DRIVE_PAGES,
   MAX_INLINE_FILE_BYTES,
   OPEN_TASKS_SHOWN,
+  PURGED_TITLE,
+  PURGE_ENABLED,
+  PURGE_SETTLE_MS,
+  PURGE_STATE_REQUESTED,
   RESERVATION_MS,
   ROOT_OBJECT_ID,
+  SWEEP_GRACE_MS,
   TEMP_DIRECTORY_OBJECT_ID,
   WORKSPACE_GUIDE_OBJECT_ID,
   WORKSPACE_ID,
@@ -51,7 +56,14 @@ import type { AnchorPager, AnchorPositions, DrivenItem } from '../shared/anchors
 import { batchGetAll } from '../shared/batches'
 import type { BatchKey } from '../shared/batches'
 import { blobLive, blobReservation, reserveBlob } from '../shared/blobs'
-import { cleanupJobItem, pairWithheld, runCleanupJob, withheldAround } from '../shared/cleanup'
+import { backfillFinishedAt, backfillHasSettled } from '../shared/backfill'
+import {
+  cleanupJobItem,
+  openCleanupJobs,
+  pairWithheld,
+  runCleanupJob,
+  withheldAround,
+} from '../shared/cleanup'
 import { bumpTagPairs, updateTagStats } from '../shared/tagstats'
 import { artifactSnapshotOf, recoverSnapshot } from '../shared/snapshots'
 import type { ArtifactSnapshot } from '../shared/snapshots'
@@ -62,6 +74,7 @@ import {
   actorPk,
   actorSk,
   addressedTag,
+  cleanupOpenPk,
   finishedByTag,
   kindTitlePk,
   kindUpdatedPk,
@@ -672,8 +685,8 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
   ]
 
   await client.send(new TransactWriteCommand({ TransactItems: items }))
-  await updateTagStats(client, tags, [], now)
-  await bumpTagPairs(client, [], tags, now)
+  await updateTagStats(client, tags, [], now, { objectId })
+  await bumpTagPairs(client, [], tags, now, { objectId })
   console.log(JSON.stringify({ event: 'object.created', objectId, kind, actorId: member.memberId }))
   return { objectId, revisionId, updatedAt: now }
 }
@@ -762,7 +775,16 @@ const writeRevision = async (args: {
           ' tags = :tags',
         // Compare-and-swap on the revision the caller last saw. A mismatch is a
         // conflict, not a lost write.
-        ConditionExpression: 'currentRevisionId = :expected AND attribute_not_exists(deletedAt)',
+        //
+        // And the purge fence, for the three file writes that come through here
+        // — `describeFile`, `renameNode`, `moveNode`. It is stated as a
+        // condition rather than checked before the call because a check before
+        // the call is a TOCTOU: a purge landing between the read and this
+        // transaction would otherwise get a new revision written behind it, and
+        // the worker has already walked the pages it would have been on.
+        ConditionExpression:
+          'currentRevisionId = :expected AND attribute_not_exists(deletedAt)' +
+          ' AND attribute_not_exists(purgeState)',
         ExpressionAttributeValues: {
           ':rev': revisionId,
           ':title': args.title,
@@ -792,8 +814,8 @@ const writeRevision = async (args: {
     throw error
   }
   const changed = diffTags(args.beforeTags, args.afterTags)
-  await updateTagStats(client, changed.added, changed.removed, now)
-  await bumpTagPairs(client, args.beforeTags, args.afterTags, now)
+  await updateTagStats(client, changed.added, changed.removed, now, { objectId })
+  await bumpTagPairs(client, args.beforeTags, args.afterTags, now, { objectId })
   return { objectId, revisionId, updatedAt: now }
 }
 
@@ -1632,7 +1654,15 @@ const capture = async (event: ResolverEvent<CaptureArgs>) => {
 
   // Once, for the whole batch, and after the transaction: statistics are not
   // worth failing a write over.
-  await updateTagStats(client, mergeMachineTags(routingTags, member.memberId), [], now)
+  //
+  // The one call with no object to fence against, and the one that needs none.
+  // These tags belong to a batch of objects rather than to one, and every
+  // object in it is a task written a moment ago — while purge refuses anything
+  // that is not a file. There is no purged object whose tag string this could
+  // put back.
+  await updateTagStats(client, mergeMachineTags(routingTags, member.memberId), [], now, {
+    unfenced: 'a batch of tasks, and purge is for files',
+  })
   console.log(
     JSON.stringify({
       event: 'objects.captured',
@@ -2262,7 +2292,14 @@ const putFile = async (event: ResolverEvent<PutFileArgs>) => {
             UpdateExpression:
               'SET currentRevisionId = :rev, updatedAt = :now, wsUpdatedSk = :wsSk,' +
               ' kindUpdatedSk = :kindSk',
-            ConditionExpression: 'currentRevisionId = :expected',
+            // The node was made by `createNode` a moment ago, so the
+            // compare-and-swap is nearly always a formality — and the fence
+            // beside it is not. The bytes are in the bucket by now: a purge
+            // requested in between must stop this transaction, so that what is
+            // left is a reservation the collector takes rather than a revision
+            // naming bytes the purge went past.
+            ConditionExpression:
+              'currentRevisionId = :expected AND attribute_not_exists(purgeState)',
             ExpressionAttributeValues: {
               ':rev': revisionId,
               ':now': now,
@@ -4646,8 +4683,8 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
     throw error
   }
 
-  await updateTagStats(client, tags, [], now)
-  await bumpTagPairs(client, [], tags, now)
+  await updateTagStats(client, tags, [], now, { objectId })
+  await bumpTagPairs(client, [], tags, now, { objectId })
   console.log(
     JSON.stringify({
       event: 'node.created',
@@ -4871,7 +4908,12 @@ const deleteNode = async (event: ResolverEvent<DeleteNodeArgs>) => {
           'SET deletedAt = :now, updatedAt = :now, currentRevisionId = :rev,' +
           ' lastEditedByActorId = :actor, wsUpdatedSk = :wsSk, tags = :tags' +
           ' REMOVE kindUpdatedPk, kindUpdatedSk, kindTitlePk',
-        ConditionExpression: 'currentRevisionId = :expected AND attribute_not_exists(deletedAt)',
+        // The fence too: a purge already tombstones, so a delete arriving after
+        // one would write a second tombstone revision — content the purge's
+        // worker has no reason to look for again.
+        ConditionExpression:
+          'currentRevisionId = :expected AND attribute_not_exists(deletedAt)' +
+          ' AND attribute_not_exists(purgeState)',
         ExpressionAttributeValues: {
           ':now': now,
           // The tombstone is a revision like any other, and the object has to
@@ -4928,6 +4970,453 @@ const deleteNode = async (event: ResolverEvent<DeleteNodeArgs>) => {
   await startCleanup(cleanup, objectId, before, at)
   console.log(JSON.stringify({ event: 'node.deleted', objectId, kind: current.kind, actorId: member.memberId }))
   return { objectId, revisionId: deleteRevisionId, updatedAt: now }
+}
+
+type PurgeArgs = { objectId: string }
+
+/**
+ * Who may ask for content to be destroyed, decided from the request itself.
+ *
+ * `event.identity.sub` and nothing else. There is no `actorId` argument on this
+ * mutation to fall back to, and that absence is the design: an IAM-signed call
+ * carries no `sub`, so an agent is refused even when the key it presents
+ * belongs to the creator or to an admin. It makes the caller a fact about the
+ * request rather than a claim inside it, which is what destroying content
+ * needs — an agent should not be able to be talked into it.
+ *
+ * The same shape `requireAdmin` has in `members/handler.ts`, and deliberately
+ * not the shape `actorOf` has here.
+ */
+const purgeCaller = async (event: ResolverEvent<PurgeArgs>): Promise<Member> => {
+  const memberId = event.identity?.sub
+  if (!memberId) {
+    console.log(JSON.stringify({ event: 'purge.refused', reason: 'no-subject' }))
+    throw new Error('a purge is asked for by a person; an agent cannot request one')
+  }
+  const { Item } = await client.send(
+    new GetCommand({
+      TableName: table('MEMBER_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, memberId },
+      ConsistentRead: true,
+    }),
+  )
+  if (!Item || Item.status !== 'active') {
+    console.log(JSON.stringify({ event: 'purge.refused', reason: 'not-a-member', memberId }))
+    throw new Error('not an active member of this workspace')
+  }
+  return { memberId, role: String(Item.role), status: String(Item.status) }
+}
+
+/**
+ * That content was destroyed, written by the transaction that destroyed it.
+ *
+ * The one act here that takes something out of history rather than adding to
+ * it, so the record of it is what keeps "the past cannot be quietly rewritten"
+ * true. It is an action of the same transaction for the reason the cleanup job
+ * is: a record written a moment later is a record that is not written at all
+ * whenever the moment does not arrive.
+ */
+const purgeAuditItem = (args: {
+  actorId: string
+  objectId: string
+  jobId: string
+  occurredAt: string
+}): NonNullable<TransactWriteCommandInput['TransactItems']>[number] => {
+  const eventId = newId()
+  return {
+    Put: {
+      TableName: table('AUDIT_EVENT_TABLE'),
+      Item: {
+        workspaceId: WORKSPACE_ID,
+        eventSk: `${args.occurredAt}#${eventId}`,
+        eventId,
+        occurredAt: args.occurredAt,
+        // Never from an argument — the caller's own subject, resolved above.
+        actorId: args.actorId,
+        action: 'purge',
+        objectId: args.objectId,
+        jobId: args.jobId,
+        __typename: 'AuditEvent',
+      },
+      ConditionExpression: 'attribute_not_exists(eventSk)',
+    },
+  }
+}
+
+/**
+ * Everything a purge destroys that is bounded, in one transaction.
+ *
+ * The bound is the tag limit: forty tags is forty `ObjectTag` rows, and with
+ * the revision, the object, the facet, the parent's counter, the tree version,
+ * the audit row and the job that is forty-seven actions against a hundred. The
+ * tombstone branch writes no revision, touches no counter and no tree version,
+ * so its ceiling is forty-four — and its real worst case is four, because the
+ * delete took the tag rows already and `before` comes back empty. What
+ * has no bound — every S3 version of every artifact every revision ever named,
+ * the revisions themselves, seven hundred and eighty tag pairs — is the job's,
+ * and the job is written here so that the request cannot succeed without it.
+ *
+ * **Why any of it is here rather than all of it in the worker.** `listChanges`
+ * answers from the object row: `title`, `snippet` and the tag cache, without
+ * reading a revision. Leaving those for a worker leaves them readable for as
+ * long as the worker takes, and the feed keys that make them readable are ones
+ * this deliberately keeps. So the request is what makes the content
+ * unreachable, and the worker is what makes it gone.
+ */
+const purgeObject = async (event: ResolverEvent<PurgeArgs>) => {
+  /*
+   * The outer of two refusals: whether this deployment's *code* can finish one.
+   *
+   * Before anything is read and long before anything is written, because what a
+   * half-done purge leaves behind is not a failed request — it is a committed
+   * one with no second half. The title and the tags are gone, the job never
+   * closes, every S3 version stays in the bucket, and that object's tags stay
+   * withheld from the vocabulary for ever. `PURGE_ENABLED` says whether the
+   * worker that carries one out exists, and the change that lands it flips it.
+   */
+  if (!PURGE_ENABLED) {
+    console.log(JSON.stringify({ event: 'purge.refused', reason: 'not-enabled' }))
+    throw new Error(
+      'purge is not enabled in this deployment: the worker that carries one out has not been' +
+        ' deployed, and a request without it would destroy what a reader can see and leave the' +
+        ' bytes in place for ever',
+    )
+  }
+
+  const member = await purgeCaller(event)
+  const { objectId } = event.arguments
+  refuseRoot(objectId, 'purged')
+
+  // Not `loadObject`: that one refuses a tombstone, and a tombstone is one of
+  // the two states a purge is asked for from.
+  const { Item } = await client.send(
+    new GetCommand({
+      TableName: table('OBJECT_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, objectId },
+      ConsistentRead: true,
+    }),
+  )
+  if (!Item) throw new Error('object not found')
+  const current = Item as ObjectRow & { purgeState?: string }
+
+  if (current.kind !== 'file') {
+    // Everything below is file-shaped: the facet's artifact fields, the tree
+    // actions, the bytes the job will walk. A note or a task is deleted with
+    // `deleteObject`, and giving them a second, half-applicable path here would
+    // promise a destruction this does not perform.
+    throw new Error('only a file can be purged')
+  }
+
+  /*
+   * The second axis, and the only place in this system where who you are
+   * decides what may be done to data.
+   *
+   * Whoever placed it, or an admin. Admin alone would not be "each person can
+   * destroy their own mistake" but "any admin can destroy anybody's file", and
+   * the common case is the person who pasted a secret a minute ago — routing
+   * that through somebody else only makes the mistake live longer. The admin
+   * stays because the creator may have left.
+   */
+  if (current.createdByActorId !== member.memberId && member.role !== 'admin') {
+    console.log(
+      JSON.stringify({ event: 'purge.refused', reason: 'not-creator-or-admin', objectId, memberId: member.memberId }),
+    )
+    throw new Error('a purge is for whoever placed this file, or for an administrator')
+  }
+
+  /*
+   * The inner of the two: whether this deployment's *data* can be purged.
+   *
+   * `ObjectBlob` arrived after bytes had already been written, so a file stored
+   * before it names nothing at all. The worker walks that relation with a
+   * strongly consistent query, reads zero, and completes with every version of
+   * every artifact still in the bucket — a purge that reported success and
+   * destroyed none of the bytes. The backfill is what gives those keys their
+   * rows, and its flag has to have stood long enough for them to be readable
+   * everywhere the worker will look: the same question the daily sweep asks
+   * before it deletes on an absence, answered in `shared/backfill.ts` so the
+   * two cannot come to different conclusions about one deployment.
+   *
+   * Said separately from the switch above on purpose. One is about code that
+   * does not exist yet and the other about data that has not caught up, and
+   * whoever flips the switch and is refused anyway has to be told which.
+   */
+  const finishedAt = await backfillFinishedAt(client, table('BACKFILL_STATE_TABLE'))
+  if (!backfillHasSettled(finishedAt, new Date(Date.now() - SWEEP_GRACE_MS).toISOString())) {
+    console.log(
+      JSON.stringify({ event: 'purge.refused', reason: 'backfill-unsettled', objectId, finishedAt }),
+    )
+    throw new Error(
+      'purge cannot run until the ObjectBlob backfill has finished and settled: a file stored' +
+        ' before those rows existed would be purged with its bytes left in the bucket',
+    )
+  }
+
+  /*
+   * What is already outstanding for this object, read from the one partition
+   * that can prove there is nothing.
+   *
+   * Two questions at once. A purge already requested must not make a second job
+   * — two jobs over one object would each hold a copy of what the other is
+   * destroying — so a repeat answers with the first one. And a delete whose
+   * vocabulary job is still open is the case where the tag strings are in that
+   * job's copy and in `TagStat`'s keys with nothing else naming them, so the
+   * purge has to take that job over rather than start beside it.
+   */
+  const deleted = Boolean(current.deletedAt)
+  const open = await openCleanupJobs(client)
+  /*
+   * Whole, but only where being whole decides anything.
+   *
+   * The listing gives up past a thousand open jobs and says so, and swallowing
+   * that would be the mistake #46 found in `list_tags`. Refusing every purge on
+   * it is the opposite mistake: purge is what somebody reaches for a minute
+   * after pasting a secret, and a backlog of cleanup jobs is exactly when they
+   * are most likely to need it.
+   *
+   * Only the tombstone branch turns on the answer. There the delete has already
+   * taken the tag rows, so its `vocabulary` job is the last thing holding the
+   * strings — missing it because the listing was cut short leaves them in
+   * `TagStat`'s keys with nothing left that names them. A live file carries its
+   * own tags into the job this request writes, and a second request is refused
+   * by `attribute_not_exists(purgeState)` in the transaction rather than by
+   * this listing; a repeat that cannot find its job answers with no id, which
+   * is the same answer it gives for a job that has finished.
+   */
+  if (deleted && !open.complete) {
+    throw new Error('the open cleanup jobs could not be read whole; try again shortly')
+  }
+  const outstanding = open.jobs.filter((job) => job.objectId === objectId)
+  const openPurge = outstanding.find((job) => job.kind === 'purge')
+
+  if (current.purgeState) {
+    // Asking twice is not an error — the first answer may never have arrived.
+    // The job may also have finished and taken its row with it, which is why
+    // the id is allowed to be absent rather than invented.
+    console.log(JSON.stringify({ event: 'purge.repeated', objectId, jobId: openPurge?.jobId }))
+    return {
+      objectId,
+      jobId: openPurge?.jobId,
+      requestedAt: current.updatedAt,
+      alreadyRequested: true,
+    }
+  }
+
+  const at = new Date()
+  const now = at.toISOString()
+  const before = await loadTags(objectId)
+
+  /*
+   * The job, one way or the other.
+   *
+   * A live file's tags are being deleted by this very transaction, so the job
+   * has to carry them: afterwards nothing in the workspace could say which
+   * counts became wrong. An already-deleted file's delete did that already, and
+   * carried the same list into a `vocabulary` job — so if that job is still
+   * open, taking it over is how the strings reach the purge at all. "Deleted,
+   * therefore no vocabulary work" only holds while every delete's job succeeds,
+   * and a resumable job that failed and stayed open is the ordinary case it was
+   * made resumable for.
+   *
+   * Taking it over evicts whoever holds it: the lease it was read with is the
+   * condition, and the update removes it. A worker still applying chunks then
+   * fails its next one — `applyChunk` conditions on `leaseOwner = :me` — and,
+   * more to the point, fails the delete that would have ended the job and taken
+   * the purge's own row with it. Its finished chunks are kept, because
+   * `processed` is a position in a list this does not change.
+   */
+  const inherited = deleted ? outstanding.find((job) => job.kind === 'vocabulary') : undefined
+  const jobId = inherited?.jobId ?? newId()
+  const notBefore = new Date(at.getTime() + PURGE_SETTLE_MS).toISOString()
+
+  const jobAction: NonNullable<TransactWriteCommandInput['TransactItems']>[number] = inherited
+    ? {
+        Update: {
+          TableName: table('CLEANUP_JOB_TABLE'),
+          Key: { jobPk: cleanupOpenPk(WORKSPACE_ID), jobId: inherited.jobId },
+          UpdateExpression:
+            'SET kind = :purge, notBefore = :notBefore, updatedAt = :now REMOVE leaseOwner, leaseUntil',
+          ConditionExpression:
+            'attribute_exists(jobId) AND kind = :vocabulary AND #processed = :processed AND ' +
+            (inherited.leaseUntil ? 'leaseUntil = :lease' : 'attribute_not_exists(leaseUntil)'),
+          ExpressionAttributeNames: { '#processed': 'processed' },
+          ExpressionAttributeValues: {
+            ':purge': 'purge',
+            ':vocabulary': 'vocabulary',
+            ':processed': inherited.processed,
+            ':notBefore': notBefore,
+            ':now': now,
+            ...(inherited.leaseUntil ? { ':lease': inherited.leaseUntil } : {}),
+          },
+        },
+      }
+    : {
+        ...(cleanupJobItem({ jobId, objectId, kind: 'purge', tags: deleted ? [] : before, now }) as {
+          Put: { TableName: string; Item: Record<string, unknown>; ConditionExpression: string }
+        }),
+      }
+  if ('Put' in jobAction && jobAction.Put) {
+    // The clock the last phase waits on, fixed when the fence goes up rather
+    // than worked out later from what a worker happens to see.
+    jobAction.Put.Item = { ...jobAction.Put.Item, notBefore }
+  }
+
+  /*
+   * Everything the object row still answers with, taken off it.
+   *
+   * `title` is replaced rather than dropped: it is required on `Object` and on
+   * `ObjectSummary`, and making it nullable would break the contract for every
+   * reader to spare these few rows. `snippet` is a copy of the body that
+   * `listChanges` returns without reading a revision, `tags` is the feed's copy
+   * of the tag rows this transaction deletes, and `kindTitlePk` with
+   * `normalizedTitle` are the title index — a sparse key, so removing it is
+   * what takes the row out of the index rather than leaving a reader to filter.
+   */
+  const strip =
+    'SET title = :purged, purgeState = :state, updatedAt = :now, lastEditedByActorId = :actor,' +
+    ' wsUpdatedSk = :wsSk, tags = :tags' +
+    (deleted ? '' : ', deletedAt = :now, currentRevisionId = :rev') +
+    ' REMOVE normalizedTitle, snippet, kindTitlePk, kindUpdatedPk, kindUpdatedSk'
+
+  const purgeRevisionId = newId()
+  const workspace = deleted ? undefined : await loadWorkspace()
+  const facet = await loadFacet(objectId)
+  const parentObjectId = facet.parentObjectId ? String(facet.parentObjectId) : undefined
+  if (!deleted && !parentObjectId) {
+    throw new Error('this object has no parent and cannot be purged')
+  }
+
+  const items: NonNullable<TransactWriteCommandInput['TransactItems']> = [
+    /*
+     * A live file is tombstoned by this transaction, and an already-deleted one
+     * is not touched by the tree at all.
+     *
+     * `deleteNode`'s object update requires `attribute_not_exists(deletedAt)`
+     * and always takes one off the parent's `childCount`. Doing that to a file
+     * that is already a tombstone either fails the transaction or, with the
+     * condition dropped, discounts the same child twice — and that counter is
+     * what decides whether the parent may ever be deleted. So the tree, the
+     * listing, the counter and `treeVersion` belong to the live branch only.
+     *
+     * The tombstone revision is written empty. `deleteNode` copies the previous
+     * body onto the revision it writes, which here would only be one more copy
+     * of what is being destroyed; what the purge happened is recorded by the
+     * audit row instead.
+     */
+    ...(deleted
+      ? []
+      : [
+          revisionItem({
+            objectId,
+            revisionId: purgeRevisionId,
+            parentRevisionId: current.currentRevisionId,
+            content: '',
+            contentBytes: 0,
+            actorId: member.memberId,
+            createdAt: now,
+          }),
+        ]),
+    {
+      Update: {
+        TableName: table('OBJECT_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+        UpdateExpression: strip,
+        /*
+         * The revision this destruction was built from, held to.
+         *
+         * A caller passes no `expectedRevisionId` and should not have to: a
+         * purge's unit is the object with all of its revisions, so "destroy
+         * this version and not the one after it" is not a thing to ask for.
+         * That is about *which* revisions go, and it is not what this
+         * condition is about. This one is about the list of actions beside it
+         * still describing the object: the `ObjectTag` deletes and the job's
+         * copy of the tags were both built from a read, and a write that lands
+         * between that read and this transaction leaves a row nothing deletes
+         * and a tag no job will ever correct.
+         *
+         * `treeVersion` does not cover it. `describeFile` writes a revision
+         * and can add the writer's `userId:` tag without touching the tree, so
+         * an ordinary member's ordinary write grows the tag set of a file they
+         * did not place — and that tag is exactly the one that would survive.
+         *
+         * A conflict refuses rather than rebuilding. Retrying inside would put
+         * unbounded destruction work against an active writer, and a purge is
+         * a person's deliberate act: asking again is something they can do.
+         *
+         * The rest is the state this branch was chosen for, and that the fence
+         * is not already up — re-sending answers with the first job rather
+         * than writing a second.
+         */
+        ConditionExpression:
+          (deleted ? 'attribute_exists(deletedAt)' : 'attribute_not_exists(deletedAt)') +
+          ' AND attribute_not_exists(purgeState) AND currentRevisionId = :expected',
+        ExpressionAttributeValues: {
+          ':purged': PURGED_TITLE,
+          ':state': PURGE_STATE_REQUESTED,
+          ':now': now,
+          ':actor': member.memberId,
+          ':wsSk': wsUpdatedSk(now, objectId),
+          ':tags': [],
+          ':expected': current.currentRevisionId,
+          ...(deleted ? {} : { ':rev': purgeRevisionId }),
+        },
+      },
+    },
+    {
+      Update: {
+        TableName: table('FILE_FACET_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+        // The file name is content too — `normalizedName` is what a directory
+        // listing sorts and searches by — and the three artifact fields are
+        // what the facet says the current bytes are. The listing keys are
+        // already gone on a tombstone, and `REMOVE` on what is not there is a
+        // no-op, so one expression serves both branches.
+        UpdateExpression:
+          'REMOVE parentNamePk, parentNameSk, currentArtifactId, size, declaredMimeType,' +
+          ' normalizedName',
+      },
+    },
+    // Only what was counted is discounted, exactly as `deleteNode` has it: a
+    // file made for an upload that never arrived was never in the listing and
+    // never in the count.
+    ...(!deleted && facet.parentNamePk && parentObjectId
+      ? [childCountDelta(parentObjectId, -1)]
+      : []),
+    ...(deleted ? [] : [treeVersionCas(Number(workspace!.treeVersion ?? 0))]),
+    /*
+     * The tag rows themselves, because a tag is any string a caller chose.
+     *
+     * A file name or the secret itself goes in one as easily as `topic:`
+     * does, which is the same reason the title goes. Bounded by
+     * `MAX_TAGS_PER_OBJECT`, which is what keeps this transaction inside its
+     * hundred actions.
+     */
+    ...tagActions(objectId, now, before, []),
+    purgeAuditItem({ actorId: member.memberId, objectId, jobId, occurredAt: now }),
+    jobAction,
+  ]
+
+  try {
+    await client.send(new TransactWriteCommand({ TransactItems: items }))
+  } catch (error) {
+    if (isConflict(error)) {
+      throw new Error('this file changed while the purge was being prepared; read it again and retry')
+    }
+    throw error
+  }
+
+  console.log(
+    JSON.stringify({
+      event: 'object.purge_requested',
+      objectId,
+      jobId,
+      inherited: Boolean(inherited),
+      wasDeleted: deleted,
+      tags: before.length,
+      actorId: member.memberId,
+    }),
+  )
+  return { objectId, jobId, requestedAt: now, alreadyRequested: false }
 }
 
 /**
@@ -4992,6 +5481,8 @@ export const handler = async (event: ResolverEvent<never>) => {
       return moveNode(event as unknown as ResolverEvent<MoveNodeArgs>)
     case 'deleteNode':
       return deleteNode(event as unknown as ResolverEvent<DeleteNodeArgs>)
+    case 'purgeObject':
+      return purgeObject(event as unknown as ResolverEvent<PurgeArgs>)
     case 'listDirectory':
       return listDirectory(event as unknown as ResolverEvent<ListDirectoryArgs>)
     case 'findContext':

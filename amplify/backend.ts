@@ -219,6 +219,10 @@ const objectTables = {
   // What a delete still owes the vocabulary, written by the same transaction
   // that empties the tags and carried out before the request answers.
   CLEANUP_JOB_TABLE: 'CleanupJob',
+  // That content was destroyed, who asked and when — written by the purge's own
+  // transaction, because a record of a destruction that can fail to be written
+  // is not a record of it.
+  AUDIT_EVENT_TABLE: 'AuditEvent',
 } as const
 
 for (const [variable, model] of Object.entries(objectTables)) {
@@ -227,6 +231,17 @@ for (const [variable, model] of Object.entries(objectTables)) {
   table.grantReadWriteData(backend.objects.resources.lambda)
   grantIndexQuery(backend.objects.resources.lambda, model)
 }
+
+/*
+ * Read-only, and the one table in this function's reach that it never writes.
+ *
+ * `purgeObject` refuses until the backfill that gave every pre-existing key an
+ * `ObjectBlob` row has finished and settled — without it a purge walks the
+ * relation, reads nothing, and completes with the bytes still in the bucket.
+ * Asking is a read; writing the flag is the backfill's alone.
+ */
+backend.objects.addEnvironment('BACKFILL_STATE_TABLE', tables['BackfillState']!.tableName)
+tables['BackfillState']!.grantReadData(backend.objects.resources.lambda)
 
 // The workspace's own identity: its row, and the membership that says who may
 // change it.

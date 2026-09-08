@@ -162,8 +162,15 @@ const initiateUpload = async (event: ResolverEvent<InitiateArgs>) => {
               ConditionCheck: {
                 TableName: table('OBJECT_TABLE'),
                 Key: { workspaceId: WORKSPACE_ID, objectId },
+                // The purge fence rides on the same check, and this is why the
+                // read above could never have carried it: "the object was not
+                // being purged when I looked" is not a fact about the moment
+                // these rows are written. A reservation made after a purge is a
+                // promise about bytes nothing will ever collect on this
+                // object's behalf again.
                 ConditionExpression:
-                  'attribute_exists(objectId) AND kind = :file AND attribute_not_exists(deletedAt)',
+                  'attribute_exists(objectId) AND kind = :file AND attribute_not_exists(deletedAt)' +
+                  ' AND attribute_not_exists(purgeState)',
                 ExpressionAttributeValues: { ':file': 'file' },
               },
             },
@@ -438,7 +445,14 @@ const initiateUpload = async (event: ResolverEvent<InitiateArgs>) => {
                   ? ', wsUpdatedPk = :wsPk, kindUpdatedPk = :kindPk, kindTitlePk = :titlePk' +
                     ' REMOVE pendingUntil, pendingPk'
                   : ''),
-              ConditionExpression: 'currentRevisionId = :expected AND attribute_not_exists(deletedAt)',
+              // The copy to `committed/` has already happened by the time this
+              // runs, so this condition is what decides whether those bytes
+              // become a revision or an orphan the collector takes. A purge
+              // landing in that gap must make it the second: its worker read
+              // the revision pages before this one would have existed.
+              ConditionExpression:
+                'currentRevisionId = :expected AND attribute_not_exists(deletedAt)' +
+                ' AND attribute_not_exists(purgeState)',
               ExpressionAttributeValues: {
                 ':rev': revisionId,
                 ':now': now,
@@ -678,6 +692,31 @@ const getDownloadUrl = async (event: ResolverEvent<DownloadArgs>) => {
     }),
   )
   if (!object) throw new Error('no such file')
+  /*
+   * A purged file hands out no new link, and the check is on the object even
+   * though the bytes are named by a revision.
+   *
+   * `revisionId` is the caller's argument, so naming the revision from just
+   * before the purge asks for the one artifact version the worker has not
+   * reached yet — and would go on asking, successfully, for as long as it takes
+   * to get there. That window is the whole of what this closes. The request is
+   * what destroyed the object's answerability; the revision it named still
+   * carries a perfectly good snapshot, which is why nothing on the revision
+   * could refuse this and why the object is what is asked.
+   *
+   * **`purgeState` only.** An ordinary deletion is a tombstone, and a
+   * tombstone's history is meant to stay reachable — its revisions still say
+   * what they said and still name their bytes. Purge is the one act that takes
+   * the content away, so it is the one that closes the link.
+   *
+   * Refused in its own words rather than by falling into `readWindow` below: a
+   * caller told "these bytes have expired" would wait, and there is nothing to
+   * wait for.
+   */
+  if (object.purgeState) {
+    console.log(JSON.stringify({ event: 'download.refused', reason: 'purged', objectId }))
+    throw new Error('this file has been purged; its content is being destroyed and is not handed out')
+  }
 
   const revisionId = event.arguments.revisionId ?? String(object.currentRevisionId)
   const { Item: revision } = await db.send(
