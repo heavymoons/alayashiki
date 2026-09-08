@@ -391,6 +391,18 @@ export const runCleanupJob = async (
     console.log(JSON.stringify({ event: 'cleanup.kind_not_runnable', jobId: job.jobId, kind: job.kind }))
     return 'later'
   }
+  /*
+   * Whoever lifts the refusal above has to move this line as well.
+   *
+   * `notBefore` is the moment a purge may be *finished* — the reservations it
+   * has to outlive — and it is asked here, before any phase runs. Today the
+   * only kind that reaches this is `vocabulary`, which carries none, so the two
+   * meanings cannot collide. A purge job carries one, so the day this runs them
+   * the correction of `TagStat` and `TagPair` would sit and wait out that whole
+   * window, with the tag strings a purge went to destroy still in their keys.
+   * It belongs on completion, or on the phase that has to wait, rather than on
+   * the door.
+   */
   if (job.notBefore && job.notBefore > stamp) return 'waiting'
 
   const owner = options.owner ?? newId()
