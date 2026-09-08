@@ -266,11 +266,21 @@ is what makes the next one safe.
    deleted. Those are the bytes a `putFile` left behind when it wrote them and then died before its
    transaction, and no purge could ever have collected them: a purge starts from an object, and
    these belong to none.
-5. **Then purge, which does not exist yet.** It will read the same flag.
+5. **Then purge, which is gated twice and enabled by hand.** The request exists and reads this
+   flag: `purgeObject` refuses until the backfill has finished *and* settled for the same grace
+   period the sweep waits out, because a file stored before `ObjectBlob` existed names no bytes and
+   a purge of it would report success while leaving every version in the bucket. The second gate is
+   `PURGE_ENABLED` in [amplify/shared/constants.ts](amplify/shared/constants.ts), which is `false`:
+   without the worker a request commits and there is no second half — the content is unreachable,
+   the job never closes, the bytes stay, and that object's tags stay withheld from the vocabulary.
+   **Enabling purge is flipping that constant, in the change that lands the worker.** The two
+   refusals say which of them answered, in the message and in the log's `reason`
+   (`not-enabled`, `backfill-unsettled`).
 
 Steps 3, 4 and 5 are gated on the flag rather than on a deploy, so shipping the sweep before running
-the backfill changes nothing until the backfill says so. The wait in step 2 is the only part that
-cannot be enforced by code, which is why it is written down here.
+the backfill changes nothing until the backfill says so. Step 5 is gated on the flag *and* on the
+constant, and the constant is the only one of the two a person moves. The wait in step 2 is the only
+part that cannot be enforced by code, which is why it is written down here.
 
 ## Where the design lives
 

@@ -5048,7 +5048,10 @@ const purgeAuditItem = (args: {
  *
  * The bound is the tag limit: forty tags is forty `ObjectTag` rows, and with
  * the revision, the object, the facet, the parent's counter, the tree version,
- * the audit row and the job that is forty-seven actions against a hundred. What
+ * the audit row and the job that is forty-seven actions against a hundred. The
+ * tombstone branch writes no revision, touches no counter and no tree version,
+ * so its ceiling is forty-four — and its real worst case is four, because the
+ * delete took the tag rows already and `before` comes back empty. What
  * has no bound — every S3 version of every artifact every revision ever named,
  * the revisions themselves, seven hundred and eighty tag pairs — is the job's,
  * and the job is written here so that the request cannot succeed without it.
@@ -5160,8 +5163,27 @@ const purgeObject = async (event: ResolverEvent<PurgeArgs>) => {
    * job's copy and in `TagStat`'s keys with nothing else naming them, so the
    * purge has to take that job over rather than start beside it.
    */
+  const deleted = Boolean(current.deletedAt)
   const open = await openCleanupJobs(client)
-  if (!open.complete) {
+  /*
+   * Whole, but only where being whole decides anything.
+   *
+   * The listing gives up past a thousand open jobs and says so, and swallowing
+   * that would be the mistake #46 found in `list_tags`. Refusing every purge on
+   * it is the opposite mistake: purge is what somebody reaches for a minute
+   * after pasting a secret, and a backlog of cleanup jobs is exactly when they
+   * are most likely to need it.
+   *
+   * Only the tombstone branch turns on the answer. There the delete has already
+   * taken the tag rows, so its `vocabulary` job is the last thing holding the
+   * strings — missing it because the listing was cut short leaves them in
+   * `TagStat`'s keys with nothing left that names them. A live file carries its
+   * own tags into the job this request writes, and a second request is refused
+   * by `attribute_not_exists(purgeState)` in the transaction rather than by
+   * this listing; a repeat that cannot find its job answers with no id, which
+   * is the same answer it gives for a job that has finished.
+   */
+  if (deleted && !open.complete) {
     throw new Error('the open cleanup jobs could not be read whole; try again shortly')
   }
   const outstanding = open.jobs.filter((job) => job.objectId === objectId)
@@ -5183,7 +5205,6 @@ const purgeObject = async (event: ResolverEvent<PurgeArgs>) => {
   const at = new Date()
   const now = at.toISOString()
   const before = await loadTags(objectId)
-  const deleted = Boolean(current.deletedAt)
 
   /*
    * The job, one way or the other.

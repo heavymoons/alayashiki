@@ -83,6 +83,20 @@ const fenceActions = (fence: TallyFence): Action[] =>
  * because a counter could not be nudged. What changed is the unit — a chunk
  * rather than a single row — so a cancelled transaction loses its whole chunk,
  * which is why the chunk is small.
+ *
+ * **Two things a later reader should not assume from the fence being here.**
+ * A bare `ADD` collided with nothing; a transaction collides with every other
+ * transaction touching the same tally row, which now includes the cleanup
+ * worker's own corrections and every other write's tally — so
+ * `TransactionConflict` is a more ordinary outcome than it was, and it is
+ * swallowed exactly as a failed `ADD` was. And the fence is per chunk rather
+ * than per call: these go out together, so a purge landing between two of them
+ * refuses the rest and lets the first land. Neither puts a tag string back —
+ * what lands is accounted for by the job, and what does not leaves a count one
+ * short that goes negative and is removed with the row — but both mean the
+ * ledger a purge's vocabulary phase reads is *not* guaranteed exact by the
+ * existence of this fence. It stops the strings coming back; it does not make
+ * the counts right.
  */
 const applyTally = async (
   client: DynamoDBDocumentClient,

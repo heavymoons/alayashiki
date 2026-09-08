@@ -321,6 +321,74 @@ describe.skipIf(!available)('an upload being committed while the purge lands', (
   })
 })
 
+describe.skipIf(!available)('a link asked for after the purge has committed', () => {
+  it('is refused for the revision the caller names, not only for the current one', async () => {
+    /*
+     * The window this closes, and why naming the revision is the whole test.
+     *
+     * `revisionId` is the caller's argument. The purge writes an empty
+     * tombstone and strips the facet, so asking for the *current* revision is
+     * refused — but by "this revision has no uploaded body", which is a side
+     * effect of there being nothing to point at rather than anything refusing.
+     * Name the revision from a moment before the purge and the snapshot is
+     * still perfectly good: it resolves to an artifact version the worker has
+     * not reached yet, and it would go on resolving, freshly signed, for as
+     * long as that takes.
+     *
+     * Asserting on the current revision would therefore be asserting the side
+     * effect. This asks the way the bytes were actually reachable.
+     */
+    const file = await drop('still-readable.txt', 'fence-download')
+
+    const before = (await callArtifacts('getDownloadUrl', {
+      objectId: file.objectId,
+      revisionId: file.revisionId,
+    })) as { url: string }
+    expect(before.url).toContain(`committed/${file.artifactId}`)
+
+    await call('purgeObject', { objectId: file.objectId })
+
+    const named = await refusal(
+      callArtifacts('getDownloadUrl', {
+        objectId: file.objectId,
+        revisionId: file.revisionId,
+      }),
+    )
+    expect(named).toContain('purged')
+    // In its own words, distinguishable from the expiry refusal beside it: a
+    // caller told the bytes had expired would wait, and there is nothing to
+    // wait for.
+    expect(named).not.toContain('expired')
+
+    // And the current one too, which was already refused — for a different
+    // reason, and now for this one as well, since the object is asked first.
+    expect(
+      await refusal(callArtifacts('getDownloadUrl', { objectId: file.objectId })),
+    ).toContain('purged')
+
+    // The bytes are still there. That is the point: the link is refused while
+    // the version the worker has not reached still exists.
+    expect(fake.versions(`committed/${file.artifactId}`)).toHaveLength(1)
+  })
+
+  it('still answers about a file that was only deleted', async () => {
+    /*
+     * `purgeState` and not `deletedAt`, checked by the case that separates
+     * them. A tombstone's history is meant to stay reachable — its revisions
+     * still say what they said and still name their bytes — so an ordinary
+     * delete must not close the link.
+     */
+    const file = await drop('deleted-not-purged.txt', 'fence-deleted-download')
+    await call('deleteNode', { objectId: file.objectId, expectedRevisionId: file.revisionId })
+
+    const link = (await callArtifacts('getDownloadUrl', {
+      objectId: file.objectId,
+      revisionId: file.revisionId,
+    })) as { url: string }
+    expect(link.url).toContain(`committed/${file.artifactId}`)
+  })
+})
+
 describe.skipIf(!available)('an upload being reserved while the purge lands', () => {
   it('reserves nothing, because reading the object first is not the check', async () => {
     const file = await drop('reservable.txt', 'fence-initiate')

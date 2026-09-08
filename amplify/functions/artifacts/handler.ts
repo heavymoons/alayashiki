@@ -692,6 +692,31 @@ const getDownloadUrl = async (event: ResolverEvent<DownloadArgs>) => {
     }),
   )
   if (!object) throw new Error('no such file')
+  /*
+   * A purged file hands out no new link, and the check is on the object even
+   * though the bytes are named by a revision.
+   *
+   * `revisionId` is the caller's argument, so naming the revision from just
+   * before the purge asks for the one artifact version the worker has not
+   * reached yet — and would go on asking, successfully, for as long as it takes
+   * to get there. That window is the whole of what this closes. The request is
+   * what destroyed the object's answerability; the revision it named still
+   * carries a perfectly good snapshot, which is why nothing on the revision
+   * could refuse this and why the object is what is asked.
+   *
+   * **`purgeState` only.** An ordinary deletion is a tombstone, and a
+   * tombstone's history is meant to stay reachable — its revisions still say
+   * what they said and still name their bytes. Purge is the one act that takes
+   * the content away, so it is the one that closes the link.
+   *
+   * Refused in its own words rather than by falling into `readWindow` below: a
+   * caller told "these bytes have expired" would wait, and there is nothing to
+   * wait for.
+   */
+  if (object.purgeState) {
+    console.log(JSON.stringify({ event: 'download.refused', reason: 'purged', objectId }))
+    throw new Error('this file has been purged; its content is being destroyed and is not handed out')
+  }
 
   const revisionId = event.arguments.revisionId ?? String(object.currentRevisionId)
   const { Item: revision } = await db.send(

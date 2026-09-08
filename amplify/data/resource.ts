@@ -173,6 +173,18 @@ const schema = a
          * case entirely: there it is load-bearing and observable, since
          * `deletedAt` must *not* refuse them.
          *
+         * **Seven conditions are in that position, not five**, and the count is
+         * written here so that whoever next asks which of them carry weight
+         * does not mistake two of them for tested. The five are the fences in
+         * `completeUpload`, `putFile`, `writeRevision`, `deleteNode` and
+         * `initiateUpload`. The other two are on the handover that turns a
+         * `vocabulary` job into a `purge` one — `#processed = :processed` and
+         * `kind = :vocabulary` — and they are subsumed for their own reasons:
+         * the handover never writes `processed`, so a worker advancing it
+         * changes nothing this depends on, and the only writer that could
+         * change `kind` is a second purge of the same object, which the
+         * object's own `attribute_not_exists(purgeState)` refuses first.
+         *
          * Nothing clears it. "This was purged" is not a state anything returns
          * from.
          */
