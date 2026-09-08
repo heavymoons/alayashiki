@@ -51,7 +51,7 @@ import type { AnchorPager, AnchorPositions, DrivenItem } from '../shared/anchors
 import { batchGetAll } from '../shared/batches'
 import type { BatchKey } from '../shared/batches'
 import { blobLive, blobReservation, reserveBlob } from '../shared/blobs'
-import { cleanupJobItem, pairWithheld, runCleanupJob, withheldTags } from '../shared/cleanup'
+import { cleanupJobItem, pairWithheld, runCleanupJob, withheldAround } from '../shared/cleanup'
 import { bumpTagPairs, updateTagStats } from '../shared/tagstats'
 import { artifactSnapshotOf, recoverSnapshot } from '../shared/snapshots'
 import type { ArtifactSnapshot } from '../shared/snapshots'
@@ -1055,11 +1055,10 @@ type TagsArgs = { prefix?: string | null; limit?: number | null; actorId?: strin
 /**
  * The tags in use, in order, optionally within one namespace.
  *
- * One Query over one partition. A row whose count has fallen to zero is left
- * out here rather than deleted, because a create or an edit that lowered it is
- * not certain the count is right — the tallies those paths keep are
- * best-effort. A deletion is certain, and its cleanup job takes the row away
- * outright.
+ * One Query over one partition. A row whose count is not above zero is left out
+ * here and deleted by nothing on this path: a cleanup job lowers the count and
+ * leaves the row, because an add from a create can still be on its way to it,
+ * and the sweep takes the row once none can be.
  */
 /**
  * How many objects one pass will rewrite.
@@ -1159,16 +1158,21 @@ const countObjects = async (): Promise<{ total: number; complete: boolean }> => 
 const reviewVocabulary = async (event: ResolverEvent<{ limit?: number | null; actorId?: string | null }>) => {
   await requireMember(event)
 
-  const [tagRows, pairRows] = await Promise.all([
-    readAll(table('TAG_STAT_TABLE')),
-    readAll(table('TAG_PAIR_TABLE')),
-  ])
-
   // A tag an open job is about to correct is counted wrongly right now, and
   // reporting it would put a number nobody can act on into the one report that
-  // exists to be acted on. A pair is as wrong as either of its tags.
-  const withheld = await withheldTags(client)
+  // exists to be acted on. A pair is as wrong as either of its tags. Read on
+  // both sides of the vocabulary, for the reason `withheldAround` gives.
+  const withheld = await withheldAround(client, async () =>
+    Promise.all([readAll(table('TAG_STAT_TABLE')), readAll(table('TAG_PAIR_TABLE'))]),
+  )
+  const [tagRows, pairRows] = withheld.value
   const tags = tagRows.rows
+    // A name nothing carries is not vocabulary to tidy, whatever it once was.
+    // The rows outlive their last carrier now — a cleanup job lowers the count
+    // and leaves the row for the sweep — so this is what keeps a dead name from
+    // being reported as a near-duplicate of a live one, which is advice the
+    // reader cannot act on.
+    .filter((row) => Number(row.count ?? 0) > 0)
     .filter((row) => !withheld.tags.has(String(row.tag)))
     .map((row) => ({ tag: String(row.tag), count: Number(row.count ?? 0) }))
   // What the shares are measured against. The `userId:` counts were a tempting
@@ -1362,24 +1366,30 @@ const listTags = async (event: ResolverEvent<TagsArgs>) => {
   const prefix = event.arguments.prefix
   const limit = Math.min(event.arguments.limit ?? 200, 500)
 
-  const { Items } = await client.send(
-    new QueryCommand({
-      TableName: table('TAG_STAT_TABLE'),
-      KeyConditionExpression: prefix
-        ? 'workspaceId = :ws AND begins_with(tag, :prefix)'
-        : 'workspaceId = :ws',
-      ExpressionAttributeValues: prefix
-        ? { ':ws': WORKSPACE_ID, ':prefix': prefix }
-        : { ':ws': WORKSPACE_ID },
-      Limit: limit,
-    }),
-  )
-
   // A tag whose object has just been deleted still has a row here, with a count
   // nothing has corrected yet. Suggesting it would offer a name for what was
   // removed — and where the removal was a purge, the name is the thing being
   // destroyed. It comes back when the job that owns it is done.
-  const withheld = await withheldTags(client)
+  //
+  // Read on both sides of the rows it excludes from: a job that finished while
+  // they were being fetched is in neither the rows themselves nor a set read
+  // after them.
+  const withheld = await withheldAround(client, async () => {
+    const answer = await client.send(
+      new QueryCommand({
+        TableName: table('TAG_STAT_TABLE'),
+        KeyConditionExpression: prefix
+          ? 'workspaceId = :ws AND begins_with(tag, :prefix)'
+          : 'workspaceId = :ws',
+        ExpressionAttributeValues: prefix
+          ? { ':ws': WORKSPACE_ID, ':prefix': prefix }
+          : { ':ws': WORKSPACE_ID },
+        Limit: limit,
+      }),
+    )
+    return answer.Items
+  })
+  const Items = withheld.value
 
   /*
    * A list of what to withhold that ran out of pages is not a list.
@@ -3023,23 +3033,28 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
     lastEditedByActorId: object.lastEditedByActorId ? String(object.lastEditedByActorId) : undefined,
   })
 
-  const { Items: tagRows } = await client.send(
-    new QueryCommand({
-      TableName: table('TAG_STAT_TABLE'),
-      KeyConditionExpression: 'workspaceId = :ws',
-      ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
-      Limit: 500,
-    }),
-  )
-
   // Workspace-wide, never per-member: tags exist for cross-agent retrieval, and
   // a vocabulary that differed by member would encourage the divergence they
   // are there to prevent.
   //
   // Except for the tags an open cleanup job still owes a correction on. This is
   // what a session is oriented by, so a name here is a name agents will reuse —
-  // and the object that carried it has already gone.
-  const withheld = await withheldTags(client)
+  // and the object that carried it has already gone. Read on both sides of the
+  // rows, as everywhere the vocabulary is answered from: a job that closed
+  // while they were being fetched is in the first set, one that opened is in
+  // the second.
+  const withheld = await withheldAround(client, async () => {
+    const answer = await client.send(
+      new QueryCommand({
+        TableName: table('TAG_STAT_TABLE'),
+        KeyConditionExpression: 'workspaceId = :ws',
+        ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+        Limit: 500,
+      }),
+    )
+    return answer.Items
+  })
+  const tagRows = withheld.value
   // And where that list ran out of pages, no vocabulary at all. This section is
   // one part of a larger answer, so dropping it costs a session its list of
   // names and nothing else — while a half-excluded list would put a name in

@@ -507,6 +507,36 @@ export const OPEN_CLEANUP_PAGE = 100
 export const MAX_OPEN_CLEANUP_PAGES = 10
 
 /**
+ * How long a request that writes objects may run.
+ *
+ * Named here rather than left in the function's own definition because
+ * something else has to reason about it: a create commits its transaction and
+ * then adds to the tallies outside it, so this is the longest an add can still
+ * be on its way after the write that ordered it. Anything deciding that a
+ * vocabulary row is dead has to outlast it.
+ */
+export const WRITE_REQUEST_TIMEOUT_SECONDS = 30
+
+/**
+ * How long a vocabulary row at or below zero is left alone before it is taken.
+ *
+ * Twenty times the longest a writing request can live, and the multiplier is
+ * where the honesty is: the bound that matters is one request's life, and the
+ * rest is room for a write that was already on the wire when its Lambda was
+ * killed, and for the clock skew between whoever stamped the row and whoever
+ * reads the stamp.
+ *
+ * Why any window at all: a create adds to `TagStat` *after* its transaction, so
+ * an add can arrive after the object it belongs to has been deleted and its
+ * cleanup finished. The negative the cleanup left is what cancels that add when
+ * it lands — delete the row instead and the add recreates it, and the
+ * vocabulary names a tag whose only object is a tombstone. So the correction
+ * leaves the row, readers hide anything not above zero, and the row itself goes
+ * later, once nothing can still be on its way to it.
+ */
+export const VOCABULARY_GRACE_MS = 20 * WRITE_REQUEST_TIMEOUT_SECONDS * 1000
+
+/**
  * What an audit row records. One value, and it is the one act that destroys.
  *
  * Deletion is not here and does not belong here: a tombstone adds a revision

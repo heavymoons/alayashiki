@@ -10,7 +10,7 @@ import {
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 
 import { MAX_OPEN_CLEANUP_PAGES, OPEN_CLEANUP_PAGE, WORKSPACE_ID } from '../../shared/constants'
-import { cleanupOpenPk } from '../../shared/keys'
+import { cleanupOpenPk, tagPk } from '../../shared/keys'
 import { startDdbProxy } from '../../testing/ddb'
 import type { DdbEvent, DdbProxy } from '../../testing/ddb'
 import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
@@ -57,11 +57,16 @@ type JobItem = (args: {
 type Withheld = (
   client: DynamoDBDocumentClient,
 ) => Promise<{ tags: Set<string>; complete: boolean }>
+type WithheldAround = <T>(
+  client: DynamoDBDocumentClient,
+  read: () => Promise<T>,
+) => Promise<{ value: T; tags: Set<string>; complete: boolean }>
 
 let handler: Handler
 let resumeCleanupJobs: Resume
 let cleanupJobItem: JobItem
 let withheldTags: Withheld
+let withheldAround: WithheldAround
 let proxy: DdbProxy
 
 const member = 'member-1'
@@ -106,6 +111,49 @@ const pairCount = async (a: string, b: string): Promise<number | undefined> => {
     }),
   )
   return Item ? Number(Item.count ?? 0) : undefined
+}
+
+const objectRow = async (objectId: string): Promise<Record<string, unknown> | undefined> => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: tableName('Object', suffix),
+      Key: { workspaceId: WORKSPACE_ID, objectId },
+      ConsistentRead: true,
+    }),
+  )
+  return Item
+}
+
+/**
+ * Waits for the object a held create has already committed.
+ *
+ * The create's own answer cannot be waited for — that is the point of the test,
+ * the request is still inside its tally — so the object is found the way
+ * anything else would find it: by the tag row its transaction wrote.
+ */
+const untilTagged = async (tag: string): Promise<Written> => {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const { Items } = await db.send(
+      new QueryCommand({
+        TableName: tableName('ObjectTag', suffix),
+        IndexName: 'byTag',
+        KeyConditionExpression: 'tagPk = :pk',
+        ExpressionAttributeValues: { ':pk': tagPk(WORKSPACE_ID, tag) },
+      }),
+    )
+    const found = Items?.[0]
+    if (found) {
+      const object = await objectRow(String(found.objectId))
+      if (object) {
+        return {
+          objectId: String(object.objectId),
+          revisionId: String(object.currentRevisionId),
+        }
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  throw new Error(`nothing was tagged ${tag}`)
 }
 
 const openJobs = async (): Promise<Record<string, unknown>[]> => {
@@ -247,7 +295,9 @@ beforeAll(async () => {
   process.env.AWS_ENDPOINT_URL_DYNAMODB = proxy.endpoint
   viaProxy = DynamoDBDocumentClient.from(localClient(proxy.endpoint))
   ;({ handler } = (await import('./handler')) as never)
-  ;({ resumeCleanupJobs, cleanupJobItem, withheldTags } = (await import('../shared/cleanup')) as never)
+  ;({ resumeCleanupJobs, cleanupJobItem, withheldTags, withheldAround } = (await import(
+    '../shared/cleanup'
+  )) as never)
 
   await db.send(
     new PutCommand({
@@ -282,7 +332,7 @@ afterAll(async () => {
 }, 60_000)
 
 describe.skipIf(!available)('a delete corrects what it made wrong', () => {
-  it('takes a shared count down and takes an emptied row away', async () => {
+  it('takes a shared count down and leaves the emptied row at nothing', async () => {
     const kept = await create('kept', ['topic:shared', 'topic:kept-only'])
     const doomed = await create('doomed', ['topic:shared', 'topic:doomed-only'])
     expect(await tagCount('topic:shared')).toBe(2)
@@ -290,10 +340,13 @@ describe.skipIf(!available)('a delete corrects what it made wrong', () => {
     await remove(doomed)
 
     expect(await tagCount('topic:shared')).toBe(1)
-    // Nothing carries it now, and the row that counted it is gone rather than
-    // left sitting at zero — which is what the best-effort updates never did.
-    expect(await tagRow('topic:doomed-only')).toBeUndefined()
-    expect(await pairCount('topic:shared', 'topic:doomed-only')).toBeUndefined()
+    // Nothing carries it now, and nothing answers with it. Whether the row is
+    // still there at nothing is the resurrection test's claim — this one is
+    // that the count came down and the name went quiet.
+    expect((await tagCount('topic:doomed-only')) ?? 0).toBe(0)
+    expect((await pairCount('topic:shared', 'topic:doomed-only')) ?? 0).toBe(0)
+    const listed = (await call('Query', 'listTags', {})) as unknown as { items: { tag: string }[] }
+    expect(listed.items.map((item) => item.tag)).not.toContain('topic:doomed-only')
     // The other object's pair is untouched: a shared tag outlives one object.
     expect(await pairCount('topic:shared', 'topic:kept-only')).toBe(1)
     expect(kept.objectId).toBeTruthy()
@@ -303,6 +356,56 @@ describe.skipIf(!available)('a delete corrects what it made wrong', () => {
     const doomed = await create('transient', ['topic:transient'])
     await remove(doomed)
     expect(await openJobs()).toEqual([])
+  })
+})
+
+describe.skipIf(!available)('an add that was still on its way', () => {
+  it('does not put a deleted tag back into the vocabulary', async () => {
+    /*
+     * The order the owner found, driven through the real handlers.
+     *
+     * A create commits its object and its tag rows and *then* adds to the
+     * tallies, outside that transaction. Hold the add: the delete goes through,
+     * the cleanup takes a count that was never raised down to minus one, and
+     * the job closes. Then the add lands. What has to be true afterwards is
+     * that the vocabulary does not name a tag whose object is a tombstone —
+     * which is why the correction leaves the row rather than removing it: the
+     * minus one is what the add cancels against.
+     */
+    let release = () => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    proxy.onRequest = (event) => {
+      // The tallies, and only those: the cleanup corrects them by transaction
+      // and the lease is another table, so neither is caught by this.
+      if (event.operation !== 'UpdateItem') return undefined
+      if (event.table !== tableName('TagStat', suffix)) return undefined
+      return held
+    }
+
+    const creating = create('resurrectable', ['topic:resurrect'])
+
+    // The object and its tag rows are committed by the time the first add is on
+    // the wire, so the delete has everything it needs while the add is held.
+    const doomed = await untilTagged('topic:resurrect')
+    await remove(doomed)
+
+    expect(await openJobs()).toEqual([])
+    expect(await tagCount('topic:resurrect')).toBe(-1)
+
+    release()
+    await creating
+    proxy.onRequest = undefined
+
+    // The add landed on the row the cleanup left, and cancelled against it.
+    expect(await tagCount('topic:resurrect')).toBe(0)
+
+    const object = await objectRow(doomed.objectId)
+    expect(object?.deletedAt).toBeTruthy()
+    expect(object?.tags).toEqual([])
+    const listed = (await call('Query', 'listTags', {})) as unknown as { items: { tag: string }[] }
+    expect(listed.items.map((item) => item.tag)).not.toContain('topic:resurrect')
   })
 })
 
@@ -417,6 +520,26 @@ describe.skipIf(!available)('what a reader is told while a job is open', () => {
     }
     const named = review.signals.flatMap((signal) => signal.tags)
     for (const subject of subjects) expect(named).not.toContain(subject)
+  })
+
+  it('stops naming a tag once its last carrier is gone', async () => {
+    // Rows outlive their last carrier now, so this is what keeps a dead name
+    // out of the report: two names spelt alike and never used together are a
+    // near-duplicate worth merging, and one of them being on nothing at all
+    // makes that advice unfollowable.
+    await create('one spelling', ['topic:duplicate-alpha'])
+    const other = await create('another spelling', ['topic:duplicate-alpho'])
+    const before = (await call('Query', 'reviewVocabulary', { limit: 200 })) as unknown as {
+      signals: { tags: string[] }[]
+    }
+    expect(before.signals.flatMap((signal) => signal.tags)).toContain('topic:duplicate-alpho')
+
+    await remove(other)
+
+    const after = (await call('Query', 'reviewVocabulary', { limit: 200 })) as unknown as {
+      signals: { tags: string[] }[]
+    }
+    expect(after.signals.flatMap((signal) => signal.tags)).not.toContain('topic:duplicate-alpho')
   })
 
   it('leaves a pair that names a withheld tag out of the signals', async () => {
@@ -601,6 +724,112 @@ describe.skipIf(!available)('what a reader is told while a job is open', () => {
   })
 })
 
+describe.skipIf(!available)('a job that moves while a reader is reading', () => {
+  /**
+   * Runs something once, in the gap between a reader's own query and whatever
+   * it does next.
+   *
+   * The rows are in the reader's hand by then and the exclusion set is not, so
+   * this is the window a set read on one side of the query cannot cover.
+   */
+  const duringTheRead = (act: () => Promise<unknown>) => {
+    proxy.onRequest = (event) => {
+      if (event.operation !== 'Query') return undefined
+      if (event.table !== tableName('TagStat', suffix)) return undefined
+      proxy.onRequest = undefined
+      return act().then(() => undefined)
+    }
+  }
+
+  it('still withholds a tag whose job finished mid-read', async () => {
+    /*
+     * The set read after the rows no longer mentions the tag; the one read
+     * before them does. Without both, a reader answers with a tag an open job
+     * was still holding when it started reading — and `suggest_tags` stands on
+     * `list_tags`, so the name reaches an agent.
+     *
+     * The tag is one another object still carries, and that is not incidental:
+     * a tag whose count reached nothing is kept out by every reader anyway, so
+     * a test using one would pass whether or not the set was read on both
+     * sides. A shared tag is the case where the union is the only thing
+     * standing between the answer and the name.
+     */
+    const finishTheJob = async () => {
+      for (const job of await openJobs()) await expireLease(String(job.jobId))
+      await resume()
+    }
+    const shared = (mark: string) => [`topic:${mark}`, `topic:${mark}-solo`]
+
+    await create('bystander-listing', ['topic:closing-list'])
+    await stalled('closing', shared('closing-list'))
+    duringTheRead(finishTheJob)
+    const listed = (await call('Query', 'listTags', {})) as unknown as { items: { tag: string }[] }
+    expect(listed.items.map((item) => item.tag)).not.toContain('topic:closing-list')
+
+    await create('bystander-orient', ['topic:closing-orient'])
+    await stalled('closing-orient', shared('closing-orient'))
+    duringTheRead(finishTheJob)
+    const oriented = (await call('Query', 'orient', {})) as unknown as {
+      vocabulary: { tags: { tag: string }[] }[]
+    }
+    expect(oriented.vocabulary.flatMap((group) => group.tags.map((entry) => entry.tag))).not.toContain(
+      'topic:closing-orient',
+    )
+
+    await create('bystander-review', ['topic:closing-review'])
+    await stalled('closing-review', shared('closing-review'))
+    duringTheRead(finishTheJob)
+    const review = (await call('Query', 'reviewVocabulary', { limit: 200 })) as unknown as {
+      signals: { tags: string[] }[]
+    }
+    expect(review.signals.flatMap((signal) => signal.tags)).not.toContain('topic:closing-review')
+  })
+
+  it('withholds a tag whose job opened mid-read', async () => {
+    /*
+     * The other side of the same window, and the reason reversing the order
+     * would only move the hole rather than close it.
+     *
+     * Asked of the union itself rather than of a reader: what a reader does
+     * with the set is its own filter's business, and that filter is what a
+     * reader-level assertion here would really be testing. The job is written
+     * by the delete's own builder, which is what a delete would have put there.
+     */
+    const openAJob = () =>
+      db.send(
+        new PutCommand({
+          TableName: tableName('CleanupJob', suffix),
+          Item: cleanupJobItem({
+            jobId: 'job-opened-mid-read',
+            objectId: 'obj-opened',
+            kind: 'vocabulary',
+            tags: ['topic:opening'],
+            now: new Date().toISOString(),
+          }).Put!.Item,
+        }),
+      )
+
+    duringTheRead(openAJob)
+    const around = await withheldAround(viaProxy, () =>
+      viaProxy.send(
+        new QueryCommand({
+          TableName: tableName('TagStat', suffix),
+          KeyConditionExpression: 'workspaceId = :ws',
+          ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+        }),
+      ),
+    )
+    expect([...around.tags]).toContain('topic:opening')
+
+    await db.send(
+      new DeleteCommand({
+        TableName: tableName('CleanupJob', suffix),
+        Key: { jobPk: cleanupOpenPk(WORKSPACE_ID), jobId: 'job-opened-mid-read' },
+      }),
+    )
+  })
+})
+
 describe.skipIf(!available)('two workers, one job', () => {
   it('leaves a job alone while somebody holds its lease', async () => {
     const subjects = manySubjects('leased')
@@ -657,14 +886,13 @@ describe.skipIf(!available)('what a worker may still do when its five minutes ar
   it('does not close a job whose lease lapsed while it was finishing', async () => {
     const jobId = await stalled('lapsing', ['topic:lapsing'])
 
-    // Every chunk is applied — the loop never consults the deadline once the
-    // list is short enough — and the lease runs out inside the sweep for
-    // emptied rows, which is the one stretch of the job with no clock on it.
-    // Somebody else may already have taken the job by then, so what this run
-    // must not do is close it.
+    // Every chunk is applied — the loop consults the deadline and not the lease,
+    // so a run whose corrections take longer than five minutes arrives at the
+    // closing with nothing left to close with. Somebody else may have taken the
+    // job by then, so what this run must not do is close it.
     proxy.onRequest = (event) => {
-      if (event.operation !== 'BatchGetItem') return undefined
-      if (!event.tables?.includes(tableName('TagStat', suffix))) return undefined
+      if (event.operation !== 'DeleteItem') return undefined
+      if (event.table !== tableName('CleanupJob', suffix)) return undefined
       proxy.onRequest = undefined
       return expireLease(jobId).then(() => undefined)
     }
@@ -677,37 +905,6 @@ describe.skipIf(!available)('what a worker may still do when its five minutes ar
     expect((await openJobs()).map((job) => job.jobId)).toContain(jobId)
   })
 
-  it('keeps a row that was written back between the read and the delete', async () => {
-    const doomed = await create('restorable', ['topic:restored'])
-
-    proxy.onRequest = (event) => {
-      if (event.operation !== 'DeleteItem') return undefined
-      if (event.table !== tableName('TagStat', suffix)) return undefined
-      proxy.onRequest = undefined
-      // Another request tags something with it again, in the window between the
-      // read that saw zero and the delete that acts on what it saw. A plain
-      // `ADD` outside any transaction, which is what every create and edit
-      // does — so this window is open in ordinary use and not only under a bug.
-      return db
-        .send(
-          new UpdateCommand({
-            TableName: tableName('TagStat', suffix),
-            Key: { workspaceId: WORKSPACE_ID, tag: 'topic:restored' },
-            UpdateExpression: 'ADD #count :one',
-            ExpressionAttributeNames: { '#count': 'count' },
-            ExpressionAttributeValues: { ':one': 1 },
-          }),
-        )
-        .then(() => undefined)
-    }
-
-    await remove(doomed)
-    proxy.onRequest = undefined
-
-    // The row belongs to whatever carries it now. Deleting it would take a
-    // live object's tag out of every listing, with nothing to put it back.
-    expect(await tagCount('topic:restored')).toBe(1)
-  })
 })
 
 describe.skipIf(!available)('a deleted file owes the same as a deleted note', () => {

@@ -7,11 +7,13 @@ import {
   QueryCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 
 import { BACKFILL_COMPLETE_PHASE, WORKSPACE_ID } from '../../shared/constants'
 import { blobExpiryPk, blobStatePk, cleanupOpenPk, pendingPk, workspaceObjectId } from '../../shared/keys'
-import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
+import { startDdbProxy } from '../../testing/ddb'
+import type { DdbProxy } from '../../testing/ddb'
+import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { startFakeS3 } from '../../testing/s3'
 import type { FakeS3 } from '../../testing/s3'
 import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
@@ -71,6 +73,12 @@ let collectExpiredEphemeral: ExpirySweep
 let collectLapsedReservations: ReservationSweep
 let fake: FakeS3
 let s3: S3Client
+let proxy: DdbProxy
+type VocabularySweep = (
+  cutoff: string,
+  deadline: number,
+) => Promise<{ examined: number; removed: number; drained: boolean }>
+let collectDeadVocabulary: VocabularySweep
 
 const longAgo = '2020-01-01T00:00:00.000Z'
 const wellAhead = '2999-01-01T00:00:00.000Z'
@@ -121,20 +129,30 @@ beforeAll(async () => {
   if (!available) return
   await createTables(client, suffix)
   fake = await startFakeS3(bucket)
+  proxy = await startDdbProxy(LOCAL_ENDPOINT)
   useLocalEnvironment({ ...env, ARTIFACT_BUCKET: bucket })
   process.env.AWS_ENDPOINT_URL_S3 = fake.endpoint
+  // The handler builds its client at import, so the proxy has to be the
+  // endpoint before that. It forwards everything until a test hooks it.
+  process.env.AWS_ENDPOINT_URL_DYNAMODB = proxy.endpoint
   ;({
     handler,
     collectUnnamedCommitted,
     collectExpiredEphemeral,
     collectLapsedReservations,
+    collectDeadVocabulary,
   } = (await import('./handler')) as never)
   ;({ cleanupJobItem } = (await import('../shared/cleanup')) as never)
   s3 = new S3Client({})
 }, 60_000)
 
+afterEach(() => {
+  proxy.onRequest = undefined
+})
+
 afterAll(async () => {
   if (!available) return
+  await proxy.close()
   await dropTables(client, suffix)
   await fake.close()
 })
@@ -1085,5 +1103,118 @@ describe.skipIf(!available)('a cleanup job that fails every time', () => {
         Key: { jobPk: cleanupOpenPk(WORKSPACE_ID), jobId: 'job-poisoned' },
       }),
     )
+  })
+})
+
+describe.skipIf(!available)('vocabulary rows nothing carries any more', () => {
+  const stat = (tag: string, count: number, lastUsedAt: string) =>
+    db.send(
+      new PutCommand({
+        TableName: tableName('TagStat', suffix),
+        Item: { workspaceId: WORKSPACE_ID, tag, count, lastUsedAt, namespace: 'topic' },
+      }),
+    )
+
+  const statRow = async (tag: string) => {
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: tableName('TagStat', suffix),
+        Key: { workspaceId: WORKSPACE_ID, tag },
+        ConsistentRead: true,
+      }),
+    )
+    return Item
+  }
+
+  const drop = (tag: string) =>
+    db.send(
+      new DeleteCommand({
+        TableName: tableName('TagStat', suffix),
+        Key: { workspaceId: WORKSPACE_ID, tag },
+      }),
+    )
+
+  it('takes the settled ones and leaves everything else', async () => {
+    await stat('topic:dead-and-settled', 0, longAgo)
+    await stat('topic:dead-but-recent', 0, wellAhead)
+    await stat('topic:alive', 3, longAgo)
+
+    const result = await collectDeadVocabulary(new Date().toISOString(), Date.now() + 30_000)
+    expect(result.drained).toBe(true)
+
+    // Nothing carries it and nothing can still be on its way to it.
+    expect(await statRow('topic:dead-and-settled')).toBeUndefined()
+    // Inside the window, where an add from a create may still land — the
+    // negative is what that add cancels against, so the row stays.
+    expect(await statRow('topic:dead-but-recent')).toBeDefined()
+    // And a row something carries is not this pass's business at any age.
+    expect(Number((await statRow('topic:alive'))?.count)).toBe(3)
+
+    await drop('topic:dead-but-recent')
+    await drop('topic:alive')
+  })
+
+  it('keeps a row that was written back between the read and the delete', async () => {
+    await stat('topic:written-back', 0, longAgo)
+
+    proxy.onRequest = (event) => {
+      if (event.operation !== 'DeleteItem') return undefined
+      if (event.table !== tableName('TagStat', suffix)) return undefined
+      proxy.onRequest = undefined
+      // Another request tags something with it again, in the window between the
+      // read that saw nothing and the delete that acts on what it saw. A plain
+      // `ADD` outside any transaction, which is what every create and edit
+      // does — so this window is open in ordinary use and not only under a bug.
+      return db
+        .send(
+          new UpdateCommand({
+            TableName: tableName('TagStat', suffix),
+            Key: { workspaceId: WORKSPACE_ID, tag: 'topic:written-back' },
+            UpdateExpression: 'ADD #count :one',
+            ExpressionAttributeNames: { '#count': 'count' },
+            ExpressionAttributeValues: { ':one': 1 },
+          }),
+        )
+        .then(() => undefined)
+    }
+
+    await collectDeadVocabulary(new Date().toISOString(), Date.now() + 30_000)
+
+    // The row belongs to whatever carries it now. Deleting it would take a live
+    // object's tag out of every listing, with nothing to put it back.
+    expect(Number((await statRow('topic:written-back'))?.count)).toBe(1)
+    await drop('topic:written-back')
+  })
+
+  it('keeps its place inside the walk, not only between runs', async () => {
+    // Emptied first, so that what the walk meets in key order is what this test
+    // put there — the assertion below is about which row a run with no budget
+    // gets to, and every other row in the partition is noise in front of it.
+    const { Items } = await db.send(
+      new QueryCommand({
+        TableName: tableName('TagStat', suffix),
+        KeyConditionExpression: 'workspaceId = :ws',
+        ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+      }),
+    )
+    for (const row of Items ?? []) await drop(String(row.tag))
+
+    for (const tag of ['topic:dead-a', 'topic:dead-b', 'topic:dead-c']) await stat(tag, 0, longAgo)
+
+    // A budget already spent. Every pass here has to advance by at least one
+    // row whatever the clock says, and record where it got to — a walk that
+    // saved its place only at the end of a page would read the same opening
+    // range for ever.
+    const first = await collectDeadVocabulary(new Date().toISOString(), Date.now())
+    expect(first.removed).toBe(1)
+    expect(first.drained).toBe(false)
+
+    const second = await collectDeadVocabulary(new Date().toISOString(), Date.now())
+    expect(second.removed).toBe(1)
+
+    await collectDeadVocabulary(new Date().toISOString(), Date.now() + 30_000)
+    for (const tag of ['topic:dead-a', 'topic:dead-b', 'topic:dead-c']) {
+      expect(await statRow(tag)).toBeUndefined()
+    }
   })
 })

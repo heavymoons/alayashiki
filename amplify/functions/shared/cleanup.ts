@@ -24,7 +24,6 @@
  * what a purge exists to destroy.
  */
 import {
-  BatchGetCommand,
   DeleteCommand,
   QueryCommand,
   TransactWriteCommand,
@@ -44,8 +43,6 @@ import { newId } from '../../shared/ids'
 import { cleanupOpenPk } from '../../shared/keys'
 import { vocabularyTargets } from '../../shared/vocabulary'
 import type { VocabularyTarget } from '../../shared/vocabulary'
-import { batchGetAll } from './batches'
-import type { BatchKey } from './batches'
 import { tagPairDelta, tagStatDelta } from './tagstats'
 
 type Action = NonNullable<TransactWriteCommandInput['TransactItems']>[number]
@@ -195,6 +192,36 @@ export const withheldTags = async (
   return { tags, complete: open.complete }
 }
 
+/**
+ * The same, read on both sides of the answer's own query, and united.
+ *
+ * One read cannot bracket a query it happens before or after. A job that closes
+ * while the rows are being fetched leaves an exclusion set that no longer
+ * mentions the tag those rows carry — the reader then answers with a tag whose
+ * object is a tombstone. Reading afterwards instead only moves the hole: a job
+ * that *opens* during the fetch is missing from a set read before it.
+ *
+ * So both, and their union. The cost of subtracting a tag that turns out not to
+ * need it is one name missing from one answer, which the next call restores;
+ * the cost of the hole is a name handed to an agent as one the workspace uses.
+ *
+ * Either read coming up short makes the whole thing short, for the same reason
+ * a partial list is not a list.
+ */
+export const withheldAround = async <T>(
+  client: DynamoDBDocumentClient,
+  read: () => Promise<T>,
+): Promise<{ value: T; tags: Set<string>; complete: boolean }> => {
+  const before = await withheldTags(client)
+  const value = await read()
+  const after = await withheldTags(client)
+  return {
+    value,
+    tags: new Set([...before.tags, ...after.tags]),
+    complete: before.complete && after.complete,
+  }
+}
+
 /** Whether a pair mentions a tag being withheld. Its row is as wrong as the tag's. */
 export const pairWithheld = (pair: string, withheld: ReadonlySet<string>): boolean =>
   pair.split('|').some((tag) => withheld.has(tag))
@@ -318,81 +345,6 @@ const applyChunk = async (
 }
 
 /**
- * Removes the rows whose last carrier has gone.
- *
- * Separate from the decrements, and idempotent, which is what lets it have no
- * marker of its own: deleting a row that counts nothing is the same act however
- * many times it happens, and a run cut off partway leaves the rest for the next
- * one. The condition is what keeps it honest — a tag written again between the
- * read and the delete has a count above zero, and its row stays.
- *
- * Reading is batched and deleting is not, deliberately. Every row is read and
- * almost none is deleted: a tag on this object is usually on others too, and
- * what falls to zero is the handful nothing else carries.
- */
-const dropEmptied = async (
-  client: DynamoDBDocumentClient,
-  targets: readonly VocabularyTarget[],
-): Promise<number> => {
-  const remove = async (tableName: string, keys: BatchKey[], keyOf: (row: Record<string, unknown>) => BatchKey) => {
-    if (keys.length === 0) return 0
-    const rows = await batchGetAll(
-      keys,
-      async (chunk) => {
-        const answer = await client.send(
-          new BatchGetCommand({
-            RequestItems: { [tableName]: { Keys: chunk as Record<string, unknown>[], ConsistentRead: true } },
-          }),
-        )
-        return {
-          found: (answer.Responses?.[tableName] ?? []) as Record<string, unknown>[],
-          unprocessed: (answer.UnprocessedKeys?.[tableName]?.Keys ?? []) as BatchKey[],
-        }
-      },
-      `vocabulary rows of ${tableName}`,
-    )
-
-    let dropped = 0
-    for (const row of rows) {
-      if (Number(row.count ?? 0) > 0) continue
-      try {
-        await client.send(
-          new DeleteCommand({
-            TableName: tableName,
-            Key: keyOf(row),
-            ConditionExpression: '#count <= :zero',
-            ExpressionAttributeNames: { '#count': 'count' },
-            ExpressionAttributeValues: { ':zero': 0 },
-          }),
-        )
-        dropped += 1
-      } catch (error) {
-        // Something carries it again. The row is right as it stands.
-        if (error instanceof Error && error.name === 'ConditionalCheckFailedException') continue
-        throw error
-      }
-    }
-    return dropped
-  }
-
-  const tags = targets.filter((target) => target.kind === 'tag')
-  const pairs = targets.filter((target) => target.kind === 'pair')
-
-  return (
-    (await remove(
-      table('TAG_STAT_TABLE'),
-      tags.map((target) => ({ workspaceId: WORKSPACE_ID, tag: target.key })),
-      (row) => ({ workspaceId: WORKSPACE_ID, tag: String(row.tag) }),
-    )) +
-    (await remove(
-      table('TAG_PAIR_TABLE'),
-      pairs.map((target) => ({ workspaceId: WORKSPACE_ID, pair: target.key })),
-      (row) => ({ workspaceId: WORKSPACE_ID, pair: String(row.pair) }),
-    ))
-  )
-}
-
-/**
  * What one attempt at a job came to.
  *
  * `taken` is somebody else's lease and not a failure; `waiting` is a job whose
@@ -415,6 +367,14 @@ export type CleanupOutcome = 'finished' | 'suspended' | 'taken' | 'waiting' | 'l
  * a finished job is one with no row. That single conditional delete is the
  * transaction that ends the phase: it takes the copy of the tags and the
  * position with it, so nothing is left holding either.
+ *
+ * **What it does not do is remove the rows it emptied.** A create adds to the
+ * tallies after its own transaction, so an add can still be on its way while
+ * this runs — and the negative this leaves behind is exactly what cancels it
+ * when it lands. Delete the row instead and that add recreates it, at one, for
+ * an object that is already a tombstone with no tags and no open job. Every
+ * reader hides a row that is not above zero, so nothing shows meanwhile, and
+ * the sweep takes the row once nothing can still be on its way to it.
  */
 export const runCleanupJob = async (
   client: DynamoDBDocumentClient,
@@ -455,8 +415,6 @@ export const runCleanupJob = async (
     }
   }
 
-  const dropped = await dropEmptied(client, targets)
-
   try {
     await client.send(
       new DeleteCommand({
@@ -481,7 +439,6 @@ export const runCleanupJob = async (
       jobId: held.jobId,
       objectId: held.objectId,
       corrected: targets.length,
-      dropped,
     }),
   )
   return 'finished'

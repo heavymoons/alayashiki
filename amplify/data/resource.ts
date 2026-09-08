@@ -556,10 +556,13 @@ const schema = a
      * objects carry both subjects now. Anything else is not comparable with a
      * tag's count, and redundancy divides one by the other.
      *
-     * A row that falls to zero is removed rather than left at zero — by the
-     * cleanup job a deletion writes, which is the one path certain that the
-     * count is right. A create or an edit leaves the row, because its tallies
-     * are best-effort and a zero it wrote is not evidence of anything.
+     * A row that falls to nothing is left at nothing, and taken later by the
+     * daily sweep. Not by the cleanup job that emptied it: a create adds to
+     * these tallies after its own transaction, so an add can still be on its
+     * way while the job runs, and the row's negative is what cancels it when it
+     * lands. Removing the row there lets that add write it back — a subject in
+     * the vocabulary whose only object is a tombstone. Readers hide anything
+     * not above zero, so nothing shows in the meantime.
      */
     TagPair: a
       .model({
