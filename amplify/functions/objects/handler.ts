@@ -5235,7 +5235,8 @@ const purgeObject = async (event: ResolverEvent<PurgeArgs>) => {
           TableName: table('CLEANUP_JOB_TABLE'),
           Key: { jobPk: cleanupOpenPk(WORKSPACE_ID), jobId: inherited.jobId },
           UpdateExpression:
-            'SET kind = :purge, notBefore = :notBefore, updatedAt = :now REMOVE leaseOwner, leaseUntil',
+            'SET kind = :purge, notBefore = :notBefore, requestedByActorId = :actor,' +
+            ' updatedAt = :now REMOVE leaseOwner, leaseUntil',
           ConditionExpression:
             'attribute_exists(jobId) AND kind = :vocabulary AND #processed = :processed AND ' +
             (inherited.leaseUntil ? 'leaseUntil = :lease' : 'attribute_not_exists(leaseUntil)'),
@@ -5245,6 +5246,7 @@ const purgeObject = async (event: ResolverEvent<PurgeArgs>) => {
             ':vocabulary': 'vocabulary',
             ':processed': inherited.processed,
             ':notBefore': notBefore,
+            ':actor': member.memberId,
             ':now': now,
             ...(inherited.leaseUntil ? { ':lease': inherited.leaseUntil } : {}),
           },
@@ -5257,8 +5259,10 @@ const purgeObject = async (event: ResolverEvent<PurgeArgs>) => {
       }
   if ('Put' in jobAction && jobAction.Put) {
     // The clock the last phase waits on, fixed when the fence goes up rather
-    // than worked out later from what a worker happens to see.
-    jobAction.Put.Item = { ...jobAction.Put.Item, notBefore }
+    // than worked out later from what a worker happens to see; and whoever
+    // asked, because the worker runs long after they have gone and every
+    // revision it redacts has to be able to say who took its content away.
+    jobAction.Put.Item = { ...jobAction.Put.Item, notBefore, requestedByActorId: member.memberId }
   }
 
   /*

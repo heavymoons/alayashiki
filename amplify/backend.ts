@@ -401,10 +401,30 @@ backend.artifacts.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
 backend.objects.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
 bucket.grantReadWrite(backend.objects.resources.lambda)
 
-// The sweeper reads artifact rows and deletes versions nothing names.
+/**
+ * The sweeper reads artifact rows and deletes versions nothing names.
+ *
+ * Write as well as read, because of the pass that is not a sweep. A purge job
+ * resumed here destroys every stretch of bytes its object ever named, and an
+ * `Artifact` row is one more copy of what those bytes were — its key, its size,
+ * its checksum and the mime type the uploader declared. Leaving the row would
+ * leave that.
+ */
 backend.reconcile.addEnvironment('ARTIFACT_TABLE', tables['Artifact']!.tableName)
 backend.reconcile.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
-tables['Artifact']!.grantReadData(backend.reconcile.resources.lambda)
+tables['Artifact']!.grantReadWriteData(backend.reconcile.resources.lambda)
+
+/**
+ * And the revisions, which only the purge phases touch.
+ *
+ * A redaction is a write to every revision of one object: the body and the
+ * artifact snapshot come off, and `redactedAt`, `redactedByActorId` and
+ * `purgeJobId` go on. No index is granted because none is read — the walk is
+ * over the object's own partition, which is the only read that can say it has
+ * seen every revision there is.
+ */
+backend.reconcile.addEnvironment('REVISION_TABLE', tables['ObjectRevision']!.tableName)
+tables['ObjectRevision']!.grantReadWriteData(backend.reconcile.resources.lambda)
 
 /**
  * Settling reservations is a write, not a read.
