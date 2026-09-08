@@ -162,8 +162,15 @@ const initiateUpload = async (event: ResolverEvent<InitiateArgs>) => {
               ConditionCheck: {
                 TableName: table('OBJECT_TABLE'),
                 Key: { workspaceId: WORKSPACE_ID, objectId },
+                // The purge fence rides on the same check, and this is why the
+                // read above could never have carried it: "the object was not
+                // being purged when I looked" is not a fact about the moment
+                // these rows are written. A reservation made after a purge is a
+                // promise about bytes nothing will ever collect on this
+                // object's behalf again.
                 ConditionExpression:
-                  'attribute_exists(objectId) AND kind = :file AND attribute_not_exists(deletedAt)',
+                  'attribute_exists(objectId) AND kind = :file AND attribute_not_exists(deletedAt)' +
+                  ' AND attribute_not_exists(purgeState)',
                 ExpressionAttributeValues: { ':file': 'file' },
               },
             },
@@ -438,7 +445,14 @@ const initiateUpload = async (event: ResolverEvent<InitiateArgs>) => {
                   ? ', wsUpdatedPk = :wsPk, kindUpdatedPk = :kindPk, kindTitlePk = :titlePk' +
                     ' REMOVE pendingUntil, pendingPk'
                   : ''),
-              ConditionExpression: 'currentRevisionId = :expected AND attribute_not_exists(deletedAt)',
+              // The copy to `committed/` has already happened by the time this
+              // runs, so this condition is what decides whether those bytes
+              // become a revision or an orphan the collector takes. A purge
+              // landing in that gap must make it the second: its worker read
+              // the revision pages before this one would have existed.
+              ConditionExpression:
+                'currentRevisionId = :expected AND attribute_not_exists(deletedAt)' +
+                ' AND attribute_not_exists(purgeState)',
               ExpressionAttributeValues: {
                 ':rev': revisionId,
                 ':now': now,

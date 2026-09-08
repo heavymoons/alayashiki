@@ -144,6 +144,39 @@ const schema = a
         createdAt: a.string().required(),
         updatedAt: a.string().required(),
         deletedAt: a.string(),
+        /**
+         * That a purge has been asked for, and that no write may land after it.
+         *
+         * A purge destroys what an object's revisions said, and the destruction
+         * outlives the request that ordered it — the bytes and the revisions
+         * are a worker's job. Between the two, a write that succeeded would be
+         * content the purge went looking for before it existed. So every
+         * mutation's transaction is conditioned on this being absent, and so is
+         * every tally write that runs *after* one of those transactions: an
+         * `updateTagStats` still in flight would otherwise put the tag string a
+         * purge exists to destroy back into `TagStat`'s key.
+         *
+         * A read check at the door would be a TOCTOU and is not what this is.
+         * It is a condition, evaluated in the same transaction as the write it
+         * refuses, which is the only place the answer cannot go stale.
+         *
+         * **In the mutations it is presently subsumed, and that is worth
+         * writing down rather than discovering.** A purge tombstones as part of
+         * requesting, so no state exists in which this is set and `deletedAt`
+         * is not — every one of those transactions already refuses on
+         * `attribute_not_exists(deletedAt)`, or on the revision it swaps
+         * against. Removing this from any of them therefore fails no test,
+         * because none can be written that would not be a fixture asserting
+         * itself. It stays because it is the condition the design names, and
+         * because the day one of those two stops holding is not the day to
+         * discover the fence was resting on it. The tally writes are the other
+         * case entirely: there it is load-bearing and observable, since
+         * `deletedAt` must *not* refuse them.
+         *
+         * Nothing clears it. "This was purged" is not a state anything returns
+         * from.
+         */
+        purgeState: a.string(),
         // The change feed. These survive deletion on purpose: a feed that omits
         // removals forces every agent to reconcile against a full listing.
         wsUpdatedPk: a.string(),
@@ -1410,6 +1443,27 @@ const schema = a
       outcome: a.string().required(),
     }),
 
+    /**
+     * What a purge request left behind: the fence, and the job that finishes it.
+     *
+     * `alreadyRequested` is how a repeat says so. Asking twice is not an error
+     * — the first answer may never have arrived — and it must not make a second
+     * job, because two jobs over one object would each carry a copy of what the
+     * other is destroying.
+     */
+    PurgeRequest: a.customType({
+      objectId: a.string().required(),
+      /**
+       * The `CleanupJob` carrying the rest of it. The same one on a repeat —
+       * and absent on a repeat that arrives after the job has finished, since a
+       * finished job is one with no row and inventing an id would be worse than
+       * saying nothing.
+       */
+      jobId: a.string(),
+      requestedAt: a.string().required(),
+      alreadyRequested: a.boolean().required(),
+    }),
+
     /** The caller's membership, as the `Member` row states it. */
     ViewerMember: a.customType({
       memberId: a.string().required(),
@@ -1726,6 +1780,37 @@ const schema = a
         agent: a.string(),
       })
       .returns(a.ref('WriteResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Destroy what a file's revisions said, leaving the revisions standing.
+     *
+     * The one operation in this system that takes something out of history
+     * rather than adding to it, and it is shaped by that. It is **reserved to
+     * people**: the caller is `identity.sub` and nothing else, with no fall
+     * back to an `actorId` argument — which is why the argument is not here to
+     * be sent. An IAM-signed call carries no `sub`, so an agent is refused even
+     * when the key it holds belongs to the creator, and purge appears in no MCP
+     * tool list. Destroying content is not a thing an agent should be able to
+     * be talked into.
+     *
+     * The second axis is the object: whoever created it, or an admin. It is the
+     * only place in this system where who you are decides what may be done to
+     * data, and it is two axes rather than one because routing "I just pasted a
+     * secret" through somebody else only makes the mistake live longer.
+     *
+     * There is no `expectedRevisionId`. A compare-and-swap says "destroy this
+     * version and not the one after it", and partial redaction is refused: the
+     * unit is one object with all of its revisions. Re-sending is the same
+     * request and answers with the same job.
+     */
+    purgeObject: a
+      .mutation()
+      .arguments({
+        objectId: a.string().required(),
+      })
+      .returns(a.ref('PurgeRequest'))
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),
 

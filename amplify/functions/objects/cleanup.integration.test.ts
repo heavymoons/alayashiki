@@ -161,6 +161,27 @@ const untilTagged = async (tag: string): Promise<Written> => {
   throw new Error(`nothing was tagged ${tag}`)
 }
 
+/**
+ * A create's tally, on the wire, told apart from every other write of the same
+ * rows.
+ *
+ * It used to be an `UpdateItem` per tag and is a `TransactWriteItems` now,
+ * because the add has to be refusable once the object it belongs to has been
+ * purged and a condition about the object can only be evaluated beside the
+ * write it guards. So a tally is recognised the other way round: it is a
+ * transaction touching a tally table that does *not* touch the job table. The
+ * cleanup's corrections move `processed` in the same breath and always name it.
+ *
+ * Deliberately not "names the `Object` table", which the fence would satisfy: a
+ * matcher keyed on the guard stops matching when the guard is taken away, so
+ * removing the guard would silence these tests instead of failing them.
+ */
+const isTallyAdd = (event: DdbEvent, tally: 'TagStat' | 'TagPair'): boolean => {
+  if (event.operation !== 'TransactWriteItems') return false
+  const named = event.transactTables ?? []
+  return named.includes(tableName(tally, suffix)) && !named.includes(tableName('CleanupJob', suffix))
+}
+
 const openJobs = async (): Promise<Record<string, unknown>[]> => {
   const { Items } = await db.send(
     new QueryCommand({
@@ -384,13 +405,7 @@ describe.skipIf(!available)('an add that was still on its way', () => {
     const held = new Promise<void>((resolve) => {
       release = resolve
     })
-    proxy.onRequest = (event) => {
-      // The tallies, and only those: the cleanup corrects them by transaction
-      // and the lease is another table, so neither is caught by this.
-      if (event.operation !== 'UpdateItem') return undefined
-      if (event.table !== tableName('TagStat', suffix)) return undefined
-      return held
-    }
+    proxy.onRequest = (event) => (isTallyAdd(event, 'TagStat') ? held : undefined)
 
     const creating = create('resurrectable', ['topic:resurrect'])
 
@@ -457,15 +472,14 @@ describe.skipIf(!available)('a sweep that decided before the row moved', () => {
     })
     let deleteReached = false
     proxy.onRequest = (event) => {
-      if (event.table !== tableName('TagStat', suffix)) return undefined
       // The sweep's own delete, held after it decided and before it acts.
-      if (event.operation === 'DeleteItem') {
+      if (event.operation === 'DeleteItem' && event.table === tableName('TagStat', suffix)) {
         deleteReached = true
         return heldDelete
       }
       // A create's tally, which lands after the transaction that ordered it —
       // the whole reason the row has to survive to absorb it.
-      if (event.operation === 'UpdateItem') return heldAdd
+      if (isTallyAdd(event, 'TagStat')) return heldAdd
       return undefined
     }
 

@@ -219,6 +219,10 @@ const objectTables = {
   // What a delete still owes the vocabulary, written by the same transaction
   // that empties the tags and carried out before the request answers.
   CLEANUP_JOB_TABLE: 'CleanupJob',
+  // That content was destroyed, who asked and when — written by the purge's own
+  // transaction, because a record of a destruction that can fail to be written
+  // is not a record of it.
+  AUDIT_EVENT_TABLE: 'AuditEvent',
 } as const
 
 for (const [variable, model] of Object.entries(objectTables)) {

@@ -559,6 +559,58 @@ export const BACKFILL_COMPLETE_PHASE = 'complete'
 export const MAX_TRANSACT_ACTIONS = 100
 
 /**
+ * What `Object.purgeState` says while a purge is outstanding.
+ *
+ * One value so far. The request writes it and nothing removes it: it is the
+ * fence every write is conditioned against, and a fence that could be lifted
+ * would let the writes it stopped arrive after the worker had finished looking
+ * for them.
+ */
+export const PURGE_STATE_REQUESTED = 'requested'
+
+/**
+ * What a purged object is called afterwards.
+ *
+ * `Object.title` is required and so is `ObjectSummary.title`, so a purge cannot
+ * simply drop it; making the field nullable would break the API's contract for
+ * every reader rather than only for the handful of purged rows. A fixed string
+ * says the same thing and says it in a way every existing caller can already
+ * render.
+ */
+export const PURGED_TITLE = '[purged]'
+
+/**
+ * How many tally corrections share one transaction with the fence that guards
+ * them.
+ *
+ * The two tallies used to be a burst of unconditioned `UpdateItem`s — one per
+ * tag and one per pair, up to 820 of them. They are conditioned now, and a
+ * condition about the object can only be evaluated beside the write it guards,
+ * which makes each one an action of a `TransactWriteItems` carrying a
+ * `ConditionCheck` on the object's row.
+ *
+ * Small on purpose. A cancelled transaction takes every correction in it, so a
+ * chunk is the blast radius of one lost race against a concurrent writer of the
+ * same tag; and 820 corrections still cost 35 requests rather than 820.
+ */
+export const TALLY_CHUNK_ITEMS = 24
+
+/**
+ * How long after the fence goes up a purge may first be called finished.
+ *
+ * A calculated value and never an observed one, which is the whole reason it is
+ * a constant rather than something the worker works out from what it can see.
+ * `initiateUpload` hands out a presigned PUT good for its window and reserves
+ * the key for `RESERVATION_MS`, so bytes can appear after every sweep that
+ * looked for them; and neither an empty index nor a row that is not there is
+ * evidence that nothing is coming. So the job records a moment, and the moment
+ * is the fence plus the longest reservation plus room for a write that was
+ * already on the wire and for the skew between whoever stamped it and whoever
+ * reads the stamp.
+ */
+export const PURGE_SETTLE_MS = RESERVATION_MS + VOCABULARY_GRACE_MS
+
+/**
  * What a captured task costs before any of its tags: a revision, the object
  * and the task facet. Every tag is a further row on top of these three.
  */
