@@ -232,9 +232,27 @@ const schema = a
       .authorization((allow) => [allow.authenticated()]),
 
     /**
-     * Never modified after creation, and no path exists that edits or deletes
-     * one — not through a tool, an API or an admin screen. History being
-     * unerasable is the security property standing in place of access control.
+     * A row nothing deletes, and only one thing edits.
+     *
+     * **No path deletes one** — not through a tool, an API or an admin screen —
+     * and no path edits one either, with a single exception the canon names:
+     * *purge is the single exception, and it is not a delete*. It destroys what
+     * a revision **said** — the body, the key a body over the inline limit was
+     * spilled to, and the snapshot of the artifact it pointed at — and leaves
+     * everything that says the revision happened: `revisionId`,
+     * `parentRevisionId` and so the whole chain, `createdAt`, and
+     * `createdByActorId`. And it adds rather than only removing: see
+     * `redactedAt` below, which is what keeps "the content is gone" and "there
+     * never was any" two different states.
+     *
+     * History being unerasable is the security property standing in place of
+     * access control, and that is what survives the exception. What it forbids
+     * is the past being *quietly rewritten* — a revision saying something other
+     * than what it said, with nothing to show for it. A destruction that leaves
+     * the shape of the history intact, records itself on every row it touched,
+     * and writes an `AuditEvent` nothing can purge does not do that. **Nothing
+     * else may write here.** A field added to this model is a field only a
+     * create sets, unless it is part of that one exception.
      */
     ObjectRevision: a
       .model({
@@ -280,6 +298,28 @@ const schema = a
          * reclaiming is not refusing.
          */
         artifactExpiresAt: a.string(),
+        /**
+         * That this revision's content was destroyed, and by which act.
+         *
+         * **Written as an addition, never as an overwrite of the fields it
+         * accompanies.** A purge removes the body and the artifact snapshot,
+         * and a revision that simply lost them would be indistinguishable from
+         * one that never had any — a rename before those fields were carried,
+         * a tombstone, a node made for an upload that never came. History that
+         * cannot tell "the content is gone" from "there never was any" is
+         * history that lies about what happened to it.
+         *
+         * Everything else about the revision stays: who wrote it, when, and
+         * what it descends from. That is the shape of the exception — the
+         * content is erasable and the record of it is not, which is what keeps
+         * "the past cannot be quietly rewritten" true through a redaction.
+         *
+         * `purgeJobId` is the job that carried it out, so the audit row and
+         * every revision it touched name each other.
+         */
+        redactedAt: a.string(),
+        redactedByActorId: a.string(),
+        purgeJobId: a.string(),
       })
       .identifier(['workspaceObjectId', 'revisionId'])
       .secondaryIndexes((index) => [
@@ -822,14 +862,47 @@ const schema = a
          * no such wait, and the worker honours it whoever wrote it.
          */
         notBefore: a.string(),
-        /** DynamoDB's own `LastEvaluatedKey`, handed back to it verbatim. Filled by purge. */
+        /**
+         * Who asked for the destruction, carried so the worker can sign it.
+         *
+         * The audit row records it once; every revision the worker redacts
+         * records it again, because a revision has to say who took its content
+         * away without anybody having to go and find the audit row. Written by
+         * the request — the worker runs long after the caller has gone, and
+         * there is nothing else left by then that names them.
+         *
+         * Absent on a `vocabulary` job, which redacts nothing.
+         */
+        requestedByActorId: a.string(),
+        /**
+         * DynamoDB's own `LastEvaluatedKey`, handed back to it verbatim.
+         *
+         * The `revisions` phase's place, saved after every revision rather than
+         * after every page: a page is a megabyte of revisions, and a run that
+         * could not finish one would save nothing and read the same page again
+         * for ever. It moves in the same `TransactWriteItems` as the redaction
+         * it accounts for.
+         */
         cursor: a.json(),
         /**
          * Where a walk of the bucket carries on from. Filled by purge.
          *
-         * S3 pages by a pair of markers and not by a token, and nothing bounds
-         * how many versions one key has — so a purge that stops inside a key
-         * has to be able to say where inside it.
+         * The `bytes` phase's place: the last key it emptied whole. It is the
+         * `ObjectBlob` sort key and the S3 key at once, which is what lets one
+         * string say both where the relation carries on and which stretch of
+         * bytes was finished.
+         *
+         * **`versionIdMarker` is declared and a purge never writes one**, and
+         * the reason is worth having beside it rather than rediscovering. S3's
+         * within-key marker is an opaque id whose position is a fact about the
+         * listing, so it has to name an entry that is still there — and a phase
+         * that deletes *every* version of a key leaves none. Resuming inside a
+         * key is therefore re-listing it from its start, which terminates
+         * because what came back has been deleted: the position inside a key is
+         * carried by the bucket itself. The field stays because a later walk
+         * that keeps something may need it, and because the alternative — a
+         * marker naming a version this worker had just deleted — is behaviour
+         * AWS documents no answer for.
          */
         keyMarker: a.string(),
         versionIdMarker: a.string(),

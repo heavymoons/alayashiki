@@ -134,13 +134,45 @@ const drop = async (name: string, bucketId: string): Promise<Written & { artifac
  * the request to act before — a read the mutation makes after it has decided
  * and before it writes.
  */
+/**
+ * The request, and nothing after it.
+ *
+ * `purgeObject` runs the job it writes before it answers, and on a small file
+ * that run destroys the bytes and redacts the revisions while the caller is
+ * still waiting. That is the point of it and it is tested where the worker is.
+ * Here it would answer the question instead of leaving it: what these tests are
+ * about is the fence — a write refused, a copy left behind, a link refused
+ * *while its bytes are still there* — and none of that can be seen once the
+ * worker has been through.
+ *
+ * So the run is killed at the one write between the transaction and the work,
+ * the `UpdateItem` that takes the lease. The handler swallows and logs it, as
+ * it does in life, and the job is left for the sweep.
+ */
+const requestPurge = async (objectId: string): Promise<void> => {
+  const before = proxy.onRequest
+  proxy.onRequest = (event: DdbEvent) => {
+    if (event.operation === 'UpdateItem' && event.table === tableName('CleanupJob', suffix)) {
+      throw new Error('the request’s own run could not take the job')
+    }
+  }
+  try {
+    await call('purgeObject', { objectId })
+  } finally {
+    proxy.onRequest = before
+  }
+}
+
 const purgeDuring = (when: (event: DdbEvent) => boolean, objectId: string): { done: () => boolean } => {
   const state = { fired: false }
   proxy.onRequest = async (event) => {
     if (!when(event)) return
     proxy.onRequest = undefined
     state.fired = true
-    await call('purgeObject', { objectId })
+    // Through the same wrapper as everywhere here: the purge injected into
+    // somebody else's write must leave the copy that write made behind, and a
+    // request that carried its own job to the end would have collected it.
+    await requestPurge(objectId)
   }
   return { done: () => state.fired }
 }
@@ -346,7 +378,7 @@ describe.skipIf(!available)('a link asked for after the purge has committed', ()
     })) as { url: string }
     expect(before.url).toContain(`committed/${file.artifactId}`)
 
-    await call('purgeObject', { objectId: file.objectId })
+    await requestPurge(file.objectId)
 
     const named = await refusal(
       callArtifacts('getDownloadUrl', {

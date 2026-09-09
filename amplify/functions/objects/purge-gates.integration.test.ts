@@ -18,18 +18,20 @@ import { createTables, dropTables, tableEnvironment, tableName } from '../../tes
  * them said no.
  *
  * They refuse for different reasons and a reader has to be able to tell them
- * apart. **The switch** is about this deployment's code: without the worker,
- * the request commits and there is no second half — the title and the tags are
- * gone, the job never closes, and the bytes stay in the bucket for ever. That
- * is worse than not having purge, so the shipped value refuses outright.
- * **The backfill gate** is about this deployment's data: a file stored before
- * `ObjectBlob` existed names no bytes, so a worker walking the relation reads
- * zero and completes with everything still in S3.
+ * apart. **The switch** is about this deployment's code: without a worker, the
+ * request commits and there is no second half — the title and the tags are
+ * gone, the job never closes, and the bytes stay in the bucket for ever. The
+ * worker exists now, so the shipped value lets the request through; the
+ * refusal is still here, tested against a handler with the switch put back, for
+ * the deployment that has reason to turn it off. **The backfill gate** is about
+ * this deployment's data: a file stored before `ObjectBlob` existed names no
+ * bytes, so a worker walking the relation reads zero and completes with
+ * everything still in S3.
  *
  * Both are exercised here against the real handler, and this is the only file
- * that leaves `PURGE_ENABLED` as it ships. Every other purge suite turns it on
- * for itself and says so, so that a gate being closed can never quietly turn
- * the rest of them into tests of the gate.
+ * that asserts anything about `PURGE_ENABLED` as it ships. Every other purge
+ * suite turns it on for itself and says so, so that a gate being closed can
+ * never quietly turn the rest of them into tests of the gate.
  */
 const suffix = `gates${Date.now()}`
 const bucket = 'alayashiki-gates-test'
@@ -196,22 +198,60 @@ afterAll(async () => {
 })
 
 describe.skipIf(!available)('the switch the rollout flips', () => {
-  it('is off in what ships, because the worker is not here yet', () => {
-    // Stated as its own claim: every other assertion below is only meaningful
-    // while this is what a deployment gets.
-    expect(PURGE_ENABLED).toBe(false)
+  it('is on in what ships, because the worker is here', () => {
+    // Stated as its own claim, because it changed: the request had no second
+    // half until the worker landed, and the shipped value refused. It runs all
+    // four phases now, so a request that commits has something that finishes
+    // it.
+    expect(PURGE_ENABLED).toBe(true)
+  })
+
+  it('lets the request through, with only the backfill left to answer', async () => {
+    const target = await file(shipped, 'switched-on.txt')
+    // Everything the *other* gate wants is in place, so what answers here can
+    // only be the switch — and it does not.
+    await backfillFinished(new Date(Date.now() - SWEEP_GRACE_MS - 60_000).toISOString())
+
+    await callWith(shipped, 'purgeObject', { objectId: target.objectId })
+
+    const row = await objectRow(target.objectId)
+    expect(row?.purgeState).toBe('requested')
+    expect(await openJobs(target.objectId)).toHaveLength(1)
+    expect(await auditRows(target.objectId)).toHaveLength(1)
+  })
+})
+
+describe.skipIf(!available)('the switch, turned back off', () => {
+  /**
+   * The same handler with the switch as it was, and nothing else changed.
+   *
+   * Not a museum piece. A deployment that has not run step 3 of the rollout, or
+   * that has found something wrong with the worker, refuses purges by moving
+   * this one constant rather than by taking the code out — and what it gets
+   * when it does has to be a refusal that says so, before anything is written.
+   */
+  let disabled: Handler
+
+  beforeAll(async () => {
+    if (!available) return
+    vi.resetModules()
+    vi.doMock('../../shared/constants', async () => ({
+      ...(await vi.importActual<Record<string, unknown>>('../../shared/constants')),
+      PURGE_ENABLED: false,
+    }))
+    ;({ handler: disabled } = (await import('./handler')) as never)
   })
 
   it('refuses the request outright, and says it is the worker that is missing', async () => {
-    const target = await file(shipped, 'switched-off.txt')
-    // Everything the *other* gate wants is in place, so what answers here can
-    // only be the switch.
+    const target = await file(disabled, 'switched-off.txt')
     await backfillFinished(new Date(Date.now() - SWEEP_GRACE_MS - 60_000).toISOString())
 
-    const said = await refusal(callWith(shipped, 'purgeObject', { objectId: target.objectId }))
+    const said = await refusal(callWith(disabled, 'purgeObject', { objectId: target.objectId }))
 
     expect(said).toContain('not enabled')
     expect(said).toContain('worker')
+    // Not the other refusal: the backfill has settled for this deployment.
+    expect(said).not.toContain('backfill')
     /*
      * And nothing was written, which is the point of refusing first.
      *

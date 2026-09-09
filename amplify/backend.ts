@@ -401,10 +401,46 @@ backend.artifacts.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
 backend.objects.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
 bucket.grantReadWrite(backend.objects.resources.lambda)
 
-// The sweeper reads artifact rows and deletes versions nothing names.
+/**
+ * The sweeper reads artifact rows and deletes versions nothing names.
+ *
+ * Write as well as read, because of the pass that is not a sweep. A purge job
+ * resumed here destroys every stretch of bytes its object ever named, and an
+ * `Artifact` row is one more copy of what those bytes were — its key, its size,
+ * its checksum and the mime type the uploader declared. Leaving the row would
+ * leave that.
+ */
 backend.reconcile.addEnvironment('ARTIFACT_TABLE', tables['Artifact']!.tableName)
 backend.reconcile.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
-tables['Artifact']!.grantReadData(backend.reconcile.resources.lambda)
+tables['Artifact']!.grantReadWriteData(backend.reconcile.resources.lambda)
+
+/**
+ * And the revisions, which only the purge phases touch — two actions, named.
+ *
+ * A redaction is a `Query` over the object's own partition and an `UpdateItem`
+ * per revision: the body and the artifact snapshot come off, and `redactedAt`,
+ * `redactedByActorId` and `purgeJobId` go on. That is the whole of it.
+ *
+ * **`grantReadWriteData` would include `DeleteItem`, and the canon says no path
+ * deletes a revision.** A capability nothing calls is still a capability, and
+ * this is the one table where its existence contradicts something the design
+ * promises rather than merely exceeding what the code needs. So the statement
+ * is written out instead of asked for by name — the same thing `grantIndexQuery`
+ * does above, for the same reason: the helper grants the shape it is named
+ * after, not the shape that is wanted.
+ *
+ * No index, because none is read: the walk is over the base table's own
+ * partition, which is the only read that can say it has seen every revision
+ * there is. `PutItem` is absent too — a purge writes no revision; the tombstone
+ * one belongs to the request, and the request is a different function.
+ */
+backend.reconcile.addEnvironment('REVISION_TABLE', tables['ObjectRevision']!.tableName)
+backend.reconcile.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:Query', 'dynamodb:UpdateItem'],
+    resources: [tables['ObjectRevision']!.tableArn],
+  }),
+)
 
 /**
  * Settling reservations is a write, not a read.

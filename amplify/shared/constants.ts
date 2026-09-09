@@ -497,6 +497,26 @@ export const CLEANUP_REQUEST_BUDGET_MS = 10 * 1000
 export const OPEN_CLEANUP_PAGE = 100
 
 /**
+ * How many rows a purge's walks read at a time.
+ *
+ * Blobs and revisions both, because both are walks of one object's own
+ * partition and neither has a reason to be a different size from the other. It
+ * is not what bounds the work — the place is saved per row, not per page — so
+ * this only decides how often the walk goes back to the database.
+ */
+export const CLEANUP_WALK_PAGE = 100
+
+/**
+ * How many versions of one key a purge asks for at a time.
+ *
+ * The listing is asked again from the key's start after every round, because
+ * what came back has just been deleted, so a page here is a round of deletes
+ * rather than a place. Five hundred matches the sweep next door, which walks
+ * the same bucket for the same reason.
+ */
+export const CLEANUP_VERSION_PAGE = 500
+
+/**
  * How many pages of open jobs one read will take.
  *
  * A thousand open jobs is a sweep that has been broken for a long time, and the
@@ -627,29 +647,31 @@ export const SWEEP_GRACE_MS = 24 * 60 * 60 * 1000
 /**
  * Whether this deployment will carry out a purge at all.
  *
- * **It is `false`, and the thing that makes it `true` is the worker.** A purge
- * request makes the content unreachable and writes down the job; a worker
- * destroys the bytes, redacts the revisions and closes the job. Without the
- * second half the first half is worse than nothing: the request commits, the
- * title and the tags are gone, and then the job stays open for ever — the S3
- * versions stay in the bucket, the revisions keep saying what they said, and
- * the vocabulary withholds that object's tags from every reader until somebody
- * notices. Refusing outright is the honest state to be in until there is
- * something to finish it.
+ * **It is `true`, and what made it `true` is that the second half now exists.**
+ * When this was `false` a request was all there was: it made the content
+ * unreachable and wrote down a job, and nothing ran the job — the S3 versions
+ * stayed in the bucket, every revision went on saying what it had said, and
+ * that object's tags stayed withheld from the vocabulary for ever. Refusing
+ * outright was the honest state to be in while that was so.
  *
- * **How it ends.** Work D of issue #23 lands the worker — the `bytes`,
- * `revisions` and `verify` phases and the removal of `runCleanupJob`'s refusal
- * to run a `purge` job — and whoever ships it flips this in the same change.
- * Step 5 of the rollout in `DEVELOPMENT.md` is that moment. No test can decide
- * it, because what it turns on is whether other code exists; the tests that
- * exercise the request path say so out loud by turning it on for themselves.
+ * **What is different.** `runCleanupJob` runs a `purge` job through all four
+ * phases: the vocabulary correction, every version and delete marker of every
+ * key the object ever named, the redaction of every revision, and a re-scan
+ * after `notBefore` that has to come back empty before the relation is dropped
+ * and the job closed. The hourly `reconcile` picks up whatever an invocation
+ * did not finish, and the lease keeps it from walking into a worker still
+ * going. So a request that commits now has something that finishes it.
  *
- * It is the outer of two refusals and says so, because the other one — the
- * backfill gate — is about this deployment's data rather than about its code,
- * and the day somebody flips this and is still refused, the message has to say
- * which of the two answered.
+ * **What it does not turn off.** The other refusal — the backfill gate — is
+ * about this deployment's *data* rather than its code, and it stands
+ * unchanged: a file stored before `ObjectBlob` existed names no bytes, and a
+ * purge of it would report success with every version still in the bucket.
+ * That is why the two are separate switches and why each says which of them
+ * answered. Turning this back to `false` is how a deployment that has not run
+ * step 3 of the rollout, or that has found something wrong with the worker,
+ * refuses purges without taking the code out.
  */
-export const PURGE_ENABLED: boolean = false
+export const PURGE_ENABLED: boolean = true
 
 /**
  * What a captured task costs before any of its tags: a revision, the object

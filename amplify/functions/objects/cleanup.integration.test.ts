@@ -794,11 +794,11 @@ describe.skipIf(!available)('what a reader is told while a job is open', () => {
     expect(query?.consistentRead).toBe(true)
   })
 
-  it('withholds the tags of a purge job too, though it cannot run one yet', async () => {
-    // Purge's later phases are not written. Its first phase is the same
-    // correction, and until it has happened the rows still count what is being
-    // destroyed — so the exclusion is about there being an open job, not about
-    // which kind it is.
+  it('withholds the tags of a purge job too, and stops when the sweep has run it', async () => {
+    // The first phase is the same correction whichever kind asked for it, and
+    // until it has happened the rows still count what is being destroyed — so
+    // the exclusion is about there being an open job, not about which kind it
+    // is. And it ends where the copy does.
     const action = cleanupJobItem({
       jobId: 'purge-job-1',
       objectId: 'some-object',
@@ -806,7 +806,24 @@ describe.skipIf(!available)('what a reader is told while a job is open', () => {
       tags: ['topic:not-yours'],
       now: new Date().toISOString(),
     })
-    await db.send(new PutCommand({ TableName: tableName('CleanupJob', suffix), Item: action.Put!.Item }))
+    /*
+     * `notBefore`, because a purge request always writes one and this row has
+     * to be a row a request would write.
+     *
+     * `cleanupJobItem` does not add it — a `vocabulary` job owes no such wait,
+     * and `purgeObject` puts it on afterwards on both of its branches. A purge
+     * job without one is a shape production never produces, and the worker now
+     * refuses to finish it rather than reading a missing deadline as "nothing
+     * to wait for". Past, because what this test is about is a job whose wait
+     * is over: that is the state the sweep finds seventy minutes after the
+     * request, and it is what lets the run below close it.
+     */
+    await db.send(
+      new PutCommand({
+        TableName: tableName('CleanupJob', suffix),
+        Item: { ...action.Put!.Item, notBefore: '2020-01-01T00:00:00.000Z' },
+      }),
+    )
     await db.send(
       new UpdateCommand({
         TableName: tableName('TagStat', suffix),
@@ -821,9 +838,22 @@ describe.skipIf(!available)('what a reader is told while a job is open', () => {
     // what this is about is that the kind of job is not what decides.
     expect([...(await withheldTags(db)).tags]).toContain('topic:not-yours')
 
-    // The sweep leaves it where it is rather than taking a lease it cannot use.
-    expect(await resume()).toMatchObject({ later: 1, finished: 0 })
-    expect((await openJobs()).map((job) => job.jobId)).toContain('purge-job-1')
+    // And then the sweep runs it. The object names no bytes and no revisions,
+    // so every phase after the first has nothing to do — which is the shape
+    // that makes this about the vocabulary phase and its copy.
+    expect(await resume()).toMatchObject({ finished: 1 })
+    expect((await openJobs()).map((job) => job.jobId)).not.toContain('purge-job-1')
+    expect([...(await withheldTags(db)).tags]).not.toContain('topic:not-yours')
+    /*
+     * The row itself, and not merely its count.
+     *
+     * This is the one place a purge's vocabulary phase differs from an ordinary
+     * delete's. A delete leaves the emptied row so that a create's late tally
+     * has a negative to be cancelled by; a purge cannot, because the tag string
+     * is in the key and leaving the row leaves the string. The fence on the
+     * object is what stops a late add putting it back.
+     */
+    expect(await tagRow('topic:not-yours')).toBeUndefined()
   })
 })
 
@@ -960,27 +990,59 @@ describe.skipIf(!available)('two workers, one job', () => {
     expect(await openJobs()).toEqual([])
   })
 
-  it('waits for a job that has said it may not be finished yet', async () => {
-    const jobId = await stalled('not-yet', manySubjects('waiting'))
+  /**
+   * The wait is on being finished, and it is asked where a job is finished.
+   *
+   * `notBefore` is the moment a purge may *complete* — the presigned PUTs it
+   * has to outlive. Asked at the door instead, it would have been the moment a
+   * purge may *begin*, and the correction below would have sat out the whole
+   * reservation window with the tag strings a purge went to destroy still in
+   * `TagStat`'s keys. So what this pins is not that the job waits — it is that
+   * everything except the last step happened anyway.
+   */
+  it('does the work of a job that may not be finished yet, and then waits', async () => {
+    const subjects = manySubjects('waiting')
+    const jobId = await stalled('not-yet', subjects)
     await db.send(
       new UpdateCommand({
         TableName: tableName('CleanupJob', suffix),
         Key: { jobPk: cleanupOpenPk(WORKSPACE_ID), jobId },
-        UpdateExpression: 'SET notBefore = :ahead',
-        ExpressionAttributeValues: { ':ahead': '2999-01-01T00:00:00.000Z' },
+        UpdateExpression: 'SET notBefore = :ahead, kind = :purge',
+        ExpressionAttributeValues: { ':ahead': '2999-01-01T00:00:00.000Z', ':purge': 'purge' },
       }),
     )
 
     expect(await resume()).toMatchObject({ waiting: 1, finished: 0 })
     expect(await openJobs()).toHaveLength(1)
 
+    // The vocabulary was corrected and the rows taken, and the job is holding
+    // at `verify` with no copy of the tags left on it.
+    const [held] = await openJobs()
+    expect(held?.phase).toBe('verify')
+    expect(held?.tags).toBeUndefined()
+    for (const subject of subjects) expect(await tagRow(subject)).toBeUndefined()
+    expect([...(await withheldTags(db)).tags]).not.toContain(subjects[0]!)
+
+    /*
+     * The moment passes, which is the only thing that ends this wait.
+     *
+     * Moved rather than removed. A purge job with no `notBefore` is a request
+     * that never happened properly, and the worker refuses to finish one — so
+     * taking the attribute away would not be "the hour is up", it would be the
+     * other thing this phase must never do.
+     */
     await db.send(
       new UpdateCommand({
         TableName: tableName('CleanupJob', suffix),
         Key: { jobPk: cleanupOpenPk(WORKSPACE_ID), jobId },
-        UpdateExpression: 'REMOVE notBefore',
+        UpdateExpression: 'SET notBefore = :past',
+        ExpressionAttributeValues: { ':past': '2020-01-01T00:00:00.000Z' },
       }),
     )
+    // A job that did work held the lease while it did, and still holds it when
+    // it stops at the wait. In life the next sweep is an hour later; here the
+    // hour is skipped.
+    await expireLease(jobId)
     expect(await resume()).toMatchObject({ finished: 1 })
   })
 })

@@ -266,16 +266,20 @@ is what makes the next one safe.
    deleted. Those are the bytes a `putFile` left behind when it wrote them and then died before its
    transaction, and no purge could ever have collected them: a purge starts from an object, and
    these belong to none.
-5. **Then purge, which is gated twice and enabled by hand.** The request exists and reads this
-   flag: `purgeObject` refuses until the backfill has finished *and* settled for the same grace
-   period the sweep waits out, because a file stored before `ObjectBlob` existed names no bytes and
-   a purge of it would report success while leaving every version in the bucket. The second gate is
-   `PURGE_ENABLED` in [amplify/shared/constants.ts](amplify/shared/constants.ts), which is `false`:
-   without the worker a request commits and there is no second half — the content is unreachable,
-   the job never closes, the bytes stay, and that object's tags stay withheld from the vocabulary.
-   **Enabling purge is flipping that constant, in the change that lands the worker.** The two
-   refusals say which of them answered, in the message and in the log's `reason`
-   (`not-enabled`, `backfill-unsettled`).
+5. **Then purge, which is gated twice.** The request reads this flag: `purgeObject` refuses until
+   the backfill has finished *and* settled for the same grace period the sweep waits out, because a
+   file stored before `ObjectBlob` existed names no bytes and a purge of it would report success
+   while leaving every version in the bucket. The second gate is `PURGE_ENABLED` in
+   [amplify/shared/constants.ts](amplify/shared/constants.ts), and **it is `true`**: the worker
+   landed with it. A request now makes the content unreachable and writes down a job, and the hourly
+   `reconcile` carries that job through its four phases — the vocabulary correction, every S3
+   version and delete marker of every key the object ever named, the redaction of every revision,
+   and a re-scan afterwards that has to come back empty before the relation is dropped and the job
+   closed. A deployment that has not reached step 3, or that has reason to distrust the worker,
+   turns that constant back to `false` rather than removing the code; without a worker a request
+   commits and there is no second half — the content is unreachable, the job never closes, the bytes
+   stay, and that object's tags stay withheld from the vocabulary. The two refusals say which of
+   them answered, in the message and in the log's `reason` (`not-enabled`, `backfill-unsettled`).
 
 Steps 3, 4 and 5 are gated on the flag rather than on a deploy, so shipping the sweep before running
 the backfill changes nothing until the backfill says so. Step 5 is gated on the flag *and* on the

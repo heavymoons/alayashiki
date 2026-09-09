@@ -251,15 +251,18 @@ pnpm install
    `committed/` のバージョンで、`Artifact` 行が無く、`ObjectBlob` にもそのキーを名指す行が無いものを
    消します。これは `putFile` がバイト列を書いたあとトランザクションの前に落ちて残したものです。
    purge はオブジェクトから辿るので、これを回収できたことは一度もありません
-5. **そして purge。2つの門があり、開けるのは人です。** request は既にあり、この印を実際に読みます。
-   `purgeObject` は backfill が終わり、**かつ**掃除と同じ猶予ぶん落ち着くまで拒みます。`ObjectBlob`
-   より前に置かれたファイルはバイト列を名指していないので、その purge は成功したと答えながら
-   バケットに全バージョンを残すからです。2つ目の門は
-   [amplify/shared/constants.ts](amplify/shared/constants.ts) の `PURGE_ENABLED` で、`false` です。
-   worker が無いまま request が commit すると後半が存在せず、中身は読めなくなり、job は永久に閉じず、
-   バイト列は残り、そのオブジェクトのタグは語彙から除外されたままになります。
-   **purge を有効にするとは、worker を入れる変更でこの定数を反転することです。** 2つの拒否は
-   どちらが答えたかをメッセージとログの `reason`（`not-enabled` / `backfill-unsettled`）で言います
+5. **そして purge。門は2つあります。** request はこの印を実際に読みます。`purgeObject` は backfill が
+   終わり、**かつ**掃除と同じ猶予ぶん落ち着くまで拒みます。`ObjectBlob` より前に置かれたファイルは
+   バイト列を名指していないので、その purge は成功したと答えながらバケットに全バージョンを残すから
+   です。2つ目の門は [amplify/shared/constants.ts](amplify/shared/constants.ts) の `PURGE_ENABLED`
+   で、**`true` です**。worker が入ったときに反転しました。request は中身を読めなくして job を書き、
+   1時間ごとの `reconcile` がその job を4つの phase — 語彙の訂正、そのオブジェクトが名指した全キーの
+   全バージョンと delete marker、全リビジョンの redaction、そして relation を消して job を閉じる前に
+   空で返らなければならない再走査 — に通します。手順3に達していないデプロイや、worker を信用できない
+   理由があるデプロイは、コードを外すのではなくこの定数を `false` に戻します。worker が無いまま
+   request が commit すると後半が存在せず、中身は読めなくなり、job は永久に閉じず、バイト列は残り、
+   そのオブジェクトのタグは語彙から除外されたままになります。2つの拒否はどちらが答えたかを
+   メッセージとログの `reason`（`not-enabled` / `backfill-unsettled`）で言います
 
 3・4・5 はデプロイではなく印で開くので、backfill を動かす前に掃除をデプロイしても、backfill が
 そう言うまで何も起きません。5 は印と定数の両方で開き、人が動かすのは定数だけです。
