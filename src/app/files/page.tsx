@@ -767,19 +767,25 @@ export default function Files() {
                     title; and its tags. A tag is free text — it can be a filename, a person’s
                     name, or the secret itself — so leaving the tags would leave the thing being
                     destroyed indexed under them. What <em>other</em> files are tagged with is
-                    untouched.
+                    untouched. And the file itself goes from this directory: a purge does
+                    everything deleting it would do before it destroys anything, so the row leaves
+                    the listing and the tree, and what is left of it is a tombstone called
+                    “[purged]”.
                   </p>
                   <p>
                     <strong>What stays</strong>: which revision was written when and by whom, the
-                    chain that links them, and the record that this purge happened — who asked for
-                    it, and when. Authorship survives the tags going, because it was never a tag
-                    that recorded it. The record of a purge cannot itself be purged.
+                    chain that links them, the change-feed keys that tell readers the file went
+                    away, and the record that this purge happened — who asked for it, and when.
+                    Authorship survives the tags going, because it was never a tag that recorded
+                    it. The record of a purge cannot itself be purged.
                   </p>
                   <p>
                     <strong>This cannot be undone.</strong> Pressing it makes the content
                     unreachable now and writes down a job; a worker destroys the stored bytes
-                    afterwards. A download link handed out in the last few minutes keeps working
-                    until that worker deletes the version it names.
+                    afterwards. A download link handed out just before this keeps working until it
+                    expires — five minutes at most — and stops for good when that worker deletes
+                    the version it names. The worker runs hourly, so in practice the link expires
+                    long before it gets there.
                   </p>
                   <p>
                     <strong>It is not an undo: it cannot recall what has already been read.</strong>{' '}

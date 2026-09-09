@@ -1,4 +1,4 @@
-import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb'
+import { BatchWriteCommand, DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { WORKSPACE_ID } from '../../shared/constants'
@@ -84,6 +84,43 @@ const purged = (occurredAt: string, objectId: string, jobId: string, actorId = a
     }),
   )
 
+/**
+ * More purges than any page will return, all older than the three named ones.
+ *
+ * A ceiling nothing exceeds is a ceiling nobody is holding up: with three rows
+ * in the table, asking for five hundred and asking for a hundred give the same
+ * answer, and `Math.min(…, 100)` can be deleted without a test noticing. These
+ * are dated 2025 so that the tests about *which* rows come back, and in what
+ * order, still see the three they were written about at the front.
+ */
+const CEILING = 100
+const bulk = async (): Promise<void> => {
+  const rows = Array.from({ length: CEILING }, (_, index) => {
+    const occurredAt = `2025-01-01T00:00:${String(index).padStart(2, '0')}.000Z`
+    return {
+      PutRequest: {
+        Item: {
+          workspaceId: WORKSPACE_ID,
+          eventSk: `${occurredAt}#filler-${index}`,
+          eventId: `filler-${index}`,
+          occurredAt,
+          actorId: admin,
+          action: 'purge',
+          objectId: `object-filler-${index}`,
+          jobId: `job-filler-${index}`,
+        },
+      },
+    }
+  })
+  for (let at = 0; at < rows.length; at += 25) {
+    await db.send(
+      new BatchWriteCommand({
+        RequestItems: { [tableName('AuditEvent', suffix)]: rows.slice(at, at + 25) },
+      }),
+    )
+  }
+}
+
 beforeAll(async () => {
   if (!available) return
   await createTables(client, suffix)
@@ -99,6 +136,7 @@ beforeAll(async () => {
   await purged('2026-09-02T00:00:00.000Z', 'object-middle', 'job-middle')
   await purged('2026-09-03T00:00:00.000Z', 'object-newest', 'job-newest', plain)
   await purged('2026-09-01T00:00:00.000Z', 'object-oldest', 'job-oldest')
+  await bulk()
 }, 60_000)
 
 afterAll(async () => {
@@ -107,13 +145,26 @@ afterAll(async () => {
 })
 
 describe.skipIf(!available)('reading what has been destroyed', () => {
-  it('answers an admin with every purge, newest first', async () => {
-    const { items } = await list({ sub: admin })
+  it('answers an admin newest first, whatever order the rows were written in', async () => {
+    const { items } = await list({ sub: admin }, { limit: 3 })
     expect(items.map((row) => row.objectId)).toEqual([
       'object-newest',
       'object-middle',
       'object-oldest',
     ])
+  })
+
+  it('answers with fifty when nobody says how many, rather than with everything', async () => {
+    const { items } = await list({ sub: admin })
+    expect(items).toHaveLength(50)
+  })
+
+  it('holds a page to a hundred however many are asked for', async () => {
+    // More than a hundred rows are here, so a caller asking for five hundred
+    // finds out whether the ceiling is a ceiling. With three rows in the table
+    // this assertion would hold with `Math.min` deleted.
+    const { items } = await list({ sub: admin }, { limit: 500 })
+    expect(items).toHaveLength(CEILING)
   })
 
   it('carries the object and the job that destroyed it, and who asked', async () => {
