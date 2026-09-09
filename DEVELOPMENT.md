@@ -281,6 +281,33 @@ is what makes the next one safe.
    stay, and that object's tags stay withheld from the vocabulary. The two refusals say which of
    them answered, in the message and in the log's `reason` (`not-enabled`, `backfill-unsettled`).
 
+   **Where a person asks for one.** On the file, at `/files`: open it, and whoever placed it — or an
+   admin — is offered *Destroy the content…* beneath its history, behind a confirmation that says
+   what goes and what stays. There is no other route and there is not meant to be one. `purgeObject`
+   reads `identity.sub` and takes no `actorId` argument, so an IAM-signed call carries nobody and is
+   refused; purge appears in no MCP tool list.
+
+   **Which refusal you are looking at.** Four are distinguishable, the screen gives each its own
+   words rather than one message four times, and **none of them destroys anything** — all four are
+   refused before the transaction, so a refusal is a request that did not happen rather than a purge
+   that half did:
+
+   - `purge is not enabled in this deployment` — the constant above is `false`. Deploy a worker and
+     turn it back on. Logged as `reason: not-enabled`.
+   - `purge cannot run until the ObjectBlob backfill has finished and settled` — step 3 has not
+     finished here, or it finished less than `SWEEP_GRACE_MS` ago. Invoke `backfill-blobs` until it
+     answers `complete: true`, then leave it a day. Logged as `reason: backfill-unsettled`.
+   - `this file changed while the purge was being prepared` — somebody wrote to the file between the
+     read and the transaction, and the request holds itself to the version it read the tags from.
+     Asking again is the whole fix.
+   - `a purge is for whoever placed this file, or for an administrator` — neither axis matched.
+     Logged as `reason: not-creator-or-admin`, beside `no-subject` for an agent's call and
+     `not-a-member` for an account that is not active.
+
+   The first two are the deployment's answer and are the same for every file; the last two are about
+   this file and this caller. Reading them as one message is how a workspace concludes it cannot
+   purge anything when what actually happened was that one person could not purge one file.
+
 Steps 3, 4 and 5 are gated on the flag rather than on a deploy, so shipping the sweep before running
 the backfill changes nothing until the backfill says so. Step 5 is gated on the flag *and* on the
 constant, and the constant is the only one of the two a person moves. The wait in step 2 is the only

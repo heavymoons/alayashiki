@@ -200,6 +200,52 @@ Membership is the only boundary the system has. Inside a workspace there is no a
 every member and every agent sees all of the workspace's data, and history is what makes that
 acceptable — nothing can be edited away without leaving a revision behind.
 
+## Destroying content that should never have been stored
+
+Because nothing can be edited away, a key uploaded by mistake is a key in a shared history. **Purge
+is the one exception, and it is not a delete**: it destroys what a file's revisions said — the
+bytes in every stored version, any text spilled to storage, whatever was written down about the
+file, its title and its tags — and leaves every revision, its date and its actor standing, with the
+record of the destruction beside them.
+
+**It is asked for on the file, by a person.** Open the file at **`/files`** and whoever placed it —
+or an admin — is offered *Destroy the content…*, behind a confirmation that says what goes and what
+stays. `Object.createdByActorId` says who placed it and is immutable. This is the only place in the
+system where who you are decides what may be done to data, and it is two axes rather than one: the
+author of the thing, or an admin. Admin alone would not be "each person can destroy their own
+mistake"; the common case is the person who pasted a secret a minute ago, and routing that through
+somebody else only makes the mistake live longer.
+
+**No agent can ask for one**, even holding a key that belongs to the creator or to an admin. The
+check is `identity.sub`, which a person's session carries and an IAM-signed call does not, and
+purge appears in no MCP tool list.
+
+**It is not an undo: it cannot recall what has already been read.** By the time anybody notices a
+pasted key, agents have retrieved it, model providers have received it, and it is sitting in
+session transcripts this deployment has never touched. **A credential that reaches alayashiki is
+one to rotate, not one to delete.** Purge ends a secret living forever in a shared history; it does
+not end its having been shared.
+
+**A deployment refuses one until the blob backfill has run and settled.** A file stored before
+`ObjectBlob` existed names no bytes, so purging it would report success with every version still in
+the bucket. The two refusals are distinct on purpose, and so are the two after them:
+
+- `purge cannot run until the ObjectBlob backfill has finished and settled` — run it, as
+  [DEVELOPMENT.md](DEVELOPMENT.md) → "Rolling out the blob relations" step 3 describes, until it
+  answers `complete: true`, and leave it a day.
+- `purge is not enabled in this deployment` — `PURGE_ENABLED` has been turned off. That is the
+  switch for a deployment with no worker to finish one.
+- `this file changed while the purge was being prepared` — ask again.
+- `a purge is for whoever placed this file, or for an administrator` — that person cannot purge
+  that file.
+
+None of the four destroys anything: all are refused before anything is written.
+
+**Every purge is recorded at `/admin/audit`**, beside the membership changes: who asked, when,
+which object, and the job that carried it out. **Nothing purges the purges** — no operation deletes
+a row from that list, and the function that reads it holds no permission to write one. Without
+that, everything purge claims about history would be a claim rather than a property.
+
 ## Email verification is deliberately off
 
 Cognito has no auto-verified attributes. If it mailed a confirmation code, anyone who registered

@@ -420,6 +420,44 @@ const listMembershipEvents = async (event: ResolverEvent<EventsArgs>) => {
   }
 }
 
+/**
+ * What has been destroyed here, read the way membership changes are read.
+ *
+ * The same shape as `listMembershipEvents` above — the same `requireAdmin`, the
+ * same newest-first query, the same `limit` ceiling — because it answers the
+ * same kind of question and one screen asks both. A second idiom for that is
+ * how two answers to one question drift apart.
+ *
+ * **Read-only, and read-only at the grant.** The canon says the record of a
+ * purge cannot itself be purged; this function holds `grantReadData` on the
+ * table, so that is enforced by IAM rather than by nobody having written the
+ * call that would delete a row.
+ */
+const listAuditEvents = async (event: ResolverEvent<EventsArgs>) => {
+  await requireAdmin(event)
+  const limit = Math.min(event.arguments?.limit ?? 50, 100)
+
+  const { Items } = await db.send(
+    new QueryCommand({
+      TableName: table('AUDIT_EVENT_TABLE'),
+      KeyConditionExpression: 'workspaceId = :ws',
+      ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+      ScanIndexForward: false,
+      Limit: limit,
+    }),
+  )
+
+  return {
+    items: (Items ?? []).map((item) => ({
+      occurredAt: String(item.occurredAt),
+      actorId: String(item.actorId),
+      action: String(item.action),
+      objectId: item.objectId ? String(item.objectId) : undefined,
+      jobId: item.jobId ? String(item.jobId) : undefined,
+    })),
+  }
+}
+
 export const handler = async (event: ResolverEvent<never>) => {
   switch (event.fieldName) {
     case 'listMembers':
@@ -432,6 +470,8 @@ export const handler = async (event: ResolverEvent<never>) => {
       return banMember(event as unknown as ResolverEvent<BanArgs>)
     case 'listMembershipEvents':
       return listMembershipEvents(event as unknown as ResolverEvent<EventsArgs>)
+    case 'listAuditEvents':
+      return listAuditEvents(event as unknown as ResolverEvent<EventsArgs>)
     default:
       throw new Error(`unsupported field ${event.fieldName}`)
   }

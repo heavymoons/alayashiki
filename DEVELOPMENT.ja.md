@@ -264,6 +264,32 @@ pnpm install
    そのオブジェクトのタグは語彙から除外されたままになります。2つの拒否はどちらが答えたかを
    メッセージとログの `reason`（`not-enabled` / `backfill-unsettled`）で言います
 
+   **人が purge を頼む場所。** ファイルそのもの、`/files` です。ファイルを開くと、置いた本人か
+   admin にだけ、履歴の下に *Destroy the content…* が出ます。押すと、何が壊れて何が残るかを言う
+   確認が挟まります。他の経路はありませんし、作るつもりもありません。`purgeObject` は
+   `identity.sub` だけを見て `actorId` 引数を持たないので、IAM 署名の呼び出しは誰も名乗れず拒まれ、
+   purge は MCP のツール一覧にも出ません
+
+   **どの拒否を見ているのか。** 区別できる拒否は4つあり、画面は1つの文言を4回使うのではなく
+   それぞれの言葉で出します。**4つとも何も壊しません**——すべてトランザクションより前の拒否なので、
+   拒否は「半分だけ済んだ purge」ではなく「起きなかった request」です:
+
+   - `purge is not enabled in this deployment` — 上の定数が `false`。worker をデプロイして戻します。
+     ログの `reason` は `not-enabled`
+   - `purge cannot run until the ObjectBlob backfill has finished and settled` — 手順3 がこの環境で
+     終わっていないか、終わってから `SWEEP_GRACE_MS` 経っていません。`backfill-blobs` を
+     `complete: true` と答えるまで起動し、1日置きます。ログの `reason` は `backfill-unsettled`
+   - `this file changed while the purge was being prepared` — read とトランザクションの間に誰かが
+     このファイルに書きました。request はタグを読んだバージョンに自分を縛るので拒みます。
+     もう一度頼むこと、それだけが直しです
+   - `a purge is for whoever placed this file, or for an administrator` — どちらの軸にも当たりません。
+     ログの `reason` は `not-creator-or-admin`。隣にエージェントの呼び出しの `no-subject` と、
+     active でないアカウントの `not-a-member` があります
+
+   最初の2つはデプロイの答えで、どのファイルでも同じです。あとの2つはこのファイルとこの呼び手の
+   話です。これを1つの文言にまとめると、実際には「1人が1ファイルを purge できなかった」だけなのに
+   「このワークスペースでは purge が何もできない」という結論に至ります
+
 3・4・5 はデプロイではなく印で開くので、backfill を動かす前に掃除をデプロイしても、backfill が
 そう言うまで何も起きません。5 は印と定数の両方で開き、人が動かすのは定数だけです。
 **コードで強制できないのは2の待ち時間だけで、だからここに書いてあります。**
