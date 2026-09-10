@@ -69,6 +69,9 @@ export const DEFINITIONS: Definition[] = [
     sk: 'tag',
     indexes: [{ name: 'byTag', pk: 'tagPk', sk: 'tagSk' }],
   },
+  // No index, and that is the design: the question is what is current under one
+  // anchor, and only the base table's own partition can be read strongly.
+  { model: 'FindingCurrent', pk: 'findingPk', sk: 'objectId' },
   { model: 'TagPair', pk: 'workspaceId', sk: 'pair' },
   {
     model: 'TagStat',
@@ -163,6 +166,7 @@ export const tableEnvironment = (suffix: string): Record<string, string> => ({
   TASK_FACET_TABLE: tableName('TaskFacet', suffix),
   FILE_FACET_TABLE: tableName('FileFacet', suffix),
   OBJECT_TAG_TABLE: tableName('ObjectTag', suffix),
+  FINDING_CURRENT_TABLE: tableName('FindingCurrent', suffix),
   TAG_PAIR_TABLE: tableName('TagPair', suffix),
   TAG_STAT_TABLE: tableName('TagStat', suffix),
   ARTIFACT_TABLE: tableName('Artifact', suffix),

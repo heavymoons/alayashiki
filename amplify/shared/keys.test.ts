@@ -7,6 +7,7 @@ import {
   addressedTag,
   apiKeyIdPk,
   apiKeyMemberSk,
+  findingCurrentPk,
   kindTitlePk,
   kindUpdatedPk,
   kindUpdatedSk,
@@ -161,5 +162,29 @@ describe('the inline storage boundary', () => {
     const japanese = 'あ'.repeat(Math.floor(INLINE_CONTENT_LIMIT_BYTES / 3) + 1)
     expect(japanese.length).toBeLessThan(INLINE_CONTENT_LIMIT_BYTES)
     expect(storesInline(japanese)).toBe(false)
+  })
+})
+
+describe('the finding index key', () => {
+  it('tells two different anchors apart when one of them contains the separator', () => {
+    // The one composite key here whose components are both free-form. A `url:`
+    // tag may hold anything, `#` included, so without the anchor's length in
+    // the key these two would be the same string — and one finding would retire
+    // another it has nothing to do with.
+    const one = findingCurrentPk('w', 'url:a', 'research', 'research#b')
+    const other = findingCurrentPk('w', 'url:a#research', 'research', 'b')
+    expect(one).not.toBe(other)
+  })
+
+  it('gives the same three components the same key every time', () => {
+    expect(findingCurrentPk('w', 'repo:x', 'plan', 'rollout')).toBe(
+      findingCurrentPk('w', 'repo:x', 'plan', 'rollout'),
+    )
+  })
+
+  it('keeps a finding with no subject in a partition of its own', () => {
+    expect(findingCurrentPk('w', 'repo:x', 'plan', '')).not.toBe(
+      findingCurrentPk('w', 'repo:x', 'plan', 'rollout'),
+    )
   })
 })

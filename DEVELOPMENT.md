@@ -245,6 +245,17 @@ is what makes the next one safe.
    passes should have covered was not. Delete the `BackfillState` rows and run it from the start
    rather than pressing on.
 
+   **The same invocation carries a second repair, with a flag of its own.** `FindingCurrent` holds
+   one row per `(anchor, type, subject)` a finding is current under, and `record_finding` reads it
+   to decide what a new finding retires — strongly consistent, off the base table's own partitions,
+   because the search it replaces answered from one eventually consistent page per anchor and lost a
+   predecessor the moment fifty newer findings about something else sat on top of it. The findings
+   written before this existed have no rows, so a pass walks the objects and writes them. Its flag
+   is **`complete-finding-current`**, not `complete`: this deployment may have raised `complete`
+   years ago, and a run that finds that flag up does nothing at all. The top-level `complete: true`
+   is the conjunction of the two, so "invoke it until it says complete" is still the whole
+   instruction; `blobs` and `findings` beside it say which repair is still going.
+
    **The vocabulary passes are also the repair for the drift that came before them.** Counts were
    maintained best-effort by every write, so they are short wherever one of those failed, and a row
    that fell to zero was never removed. Deletion no longer works that way — it records what it owes
@@ -307,6 +318,13 @@ is what makes the next one safe.
    The first two are the deployment's answer and are the same for every file; the last two are about
    this file and this caller. Reading them as one message is how a workspace concludes it cannot
    purge anything when what actually happened was that one person could not purge one file.
+
+**`record_finding` is gated the same way, and fails soft rather than refusing.** Until
+`complete-finding-current` has stood for `SWEEP_GRACE_MS`, a retirement is decided the way it was
+before — the fifty-row search — because an exact read of a table that has no rows yet would retire
+nothing at all, silently and confidently. Afterwards it is decided by intersecting the index
+partitions. The rows themselves are written from the moment this code is deployed, by the same
+transaction that writes the tags, which is what makes the order of the two halves safe.
 
 Steps 3, 4 and 5 are gated on the flag rather than on a deploy, so shipping the sweep before running
 the backfill changes nothing until the backfill says so. Step 5 is gated on the flag *and* on the

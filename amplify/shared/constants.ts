@@ -418,6 +418,31 @@ export const MAX_CONTEXT_ANCHORS = 5
  */
 export const FINDING_CANDIDATE_LIMIT = 50
 
+/**
+ * The namespaces a finding may be anchored under.
+ *
+ * `record_finding` has always said this — "at least one anchor is required
+ * (repo:, url: or project:)" — and never checked it. It has to be checked now,
+ * because these are the tags `FindingCurrent` is partitioned by: a finding
+ * anchored on something else would carry no index row for that anchor, and
+ * would then be neither found nor retired by the next finding about it. An
+ * unenforced sentence in an error message is exactly the kind of rule this
+ * repository keeps discovering it only had at one door.
+ */
+export const ANCHOR_NAMESPACES = ['repo:', 'url:', 'project:'] as const
+
+/**
+ * How many `(anchor, type)` pairs one object may claim to be current under.
+ *
+ * The cap is a transaction budget rather than a taste: every pair is a
+ * `FindingCurrent` row written in the same `TransactWriteItems` as the object,
+ * its revision and up to forty tag rows, and `MAX_TRANSACT_ACTIONS` is a hard
+ * hundred. The same number as `MAX_CONTEXT_ANCHORS` because it bounds the same
+ * thing from the other side — what one finding costs to retire is one query per
+ * anchor, and what it costs to write is one row per anchor.
+ */
+export const MAX_FINDING_INDEX_ROWS = MAX_CONTEXT_ANCHORS
+
 export const ARTIFACT_STATES = ['pending', 'committed'] as const
 export type ArtifactState = (typeof ARTIFACT_STATES)[number]
 
@@ -574,6 +599,17 @@ export type AuditAction = (typeof AUDIT_ACTIONS)[number]
  * they have to be the same string, which is why it is not written twice.
  */
 export const BACKFILL_COMPLETE_PHASE = 'complete'
+
+/**
+ * The phase row that says the `FindingCurrent` backfill finished.
+ *
+ * Separate from the one above, and it has to be separate. That flag went up on
+ * deployments that have never heard of this index, and `runBackfill` does
+ * nothing at all once it is up — so a finding index sharing it would be claimed
+ * complete by a run that never wrote a row. Two independent claims about two
+ * relations, each raised by the pass that verified its own.
+ */
+export const FINDING_INDEX_COMPLETE_PHASE = 'complete-finding-current'
 
 /** What one `TransactWriteItems` will accept. AWS's number, not ours. */
 export const MAX_TRANSACT_ACTIONS = 100

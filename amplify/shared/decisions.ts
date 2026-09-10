@@ -7,10 +7,12 @@
  */
 
 import {
+  ANCHOR_NAMESPACES,
   CONTEXT_DEFAULT_KINDS,
   CONTEXT_KINDS,
   DEFAULT_TASK_STATUS,
   DURABLE_TYPES,
+  MAX_CONTEXT_ANCHORS,
   MAX_WORKSPACE_DESCRIPTION_BYTES,
   MIXED_ANSWER_FILE_LIMIT,
   TASK_STATUSES,
@@ -159,7 +161,30 @@ export const uploadMatchesDeclaration = (
   return { ok: true }
 }
 
-/** A finding has to be one of the kinds worth carrying forward, and has to be findable. */
+/**
+ * A finding has to be one of the kinds worth carrying forward, and has to be findable.
+ *
+ * The anchors arrive **already normalised and deduplicated** — `normalizeTags`
+ * is what the tags are stored through, and a rule applied to what somebody typed
+ * is a rule about a string nothing is filed under. That also settles the cap: a
+ * caller passing the same anchor twice is one anchor, not two, and would
+ * otherwise be refused for a repetition that costs nothing.
+ *
+ * Three things are checked, and the last two are new because the index makes
+ * them load-bearing.
+ *
+ * The **namespace** — this function's own error message has promised `repo:`,
+ * `url:` or `project:` since it was written and has never checked it. It has to
+ * be checked now: those tags are what `FindingCurrent` is partitioned by, so a
+ * finding anchored on anything else would carry no row for that anchor and
+ * would be neither found nor retired by the next finding about the same thing.
+ *
+ * The **cap** — `find_context` has refused more than `MAX_CONTEXT_ANCHORS`
+ * since it was written while this door had no limit at all, which is backwards:
+ * retirement costs one strongly consistent query per anchor and one row per
+ * anchor in a transaction with a hard action limit, and reading costs one
+ * stream per anchor. The same number bounds both.
+ */
 export const validateFinding = (
   type: string,
   anchors: readonly string[],
@@ -170,8 +195,80 @@ export const validateFinding = (
   if (anchors.length === 0) {
     return { ok: false, reason: 'at least one anchor is required (repo:, url: or project:)' }
   }
+  const foreign = anchors.filter(
+    (anchor) => !ANCHOR_NAMESPACES.some((namespace) => anchor.startsWith(namespace)),
+  )
+  if (foreign.length > 0) {
+    return {
+      ok: false,
+      reason:
+        `an anchor has to name where the work is: ${ANCHOR_NAMESPACES.join(' ')} — ` +
+        `${foreign.join(', ')} ${foreign.length === 1 ? 'does' : 'do'} not`,
+    }
+  }
+  if (anchors.length > MAX_CONTEXT_ANCHORS) {
+    return {
+      ok: false,
+      reason: `at most ${MAX_CONTEXT_ANCHORS} anchors: ${anchors.length} distinct ones were given`,
+    }
+  }
   return { ok: true }
 }
+
+/**
+ * The `FindingCurrent` rows an object's tags claim, read off the tags alone.
+ *
+ * This is the whole membership rule, in one place, so that every door that can
+ * change an object's tags reaches the same answer. There is no second spelling
+ * of "is this a current finding": `record_finding`, `create_object`,
+ * `update_object`, `retag` and `delete_object` all end up in one of three
+ * transactions, and all three ask this.
+ *
+ * Four conditions, and each of them is a reason a row would otherwise be wrong.
+ * A **note** — findings are notes, and a task tagged `type:decision` is somebody
+ * filing a task, not a finding to be retired. **`status:current`** — the tags
+ * and the index have to say the same thing, and this is the tag that says it.
+ * A **durable type** — the four kinds `record_finding` writes; `type:progress`
+ * is a log. And at least one **anchor**, because a finding nothing is filed
+ * under cannot be found again whatever else is true of it.
+ *
+ * The subject is the one that may be missing. Findings written before the field
+ * existed carry none, and they are filed under the empty subject rather than
+ * left out: they are what `mayReplace` names, and a reply cannot name what
+ * nothing recorded. More than one `subject:` tag is not something to guess at —
+ * the smallest is taken, so that the answer does not depend on the order tags
+ * happen to come back in.
+ *
+ * Pure, and returning rather than throwing. Whether the count is affordable is
+ * a question about a transaction, and it is asked where the transaction is
+ * built; the backfill has no transaction to bound and writes whatever it finds.
+ */
+export type FindingKey = { anchor: string; type: string; subject: string }
+
+export const findingKeysOf = (kind: string, tags: readonly string[]): FindingKey[] => {
+  if (kind !== 'note') return []
+  if (!tags.includes('status:current')) return []
+
+  // No early exit for "no type" or "no anchor": the product below is empty
+  // whenever either side is, and a guard that cannot change an answer is a
+  // guard nothing can be tested against.
+  const types = DURABLE_TYPES.filter((type) => tags.includes(`type:${type}`))
+  const anchors = tags.filter((tag) =>
+    ANCHOR_NAMESPACES.some((namespace) => tag.startsWith(namespace)),
+  )
+
+  const subjects = tags
+    .filter((tag) => tag.startsWith(SUBJECT_PREFIX))
+    .map((tag) => tag.slice(SUBJECT_PREFIX.length))
+    .sort()
+  const subject = subjects[0] ?? ''
+
+  return anchors.flatMap((anchor) => types.map((type) => ({ anchor, type, subject })))
+}
+
+/** Whether two key sets name the same rows, so a diff can be taken by string. */
+export const findingKeyId = (key: FindingKey): string =>
+  `${key.type}\u0000${key.anchor}\u0000${key.subject}`
 
 /**
  * Who is holding a task, if anyone.

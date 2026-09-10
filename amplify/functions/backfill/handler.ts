@@ -6,12 +6,20 @@ import {
   PutCommand,
   QueryCommand,
   ScanCommand,
+  TransactWriteCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb'
 
-import { BACKFILL_COMPLETE_PHASE, WORKSPACE_ID } from '../../shared/constants'
+import {
+  BACKFILL_COMPLETE_PHASE,
+  FINDING_INDEX_COMPLETE_PHASE,
+  MAX_FINDING_INDEX_ROWS,
+  WORKSPACE_ID,
+} from '../../shared/constants'
+import { findingKeysOf } from '../../shared/decisions'
+import type { FindingKey } from '../../shared/decisions'
 import { artifactKey, asRetention } from '../../shared/retention'
-import { blobStatePk, tagPk, workspaceObjectId } from '../../shared/keys'
+import { blobStatePk, findingCurrentPk, tagPk, workspaceObjectId } from '../../shared/keys'
 import { WEEKS_KEPT, isoWeek, namespaceOf, topicPairs, weekAttribute } from '../../shared/vocabulary'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
@@ -67,7 +75,21 @@ const PHASES = [
   'verify-artifacts',
 ] as const
 
-type Phase = (typeof PHASES)[number]
+/**
+ * The second repair, and why it is a campaign of its own rather than two more
+ * phases on the end of the first.
+ *
+ * `runBackfill` does nothing at all once `complete` is up, and `complete` is
+ * already up on every deployment that finished the `ObjectBlob` repair. Phases
+ * appended to that list would never run there, while the flag they were gated
+ * on went on saying everything was done — a backfill that reports success and
+ * writes nothing, which is precisely the failure `ObjectBlob`'s own flag exists
+ * to prevent. So this list has its own completion row, raised only by its own
+ * verifying pass.
+ */
+const FINDING_PHASES = ['findings', 'verify-findings'] as const
+
+type Phase = (typeof PHASES)[number] | (typeof FINDING_PHASES)[number]
 
 /** The marking pass each recounting pass reads the generation of. */
 const MARKED_BY: Partial<Record<Phase, Phase>> = { tags: 'tags-seen', pairs: 'pairs-seen' }
@@ -622,6 +644,133 @@ const scanPhase = async (
   return { finished: true, written }
 }
 
+/**
+ * Every `FindingCurrent` row an object should have, from the tags it has.
+ *
+ * Off the object's own `tags` list, and not off the `ObjectTag` rows —
+ * unusually for a pass here, which is worth saying why. `pairs-seen` reads
+ * those rows because the list is a copy and copies drift. This one has to read
+ * the list, because the list is what the write below *conditions on*: a
+ * `contains` over a set of rows is not something a condition can express, so
+ * two sources would mean deciding from one and checking the other, and a row
+ * would be written whenever they disagreed. Both are written by the same
+ * transaction, so the only disagreement possible is one that never commits.
+ *
+ * The cap is not applied. It bounds a *transaction*, and this writes one row at
+ * a time with no transaction to bound; an object already carrying more pairs
+ * than a write would now accept still has to be findable, because leaving its
+ * rows out is how a predecessor goes unretired. Said out loud in the log so
+ * that whoever meets the refusal at the door later can see it was known.
+ */
+const findingRowsFor = (item: Record<string, unknown>): FindingKey[] => {
+  // Nothing can observe this line, and it stays. `deleteObject` writes `tags:
+  // []` in the same transaction that sets `deletedAt`, so a tombstone claims
+  // nothing on the strength of its tags alone — removing this changes no
+  // answer. What it costs is a sentence; what it buys is that a future path
+  // which tombstones an object without emptying its tags does not quietly start
+  // indexing tombstones.
+  if (item.deletedAt) return []
+  const keys = findingKeysOf(String(item.kind), (item.tags ?? []) as string[])
+  if (keys.length > MAX_FINDING_INDEX_ROWS) {
+    console.log(
+      JSON.stringify({
+        event: 'backfill.finding_over_cap',
+        objectId: String(item.objectId),
+        rows: keys.length,
+      }),
+    )
+  }
+  return keys
+}
+
+/**
+ * Writes one `FindingCurrent` row, unless the object has stopped claiming it.
+ *
+ * Two conditions, and the second is the whole reason this is a transaction
+ * rather than a `Put`. `attribute_not_exists` makes it idempotent, the way
+ * `putBlob` is. The `ConditionCheck` on the object is what closes the race with
+ * the writers, which are deployed **before** this runs and are therefore live
+ * while it walks: a finding retired between this scan reading it and this write
+ * landing would have had its row deleted by a transaction that ran before the
+ * row existed, and the row would then be written behind the retirement's back
+ * and never removed. Checking the object's own tag list at the moment of the
+ * write is what makes that impossible in that order too.
+ *
+ * The check names the tags the key is made of — status, anchor and type — and
+ * the subject where there is one. A finding filed under the empty subject
+ * cannot have "and still has no subject" expressed as a condition, so the one
+ * residual race is a legacy finding acquiring a subject inside this window; it
+ * costs a spare row under the empty subject, which shows up as a `mayReplace`
+ * naming something that has since been labelled.
+ */
+const putFindingRow = async (objectId: string, key: FindingKey, updatedAt: string): Promise<boolean> => {
+  const names: Record<string, string> = { '#tags': 'tags' }
+  const values: Record<string, unknown> = {
+    ':status': 'status:current',
+    ':anchor': key.anchor,
+    ':type': `type:${key.type}`,
+  }
+  let condition =
+    'attribute_not_exists(deletedAt) AND contains(#tags, :status) AND contains(#tags, :anchor)' +
+    ' AND contains(#tags, :type)'
+  if (key.subject !== '') {
+    condition += ' AND contains(#tags, :subject)'
+    values[':subject'] = `subject:${key.subject}`
+  }
+
+  try {
+    await db.send(
+      new TransactWriteCommand({
+        TransactItems: [
+          {
+            ConditionCheck: {
+              TableName: table('OBJECT_TABLE'),
+              Key: { workspaceId: WORKSPACE_ID, objectId },
+              ConditionExpression: condition,
+              ExpressionAttributeNames: names,
+              ExpressionAttributeValues: values,
+            },
+          },
+          {
+            Put: {
+              TableName: table('FINDING_CURRENT_TABLE'),
+              Item: {
+                findingPk: findingCurrentPk(WORKSPACE_ID, key.anchor, key.type, key.subject),
+                objectId,
+                workspaceId: WORKSPACE_ID,
+                anchor: key.anchor,
+                type: key.type,
+                subject: key.subject,
+                updatedAt,
+                __typename: 'FindingCurrent',
+              },
+              ConditionExpression: 'attribute_not_exists(findingPk)',
+            },
+          },
+        ],
+      }),
+    )
+    return true
+  } catch (error) {
+    if (error instanceof Error && error.name === 'TransactionCanceledException') return false
+    throw error
+  }
+}
+
+const hasFindingRow = async (objectId: string, key: FindingKey): Promise<boolean> => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: table('FINDING_CURRENT_TABLE'),
+      Key: {
+        findingPk: findingCurrentPk(WORKSPACE_ID, key.anchor, key.type, key.subject),
+        objectId,
+      },
+      ConsistentRead: true,
+    }),
+  )
+  return Boolean(Item)
+}
+
 /** What a pass does with one row, and how to say where that row was. */
 const visitors: Record<Phase, { table: string; visit: Visit; keyOf: KeyOf }> = {
   revisions: {
@@ -827,6 +976,48 @@ const visitors: Record<Phase, { table: string; visit: Visit; keyOf: KeyOf }> = {
     },
   },
 
+  findings: {
+    table: 'OBJECT_TABLE',
+    keyOf: (item) => ({ workspaceId: String(item.workspaceId), objectId: String(item.objectId) }),
+    visit: async (item) => {
+      let written = 0
+      const objectId = String(item.objectId)
+      const updatedAt = String(item.updatedAt ?? new Date().toISOString())
+      for (const key of findingRowsFor(item)) {
+        if (await putFindingRow(objectId, key, updatedAt)) written += 1
+      }
+      return { done: true, written }
+    },
+  },
+
+  /**
+   * The re-scan, which is the only thing allowed to raise the flag.
+   *
+   * Presence only, as the blob verifiers are. A row the object no longer claims
+   * would be worse than a missing one — an intersection would then retire a
+   * finding that covers nothing — but it cannot arise: rows are written by the
+   * transaction that writes the tags, or by the pass above, whose condition is
+   * the object's own tag list at the moment it lands.
+   */
+  'verify-findings': {
+    table: 'OBJECT_TABLE',
+    keyOf: (item) => ({ workspaceId: String(item.workspaceId), objectId: String(item.objectId) }),
+    visit: async (item) => {
+      let missing = 0
+      const objectId = String(item.objectId)
+      for (const key of findingRowsFor(item)) {
+        if (!(await hasFindingRow(objectId, key))) {
+          missing += 1
+          console.log(
+            JSON.stringify({ event: 'backfill.unindexed', objectId, anchor: key.anchor, subject: key.subject }),
+          )
+        }
+      }
+      await countMissing('verify-findings', missing)
+      return { done: true, written: missing }
+    },
+  },
+
   'verify-revisions': {
     table: 'REVISION_TABLE',
     keyOf: (item) => ({
@@ -943,4 +1134,68 @@ export const runBackfill = async (deadline: number) => {
   return { complete: false, phase: stoppedAt, written, missing, remaining }
 }
 
-export const handler = async () => runBackfill(Date.now() + BUDGET_MS)
+/**
+ * The `FindingCurrent` repair, on the same machinery and with its own flag.
+ *
+ * Same shape as `runBackfill` above and deliberately not folded into it: the
+ * flag it reads is `FINDING_INDEX_COMPLETE_PHASE`, so a deployment that
+ * finished the `ObjectBlob` repair years ago still runs this one from the
+ * start. Until it raises that flag and the flag has settled, `record_finding`
+ * goes on deciding retirements the way it did before, which is what makes
+ * shipping the two halves in either order safe.
+ */
+export const runFindingIndexBackfill = async (deadline: number) => {
+  const done = await readPhase(FINDING_INDEX_COMPLETE_PHASE)
+  if (done.finished) {
+    console.log(JSON.stringify({ event: 'backfill.findings_already_complete' }))
+    return { complete: true, phase: null, written: 0, missing: 0, remaining: 0 }
+  }
+
+  const written: Record<string, number> = {}
+  let stoppedAt: Phase | null = null
+
+  for (const phase of FINDING_PHASES) {
+    const result = await scanPhase(
+      phase,
+      visitors[phase].table,
+      visitors[phase].visit,
+      visitors[phase].keyOf,
+      deadline,
+    )
+    written[phase] = result.written
+    if (!result.finished) {
+      stoppedAt = phase
+      break
+    }
+  }
+
+  const missing = (await readPhase('verify-findings')).missing
+
+  let remaining = 0
+  for (const phase of FINDING_PHASES) if (!(await readPhase(phase)).finished) remaining += 1
+
+  if (!stoppedAt && missing === 0) {
+    await finishPhase(FINDING_INDEX_COMPLETE_PHASE, new Date().toISOString())
+    console.log(JSON.stringify({ event: 'backfill.findings_complete', written }))
+    return { complete: true, phase: null, written, missing, remaining: 0 }
+  }
+
+  console.log(JSON.stringify({ event: 'backfill.findings_suspended', stoppedAt, written, missing }))
+  return { complete: false, phase: stoppedAt, written, missing, remaining }
+}
+
+/**
+ * Both repairs, under one budget.
+ *
+ * `complete` is the conjunction, because that is what "invoke it again until it
+ * says complete" has to mean once there is more than one: an operator who stops
+ * at the first `true` would leave the second repair half done and its gate
+ * shut. Each repair's own answer is still there beside it, so a run that
+ * stalled can be told apart from one that finished.
+ */
+export const handler = async () => {
+  const deadline = Date.now() + BUDGET_MS
+  const blobs = await runBackfill(deadline)
+  const findings = await runFindingIndexBackfill(deadline)
+  return { complete: blobs.complete && findings.complete, blobs, findings }
+}

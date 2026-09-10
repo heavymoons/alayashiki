@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { MAX_WORKSPACE_DESCRIPTION_BYTES } from './constants'
+import { MAX_CONTEXT_ANCHORS, MAX_WORKSPACE_DESCRIPTION_BYTES } from './constants'
 import {
   MAX_PROJECT_SCOPE,
   descriptionBytes,
@@ -10,6 +10,7 @@ import {
   attributedAgent,
   captureLines,
   captureProjectTag,
+  findingKeysOf,
   findingsToSupersede,
   finishedTags,
   localeFromAcceptLanguage,
@@ -167,6 +168,56 @@ describe('validateFinding', () => {
 
   it('requires an anchor, because nothing could find it otherwise', () => {
     expect(validateFinding('plan', []).ok).toBe(false)
+  })
+
+  it('requires the anchor to say where the work is', () => {
+    // The message has always promised these three namespaces. They are what the
+    // finding index is partitioned by, so anything else would carry no row for
+    // that anchor and be neither found nor retired.
+    expect(validateFinding('plan', ['topic:rollout']).ok).toBe(false)
+    expect(validateFinding('plan', ['url:example.com/a']).ok).toBe(true)
+    expect(validateFinding('plan', ['project:alayashiki']).ok).toBe(true)
+  })
+
+  it('refuses more anchors than a retirement will read', () => {
+    const many = Array.from({ length: MAX_CONTEXT_ANCHORS + 1 }, (_, i) => `repo:${i}`)
+    expect(validateFinding('plan', many).ok).toBe(false)
+    expect(validateFinding('plan', many.slice(0, MAX_CONTEXT_ANCHORS)).ok).toBe(true)
+  })
+})
+
+describe('findingKeysOf', () => {
+  const finding = ['repo:x', 'url:y', 'type:research', 'status:current', 'subject:rollout']
+
+  it('names one row per anchor, which is what makes the intersection the rule', () => {
+    expect(findingKeysOf('note', finding)).toEqual([
+      { anchor: 'repo:x', type: 'research', subject: 'rollout' },
+      { anchor: 'url:y', type: 'research', subject: 'rollout' },
+    ])
+  })
+
+  it('claims nothing for what is not a current finding', () => {
+    // A task filed under a type is somebody filing a task.
+    expect(findingKeysOf('task', finding)).toEqual([])
+    // Superseded is exactly what this table must not say is current.
+    expect(findingKeysOf('note', finding.map((t) => (t === 'status:current' ? 'status:superseded' : t)))).toEqual([])
+    // A log entry is not a finding.
+    expect(findingKeysOf('note', ['repo:x', 'type:progress', 'status:current'])).toEqual([])
+    // And a finding nothing is filed under could not be found again anyway.
+    expect(findingKeysOf('note', ['type:research', 'status:current', 'subject:rollout'])).toEqual([])
+  })
+
+  it('files a finding with no subject under the empty one rather than leaving it out', () => {
+    // Those predate the field, are never retired automatically, and are named
+    // back to the caller instead — which needs somewhere to read them from.
+    expect(findingKeysOf('note', ['repo:x', 'type:decision', 'status:current'])).toEqual([
+      { anchor: 'repo:x', type: 'decision', subject: '' },
+    ])
+  })
+
+  it('picks the same subject whatever order the tags arrive in', () => {
+    const tags = ['repo:x', 'type:research', 'status:current', 'subject:b', 'subject:a']
+    expect(findingKeysOf('note', tags)).toEqual(findingKeysOf('note', [...tags].reverse()))
   })
 })
 

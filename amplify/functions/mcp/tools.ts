@@ -1107,7 +1107,11 @@ export const tools: Tool[] = [
         anchors: {
           type: 'array',
           items: { type: 'string' },
-          description: 'repo:, url: or project: tags. At least one — without it nothing can find this again.',
+          maxItems: MAX_CONTEXT_ANCHORS,
+          description:
+            'repo:, url: or project: tags, and only those three. At least one — without it nothing ' +
+            `can find this again — and at most ${MAX_CONTEXT_ANCHORS}, the same cap find_context ` +
+            'reads under: retiring what this replaces costs one exact read per anchor.',
         },
         type: { type: 'string', enum: ['research', 'plan', 'decision', 'review'] },
         title: { type: 'string' },
