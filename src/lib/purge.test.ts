@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { purgeOffered, purgeRefusal, showsWhatWasDestroyed } from './purge'
+import { aboutWhatIsShowing, purgeOffered, purgeRefusal } from './purge'
 
 /*
  * The messages `purgeObject` actually throws, copied from
@@ -65,35 +65,36 @@ describe('who is offered the destruction of a file', () => {
   })
 })
 
-describe('whether the pane on screen is the thing that was destroyed', () => {
-  it('closes the file it destroyed', () => {
-    expect(showsWhatWasDestroyed('a', 'a')).toBe(true)
+describe('whether an answer is about what is on screen', () => {
+  it('is about the file being shown', () => {
+    expect(aboutWhatIsShowing('a', 'a')).toBe(true)
   })
 
-  it('leaves a different file open, because nothing happened to it', () => {
-    expect(showsWhatWasDestroyed('a', 'b')).toBe(false)
+  it('is not about a file that is not being shown', () => {
+    expect(aboutWhatIsShowing('a', 'b')).toBe(false)
   })
 
-  it('closes the same file re-selected while the purge was in flight', () => {
+  it('is still about a file re-selected while the request was in flight', () => {
     /*
      * The case a selection token gets wrong, and why this is not `applies`.
      *
      * Clicking A's row again starts a new episode without changing what is on
      * screen. Asked as "does this answer belong to the episode it was asked
-     * from?" the answer is no and the pane stays open — showing A's title, A's
-     * history and A's *Destroy the content* button, for a file that has just
-     * left the listing. Asked as "is this the thing I destroyed?" it is yes,
-     * because re-selecting A does not make the detail stop being A's.
+     * from?" the answer is no: the reader is told nothing about the purge they
+     * just asked for, and the pane stays open — A's title, A's history and A's
+     * *Destroy the content* button — for a file that has just left the listing.
+     * Asked as identity it is yes, because re-selecting A does not make the
+     * detail stop being A's.
      */
     const reselected = 'a'
-    expect(showsWhatWasDestroyed('a', reselected)).toBe(true)
+    expect(aboutWhatIsShowing('a', reselected)).toBe(true)
   })
 
-  it('has nothing to close when no detail is open', () => {
-    expect(showsWhatWasDestroyed('a', null)).toBe(false)
-    expect(showsWhatWasDestroyed('a', undefined)).toBe(false)
+  it('has nobody to answer when no detail is open', () => {
+    expect(aboutWhatIsShowing('a', null)).toBe(false)
+    expect(aboutWhatIsShowing('a', undefined)).toBe(false)
     // An id is never the empty string, and an empty `showing` is not a pane.
-    expect(showsWhatWasDestroyed('', null)).toBe(false)
+    expect(aboutWhatIsShowing('', null)).toBe(false)
   })
 })
 

@@ -17,30 +17,35 @@
 export type PurgeViewer = { memberId: string; role: string } | null | undefined
 
 /**
- * Whether the detail on screen is showing the thing that was just destroyed.
+ * Whether an answer that has just landed is about the file on screen.
  *
- * **This is identity, and it is deliberately not the rule beside it.** The
- * other answers a purge comes back with are held to the selection episode they
- * were asked from — `applies`, in `uploads.ts`, which is what stops one file's
- * refusal being rendered as another's. Closing the detail cannot use that
- * comparison, because re-clicking the same row starts a new episode while
- * leaving the reader looking at the same file: the episode has changed and the
- * subject has not.
+ * **Identity, not the selection episode.** The rest of this screen holds a late
+ * answer to the selection it was asked from — `applies`, in `uploads.ts` —
+ * because a preview or a history rendered under another file's heading combines
+ * two files into one thing that is true of neither. That comparison is wrong
+ * for a purge's answer, and the case that shows it is re-clicking the same row
+ * while the request is in flight: the episode changes and the subject does not.
+ * Asked as an episode, the reader looking straight at the file is treated as
+ * though they had walked away from it.
  *
- * The two costs are why they differ. A late answer applied to the wrong
- * selection tells the reader something untrue and is dropped. A pane left open
- * on a file that has just left the listing offers a *Destroy the content*
- * button for something that no longer exists — so a purge invalidates the
- * object, not the moment somebody clicked it, and what closes the pane has to
- * ask about the object.
+ * Asked as identity, both cases come out right. Looking at another file, the
+ * answer is not about what is on screen and is dropped, which is the whole
+ * reason the guard exists. Looking at the file it is about — reselected or
+ * not — the answer is shown, because it is true of what they are looking at.
  *
- * `showing` is null when no detail is open, which is not the destroyed thing
- * and so is not a pane to close.
+ * One question, and both of a purge's answers ask it. A refusal is what the
+ * reader is owed about the file in front of them, and closing the pane is
+ * refusing to leave a *Destroy the content* button on something that has just
+ * left the listing. A purge is about the object rather than about the moment
+ * somebody clicked it, so what decides both is the object.
+ *
+ * `showing` is null when no detail is open: nothing is on screen for an answer
+ * to be about, so there is nobody to tell and no pane to close.
  */
-export const showsWhatWasDestroyed = (
-  destroyedObjectId: string,
+export const aboutWhatIsShowing = (
+  objectId: string,
   showing: string | null | undefined,
-): boolean => Boolean(showing) && showing === destroyedObjectId
+): boolean => Boolean(showing) && showing === objectId
 
 /**
  * Whether to offer this person the destruction of this object.

@@ -9,9 +9,9 @@ import { formatMoment } from '@/lib/dates'
 import { useLocale, useT } from '@/lib/locale'
 import {
   type PurgeRefusal,
+  aboutWhatIsShowing,
   purgeOffered,
   purgeRefusal,
-  showsWhatWasDestroyed,
 } from '@/lib/purge'
 import {
   applies,
@@ -383,7 +383,7 @@ export default function Files() {
       // returned rather than the one this started from: what the file *is* now
       // is the revision just written, and reopening on the old one would
       // preview the bytes it replaced as though they were still the file.
-      if (target && committed.data && showing.current === target.objectId) {
+      if (target && committed.data && aboutWhatIsShowing(target.objectId, showing.current)) {
         await openFile({ ...target, currentRevisionId: revisionId }, revision)
       }
     } catch (failure) {
@@ -548,28 +548,28 @@ export default function Files() {
    * else, one is fixed by pressing the button again, and one will never
    * succeed for this person.
    *
-   * **The two answers are guarded differently, and this is the first place on
-   * this page where that is true.** Rows stay clickable while a purge is in
-   * flight, so pressing *Destroy it* on one file and then clicking any row —
-   * another file, or the same one again — means the answer arrives after the
-   * selection has moved. Three guards on this page compare selection tokens
-   * and one compares an id, and the odd one out is the point rather than an
-   * oversight:
+   * **Both of its answers ask one question: is what is on screen what this
+   * answer is about?** Rows stay clickable while a purge is in flight, so
+   * pressing *Destroy it* and then clicking any row — another file, or the same
+   * one again — means the answer arrives after the selection has moved. Asked
+   * as identity it is one rule for both: a refusal is what the reader is owed
+   * about the file in front of them, and closing the pane is refusing to leave
+   * a *Destroy the content* button on something that has just left the listing.
+   * A purge is about the object, not about the moment somebody clicked it.
    *
-   * - **The refusal** asks *does this answer belong to the selection episode it
-   *   was asked from?* `applies`, the rule the preview and the history already
-   *   follow. Rendered against another file it would read as that file's
-   *   refusal, and a refusal about the wrong file is the thing this screen
-   *   least affords to get wrong.
-   * - **Closing the detail** asks *is the thing on screen the thing I
-   *   destroyed?* That is identity, so it is `showsWhatWasDestroyed` against
-   *   `showing`. The episode is the wrong question here: re-clicking the same
-   *   row starts a new episode without changing the subject, and the token
-   *   would then leave the pane open — with its *Destroy the content* button —
-   *   on a file that has just left the listing. A purge invalidates the object,
-   *   not the moment somebody clicked it.
-   * - **The directory refetch** asks *is this still the directory they are
-   *   standing in?* — `startedWalk`, its own guard, untouched by either.
+   * **It is `aboutWhatIsShowing` rather than `applies` for that reason**, and
+   * this is the one place on this page where the difference bites. Everything
+   * else here holds a late answer to the selection episode it was asked from,
+   * which is right for a preview or a history: rendered under another file's
+   * heading they combine two files into one thing that is true of neither.
+   * Re-clicking a row starts a new episode without changing the subject, so an
+   * episode comparison would treat somebody looking straight at the file as
+   * having walked away from it — telling them nothing about the purge they just
+   * asked for, and leaving the pane open on a file that is gone.
+   *
+   * **The directory refetch keeps its own guard**, `startedWalk`, because it
+   * asks a genuinely different question: not "is this the file on screen" but
+   * "is this still the directory they are standing in".
    *
    * The request carries its own `objectId` throughout and destroys nothing
    * else. What goes wrong when a guard is wrong is what the reader is told,
@@ -581,22 +581,21 @@ export default function Files() {
     setBusy(true)
     const startedAt = here
     const startedWalk = walkedTo.current
-    const startedFor = chose.current
     try {
       const { errors } = await client.mutations.purgeObject({ objectId: entry.objectId })
+      // Asked once, because it is one question and both answers ask it.
+      const onScreen = aboutWhatIsShowing(entry.objectId, showing.current)
       if (errors?.length) {
-        // Said to whoever asked, or to nobody. Rendered against another file it
-        // would read as that file's refusal.
-        if (applies(startedFor, chose.current)) {
-          setRefusal(purgeRefusal(errors[0]?.message ?? 'the purge was refused'))
-        }
+        // Told to whoever is looking at this file, or to nobody. Rendered
+        // against another file it would read as that file's refusal.
+        if (onScreen) setRefusal(purgeRefusal(errors[0]?.message ?? 'the purge was refused'))
         return
       }
       // Shut rather than reopened. What is on screen was this file's history
       // with its bytes offered for download, and none of that is true now —
       // unless what is on screen is a different file, in which case shutting it
       // would close a pane nothing has happened to.
-      if (showsWhatWasDestroyed(entry.objectId, showing.current)) closeDetail()
+      if (onScreen) closeDetail()
       await load(startedAt, startedWalk)
     } finally {
       setBusy(false)
