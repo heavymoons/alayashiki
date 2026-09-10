@@ -16,8 +16,14 @@ import {
   MAX_FINDING_INDEX_ROWS,
   WORKSPACE_ID,
 } from '../../shared/constants'
-import { findingKeysOf } from '../../shared/decisions'
+import {
+  findingIndexCost,
+  findingIndexFits,
+  findingKeyId,
+  findingKeysOf,
+} from '../../shared/decisions'
 import type { FindingKey } from '../../shared/decisions'
+import { cancelledGuard, isConflict } from '../shared/conflict'
 import { artifactKey, asRetention } from '../../shared/retention'
 import { blobStatePk, findingCurrentPk, tagPk, workspaceObjectId } from '../../shared/keys'
 import { WEEKS_KEPT, isoWeek, namespaceOf, topicPairs, weekAttribute } from '../../shared/vocabulary'
@@ -87,7 +93,7 @@ const PHASES = [
  * to prevent. So this list has its own completion row, raised only by its own
  * verifying pass.
  */
-const FINDING_PHASES = ['findings', 'verify-findings'] as const
+const FINDING_PHASES = ['findings', 'verify-findings', 'verify-finding-rows'] as const
 
 type Phase = (typeof PHASES)[number] | (typeof FINDING_PHASES)[number]
 
@@ -645,32 +651,60 @@ const scanPhase = async (
 }
 
 /**
- * Every `FindingCurrent` row an object should have, from the tags it has.
+ * What indexing an object would mean, and whether it may be done at all.
  *
  * Off the object's own `tags` list, and not off the `ObjectTag` rows —
  * unusually for a pass here, which is worth saying why. `pairs-seen` reads
  * those rows because the list is a copy and copies drift. This one has to read
- * the list, because the list is what the write below *conditions on*: a
- * `contains` over a set of rows is not something a condition can express, so
- * two sources would mean deciding from one and checking the other, and a row
- * would be written whenever they disagreed. Both are written by the same
- * transaction, so the only disagreement possible is one that never commits.
+ * the list, because the list is part of the state the write below is
+ * *conditioned on*: two sources would mean deciding from one and checking the
+ * other, and a row would be written whenever they disagreed. Both are written
+ * by the same transaction, so the only disagreement possible is one that never
+ * commits.
  *
- * The cap is not applied. It bounds a *transaction*, and this writes one row at
- * a time with no transaction to bound; an object already carrying more pairs
- * than a write would now accept still has to be findable, because leaving its
- * rows out is how a predecessor goes unretired. Said out loud in the log so
- * that whoever meets the refusal at the door later can see it was known.
+ * **`blocked` is the answer that keeps the migration possible.** A note the old
+ * rules allowed — twenty anchors and four durable types — is eighty index rows,
+ * and indexing it makes its own delete a hundred and ten actions and its
+ * retirement a hundred and eleven, against a hard limit of a hundred. Every way
+ * out is then a write of that size, the trim included: the rows could only be
+ * removed by a transaction that cannot be sent. So this refuses to make the
+ * state rather than trying to escape it afterwards. Such a note keeps no rows,
+ * stays deletable and editable, and stays retirable by the search
+ * `record_finding` falls back on — which it goes on doing precisely because the
+ * verifying pass will not raise the flag while one of these exists.
+ *
+ * `overCap` is a different thing and is not refused. More rows than a write
+ * would now accept is still findable and still affordable; leaving those rows
+ * out is how a predecessor goes unretired.
  */
-const findingRowsFor = (item: Record<string, unknown>): FindingKey[] => {
+type FindingPlan = { keys: FindingKey[]; blocked: boolean; tags: number }
+
+const findingPlanFor = (item: Record<string, unknown>): FindingPlan => {
   // Nothing can observe this line, and it stays. `deleteObject` writes `tags:
   // []` in the same transaction that sets `deletedAt`, so a tombstone claims
   // nothing on the strength of its tags alone — removing this changes no
   // answer. What it costs is a sentence; what it buys is that a future path
   // which tombstones an object without emptying its tags does not quietly start
   // indexing tombstones.
-  if (item.deletedAt) return []
-  const keys = findingKeysOf(String(item.kind), (item.tags ?? []) as string[])
+  if (item.deletedAt) return { keys: [], blocked: false, tags: 0 }
+
+  const tags = (item.tags ?? []) as string[]
+  const keys = findingKeysOf(String(item.kind), tags)
+  if (keys.length === 0) return { keys: [], blocked: false, tags: tags.length }
+
+  if (!findingIndexFits(tags.length, keys.length)) {
+    console.log(
+      JSON.stringify({
+        event: 'backfill.finding_blocked',
+        objectId: String(item.objectId),
+        tags: tags.length,
+        rows: keys.length,
+        actions: findingIndexCost(tags.length, keys.length),
+      }),
+    )
+    return { keys: [], blocked: true, tags: tags.length }
+  }
+
   if (keys.length > MAX_FINDING_INDEX_ROWS) {
     console.log(
       JSON.stringify({
@@ -680,44 +714,61 @@ const findingRowsFor = (item: Record<string, unknown>): FindingKey[] => {
       }),
     )
   }
-  return keys
+  return { keys, blocked: false, tags: tags.length }
+}
+
+/** The object as it is now, for a walk that has found its snapshot out of date. */
+const readObjectRow = async (objectId: string): Promise<Record<string, unknown> | undefined> => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: table('OBJECT_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, objectId },
+      ConsistentRead: true,
+    }),
+  )
+  return Item as Record<string, unknown> | undefined
 }
 
 /**
- * Writes one `FindingCurrent` row, unless the object has stopped claiming it.
+ * How many times a row is re-read before the walk leaves it to the re-scan.
  *
- * Two conditions, and the second is the whole reason this is a transaction
- * rather than a `Put`. `attribute_not_exists` makes it idempotent, the way
- * `putBlob` is. The `ConditionCheck` on the object is what closes the race with
- * the writers, which are deployed **before** this runs and are therefore live
- * while it walks: a finding retired between this scan reading it and this write
- * landing would have had its row deleted by a transaction that ran before the
- * row existed, and the row would then be written behind the retirement's back
- * and never removed. Checking the object's own tag list at the moment of the
- * write is what makes that impossible in that order too.
- *
- * The check names the tags the key is made of — status, anchor and type — and
- * the subject where there is one. A finding filed under the empty subject
- * cannot have "and still has no subject" expressed as a condition, so the one
- * residual race is a legacy finding acquiring a subject inside this window; it
- * costs a spare row under the empty subject, which shows up as a `mayReplace`
- * naming something that has since been labelled.
+ * An object being edited in a tight loop would otherwise hold one invocation
+ * for ever. Giving up costs nothing that is not already covered: the verifying
+ * pass finds the row absent and the flag stays down.
  */
-const putFindingRow = async (objectId: string, key: FindingKey, updatedAt: string): Promise<boolean> => {
-  const names: Record<string, string> = { '#tags': 'tags' }
-  const values: Record<string, unknown> = {
-    ':status': 'status:current',
-    ':anchor': key.anchor,
-    ':type': `type:${key.type}`,
-  }
-  let condition =
-    'attribute_not_exists(deletedAt) AND contains(#tags, :status) AND contains(#tags, :anchor)' +
-    ' AND contains(#tags, :type)'
-  if (key.subject !== '') {
-    condition += ' AND contains(#tags, :subject)'
-    values[':subject'] = `subject:${key.subject}`
-  }
+const FINDING_WRITE_ATTEMPTS = 3
 
+type PutOutcome = 'written' | 'present' | 'stale'
+
+/**
+ * Writes one `FindingCurrent` row, bound to the state its key was chosen from.
+ *
+ * The condition is the **revision the walk read**, not the tags the key is made
+ * of, and the difference is a wrong retirement. `findingKeysOf` picks the
+ * lexicographically smallest of several `subject:` tags, so a note read as
+ * `subject:z` that gains `subject:a` while keeping `z` has its index moved to
+ * `a` by the writer — and a condition asking only "is `z` still there" still
+ * holds. The `z` row is written behind the move and never removed, because
+ * nothing afterwards looks; the next `record_finding` about `z` then retires a
+ * note whose subject is `a`. The whole state the choice was made from is the
+ * only thing worth binding to, and `currentRevisionId` names it in one
+ * attribute. The same shape is what makes the empty subject safe, which a
+ * `contains` could not express at all.
+ *
+ * A refusal is told apart by position: `CancellationReasons` is positional and
+ * the object's check leads, so index nought is the object having moved and
+ * anything else is the row already being there. Treating those as one answer is
+ * how a walk would either give up on rows that are fine or loop on ones that
+ * are not.
+ *
+ * `attribute_not_exists` on the row keeps it idempotent, the way `putBlob` is.
+ */
+const putFindingRow = async (
+  objectId: string,
+  key: FindingKey,
+  revisionId: string,
+  updatedAt: string,
+): Promise<PutOutcome> => {
   try {
     await db.send(
       new TransactWriteCommand({
@@ -726,9 +777,9 @@ const putFindingRow = async (objectId: string, key: FindingKey, updatedAt: strin
             ConditionCheck: {
               TableName: table('OBJECT_TABLE'),
               Key: { workspaceId: WORKSPACE_ID, objectId },
-              ConditionExpression: condition,
-              ExpressionAttributeNames: names,
-              ExpressionAttributeValues: values,
+              ConditionExpression:
+                'attribute_not_exists(deletedAt) AND currentRevisionId = :rev',
+              ExpressionAttributeValues: { ':rev': revisionId },
             },
           },
           {
@@ -750,9 +801,10 @@ const putFindingRow = async (objectId: string, key: FindingKey, updatedAt: strin
         ],
       }),
     )
-    return true
+    return 'written'
   } catch (error) {
-    if (error instanceof Error && error.name === 'TransactionCanceledException') return false
+    if (cancelledGuard(error, 1) === 0) return 'stale'
+    if (isConflict(error)) return 'present'
     throw error
   }
 }
@@ -979,25 +1031,57 @@ const visitors: Record<Phase, { table: string; visit: Visit; keyOf: KeyOf }> = {
   findings: {
     table: 'OBJECT_TABLE',
     keyOf: (item) => ({ workspaceId: String(item.workspaceId), objectId: String(item.objectId) }),
+    /*
+     * One row, re-read as often as it moves under the walk.
+     *
+     * The keys are chosen from a snapshot and written under a condition naming
+     * that snapshot, so a write refused for staleness is not a failure — it is
+     * the object having changed, and the answer is to read it again and choose
+     * again rather than to write the key that was chosen from what is no longer
+     * true. Nothing is written from a state that has been superseded, in either
+     * direction, which is what the whole index rests on.
+     */
     visit: async (item) => {
       let written = 0
       const objectId = String(item.objectId)
-      const updatedAt = String(item.updatedAt ?? new Date().toISOString())
-      for (const key of findingRowsFor(item)) {
-        if (await putFindingRow(objectId, key, updatedAt)) written += 1
+      let snapshot: Record<string, unknown> | undefined = item
+
+      for (let attempt = 0; attempt < FINDING_WRITE_ATTEMPTS; attempt += 1) {
+        if (!snapshot) return { done: true, written }
+        const plan = findingPlanFor(snapshot)
+        const revisionId = String(snapshot.currentRevisionId)
+        const updatedAt = String(snapshot.updatedAt ?? new Date().toISOString())
+
+        let stale = false
+        for (const key of plan.keys) {
+          const outcome = await putFindingRow(objectId, key, revisionId, updatedAt)
+          if (outcome === 'written') written += 1
+          if (outcome === 'stale') {
+            stale = true
+            break
+          }
+        }
+        if (!stale) return { done: true, written }
+        snapshot = await readObjectRow(objectId)
       }
+
+      // Left to the re-scan, which refuses the flag on it. An object edited
+      // faster than this can read it is not something to spin on.
+      console.log(JSON.stringify({ event: 'backfill.finding_unsettled', objectId }))
       return { done: true, written }
     },
   },
 
   /**
-   * The re-scan, which is the only thing allowed to raise the flag.
+   * The re-scan, and the only thing allowed to raise this flag.
    *
-   * Presence only, as the blob verifiers are. A row the object no longer claims
-   * would be worse than a missing one — an intersection would then retire a
-   * finding that covers nothing — but it cannot arise: rows are written by the
-   * transaction that writes the tags, or by the pass above, whose condition is
-   * the object's own tag list at the moment it lands.
+   * Three reasons it may refuse, and the first is the one the first version of
+   * this did not have. A note too large to index is not a row that is missing —
+   * it is a note that must **not** be indexed, and the flag has to stay down
+   * for exactly as long as one exists, because the flag being down is what
+   * keeps `record_finding` on the search that can still retire it and keeps its
+   * own delete inside a transaction that can still be sent. Naming them is the
+   * whole of the instruction: trim them, and the next run indexes them.
    */
   'verify-findings': {
     table: 'OBJECT_TABLE',
@@ -1005,7 +1089,21 @@ const visitors: Record<Phase, { table: string; visit: Visit; keyOf: KeyOf }> = {
     visit: async (item) => {
       let missing = 0
       const objectId = String(item.objectId)
-      for (const key of findingRowsFor(item)) {
+      const plan = findingPlanFor(item)
+
+      if (plan.blocked) {
+        console.log(
+          JSON.stringify({
+            event: 'backfill.finding_blocks_flag',
+            objectId,
+            tags: plan.tags,
+            rows: findingKeysOf(String(item.kind), (item.tags ?? []) as string[]).length,
+          }),
+        )
+        missing += 1
+      }
+
+      for (const key of plan.keys) {
         if (!(await hasFindingRow(objectId, key))) {
           missing += 1
           console.log(
@@ -1015,6 +1113,55 @@ const visitors: Record<Phase, { table: string; visit: Visit; keyOf: KeyOf }> = {
       }
       await countMissing('verify-findings', missing)
       return { done: true, written: missing }
+    },
+  },
+
+  /**
+   * The other half of the same claim: that nothing is there which should not be.
+   *
+   * The pass above asks whether every row an object claims exists. It cannot
+   * see a row **no** object claims, and that is the more dangerous of the two:
+   * a missing row leaves a predecessor current, while a spare one retires a
+   * finding that covers nothing. The resurrection this was written after was
+   * invisible for exactly that reason — the verifier reported `missing: 0` with
+   * two rows where one belonged.
+   *
+   * Driven from the rows rather than from the objects, because that is the only
+   * direction in which the question can be asked at all: `FindingCurrent` is
+   * keyed by the partition and not by the object, so "which rows does this
+   * object have" is not a query anything can make.
+   *
+   * A row deleted by a live writer between this scan and its point read counts
+   * as spare and holds the flag down for a run. That is the safe direction and
+   * it clears itself: the fix for `missing` above zero has always been to drop
+   * the `BackfillState` rows and go again.
+   */
+  'verify-finding-rows': {
+    table: 'FINDING_CURRENT_TABLE',
+    keyOf: (item) => ({ findingPk: String(item.findingPk), objectId: String(item.objectId) }),
+    visit: async (item) => {
+      const objectId = String(item.objectId)
+      const object = await readObjectRow(objectId)
+      const claimed = new Set(
+        (object ? findingPlanFor(object).keys : []).map(findingKeyId),
+      )
+      const here = findingKeyId({
+        anchor: String(item.anchor),
+        type: String(item.type),
+        subject: String(item.subject ?? ''),
+      })
+      if (claimed.has(here)) return { done: true, written: 0 }
+
+      console.log(
+        JSON.stringify({
+          event: 'backfill.finding_spare',
+          objectId,
+          anchor: String(item.anchor),
+          subject: String(item.subject ?? ''),
+        }),
+      )
+      await countMissing('verify-finding-rows', 1)
+      return { done: true, written: 1 }
     },
   },
 
@@ -1169,7 +1316,8 @@ export const runFindingIndexBackfill = async (deadline: number) => {
     }
   }
 
-  const missing = (await readPhase('verify-findings')).missing
+  const missing =
+    (await readPhase('verify-findings')).missing + (await readPhase('verify-finding-rows')).missing
 
   let remaining = 0
   for (const phase of FINDING_PHASES) if (!(await readPhase(phase)).finished) remaining += 1

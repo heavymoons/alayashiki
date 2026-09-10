@@ -301,6 +301,29 @@ pnpm install
    話です。これを1つの文言にまとめると、実際には「1人が1ファイルを purge できなかった」だけなのに
    「このワークスペースでは purge が何もできない」という結論に至ります
 
+**呼び手に新しく見える拒否が3つあります。** どれも「どうすればよいか」を言います:
+
+- `an anchor has to name where the work is: repo: url: project: — topic:x does not`。
+  `record_finding` はこの3つの namespace を自分のエラー文言で書かれた当初から約束しながら、一度も
+  検査していませんでした。`FindingCurrent` はこれで分割されるので、他の namespace を anchor にすると
+  その anchor の行が無く、見つかりもせず退役もされません
+- `at most 5 anchors: 7 distinct ones were given`。`find_context` が常に読み側に掛けていた上限を
+  書き側にも掛けます。退役は anchor ごとに厳密な読み1回と行1本を要します。先に重複を除くので、
+  同じ anchor を2回渡しても枠は減りません
+- `a finding may be current under at most 5 anchor and type pairs`。これは**増加**を縛るもので、
+  大きさを縛るものではありません。すでに超えているノート——旧仕様に上限は無く、`type:` タグ2つでも
+  同じ状態になります——は編集も retag も、そして何より**縮小**もできます。いま主張している数より
+  増える書き込みだけを拒みます
+
+**索引に入れると身動きが取れなくなる finding は、そもそも索引に入れません。** 旧仕様が許した
+「20 anchors × 4 durable types」のノートは索引80行になり、索引化するとそのノート自身の削除が110操作、
+退役が111操作になって、DynamoDB の100操作という硬い上限を超えます。**トリム自体も同じ大きさの書き込み
+なので、抜け道が全部塞がります。** そこで pass は索引化を拒み、`backfill.finding_blocked` に
+オブジェクトと件数を記録し、再走査は `backfill.finding_blocks_flag` を記録して**1件でも残っている限り
+印を立てません**。これがそのノートを扱える状態に保ちます——印が下りている間 `record_finding` は検索の
+経路のままで、それは今も退役できますし、行が無いのでそのノートへの書き込みは安いままです。5組まで
+縮めて `BackfillState` の行を消し、もう一度起動してください。
+
 **`record_finding` も同じ形で門を持ちますが、拒まずに従来の答えに倒れます。**
 `complete-finding-current` が立って `SWEEP_GRACE_MS` 経つまで、退役は以前どおり——50件の検索——で
 決めます。行がまだ無い表を厳密に読めば、静かに、確信を持って何も退役させないからです。経ったあとは

@@ -99,10 +99,12 @@ import {
   attributedActor,
   attributedAgent,
   SUBJECT_PREFIX,
+  findingIndexFits,
   findingKeyId,
   findingKeysOf,
   findingsToSupersede,
   mergedTaskFacet,
+  transactionBudgetRefusal,
   validateFinding,
 } from '../../shared/decisions'
 import type { FindingKey } from '../../shared/decisions'
@@ -360,15 +362,61 @@ const findingIndexActions = (
   before: readonly string[],
   after: readonly string[],
 ): NonNullable<TransactWriteCommandInput['TransactItems']> => {
-  const had = new Map(findingKeysOf(kind, before).map((key) => [findingKeyId(key), key]))
-  const has = new Map(findingKeysOf(kind, after).map((key) => [findingKeyId(key), key]))
+  const wanted = findingKeysOf(kind, after)
+  const already = findingKeysOf(kind, before)
 
-  if (has.size > MAX_FINDING_INDEX_ROWS) {
+  /*
+   * The door rule, and it bounds **growth** rather than size.
+   *
+   * Asked of what the object claims rather than of what will be written:
+   * putting it after the affordability filter below would let a note claiming
+   * eighty pairs through by the very fact that it is too big to index.
+   *
+   * But a flat refusal on the resulting size makes an already-over-cap finding
+   * not merely unindexable — *uneditable*. `record_finding` had no anchor cap
+   * before this, and two `type:` tags on `create_object` reach the same place,
+   * so those notes exist; a rule on the result alone refuses a change of title,
+   * refuses a `retag` (which reports `changed: 0` and skips), and — the one
+   * that matters — refuses the edit that would bring it back under the cap. The
+   * only way out of the state would be barred by the rule that defines it.
+   *
+   * So: no new claim past the cap, and no growth of an old one, while shrinking
+   * and standing still are always allowed. Between them this and
+   * `findingIndexFits` below divide the work — this one governs what a caller
+   * may *claim*, that one whether a claim of that size is *stored*, and the
+   * second is what keeps every write about such a note cheap enough to make.
+   */
+  if (wanted.length > MAX_FINDING_INDEX_ROWS && wanted.length > already.length) {
     throw new Error(
       `a finding may be current under at most ${MAX_FINDING_INDEX_ROWS} anchor and type pairs:` +
-        ` this one would be current under ${has.size}`,
+        ` this one would be current under ${wanted.length}` +
+        (already.length > 0 ? ` (it is under ${already.length} now, and may only shrink)` : ''),
     )
   }
+
+  /*
+   * Both sides filtered by whether an object that size is indexed at all, and
+   * the `before` side is the one that matters.
+   *
+   * A note the old rules allowed — twenty anchors and four durable types — has
+   * eighty keys and no rows, because the migration refuses to index it for
+   * exactly the reason this filter exists. Taking its keys at face value would
+   * put eighty deletes into every write about it, for rows that were never
+   * written: its delete would need a hundred and ten actions, and the ordinary
+   * way out of the state — editing it down to five anchors — a hundred and
+   * eleven. The only ways to remove the rows would be writes that cannot be
+   * sent, and the note would be stuck for good.
+   *
+   * So the same question decides both: an object too large to index has no
+   * rows, and therefore nothing to delete. `findingIndexFits` is what the
+   * backfill asks too, which is what keeps the two from disagreeing about which
+   * objects have rows at all.
+   */
+  const keep = (tags: readonly string[], keys: FindingKey[]) =>
+    findingIndexFits(tags.length, keys.length) ? keys : []
+
+  const had = new Map(keep(before, already).map((key) => [findingKeyId(key), key]))
+  const has = new Map(keep(after, wanted).map((key) => [findingKeyId(key), key]))
 
   const key = (of: FindingKey) => ({
     findingPk: findingCurrentPk(WORKSPACE_ID, of.anchor, of.type, of.subject),
@@ -398,6 +446,32 @@ const findingIndexActions = (
     actions.push({ Delete: { TableName: table('FINDING_CURRENT_TABLE'), Key: key(of) } })
   }
   return actions
+}
+
+/**
+ * The transaction, checked against the limit it is actually held to.
+ *
+ * `findingIndexActions` bounds the rows a write **ends up** claiming and says
+ * nothing about the ones it takes away, which is the half that bites: the
+ * deletes for an object's old keys go into the same transaction with no limit
+ * of their own. A note the old rules allowed — twenty anchors and four durable
+ * types — carries eighty index rows, and its delete then needs a hundred and
+ * ten actions against a hard hundred.
+ *
+ * Counting the assembled list is the only count that cannot be out of step with
+ * what is sent. Refusing with a sentence naming the tags and the rows is the
+ * point of it: DynamoDB's own answer is `Member must have length less than or
+ * equal to 100`, which tells a caller nothing about which object, or that the
+ * way out is to file it under fewer things.
+ */
+const withinBudget = (
+  items: NonNullable<TransactWriteCommandInput['TransactItems']>,
+  about: { objectId: string; doing: string; tags: number; rows: number },
+): NonNullable<TransactWriteCommandInput['TransactItems']> => {
+  const refusal = transactionBudgetRefusal({ ...about, actions: items.length })
+  if (!refusal) return items
+  console.error(JSON.stringify({ event: 'object.over_budget', ...about, actions: items.length }))
+  throw new Error(refusal)
 }
 
 /**
@@ -779,7 +853,16 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
     ...findingIndexActions(objectId, now, kind, [], tags),
   ]
 
-  await client.send(new TransactWriteCommand({ TransactItems: items }))
+  await client.send(
+    new TransactWriteCommand({
+      TransactItems: withinBudget(items, {
+        objectId,
+        doing: 'create',
+        tags: tags.length,
+        rows: findingKeysOf(kind, tags).length,
+      }),
+    }),
+  )
   await updateTagStats(client, tags, [], now, { objectId })
   await bumpTagPairs(client, [], tags, now, { objectId })
   console.log(JSON.stringify({ event: 'object.created', objectId, kind, actorId: member.memberId }))
@@ -903,8 +986,24 @@ const writeRevision = async (args: {
     ...findingIndexActions(objectId, now, args.kind, args.beforeTags, args.afterTags),
   ]
 
+  // The rows named are the ones this write has to *touch*, which for a
+  // retirement is every row the object had rather than the none it keeps.
+  const touched = new Set([
+    ...findingKeysOf(args.kind, args.beforeTags).map(findingKeyId),
+    ...findingKeysOf(args.kind, args.afterTags).map(findingKeyId),
+  ])
+
   try {
-    await client.send(new TransactWriteCommand({ TransactItems: items }))
+    await client.send(
+      new TransactWriteCommand({
+        TransactItems: withinBudget(items, {
+          objectId,
+          doing: 'write',
+          tags: args.afterTags.length,
+          rows: touched.size,
+        }),
+      }),
+    )
   } catch (error) {
     const refused = cancelledGuard(error, guards.length)
     // Thrown as itself rather than as a conflict: nothing about retrying this
@@ -1115,7 +1214,16 @@ const deleteObject = async (event: ResolverEvent<DeleteArgs>) => {
   ]
 
   try {
-    await client.send(new TransactWriteCommand({ TransactItems: items }))
+    await client.send(
+      new TransactWriteCommand({
+        TransactItems: withinBudget(items, {
+          objectId,
+          doing: 'delete',
+          tags: before.length,
+          rows: findingKeysOf(current.kind, before).length,
+        }),
+      }),
+    )
   } catch (error) {
     if (isConflict(error)) {
       throw new Error('conflict: this object changed since you loaded it')
@@ -4352,16 +4460,22 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
  *
  * Read to the end rather than to a page. A page was the whole of the old fault,
  * and the ceiling here is not a page size but the number of findings that are
- * current about one subject under one anchor, which is one in health. The page
- * budget is a bound on something that has already gone wrong, and running past
- * it refuses rather than answering from half a partition: a truncated set makes
- * the intersection below *smaller*, which shows up as a predecessor silently
- * left current — the exact failure this replaced.
+ * current about one subject under one anchor, which is one in health.
  *
- * The budget itself is not something a test reaches: a partition would have to
- * hold ten pages, and a page is a megabyte of rows a hundred bytes wide. It is
- * a refusal for a workspace that has already gone wrong in a way nothing here
- * could produce on purpose.
+ * Running out of the page budget answers with what was read, and says so.
+ * That is the same policy as the retirement below, for the same reason written
+ * out there: a finding written whose predecessor was not retired leaves two
+ * things marked current — visible, and repaired by the next finding about that
+ * subject — while refusing loses the finding, and refusing again on the next
+ * attempt loses it again, because nothing about retrying makes the partition
+ * smaller. Both directions of "not everything was read" are safe here: a
+ * truncated set makes the intersection *smaller*, so the failure is a
+ * predecessor left current and never a finding retired that should not have
+ * been.
+ *
+ * The budget itself is not something a test reaches — a partition would have to
+ * hold ten pages, and a page is a megabyte of rows a hundred bytes wide — so
+ * the log line is the whole of what a workspace in that state gets.
  */
 const findingRowsUnder = async (
   anchor: string,
@@ -4384,10 +4498,17 @@ const findingRowsUnder = async (
     startKey = LastEvaluatedKey as Record<string, unknown> | undefined
     if (!startKey) return ids
   }
-  throw new Error(
-    `more than ${MAX_DRIVE_PAGES} pages of findings are current about "${subject}" under` +
-      ` ${anchor}: retiring some of them would leave the rest current with nothing saying so`,
+  console.error(
+    JSON.stringify({
+      event: 'finding.partition_truncated',
+      anchor,
+      type,
+      subject,
+      pages: MAX_DRIVE_PAGES,
+      read: ids.size,
+    }),
   )
+  return ids
 }
 
 /**

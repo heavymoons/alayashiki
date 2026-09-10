@@ -319,6 +319,30 @@ is what makes the next one safe.
    this file and this caller. Reading them as one message is how a workspace concludes it cannot
    purge anything when what actually happened was that one person could not purge one file.
 
+**What a caller sees that they did not before.** Three refusals are new, and each says what to do:
+
+- `an anchor has to name where the work is: repo: url: project: — topic:x does not`. `record_finding`
+  has promised those three namespaces in its own error message since it was written and never
+  checked them; they are what `FindingCurrent` is partitioned by, so a finding anchored anywhere
+  else would carry no row for that anchor and would be neither found nor retired.
+- `at most 5 anchors: 7 distinct ones were given`. The cap `find_context` has always read under,
+  now applied to writing too — retirement costs one exact read and one row per anchor. Anchors are
+  deduplicated first, so a repetition costs nobody a place.
+- `a finding may be current under at most 5 anchor and type pairs`. This bounds **growth**, not
+  size: a note that is already past it — the old rules had no cap, and two `type:` tags reach the
+  same place — can still be edited, retagged and, above all, shrunk. Only a write that would leave
+  it claiming more than it claims now is refused.
+
+**A finding too large to index is left alone, and says so.** A note the old rules allowed — twenty
+anchors and four durable types — would be eighty index rows, and indexing it would make its own
+delete a hundred and ten actions and its retirement a hundred and eleven, against DynamoDB's hard
+hundred. Every way out would then be a write of that size, the trim included. So the pass refuses to
+index it, logs `backfill.finding_blocked` with the object and the count, and the re-scan logs
+`backfill.finding_blocks_flag` and **will not raise the flag while one exists**. That is what keeps
+those notes workable: the flag being down keeps `record_finding` on the search, which can still
+retire them, and their own writes stay cheap because there are no rows to maintain. Trim them to
+five pairs, delete the `BackfillState` rows, and run it again.
+
 **`record_finding` is gated the same way, and fails soft rather than refusing.** Until
 `complete-finding-current` has stood for `SWEEP_GRACE_MS`, a retirement is decided the way it was
 before — the fifty-row search — because an exact read of a table that has no rows yet would retire

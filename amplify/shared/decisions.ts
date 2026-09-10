@@ -13,6 +13,8 @@ import {
   DEFAULT_TASK_STATUS,
   DURABLE_TYPES,
   MAX_CONTEXT_ANCHORS,
+  MAX_TAGS_PER_OBJECT,
+  MAX_TRANSACT_ACTIONS,
   MAX_WORKSPACE_DESCRIPTION_BYTES,
   MIXED_ANSWER_FILE_LIMIT,
   TASK_STATUSES,
@@ -235,9 +237,17 @@ export const validateFinding = (
  * The subject is the one that may be missing. Findings written before the field
  * existed carry none, and they are filed under the empty subject rather than
  * left out: they are what `mayReplace` names, and a reply cannot name what
- * nothing recorded. More than one `subject:` tag is not something to guess at —
- * the smallest is taken, so that the answer does not depend on the order tags
- * happen to come back in.
+ * nothing recorded.
+ *
+ * **More than one `subject:` tag is a deliberate change of behaviour.** The
+ * search this replaces tested `tags.includes(subject:x)`, so a note carrying
+ * two was retired by a finding about *either* of them. A partition cannot hold
+ * a row under both without the two answering for each other — retire it under
+ * one and the other row stays, naming a note that is no longer current — so one
+ * has to be chosen, and it is the smallest. Chosen rather than taken first,
+ * because "first" is whatever order a query returned the tags in, and a rule
+ * that depends on that is a rule nobody can predict. `record_finding` writes
+ * exactly one, so this only ever decides for a note assembled by hand.
  *
  * Pure, and returning rather than throwing. Whether the count is affordable is
  * a question about a transaction, and it is asked where the transaction is
@@ -264,6 +274,84 @@ export const findingKeysOf = (kind: string, tags: readonly string[]): FindingKey
   const subject = subjects[0] ?? ''
 
   return anchors.flatMap((anchor) => types.map((type) => ({ anchor, type, subject })))
+}
+
+/**
+ * What a write about an object costs beyond one action per tag row and one per
+ * index row.
+ *
+ * Counted rather than guessed, from the largest of the three transactions that
+ * carry index rows — a retirement. It writes the new revision, updates the
+ * object, and writes the one action a body kept in S3 needs; then, on top of
+ * rewriting every surviving tag row, it adds `status:superseded` and the
+ * backlink and deletes `status:current`. Three plus two.
+ *
+ * A delete is smaller by two, and a create smaller again, so bounding by this
+ * one bounds all three.
+ */
+export const FINDING_WRITE_OVERHEAD = 5
+
+/**
+ * How many actions the heaviest write about this object would take.
+ *
+ * The tag count is floored at `MAX_TAGS_PER_OBJECT`, not taken as it stands.
+ * A note indexed while it carries eight tags may be edited up to forty
+ * afterwards, and the transaction that does it would then be the one that
+ * cannot fit — after the index rows are already there and the only ways out are
+ * writes of the same size. What is bounded has to be what the object may
+ * *become*, not what it happens to be while the backfill is looking at it.
+ */
+export const findingIndexCost = (tagCount: number, rowCount: number): number =>
+  Math.max(tagCount, MAX_TAGS_PER_OBJECT) + rowCount + FINDING_WRITE_OVERHEAD
+
+/**
+ * Whether indexing an object leaves it deletable and retirable afterwards.
+ *
+ * The question the migration turns on, and the one the first version of it did
+ * not ask. The old rules allowed a note carrying twenty anchors and four
+ * durable types, which is eighty index rows; indexing it makes its own delete
+ * cost a hundred and ten actions and its retirement a hundred and eleven,
+ * against a hard limit of a hundred. Both then fail with a `ValidationException`
+ * that says nothing about tags, and the ordinary way out — editing it down to
+ * five anchors — is a write of the same size and fails too. The rows can only
+ * be removed by a write that cannot be made.
+ *
+ * So the answer is not to index it. A note this asks about and refuses stays
+ * exactly as it was: no rows, deletable, editable, and retirable by the search
+ * that `record_finding` falls back on while the flag this holds down stays
+ * down. Trim it and the next run indexes it.
+ */
+export const findingIndexFits = (tagCount: number, rowCount: number): boolean =>
+  findingIndexCost(tagCount, rowCount) <= MAX_TRANSACT_ACTIONS
+
+/**
+ * Why a transaction was refused, in words a caller can act on.
+ *
+ * DynamoDB's own answer is `Member must have length less than or equal to 100`,
+ * which names neither the object nor the thing to change about it. This names
+ * both. Kept here, away from the write it guards, because a message is a thing
+ * to read rather than a thing to reach a database for.
+ *
+ * Nothing should ever see it. `findingIndexFits` is what keeps both sides of
+ * every one of those transactions inside the limit, and its arithmetic is the
+ * same arithmetic — the boundary is exercised as arithmetic instead, which is
+ * the level the claim actually lives at. This is what turns a future miscount
+ * into a sentence rather than into a raw `ValidationException`, and it is worth
+ * having for that alone.
+ */
+export const transactionBudgetRefusal = (about: {
+  actions: number
+  doing: string
+  tags: number
+  rows: number
+}): string | null => {
+  if (about.actions <= MAX_TRANSACT_ACTIONS) return null
+  return (
+    `this object is filed under too much to ${about.doing} in one transaction:` +
+    ` ${about.tags} tags and ${about.rows} finding index rows need ${about.actions} actions,` +
+    ` and one transaction takes at most ${MAX_TRANSACT_ACTIONS}.` +
+    ' Give it fewer anchors or fewer tags first.'
+  )
 }
 
 /** Whether two key sets name the same rows, so a diff can be taken by string. */
