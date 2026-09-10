@@ -107,6 +107,7 @@ import {
   SUBJECT_PREFIX,
   belongsInLately,
   carriesLately,
+  latelyReachesCaller,
   packLately,
   selectsLately,
   findingIndexFits,
@@ -6189,12 +6190,18 @@ const route = async (event: ResolverEvent<never>): Promise<unknown> => {
 export const handler = async (event: ResolverEvent<never>) => {
   const answer = await route(event)
   if (!carriesLately(event.fieldName)) return answer
-  // And not for a caller that demonstrably did not ask for it. The web UI
-  // selects none of this and renders none of it, and the block costs a read of
-  // the recent index plus the whole vocabulary path — four reads on every write
-  // on the human path, for a field that never reaches a screen. A caller whose
-  // selection cannot be seen is assembled for, which is what keeps a runtime
-  // that reports nothing from turning the feature off.
+  // Not for a person at a screen. They have `/search`, the notes and tasks
+  // screens and `/files` — this information presented properly, whenever they
+  // want it — so the block is a field their page never renders and the reads
+  // behind it are spent on nothing.
+  if (!latelyReachesCaller(event.identity)) return answer
+  // And not for a caller that says what it wants and does not want this. That
+  // is nobody today: the generated data client walks every nested custom type,
+  // and a custom operation takes no selection set from its caller — so the web
+  // UI's documents ask for the whole of this whatever its screen does with it,
+  // which is why the rule above is the one that saves the human path. This one
+  // is here to take at their word a caller that can narrow, and it costs
+  // nothing while none can.
   if (!selectsLately(event.info?.selectionSetList)) return answer
   return { ...(answer as Record<string, unknown>), ...(await latelyFor(event.fieldName)) }
 }

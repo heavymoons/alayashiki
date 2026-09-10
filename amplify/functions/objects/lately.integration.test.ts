@@ -41,7 +41,18 @@ let handler: Handler
 let proxy: DdbProxy
 
 const member = 'member-1'
-const identity = { sub: member }
+
+/**
+ * The two callers this workspace can tell apart, and the block is for one of them.
+ *
+ * An agent reaches the API under an IAM identity no browser can obtain and
+ * names the member it verified; a person is their own Cognito subject. Most of
+ * this suite drives as the agent, because that is who the block exists for —
+ * a suite written as a person would have watched the whole feature be skipped
+ * and called it a pass.
+ */
+const AGENT = { userArn: 'arn:aws:sts::111122223333:assumed-role/alayashiki-mcp/session' }
+const PERSON = { sub: member }
 
 type LatelyRow = {
   objectId: string
@@ -58,8 +69,17 @@ const call = (
   typeName: 'Query' | 'Mutation',
   fieldName: string,
   args: Record<string, unknown>,
-  info?: { selectionSetList?: string[] | null },
-) => handler({ typeName, fieldName, arguments: args, identity, info }) as unknown as Promise<Answer>
+  how: { as?: 'agent' | 'person'; info?: { selectionSetList?: string[] | null } } = {},
+) =>
+  handler({
+    typeName,
+    fieldName,
+    // An agent names the actor it verified; a person may not, and the resolver
+    // discards the claim if they try.
+    arguments: how.as === 'person' ? args : { ...args, actorId: member },
+    identity: how.as === 'person' ? PERSON : AGENT,
+    info: how.info,
+  }) as unknown as Promise<Answer>
 
 /** A write whose only purpose is to be answered — every test needs one. */
 let written = 0
@@ -269,6 +289,104 @@ describe.skipIf(!available)('the caller is not excluded, and is not promised eit
 })
 
 /**
+ * Who the block is for, which is the question it exists to answer.
+ *
+ * A client with no session hook is oriented once and then has no route at all
+ * to what other agents did. That is an agent. A person on the web has
+ * `/search`, the notes and tasks screens and `/files` — the same information,
+ * presented properly, whenever they want it — so the answer to a write is not
+ * where they should meet it, and the four reads behind it are spent on a field
+ * their page never renders.
+ *
+ * This is the gate that saves the human path, and it is the only one that does.
+ * The one below it reads the caller's selection, and no browser can narrow one:
+ * the generated data client walks every nested custom type, and a custom
+ * operation takes no selection set from its caller. Nothing about that is
+ * worked around here — it is simply not consulted for a caller that should not
+ * get the block at all.
+ */
+describe.skipIf(!available)('a person at a screen, who has better places to look', () => {
+  const indexReads = () => {
+    const seen: DdbEvent[] = []
+    proxy.onRequest = (event) => {
+      if (event.operation === 'Query' && event.index === 'byWorkspaceUpdated') seen.push(event)
+    }
+    return seen
+  }
+
+  it('does not assemble it, or read for it, for a signed-in person', async () => {
+    const reads = indexReads()
+    const answer = await call(
+      'Mutation',
+      'createObject',
+      { kind: 'note', title: 'written from a browser', content: 'body' },
+      { as: 'person' },
+    )
+    proxy.onRequest = undefined
+
+    expect(answer.lately).toBeUndefined()
+    // The saving, not the absent field. A gate that skipped the assembly after
+    // the queries would satisfy the line above and cost exactly what it was
+    // added to save.
+    expect(reads).toHaveLength(0)
+    expect(answer).toMatchObject({ objectId: expect.any(String), revisionId: expect.any(String) })
+  })
+
+  it('withholds it from a person however much their document asked for', async () => {
+    // Which is every document a browser sends: the generated client selects the
+    // whole of a nested custom type and the page cannot narrow it. A rule that
+    // read the selection alone would never fire here.
+    const answer = await call(
+      'Mutation',
+      'createObject',
+      { kind: 'note', title: 'a browser asking for everything', content: 'body' },
+      {
+        as: 'person',
+        info: { selectionSetList: ['objectId', 'revisionId', 'lately', 'lately/recent'] },
+      },
+    )
+    expect(answer.lately).toBeUndefined()
+  })
+
+  it('assembles it for an agent that named no selection at all', async () => {
+    const answer = await call('Mutation', 'createObject', {
+      kind: 'note',
+      title: 'written by an agent with no hook',
+      content: 'body',
+    })
+    expect(answer.lately).toBeDefined()
+  })
+
+  it('leaves a person the rest of their answer untouched', async () => {
+    const note = await call(
+      'Mutation',
+      'createObject',
+      { kind: 'note', title: 'a person still gets everything else', content: 'body' },
+      { as: 'person' },
+    )
+    const finding = (await call(
+      'Mutation',
+      'recordFinding',
+      {
+        anchors: ['repo:example/from-a-browser'],
+        type: 'decision',
+        title: 'written from a browser',
+        content: 'the body',
+        holds: 'here',
+        subject: 'browser',
+      },
+      { as: 'person' },
+    )) as unknown as { objectId: string; placement?: unknown; lately?: unknown }
+
+    expect(note.objectId).toBeDefined()
+    // `placement` answers a different question and is not part of this:
+    // withholding the news must not withhold what the screen does read.
+    expect(finding.placement).toBeDefined()
+    expect(finding.lately).toBeUndefined()
+  })
+})
+
+/**
  * What a caller that never asked for it pays.
  *
  * The block is a read of the recent index plus the whole vocabulary path — a
@@ -298,7 +416,7 @@ describe.skipIf(!available)('a selection the caller did not make', () => {
       'Mutation',
       'createObject',
       { kind: 'note', title: 'a caller that asked', content: 'body' },
-      { selectionSetList: ['objectId', 'revisionId', 'updatedAt', 'lately', 'lately/recent'] },
+      { info: { selectionSetList: ['objectId', 'revisionId', 'updatedAt', 'lately', 'lately/recent'] } },
     )
     expect(answer.lately).toBeDefined()
   })
@@ -309,7 +427,7 @@ describe.skipIf(!available)('a selection the caller did not make', () => {
       'Mutation',
       'createObject',
       { kind: 'note', title: 'a caller that did not ask', content: 'body' },
-      { selectionSetList: ['objectId', 'revisionId', 'updatedAt'] },
+      { info: { selectionSetList: ['objectId', 'revisionId', 'updatedAt'] } },
     )
     proxy.onRequest = undefined
 

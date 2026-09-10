@@ -80,6 +80,22 @@ const identity = { sub: member }
 const call = (typeName: string, fieldName: string, args: Record<string, unknown>) =>
   handler({ typeName, fieldName, arguments: args, identity })
 
+/**
+ * The same call made by an agent rather than by a person at a screen.
+ *
+ * The block of recent activity and vocabulary is answered only to a caller
+ * whose one window on the workspace is this answer — an agent, reaching the API
+ * under an IAM identity no browser can obtain. The two tests below are about
+ * what that block may name, so they have to be made by somebody who gets one.
+ */
+const asAgent = (fieldName: string, args: Record<string, unknown>) =>
+  handler({
+    typeName: 'Mutation',
+    fieldName,
+    arguments: { ...args, actorId: member },
+    identity: { userArn: 'arn:aws:sts::111122223333:assumed-role/alayashiki-mcp/session' },
+  })
+
 type Written = { objectId: string; revisionId: string }
 
 const create = (title: string, tags: string[]) =>
@@ -628,7 +644,7 @@ describe.skipIf(!available)('what a reader is told while a job is open', () => {
     await create('a tag nothing is destroying', ['topic:lately-survivor'])
     await stalled('withheld', subjects)
 
-    const answer = (await call('Mutation', 'createObject', {
+    const answer = (await asAgent('createObject', {
       kind: 'note',
       title: 'a write while a job is open',
       content: 'body',
@@ -814,7 +830,7 @@ describe.skipIf(!available)('what a reader is told while a job is open', () => {
     // the news is optional and the revision id is not.
     const done = await crowd()
 
-    const answer = (await call('Mutation', 'createObject', {
+    const answer = (await asAgent('createObject', {
       kind: 'note',
       title: 'a write while the list is too long to read',
       content: 'body',

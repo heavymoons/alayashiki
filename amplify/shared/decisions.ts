@@ -1230,6 +1230,31 @@ export const carriesLately = (fieldName: string): boolean =>
 export const LATELY_FIELD = 'lately'
 
 /**
+ * Whether this caller has any other window on the workspace.
+ *
+ * The block exists for one reason: a client with no session hook is oriented
+ * once, at `initialize`, and then has no route at all to what other agents did.
+ * That is an agent. A person on the web has `/search`, the notes and tasks
+ * screens and `/files` — this same information, presented properly, whenever
+ * they want it — so the answer to a write is not where they should meet it, and
+ * the reads that build it are spent on a field their screen never renders.
+ *
+ * So the question is not "did the document ask" but "is this answer the only
+ * window this caller has". A Cognito session carries `sub` and is a person at a
+ * screen; the MCP handler reaches this API under an IAM identity no browser can
+ * obtain, and carries `userArn`. `requireMember` and `purgeCaller` already turn
+ * on exactly that distinction, and this is the same one.
+ *
+ * Phrased as "not a person" rather than "is an agent", which is the safe
+ * direction: a caller this cannot place still gets the block, so a new door
+ * arriving with an identity shape nobody anticipated is over-served rather than
+ * silently cut off.
+ */
+export const latelyReachesCaller = (
+  identity: { sub?: string; userArn?: string } | null | undefined,
+): boolean => !identity?.sub
+
+/**
  * Whether this caller asked for the block — and whether that is even knowable.
  *
  * Assembling it costs a read of the recent index and the whole vocabulary path,

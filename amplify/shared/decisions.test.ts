@@ -10,6 +10,7 @@ import {
 import {
   FIELDS_CARRYING_LATELY,
   LATELY_READ_WITH,
+  latelyReachesCaller,
   selectsLately,
   MAX_PROJECT_SCOPE,
   belongsInLately,
@@ -1785,5 +1786,37 @@ describe('whether a caller asked for the block', () => {
     ['a field whose name merely starts the same way', ['objectId', 'latelyish'], false],
   ])('%s', (_name, selection, expected) => {
     expect(selectsLately(selection)).toBe(expected)
+  })
+})
+
+/**
+ * Who the block is for.
+ *
+ * It exists because a client with no session hook has no other route to what
+ * other agents did. A person on the web has `/search`, the notes and tasks
+ * screens and `/files` — the same information, presented properly — so the
+ * answer to a write is not where they should meet it, and the reads behind it
+ * are spent on a field their page never renders.
+ *
+ * This is the distinction `requireMember` and `purgeCaller` already turn on,
+ * and it is the only one that can be made here: a browser cannot obtain an IAM
+ * identity, and the MCP handler reaches this API with nothing else.
+ */
+describe('whether the block reaches this caller at all', () => {
+  it.each([
+    ['an agent, which is who it is for', { userArn: 'arn:aws:sts::1:assumed-role/mcp/s' }, true],
+    ['a signed-in person, who has screens for this', { sub: 'member-1' }, false],
+    // Phrased as "not a person", so a caller this cannot place is over-served
+    // rather than silently cut off. A new door arriving with an identity shape
+    // nobody anticipated should not turn the feature off for it.
+    ['a caller this cannot place', {}, true],
+    ['no identity at all', undefined, true],
+    ['a null identity', null, true],
+    // The subject decides even when both are somehow present: `attributedActor`
+    // reads it the same way, and a person's claim about an agent is still a
+    // person's claim.
+    ['both, which the rest of this file also reads as the person', { sub: 'member-1', userArn: 'arn:x' }, false],
+  ])('%s', (_name, identity, expected) => {
+    expect(latelyReachesCaller(identity)).toBe(expected)
   })
 })
