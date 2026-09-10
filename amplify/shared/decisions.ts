@@ -1239,6 +1239,11 @@ export const FIELDS_CARRYING_LATELY = [
 export const carriesLately = (fieldName: string): boolean =>
   (FIELDS_CARRYING_LATELY as readonly string[]).includes(fieldName)
 
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+
 /** The one field name the block travels under, from the resolver to the wire. */
 export const LATELY_FIELD = 'lately'
 
@@ -1268,34 +1273,36 @@ export const latelyReachesCaller = (
 ): boolean => !identity?.sub
 
 /**
- * Whether this caller asked for the block — and whether that is even knowable.
+ * The one argument name that says whether there is time for the block.
  *
- * Assembling it costs a read of the recent index and the whole vocabulary path,
- * which is a `TagStat` query plus `withheldAround`'s two open-job reads. The web
- * UI selects none of it and renders none of it, so on the human path that is
- * four reads on every write for a field that never reaches a screen.
- * AppSync's Direct Lambda Resolvers say what was selected, so the resolver can
- * simply not do the work.
+ * An argument rather than a selection. The first attempt read
+ * `info.selectionSetList`, and that field does not exist: this repository's
+ * `a.handler.function(...)` becomes an `@function` directive, and the mapping
+ * template the transformer generates builds a payload of exactly `typeName`,
+ * `fieldName`, `arguments`, `identity`, `source`, `request` and `prev`. There
+ * is no `info` in it and no way to put one there without owning the mapping.
+ * So the gate read `undefined` on every call, answered "assemble", and the MCP
+ * layer's decision reached nothing — while a test that injected `info` directly
+ * agreed that it worked.
  *
- * **The default is to assemble, and that is the load-bearing part.** Nothing
- * that runs locally can prove what the deployed AppSync really sends: if `info`
- * turns out to be absent in that runtime, this answers `true` for every call and
- * everything assembles exactly as it does with no gate at all. The saving is
- * given up and the feature does not quietly die — which is the failure worth
- * designing against, because a block that stopped arriving would look from the
- * outside like a workspace where nobody had written anything.
- *
- * A prefix match rather than an exact one, in the same direction. AppSync lists
- * the parent beside its children, so `lately` is there; a runtime that listed
- * only the leaves would still be recognised by `lately/recent/objectId`, where
- * an exact match would read a caller who asked for the whole block as one who
- * asked for none of it.
+ * `arguments` does arrive, and this repository already sends exactly this kind
+ * of value that way: `actorId` is a value the MCP layer supplies and the schema
+ * declares, for the same reason — the resolver cannot work it out for itself.
  */
-export const selectsLately = (selectionSetList: readonly string[] | null | undefined): boolean =>
-  !selectionSetList ||
-  selectionSetList.some(
-    (field) => field === LATELY_FIELD || field.startsWith(`${LATELY_FIELD}/`),
-  )
+export const LATELY_ARGUMENT = 'withLately'
+
+/**
+ * Whether the caller wants the block, from the arguments it actually sent.
+ *
+ * Absent means yes, and that is deliberate: only an explicit `false` declines.
+ * Every caller that does not know about this — the web UI, an older client, a
+ * test driving a resolver directly — is served rather than silently cut off,
+ * which is the same direction every other gate here leans.
+ */
+export const wantsLately = (args: unknown): boolean => {
+  const record = asRecord(args)
+  return record?.[LATELY_ARGUMENT] !== false
+}
 
 /**
  * One row of it: what changed, and the id that opens it.
@@ -1458,11 +1465,6 @@ export const packLately = (input: {
   if (block.recent.length === 0 && block.vocabulary === undefined) return undefined
   return block
 }
-
-const asRecord = (value: unknown): Record<string, unknown> | undefined =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
 
 const carriesBlock = (record: Record<string, unknown>): boolean =>
   record[LATELY_FIELD] !== undefined && record[LATELY_FIELD] !== null

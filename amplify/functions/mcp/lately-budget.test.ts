@@ -289,8 +289,11 @@ describe('a batch stops asking for the news before the waiting spends it', () =>
     let msLeft = startMs
     const documents: string[] = []
 
-    callAppSync.mockImplementation(async (query: string) => {
-      const asked = /\blately\s*\{/.test(String(query))
+    callAppSync.mockImplementation(async (_query: string, variables: Record<string, unknown>) => {
+      // Read off the **variable**, not the document. The document always
+      // selects the block; what decides whether the resolver goes and fetches
+      // one is the argument, because the argument is what reaches it.
+      const asked = variables.withLately !== false
       documents.push(asked ? 'with' : 'without')
       // The resolver's own deadline caps the fetch; a call that did not ask for
       // it pays only for the write.

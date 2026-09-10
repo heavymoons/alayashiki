@@ -1793,6 +1793,8 @@ const schema = a
         // token instead, so nobody writes history in somebody else's name.
         actorId: a.string(),
         agent: a.string(),
+        /** False when the caller has no time for the `lately` block. Absent means it does. */
+        withLately: a.boolean(),
       })
       .returns(a.ref('WriteResult'))
       .handler(a.handler.function(objects))
@@ -1812,6 +1814,8 @@ const schema = a
         priority: a.integer(),
         actorId: a.string(),
         agent: a.string(),
+        /** False when the caller has no time for the `lately` block. Absent means it does. */
+        withLately: a.boolean(),
       })
       .returns(a.ref('WriteResult'))
       .handler(a.handler.function(objects))
@@ -2127,6 +2131,8 @@ const schema = a
         limit: a.integer(),
         cursor: a.string(),
         actorId: a.string(),
+        /** False when the caller has no time for the `lately` block. Absent means it does. */
+        withLately: a.boolean(),
       })
       .returns(a.ref('ContextList'))
       .handler(a.handler.function(objects))
@@ -2163,6 +2169,8 @@ const schema = a
         originObjectId: a.string(),
         actorId: a.string(),
         agent: a.string(),
+        /** False when the caller has no time for the `lately` block. Absent means it does. */
+        withLately: a.boolean(),
       })
       .returns(a.ref('FindingResult'))
       .handler(a.handler.function(objects))
@@ -2386,6 +2394,8 @@ const schema = a
         project: a.string(),
         actorId: a.string(),
         agent: a.string(),
+        /** False when the caller has no time for the `lately` block. Absent means it does. */
+        withLately: a.boolean(),
       })
       .returns(a.ref('CaptureResult'))
       .handler(a.handler.function(objects))
@@ -2405,7 +2415,7 @@ const schema = a
      */
     claimTask: a
       .mutation()
-      .arguments({ objectId: a.string().required(), note: a.string(), actorId: a.string(), agent: a.string() })
+      .arguments({ objectId: a.string().required(), note: a.string(), actorId: a.string(), agent: a.string(), withLately: a.boolean() })
       .returns(a.ref('TaskWriteResult'))
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),
@@ -2429,6 +2439,8 @@ const schema = a
         evidence: a.string(),
         actorId: a.string(),
         agent: a.string(),
+        /** False when the caller has no time for the `lately` block. Absent means it does. */
+        withLately: a.boolean(),
       })
       .returns(a.ref('TaskWriteResult'))
       .handler(a.handler.function(objects))
@@ -2468,6 +2480,8 @@ const schema = a
         dueAt: a.string(),
         actorId: a.string(),
         agent: a.string(),
+        /** False when the caller has no time for the `lately` block. Absent means it does. */
+        withLately: a.boolean(),
       })
       .returns(a.ref('TaskWriteResult'))
       .handler(a.handler.function(objects))
@@ -2486,6 +2500,8 @@ const schema = a
         note: a.string(),
         actorId: a.string(),
         agent: a.string(),
+        /** False when the caller has no time for the `lately` block. Absent means it does. */
+        withLately: a.boolean(),
       })
       .returns(a.ref('TaskWriteResult'))
       .handler(a.handler.function(objects))
@@ -2570,6 +2586,8 @@ const schema = a
         anchors: a.string().array(),
         actorId: a.string(),
         agent: a.string(),
+        /** False when the caller has no time for the `lately` block. Absent means it does. */
+        withLately: a.boolean(),
       })
       .returns(a.ref('WriteResult'))
       .handler(a.handler.function(objects))

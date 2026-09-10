@@ -315,6 +315,28 @@ describe('the documents ask for the news exactly where the resolver sends it', (
       expect(MCP_DOCUMENTS[field]).toContain('readWith')
     }
   })
+
+  /**
+   * And every one of them can say there is no time for it.
+   *
+   * A document that declares no `$withLately` cannot carry the batch's
+   * decision, and AppSync refuses a variable an operation does not declare — so
+   * the failure would be a write refused outright rather than a block quietly
+   * assembled. Held over all of them, because it is the same one line in each.
+   */
+  it('declares the argument the batch says no in', () => {
+    for (const field of FIELDS_CARRYING_LATELY) {
+      expect(MCP_DOCUMENTS[field]).toContain('$withLately: Boolean')
+      expect(MCP_DOCUMENTS[field]).toContain('withLately: $withLately')
+    }
+  })
+
+  it('declares it nowhere else, since nothing else answers with the block', () => {
+    for (const [field, document] of Object.entries(MCP_DOCUMENTS)) {
+      if (carriesLately(field)) continue
+      expect(document).not.toContain('withLately')
+    }
+  })
 })
 
 /**
@@ -393,14 +415,34 @@ describe('which tools an agent sees it on', () => {
     ['block_task', { objectId: 'o-1' }],
     ['clarify_task', { objectId: 'o-1', status: 'next', criteria: 'done when green' }],
     ['find_context', { anchors: ['repo:x'] }],
-  ])('%s stops asking for it when there is no time', async (name, args) => {
+  ])('%s says so in an argument when there is no time', async (name, args) => {
     callAppSync.mockClear()
     callAppSync.mockResolvedValue({})
     await toolByName.get(name)!.handler(args, ctx, 0, false)
-    const document = String(callAppSync.mock.calls[0]?.[0])
-    expect(document).not.toContain('lately {')
-    // The rest of the document is untouched: this asks for less, not for
-    // something else.
-    expect(document).toContain('objectId')
+    const [document, variables] = callAppSync.mock.calls[0] as [string, Record<string, unknown>]
+
+    // In the variables, because that is what reaches the resolver. Taking the
+    // selection out instead removes the field from the answer and changes
+    // nothing about what the resolver does — the payload the `@function`
+    // transformer builds has no `info` for a selection to travel in.
+    expect(variables.withLately).toBe(false)
+    // The document is unchanged: this says "no time", not "ask for less".
+    expect(document).toContain('lately {')
+    expect(document).toContain('$withLately: Boolean')
+  })
+
+  it.each([
+    ['create_object', { kind: 'note', title: 't' }],
+    ['record_finding', { anchors: ['repo:x'], type: 'research', title: 't', content: 'c', holds: 'here', subject: 's' }],
+    ['find_context', { anchors: ['repo:x'] }],
+  ])('%s sends nothing at all when there is no reason to hurry', async (name, args) => {
+    // Absent rather than `true`. The resolver's rule is that only an explicit
+    // false declines, and sending nothing keeps every caller that has not been
+    // taught about this on the served side of it.
+    callAppSync.mockClear()
+    callAppSync.mockResolvedValue({})
+    await toolByName.get(name)!.handler(args, ctx, 0, true)
+    const [, variables] = callAppSync.mock.calls[0] as [string, Record<string, unknown>]
+    expect(variables).not.toHaveProperty('withLately')
   })
 })

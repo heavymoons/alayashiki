@@ -67,29 +67,30 @@ const STORAGE_RULES =
  * this holds the two together.
  */
 /**
- * The same document with the block unselected, derived rather than written out.
+ * Sends a document that carries the news, saying whether there is time for it.
  *
- * Two hand-written documents per carrying tool would be twenty places for the
- * pair to drift, and the drift would be invisible: a document that quietly
- * stopped selecting the block looks exactly like a workspace where nothing has
- * happened. Taking the one selection out of the one document cannot drift.
- */
-export const withoutLatelySelection = (document: string): string =>
-  document.split(LATELY).join('')
-
-/**
- * Sends a document that carries the news, or the same one without it.
+ * As an **argument**, not by taking the selection out. Unselecting it removes
+ * the field from the answer and changes nothing about what the resolver does —
+ * it still reads, and still waits — because the payload the `@function`
+ * transformer builds carries `typeName`, `fieldName`, `arguments`, `identity`,
+ * `source`, `request` and `prev`, and no `info`. There is nothing in it for a
+ * selection to travel in. `arguments` is what arrives, which is how `actorId`
+ * has always reached these resolvers.
+ *
+ * Absent rather than `true` when there is no reason to hurry: the resolver's
+ * rule is "only an explicit false declines", and sending nothing keeps every
+ * other caller — the web UI, an older client — on the served side of it.
  *
  * One implementation for all ten, because the choice is one rule. Each tool
- * still names its own document and builds its own variables — those really do
- * differ — but what "no time for the news" means does not.
+ * still names its own document and builds its own variables; what "no time for
+ * the news" means does not differ between them.
  */
 const carrying = <T>(
   document: string,
   variables: Record<string, unknown>,
   askForLately: boolean | undefined,
 ): Promise<T> =>
-  callAppSync<T>(askForLately === false ? withoutLatelySelection(document) : document, variables)
+  callAppSync<T>(document, askForLately === false ? { ...variables, withLately: false } : variables)
 
 const LATELY = `lately {
       readWith
@@ -140,8 +141,8 @@ const describeFile = `mutation Describe($objectId: String!, $artifactId: String!
 
 /** The three transitions differ by one optional argument each, and by nothing else. */
 const taskTransition = (field: string, extra?: 'waitingOn' | 'evidence') =>
-  `mutation Transition($objectId: String!, $note: String, ${extra ? `$${extra}: String, ` : ''}$actorId: String, $agent: String) {
-  ${field}(objectId: $objectId, note: $note, ${extra ? `${extra}: $${extra}, ` : ''}actorId: $actorId, agent: $agent) {
+  `mutation Transition($objectId: String!, $note: String, ${extra ? `$${extra}: String, ` : ''}$actorId: String, $agent: String, $withLately: Boolean) {
+  ${field}(objectId: $objectId, note: $note, ${extra ? `${extra}: $${extra}, ` : ''}actorId: $actorId, agent: $agent, withLately: $withLately) {
     objectId revisionId updatedAt status
     ${LATELY}
   }
@@ -153,9 +154,9 @@ const blockTask = taskTransition('blockTask', 'waitingOn')
 
 /** The fourth is not a transition: it decides what the task is, so it carries its own state. */
 const clarifyTask = `mutation Clarify($objectId: String!, $status: String!, $criteria: String!,
-  $forAgent: Boolean, $dueAt: String, $actorId: String, $agent: String) {
+  $forAgent: Boolean, $dueAt: String, $actorId: String, $agent: String, $withLately: Boolean) {
   clarifyTask(objectId: $objectId, status: $status, criteria: $criteria, forAgent: $forAgent,
-    dueAt: $dueAt, actorId: $actorId, agent: $agent) {
+    dueAt: $dueAt, actorId: $actorId, agent: $agent, withLately: $withLately) {
     objectId revisionId updatedAt status
     ${LATELY}
   }
@@ -185,8 +186,9 @@ const listTasksByStatus = `query StatusTasks($status: String!, $limit: Int, $cur
 }`
 
 const captureMutation = `mutation Capture($items: [String]!, $anchors: [String], $project: String,
-  $actorId: String, $agent: String) {
-  capture(items: $items, anchors: $anchors, project: $project, actorId: $actorId, agent: $agent) {
+  $actorId: String, $agent: String, $withLately: Boolean) {
+  capture(items: $items, anchors: $anchors, project: $project, actorId: $actorId, agent: $agent,
+    withLately: $withLately) {
     items { objectId title }
     ${LATELY}
   }
@@ -226,9 +228,9 @@ const deleteNode = `mutation DeleteNode($objectId: String!, $expectedRevisionId:
 }`
 
 const findContext = `query Context($anchors: [String]!, $types: [String], $kinds: [String],
-  $limit: Int, $cursor: String, $actorId: String) {
+  $limit: Int, $cursor: String, $actorId: String, $withLately: Boolean) {
   findContext(anchors: $anchors, types: $types, kinds: $kinds, limit: $limit,
-    cursor: $cursor, actorId: $actorId) {
+    cursor: $cursor, actorId: $actorId, withLately: $withLately) {
     items {
       objectId kind title snippet tags updatedAt status dueAt holders availability
       mimeType sizeBytes retention bytesExpireAt lastEditedByActorId
@@ -240,10 +242,10 @@ const findContext = `query Context($anchors: [String]!, $types: [String], $kinds
 
 const recordFinding = `mutation Finding($anchors: [String]!, $type: String!, $title: String!,
   $content: String!, $holds: String!, $subject: String!, $originRef: String,
-  $originObjectId: String, $actorId: String, $agent: String) {
+  $originObjectId: String, $actorId: String, $agent: String, $withLately: Boolean) {
   recordFinding(anchors: $anchors, type: $type, title: $title, content: $content,
     holds: $holds, subject: $subject, originRef: $originRef, originObjectId: $originObjectId,
-    actorId: $actorId, agent: $agent) {
+    actorId: $actorId, agent: $agent, withLately: $withLately) {
     objectId revisionId updatedAt supersededObjectIds supersededTitles mayReplace
     placement { advice canonicalIn copyTo determined }
     openTasks { objectId title status }
@@ -317,9 +319,9 @@ const listChanges = `query Changes($since: String, $limit: Int, $actorId: String
 }`
 
 const recordProgress = `mutation Progress($project: String!, $summary: String!, $detail: String,
-  $anchors: [String], $actorId: String, $agent: String) {
+  $anchors: [String], $actorId: String, $agent: String, $withLately: Boolean) {
   recordProgress(project: $project, summary: $summary, detail: $detail, anchors: $anchors,
-    actorId: $actorId, agent: $agent) {
+    actorId: $actorId, agent: $agent, withLately: $withLately) {
     objectId revisionId updatedAt
     openTasks { objectId title status }
     moreOpenTasks
@@ -342,18 +344,18 @@ const getObject = `query Get($objectId: String!, $actorId: String) {
 }`
 
 const createObject = `mutation Create($kind: String!, $title: String!, $content: String, $tags: [String],
-  $status: String, $dueAt: String, $actorId: String, $agent: String) {
+  $status: String, $dueAt: String, $actorId: String, $agent: String, $withLately: Boolean) {
   createObject(kind: $kind, title: $title, content: $content, tags: $tags, status: $status,
-    dueAt: $dueAt, actorId: $actorId, agent: $agent) {
+    dueAt: $dueAt, actorId: $actorId, agent: $agent, withLately: $withLately) {
     objectId revisionId updatedAt
     ${LATELY}
   }
 }`
 
 const updateObject = `mutation Update($objectId: String!, $expectedRevisionId: String!, $title: String,
-  $content: String, $tags: [String], $actorId: String, $agent: String) {
+  $content: String, $tags: [String], $actorId: String, $agent: String, $withLately: Boolean) {
   updateObject(objectId: $objectId, expectedRevisionId: $expectedRevisionId, title: $title,
-    content: $content, tags: $tags, actorId: $actorId, agent: $agent) {
+    content: $content, tags: $tags, actorId: $actorId, agent: $agent, withLately: $withLately) {
     objectId revisionId updatedAt
     ${LATELY}
   }

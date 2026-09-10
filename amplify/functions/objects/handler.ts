@@ -112,7 +112,7 @@ import {
   latelyDeadline,
   latelyReachesCaller,
   packLately,
-  selectsLately,
+  wantsLately,
   findingIndexFits,
   findingKeyId,
   findingKeysOf,
@@ -181,16 +181,6 @@ type ResolverEvent<Args> = {
   // MCP handler's role is granted IAM access to these operations, so the second
   // case is that function and nothing else.
   identity?: { sub?: string; userArn?: string } | null
-  /**
-   * What the caller selected, as AppSync's Direct Lambda Resolvers report it.
-   *
-   * Optional in the type because it is optional in fact: nothing here can prove
-   * what the deployed runtime sends, and every rule that reads it is written so
-   * that its absence changes nothing. Read by `selectsLately` and by nothing
-   * else — a resolver deciding what to *return* from this would be answering a
-   * question GraphQL has already answered.
-   */
-  info?: { selectionSetList?: string[] | null } | null
 }
 
 type Member = { memberId: string; role: string; status: string }
@@ -6245,14 +6235,15 @@ export const handler = async (
   // want it — so the block is a field their page never renders and the reads
   // behind it are spent on nothing.
   if (!latelyReachesCaller(event.identity)) return answer
-  // And not for a caller that says what it wants and does not want this. That
-  // is nobody today: the generated data client walks every nested custom type,
-  // and a custom operation takes no selection set from its caller — so the web
-  // UI's documents ask for the whole of this whatever its screen does with it,
-  // which is why the rule above is the one that saves the human path. This one
-  // is here to take at their word a caller that can narrow, and it costs
-  // nothing while none can.
-  if (!selectsLately(event.info?.selectionSetList)) return answer
+  // And not for a caller that has said it has no time for this. The MCP layer
+  // keeps the clock for a whole invocation and sends `withLately: false` when
+  // what is left will not pay for the rest of a batch — and this is where that
+  // decision stops the reads rather than merely hiding their result.
+  //
+  // An argument, because an argument is what arrives. The mapping template the
+  // `@function` transformer generates carries `typeName`, `fieldName`,
+  // `arguments`, `identity`, `source`, `request` and `prev`, and nothing else.
+  if (!wantsLately(event.arguments)) return answer
   // The smaller of the constant and what this invocation actually has left.
   // None left is not a short deadline, it is no fetch: the write has committed
   // and the reply is what the remaining time is for.

@@ -80,20 +80,27 @@ const call = (
   args: Record<string, unknown>,
   how: {
     as?: 'agent' | 'person'
-    info?: { selectionSetList?: string[] | null }
     /** What the invocation has left, where a test is about the clock. */
     msLeft?: number
   } = {},
 ) =>
   handler(
     {
+      // The shape the generated mapping template actually delivers:
+      // `typeName`, `fieldName`, `arguments`, `identity`, `source`, `request`,
+      // `prev`, and nothing else. Not a guess — it is what
+      // `graphql-function-transformer` builds, and it is why an earlier version
+      // of this suite could inject `info.selectionSetList` and watch a gate
+      // work that could never fire in production.
       typeName,
       fieldName,
       // An agent names the actor it verified; a person may not, and the
       // resolver discards the claim if they try.
       arguments: how.as === 'person' ? args : { ...args, actorId: member },
       identity: how.as === 'person' ? PERSON : AGENT,
-      info: how.info,
+      source: null,
+      request: { headers: {} },
+      prev: null,
     },
     how.msLeft === undefined ? undefined : { getRemainingTimeInMillis: () => how.msLeft! },
   ) as unknown as Promise<Answer>
@@ -401,18 +408,20 @@ describe.skipIf(!available)('a person at a screen, who has better places to look
     expect(answer).toMatchObject({ objectId: expect.any(String), revisionId: expect.any(String) })
   })
 
-  it('withholds it from a person however much their document asked for', async () => {
-    // Which is every document a browser sends: the generated client selects the
-    // whole of a nested custom type and the page cannot narrow it. A rule that
-    // read the selection alone would never fire here.
+  it('withholds it from a person even when the arguments ask for it', async () => {
+    // A browser sends no `withLately` at all, so absent has to keep meaning
+    // yes for everyone else while still meaning nothing for a person. An
+    // explicit yes from a person is still refused: who is calling decides.
     const answer = await call(
       'Mutation',
       'createObject',
-      { kind: 'note', title: 'a browser asking for everything', content: 'body' },
       {
-        as: 'person',
-        info: { selectionSetList: ['objectId', 'revisionId', 'lately', 'lately/recent'] },
+        kind: 'note',
+        title: 'a browser asking for everything',
+        content: 'body',
+        withLately: true,
       },
+      { as: 'person' },
     )
     expect(answer.lately).toBeUndefined()
   })
@@ -456,22 +465,22 @@ describe.skipIf(!available)('a person at a screen, who has better places to look
 })
 
 /**
- * What a caller that never asked for it pays.
+ * What a caller that says it has no time for it pays.
  *
- * The block is a read of the recent index plus the whole vocabulary path — a
- * `TagStat` query and `withheldAround`'s two open-job reads. The web UI selects
- * none of it and renders none of it, so on the human path that was four reads
- * on every write for a field that never reaches a screen. AppSync's Direct
- * Lambda Resolvers say what was selected, so the resolver can decline to do the
- * work.
+ * Nothing, and that is the whole of it. The MCP layer keeps the clock for a
+ * whole invocation, and when what is left will not pay for the rest of a batch
+ * it sends `withLately: false`. This is where that decision has to stop the
+ * *reads*, because the failure it exists to prevent is twenty requests each
+ * waiting for a fetch — a decision that only hid the answer would leave every
+ * one of those waits in place.
  *
- * Three cases, and the third is why the first two are safe. Nothing here can
- * prove what the deployed runtime puts in `info`: if it turns out to send none,
- * every call looks like the third case and everything assembles exactly as it
- * did before the gate existed. The saving is given up and the feature does not
- * quietly die.
+ * Which is exactly what the first attempt did. It read `info.selectionSetList`,
+ * a field the generated mapping template does not build, so it answered
+ * "assemble" on every call — and the test injected `info` directly and agreed
+ * that it worked. These arguments arrive; that is the whole reason this is an
+ * argument.
  */
-describe.skipIf(!available)('a selection the caller did not make', () => {
+describe.skipIf(!available)('a caller with no time for it', () => {
   const indexReads = () => {
     const seen: DdbEvent[] = []
     proxy.onRequest = (event) => {
@@ -480,41 +489,54 @@ describe.skipIf(!available)('a selection the caller did not make', () => {
     return seen
   }
 
-  it('assembles it when the selection names it', async () => {
-    const answer = await call(
-      'Mutation',
-      'createObject',
-      { kind: 'note', title: 'a caller that asked', content: 'body' },
-      { info: { selectionSetList: ['objectId', 'revisionId', 'updatedAt', 'lately', 'lately/recent'] } },
-    )
+  it('assembles it when the arguments say nothing about it', async () => {
+    expect((await write('a caller that did not say')).lately).toBeDefined()
+  })
+
+  it('assembles it on an explicit yes', async () => {
+    const answer = await call('Mutation', 'createObject', {
+      kind: 'note',
+      title: 'a caller that asked',
+      content: 'body',
+      withLately: true,
+    })
     expect(answer.lately).toBeDefined()
   })
 
-  it('does not assemble it, or read for it, when the selection leaves it out', async () => {
+  it('does not assemble it, or read for it, on an explicit no', async () => {
     const reads = indexReads()
-    const answer = await call(
-      'Mutation',
-      'createObject',
-      { kind: 'note', title: 'a caller that did not ask', content: 'body' },
-      { info: { selectionSetList: ['objectId', 'revisionId', 'updatedAt'] } },
-    )
+    const answer = await call('Mutation', 'createObject', {
+      kind: 'note',
+      title: 'a caller with no time',
+      content: 'body',
+      withLately: false,
+    })
     proxy.onRequest = undefined
 
     expect(answer.lately).toBeUndefined()
-    // The saving, not just the absent field. A gate that skipped the assembly
-    // after doing the reads would pass an assertion about the answer and cost
-    // exactly what it was added to save.
+    // The saving, not the absent field. A gate that skipped the assembly after
+    // the queries would satisfy the line above and leave every wait in place.
     expect(reads).toHaveLength(0)
     expect(answer).toMatchObject({ objectId: expect.any(String), revisionId: expect.any(String) })
   })
 
-  it('assembles it when there is no selection to read, which is the safe direction', async () => {
+  it('keeps the flag out of what the write records', async () => {
+    // It is a hint about this invocation, not a property of the note. Letting
+    // it reach the tags or the body would make a remark about timing permanent.
     const answer = await call('Mutation', 'createObject', {
       kind: 'note',
-      title: 'a runtime that says nothing about selections',
+      title: 'a note written by a caller in a hurry',
       content: 'body',
+      tags: ['topic:hurry'],
+      withLately: false,
     })
-    expect(answer.lately).toBeDefined()
+    const read = (await call('Query', 'readObject', { objectId: answer.objectId! })) as unknown as {
+      content: string
+      tags: string[]
+    }
+    expect(read.tags).toEqual(expect.arrayContaining(['topic:hurry']))
+    expect(read.tags.some((tag) => tag.includes('withLately'))).toBe(false)
+    expect(read.content).toBe('body')
   })
 })
 

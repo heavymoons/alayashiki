@@ -13,7 +13,7 @@ import {
   latelyAffordable,
   latelyDeadline,
   latelyReachesCaller,
-  selectsLately,
+  wantsLately,
   MAX_PROJECT_SCOPE,
   belongsInLately,
   carriesLately,
@@ -1980,33 +1980,42 @@ describe('how long one fetch may take', () => {
 })
 
 /**
- * Whether the caller asked for the block, and what to do when that is unknowable.
+ * Whether the caller has time for the block, said in the only place that
+ * reaches this code.
  *
- * Assembling it is a read of the recent index plus the whole vocabulary path —
- * a `TagStat` query and `withheldAround`'s two open-job reads. A caller that
- * selects none of it should pay none of it.
+ * The first attempt asked `info.selectionSetList`, and there is no `info`: the
+ * mapping template this repository's `@function` handlers are given builds a
+ * payload of `typeName`, `fieldName`, `arguments`, `identity`, `source`,
+ * `request` and `prev`. The gate therefore read `undefined` on every call,
+ * answered "assemble", and the MCP layer's decision reached nothing — while the
+ * test that injected `info` directly agreed that it worked. A fixture standing
+ * in for the boundary, again.
  *
- * The default is the part worth pinning. Nothing that runs here can prove what
- * the deployed AppSync puts in `info`, so a gate that guessed wrong in the
- * silent direction would turn the feature off and look exactly like a workspace
- * where nobody had written anything. Absent means assemble.
+ * `arguments` arrives, and `actorId` already travels that way for the same
+ * reason. Absent still means yes, so every caller that has not been taught to
+ * say is served rather than silently cut off.
  */
-describe('whether a caller asked for the block', () => {
+describe('whether the caller has time for the block', () => {
   it.each([
-    ['a runtime that reports no selection at all', undefined, true],
-    ['a runtime that reports a null one', null, true],
-    ['a selection naming it', ['objectId', 'revisionId', 'lately'], true],
-    // AppSync lists the parent beside its children. A runtime that listed only
-    // the leaves would still be recognised, where an exact match would read a
-    // caller who asked for the whole block as one who asked for none of it.
-    ['a selection naming only its leaves', ['objectId', 'lately/recent/objectId'], true],
-    ['a selection that leaves it out', ['objectId', 'revisionId', 'updatedAt'], false],
-    ['a selection of nothing', [], false],
-    // Not a prefix of a path: `latelyish` is a different field, and matching it
-    // would assemble for callers who never asked.
-    ['a field whose name merely starts the same way', ['objectId', 'latelyish'], false],
-  ])('%s', (_name, selection, expected) => {
-    expect(selectsLately(selection)).toBe(expected)
+    ['arguments that say nothing about it', { objectId: 'o-1' }, true],
+    ['no arguments at all', undefined, true],
+    ['an explicit yes', { objectId: 'o-1', withLately: true }, true],
+    ['an explicit no', { objectId: 'o-1', withLately: false }, false],
+    // Only `false` declines. A null or a missing value is a caller that has not
+    // been taught to say, and those are served.
+    ['a null', { objectId: 'o-1', withLately: null }, true],
+    ['an undefined', { objectId: 'o-1', withLately: undefined }, true],
+    // Not a boolean, so not a refusal: this is a hint, and a malformed hint
+    // must not be read as one. Falsy is not `false` — reading it that way would
+    // let a zero or an empty string, from a client that got the type wrong,
+    // quietly switch the block off for that caller.
+    ['the string "false"', { objectId: 'o-1', withLately: 'false' }, true],
+    ['a zero', { objectId: 'o-1', withLately: 0 }, true],
+    ['an empty string', { objectId: 'o-1', withLately: '' }, true],
+    ['a list', [1, 2, 3], true],
+    ['nothing at all', null, true],
+  ])('%s', (_name, args, expected) => {
+    expect(wantsLately(args)).toBe(expected)
   })
 })
 
