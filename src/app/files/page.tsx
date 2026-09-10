@@ -542,6 +542,18 @@ export default function Files() {
    * different answers: two are about this deployment and are fixed by somebody
    * else, one is fixed by pressing the button again, and one will never
    * succeed for this person.
+   *
+   * **A response belongs to the selection it was asked from**, which is the
+   * same rule the preview and the history already follow and is the third
+   * place on this page that needs it. Rows stay clickable while this is in
+   * flight, so pressing *Destroy it* on one file and opening another means the
+   * answer to the first arrives while the second is on screen. The request
+   * carries its own `objectId` throughout and destroys nothing else — what
+   * goes wrong is what the reader is told, which on a screen about destroying
+   * things is the whole of it. So the two things that speak to the reader are
+   * held to `chose`, and the directory refetch keeps its own guard, which
+   * answers a different question: not "is this still the file on screen" but
+   * "is this still the directory they are standing in".
    */
   const purge = async (entry: Entry) => {
     setError(null)
@@ -549,15 +561,22 @@ export default function Files() {
     setBusy(true)
     const startedAt = here
     const startedWalk = walkedTo.current
+    const startedFor = chose.current
     try {
       const { errors } = await client.mutations.purgeObject({ objectId: entry.objectId })
       if (errors?.length) {
-        setRefusal(purgeRefusal(errors[0]?.message ?? 'the purge was refused'))
+        // Said to whoever asked, or to nobody. Rendered against another file it
+        // would read as that file's refusal.
+        if (applies(startedFor, chose.current)) {
+          setRefusal(purgeRefusal(errors[0]?.message ?? 'the purge was refused'))
+        }
         return
       }
       // Shut rather than reopened. What is on screen was this file's history
-      // with its bytes offered for download, and none of that is true now.
-      closeDetail()
+      // with its bytes offered for download, and none of that is true now —
+      // unless what is on screen is no longer this file, in which case shutting
+      // it would close a pane nothing has happened to.
+      if (applies(startedFor, chose.current)) closeDetail()
       await load(startedAt, startedWalk)
     } finally {
       setBusy(false)
