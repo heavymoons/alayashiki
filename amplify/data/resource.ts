@@ -923,9 +923,16 @@ const schema = a
      * destroyed. Nothing purges the purges.
      *
      * The shape follows `MembershipEvent`, which answers the same kind of
-     * question about who was let in. Nothing writes rows here yet — a deletion
-     * is a tombstone, and the revision that carries it already records who and
-     * when — so the first writer will be the purge request.
+     * question about who was let in, and it is read the same way: `listAuditEvents`
+     * is the mirror of `listMembershipEvents`, and `/admin/audit` shows both.
+     * The purge request is the only writer — a deletion is a tombstone, and the
+     * revision that carries it already records who and when.
+     *
+     * **Nothing in this system deletes a row here.** The purge worker walks an
+     * object's revisions, its tags, its blobs and its artifacts; it never
+     * reaches this table, and the function that reads it holds `grantReadData`
+     * rather than a write grant, so "nothing purges the purges" is an IAM fact
+     * and not only the absence of a caller.
      */
     AuditEvent: a
       .model({
@@ -1151,6 +1158,27 @@ const schema = a
 
     MembershipEventList: a.customType({
       items: a.ref('MembershipEventEntry').array().required(),
+    }),
+
+    /**
+     * One destruction, in the terms the record was written in.
+     *
+     * `objectId` rather than a title, because the title is one of the things a
+     * purge destroys: by the time anybody reads this row the object is called
+     * `[purged]`, and a row naming what it used to be called would be a copy of
+     * the thing the purge was for.
+     */
+    AuditEventEntry: a.customType({
+      occurredAt: a.string().required(),
+      actorId: a.string().required(),
+      action: a.string().required(),
+      objectId: a.string(),
+      /** The `CleanupJob` that carried the destruction out. */
+      jobId: a.string(),
+    }),
+
+    AuditEventList: a.customType({
+      items: a.ref('AuditEventEntry').array().required(),
     }),
 
     /** One entry in an object's history. */
@@ -1801,6 +1829,27 @@ const schema = a
       .query()
       .arguments({ limit: a.integer() })
       .returns(a.ref('MembershipEventList'))
+      .handler(a.handler.function(members))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * What has been destroyed here, and by whom.
+     *
+     * Beside `listMembershipEvents` rather than with the object resolvers,
+     * because it answers the same kind of question and an administration screen
+     * asks both. It is a read and only a read: the members function holds
+     * `grantReadData` on that table, so this route cannot write a row and no
+     * route anywhere deletes one.
+     *
+     * Admin-only, resolved from `identity.sub` with no `actorId` argument to
+     * fall back to — the shape `purgeObject` itself has. The request is refused
+     * to agents, so the record of one is not readable through a call the
+     * request would have refused.
+     */
+    listAuditEvents: a
+      .query()
+      .arguments({ limit: a.integer() })
+      .returns(a.ref('AuditEventList'))
       .handler(a.handler.function(members))
       .authorization((allow) => [allow.authenticated()]),
 

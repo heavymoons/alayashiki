@@ -323,6 +323,20 @@ for (const [variable, model] of Object.entries(memberTables)) {
 }
 grantIndexQuery(backend.members.resources.lambda, 'ApiKey')
 
+/*
+ * Read-only, and deliberately not in the loop above.
+ *
+ * `/admin/audit` shows what has been destroyed beside who was let in, so this
+ * function reads the table the purge request writes. It must never write it:
+ * the canon says the record of a purge cannot itself be purged, and a read
+ * grant is how that stops being a property of nobody having written the call
+ * and starts being a property of the role. The purge worker does not reach this
+ * table either — it walks revisions, tags, blobs and artifacts, and this is
+ * none of them.
+ */
+backend.members.addEnvironment('AUDIT_EVENT_TABLE', tables['AuditEvent']!.tableName)
+tables['AuditEvent']!.grantReadData(backend.members.resources.lambda)
+
 backend.members.addEnvironment('USER_POOL_ID', backend.auth.resources.userPool.userPoolId)
 backend.members.resources.lambda.addToRolePolicy(
   new PolicyStatement({

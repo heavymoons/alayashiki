@@ -8,6 +8,12 @@ import { client } from '@/lib/client'
 import { formatMoment } from '@/lib/dates'
 import { useLocale, useT } from '@/lib/locale'
 import {
+  type PurgeRefusal,
+  aboutWhatIsShowing,
+  purgeOffered,
+  purgeRefusal,
+} from '@/lib/purge'
+import {
   applies,
   checksumOf,
   currentVersion,
@@ -77,6 +83,19 @@ export default function Files() {
   const [preview, setPreview] = useState<{ url: string; label: string } | null>(null)
   const [more, setMore] = useState<string | null>(null)
   const [fetchingMore, setFetchingMore] = useState(false)
+  /*
+   * Who placed the opened file, which is one of the two axes that decide
+   * whether destroying it is offered at all.
+   *
+   * Asked for the one file on screen rather than carried in the listing.
+   * `DirectoryEntry` has no creator, and widening it would put the answer in
+   * every row that never asks the question.
+   */
+  const [owner, setOwner] = useState<string | null>(null)
+  /** Whether the warning is up. Nothing calls `purgeObject` from the other state. */
+  const [confirming, setConfirming] = useState(false)
+  /** A refusal shown as the one it is, rather than folded into `error`. */
+  const [refusal, setRefusal] = useState<PurgeRefusal | null>(null)
   const chooser = useRef<HTMLInputElement>(null)
   // Which file the next chosen bytes replace. Null means a new one goes here.
   const replacing = useRef<Entry | null>(null)
@@ -143,6 +162,11 @@ export default function Files() {
     setHistory([])
     setPreview(null)
     setMore(null)
+    // The warning belongs to the file it was raised about. Left standing, the
+    // next file opened would inherit a confirmation somebody gave for another.
+    setOwner(null)
+    setConfirming(false)
+    setRefusal(null)
   }
 
   const open = async (entry: Entry) => {
@@ -359,7 +383,7 @@ export default function Files() {
       // returned rather than the one this started from: what the file *is* now
       // is the revision just written, and reopening on the old one would
       // preview the bytes it replaced as though they were still the file.
-      if (target && committed.data && showing.current === target.objectId) {
+      if (target && committed.data && aboutWhatIsShowing(target.objectId, showing.current)) {
         await openFile({ ...target, currentRevisionId: revisionId }, revision)
       }
     } catch (failure) {
@@ -387,6 +411,22 @@ export default function Files() {
     setPreview(null)
     setHistory([])
     setMore(null)
+    setOwner(null)
+    setConfirming(false)
+    setRefusal(null)
+
+    /*
+     * Who placed it, started here and read below.
+     *
+     * A failure answers `null` rather than throwing, and `null` leaves the
+     * destroy action offered to admins only. That is the safe direction: the
+     * server decides either way, and the cost of the screen being wrong is a
+     * button that is not shown rather than one that is shown and refused.
+     */
+    const placedBy = client.queries
+      .readObject({ objectId: entry.objectId })
+      .then((answer) => answer.data?.createdByActorId ?? null)
+      .catch(() => null)
 
     const { data, errors } = await client.queries.listRevisions({
       objectId: entry.objectId,
@@ -410,6 +450,13 @@ export default function Files() {
     const revisions = latest ? withLatest(fetched, latest, (item) => item.revisionId) : fetched
     setHistory(revisions)
     setMore(data?.cursor ?? null)
+
+    const placed = await placedBy
+    // The same token again: this answer belongs to the file that was opened,
+    // and a creator applied to whatever is on screen now would decide the one
+    // destructive action here from the wrong file's row.
+    if (!applies(token, chose.current)) return
+    setOwner(placed)
 
     // The version this file *is*, not the newest one that happens to still be
     // readable. An expired current version leaves no preview, and the history
@@ -480,6 +527,79 @@ export default function Files() {
     // A short-lived link the browser follows itself: no endpoint of ours serves
     // bytes, and no cookie authorises one.
     window.open(data.url, '_blank', 'noreferrer')
+  }
+
+  /**
+   * Destroy what this file's revisions said, once somebody has said so twice.
+   *
+   * The one call in this system that takes something out of history rather
+   * than adding to it, and the only route to it a person has: it is refused to
+   * agents and appears in no MCP tool list, so without this button whoever
+   * pasted a secret a minute ago has nowhere to undo it.
+   *
+   * No `expectedRevisionId`, because there is none to send. A compare-and-swap
+   * would say "destroy this version and not the one after it", and partial
+   * redaction is refused — the unit is the object with all of its revisions.
+   * The request holds itself to the version it read the tags from, and says so
+   * when it loses, which is the `conflict` refusal below.
+   *
+   * A refusal goes to `refusal` rather than to `error`, because the four are
+   * different answers: two are about this deployment and are fixed by somebody
+   * else, one is fixed by pressing the button again, and one will never
+   * succeed for this person.
+   *
+   * **Both of its answers ask one question: is what is on screen what this
+   * answer is about?** Rows stay clickable while a purge is in flight, so
+   * pressing *Destroy it* and then clicking any row — another file, or the same
+   * one again — means the answer arrives after the selection has moved. Asked
+   * as identity it is one rule for both: a refusal is what the reader is owed
+   * about the file in front of them, and closing the pane is refusing to leave
+   * a *Destroy the content* button on something that has just left the listing.
+   * A purge is about the object, not about the moment somebody clicked it.
+   *
+   * **It is `aboutWhatIsShowing` rather than `applies` for that reason**, and
+   * this is the one place on this page where the difference bites. Everything
+   * else here holds a late answer to the selection episode it was asked from,
+   * which is right for a preview or a history: rendered under another file's
+   * heading they combine two files into one thing that is true of neither.
+   * Re-clicking a row starts a new episode without changing the subject, so an
+   * episode comparison would treat somebody looking straight at the file as
+   * having walked away from it — telling them nothing about the purge they just
+   * asked for, and leaving the pane open on a file that is gone.
+   *
+   * **The directory refetch keeps its own guard**, `startedWalk`, because it
+   * asks a genuinely different question: not "is this the file on screen" but
+   * "is this still the directory they are standing in".
+   *
+   * The request carries its own `objectId` throughout and destroys nothing
+   * else. What goes wrong when a guard is wrong is what the reader is told,
+   * which on a screen about destroying things is the whole of it.
+   */
+  const purge = async (entry: Entry) => {
+    setError(null)
+    setRefusal(null)
+    setBusy(true)
+    const startedAt = here
+    const startedWalk = walkedTo.current
+    try {
+      const { errors } = await client.mutations.purgeObject({ objectId: entry.objectId })
+      // Asked once, because it is one question and both answers ask it.
+      const onScreen = aboutWhatIsShowing(entry.objectId, showing.current)
+      if (errors?.length) {
+        // Told to whoever is looking at this file, or to nobody. Rendered
+        // against another file it would read as that file's refusal.
+        if (onScreen) setRefusal(purgeRefusal(errors[0]?.message ?? 'the purge was refused'))
+        return
+      }
+      // Shut rather than reopened. What is on screen was this file's history
+      // with its bytes offered for download, and none of that is true now —
+      // unless what is on screen is a different file, in which case shutting it
+      // would close a pane nothing has happened to.
+      if (onScreen) closeDetail()
+      await load(startedAt, startedWalk)
+    } finally {
+      setBusy(false)
+    }
   }
 
   const choose = (target: Entry | null) => {
@@ -669,6 +789,100 @@ export default function Files() {
             Uploading again adds a revision rather than replacing one. An expired version is still
             history — who made it and when are still here; only its bytes have gone.
           </p>
+
+          {/* Whoever placed it, or an admin. The server decides — it reads
+              `Object.createdByActorId` and the role — and this is here so that
+              a button certain to be refused is not put in front of anybody. */}
+          {purgeOffered({ kind: opened.kind, createdByActorId: owner, viewer }) ? (
+            <section className="detail">
+              <h2>Destroy the content</h2>
+              {confirming ? (
+                <>
+                  <p>
+                    <strong>What goes</strong>, for every version of this file at once: the
+                    uploaded bytes, and every stored version and delete marker of them; any text
+                    spilled to storage; whatever was written down about what this file is; its
+                    title; and its tags. A tag is free text — it can be a filename, a person’s
+                    name, or the secret itself — so leaving the tags would leave the thing being
+                    destroyed indexed under them. What <em>other</em> files are tagged with is
+                    untouched. And the file itself goes from this directory: a purge does
+                    everything deleting it would do before it destroys anything, so the row leaves
+                    the listing and the tree, and what is left of it is a tombstone called
+                    “[purged]”.
+                  </p>
+                  <p>
+                    <strong>What stays</strong>: which revision was written when and by whom, the
+                    chain that links them, the change-feed keys that tell readers the file went
+                    away, and the record that this purge happened — who asked for it, and when.
+                    Authorship survives the tags going, because it was never a tag that recorded
+                    it. The record of a purge cannot itself be purged.
+                  </p>
+                  <p>
+                    <strong>This cannot be undone.</strong> Pressing it makes the content
+                    unreachable now and writes down a job; a worker destroys the stored bytes
+                    afterwards. A download link handed out just before this keeps working until it
+                    expires — five minutes at most — and stops for good when that worker deletes
+                    the version it names. The worker runs hourly, so in practice the link expires
+                    long before it gets there.
+                  </p>
+                  <p>
+                    <strong>It is not an undo: it cannot recall what has already been read.</strong>{' '}
+                    By the time anybody notices a pasted key, agents have retrieved it, model
+                    providers have received it, and it is sitting in session transcripts this
+                    deployment has never touched. A credential that reached alayashiki is one to{' '}
+                    <strong>rotate</strong>, not one to delete. This is what you do afterwards —
+                    second.
+                  </p>
+                  <p className="hint">
+                    One thing can outlive it, if this file was deleted before now. A deletion
+                    writes down what it owes the vocabulary and a worker pays it; if that job had
+                    already closed, this purge has nothing to take over, and the file’s tag
+                    strings stay in the tallies — they are the keys of those rows, not values in
+                    them — until a later sweep drops the rows whose count has reached zero.
+                  </p>
+                  <div className="row">
+                    <button type="button" disabled={busy} onClick={() => void purge(opened)}>
+                      Destroy it
+                    </button>
+                    <button
+                      type="button"
+                      className="link"
+                      onClick={() => {
+                        setConfirming(false)
+                        setRefusal(null)
+                      }}
+                    >
+                      {t('common.cancel')}
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p className="hint">
+                    Destroying what this file’s revisions said, leaving the revisions standing. It
+                    is the one thing here that takes something out of history rather than adding to
+                    it, and no agent can ask for it.
+                  </p>
+                  <div className="row">
+                    <button type="button" disabled={busy} onClick={() => setConfirming(true)}>
+                      Destroy the content…
+                    </button>
+                  </div>
+                </>
+              )}
+
+              {/* Four refusals, four answers. The server's own words, and then
+                  what this screen knows about what to do with them. */}
+              {refusal ? (
+                <>
+                  <p className="error" data-refusal={refusal.kind}>
+                    {refusal.message}
+                  </p>
+                  {refusal.guidance ? <p className="hint">{refusal.guidance}</p> : null}
+                </>
+              ) : null}
+            </section>
+          ) : null}
         </section>
       ) : null}
 
