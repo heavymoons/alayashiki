@@ -49,6 +49,20 @@ const STORAGE_RULES =
   'with the revisions intact. Never store credentials, tokens or keys — use a secret manager. ' +
   'This holds for a workspace with a single member too: whatever an agent reads is sent to its model provider.'
 
+/**
+ * What has happened here lately, asked for on every answer that carries it.
+ *
+ * A resolver that returns more does not reach an agent: these documents name
+ * their fields, so a block assembled and never selected is four reads spent on
+ * nothing. `FIELDS_CARRYING_LATELY` says which of them, and the test beside
+ * this holds the two together.
+ */
+const LATELY = `lately {
+      readWith
+      recent { objectId kind title snippet tags updatedAt }
+      vocabulary { namespace tags { tag count } }
+    }`
+
 const initiateUpload = `mutation Init($objectId: String!, $size: Int!, $checksumSha256: String!,
   $declaredMimeType: String, $retention: String, $actorId: String) {
   initiateUpload(objectId: $objectId, size: $size, checksumSha256: $checksumSha256,
@@ -94,6 +108,7 @@ const taskTransition = (field: string, extra?: 'waitingOn' | 'evidence') =>
   `mutation Transition($objectId: String!, $note: String, ${extra ? `$${extra}: String, ` : ''}$actorId: String, $agent: String) {
   ${field}(objectId: $objectId, note: $note, ${extra ? `${extra}: $${extra}, ` : ''}actorId: $actorId, agent: $agent) {
     objectId revisionId updatedAt status
+    ${LATELY}
   }
 }`
 
@@ -107,6 +122,7 @@ const clarifyTask = `mutation Clarify($objectId: String!, $status: String!, $cri
   clarifyTask(objectId: $objectId, status: $status, criteria: $criteria, forAgent: $forAgent,
     dueAt: $dueAt, actorId: $actorId, agent: $agent) {
     objectId revisionId updatedAt status
+    ${LATELY}
   }
 }`
 
@@ -137,6 +153,7 @@ const captureMutation = `mutation Capture($items: [String]!, $anchors: [String],
   $actorId: String, $agent: String) {
   capture(items: $items, anchors: $anchors, project: $project, actorId: $actorId, agent: $agent) {
     items { objectId title }
+    ${LATELY}
   }
 }`
 
@@ -182,6 +199,7 @@ const findContext = `query Context($anchors: [String]!, $types: [String], $kinds
       mimeType sizeBytes retention bytesExpireAt lastEditedByActorId
     }
     cursor
+    ${LATELY}
   }
 }`
 
@@ -195,6 +213,7 @@ const recordFinding = `mutation Finding($anchors: [String]!, $type: String!, $ti
     placement { advice canonicalIn copyTo determined }
     openTasks { objectId title status }
     moreOpenTasks
+    ${LATELY}
   }
 }`
 
@@ -215,6 +234,7 @@ export const orientQuery = `query Orient($limit: Int, $actorId: String) {
     myRecent { objectId kind title snippet tags updatedAt lastEditedByActorId }
     recentElsewhere { objectId kind title snippet tags updatedAt lastEditedByActorId }
     vocabulary { namespace tags { tag count } }
+    ${LATELY}
   }
 }`
 
@@ -269,6 +289,7 @@ const recordProgress = `mutation Progress($project: String!, $summary: String!, 
     objectId revisionId updatedAt
     openTasks { objectId title status }
     moreOpenTasks
+    ${LATELY}
   }
 }`
 
@@ -289,7 +310,10 @@ const getObject = `query Get($objectId: String!, $actorId: String) {
 const createObject = `mutation Create($kind: String!, $title: String!, $content: String, $tags: [String],
   $status: String, $dueAt: String, $actorId: String, $agent: String) {
   createObject(kind: $kind, title: $title, content: $content, tags: $tags, status: $status,
-    dueAt: $dueAt, actorId: $actorId, agent: $agent) { objectId revisionId updatedAt }
+    dueAt: $dueAt, actorId: $actorId, agent: $agent) {
+    objectId revisionId updatedAt
+    ${LATELY}
+  }
 }`
 
 const updateObject = `mutation Update($objectId: String!, $expectedRevisionId: String!, $title: String,
@@ -297,6 +321,7 @@ const updateObject = `mutation Update($objectId: String!, $expectedRevisionId: S
   updateObject(objectId: $objectId, expectedRevisionId: $expectedRevisionId, title: $title,
     content: $content, tags: $tags, actorId: $actorId, agent: $agent) {
     objectId revisionId updatedAt
+    ${LATELY}
   }
 }`
 
@@ -305,6 +330,54 @@ const deleteObject = `mutation Delete($objectId: String!, $expectedRevisionId: S
   deleteObject(objectId: $objectId, expectedRevisionId: $expectedRevisionId,
     actorId: $actorId, agent: $agent) { objectId revisionId updatedAt }
 }`
+
+/**
+ * Every document this handler sends, so a rule about selections can be held to
+ * all of them at once.
+ *
+ * The rule that needs it: an answer carries the news only if its document asked
+ * for it, and the resolver's list of which fields carry it lives elsewhere. Two
+ * lists that have to agree, with no compiler between them — which is exactly
+ * the shape that drifts. Held together by a test that reads both, over every
+ * document rather than over the ones somebody thought to check.
+ *
+ * A new document belongs here, and the test says so if it selects `lately`
+ * without being entitled to, or is entitled to it and does not.
+ */
+export const MCP_DOCUMENTS: Record<string, string> = {
+  blockTask,
+  capture: captureMutation,
+  claimTask,
+  clarifyTask,
+  completeTask,
+  completeUpload,
+  createNode,
+  createObject,
+  deleteNode,
+  deleteObject,
+  describeFile,
+  findContext,
+  getDownloadUrl,
+  initiateUpload,
+  listChanges,
+  listDirectory,
+  listObjectsByKind: listObjects,
+  listTags,
+  listTasks: listTasksByStatus,
+  listTasksByTag,
+  moveNode,
+  orient: orientQuery,
+  putFile,
+  readObject: getObject,
+  readWorkspaceIdentity: identityQuery,
+  recordFinding,
+  recordProgress,
+  renameNode,
+  retag: retagMutation,
+  reviewVocabulary,
+  updateObject,
+}
+
 
 type DownloadLink = {
   url: string

@@ -55,15 +55,30 @@ export type DdbEvent = {
   transactTables?: string[]
 }
 
+/**
+ * An answer given in the service's own terms, instead of forwarding.
+ *
+ * Throwing from a hook makes the request fail, and everything fails the same
+ * way: an internal error, which the SDK retries three times and then reports.
+ * That is the right injection for a crash and the wrong one for a throttle —
+ * throttling has its own status, its own error name and its own backoff, and a
+ * test that stood in an internal error for it would be checking what happens
+ * when DynamoDB breaks rather than when it says no.
+ */
+export type DdbAnswer = { status: number; type: string; message: string }
+
 export type DdbProxy = {
   endpoint: string
   /**
-   * Runs before the request is forwarded. Throwing from it fails that request.
+   * Runs before the request is forwarded. Throwing from it fails that request,
+   * and returning a `DdbAnswer` answers it without one ever being made.
    *
    * A hook that issues its own calls has to clear itself first, or it re-enters
    * on the very requests it makes.
    */
-  onRequest: ((event: DdbEvent) => Promise<void> | void) | undefined
+  onRequest:
+    | ((event: DdbEvent) => Promise<void | DdbAnswer> | void | DdbAnswer)
+    | undefined
   close: () => Promise<void>
 }
 
@@ -112,7 +127,7 @@ export const startDdbProxy = async (upstream: string): Promise<DdbProxy> => {
       // A body that is not JSON is not something to hook on; forward it anyway.
     }
 
-    await hooks.onRequest?.({
+    const injected = await hooks.onRequest?.({
       operation: target.split('.').pop() ?? '',
       table,
       tables,
@@ -120,6 +135,12 @@ export const startDdbProxy = async (upstream: string): Promise<DdbProxy> => {
       index,
       transactTables,
     })
+
+    if (injected) {
+      response.writeHead(injected.status, { 'content-type': 'application/x-amz-json-1.0' })
+      response.end(JSON.stringify({ __type: injected.type, message: injected.message }))
+      return
+    }
 
     const upstreamResponse = await fetch(upstream, {
       method: 'POST',

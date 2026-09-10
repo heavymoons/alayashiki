@@ -11,9 +11,10 @@ import {
 } from '../../shared/ratelimit'
 import type { RateVerdict } from '../../shared/ratelimit'
 import { hashApiKey } from '../../shared/token'
+import { withoutLately } from '../../shared/decisions'
 import { callAppSync } from './appsync'
 import { toolContent } from './content'
-import { answerWithinBody, bufferedJson } from './limits'
+import { answerWithinBody, bufferedJson, payloadCost } from './limits'
 import { identityQuery, orientQuery, toolByName, tools } from './tools'
 import type { ToolContext } from './tools'
 
@@ -367,6 +368,48 @@ const failure = (id: unknown, code: number, message: string) => ({
   error: { code, message },
 })
 
+/**
+ * One tool's answer, with the news taken off it if that is what makes it fit.
+ *
+ * The block that rides on a write is worth having and is worth nothing beside
+ * the write itself. So the whole answer is measured here — the real JSON-RPC
+ * response, in `payloadCost`'s escaped accounting, which is the quantity the
+ * batch's ceiling is kept in — and when it does not fit, the block comes off
+ * and nothing else does.
+ *
+ * Measured here rather than in the resolver because the resolver cannot see
+ * this: it does not know what else is in the batch, and it does not know what
+ * its own answer weighs once escaped into a string inside a payload. An answer
+ * made of quotes and newlines costs twice in the payload what it costs in the
+ * body, and a resolver-side cap that ignored that would be a cap on the wrong
+ * number.
+ *
+ * An answer still too large without the block is a large answer, which is a
+ * different problem: it goes back unchanged and meets the refusal every other
+ * oversized answer meets. What is guaranteed is only this, and it is the whole
+ * of what was promised — the block can never cost a caller the confirmation of
+ * a write that already happened.
+ */
+const deliverable = (id: unknown, value: unknown, ceilingRemaining: number) => {
+  const full = result(id, { content: toolContent(value) })
+  if (payloadCost(full) <= ceilingRemaining) return full
+
+  const lighter = withoutLately(value)
+  // Nothing to take off: hand back the full answer and let the batch refuse it,
+  // rather than pretending a smaller one exists.
+  if (!lighter) return full
+  const trimmed = result(id, { content: toolContent(lighter) })
+  console.log(
+    JSON.stringify({
+      event: 'mcp.lately_dropped',
+      was: payloadCost(full),
+      now: payloadCost(trimmed),
+      room: ceilingRemaining,
+    }),
+  )
+  return trimmed
+}
+
 export const dispatch = async (
   request: JsonRpcRequest,
   caller: Caller,
@@ -378,6 +421,13 @@ export const dispatch = async (
    * decide is before it goes and fetches them.
    */
   budgetRemaining: number,
+  /**
+   * How much room the hard ceiling has left for this answer, comma included.
+   *
+   * Read by nothing that fetches; read after the fact, to decide whether an
+   * answer that carries something optional has to send it plainly instead.
+   */
+  ceilingRemaining = Number.POSITIVE_INFINITY,
 ): Promise<unknown | null> => {
   const { id, method } = request
 
@@ -445,7 +495,7 @@ export const dispatch = async (
         // Bytes when the tool has them, text otherwise. Every tool answered
         // with text alone until now, which is why an agent could be handed a
         // link to a screenshot and never see the screenshot.
-        return result(id, { content: toolContent(value) })
+        return deliverable(id, value, ceilingRemaining)
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         // Logged so a failure is diagnosable, and returned as a tool error so the
@@ -531,8 +581,8 @@ export const handler = async (event: FunctionUrlEvent) => {
     // An array of answers, whatever went wrong inside it. A caller reading a
     // batch is reading an array, and a malformed element is answered in place
     // rather than replacing the whole reply with something it cannot pair up.
-    const responses = await answerWithinBody(payload, (item, budgetRemaining) =>
-      dispatch(item, caller, requestId, budgetRemaining),
+    const responses = await answerWithinBody(payload, (item, budgetRemaining, ceilingRemaining) =>
+      dispatch(item, caller, requestId, budgetRemaining, ceilingRemaining),
     )
     return responses.length === 0 ? { statusCode: 202, body: '' } : bufferedJson(200, responses)
   }
@@ -540,8 +590,8 @@ export const handler = async (event: FunctionUrlEvent) => {
   // The same accounting for one request as for twenty. A single answer can be
   // over the ceiling on its own, and the batch path is not where that stops
   // being true.
-  const [response] = await answerWithinBody([payload], (item, budgetRemaining) =>
-    dispatch(item, caller, requestId, budgetRemaining),
+  const [response] = await answerWithinBody([payload], (item, budgetRemaining, ceilingRemaining) =>
+    dispatch(item, caller, requestId, budgetRemaining, ceilingRemaining),
   )
   // A notification gets an acknowledgement with no body, per JSON-RPC.
   return response === undefined ? { statusCode: 202, body: '' } : bufferedJson(200, response)

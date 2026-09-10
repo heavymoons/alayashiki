@@ -17,7 +17,7 @@ import {
   MAX_OWED_LINE_BYTES,
   MAX_WORKSPACE_DESCRIPTION_BYTES,
 } from './constants'
-import { utf8ByteLength } from './content'
+import { clampBytes, utf8ByteLength } from './content'
 import { descriptionOversize } from './decisions'
 
 type Section = { heading: string; lines: string[] }
@@ -30,6 +30,7 @@ const OPERATING: Section = {
     'Take tags from the vocabulary orient reports rather than minting a second name for something already named.',
     'Looked inside a file somebody will ask about again: say what it was, with describe_file. Nothing else writes that down, so until you do the next reader has to fetch the bytes to find out what they are.',
     'Files are answered only when asked for: find_context with kinds: ["file"] and an anchor shows what was put there, and what it is.',
+    'Every write and both searches answer with a lately block: what anyone here touched most recently, each row with the objectId that opens it, and the tags in use. Nothing sends it twice — read it when it arrives, or you learn nothing of what other agents did.',
   ],
 }
 
@@ -217,27 +218,6 @@ export type OwedSection = { heading: string; lines: string[]; continuation?: str
 
 /** A part of what this workspace is like right now, as read from the database. */
 export type ContextSection = { heading?: string; lines: string[] }
-
-/**
- * Cuts text to a byte budget without splitting a character.
- *
- * Code points rather than UTF-16 units: an emoji is a surrogate pair, and half
- * of one is not a character — it is a replacement glyph and, spliced into JSON,
- * a byte sequence a client may reject outright.
- */
-const clampBytes = (text: string, budget: number): string => {
-  if (utf8ByteLength(text) <= budget) return text
-  const room = budget - utf8ByteLength('\u2026')
-  let kept = ''
-  let used = 0
-  for (const character of text) {
-    const size = utf8ByteLength(character)
-    if (used + size > room) break
-    kept += character
-    used += size
-  }
-  return `${kept}\u2026`
-}
 
 /**
  * Everything an agent is handed at `initialize`, in the order it is handed it,

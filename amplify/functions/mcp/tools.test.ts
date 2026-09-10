@@ -16,7 +16,8 @@ import {
 const { callAppSync } = vi.hoisted(() => ({ callAppSync: vi.fn() }))
 vi.mock('./appsync', () => ({ callAppSync }))
 
-const { TASK_ROW_QUERIES, toolByName } = await import('./tools')
+const { MCP_DOCUMENTS, TASK_ROW_QUERIES, toolByName } = await import('./tools')
+const { FIELDS_CARRYING_LATELY, carriesLately } = await import('../../shared/decisions')
 
 /**
  * What a tool's description promises, against what the code does.
@@ -270,4 +271,101 @@ describe('every listing that returns tasks asks who holds them', () => {
       }
     })
   }
+})
+
+/**
+ * What has happened here lately, and whether it survives the trip to the agent.
+ *
+ * A resolver that returns more does not reach anybody: these documents name
+ * their fields, so a block assembled and never selected is four database reads
+ * spent to fill a hole in a response nobody sees. And the reverse is worse
+ * still — a document asking for it from a field that does not carry it is a
+ * GraphQL error on a write that succeeded.
+ *
+ * Two lists with no compiler between them, held together here, over every
+ * document rather than over the ones somebody thought to check.
+ */
+describe('the documents ask for the news exactly where the resolver sends it', () => {
+  const asks = (document: string) => /\blately\s*\{/.test(document)
+
+  it('has a document recorded for every field that carries it', () => {
+    for (const field of FIELDS_CARRYING_LATELY) {
+      expect(Object.keys(MCP_DOCUMENTS)).toContain(field)
+    }
+  })
+
+  for (const [field, document] of Object.entries(MCP_DOCUMENTS)) {
+    it(`${field} ${carriesLately(field) ? 'asks for it' : 'does not ask for it'}`, () => {
+      expect(asks(document)).toBe(carriesLately(field))
+    })
+  }
+
+  it('asks for the objectId on every row, which is what reads one back', () => {
+    for (const field of FIELDS_CARRYING_LATELY) {
+      const rows = /recent\s*\{([^{}]*)\}/.exec(MCP_DOCUMENTS[field]!)?.[1] ?? ''
+      // A row without it sends a reader to the tags for a route back, where a
+      // retired finding points at whatever replaced it — and the reader ends
+      // up with the version that was superseded.
+      expect(rows).toContain('objectId')
+    }
+  })
+
+  it('asks for the line that says what to do with a row', () => {
+    for (const field of FIELDS_CARRYING_LATELY) {
+      expect(MCP_DOCUMENTS[field]).toContain('readWith')
+    }
+  })
+})
+
+/**
+ * The same, said in the names an agent actually types.
+ *
+ * The list above is by resolver field, which is what the server decides on. An
+ * agent never sees one. This is the half that says `get_updates` is untouched —
+ * a feed does not need a feed on it — and that nothing about a file answers
+ * with anything the caller did not ask for.
+ */
+describe('which tools an agent sees it on', () => {
+  const documentFor = async (name: string, args: Record<string, unknown>) => {
+    callAppSync.mockClear()
+    callAppSync.mockResolvedValue({})
+    await toolByName.get(name)!.handler(args, ctx, 0)
+    return String(callAppSync.mock.calls[0]?.[0])
+  }
+
+  it.each([
+    ['create_object', { kind: 'note', title: 't' }],
+    ['update_object', { objectId: 'o-1', expectedRevisionId: 'r-1' }],
+    ['capture', { items: ['one'] }],
+    ['record_progress', { project: 'p', summary: 's' }],
+    ['record_finding', { anchors: ['repo:x'], type: 'research', title: 't', content: 'c', holds: 'here', subject: 's' }],
+    ['claim_task', { objectId: 'o-1' }],
+    ['complete_task', { objectId: 'o-1' }],
+    ['block_task', { objectId: 'o-1' }],
+    ['clarify_task', { objectId: 'o-1', status: 'next', criteria: 'done when green' }],
+    ['find_context', { anchors: ['repo:x'] }],
+    ['orient', {}],
+  ])('%s carries it', async (name, args) => {
+    expect(await documentFor(name, args)).toContain('lately {')
+  })
+
+  it.each([
+    // The feed. Attaching a digest to a digest is the one case where this is
+    // strictly noise, and it is the tool the whole block exists to stand in for.
+    ['get_updates', {}],
+    ['get_object', { objectId: 'o-1' }],
+    ['list_objects', { kind: 'note' }],
+    ['list_directory', { parentObjectId: 'd-1' }],
+    ['list_tasks', { status: 'inbox' }],
+    ['review_vocabulary', {}],
+    ['delete_object', { objectId: 'o-1', expectedRevisionId: 'r-1' }],
+    ['retag', { from: 'topic:a', to: 'topic:b' }],
+    ['create_node', { kind: 'directory', parentObjectId: 'd-1', title: 't' }],
+    ['rename_node', { objectId: 'o-1', expectedRevisionId: 'r-1', title: 't' }],
+    ['move_node', { objectId: 'o-1', expectedRevisionId: 'r-1', newParentObjectId: 'd-2' }],
+    ['delete_node', { objectId: 'o-1', expectedRevisionId: 'r-1' }],
+    ['get_download_url', { objectId: 'o-1' }],
+  ])('%s does not', async (name, args) => {
+    expect(await documentFor(name, args)).not.toContain('lately {')
+  })
 })

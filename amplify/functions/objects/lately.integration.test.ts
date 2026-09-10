@@ -1,0 +1,432 @@
+import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb'
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+
+import {
+  LATELY_DEADLINE_MS,
+  LATELY_ROWS_READ,
+  LATELY_ROWS_SHOWN,
+  WORKSPACE_ID,
+} from '../../shared/constants'
+import { FIELDS_CARRYING_LATELY } from '../../shared/decisions'
+import { startDdbProxy } from '../../testing/ddb'
+import type { DdbEvent, DdbProxy } from '../../testing/ddb'
+import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
+import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
+
+/**
+ * The block of news that rides on answers an agent was already reading.
+ *
+ * A client with no session hook is oriented once and then hears nothing. This
+ * is what changes that, and everything worth pinning about it is a claim it
+ * makes about *what other people did* — which is exactly the sort of claim a
+ * test written against a mock gets to decide for itself. So: a real index, a
+ * real cleanup table, and the handler's own code between them.
+ *
+ * The three that matter most are the ones where the block could take something
+ * away rather than add to it. It must not answer with a file, because files
+ * come back when they are asked for and not otherwise. It must not hand back a
+ * tag an open job is about to destroy. And it must never, by being slow or by
+ * failing, cost a caller the confirmation of a write that has already
+ * committed — so slow, refused and half-refused are all injected here rather
+ * than reasoned about.
+ */
+const suffix = `lately${Date.now()}`
+const available = await localAvailable()
+const client = localClient()
+const db = DynamoDBDocumentClient.from(client)
+const env = tableEnvironment(suffix)
+
+type Handler = (event: unknown) => Promise<Record<string, unknown>>
+let handler: Handler
+let proxy: DdbProxy
+
+const member = 'member-1'
+const identity = { sub: member }
+
+type LatelyRow = {
+  objectId: string
+  kind: string
+  title: string
+  snippet?: string
+  tags: string[]
+  updatedAt: string
+}
+type Lately = { readWith: string; recent: LatelyRow[]; vocabulary?: { namespace: string; tags: { tag: string; count: number }[] }[] }
+type Answer = { objectId?: string; revisionId?: string; lately?: Lately }
+
+const call = (typeName: 'Query' | 'Mutation', fieldName: string, args: Record<string, unknown>) =>
+  handler({ typeName, fieldName, arguments: args, identity }) as unknown as Promise<Answer>
+
+/** A write whose only purpose is to be answered — every test needs one. */
+let written = 0
+const write = (title = `a note ${(written += 1)}`, tags: string[] = []) =>
+  call('Mutation', 'createObject', { kind: 'note', title, content: 'body', tags })
+
+const titles = (answer: Answer) => (answer.lately?.recent ?? []).map((row) => row.title)
+
+beforeAll(async () => {
+  if (!available) return
+  await createTables(client, suffix)
+  proxy = await startDdbProxy(LOCAL_ENDPOINT)
+  useLocalEnvironment(env)
+  // The handler builds its client at import, so the proxy has to be the
+  // endpoint before that: these tests inject into the reads the block makes.
+  process.env.AWS_ENDPOINT_URL_DYNAMODB = proxy.endpoint
+  ;({ handler } = (await import('./handler')) as never)
+
+  await db.send(
+    new PutCommand({
+      TableName: tableName('Member', suffix),
+      Item: {
+        workspaceId: WORKSPACE_ID,
+        memberId: member,
+        role: 'admin',
+        status: 'active',
+        createdAt: 'now',
+        updatedAt: 'now',
+      },
+    }),
+  )
+  await db.send(
+    new PutCommand({
+      TableName: tableName('Workspace', suffix),
+      Item: { workspaceId: WORKSPACE_ID, adminCount: 1, treeVersion: 0, createdAt: 'now' },
+    }),
+  )
+  // The tree's root, which `createNode` files under. Files and directories are
+  // half of what this suite is about — what the block must *not* answer with —
+  // so it has to be able to make one.
+  await db.send(
+    new PutCommand({
+      TableName: tableName('Object', suffix),
+      Item: {
+        workspaceId: WORKSPACE_ID,
+        objectId: 'root',
+        kind: 'directory',
+        title: 'root',
+        currentRevisionId: 'root-initial',
+        createdAt: 'now',
+        updatedAt: 'now',
+      },
+    }),
+  )
+  await db.send(
+    new PutCommand({
+      TableName: tableName('FileFacet', suffix),
+      Item: { workspaceId: WORKSPACE_ID, objectId: 'root', normalizedName: 'root', childCount: 0 },
+    }),
+  )
+}, 120_000)
+
+afterEach(() => {
+  proxy.onRequest = undefined
+})
+
+afterAll(async () => {
+  if (!available) return
+  await proxy.close()
+  await dropTables(client, suffix)
+}, 60_000)
+
+describe.skipIf(!available)('what the block is made of', () => {
+  it('answers with notes and tasks, and with neither files nor directories', async () => {
+    await write('a note that is news')
+    await call('Mutation', 'createObject', {
+      kind: 'task',
+      title: 'a task that is news',
+      content: 'body',
+    })
+    await call('Mutation', 'createNode', {
+      kind: 'directory',
+      parentObjectId: 'root',
+      title: 'a directory that is not',
+    })
+    await call('Mutation', 'createNode', {
+      kind: 'file',
+      parentObjectId: 'root',
+      title: 'a file that is not',
+    })
+
+    const answer = await write('the write being answered')
+    const shown = titles(answer)
+    // Settled in #23 and not a property of `find_context`: a file is answered
+    // when a caller names one. This route would have been a way past that,
+    // reached by every agent on every write.
+    expect(shown).not.toContain('a file that is not')
+    expect(shown).not.toContain('a directory that is not')
+    // And the note and the task really were in reach, so the two absences
+    // above are a rule rather than a short page.
+    expect(shown).toContain('a note that is news')
+    expect(shown).toContain('a task that is news')
+    for (const row of answer.lately!.recent) expect(['note', 'task']).toContain(row.kind)
+  })
+
+  /**
+   * A tombstone is not news.
+   *
+   * It stays in `byWorkspaceUpdated` on purpose — that is how a deletion
+   * reaches `get_updates` — so it arrives here and has to be turned away.
+   * `pendingUntil` is turned away by the same rule and cannot be produced
+   * through this index at all: a file being uploaded carries none of the feed
+   * keys until its bytes land, so no row with one is ever read here. It is
+   * pinned over `belongsInLately` instead, where the shape can be stated
+   * without inventing a row production never writes.
+   */
+  it('does not answer with what somebody deleted', async () => {
+    const doomed = await write('a note about to go')
+    await call('Mutation', 'deleteObject', {
+      objectId: doomed.objectId,
+      expectedRevisionId: doomed.revisionId,
+    })
+
+    expect(titles(await write())).not.toContain('a note about to go')
+  })
+
+  it('carries the objectId that reads a row back, and it is the right one', async () => {
+    await write('a note somebody will want in full')
+    const answer = await write()
+    const row = answer.lately?.recent.find((item) => item.title === 'a note somebody will want in full')
+    expect(row?.objectId).toBeDefined()
+
+    // Read back through the id on the row, because that is the whole claim: a
+    // reader with only a title goes to the tags for a route, and a retired
+    // finding's tags point at whatever replaced it.
+    const read = (await call('Query', 'readObject', { objectId: row!.objectId })) as unknown as {
+      title: string
+    }
+    expect(read.title).toBe('a note somebody will want in full')
+    expect(answer.lately?.readWith).toContain('get_object')
+  })
+
+  it('shows at most five, having read more than five to find them', async () => {
+    // Directories in front of the notes, more of them than the block shows.
+    // A fetch capped at what it shows would come back with nothing but these
+    // filtered out, and answer with none of the notes below them.
+    for (let i = 0; i < 8; i += 1) {
+      await write(`buried note ${i}`)
+    }
+    for (let i = 0; i < LATELY_ROWS_SHOWN + 2; i += 1) {
+      await call('Mutation', 'createNode', {
+        kind: 'directory',
+        parentObjectId: 'root',
+        title: `in the way ${i}`,
+      })
+    }
+
+    const answer = await write('the write being answered')
+    expect(answer.lately?.recent).toHaveLength(LATELY_ROWS_SHOWN)
+    expect(titles(answer).some((title) => title.startsWith('buried note'))).toBe(true)
+    expect(titles(answer).every((title) => !title.startsWith('in the way'))).toBe(true)
+    expect(LATELY_ROWS_READ).toBeGreaterThan(LATELY_ROWS_SHOWN)
+  })
+
+  it('answers with the tags in use', async () => {
+    await write('a note with a tag', ['topic:vocabulary-shows-up'])
+    const answer = await write()
+    const named = (answer.lately?.vocabulary ?? []).flatMap((group) =>
+      group.tags.map((entry) => entry.tag),
+    )
+    expect(named).toContain('topic:vocabulary-shows-up')
+  })
+})
+
+/**
+ * Whose writes are in it, and what that does and does not promise.
+ *
+ * Two claims that read as one and are not. The caller's own work is not left
+ * out — the server has no notion of "yours" that survives two agents sharing
+ * one key, and leaving it out would mean an agent could never see the state it
+ * had just put the workspace in. But the caller's *latest* write is not
+ * promised to be here, and saying it was would be a promise the index cannot
+ * keep.
+ */
+describe.skipIf(!available)('the caller is not excluded, and is not promised either', () => {
+  it('includes what this same caller wrote a moment ago', async () => {
+    await write('written by the very caller reading this')
+    expect(titles(await write())).toContain('written by the very caller reading this')
+  })
+
+  it('reads it off an index that is allowed to lag, which is why nothing is promised', async () => {
+    const reads: DdbEvent[] = []
+    proxy.onRequest = (event) => {
+      if (event.index === 'byWorkspaceUpdated') reads.push(event)
+    }
+    await write()
+    proxy.onRequest = undefined
+
+    expect(reads.length).toBeGreaterThan(0)
+    // A global secondary index cannot be read consistently, and this asks for
+    // no consistency it could not get. That is the mechanism behind the
+    // non-promise: the row this very request wrote may not be there yet, so a
+    // test asserting that it always is would be asserting something the
+    // storage does not do.
+    for (const read of reads) expect(read.consistentRead).not.toBe(true)
+  })
+})
+
+describe.skipIf(!available)('which answers carry it', () => {
+  it('carries it on a write, a search and an orientation', async () => {
+    const note = await write('something to transition from')
+    const task = (await call('Mutation', 'createObject', {
+      kind: 'task',
+      title: 'a task to move about',
+      content: 'body',
+      tags: ['context:agent'],
+    })) as Answer
+
+    const clarified = (await call('Mutation', 'clarifyTask', {
+      objectId: task.objectId,
+      status: 'next',
+      criteria: 'done when this test says so',
+      forAgent: true,
+    })) as Answer
+    const claimed = (await call('Mutation', 'claimTask', { objectId: task.objectId })) as Answer
+    const blocked = (await call('Mutation', 'blockTask', {
+      objectId: task.objectId,
+      waitingOn: member,
+    })) as Answer
+    const answers: Record<string, Answer> = {
+      createObject: note,
+      clarifyTask: clarified,
+      claimTask: claimed,
+      blockTask: blocked,
+      updateObject: (await call('Mutation', 'updateObject', {
+        objectId: note.objectId,
+        expectedRevisionId: note.revisionId,
+        title: 'something to transition from, renamed',
+      })) as Answer,
+      capture: (await call('Mutation', 'capture', { items: ['one thing'] })) as Answer,
+      recordProgress: (await call('Mutation', 'recordProgress', {
+        project: 'lately',
+        summary: 'a step',
+      })) as Answer,
+      recordFinding: (await call('Mutation', 'recordFinding', {
+        anchors: ['repo:example/x'],
+        type: 'research',
+        title: 'what was found',
+        content: 'the body',
+        holds: 'here',
+        subject: 'lately',
+      })) as Answer,
+      completeTask: (await call('Mutation', 'completeTask', { objectId: task.objectId })) as Answer,
+      findContext: (await call('Query', 'findContext', { anchors: ['repo:example/x'] })) as Answer,
+      orient: (await call('Query', 'orient', {})) as Answer,
+    }
+
+    // Named from the list the resolver decides on, so a field added there
+    // without being answered here fails rather than being quietly untested.
+    expect(Object.keys(answers).sort()).toEqual([...FIELDS_CARRYING_LATELY].sort())
+    for (const [field, answer] of Object.entries(answers)) {
+      expect({ field, carried: answer.lately !== undefined }).toEqual({ field, carried: true })
+    }
+  })
+
+  it.each([
+    // The feed itself. A digest on a digest is the one case where this is only
+    // noise, and it is the call the whole block stands in for.
+    ['Query', 'listChanges', {}],
+    ['Query', 'listObjectsByKind', { kind: 'note' }],
+    ['Query', 'listDirectory', { parentObjectId: 'root' }],
+    ['Query', 'listTasks', { status: 'inbox' }],
+    ['Query', 'listTags', {}],
+  ] as const)('does not carry it on %s %s', async (typeName, fieldName, args) => {
+    const answer = await call(typeName, fieldName, args)
+    expect(answer.lately).toBeUndefined()
+  })
+
+  it('does not carry it on a read of one object', async () => {
+    const note = await write()
+    const answer = await call('Query', 'readObject', { objectId: note.objectId })
+    expect(answer.lately).toBeUndefined()
+  })
+
+  it('does not carry it on a delete', async () => {
+    const note = await write()
+    const answer = await call('Mutation', 'deleteObject', {
+      objectId: note.objectId,
+      expectedRevisionId: note.revisionId,
+    })
+    expect(answer.lately).toBeUndefined()
+    expect(answer.objectId).toBe(note.objectId)
+  })
+})
+
+/**
+ * What happens when the reads behind it do not go well.
+ *
+ * The write has committed by the time any of this runs. A `try`/`catch` covers
+ * the read that fails and does nothing at all about the read that is merely
+ * slow — and slow is the one that costs something, because the objects Lambda
+ * has thirty seconds for the whole invocation and a throttled index will spend
+ * them without ever throwing.
+ *
+ * So all three are injected: too slow, refused outright, and one half of the
+ * pair refused while the other answers. Every one of them has to come back with
+ * the write's own answer intact.
+ */
+describe.skipIf(!available)('a fetch that is slow, refused, or half refused', () => {
+  const objectIndexRead = (event: DdbEvent) =>
+    event.operation === 'Query' && event.index === 'byWorkspaceUpdated'
+  const vocabularyRead = (event: DdbEvent) =>
+    event.operation === 'Query' && event.table === tableName('TagStat', suffix)
+
+  it('answers without it when the read outlasts its deadline', async () => {
+    proxy.onRequest = async (event) => {
+      if (!objectIndexRead(event)) return
+      // Past the deadline, and nowhere near the Lambda's own thirty seconds:
+      // the point is that a slow read is survived rather than waited out.
+      await new Promise((resolve) => setTimeout(resolve, LATELY_DEADLINE_MS + 400))
+    }
+
+    const answer = await write('a write behind a slow index')
+    expect(answer.objectId).toBeDefined()
+    expect(answer.revisionId).toBeDefined()
+    expect(answer.lately).toBeUndefined()
+  }, 30_000)
+
+  it('answers without it when the index says no', async () => {
+    proxy.onRequest = (event) =>
+      objectIndexRead(event)
+        ? {
+            status: 400,
+            type: 'com.amazonaws.dynamodb.v20120810#ProvisionedThroughputExceededException',
+            message: 'the level of configured provisioned throughput was exceeded',
+          }
+        : undefined
+
+    const answer = await write('a write behind a throttled index')
+    expect(answer).toMatchObject({ objectId: expect.any(String), revisionId: expect.any(String) })
+    expect(answer.lately).toBeUndefined()
+  }, 30_000)
+
+  /**
+   * One half refused, and the block goes rather than half of it.
+   *
+   * The alternative — answering with the rows and no tags — is indistinguishable
+   * from a workspace that uses no tags, and the vocabulary's own absence
+   * already means something specific here: that the exclusion could not be
+   * applied. Two causes, one shape, and a reader with no way to tell them
+   * apart.
+   */
+  it('answers without it when only the vocabulary read is refused', async () => {
+    proxy.onRequest = (event) =>
+      vocabularyRead(event)
+        ? {
+            status: 400,
+            type: 'com.amazonaws.dynamodb.v20120810#ProvisionedThroughputExceededException',
+            message: 'the level of configured provisioned throughput was exceeded',
+          }
+        : undefined
+
+    const answer = await write('a write behind a throttled vocabulary')
+    expect(answer).toMatchObject({ objectId: expect.any(String), revisionId: expect.any(String) })
+    expect(answer.lately).toBeUndefined()
+  }, 30_000)
+
+  it('still carries it once the reads answer again', async () => {
+    // Nothing here is latched: the next call is a fresh set of reads, and a
+    // test that did not say so would leave "it recovers" as an assumption.
+    const answer = await write('a write once everything answers')
+    expect(answer.lately).toBeDefined()
+  })
+})

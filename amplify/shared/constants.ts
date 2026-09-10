@@ -120,7 +120,7 @@ export const MAX_INSTRUCTIONS_BYTES = 16_384
  *
  * `identity` and `rules` are never cut: which workspace this is, and what is
  * unsafe to store in it. They fit because the description above is bounded and
- * the rules are fixed text — 2,560 + 5,120 + 4,480 is 12,160, comfortably
+ * the rules are fixed text — 2,560 + 5,120 + 4,736 is 12,416, comfortably
  * inside the ceiling, so `context` gets what is left and gives it back first.
  *
  * The rules' floor moves when a rule is added to them, and only then: it is
@@ -133,7 +133,7 @@ export const MAX_INSTRUCTIONS_BYTES = 16_384
  * half — and it is the only way back to the rows that were not printed.
  */
 export const MAX_IDENTITY_BYTES = 2560
-export const MAX_RULES_BYTES = 4480
+export const MAX_RULES_BYTES = 4736
 export const MAX_OWED_BYTES = 5120
 export const MAX_OWED_LINE_BYTES = 200
 export const MAX_OWED_CONTINUATION_BYTES = 600
@@ -268,6 +268,65 @@ export const MAX_DRIVE_PAGES = 10
  * same reply, so a short list is never mistaken for a complete one.
  */
 export const OPEN_TASKS_SHOWN = 3
+
+/**
+ * What has happened here lately, carried on the answers agents already read.
+ *
+ * A client with no session hook is told what this workspace is at `initialize`
+ * and then never told anything again: it writes, it searches, and the work
+ * three other agents did in the meantime reaches it only if somebody thinks to
+ * call `get_updates`. Nobody thinks to. So the news rides along on the answers
+ * that are already being read, and these are the numbers that keep it from
+ * costing anything the caller came for.
+ *
+ * Five rows, because this is a glance and not a listing: what is here is a
+ * reason to call `get_object`, and `get_updates` is the tool for the rest.
+ */
+export const LATELY_ROWS_SHOWN = 5
+
+/**
+ * The kinds the block answers with.
+ *
+ * Notes and tasks: `byWorkspaceUpdated` carries files and directories beside
+ * them, and a file that arrives unasked breaks the rule that files come back
+ * only when a caller names them.
+ */
+export const LATELY_KINDS = ['note', 'task'] as const
+
+/**
+ * How many rows of `byWorkspaceUpdated` are read to find those five.
+ *
+ * Above the number shown, because the index carries files and directories and
+ * tombstones as well, and every one of those is a row filtered out after it has
+ * been read. Reading exactly five would answer with two.
+ */
+export const LATELY_ROWS_READ = 25
+
+/** How many tags of one namespace the block names before it stops naming them. */
+export const LATELY_TAGS_PER_NAMESPACE = 8
+
+/** How much of one row's snippet is carried. A glance, not the note. */
+export const LATELY_SNIPPET_BYTES = 160
+
+/**
+ * The fixed cap the resolver assembles the block under.
+ *
+ * This is not what keeps the response deliverable — the MCP layer measures the
+ * real payload and drops the block if it does not fit. This is what keeps the
+ * block from being most of an answer somebody asked a question to get.
+ */
+export const LATELY_MAX_BYTES = 6_144
+
+/**
+ * How long the whole fetch has before the answer goes without it.
+ *
+ * A `try`/`catch` does not save a caller from a fetch that is merely slow. The
+ * write has already committed by the time this runs, and the Lambda has thirty
+ * seconds for the whole invocation: an attachment still waiting on a throttled
+ * index would spend a caller's request on news they did not ask for and then
+ * lose them the confirmation of the write as well.
+ */
+export const LATELY_DEADLINE_MS = 1_500
 
 export const OBJECT_KINDS = ['note', 'task', 'file', 'directory'] as const
 export type ObjectKind = (typeof OBJECT_KINDS)[number]

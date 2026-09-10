@@ -1043,6 +1043,14 @@ const schema = a
        */
       openTasks: a.ref('OpenTask').array(),
       moreOpenTasks: a.boolean(),
+      /**
+       * What has happened here lately, and the words in use.
+       *
+       * Absent whenever it could not be assembled inside its deadline, and
+       * dropped by the MCP layer when the payload cannot carry it. Never a
+       * reason for anything above it to be missing.
+       */
+      lately: a.ref('Lately'),
     }),
 
     /**
@@ -1068,6 +1076,14 @@ const schema = a
      */
     CaptureResult: a.customType({
       items: a.ref('CapturedTask').array().required(),
+      /**
+       * What has happened here lately, and the words in use.
+       *
+       * Absent whenever it could not be assembled inside its deadline, and
+       * dropped by the MCP layer when the payload cannot carry it. Never a
+       * reason for anything above it to be missing.
+       */
+      lately: a.ref('Lately'),
     }),
 
     CapturedTask: a.customType({
@@ -1081,6 +1097,14 @@ const schema = a
       revisionId: a.string().required(),
       updatedAt: a.string().required(),
       status: a.string().required(),
+      /**
+       * What has happened here lately, and the words in use.
+       *
+       * Absent whenever it could not be assembled inside its deadline, and
+       * dropped by the MCP layer when the payload cannot carry it. Never a
+       * reason for anything above it to be missing.
+       */
+      lately: a.ref('Lately'),
     }),
 
     /**
@@ -1280,6 +1304,47 @@ const schema = a
     }),
 
     /**
+     * What other agents did here lately, carried on answers that were already
+     * being read.
+     *
+     * A client with no session hook is oriented once, at `initialize`, and then
+     * hears nothing until it asks. It does not ask. So the news rides along on
+     * the writes and the searches an agent makes anyway — stateless, with no
+     * cursor and no per-key mark, because several agents share one key and a
+     * mark on the key would have them eating each other's news. Whoever
+     * receives it de-duplicates: only the receiver knows what it has seen.
+     */
+    Lately: a.customType({
+      /** What to do with a row. A list of ids says nothing about how to read one. */
+      readWith: a.string().required(),
+      /**
+       * The most recently touched notes and tasks, newest first.
+       *
+       * Not filtered by who wrote them: the caller's own writes are in here,
+       * because a workspace has no notion of "yours" that would survive two
+       * agents on one key. Nor is the caller's own latest write promised to
+       * appear — the index it comes from is eventually consistent.
+       */
+      recent: a.ref('LatelyRow').array().required(),
+      /**
+       * The tags in use, minus the ones an open cleanup job still owes a
+       * correction on. Absent, rather than partial, when that exclusion could
+       * not be applied to the whole of it.
+       */
+      vocabulary: a.ref('VocabularyNamespace').array(),
+    }),
+
+    /** One row of it, carrying the id that reads it back. */
+    LatelyRow: a.customType({
+      objectId: a.string().required(),
+      kind: a.string().required(),
+      title: a.string().required(),
+      snippet: a.string(),
+      tags: a.string().array(),
+      updatedAt: a.string().required(),
+    }),
+
+    /**
      * What this workspace is like right now: the conventions, what the caller
      * has been doing, what everyone else has, and the vocabulary in use.
      */
@@ -1322,6 +1387,14 @@ const schema = a
       myRecent: a.ref('ObjectSummary').array().required(),
       recentElsewhere: a.ref('ObjectSummary').array().required(),
       vocabulary: a.ref('VocabularyNamespace').array().required(),
+      /**
+       * What has happened here lately, and the words in use.
+       *
+       * Absent whenever it could not be assembled inside its deadline, and
+       * dropped by the MCP layer when the payload cannot carry it. Never a
+       * reason for anything above it to be missing.
+       */
+      lately: a.ref('Lately'),
     }),
 
     /** A task as the task screen shows it. */
@@ -1434,6 +1507,14 @@ const schema = a
        * how a filtered search gets past a stretch that did not match.
        */
       cursor: a.string(),
+      /**
+       * What has happened here lately, and the words in use.
+       *
+       * Absent whenever it could not be assembled inside its deadline, and
+       * dropped by the MCP layer when the payload cannot carry it. Never a
+       * reason for anything above it to be missing.
+       */
+      lately: a.ref('Lately'),
     }),
 
     /** A write, plus what it retired. */
@@ -1465,6 +1546,14 @@ const schema = a
        * end without meeting one.
        */
       moreOpenTasks: a.boolean(),
+      /**
+       * What has happened here lately, and the words in use.
+       *
+       * Absent whenever it could not be assembled inside its deadline, and
+       * dropped by the MCP layer when the payload cannot carry it. Never a
+       * reason for anything above it to be missing.
+       */
+      lately: a.ref('Lately'),
     }),
 
     /**

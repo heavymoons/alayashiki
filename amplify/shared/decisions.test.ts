@@ -1,13 +1,20 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  LATELY_KINDS,
   MAX_CONTEXT_ANCHORS,
   MAX_TAGS_PER_OBJECT,
   MAX_TRANSACT_ACTIONS,
   MAX_WORKSPACE_DESCRIPTION_BYTES,
 } from './constants'
 import {
+  FIELDS_CARRYING_LATELY,
+  LATELY_READ_WITH,
   MAX_PROJECT_SCOPE,
+  belongsInLately,
+  carriesLately,
+  packLately,
+  withoutLately,
   descriptionBytes,
   descriptionOversize,
   addressedTo,
@@ -1492,5 +1499,259 @@ describe('an edit to a task body that is not a clarification', () => {
     // The refusal `bodyWithCriteria` gives tells the reader to fix the markers
     // by hand. Refusing that edit here would leave them nowhere to do it.
     expect(await keeps(`${CRITERIA_OPEN}\nhalf a pair`, clarified)).toEqual({ ok: true })
+  })
+})
+
+/**
+ * Which answers carry the news, and which are left alone.
+ *
+ * A list rather than a rule, because there is no rule: it is a judgement about
+ * where an agent is already reading, and the two ends of it are what a test can
+ * hold. `get_updates` is the one that would look like an oversight — it is a
+ * feed, and a feed does not need a feed on it. The file tools are the one that
+ * would be a regression: files come back when they are asked for and not
+ * otherwise, and this would be a brand-new way past that.
+ */
+describe('the answers that carry what has happened lately', () => {
+  it('names them, so adding one is a change to this list rather than to eleven files', () => {
+    expect([...FIELDS_CARRYING_LATELY]).toEqual([
+      'blockTask',
+      'capture',
+      'claimTask',
+      'clarifyTask',
+      'completeTask',
+      'createObject',
+      'findContext',
+      'orient',
+      'recordFinding',
+      'recordProgress',
+      'updateObject',
+    ])
+  })
+
+  it.each([...FIELDS_CARRYING_LATELY])('%s carries it', (field) => {
+    expect(carriesLately(field)).toBe(true)
+  })
+
+  it.each([
+    // The feed itself. Attaching a digest to a digest is the one case where
+    // this would be strictly noise.
+    ['listChanges'],
+    // Asked for one thing by id, and answered with one thing.
+    ['readObject'],
+    ['listObjectsByKind'],
+    ['listDirectory'],
+    ['listTasks'],
+    ['listTasksByTag'],
+    ['listTags'],
+    ['listRevisions'],
+    ['reviewVocabulary'],
+    // Files. Every one of these would be a route past "answered only when
+    // asked for", which is not a property of `find_context` but of the store.
+    ['putFile'],
+    ['describeFile'],
+    ['initiateUpload'],
+    ['completeUpload'],
+    ['getDownloadUrl'],
+    ['createNode'],
+    ['renameNode'],
+    ['moveNode'],
+    ['deleteNode'],
+    ['purgeObject'],
+    // A write, but not one anybody reads an answer to.
+    ['deleteObject'],
+    ['retag'],
+    ['saveGuide'],
+  ])('%s does not', (field) => {
+    expect(carriesLately(field)).toBe(false)
+  })
+})
+
+describe('what belongs in the recent list', () => {
+  const row = (over: Record<string, unknown>) => ({ kind: 'note', ...over })
+
+  it.each([
+    ['a note', row({}), true],
+    ['a task', row({ kind: 'task' }), true],
+    // `byWorkspaceUpdated` carries these beside the notes, and answering with
+    // one would hand back a file nobody asked for.
+    ['a file', row({ kind: 'file' }), false],
+    ['a directory', row({ kind: 'directory' }), false],
+    ['a tombstone', row({ deletedAt: '2026-09-10T00:00:00.000Z' }), false],
+    ['a file still being uploaded', row({ pendingUntil: '2026-09-10T00:00:00.000Z' }), false],
+    ['a kind nothing here knows', row({ kind: 'sketch' }), false],
+  ])('%s', (_name, object, expected) => {
+    expect(belongsInLately(object)).toBe(expected)
+  })
+
+  it('answers about exactly the kinds the constant names', () => {
+    // Tied to the constant so that widening one without the other fails here
+    // rather than quietly letting a new kind through.
+    for (const kind of LATELY_KINDS) expect(belongsInLately({ kind })).toBe(true)
+  })
+})
+
+describe('packing the block under a byte cap', () => {
+  const rows = (count: number, over: Partial<{ snippet: string; title: string }> = {}) =>
+    Array.from({ length: count }, (_unused, index) => ({
+      objectId: `object-${index}`,
+      kind: 'note',
+      title: over.title ?? `title ${index}`,
+      snippet: over.snippet,
+      tags: ['topic:x'],
+      updatedAt: `2026-09-10T00:00:0${index}.000Z`,
+    }))
+
+  const vocabulary = [
+    { namespace: 'repo', tags: [{ tag: 'repo:a', count: 9 }, { tag: 'repo:b', count: 4 }] },
+    { namespace: 'topic', tags: [{ tag: 'topic:x', count: 3 }] },
+  ]
+
+  it.each([
+    ['takes at most the number shown', 9, 3, 3],
+    ['takes fewer when there are fewer', 2, 5, 2],
+    ['takes none when there are none', 0, 5, 0],
+  ])('%s', (_name, available, shown, expected) => {
+    const block = packLately({ rows: rows(available), vocabulary, shown, snippetBytes: 40, cap: 100_000 })
+    expect(block?.recent).toHaveLength(expected)
+  })
+
+  it('says how to read a row, since a list of ids says nothing about that', () => {
+    const block = packLately({ rows: rows(1), shown: 5, snippetBytes: 40, cap: 100_000 })
+    expect(block?.readWith).toBe(LATELY_READ_WITH)
+    expect(block?.readWith).toContain('get_object')
+  })
+
+  it('keeps every row\'s own objectId, which is the half a reader cannot do without', () => {
+    const block = packLately({ rows: rows(3), shown: 5, snippetBytes: 40, cap: 100_000 })
+    expect(block?.recent.map((item) => item.objectId)).toEqual(['object-0', 'object-1', 'object-2'])
+  })
+
+  it('cuts a snippet to its own budget rather than carrying the note', () => {
+    const block = packLately({
+      rows: rows(1, { snippet: 'x'.repeat(500) }),
+      shown: 5,
+      snippetBytes: 40,
+      cap: 100_000,
+    })
+    expect(Buffer.byteLength(block!.recent[0]!.snippet!, 'utf8')).toBeLessThanOrEqual(40)
+  })
+
+  it('leaves a row with no snippet without one, rather than inventing an empty string', () => {
+    const block = packLately({ rows: rows(1), shown: 5, snippetBytes: 40, cap: 100_000 })
+    expect(block?.recent[0]).not.toHaveProperty('snippet')
+  })
+
+  /**
+   * The order is the meaning: newest first. A cap that skipped the row that did
+   * not fit and took an older, shorter one would answer a different question
+   * while looking like an answer to this one.
+   */
+  it('stops at the row that does not fit rather than reaching past it', () => {
+    const long = {
+      objectId: 'object-long',
+      kind: 'note',
+      title: 'y'.repeat(400),
+      tags: [],
+      updatedAt: '2026-09-10T00:00:09.000Z',
+    }
+    const short = {
+      objectId: 'object-short',
+      kind: 'note',
+      title: 'z',
+      tags: [],
+      updatedAt: '2026-09-10T00:00:08.000Z',
+    }
+    // Room for the short row on its own, and not for the long one in front of
+    // it. What comes back is neither, and that is the point: the second row is
+    // not offered a place the first could not take.
+    expect(
+      packLately({ rows: [short], vocabulary, shown: 5, snippetBytes: 40, cap: 340 })?.recent,
+    ).toHaveLength(1)
+    const block = packLately({ rows: [long, short], vocabulary, shown: 5, snippetBytes: 40, cap: 340 })
+    expect(block?.recent.map((item) => item.objectId)).toEqual([])
+  })
+
+  it('spends what is left on the vocabulary, and stops there too', () => {
+    const wide = [
+      { namespace: 'repo', tags: Array.from({ length: 200 }, (_u, i) => ({ tag: `repo:${'n'.repeat(20)}${i}`, count: 1 })) },
+      { namespace: 'topic', tags: [{ tag: 'topic:x', count: 1 }] },
+    ]
+    const block = packLately({ rows: rows(2), vocabulary: wide, shown: 5, snippetBytes: 40, cap: 1_500 })
+    expect(block?.recent).toHaveLength(2)
+    expect(block?.vocabulary?.[0]?.tags.length).toBeGreaterThan(0)
+    expect(block?.vocabulary?.[0]?.tags.length).toBeLessThan(200)
+    // The room ran out inside the first namespace, so there is none for a
+    // second heading either.
+    expect(block?.vocabulary).toHaveLength(1)
+  })
+
+  /**
+   * Absent, not empty. The exclusion an open cleanup job asks for is
+   * all-or-nothing — a list that came up short may still name the tag a purge
+   * exists to destroy — and an empty array reads as "this workspace uses no
+   * tags", which is a different and false statement.
+   */
+  it('omits the vocabulary half entirely when it was not answered', () => {
+    const block = packLately({ rows: rows(2), shown: 5, snippetBytes: 40, cap: 100_000 })
+    expect(block?.recent).toHaveLength(2)
+    expect(block).not.toHaveProperty('vocabulary')
+  })
+
+  it('still answers with the tags when nothing has been touched lately', () => {
+    const block = packLately({ rows: [], vocabulary, shown: 5, snippetBytes: 40, cap: 100_000 })
+    expect(block?.recent).toEqual([])
+    expect(block?.vocabulary).toHaveLength(2)
+  })
+
+  it('is nothing at all rather than an empty block, when neither half fits', () => {
+    expect(packLately({ rows: rows(3), vocabulary, shown: 5, snippetBytes: 40, cap: 10 })).toBeUndefined()
+  })
+
+  it('is nothing at all when there was nothing to say', () => {
+    expect(packLately({ rows: [], shown: 5, snippetBytes: 40, cap: 100_000 })).toBeUndefined()
+  })
+
+  it.each([64, 128, 256, 512, 1_024, 4_096])('never exceeds a cap of %i bytes', (cap) => {
+    const block = packLately({
+      rows: rows(5, { snippet: 'summary '.repeat(30) }),
+      vocabulary,
+      shown: 5,
+      snippetBytes: 160,
+      cap,
+    })
+    if (block) expect(Buffer.byteLength(JSON.stringify(block), 'utf8')).toBeLessThanOrEqual(cap)
+  })
+})
+
+/**
+ * Taking the block off an answer that cannot carry it.
+ *
+ * The guarantee is one-directional and it is the whole of what the block
+ * promises: it can be dropped, and dropping it changes nothing else. An answer
+ * that never had one comes back as nothing to drop, which is what tells the
+ * caller that the size problem is somewhere else.
+ */
+describe('dropping the block from an answer', () => {
+  it('returns the same answer without it', () => {
+    const value = { objectId: 'o-1', revisionId: 'r-1', lately: { readWith: 'x', recent: [] } }
+    expect(withoutLately(value)).toEqual({ objectId: 'o-1', revisionId: 'r-1' })
+  })
+
+  it('does not touch the answer it was given', () => {
+    const value = { objectId: 'o-1', lately: { readWith: 'x', recent: [] } }
+    withoutLately(value)
+    expect(value).toHaveProperty('lately')
+  })
+
+  it.each([
+    ['an answer with no such field', { objectId: 'o-1' }],
+    ['a field the resolver left null', { objectId: 'o-1', lately: null }],
+    ['a field that never arrived', { objectId: 'o-1', lately: undefined }],
+    ['a list', [1, 2, 3]],
+    ['nothing at all', null],
+    ['a string', 'plain'],
+  ])('says there is nothing to drop for %s', (_name, value) => {
+    expect(withoutLately(value)).toBeUndefined()
   })
 })

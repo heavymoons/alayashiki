@@ -13,6 +13,7 @@ MCP endpoint: `https://<your deployment>.lambda-url.<region>.on.aws/` with `Auth
 - Take tags from the vocabulary orient reports rather than minting a second name for something already named.
 - Looked inside a file somebody will ask about again: say what it was, with describe_file. Nothing else writes that down, so until you do the next reader has to fetch the bytes to find out what they are.
 - Files are answered only when asked for: find_context with kinds: ["file"] and an anchor shows what was put there, and what it is.
+- Every write and both searches answer with a lately block: what anyone here touched most recently, each row with the objectId that opens it, and the tags in use. Nothing sends it twice — read it when it arrives, or you learn nothing of what other agents did.
 
 ### What belongs where, and why they differ
 

@@ -12,6 +12,7 @@ import {
   CONTEXT_KINDS,
   DEFAULT_TASK_STATUS,
   DURABLE_TYPES,
+  LATELY_KINDS,
   MAX_CONTEXT_ANCHORS,
   MAX_TAGS_PER_OBJECT,
   MAX_TRANSACT_ACTIONS,
@@ -21,7 +22,7 @@ import {
   WORKSPACE_PURPOSES,
 } from './constants'
 import type { ContextKind } from './constants'
-import { utf8ByteLength } from './content'
+import { clampBytes, utf8ByteLength } from './content'
 import { finishedByTag } from './keys'
 import {
   TOPIC_NAMESPACE,
@@ -1191,6 +1192,193 @@ export const normalizeProjectScope = (scope: readonly string[]): string[] => {
     throw new Error(`a workspace may name at most ${MAX_PROJECT_SCOPE} projects`)
   }
   return projects
+}
+
+/**
+ * What has happened here lately, and the words in use, as it rides on an answer.
+ *
+ * ==== which answers carry it ====
+ *
+ * The ones an agent already calls in the course of working: the writes, the two
+ * searches. `get_updates` is not among them — it *is* the feed, and a feed does
+ * not need a feed on it — and neither is `get_object`, a listing or anything to
+ * do with files, where the caller named exactly what it wanted and giving it
+ * more is the fault the file rules were written to stop.
+ *
+ * Named by resolver field rather than by tool, because the resolver is what
+ * assembles it. The tool layer's job is to ask for it in its selection, and the
+ * test that ties the two together reads this list.
+ */
+export const FIELDS_CARRYING_LATELY = [
+  'blockTask',
+  'capture',
+  'claimTask',
+  'clarifyTask',
+  'completeTask',
+  'createObject',
+  'findContext',
+  'orient',
+  'recordFinding',
+  'recordProgress',
+  'updateObject',
+] as const
+
+export const carriesLately = (fieldName: string): boolean =>
+  (FIELDS_CARRYING_LATELY as readonly string[]).includes(fieldName)
+
+/** The one field name the block travels under, from the resolver to the wire. */
+export const LATELY_FIELD = 'lately'
+
+/**
+ * One row of it: what changed, and the id that opens it.
+ *
+ * The `objectId` is the load-bearing half. Without it a reader who wants the
+ * whole of a finding has only its title to go on, and the route from a title
+ * back to an object runs through the tags — where a retired finding carries an
+ * `objectId:` link to whatever replaced it. Following that link reads the
+ * version that was superseded, confidently. The hook had to be taught this
+ * separately; a row that carries its own id cannot be read the wrong way.
+ */
+export type LatelyRow = {
+  objectId: string
+  kind: string
+  title: string
+  snippet?: string
+  tags: string[]
+  updatedAt: string
+}
+
+export type LatelyNamespace = { namespace: string; tags: { tag: string; count: number }[] }
+
+export type Lately = {
+  /** What to do with a row. A list of ids says nothing about how to read one. */
+  readWith: string
+  recent: LatelyRow[]
+  /**
+   * Absent rather than empty when it could not be answered whole — the tags an
+   * open cleanup job still owes a correction on have to come out first, and a
+   * list that came up short is a list with one of those possibly still in it.
+   */
+  vocabulary?: LatelyNamespace[]
+}
+
+export const LATELY_READ_WITH =
+  'what others changed here, not what you asked for: read one in full with get_object and the ' +
+  'objectId on its row, and get_updates for the rest'
+
+/**
+ * Whether a row of `byWorkspaceUpdated` belongs in the block.
+ *
+ * Notes and tasks. That index carries files and directories too, and answering
+ * with those would put a file in front of a caller who did not ask for one —
+ * the rule `find_context` keeps, arrived at in #23, and worth no less here for
+ * being arrived at somewhere else. Tombstones and files still being uploaded
+ * are not news either: one is gone and the other is not there yet.
+ */
+export const belongsInLately = (object: {
+  kind?: unknown
+  deletedAt?: unknown
+  pendingUntil?: unknown
+}): boolean =>
+  (LATELY_KINDS as readonly string[]).includes(String(object.kind)) &&
+  !object.deletedAt &&
+  !object.pendingUntil
+
+/**
+ * The block, packed to a byte cap: rows first, then as much vocabulary as fits.
+ *
+ * Rows first because they are the part that changes. The vocabulary is close to
+ * the same on every call and a session that misses it once loses nothing; a row
+ * dropped is a piece of news that has no second chance, since nothing here
+ * keeps a cursor and nothing will offer it again.
+ *
+ * A row that does not fit ends the list rather than being skipped over. The
+ * order is newest first and it means something — "here is what has happened,
+ * most recent first" — so filling the gap with an older row that happens to be
+ * shorter answers a different question.
+ *
+ * Nothing at all comes back as nothing, not as an empty block: an agent shown
+ * an empty `recent` beside an absent `vocabulary` would read it as a quiet
+ * workspace rather than as a cap with no room in it.
+ */
+export const packLately = (input: {
+  rows: readonly LatelyRow[]
+  /** Absent when the exclusion could not be applied. Not the same as none. */
+  vocabulary?: readonly LatelyNamespace[]
+  shown: number
+  snippetBytes: number
+  cap: number
+}): Lately | undefined => {
+  const block: Lately = { readWith: LATELY_READ_WITH, recent: [] }
+  const overCap = () => utf8ByteLength(JSON.stringify(block)) > input.cap
+  if (overCap()) return undefined
+
+  for (const row of input.rows.slice(0, input.shown)) {
+    block.recent.push({
+      objectId: row.objectId,
+      kind: row.kind,
+      title: row.title,
+      ...(row.snippet === undefined ? {} : { snippet: clampBytes(row.snippet, input.snippetBytes) }),
+      tags: row.tags,
+      updatedAt: row.updatedAt,
+    })
+    if (overCap()) {
+      block.recent.pop()
+      break
+    }
+  }
+
+  if (input.vocabulary) {
+    const namespaces: LatelyNamespace[] = []
+    block.vocabulary = namespaces
+    for (const group of input.vocabulary) {
+      const tags: { tag: string; count: number }[] = []
+      namespaces.push({ namespace: group.namespace, tags })
+      // The heading costs bytes of its own, so a namespace can be the thing
+      // that does not fit even before its first tag is counted.
+      if (overCap()) {
+        namespaces.pop()
+        break
+      }
+      for (const tag of group.tags) {
+        tags.push(tag)
+        if (overCap()) {
+          tags.pop()
+          break
+        }
+      }
+      // A namespace naming nothing is a heading over an empty list; the room
+      // ran out inside it, so there is none for the next one either.
+      if (tags.length === 0) {
+        namespaces.pop()
+        break
+      }
+    }
+    if (namespaces.length === 0) delete block.vocabulary
+  }
+
+  if (block.recent.length === 0 && block.vocabulary === undefined) return undefined
+  return block
+}
+
+/**
+ * The same answer with the block taken off, for when the payload cannot carry it.
+ *
+ * Returns nothing when there was nothing to take off, which is what tells the
+ * caller that dropping it would not help — the answer is over the ceiling on
+ * its own, and that is a different problem with a different reply. A `lately`
+ * that came back null counts as nothing to take off, for the same reason.
+ *
+ * What this guarantees is the whole point of the block being optional: it can
+ * never cost a caller the confirmation of a write that already happened.
+ */
+export const withoutLately = (value: unknown): Record<string, unknown> | undefined => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  if (record[LATELY_FIELD] === undefined || record[LATELY_FIELD] === null) return undefined
+  const rest = { ...record }
+  delete rest[LATELY_FIELD]
+  return rest
 }
 
 export type PlacementAdvice = {
