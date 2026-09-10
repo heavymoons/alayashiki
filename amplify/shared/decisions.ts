@@ -1418,40 +1418,68 @@ export const packLately = (input: {
   if (input.vocabulary) {
     const namespaces: LatelyNamespace[] = []
     block.vocabulary = namespaces
-    for (const group of input.vocabulary) {
-      const tags: { tag: string; count: number }[] = []
-      namespaces.push({ namespace: group.namespace, tags })
-      // The heading costs bytes of its own, so a namespace can be the thing
-      // that does not fit even before its first tag is counted.
-      if (overCap()) {
-        namespaces.pop()
-        break
-      }
-      for (const tag of group.tags) {
-        tags.push(tag)
+    // An empty vocabulary is still bytes — the field name, and its brackets.
+    // Assigning it and then only checking the cap inside the loop meant a list
+    // with nothing in it was never checked at all, and a block already at the
+    // cap came back over it.
+    if (overCap()) {
+      delete block.vocabulary
+    } else {
+      for (const group of input.vocabulary) {
+        const tags: { tag: string; count: number }[] = []
+        namespaces.push({ namespace: group.namespace, tags })
+        // The heading costs bytes of its own, so a namespace can be the thing
+        // that does not fit even before its first tag is counted.
         if (overCap()) {
-          tags.pop()
+          namespaces.pop()
+          break
+        }
+        for (const tag of group.tags) {
+          tags.push(tag)
+          if (overCap()) {
+            tags.pop()
+            break
+          }
+        }
+        // A namespace naming nothing is a heading over an empty list; the room
+        // ran out inside it, so there is none for the next one either.
+        if (tags.length === 0) {
+          namespaces.pop()
           break
         }
       }
-      // A namespace naming nothing is a heading over an empty list; the room
-      // ran out inside it, so there is none for the next one either.
-      if (tags.length === 0) {
-        namespaces.pop()
-        break
-      }
+      // Answered and empty is a fact worth keeping — this workspace uses no
+      // tags. Cut to nothing by the cap is not that fact, and says so by being
+      // absent.
+      if (namespaces.length === 0 && input.vocabulary.length > 0) delete block.vocabulary
     }
-    // Answered and empty is a fact worth keeping — this workspace uses no tags.
-    // Cut to nothing by the cap is not that fact, and says so by being absent.
-    if (namespaces.length === 0 && input.vocabulary.length > 0) delete block.vocabulary
   }
 
   if (block.recent.length === 0 && block.vocabulary === undefined) return undefined
   return block
 }
 
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+
+const carriesBlock = (record: Record<string, unknown>): boolean =>
+  record[LATELY_FIELD] !== undefined && record[LATELY_FIELD] !== null
+
 /**
  * The same answer with the block taken off, for when the payload cannot carry it.
+ *
+ * **It is inside the root field, not beside it.** A tool's value is what
+ * AppSync put in `payload.data` — `{ createObject: { objectId, revisionId,
+ * lately } }` — so a rule that looked at the top level found no `lately` on any
+ * real answer and reported "nothing to drop" every single time. The guarantee
+ * this function exists for was therefore false in production while every test
+ * agreed it held, because the tests handed it the shape it was looking for.
+ *
+ * So both levels, and every root field rather than an assumed one: a document
+ * here names one, but nothing in the shape says so, and a rule that assumed it
+ * would be wrong in exactly the silent way this one already was.
  *
  * Returns nothing when there was nothing to take off, which is what tells the
  * caller that dropping it would not help — the answer is over the ceiling on
@@ -1462,13 +1490,66 @@ export const packLately = (input: {
  * never cost a caller the confirmation of a write that already happened.
  */
 export const withoutLately = (value: unknown): Record<string, unknown> | undefined => {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
-  const record = value as Record<string, unknown>
-  if (record[LATELY_FIELD] === undefined || record[LATELY_FIELD] === null) return undefined
-  const rest = { ...record }
-  delete rest[LATELY_FIELD]
-  return rest
+  const record = asRecord(value)
+  if (!record) return undefined
+
+  let dropped = false
+  const rest: Record<string, unknown> = {}
+  for (const [key, inner] of Object.entries(record)) {
+    if (key === LATELY_FIELD && carriesBlock(record)) {
+      dropped = true
+      continue
+    }
+    const nested = asRecord(inner)
+    if (nested && carriesBlock(nested)) {
+      const kept = { ...nested }
+      delete kept[LATELY_FIELD]
+      rest[key] = kept
+      dropped = true
+      continue
+    }
+    rest[key] = inner
+  }
+  return dropped ? rest : undefined
 }
+
+/**
+ * Whether there is time to ask for the block, given what the rest of the
+ * request still has to do.
+ *
+ * A deadline on one fetch bounds one fetch. It does not bound twenty of them:
+ * an MCP batch answers up to twenty requests in sequence inside one Lambda, and
+ * each waiting its own deadline for the news spends the whole invocation on
+ * waiting alone. Every write commits, every block is correctly omitted, and the
+ * batch still never returns — which is the same loss the per-call deadline was
+ * added to prevent, arriving by a route the per-call deadline cannot see.
+ *
+ * So the batch keeps the clock. Asked once per request against the time that is
+ * actually left, so it self-corrects: a few slow calls at the front make it
+ * stop asking for the rest, and a fast batch never stops at all.
+ *
+ * The reserve is what the remaining calls need *without* the news, plus the
+ * reply. `callsLeft` counts this one.
+ */
+export const latelyAffordable = (input: {
+  msLeft: number
+  callsLeft: number
+  deadlineMs: number
+  perCallMs: number
+  replyMs: number
+}): boolean =>
+  input.msLeft - input.deadlineMs >= input.callsLeft * input.perCallMs + input.replyMs
+
+/**
+ * How long the fetch may take, given the constant and the time it really has.
+ *
+ * The smaller of the two. A constant alone is an assumption about how much of
+ * the invocation is left, and a resolver reached near the end of one has less
+ * than it thinks. Never negative: no time is no time, and the caller reads that
+ * as "do not ask at all".
+ */
+export const latelyDeadline = (input: { msLeft: number; cap: number; reserve: number }): number =>
+  Math.max(0, Math.min(input.cap, input.msLeft - input.reserve))
 
 export type PlacementAdvice = {
   advice: string

@@ -8,7 +8,7 @@ import {
   LATELY_ROWS_SHOWN,
   WORKSPACE_ID,
 } from '../../shared/constants'
-import { FIELDS_CARRYING_LATELY } from '../../shared/decisions'
+import { FIELDS_CARRYING_LATELY, withoutLately } from '../../shared/decisions'
 import { startDdbProxy } from '../../testing/ddb'
 import type { DdbEvent, DdbProxy } from '../../testing/ddb'
 import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
@@ -37,7 +37,10 @@ const client = localClient()
 const db = DynamoDBDocumentClient.from(client)
 const env = tableEnvironment(suffix)
 
-type Handler = (event: unknown) => Promise<Record<string, unknown>>
+type Handler = (
+  event: unknown,
+  context?: { getRemainingTimeInMillis?: () => number },
+) => Promise<Record<string, unknown>>
 let handler: Handler
 let proxy: DdbProxy
 
@@ -75,17 +78,25 @@ const call = (
   typeName: 'Query' | 'Mutation',
   fieldName: string,
   args: Record<string, unknown>,
-  how: { as?: 'agent' | 'person'; info?: { selectionSetList?: string[] | null } } = {},
+  how: {
+    as?: 'agent' | 'person'
+    info?: { selectionSetList?: string[] | null }
+    /** What the invocation has left, where a test is about the clock. */
+    msLeft?: number
+  } = {},
 ) =>
-  handler({
-    typeName,
-    fieldName,
-    // An agent names the actor it verified; a person may not, and the resolver
-    // discards the claim if they try.
-    arguments: how.as === 'person' ? args : { ...args, actorId: member },
-    identity: how.as === 'person' ? PERSON : AGENT,
-    info: how.info,
-  }) as unknown as Promise<Answer>
+  handler(
+    {
+      typeName,
+      fieldName,
+      // An agent names the actor it verified; a person may not, and the
+      // resolver discards the claim if they try.
+      arguments: how.as === 'person' ? args : { ...args, actorId: member },
+      identity: how.as === 'person' ? PERSON : AGENT,
+      info: how.info,
+    },
+    how.msLeft === undefined ? undefined : { getRemainingTimeInMillis: () => how.msLeft! },
+  ) as unknown as Promise<Answer>
 
 /** A write whose only purpose is to be answered — every test needs one. */
 let written = 0
@@ -595,6 +606,82 @@ describe.skipIf(!available)('which answers carry it', () => {
     })
     expect(answer.lately).toBeUndefined()
     expect(answer.objectId).toBe(note.objectId)
+  })
+})
+
+/**
+ * The shape the MCP layer actually has to take the block out of.
+ *
+ * `callAppSync` returns `payload.data`, so a tool's value is
+ * `{ createObject: <this answer> }` — the block is **inside** the root field.
+ * A rule that looked at the top level found nothing to drop on every real
+ * answer, and the unit tests agreed because their fixture was flat.
+ *
+ * This is the tie between the two: the answer here comes from the resolver, and
+ * the rule that has to lighten it is the real one. If the resolver ever moves
+ * the field, or the rule ever stops finding it, this fails — and neither of
+ * those can be noticed from a hand-written fixture.
+ */
+describe.skipIf(!available)('the block can actually be taken off a real answer', () => {
+  it('is inside the root field, and the drop rule finds it there', async () => {
+    const answer = await write('an answer somebody may have to lighten')
+    expect(answer.lately).toBeDefined()
+
+    const asMcpSeesIt = { createObject: answer }
+    const lighter = withoutLately(asMcpSeesIt) as { createObject?: Record<string, unknown> }
+    expect(lighter).toBeDefined()
+    expect(lighter.createObject).not.toHaveProperty('lately')
+    // And nothing else went with it: the confirmation is the part that must
+    // survive, which is the whole reason the block is the thing that gives way.
+    expect(lighter.createObject).toMatchObject({
+      objectId: answer.objectId,
+      revisionId: answer.revisionId,
+    })
+  })
+})
+
+/**
+ * The deadline is the smaller of the constant and the time there really is.
+ *
+ * A constant alone is an assumption about how much of an invocation is left,
+ * and a resolver reached near the end of one has less than it assumes. This is
+ * the second guard: the first is the MCP layer's, which stops asking at all
+ * when a batch cannot afford twenty of these.
+ */
+describe.skipIf(!available)('a resolver near the end of its invocation', () => {
+  const indexReads = () => {
+    const seen: DdbEvent[] = []
+    proxy.onRequest = (event) => {
+      if (event.operation === 'Query' && event.index === 'byWorkspaceUpdated') seen.push(event)
+    }
+    return seen
+  }
+
+  it('does not go looking when there is no time left to look', async () => {
+    const reads = indexReads()
+    const answer = await call(
+      'Mutation',
+      'createObject',
+      { kind: 'note', title: 'written with the clock nearly out', content: 'body' },
+      { msLeft: 200 },
+    )
+    proxy.onRequest = undefined
+
+    expect(answer).toMatchObject({ objectId: expect.any(String), revisionId: expect.any(String) })
+    expect(answer.lately).toBeUndefined()
+    // No deadline at all rather than a short one: the remaining time belongs to
+    // the reply, and the write has already committed.
+    expect(reads).toHaveLength(0)
+  })
+
+  it('still asks when there is plenty', async () => {
+    const answer = await call(
+      'Mutation',
+      'createObject',
+      { kind: 'note', title: 'written with time to spare', content: 'body' },
+      { msLeft: 30_000 },
+    )
+    expect(answer.lately).toBeDefined()
   })
 })
 

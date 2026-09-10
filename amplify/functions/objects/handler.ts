@@ -28,6 +28,7 @@ import {
   LATELY_DEADLINE_MS,
   LATELY_MAX_BYTES,
   LATELY_MAX_PAGES,
+  LATELY_RESOLVER_RESERVE_MS,
   LATELY_ROWS_READ,
   LATELY_ROWS_SHOWN,
   LATELY_SNIPPET_BYTES,
@@ -108,6 +109,7 @@ import {
   SUBJECT_PREFIX,
   belongsInLately,
   carriesLately,
+  latelyDeadline,
   latelyReachesCaller,
   packLately,
   selectsLately,
@@ -3808,16 +3810,23 @@ const LATE = Symbol('lately.deadline')
  * without ever throwing. When the clock wins, the answer goes out without the
  * block. The read carries on and its result is discarded, which is the right
  * trade — the thing being protected is the reply to a write that happened.
+ *
+ * The deadline is passed in rather than read from the constant, because the
+ * constant is a cap and not an entitlement: a resolver reached near the end of
+ * an invocation has less time than it assumes, and this is the part that gives
+ * way. This is the second guard, for one slow call; the first is the MCP
+ * layer's, which stops asking at all when a batch cannot afford twenty of
+ * these.
  */
-const latelyFor = async (where: string): Promise<{ lately?: Lately }> => {
+const latelyFor = async (where: string, ms: number): Promise<{ lately?: Lately }> => {
   let timer: ReturnType<typeof setTimeout> | undefined
   const deadline = new Promise<typeof LATE>((resolve) => {
-    timer = setTimeout(() => resolve(LATE), LATELY_DEADLINE_MS)
+    timer = setTimeout(() => resolve(LATE), ms)
   })
   try {
     const answer = await Promise.race([latelyBlock(where), deadline])
     if (answer === LATE) {
-      console.error(JSON.stringify({ event: 'lately.deadline', where, ms: LATELY_DEADLINE_MS }))
+      console.error(JSON.stringify({ event: 'lately.deadline', where, ms }))
       return {}
     }
     return answer ? { lately: answer } : {}
@@ -6218,7 +6227,17 @@ const route = async (event: ResolverEvent<never>): Promise<unknown> => {
  * answer it is added to, and the only way to hold to that is to have nothing to
  * add until the answer exists.
  */
-export const handler = async (event: ResolverEvent<never>) => {
+export const handler = async (
+  event: ResolverEvent<never>,
+  /**
+   * The invocation's own clock, where the platform provides one.
+   *
+   * Optional because a test drives this directly and because nothing above it
+   * depends on it: with no clock the deadline is the constant, which is what it
+   * was before this existed.
+   */
+  context?: { getRemainingTimeInMillis?: () => number },
+) => {
   const answer = await route(event)
   if (!carriesLately(event.fieldName)) return answer
   // Not for a person at a screen. They have `/search`, the notes and tasks
@@ -6234,5 +6253,14 @@ export const handler = async (event: ResolverEvent<never>) => {
   // is here to take at their word a caller that can narrow, and it costs
   // nothing while none can.
   if (!selectsLately(event.info?.selectionSetList)) return answer
-  return { ...(answer as Record<string, unknown>), ...(await latelyFor(event.fieldName)) }
+  // The smaller of the constant and what this invocation actually has left.
+  // None left is not a short deadline, it is no fetch: the write has committed
+  // and the reply is what the remaining time is for.
+  const ms = latelyDeadline({
+    msLeft: context?.getRemainingTimeInMillis?.() ?? Number.POSITIVE_INFINITY,
+    cap: LATELY_DEADLINE_MS,
+    reserve: LATELY_RESOLVER_RESERVE_MS,
+  })
+  if (ms <= 0) return answer
+  return { ...(answer as Record<string, unknown>), ...(await latelyFor(event.fieldName, ms)) }
 }

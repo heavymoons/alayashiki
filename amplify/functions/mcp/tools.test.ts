@@ -372,4 +372,35 @@ describe('which tools an agent sees it on', () => {
   ])('%s does not', async (name, args) => {
     expect(await documentFor(name, args)).not.toContain('lately {')
   })
+
+  /**
+   * And every one of them sends the document without it when told there is no
+   * time.
+   *
+   * This is what the whole-invocation budget actually does: not "assemble and
+   * discard", but *do not ask*, so the resolver's selection gate skips the
+   * reads. A tool that ignored the flag would keep the reads and the waiting,
+   * and nothing about its answer would look different.
+   */
+  it.each([
+    ['create_object', { kind: 'note', title: 't' }],
+    ['update_object', { objectId: 'o-1', expectedRevisionId: 'r-1' }],
+    ['capture', { items: ['one'] }],
+    ['record_progress', { project: 'p', summary: 's' }],
+    ['record_finding', { anchors: ['repo:x'], type: 'research', title: 't', content: 'c', holds: 'here', subject: 's' }],
+    ['claim_task', { objectId: 'o-1' }],
+    ['complete_task', { objectId: 'o-1' }],
+    ['block_task', { objectId: 'o-1' }],
+    ['clarify_task', { objectId: 'o-1', status: 'next', criteria: 'done when green' }],
+    ['find_context', { anchors: ['repo:x'] }],
+  ])('%s stops asking for it when there is no time', async (name, args) => {
+    callAppSync.mockClear()
+    callAppSync.mockResolvedValue({})
+    await toolByName.get(name)!.handler(args, ctx, 0, false)
+    const document = String(callAppSync.mock.calls[0]?.[0])
+    expect(document).not.toContain('lately {')
+    // The rest of the document is untouched: this asks for less, not for
+    // something else.
+    expect(document).toContain('objectId')
+  })
 })

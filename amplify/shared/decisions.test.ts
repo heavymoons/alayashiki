@@ -10,6 +10,8 @@ import {
 import {
   FIELDS_CARRYING_LATELY,
   LATELY_READ_WITH,
+  latelyAffordable,
+  latelyDeadline,
   latelyReachesCaller,
   selectsLately,
   MAX_PROJECT_SCOPE,
@@ -1770,6 +1772,28 @@ describe('packing the block under a byte cap', () => {
     expect(block?.vocabulary).toEqual([])
   })
 
+  /**
+   * An empty vocabulary is still bytes.
+   *
+   * `,"vocabulary":[]` is sixteen of them, and assigning it and then only
+   * checking the cap inside the loop meant a list with nothing in it was never
+   * checked at all. Five rows landing exactly on the cap came back over it —
+   * the one thing the cap exists to stop.
+   */
+  it('does not overflow the cap by adding an empty vocabulary to a full block', () => {
+    // The rows alone come to exactly the cap, so anything at all beside them
+    // is over it.
+    const full = packLately({ rows: rows(5), shown: 5, snippetBytes: 40, cap: 100_000 })
+    const cap = Buffer.byteLength(JSON.stringify(full), 'utf8')
+
+    const block = packLately({ rows: rows(5), vocabulary: [], shown: 5, snippetBytes: 40, cap })
+    expect(Buffer.byteLength(JSON.stringify(block), 'utf8')).toBeLessThanOrEqual(cap)
+    // Absent, not empty: there was no room to say anything, which is "cannot
+    // say" rather than "there are none".
+    expect(block).not.toHaveProperty('vocabulary')
+    expect(block?.recent).toHaveLength(5)
+  })
+
   it('omits it when there were tags and no room for any of them', () => {
     // Not empty: an empty list here would claim the workspace uses no tags,
     // which is a statement about the workspace rather than about the cap.
@@ -1816,15 +1840,142 @@ describe('dropping the block from an answer', () => {
     expect(value).toHaveProperty('lately')
   })
 
+  /**
+   * The shape it actually meets, which is not the shape it was written for.
+   *
+   * `callAppSync` returns `payload.data`, so a tool's value is
+   * `{ createObject: { …, lately } }` — the block is inside the root field. A
+   * rule that looked only at the top level found nothing to drop on every real
+   * answer, and every test agreed with it because every fixture was flat.
+   */
+  it('takes it out of the root field a GraphQL answer puts it in', () => {
+    const value = {
+      createObject: { objectId: 'o-1', revisionId: 'r-1', lately: { readWith: 'x', recent: [] } },
+    }
+    expect(withoutLately(value)).toEqual({
+      createObject: { objectId: 'o-1', revisionId: 'r-1' },
+    })
+  })
+
+  it.each([
+    ['recordFinding'],
+    ['claimTask'],
+    ['capture'],
+    ['findContext'],
+  ])('takes it out of %s too, whatever the root field is called', (field) => {
+    const value = { [field]: { objectId: 'o-1', lately: { readWith: 'x', recent: [] } } }
+    expect(withoutLately(value)).toEqual({ [field]: { objectId: 'o-1' } })
+  })
+
+  it('leaves everything else in the root field alone', () => {
+    const value = {
+      recordFinding: {
+        objectId: 'o-1',
+        placement: { advice: 'here' },
+        openTasks: [{ objectId: 't-1' }],
+        lately: { readWith: 'x', recent: [] },
+      },
+    }
+    // The block is optional and the rest of the answer is not. Taking the news
+    // off must not take `placement` or `openTasks` with it.
+    expect(withoutLately(value)).toEqual({
+      recordFinding: {
+        objectId: 'o-1',
+        placement: { advice: 'here' },
+        openTasks: [{ objectId: 't-1' }],
+      },
+    })
+  })
+
   it.each([
     ['an answer with no such field', { objectId: 'o-1' }],
+    ['a root field with no such field', { createObject: { objectId: 'o-1' } }],
     ['a field the resolver left null', { objectId: 'o-1', lately: null }],
+    ['a root field the resolver left null', { createObject: { objectId: 'o-1', lately: null } }],
     ['a field that never arrived', { objectId: 'o-1', lately: undefined }],
     ['a list', [1, 2, 3]],
     ['nothing at all', null],
     ['a string', 'plain'],
   ])('says there is nothing to drop for %s', (_name, value) => {
     expect(withoutLately(value)).toBeUndefined()
+  })
+})
+
+/**
+ * Whether there is time for the news, over a whole invocation rather than one
+ * call.
+ *
+ * A deadline on one fetch bounds one fetch. Twenty of them in sequence inside
+ * one thirty-second Lambda are bounded by nothing: every write commits, every
+ * block is correctly omitted, and the batch never returns — the same loss the
+ * per-call deadline exists to prevent, by a route it cannot see.
+ */
+describe('whether an invocation can still afford the news', () => {
+  const ask = (over: Partial<Parameters<typeof latelyAffordable>[0]>) =>
+    latelyAffordable({
+      msLeft: 30_000,
+      callsLeft: 20,
+      deadlineMs: 1_500,
+      perCallMs: 1_000,
+      replyMs: 1_000,
+      ...over,
+    })
+
+  it.each([
+    ['a fresh batch of twenty', {}, true],
+    ['a fresh single call', { callsLeft: 1 }, true],
+    // 23,000 - 1,500 = 21,500 against 20 x 1,000 + 1,000 = 21,000.
+    ['a batch that has already spent most of its time', { msLeft: 23_000 }, true],
+    ['the same batch a moment later', { msLeft: 22_000 }, false],
+    ['almost no time left, and one call to make', { msLeft: 3_000, callsLeft: 1 }, false],
+    ['exactly enough', { msLeft: 22_500, callsLeft: 20 }, true],
+    ['one millisecond short of enough', { msLeft: 22_499, callsLeft: 20 }, false],
+    // No clock at all: the shape everything had before this existed.
+    ['a caller with no clock', { msLeft: Number.POSITIVE_INFINITY }, true],
+  ])('%s', (_name, over, expected) => {
+    expect(ask(over)).toBe(expected)
+  })
+
+  /**
+   * The property the whole rule is for: twenty calls cannot each wait.
+   *
+   * Walked rather than asserted at a point, because the danger is cumulative
+   * and a single call never shows it.
+   */
+  it('stops asking before the waiting could spend the invocation', () => {
+    const deadlineMs = 1_500
+    let msLeft = 30_000
+    let waited = 0
+    for (let callsLeft = 20; callsLeft > 0; callsLeft -= 1) {
+      const affordable = latelyAffordable({
+        msLeft,
+        callsLeft,
+        deadlineMs,
+        perCallMs: 1_000,
+        replyMs: 1_000,
+      })
+      // The worst case for each call: the fetch runs to its deadline.
+      const spent = affordable ? deadlineMs : 50
+      if (affordable) waited += deadlineMs
+      msLeft -= spent
+    }
+    expect(waited).toBeLessThan(30_000)
+    // And something is left for the reply, which is the point of the reserve.
+    expect(msLeft).toBeGreaterThan(1_000)
+  })
+})
+
+describe('how long one fetch may take', () => {
+  it.each([
+    ['the constant, when there is plenty of time', { msLeft: 30_000 }, 1_500],
+    ['what is left, when that is less', { msLeft: 3_000 }, 1_000],
+    ['nothing, when the reserve is all there is', { msLeft: 2_000 }, 0],
+    // Never negative: no time is no time, and the caller reads that as "do not
+    // ask at all" rather than as a deadline in the past.
+    ['nothing, when there is less than the reserve', { msLeft: 500 }, 0],
+    ['the constant, for a caller with no clock', { msLeft: Number.POSITIVE_INFINITY }, 1_500],
+  ])('%s', (_name, over, expected) => {
+    expect(latelyDeadline({ cap: 1_500, reserve: 2_000, ...over })).toBe(expected)
   })
 })
 

@@ -34,6 +34,15 @@ export type Tool = {
      * shrinks as a batch is answered. Only a tool that carries bytes reads it.
      */
     budgetRemaining: number,
+    /**
+     * Whether there is time in this invocation to ask for the news.
+     *
+     * False sends the document that does not select it, which is what makes the
+     * resolver's selection gate skip the reads entirely rather than doing them
+     * and being ignored. Absent means "no reason to hurry" — the safe
+     * direction, and what a caller with no clock gets.
+     */
+    askForLately?: boolean,
   ) => Promise<unknown>
 }
 
@@ -57,6 +66,31 @@ const STORAGE_RULES =
  * nothing. `FIELDS_CARRYING_LATELY` says which of them, and the test beside
  * this holds the two together.
  */
+/**
+ * The same document with the block unselected, derived rather than written out.
+ *
+ * Two hand-written documents per carrying tool would be twenty places for the
+ * pair to drift, and the drift would be invisible: a document that quietly
+ * stopped selecting the block looks exactly like a workspace where nothing has
+ * happened. Taking the one selection out of the one document cannot drift.
+ */
+export const withoutLatelySelection = (document: string): string =>
+  document.split(LATELY).join('')
+
+/**
+ * Sends a document that carries the news, or the same one without it.
+ *
+ * One implementation for all ten, because the choice is one rule. Each tool
+ * still names its own document and builds its own variables — those really do
+ * differ — but what "no time for the news" means does not.
+ */
+const carrying = <T>(
+  document: string,
+  variables: Record<string, unknown>,
+  askForLately: boolean | undefined,
+): Promise<T> =>
+  callAppSync<T>(askForLately === false ? withoutLatelySelection(document) : document, variables)
+
 const LATELY = `lately {
       readWith
       cutShort
@@ -659,7 +693,8 @@ export const tools: Tool[] = [
       required: ['objectId', 'status', 'criteria'],
     },
     readOnly: false,
-    handler: async (args, ctx) => callAppSync(clarifyTask, { ...args, ...ctx }),
+    handler: async (args, ctx, _budget, askForLately) =>
+      carrying(clarifyTask, { ...args, ...ctx }, askForLately),
   },
   {
     name: 'claim_task',
@@ -679,7 +714,8 @@ export const tools: Tool[] = [
       required: ['objectId'],
     },
     readOnly: false,
-    handler: async (args, ctx) => callAppSync(claimTask, { ...args, ...ctx }),
+    handler: async (args, ctx, _budget, askForLately) =>
+      carrying(claimTask, { ...args, ...ctx }, askForLately),
   },
   {
     name: 'complete_task',
@@ -708,7 +744,8 @@ export const tools: Tool[] = [
       required: ['objectId'],
     },
     readOnly: false,
-    handler: async (args, ctx) => callAppSync(completeTask, { ...args, ...ctx }),
+    handler: async (args, ctx, _budget, askForLately) =>
+      carrying(completeTask, { ...args, ...ctx }, askForLately),
   },
   {
     name: 'block_task',
@@ -728,7 +765,8 @@ export const tools: Tool[] = [
       required: ['objectId'],
     },
     readOnly: false,
-    handler: async (args, ctx) => callAppSync(blockTask, { ...args, ...ctx }),
+    handler: async (args, ctx, _budget, askForLately) =>
+      carrying(blockTask, { ...args, ...ctx }, askForLately),
   },
   {
     name: 'capture',
@@ -762,7 +800,8 @@ export const tools: Tool[] = [
       required: ['items'],
     },
     readOnly: false,
-    handler: async (args, ctx) => callAppSync(captureMutation, { ...args, ...ctx }),
+    handler: async (args, ctx, _budget, askForLately) =>
+      carrying(captureMutation, { ...args, ...ctx }, askForLately),
   },
   {
     name: 'list_tasks',
@@ -1152,7 +1191,8 @@ export const tools: Tool[] = [
       required: ['anchors'],
     },
     readOnly: true,
-    handler: async (args, ctx) => callAppSync(findContext, { ...args, actorId: ctx.actorId }),
+    handler: async (args, ctx, _budget, askForLately) =>
+      carrying(findContext, { ...args, actorId: ctx.actorId }, askForLately),
   },
   {
     name: 'record_finding',
@@ -1222,7 +1262,8 @@ export const tools: Tool[] = [
       required: ['anchors', 'type', 'title', 'content', 'holds', 'subject'],
     },
     readOnly: false,
-    handler: async (args, ctx) => callAppSync(recordFinding, { ...args, ...ctx }),
+    handler: async (args, ctx, _budget, askForLately) =>
+      carrying(recordFinding, { ...args, ...ctx }, askForLately),
   },
   {
     name: 'orient',
@@ -1291,7 +1332,8 @@ export const tools: Tool[] = [
       required: ['project', 'summary'],
     },
     readOnly: false,
-    handler: async (args, ctx) => callAppSync(recordProgress, { ...args, ...ctx }),
+    handler: async (args, ctx, _budget, askForLately) =>
+      carrying(recordProgress, { ...args, ...ctx }, askForLately),
   },
   {
     name: 'list_objects',
@@ -1354,7 +1396,8 @@ export const tools: Tool[] = [
       required: ['kind', 'title'],
     },
     readOnly: false,
-    handler: async (args, ctx) => callAppSync(createObject, { ...args, ...ctx }),
+    handler: async (args, ctx, _budget, askForLately) =>
+      carrying(createObject, { ...args, ...ctx }, askForLately),
   },
   {
     name: 'update_object',
@@ -1377,7 +1420,7 @@ export const tools: Tool[] = [
       required: ['objectId', 'expectedRevisionId'],
     },
     readOnly: false,
-    handler: async (args, ctx) => {
+    handler: async (args, ctx, _budget, askForLately) => {
       // The schema already leaves these out, but a caller can send whatever it
       // likes: `tools/call` hands `arguments` to this handler unexamined, so an
       // agent copying an older call, or a client that never looked at the
@@ -1396,7 +1439,7 @@ export const tools: Tool[] = [
       if ('dueAt' in args) {
         throw new Error('update_object does not take dueAt: use clarify_task to set it.')
       }
-      return callAppSync(updateObject, { ...args, ...ctx })
+      return carrying(updateObject, { ...args, ...ctx }, askForLately)
     },
   },
   {

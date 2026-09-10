@@ -344,6 +344,28 @@ export const LATELY_MAX_BYTES = 6_144
  */
 export const LATELY_DEADLINE_MS = 1_500
 
+/**
+ * What the resolver keeps back from that deadline for the rest of its own work.
+ *
+ * The deadline is a cap, not an entitlement: a resolver reached near the end of
+ * an invocation has less time than the constant assumes, and the block is the
+ * part that gives way. `latelyDeadline` takes the smaller of the two.
+ */
+export const LATELY_RESOLVER_RESERVE_MS = 2_000
+
+/**
+ * What one more request in a batch needs, and what the reply needs after the
+ * last of them — both without the news attached.
+ *
+ * These are what the MCP layer holds back before it asks for a block. A
+ * deadline on one fetch bounds one fetch; twenty of them in sequence inside one
+ * thirty-second Lambda are bounded by nothing, and waiting alone can spend the
+ * invocation. Every write commits, every block is correctly omitted, and the
+ * batch never returns.
+ */
+export const MCP_CALL_RESERVE_MS = 1_000
+export const MCP_REPLY_RESERVE_MS = 1_000
+
 export const OBJECT_KINDS = ['note', 'task', 'file', 'directory'] as const
 export type ObjectKind = (typeof OBJECT_KINDS)[number]
 
