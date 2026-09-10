@@ -22,14 +22,13 @@ export const formatMoment = (iso: string, locale: Locale): string =>
 /**
  * A calendar day — a task's due date, and nothing else so far.
  *
- * Formatted in UTC because that is the zone it was written in: the date picker
- * hands over `YYYY-MM-DD`, which `new Date(...)` reads as midnight UTC. Read
- * back in a zone west of UTC, that midnight is still the previous evening, so
- * formatting it locally shows the day before the one the reader picked.
- *
- * This corrects the display. It does not correct the storage — an all-day date
- * kept as an instant is still an instant to every other client, which is
- * issue #16.
+ * Formatted in UTC, which is what makes one function enough for both forms. A
+ * due date is stored as `YYYY-MM-DD` now, and `new Date(...)` reads that as
+ * midnight UTC; the instants written before that was true are already midnight
+ * UTC. Read back in a zone west of UTC, that midnight is the previous evening,
+ * so formatting either of them locally shows the day before the one the reader
+ * picked — which is the bug the storage change was made for, and this is the
+ * half of it that has to keep working while both forms are in the table.
  */
 export const formatDay = (iso: string, locale: Locale): string =>
   new Date(iso).toLocaleDateString(locale, { timeZone: 'UTC' })

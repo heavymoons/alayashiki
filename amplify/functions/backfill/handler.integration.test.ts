@@ -4,10 +4,20 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 import {
   BACKFILL_COMPLETE_PHASE,
+  DUE_DATE_COMPLETE_PHASE,
   FINDING_INDEX_COMPLETE_PHASE,
+  LEGACY_DUE_AT_SENTINEL,
   WORKSPACE_ID,
 } from '../../shared/constants'
-import { blobStatePk, findingCurrentPk, tagPk, tagSk, workspaceObjectId } from '../../shared/keys'
+import {
+  blobStatePk,
+  findingCurrentPk,
+  statusDuePk,
+  statusDueSk,
+  tagPk,
+  tagSk,
+  workspaceObjectId,
+} from '../../shared/keys'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
 
@@ -31,6 +41,13 @@ type Runner = (deadline: number) => Promise<Record<string, unknown>>
 let handler: Handler
 let runBackfill: Runner
 let runFindingIndexBackfill: Runner
+let runDueDateBackfill: Runner
+let splitStatusDueSk: (
+  sk: string,
+  objectId: string,
+) => { dueAt: string; suffix: string } | undefined
+/** The real writer, for the rows this migration must leave exactly as it finds them. */
+let objects: (event: unknown) => Promise<Record<string, unknown>>
 
 const past = '2020-01-01T00:00:00.000Z'
 const future = '2999-01-01T00:00:00.000Z'
@@ -135,7 +152,30 @@ beforeAll(async () => {
   if (!available) return
   await createTables(client, suffix)
   useLocalEnvironment(env)
-  ;({ handler, runBackfill, runFindingIndexBackfill } = (await import('./handler')) as never)
+  ;({
+    handler,
+    runBackfill,
+    runFindingIndexBackfill,
+    runDueDateBackfill,
+    splitStatusDueSk,
+  } = (await import('./handler')) as never)
+  ;({ handler: objects } = (await import('../objects/handler')) as never)
+
+  // What the real writer needs before it will write anything at all.
+  await put('Member', {
+    workspaceId: WORKSPACE_ID,
+    memberId: 'member-1',
+    role: 'admin',
+    status: 'active',
+    createdAt: past,
+    updatedAt: past,
+  })
+  await put('Workspace', {
+    workspaceId: WORKSPACE_ID,
+    adminCount: 1,
+    treeVersion: 0,
+    createdAt: past,
+  })
 
   // Two files and the bytes they have named over time, in the shape they were
   // left in before any of this existed.
@@ -729,5 +769,304 @@ describe.skipIf(!available)('a row for every finding that is current', () => {
     expect(await stateOf(FINDING_INDEX_COMPLETE_PHASE)).toBeTruthy()
     // The blob repair walks the whole of two tables, which is more than the
     // default five seconds allows for on a loaded machine.
+  }, 120_000)
+})
+
+/**
+ * The due dates written while a due date was an instant.
+ *
+ * Three claims, and only the first is about arithmetic. The value has to become
+ * the day it can only have meant — exact midnight UTC, which is what the web UI
+ * wrote — and nothing else may be guessed at. The sort key has to be rebuilt
+ * without ever splitting on `#`, because `dueAt` was never validated and the
+ * value in front of everything else may contain one. And a single value nobody
+ * can convert has to hold the flag down, because the flag says every due date
+ * in this workspace is a day.
+ *
+ * The legacy rows are built through `statusDueSk` rather than as literals: that
+ * is the function the old writer used, and the only thing that makes them the
+ * shape production actually left. The one row that *can* be written by today's
+ * writer is written by it.
+ */
+const FACET_CREATED = '2026-08-30T00:00:00.000Z'
+
+const facetRow = async (
+  objectId: string,
+  dueAt: string | undefined,
+  options: { status?: string; seq?: number; keyed?: boolean } = {},
+) => {
+  const status = options.status ?? 'next'
+  const seq = options.seq ?? 0
+  await put('TaskFacet', {
+    workspaceId: WORKSPACE_ID,
+    objectId,
+    status,
+    ...(dueAt === undefined ? {} : { dueAt }),
+    ...(options.keyed === false
+      ? {}
+      : {
+          statusDuePk: statusDuePk(WORKSPACE_ID, status as never),
+          // The old default, spelled out: an undated task carried the instant
+          // sentinel in its key and nothing in its `dueAt`.
+          statusDueSk: statusDueSk(dueAt ?? LEGACY_DUE_AT_SENTINEL, FACET_CREATED, seq, objectId),
+        }),
+    __typename: 'TaskFacet',
+  })
+}
+
+const facetOf = async (objectId: string) => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: tableName('TaskFacet', suffix),
+      Key: { workspaceId: WORKSPACE_ID, objectId },
+      ConsistentRead: true,
+    }),
+  )
+  return Item
+}
+
+const clearFacets = async () => {
+  for (const row of await rows('TaskFacet')) {
+    await db.send(
+      new DeleteCommand({
+        TableName: tableName('TaskFacet', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: String(row.objectId) },
+      }),
+    )
+  }
+}
+
+describe.skipIf(!available)('every due date becomes the day it means', () => {
+  beforeEach(async () => {
+    if (!available) return
+    await forgetProgress()
+    await clearFacets()
+  })
+
+  it('converts exact midnight UTC, in the attribute and in the key together', async () => {
+    await facetRow('task-midnight', '2026-09-02T00:00:00.000Z')
+
+    const result = await runDueDateBackfill(Date.now() + 60_000)
+    expect(result.complete).toBe(true)
+
+    const facet = await facetOf('task-midnight')
+    expect(facet?.dueAt).toBe('2026-09-02')
+    // The key too, and the rest of it untouched: a converted date beside a key
+    // still ordered by the instant sorts correctly against nothing.
+    expect(facet?.statusDueSk).toBe(statusDueSk('2026-09-02', FACET_CREATED, 0, 'task-midnight'))
+  })
+
+  it('shortens the sentinel an undated task carries, without giving it a date', async () => {
+    await facetRow('task-undated', undefined)
+
+    expect(await runDueDateBackfill(Date.now() + 60_000)).toMatchObject({ complete: true })
+
+    const facet = await facetOf('task-undated')
+    expect(facet?.dueAt).toBeUndefined()
+    expect(facet?.statusDueSk).toBe(statusDueSk(undefined, FACET_CREATED, 0, 'task-undated'))
+  })
+
+  it('leaves a row today’s writer wrote exactly as it found it', async () => {
+    const created = (await objects({
+      typeName: 'Mutation',
+      fieldName: 'createObject',
+      arguments: { kind: 'task', title: 'already a day', status: 'next', dueAt: '2026-09-02' },
+      identity: { sub: 'member-1' },
+    })) as { objectId: string }
+    const before = await facetOf(created.objectId)
+
+    const result = await runDueDateBackfill(Date.now() + 60_000)
+    expect(result.complete).toBe(true)
+    // Nothing written for it, which is what makes running this again free.
+    expect((result.written as Record<string, number>)['due-dates']).toBe(0)
+    expect(await facetOf(created.objectId)).toEqual(before)
+  })
+
+  it('writes nothing the second time', async () => {
+    await facetRow('task-midnight', '2026-09-02T00:00:00.000Z')
+    await facetRow('task-undated', undefined)
+    await runDueDateBackfill(Date.now() + 60_000)
+    const after = await facetOf('task-midnight')
+
+    await forgetProgress()
+    const second = await runDueDateBackfill(Date.now() + 60_000)
+
+    expect(second.complete).toBe(true)
+    expect((second.written as Record<string, number>)['due-dates']).toBe(0)
+    expect(await facetOf('task-midnight')).toEqual(after)
+  })
+
+  it('recovers the key from the right, so a date containing a # is not misread', async () => {
+    // `dueAt` was never validated, so this is a value the table can hold — and
+    // the one a naive split on `#` gets wrong. Read from the right, the three
+    // elements at the end are recognisable whatever is in front of them.
+    const sk = statusDueSk('2026-09-02#maybe', FACET_CREATED, 7, 'task-hash')
+    expect(splitStatusDueSk(sk, 'task-hash')).toEqual({
+      dueAt: '2026-09-02#maybe',
+      suffix: `#${FACET_CREATED}#07#task-hash`,
+    })
+
+    await facetRow('task-hash', '2026-09-02#maybe', { seq: 7 })
+    const result = await runDueDateBackfill(Date.now() + 60_000)
+
+    // Left exactly as it was — not dropped, and not rewritten from a guess.
+    const facet = await facetOf('task-hash')
+    expect(facet?.dueAt).toBe('2026-09-02#maybe')
+    expect(facet?.statusDueSk).toBe(sk)
+    // And counted once. A split on `#` would have read the key's date as
+    // `2026-09-02`, called it a disagreement with what is stored, and rebuilt
+    // the key around a value it had just refused to convert.
+    expect(result.missing).toBe(1)
+  })
+
+  it('will not rebuild a key around a date it has just refused to read', async () => {
+    /*
+     * The row where leaving it alone is visible at all.
+     *
+     * A facet whose key and whose `dueAt` do not agree — which nothing writes
+     * today, and which is the only state in which "left alone" and "rewritten"
+     * differ. Carrying on past a value this will not convert would rebuild the
+     * key around it, quietly making the row self-consistent about a date nobody
+     * has decided the meaning of, and taking one of the two faults off the
+     * count that is holding the flag down.
+     */
+    await put('TaskFacet', {
+      workspaceId: WORKSPACE_ID,
+      objectId: 'task-disagreeing',
+      status: 'next',
+      dueAt: 'next tuesday',
+      statusDuePk: statusDuePk(WORKSPACE_ID, 'next'),
+      statusDueSk: statusDueSk('2026-09-02', FACET_CREATED, 0, 'task-disagreeing'),
+      __typename: 'TaskFacet',
+    })
+
+    const result = await runDueDateBackfill(Date.now() + 60_000)
+
+    const facet = await facetOf('task-disagreeing')
+    expect(facet?.dueAt).toBe('next tuesday')
+    expect(facet?.statusDueSk).toBe(statusDueSk('2026-09-02', FACET_CREATED, 0, 'task-disagreeing'))
+    // Both faults, counted separately: the date nobody can read, and the key
+    // that does not say what the row says.
+    expect(result.complete).toBe(false)
+    expect(result.missing).toBe(2)
+  })
+
+  it('counts each kind it will not guess at, and holds the flag down for every one', async () => {
+    const unconvertible = {
+      // Normalised it is the 3rd; read as a wall-clock day it is the 2nd.
+      'task-offset': '2026-09-02T23:00:00-08:00',
+      'task-non-midnight': '2026-09-02T09:00:00.000Z',
+      'task-impossible': '2026-02-30',
+      'task-unreadable': 'next tuesday',
+    }
+    for (const [objectId, dueAt] of Object.entries(unconvertible)) await facetRow(objectId, dueAt)
+
+    const result = await runDueDateBackfill(Date.now() + 60_000)
+
+    expect(result.complete).toBe(false)
+    expect(result.missing).toBe(4)
+    expect(await stateOf(DUE_DATE_COMPLETE_PHASE)).toBeUndefined()
+
+    // Not dropped and not rewritten: these are somebody's deadlines, spelled in
+    // a way that does not say which day was meant.
+    for (const [objectId, dueAt] of Object.entries(unconvertible)) {
+      const facet = await facetOf(objectId)
+      expect(facet?.dueAt).toBe(dueAt)
+      expect(facet?.statusDueSk).toBe(statusDueSk(dueAt, FACET_CREATED, 0, objectId))
+    }
+  })
+
+  it('holds the flag down for a key it cannot take apart, converted date or not', async () => {
+    // A key whose tail is not the three elements every writer has always
+    // written. Rewriting it would mean inventing the two that are missing.
+    await put('TaskFacet', {
+      workspaceId: WORKSPACE_ID,
+      objectId: 'task-odd-key',
+      status: 'next',
+      dueAt: '2026-09-02T00:00:00.000Z',
+      statusDuePk: statusDuePk(WORKSPACE_ID, 'next'),
+      statusDueSk: '2026-09-02T00:00:00.000Z#task-odd-key',
+      __typename: 'TaskFacet',
+    })
+
+    const result = await runDueDateBackfill(Date.now() + 60_000)
+
+    expect(result.complete).toBe(false)
+    expect(result.missing).toBeGreaterThan(0)
+    const facet = await facetOf('task-odd-key')
+    expect(facet?.dueAt).toBe('2026-09-02T00:00:00.000Z')
+    expect(facet?.statusDueSk).toBe('2026-09-02T00:00:00.000Z#task-odd-key')
+  })
+
+  it('raises the flag once nothing is left that nobody could convert', async () => {
+    await facetRow('task-midnight', '2026-09-02T00:00:00.000Z')
+    await facetRow('task-impossible', '2026-02-30')
+
+    expect(await runDueDateBackfill(Date.now() + 60_000)).toMatchObject({ complete: false })
+    expect(await stateOf(DUE_DATE_COMPLETE_PHASE)).toBeUndefined()
+    // The convertible one still moved. A run that finds something it cannot
+    // decide does not stop doing what it can.
+    expect((await facetOf('task-midnight'))?.dueAt).toBe('2026-09-02')
+
+    // A person looks at the one left and settles it. The instruction for a
+    // count above zero has always been to drop the state rows and go again.
+    await db.send(
+      new DeleteCommand({
+        TableName: tableName('TaskFacet', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: 'task-impossible' },
+      }),
+    )
+    await forgetProgress()
+
+    const second = await runDueDateBackfill(Date.now() + 60_000)
+    expect(second.complete).toBe(true)
+    expect(second.missing).toBe(0)
+    expect(await stateOf(DUE_DATE_COMPLETE_PHASE)).toBeTruthy()
+  })
+
+  it('still finishes, one starved invocation at a time', async () => {
+    for (const [index, day] of ['2026-09-01', '2026-09-02', '2026-09-03'].entries()) {
+      await facetRow(`task-starved-${index}`, `${day}T00:00:00.000Z`)
+    }
+
+    // A deadline already past, so every invocation stops after one row — the
+    // property that cannot be seen at a size a test could otherwise build.
+    let complete = false
+    for (let invocation = 0; invocation < 12 && !complete; invocation += 1) {
+      complete = Boolean((await runDueDateBackfill(Date.now() - 1)).complete)
+    }
+    expect(complete).toBe(true)
+
+    for (const index of [0, 1, 2]) {
+      expect((await facetOf(`task-starved-${index}`))?.dueAt).toBe(
+        ['2026-09-01', '2026-09-02', '2026-09-03'][index],
+      )
+    }
+  })
+
+  it('is a campaign of its own, which neither of the others answers for', async () => {
+    await facetRow('task-midnight', '2026-09-02T00:00:00.000Z')
+
+    await runBackfill(Date.now() + 60_000)
+    await runFindingIndexBackfill(Date.now() + 60_000)
+    // Both of those are up on a deployment that has never had a task in it, and
+    // a run that finds its flag up does nothing at all.
+    expect(await stateOf(DUE_DATE_COMPLETE_PHASE)).toBeUndefined()
+    expect((await facetOf('task-midnight'))?.dueAt).toBe('2026-09-02T00:00:00.000Z')
+
+    const both = await handler()
+    expect((both.dates as Record<string, unknown>).complete).toBe(true)
+    expect(both.complete).toBe(true)
+    expect((await facetOf('task-midnight'))?.dueAt).toBe('2026-09-02')
+  }, 120_000)
+
+  it('will not let one unconvertible date be answered for by the other two flags', async () => {
+    await facetRow('task-impossible', '2026-02-30')
+
+    const both = await handler()
+    // The conjunction is what "invoke it until it says complete" has to mean.
+    expect(both.complete).toBe(false)
+    expect((both.blobs as Record<string, unknown>).complete).toBe(true)
+    expect((both.dates as Record<string, unknown>).complete).toBe(false)
   }, 120_000)
 })

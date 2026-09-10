@@ -144,9 +144,9 @@ describe.skipIf(!available)('a task edited after it was created', () => {
     await call('updateObject', {
       objectId: task.objectId,
       expectedRevisionId: task.revisionId,
-      dueAt: '2026-09-02T00:00:00.000Z',
+      dueAt: '2026-09-02',
     })
-    expect((await read(task.objectId)).dueAt).toBe('2026-09-02T00:00:00.000Z')
+    expect((await read(task.objectId)).dueAt).toBe('2026-09-02')
   })
 
   it('changes a due date that was already set', async () => {
@@ -155,16 +155,16 @@ describe.skipIf(!available)('a task edited after it was created', () => {
       title: 'a date that moved',
       content: '',
       status: 'next',
-      dueAt: '2026-09-02T00:00:00.000Z',
+      dueAt: '2026-09-02',
     })
 
     const first = await read(task.objectId)
     await call('updateObject', {
       objectId: task.objectId,
       expectedRevisionId: first.currentRevisionId,
-      dueAt: '2026-09-09T00:00:00.000Z',
+      dueAt: '2026-09-09',
     })
-    expect((await read(task.objectId)).dueAt).toBe('2026-09-09T00:00:00.000Z')
+    expect((await read(task.objectId)).dueAt).toBe('2026-09-09')
   })
 
   it('carries title, body, date and state in one write, as the detail saves them', async () => {
@@ -180,13 +180,13 @@ describe.skipIf(!available)('a task edited after it was created', () => {
       expectedRevisionId: task.revisionId,
       title: 'renamed while being decided about',
       content: 'and given a body',
-      dueAt: '2026-10-01T00:00:00.000Z',
+      dueAt: '2026-10-01',
       status: 'scheduled',
     })
 
     const after = await read(task.objectId)
     expect(after.status).toBe('scheduled')
-    expect(after.dueAt).toBe('2026-10-01T00:00:00.000Z')
+    expect(after.dueAt).toBe('2026-10-01')
     expect(after.content).toBe('and given a body')
   })
 })

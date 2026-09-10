@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { DUE_AT_SENTINEL, INLINE_CONTENT_LIMIT_BYTES } from './constants'
+import { DUE_AT_SENTINEL, INLINE_CONTENT_LIMIT_BYTES, LEGACY_DUE_AT_SENTINEL } from './constants'
 import { storesInline, utf8ByteLength } from './content'
 import {
   actorSk,
@@ -73,9 +73,26 @@ describe('undated tasks stay in byStatusDue', () => {
   })
 
   it('sorts every dated task ahead of every undated one', () => {
-    const dated = statusDueSk('2099-01-01T00:00:00.000Z', AT, 0, 'obj-1')
+    const dated = statusDueSk('2099-01-01', AT, 0, 'obj-1')
     const undated = statusDueSk(null, AT, 0, 'obj-0')
     expect([undated, dated].sort()).toEqual([dated, undated])
+  })
+
+  it('keeps undated last against the sentinel it used to carry', () => {
+    // Both sentinels are in the index until the migration has run, and what
+    // matters is not which of the two comes first but that neither of them
+    // comes before a dated task. An undated one that stopped sorting last would
+    // land in the middle of the dates.
+    const dated = statusDueSk('2099-01-01', AT, 0, 'obj-1')
+    const legacyDated = statusDueSk('2099-01-01T00:00:00.000Z', AT, 0, 'obj-2')
+    const undated = statusDueSk(null, AT, 0, 'obj-0')
+    const legacyUndated = statusDueSk(LEGACY_DUE_AT_SENTINEL, AT, 0, 'obj-3')
+    expect([legacyUndated, undated, legacyDated, dated].sort()).toEqual([
+      dated,
+      legacyDated,
+      undated,
+      legacyUndated,
+    ])
   })
 
   it('orders undated tasks by when they were captured, oldest first', () => {
@@ -91,6 +108,22 @@ describe('undated tasks stay in byStatusDue', () => {
     const first = statusDueSk(null, AT, 0, 'zzz')
     const second = statusDueSk(null, AT, 1, 'aaa')
     expect([second, first].sort()).toEqual([first, second])
+  })
+
+  it('orders the two forms of one date by the day, whichever way it is spelled', () => {
+    /*
+     * The property the migration rests on: both forms may be in the index at
+     * once, and the day is decided by the ten characters they share. The day
+     * before sorts before both spellings of the day, and the day after sorts
+     * after both — so a listing read while the table is half converted is still
+     * in date order.
+     */
+    const before = statusDueSk('2026-09-01T00:00:00.000Z', AT, 0, 'obj-before')
+    const day = statusDueSk('2026-09-02', AT, 0, 'obj-day')
+    const instant = statusDueSk('2026-09-02T00:00:00.000Z', AT, 0, 'obj-instant')
+    const after = statusDueSk('2026-09-03', AT, 0, 'obj-after')
+
+    expect([after, instant, day, before].sort()).toEqual([before, day, instant, after])
   })
 
   it('pads the position so ten does not sort before two', () => {

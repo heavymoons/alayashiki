@@ -216,6 +216,49 @@ describe('the writes that end a phase say what to do with what came back', () =>
   })
 })
 
+/**
+ * The two doors that can write a due date, and what they promise about it.
+ *
+ * `update_object` stopped taking one, so these two are the whole of what an
+ * agent can reach — and a description is all an agent has to go on. One still
+ * saying "ISO 8601" is not vague, it is wrong: it asks for the shape the
+ * resolver now refuses, and a tool called on that description fails every time.
+ */
+describe('what an agent is told a due date is', () => {
+  const doors = ['create_object', 'clarify_task'] as const
+
+  const dueAtDescription = (name: string) => {
+    const schema = toolByName.get(name)?.inputSchema as {
+      properties?: { dueAt?: { description?: string } }
+    }
+    return schema.properties?.dueAt?.description ?? ''
+  }
+
+  it('says a calendar day, at both of them', () => {
+    for (const name of doors) {
+      expect(dueAtDescription(name)).toContain('YYYY-MM-DD')
+    }
+  })
+
+  it('no longer asks for an instant at either', () => {
+    for (const name of doors) {
+      expect(dueAtDescription(name)).not.toContain('ISO 8601')
+    }
+  })
+
+  it('is the whole list: nothing else offers a dueAt to write', () => {
+    // If a third door appears, this fails rather than leaving it undescribed.
+    const offering = [...toolByName.values()]
+      .filter((tool) => {
+        const schema = tool.inputSchema as { properties?: Record<string, unknown> }
+        return Boolean(schema.properties?.dueAt)
+      })
+      .map((tool) => tool.name)
+      .sort()
+    expect(offering).toEqual([...doors].sort())
+  })
+})
+
 describe('complete_task can name what came of the task', () => {
   it('offers evidence in its schema', () => {
     const schema = toolByName.get('complete_task')?.inputSchema as {

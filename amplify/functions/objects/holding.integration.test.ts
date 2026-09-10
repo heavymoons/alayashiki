@@ -72,7 +72,7 @@ const anOffer = async (title: string, status = 'next', tags: string[] = []) => {
     status: status === 'waiting' ? 'next' : status,
     criteria: `what would finish "${title}", said by whoever offered it`,
     forAgent: true,
-    ...(status === 'scheduled' ? { dueAt: '2026-12-24T00:00:00.000Z' } : {}),
+    ...(status === 'scheduled' ? { dueAt: '2026-12-24' } : {}),
   })
   if (status === 'waiting') await call('blockTask', { objectId: task.objectId })
   return task

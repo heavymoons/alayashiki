@@ -28,6 +28,9 @@ import {
   captureProjectTag,
   FINDING_WRITE_OVERHEAD,
   findingIndexCost,
+  isCalendarDay,
+  readLegacyDueAt,
+  validateDueAt,
   findingIndexFits,
   findingKeysOf,
   findingsToSupersede,
@@ -1281,6 +1284,116 @@ describe('what clarifying a task decides, and what it refuses to', () => {
     // out of every list `next` is read by, and back in nobody's sight.
     expect(validateClarification({ status: 'scheduled' }).ok).toBe(false)
     expect(validateClarification({ status: 'scheduled', dueAt: '  ' }).ok).toBe(false)
+  })
+
+  it('holds the date it is given to being a day, in every state that takes one', async () => {
+    const { validateClarification } = await import('./decisions')
+    // The same rule as the other two doors, asked here as well: this is one of
+    // the two an agent can reach at all.
+    const impossible = validateClarification({ status: 'scheduled', dueAt: '2026-02-30' })
+    expect(impossible.ok).toBe(false)
+    expect(impossible.ok === false && impossible.reason).toContain('no such day')
+
+    const instant = validateClarification({ status: 'next', dueAt: '2026-09-02T00:00:00.000Z' })
+    expect(instant.ok).toBe(false)
+    expect(instant.ok === false && instant.reason).toContain('YYYY-MM-DD')
+  })
+})
+
+/**
+ * The rule that makes a due date a day, and the one that reads what was stored
+ * before there was a rule at all.
+ *
+ * Both are here rather than at their callers because both are pure, and because
+ * what they decide is not obvious from either end: a regular expression has no
+ * opinion about February, and an instant carrying an offset names two different
+ * days depending on which way it is read.
+ */
+describe('what may be stored as a due date', () => {
+  it('takes a calendar day', () => {
+    expect(validateDueAt('2026-09-02').ok).toBe(true)
+    expect(validateDueAt('2024-02-29').ok).toBe(true)
+    expect(validateDueAt('9999-12-31').ok).toBe(true)
+  })
+
+  it('leaves absent alone, which means no date on the way in and unchanged on an edit', () => {
+    expect(validateDueAt(undefined).ok).toBe(true)
+    expect(validateDueAt(null).ok).toBe(true)
+  })
+
+  it('refuses an instant, which is what the old description asked for', () => {
+    const refused = validateDueAt('2026-09-02T00:00:00.000Z')
+    expect(refused.ok).toBe(false)
+    expect(refused.ok === false && refused.reason).toContain('YYYY-MM-DD')
+  })
+
+  it('refuses anything that is not that shape, however close', () => {
+    // The sort key is compared as bytes and orders by date only because every
+    // value in front of the first `#` is the same length.
+    for (const value of ['', '  ', '2026-9-2', '26-09-02', '2026-09-02 ', 'sometime soon', '2026-09-02#x']) {
+      expect(validateDueAt(value).ok).toBe(false)
+    }
+  })
+
+  it('refuses a day that does not exist, which the shape cannot catch', () => {
+    for (const value of ['2026-02-30', '2026-13-01', '2026-00-10', '2026-04-31', '2026-01-32', '2025-02-29']) {
+      const refused = validateDueAt(value)
+      expect(refused.ok).toBe(false)
+      expect(refused.ok === false && refused.reason).toContain('no such day')
+    }
+  })
+
+  it('knows the century rule, which is where a leap year is usually got wrong', () => {
+    expect(isCalendarDay('2000-02-29')).toBe(true)
+    expect(isCalendarDay('1900-02-29')).toBe(false)
+    expect(isCalendarDay('2100-02-29')).toBe(false)
+    expect(isCalendarDay('2400-02-29')).toBe(true)
+  })
+})
+
+describe('what a due date written before that rule can be read as', () => {
+  it('reads exact midnight UTC as the day it was picked', () => {
+    expect(readLegacyDueAt('2026-09-02T00:00:00.000Z')).toEqual({
+      form: 'midnight',
+      day: '2026-09-02',
+    })
+    // The same instant with the fraction left off, which `toISOString` never
+    // writes and a hand-written value may.
+    expect(readLegacyDueAt('2026-09-02T00:00:00Z')).toEqual({
+      form: 'midnight',
+      day: '2026-09-02',
+    })
+  })
+
+  it('reads a day as already being one', () => {
+    expect(readLegacyDueAt('2026-09-02')).toEqual({ form: 'day', day: '2026-09-02' })
+  })
+
+  it('will not read an instant carrying an offset, because it names two days', () => {
+    // Normalised it is the 3rd; read as a wall-clock day it is the 2nd. Nothing
+    // stored which was meant, so nothing here decides.
+    expect(readLegacyDueAt('2026-09-02T23:00:00-08:00')).toEqual({ form: 'offset' })
+    // Including one whose offset happens to be zero: it is still not the form
+    // anything in this system wrote, and it is not this migration's to widen.
+    expect(readLegacyDueAt('2026-09-02T00:00:00+00:00')).toEqual({ form: 'offset' })
+  })
+
+  it('will not read an instant that is not midnight', () => {
+    expect(readLegacyDueAt('2026-09-02T09:00:00.000Z')).toEqual({ form: 'non-midnight' })
+    expect(readLegacyDueAt('2026-09-02T00:00:01.000Z')).toEqual({ form: 'non-midnight' })
+    expect(readLegacyDueAt('2026-09-02T00:01:00.000Z')).toEqual({ form: 'non-midnight' })
+  })
+
+  it('names a day that does not exist as that, whatever else is wrong with it', () => {
+    expect(readLegacyDueAt('2026-02-30')).toEqual({ form: 'impossible' })
+    expect(readLegacyDueAt('2026-02-30T00:00:00.000Z')).toEqual({ form: 'impossible' })
+    expect(readLegacyDueAt('2026-02-30T13:00:00-08:00')).toEqual({ form: 'impossible' })
+  })
+
+  it('names anything else unreadable rather than guessing at it', () => {
+    for (const value of ['', 'next tuesday', '2026/09/02', '1757030400', '2026-09-02#00']) {
+      expect(readLegacyDueAt(value)).toEqual({ form: 'unreadable' })
+    }
   })
 })
 

@@ -146,6 +146,7 @@ import {
   taskAvailability,
   taskStatusEditable,
   validateClarification,
+  validateDueAt,
   vocabularySignals,
 } from '../../shared/decisions'
 import { diffTags, mergeMachineTags } from '../../shared/tags'
@@ -782,6 +783,13 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
     if (!arriving.ok) throw new Error(arriving.reason)
   }
 
+  // Before anything is written, because a due date is part of the sort key and
+  // a key of the wrong length puts the whole partition in an order nobody
+  // chose. This is one of the three doors that can write one; the other two are
+  // `updateObject` and `clarifyTask`, and all three ask the same question.
+  const dated = validateDueAt(event.arguments.dueAt)
+  if (!dated.ok) throw new Error(dated.reason)
+
   /*
    * A task written down as already finished is signed by whoever wrote it.
    *
@@ -1036,6 +1044,12 @@ const updateObject = async (event: ResolverEvent<UpdateArgs>) => {
   const { objectId, expectedRevisionId } = event.arguments
   const current = await loadObject(objectId)
   assertWritableKind(current.kind)
+
+  // The MCP tool stopped taking `dueAt` in #38's work D, so what reaches here
+  // is the task screen and raw GraphQL. Both get the same answer: an omitted
+  // date means unchanged, and a date that is there is a calendar day.
+  const dated = validateDueAt(event.arguments.dueAt)
+  if (!dated.ok) throw new Error(dated.reason)
 
   const previous = await loadRevision(objectId, current.currentRevisionId)
   const body = await readBody(previous)

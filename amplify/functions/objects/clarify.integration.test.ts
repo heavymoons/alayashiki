@@ -153,7 +153,7 @@ describe.skipIf(!available)('deciding what a captured line is', () => {
       objectId: task.objectId,
       status: 'scheduled',
       criteria: 'a',
-      dueAt: '2026-12-01T00:00:00.000Z',
+      dueAt: '2026-12-01',
     })
     expect((await read(task.objectId)).tags).toContain('context:agent')
 
@@ -194,14 +194,12 @@ describe.skipIf(!available)('deciding what a captured line is', () => {
       objectId: task.objectId,
       status: 'scheduled',
       criteria: 'a',
-      dueAt: '2026-11-05T00:00:00.000Z',
+      dueAt: '2026-11-05',
     })
     const listed = (await query('listTasks', { status: 'scheduled' })) as unknown as {
       items: { objectId: string; dueAt?: string }[]
     }
-    expect(listed.items.find((row) => row.objectId === task.objectId)?.dueAt).toBe(
-      '2026-11-05T00:00:00.000Z',
-    )
+    expect(listed.items.find((row) => row.objectId === task.objectId)?.dueAt).toBe('2026-11-05')
   })
 
   it('refuses criteria that say nothing', async () => {
@@ -316,7 +314,7 @@ describe.skipIf(!available)('a task somebody else is holding', () => {
         objectId,
         status: 'scheduled',
         criteria: 'a',
-        dueAt: '2026-12-24T00:00:00.000Z',
+        dueAt: '2026-12-24',
       }),
     ).rejects.toThrow(/held by member-2/)
 

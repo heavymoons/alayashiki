@@ -154,8 +154,21 @@ export const BOOTSTRAP_EXPIRY_MS = 5 * 60 * 1000
  * Omitting it would drop the item out of `byStatusDue` entirely — sparse-index
  * behaviour arriving where it is not wanted — and an undated task still belongs
  * in the task list.
+ *
+ * A calendar day, like every other due date: a sentinel of a different shape
+ * from the values around it is a second format to read.
  */
-export const DUE_AT_SENTINEL = '9999-12-31T00:00:00.000Z'
+export const DUE_AT_SENTINEL = '9999-12-31'
+
+/**
+ * What the sentinel was while a due date was an instant.
+ *
+ * Only the migration reads it, and only to recognise the rows it has to
+ * rewrite: an undated task written before this change carries this in its sort
+ * key, and nothing else in the system would ever tell it apart from a task due
+ * on the last day of the year 9999.
+ */
+export const LEGACY_DUE_AT_SENTINEL = '9999-12-31T00:00:00.000Z'
 
 /**
  * Bodies larger than this go to S3. Measured in UTF-8 bytes, not characters:
@@ -707,6 +720,18 @@ export const BACKFILL_COMPLETE_PHASE = 'complete'
  * relations, each raised by the pass that verified its own.
  */
 export const FINDING_INDEX_COMPLETE_PHASE = 'complete-finding-current'
+
+/**
+ * The phase row that says every `dueAt` is a calendar day.
+ *
+ * A third campaign and a third flag, for the reason the second one has: a
+ * deployment that finished either of the others has that flag up, and a run
+ * that finds a flag up does nothing at all. It is also the one flag here that
+ * a person may have to hold down deliberately — a value nobody can convert
+ * without knowing what was meant is counted rather than guessed at, and until
+ * somebody decides it this stays down.
+ */
+export const DUE_DATE_COMPLETE_PHASE = 'complete-due-dates'
 
 /** What one `TransactWriteItems` will accept. AWS's number, not ours. */
 export const MAX_TRANSACT_ACTIONS = 100

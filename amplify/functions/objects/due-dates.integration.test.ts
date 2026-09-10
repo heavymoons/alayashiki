@@ -1,0 +1,317 @@
+import { DynamoDBDocumentClient, GetCommand, PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+
+import { WORKSPACE_ID } from '../../shared/constants'
+import { statusDueSk } from '../../shared/keys'
+import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
+import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
+
+/**
+ * A due date is a day, at every door that can write one.
+ *
+ * The rule is in three places and has to be one rule: `create_object` and
+ * `clarify_task` are what an agent reaches, and the task screen and any raw
+ * GraphQL call reach `updateObject`. Asked here through the resolver, because
+ * that is the only thing all three have in common — the MCP tools' own
+ * descriptions are checked where they are written, and a description is not a
+ * refusal.
+ *
+ * The second half is what happens while the migration has not run. Both forms
+ * of the date are in `byStatusDue` at once, and the listing every task screen
+ * is built on reads that index in key order, so a day stored in the old form
+ * has to land between the days either side of it.
+ */
+const suffix = `due${Date.now()}`
+const available = await localAvailable()
+const client = localClient()
+const db = DynamoDBDocumentClient.from(client)
+const env = tableEnvironment(suffix)
+
+type Handler = (event: unknown) => Promise<Record<string, unknown>>
+let handler: Handler
+
+const me = 'member-1'
+
+type Written = { objectId: string; revisionId: string; status?: string }
+
+const call = (fieldName: string, args: Record<string, unknown>) =>
+  handler({
+    typeName: 'Mutation',
+    fieldName,
+    arguments: args,
+    identity: { sub: me },
+  }) as unknown as Promise<Written>
+
+const query = (fieldName: string, args: Record<string, unknown>) =>
+  handler({
+    typeName: 'Query',
+    fieldName,
+    arguments: args,
+    identity: { sub: me },
+  }) as unknown as Promise<Record<string, unknown>>
+
+const facetOf = async (objectId: string) => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: tableName('TaskFacet', suffix),
+      Key: { workspaceId: WORKSPACE_ID, objectId },
+      ConsistentRead: true,
+    }),
+  )
+  return Item
+}
+
+beforeAll(async () => {
+  if (!available) return
+  await createTables(client, suffix)
+  useLocalEnvironment(env)
+  process.env.AWS_ENDPOINT_URL_DYNAMODB = LOCAL_ENDPOINT
+  ;({ handler } = (await import('./handler')) as never)
+
+  await db.send(
+    new PutCommand({
+      TableName: tableName('Member', suffix),
+      Item: {
+        workspaceId: WORKSPACE_ID,
+        memberId: me,
+        role: 'admin',
+        status: 'active',
+        createdAt: 'now',
+        updatedAt: 'now',
+      },
+    }),
+  )
+  await db.send(
+    new PutCommand({
+      TableName: tableName('Workspace', suffix),
+      Item: { workspaceId: WORKSPACE_ID, adminCount: 1, treeVersion: 0, createdAt: 'now' },
+    }),
+  )
+}, 60_000)
+
+afterAll(async () => {
+  if (available) await dropTables(client, suffix)
+}, 60_000)
+
+describe.skipIf(!available)('a due date is a day, wherever one is written', () => {
+  it('stores the day it was given, and puts it in the key unchanged', async () => {
+    const { objectId } = await call('createObject', {
+      kind: 'task',
+      title: 'a dated task',
+      status: 'inbox',
+      dueAt: '2026-09-02',
+    })
+
+    const facet = await facetOf(objectId)
+    expect(facet?.dueAt).toBe('2026-09-02')
+    // Not `2026-09-02T00:00:00.000Z`, which is what the screen used to send and
+    // what every reader west of UTC then showed as the 1st.
+    expect(String(facet?.statusDueSk).startsWith('2026-09-02#')).toBe(true)
+  })
+
+  it('refuses an instant at createObject, which is what the old description asked for', async () => {
+    await expect(
+      call('createObject', {
+        kind: 'task',
+        title: 'an instant',
+        status: 'inbox',
+        dueAt: '2026-09-02T00:00:00.000Z',
+      }),
+    ).rejects.toThrow(/YYYY-MM-DD/)
+  })
+
+  it('refuses a day that does not exist at createObject', async () => {
+    await expect(
+      call('createObject', {
+        kind: 'task',
+        title: 'the thirtieth of February',
+        status: 'inbox',
+        dueAt: '2026-02-30',
+      }),
+    ).rejects.toThrow(/no such day as 2026-02-30/)
+  })
+
+  it('refuses both at updateObject, which is the screen and raw GraphQL', async () => {
+    const created = await call('createObject', { kind: 'task', title: 'edited', status: 'inbox' })
+
+    await expect(
+      call('updateObject', {
+        objectId: created.objectId,
+        expectedRevisionId: created.revisionId,
+        dueAt: '2026-02-30',
+      }),
+    ).rejects.toThrow(/no such day as 2026-02-30/)
+
+    await expect(
+      call('updateObject', {
+        objectId: created.objectId,
+        expectedRevisionId: created.revisionId,
+        dueAt: '2026-09-02T00:00:00.000Z',
+      }),
+    ).rejects.toThrow(/YYYY-MM-DD/)
+
+    // And the refusal is a call that did not happen, rather than a half-written
+    // one: nothing about the task moved.
+    const facet = await facetOf(created.objectId)
+    expect(facet?.dueAt).toBeUndefined()
+  })
+
+  it('refuses both at clarifyTask, the other door an agent can reach', async () => {
+    const created = await call('createObject', { kind: 'task', title: 'clarified', status: 'inbox' })
+
+    await expect(
+      call('clarifyTask', {
+        objectId: created.objectId,
+        status: 'scheduled',
+        criteria: 'the report is filed',
+        dueAt: '2026-02-30',
+      }),
+    ).rejects.toThrow(/no such day as 2026-02-30/)
+
+    await expect(
+      call('clarifyTask', {
+        objectId: created.objectId,
+        status: 'scheduled',
+        criteria: 'the report is filed',
+        dueAt: '2026-09-02T00:00:00.000Z',
+      }),
+    ).rejects.toThrow(/YYYY-MM-DD/)
+
+    // Still where it started. A refused clarification decides nothing.
+    const facet = await facetOf(created.objectId)
+    expect(facet?.status).toBe('inbox')
+    expect(facet?.dueAt).toBeUndefined()
+  })
+
+  it('takes a day at clarifyTask and writes it as one', async () => {
+    const created = await call('createObject', { kind: 'task', title: 'scheduled', status: 'inbox' })
+    await call('clarifyTask', {
+      objectId: created.objectId,
+      status: 'scheduled',
+      criteria: 'the report is filed',
+      dueAt: '2026-09-30',
+    })
+
+    const facet = await facetOf(created.objectId)
+    expect(facet?.dueAt).toBe('2026-09-30')
+    expect(String(facet?.statusDueSk).startsWith('2026-09-30#')).toBe(true)
+  })
+
+  it('refuses an empty date rather than storing one that sorts before every real one', async () => {
+    // `mergedTaskFacet` has no way to spell "there is no date now", so an empty
+    // string is not a clearing: it is a due date of zero length, in front of
+    // every other value in the key.
+    await expect(
+      call('createObject', { kind: 'task', title: 'empty', status: 'inbox', dueAt: '' }),
+    ).rejects.toThrow(/YYYY-MM-DD/)
+  })
+})
+
+describe.skipIf(!available)('the listing while both forms of the date are in the index', () => {
+  it('reads a legacy instant in date order with the days around it', async () => {
+    const days = ['2026-10-01', '2026-10-03']
+    const created: Record<string, string> = {}
+    for (const day of days) {
+      const { objectId } = await call('createObject', {
+        kind: 'task',
+        title: `waiting on ${day}`,
+        status: 'waiting',
+        dueAt: day,
+      })
+      created[day] = objectId
+    }
+
+    /*
+     * The row in between, in the form the old writer left.
+     *
+     * Written through `statusDueSk` rather than as a literal, because that is
+     * the function the old writer used and the only thing that makes this the
+     * shape production actually produced. What has changed underneath it is the
+     * sentinel, which a dated row does not reach.
+     */
+    const legacy = await call('createObject', {
+      kind: 'task',
+      title: 'waiting on the 2nd, stored as an instant',
+      status: 'waiting',
+    })
+    const facet = await facetOf(legacy.objectId)
+    const parts = String(facet?.statusDueSk).split('#')
+    await db.send(
+      new UpdateCommand({
+        TableName: tableName('TaskFacet', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: legacy.objectId },
+        UpdateExpression: 'SET dueAt = :due, statusDueSk = :sk',
+        ExpressionAttributeValues: {
+          ':due': '2026-10-02T00:00:00.000Z',
+          ':sk': statusDueSk(
+            '2026-10-02T00:00:00.000Z',
+            String(parts[parts.length - 3]),
+            Number(parts[parts.length - 2]),
+            legacy.objectId,
+          ),
+        },
+      }),
+    )
+
+    const listed = (await query('listTasks', { status: 'waiting', limit: 50 })) as {
+      items: { objectId: string; dueAt?: string }[]
+    }
+
+    expect(listed.items.map((row) => row.objectId)).toEqual([
+      created['2026-10-01'],
+      legacy.objectId,
+      created['2026-10-03'],
+    ])
+    // And the partition really is the index, not a sort applied afterwards.
+    expect(listed.items[1]?.dueAt).toBe('2026-10-02T00:00:00.000Z')
+  })
+
+  it('keeps an undated task last against a sentinel of either shape', async () => {
+    const dated = await call('createObject', {
+      kind: 'task',
+      title: 'someday, dated',
+      status: 'someday',
+      dueAt: '2030-01-01',
+    })
+    const undated = await call('createObject', {
+      kind: 'task',
+      title: 'someday, undated',
+      status: 'someday',
+    })
+
+    // The same task as the old writer left it: no `dueAt`, and the sentinel it
+    // used to carry in the key.
+    const legacy = await call('createObject', {
+      kind: 'task',
+      title: 'someday, undated before this was a day',
+      status: 'someday',
+    })
+    const facet = await facetOf(legacy.objectId)
+    const parts = String(facet?.statusDueSk).split('#')
+    await db.send(
+      new UpdateCommand({
+        TableName: tableName('TaskFacet', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: legacy.objectId },
+        UpdateExpression: 'SET statusDueSk = :sk',
+        ExpressionAttributeValues: {
+          ':sk': statusDueSk(
+            '9999-12-31T00:00:00.000Z',
+            String(parts[parts.length - 3]),
+            Number(parts[parts.length - 2]),
+            legacy.objectId,
+          ),
+        },
+      }),
+    )
+
+    const listed = (await query('listTasks', { status: 'someday', limit: 50 })) as {
+      items: { objectId: string }[]
+    }
+    const order = listed.items.map((row) => row.objectId)
+
+    // Whichever way round the two sentinels fall, neither may come before a
+    // task that has a date.
+    expect(order[0]).toBe(dated.objectId)
+    expect(order.slice(1).sort()).toEqual([undated.objectId, legacy.objectId].sort())
+  })
+})

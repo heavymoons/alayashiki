@@ -88,6 +88,14 @@ export const statusDuePk = (workspaceId: string, status: TaskStatus): string =>
  * Creation time and position come before the id, so that undated tasks have an
  * order at all.
  *
+ * The date comes first and is compared as bytes, which orders by day only
+ * because every due date is the same length. That is what `validateDueAt`
+ * exists for; before it, one value a character longer put the whole partition
+ * in an order nobody chose. While the migration runs, both forms are in the
+ * index at once — `2026-09-02#…` beside `2026-09-02T00:00:00.000Z#…` — and
+ * they interleave harmlessly, because the two differ only after the ten
+ * characters that decide which day it is.
+ *
  * Ids are random (`randomUUID`, v4), so a key of `sentinel#objectId` sorts every
  * undated task — which is every captured one — in an order nobody chose. An
  * inbox listed that way cannot show what has been waiting longest, which is the
