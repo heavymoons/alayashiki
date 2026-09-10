@@ -3,6 +3,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 
 import {
   LATELY_DEADLINE_MS,
+  LATELY_MAX_PAGES,
   LATELY_ROWS_READ,
   LATELY_ROWS_SHOWN,
   WORKSPACE_ID,
@@ -62,7 +63,12 @@ type LatelyRow = {
   tags: string[]
   updatedAt: string
 }
-type Lately = { readWith: string; recent: LatelyRow[]; vocabulary?: { namespace: string; tags: { tag: string; count: number }[] }[] }
+type Lately = {
+  readWith: string
+  cutShort: boolean
+  recent: LatelyRow[]
+  vocabulary?: { namespace: string; tags: { tag: string; count: number }[] }[]
+}
 type Answer = { objectId?: string; revisionId?: string; lately?: Lately }
 
 const call = (
@@ -242,6 +248,7 @@ describe.skipIf(!available)('what the block is made of', () => {
     expect(titles(answer).some((title) => title.startsWith('buried note'))).toBe(true)
     expect(titles(answer).every((title) => !title.startsWith('in the way'))).toBe(true)
     expect(LATELY_ROWS_READ).toBeGreaterThan(LATELY_ROWS_SHOWN)
+    expect(answer.lately?.cutShort).toBe(false)
   })
 
   it('answers with the tags in use', async () => {
@@ -252,6 +259,57 @@ describe.skipIf(!available)('what the block is made of', () => {
     )
     expect(named).toContain('topic:vocabulary-shows-up')
   })
+})
+
+/**
+ * A window of the index filled with things this block does not answer with.
+ *
+ * `byWorkspaceUpdated` carries files, directories and tombstones beside the
+ * notes, and the filter runs after the read. One page of twenty-five was enough
+ * for a quiet workspace and wrong for a real one: drop thirty files and the
+ * block came back with an empty `recent`, which a reader cannot tell from a
+ * workspace where nothing has happened. Those are opposite facts, and telling
+ * one of them is the entire point.
+ *
+ * So it pages on, and when the pages run out with fewer than five in hand it
+ * says so instead of answering with a short list that means something else.
+ * Both halves are pinned: the one that finds the rows, and the one that admits
+ * it could not.
+ */
+describe.skipIf(!available)('a window full of things it does not answer with', () => {
+  const directories = async (count: number, mark: string) => {
+    for (let i = 0; i < count; i += 1) {
+      await call('Mutation', 'createNode', {
+        kind: 'directory',
+        parentObjectId: 'root',
+        title: `${mark}-${i}`,
+      })
+    }
+  }
+
+  it('reads past a page of them to find the notes underneath', async () => {
+    await write('buried under a page of directories')
+    // More than one page of the index, and fewer than the budget allows.
+    await directories(LATELY_ROWS_READ + 3, 'one-page')
+
+    const answer = await write('the write being answered')
+    expect(titles(answer)).toContain('buried under a page of directories')
+    // Found, so nothing was cut off — the honest signal stays down when the
+    // search really did reach what it was looking for.
+    expect(answer.lately?.cutShort).toBe(false)
+  }, 60_000)
+
+  it('says the list is short rather than letting it read as a quiet workspace', async () => {
+    // Past what the page budget allows, so the notes below are out of reach.
+    await directories(LATELY_MAX_PAGES * LATELY_ROWS_READ + 1, 'beyond-reach')
+
+    const answer = await write('the write being answered')
+    expect(answer.lately).toBeDefined()
+    expect(answer.lately!.recent.length).toBeLessThan(LATELY_ROWS_SHOWN)
+    // The whole of the fix. Without this the answer above is the same shape as
+    // a workspace nobody has written in, and the reader has no way to ask.
+    expect(answer.lately?.cutShort).toBe(true)
+  }, 120_000)
 })
 
 /**
@@ -495,7 +553,6 @@ describe.skipIf(!available)('which answers carry it', () => {
       })) as Answer,
       completeTask: (await call('Mutation', 'completeTask', { objectId: task.objectId })) as Answer,
       findContext: (await call('Query', 'findContext', { anchors: ['repo:example/x'] })) as Answer,
-      orient: (await call('Query', 'orient', {})) as Answer,
     }
 
     // Named from the list the resolver decides on, so a field added there
@@ -514,6 +571,11 @@ describe.skipIf(!available)('which answers carry it', () => {
     ['Query', 'listDirectory', { parentObjectId: 'root' }],
     ['Query', 'listTasks', { status: 'inbox' }],
     ['Query', 'listTags', {}],
+    // `orient` already is this answer, in a fuller form: it returns what has
+    // changed recently and the vocabulary in use, twenty-five tags a namespace
+    // against eight. A smaller copy of its own reply attached to it read the
+    // vocabulary from the database twice to say the same thing.
+    ['Query', 'orient', {}],
   ] as const)('does not carry it on %s %s', async (typeName, fieldName, args) => {
     const answer = await call(typeName, fieldName, args)
     expect(answer.lately).toBeUndefined()

@@ -1199,11 +1199,25 @@ export const normalizeProjectScope = (scope: readonly string[]): string[] => {
  *
  * ==== which answers carry it ====
  *
- * The ones an agent already calls in the course of working: the writes, the two
- * searches. `get_updates` is not among them — it *is* the feed, and a feed does
- * not need a feed on it — and neither is `get_object`, a listing or anything to
- * do with files, where the caller named exactly what it wanted and giving it
- * more is the fault the file rules were written to stop.
+ * The ones an agent already calls in the course of working: the writes that
+ * record something, and `find_context`.
+ *
+ * Three are deliberately outside it, for three different reasons. `get_updates`
+ * *is* the feed, and a feed does not need a feed on it. `get_object`, a listing
+ * and anything to do with files are calls where the caller named exactly what it
+ * wanted, and giving it more is the fault the file rules were written to stop.
+ *
+ * And `orient` is out because it already *is* this answer. It returns what has
+ * changed recently and the vocabulary in use, in a fuller form — twenty-five
+ * tags a namespace against eight — so attaching a smaller copy of its own reply
+ * to it says everything twice and reads the vocabulary from the database twice
+ * to do it. Worse, `orient`'s document is not the `orient` tool's alone: the MCP
+ * handler builds every session's instructions from it, and that path reads no
+ * block at all — so carrying one there meant four reads and up to a deadline's
+ * wait on every `initialize`, for a value nothing looked at.
+ *
+ * `find_context` stays. It answers about anchors, which is a different question
+ * from what has been happening here.
  *
  * Named by resolver field rather than by tool, because the resolver is what
  * assembles it. The tool layer's job is to ask for it in its selection, and the
@@ -1217,7 +1231,6 @@ export const FIELDS_CARRYING_LATELY = [
   'completeTask',
   'createObject',
   'findContext',
-  'orient',
   'recordFinding',
   'recordProgress',
   'updateObject',
@@ -1310,9 +1323,21 @@ export type Lately = {
   readWith: string
   recent: LatelyRow[]
   /**
+   * Whether `recent` is short for a reason other than a quiet workspace.
+   *
+   * Without it the two are one shape. A window of the index filled with files
+   * and directories, or a byte cap with no room in it, both come back as a
+   * short list — and a reader whose only window on this workspace is this block
+   * would take that for "nobody has written anything", which is the opposite of
+   * what happened. So it is said rather than left to be inferred.
+   */
+  cutShort: boolean
+  /**
    * Absent rather than empty when it could not be answered whole — the tags an
    * open cleanup job still owes a correction on have to come out first, and a
    * list that came up short is a list with one of those possibly still in it.
+   * Present and empty when it *was* answered and this workspace uses no tags:
+   * that is a fact, and it is a different one.
    */
   vocabulary?: LatelyNamespace[]
 }
@@ -1360,11 +1385,13 @@ export const packLately = (input: {
   rows: readonly LatelyRow[]
   /** Absent when the exclusion could not be applied. Not the same as none. */
   vocabulary?: readonly LatelyNamespace[]
+  /** Whether the search ran out of pages before it had `shown` rows. */
+  cutShort?: boolean
   shown: number
   snippetBytes: number
   cap: number
 }): Lately | undefined => {
-  const block: Lately = { readWith: LATELY_READ_WITH, recent: [] }
+  const block: Lately = { readWith: LATELY_READ_WITH, recent: [], cutShort: Boolean(input.cutShort) }
   const overCap = () => utf8ByteLength(JSON.stringify(block)) > input.cap
   if (overCap()) return undefined
 
@@ -1379,6 +1406,11 @@ export const packLately = (input: {
     })
     if (overCap()) {
       block.recent.pop()
+      // A row that was found and would not fit is the same fact to a reader as
+      // a row the search never reached: the list is short for a reason that is
+      // not "nothing happened". Breaking here always leaves fewer rows than
+      // were asked for, so this is unconditional.
+      block.cutShort = true
       break
     }
   }
@@ -1409,7 +1441,9 @@ export const packLately = (input: {
         break
       }
     }
-    if (namespaces.length === 0) delete block.vocabulary
+    // Answered and empty is a fact worth keeping — this workspace uses no tags.
+    // Cut to nothing by the cap is not that fact, and says so by being absent.
+    if (namespaces.length === 0 && input.vocabulary.length > 0) delete block.vocabulary
   }
 
   if (block.recent.length === 0 && block.vocabulary === undefined) return undefined

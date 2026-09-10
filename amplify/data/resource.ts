@@ -1327,9 +1327,21 @@ const schema = a
        */
       recent: a.ref('LatelyRow').array().required(),
       /**
+       * Whether `recent` is short for a reason other than a quiet workspace.
+       *
+       * The index carries files, directories and tombstones beside the notes,
+       * and the block has a byte cap. Either can leave a short list — which a
+       * reader whose only window on this workspace is this block would take for
+       * "nobody has written anything". That is the opposite of what happened,
+       * so it is said rather than left to be inferred.
+       */
+      cutShort: a.boolean().required(),
+      /**
        * The tags in use, minus the ones an open cleanup job still owes a
        * correction on. Absent, rather than partial, when that exclusion could
-       * not be applied to the whole of it.
+       * not be applied to the whole of it — and absent, too, when there was no
+       * room left for any of it. Present and empty when it was answered and
+       * this workspace uses no tags, which is a fact rather than a failure.
        */
       vocabulary: a.ref('VocabularyNamespace').array(),
     }),

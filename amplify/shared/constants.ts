@@ -120,7 +120,7 @@ export const MAX_INSTRUCTIONS_BYTES = 16_384
  *
  * `identity` and `rules` are never cut: which workspace this is, and what is
  * unsafe to store in it. They fit because the description above is bounded and
- * the rules are fixed text — 2,560 + 5,120 + 4,736 is 12,416, comfortably
+ * the rules are fixed text — 2,560 + 5,120 + 4,835 is 12,515, comfortably
  * inside the ceiling, so `context` gets what is left and gives it back first.
  *
  * The rules' floor moves when a rule is added to them, and only then: it is
@@ -133,7 +133,7 @@ export const MAX_INSTRUCTIONS_BYTES = 16_384
  * half — and it is the only way back to the rows that were not printed.
  */
 export const MAX_IDENTITY_BYTES = 2560
-export const MAX_RULES_BYTES = 4736
+export const MAX_RULES_BYTES = 4835
 export const MAX_OWED_BYTES = 5120
 export const MAX_OWED_LINE_BYTES = 200
 export const MAX_OWED_CONTINUATION_BYTES = 600
@@ -301,6 +301,22 @@ export const LATELY_KINDS = ['note', 'task'] as const
  * been read. Reading exactly five would answer with two.
  */
 export const LATELY_ROWS_READ = 25
+
+/**
+ * How many of those pages one call may read before it gives up looking.
+ *
+ * One page was not enough, and the way it failed is the reason this exists: a
+ * workspace where somebody had just dropped thirty files answered with an empty
+ * `recent`, which to a reader is indistinguishable from a workspace where
+ * nothing has happened. Those are opposite facts and the block exists to tell
+ * one of them.
+ *
+ * Bounded rather than "read until five are found", because the tail of that
+ * index is unbounded and this runs after a write has already committed. Four
+ * pages is a hundred rows; past it the answer says it was cut short instead of
+ * looking further, which is the honest thing and costs nothing.
+ */
+export const LATELY_MAX_PAGES = 4
 
 /** How many tags of one namespace the block names before it stops naming them. */
 export const LATELY_TAGS_PER_NAMESPACE = 8

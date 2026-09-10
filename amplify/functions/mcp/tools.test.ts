@@ -344,7 +344,6 @@ describe('which tools an agent sees it on', () => {
     ['block_task', { objectId: 'o-1' }],
     ['clarify_task', { objectId: 'o-1', status: 'next', criteria: 'done when green' }],
     ['find_context', { anchors: ['repo:x'] }],
-    ['orient', {}],
   ])('%s carries it', async (name, args) => {
     expect(await documentFor(name, args)).toContain('lately {')
   })
@@ -353,6 +352,11 @@ describe('which tools an agent sees it on', () => {
     // The feed. Attaching a digest to a digest is the one case where this is
     // strictly noise, and it is the tool the whole block exists to stand in for.
     ['get_updates', {}],
+    // `orient` already is this answer, in a fuller form. And its document is
+    // shared with the session instructions, which read no block — so carrying
+    // one there cost four reads and a possible deadline's wait on every
+    // connection, for a value nothing looked at.
+    ['orient', {}],
     ['get_object', { objectId: 'o-1' }],
     ['list_objects', { kind: 'note' }],
     ['list_directory', { parentObjectId: 'd-1' }],

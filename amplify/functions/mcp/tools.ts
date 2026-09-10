@@ -59,6 +59,7 @@ const STORAGE_RULES =
  */
 const LATELY = `lately {
       readWith
+      cutShort
       recent { objectId kind title snippet tags updatedAt }
       vocabulary { namespace tags { tag count } }
     }`
@@ -234,7 +235,6 @@ export const orientQuery = `query Orient($limit: Int, $actorId: String) {
     myRecent { objectId kind title snippet tags updatedAt lastEditedByActorId }
     recentElsewhere { objectId kind title snippet tags updatedAt lastEditedByActorId }
     vocabulary { namespace tags { tag count } }
-    ${LATELY}
   }
 }`
 

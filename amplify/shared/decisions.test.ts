@@ -1524,7 +1524,6 @@ describe('the answers that carry what has happened lately', () => {
       'completeTask',
       'createObject',
       'findContext',
-      'orient',
       'recordFinding',
       'recordProgress',
       'updateObject',
@@ -1539,6 +1538,14 @@ describe('the answers that carry what has happened lately', () => {
     // The feed itself. Attaching a digest to a digest is the one case where
     // this would be strictly noise.
     ['listChanges'],
+    // And `orient`, which already *is* this answer in a fuller form — recent
+    // activity and the vocabulary in use, twenty-five tags a namespace against
+    // eight. Attaching a smaller copy of its own reply to it read the
+    // vocabulary from the database twice. Worse, its document is not the
+    // `orient` tool's alone: session instructions are built from the same one
+    // and read no block at all, so every connection paid four reads for a
+    // value nothing looked at.
+    ['orient'],
     // Asked for one thing by id, and answered with one thing.
     ['readObject'],
     ['listObjectsByKind'],
@@ -1712,6 +1719,69 @@ describe('packing the block under a byte cap', () => {
 
   it('is nothing at all when there was nothing to say', () => {
     expect(packLately({ rows: [], shown: 5, snippetBytes: 40, cap: 100_000 })).toBeUndefined()
+  })
+
+  /**
+   * Short, and why.
+   *
+   * A short list has two causes that mean opposite things: the workspace is
+   * quiet, or the search stopped before it had five. A reader whose only window
+   * on this workspace is this block cannot tell them apart from the rows, and
+   * would take the second for the first — which is the misreading the whole
+   * block exists to prevent.
+   */
+  it('says nothing was cut off when nothing was', () => {
+    expect(packLately({ rows: rows(2), shown: 5, snippetBytes: 40, cap: 100_000 })?.cutShort).toBe(
+      false,
+    )
+  })
+
+  it('carries word that the search ran out of pages', () => {
+    expect(
+      packLately({ rows: rows(2), cutShort: true, shown: 5, snippetBytes: 40, cap: 100_000 })
+        ?.cutShort,
+    ).toBe(true)
+  })
+
+  it('says so too when the cap is what made the list short', () => {
+    // The same fact to a reader: fewer rows than were asked for, for a reason
+    // that is not "nothing happened".
+    const block = packLately({
+      rows: rows(5, { snippet: 'x'.repeat(400) }),
+      vocabulary,
+      shown: 5,
+      snippetBytes: 300,
+      cap: 900,
+    })
+    expect(block!.recent.length).toBeLessThan(5)
+    expect(block?.cutShort).toBe(true)
+  })
+
+  /**
+   * "Could not answer" and "answered, and there were none" are different facts.
+   *
+   * The first means the exclusion an open cleanup job asks for could not be
+   * applied — a name a purge exists to destroy may still be in there. The
+   * second means this workspace uses no tags. Collapsing them into one absent
+   * field is what the doc says not to do.
+   */
+  it('answers with an empty vocabulary when that is the true answer', () => {
+    const block = packLately({ rows: rows(2), vocabulary: [], shown: 5, snippetBytes: 40, cap: 100_000 })
+    expect(block?.vocabulary).toEqual([])
+  })
+
+  it('omits it when there were tags and no room for any of them', () => {
+    // Not empty: an empty list here would claim the workspace uses no tags,
+    // which is a statement about the workspace rather than about the cap.
+    const block = packLately({
+      rows: rows(1),
+      vocabulary,
+      shown: 5,
+      snippetBytes: 20,
+      cap: 320,
+    })
+    expect(block?.recent).toHaveLength(1)
+    expect(block).not.toHaveProperty('vocabulary')
   })
 
   it.each([64, 128, 256, 512, 1_024, 4_096])('never exceeds a cap of %i bytes', (cap) => {

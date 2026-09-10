@@ -391,13 +391,18 @@ const failure = (id: unknown, code: number, message: string) => ({
  * a write that already happened.
  */
 const deliverable = (id: unknown, value: unknown, ceilingRemaining: number) => {
+  const lighter = withoutLately(value)
   const full = result(id, { content: toolContent(value) })
+  // Asked before anything is measured, and that order is the whole of the cost
+  // question. `payloadCost` stringifies twice by design, so measuring here as
+  // well as in the batch is four passes over an answer that may be megabytes —
+  // and the megabyte answers are `view_file` and `get_object`, which carry no
+  // block and have nothing to give up. They are measured once, as they were
+  // before this existed. Only an answer that really could be lightened pays for
+  // the second look, and those are bounded by the block's own cap.
+  if (!lighter) return full
   if (payloadCost(full) <= ceilingRemaining) return full
 
-  const lighter = withoutLately(value)
-  // Nothing to take off: hand back the full answer and let the batch refuse it,
-  // rather than pretending a smaller one exists.
-  if (!lighter) return full
   const trimmed = result(id, { content: toolContent(lighter) })
   console.log(
     JSON.stringify({

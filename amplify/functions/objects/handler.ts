@@ -27,6 +27,7 @@ import {
   GUIDE_CHARACTER_CAP,
   LATELY_DEADLINE_MS,
   LATELY_MAX_BYTES,
+  LATELY_MAX_PAGES,
   LATELY_ROWS_READ,
   LATELY_ROWS_SHOWN,
   LATELY_SNIPPET_BYTES,
@@ -118,7 +119,7 @@ import {
   transactionBudgetRefusal,
   validateFinding,
 } from '../../shared/decisions'
-import type { FindingKey, Lately, LatelyNamespace } from '../../shared/decisions'
+import type { FindingKey, Lately, LatelyNamespace, LatelyRow } from '../../shared/decisions'
 import {
   addressedTo,
   captureLines,
@@ -3711,27 +3712,53 @@ const openTasksAfterWrite = async (
  * claims and the tests hold them apart.
  *
  * More rows are read than are shown, because the filter runs after the read:
- * that index carries files, directories and tombstones beside the notes.
+ * that index carries files, directories and tombstones beside the notes. And
+ * more than one page of them, for the same reason taken seriously — a
+ * workspace where somebody had just dropped thirty files answered with an empty
+ * `recent`, which a reader cannot tell from a workspace where nothing has
+ * happened. Those are opposite facts, and telling one of them is the whole
+ * point.
+ *
+ * Bounded rather than "read until five are found": the tail of that index is
+ * unbounded and this runs after a write has already committed. When the pages
+ * run out with fewer than five in hand, that is said — `cutShort` — rather than
+ * answered with a short list that means something else.
  */
-const latelyRows = async () => {
-  const { Items } = await client.send(
-    new QueryCommand({
-      TableName: table('OBJECT_TABLE'),
-      IndexName: 'byWorkspaceUpdated',
-      KeyConditionExpression: 'wsUpdatedPk = :pk',
-      ExpressionAttributeValues: { ':pk': wsUpdatedPk(WORKSPACE_ID) },
-      ScanIndexForward: false,
-      Limit: LATELY_ROWS_READ,
-    }),
-  )
-  return (Items ?? []).filter(belongsInLately).map((item) => ({
-    objectId: String(item.objectId),
-    kind: String(item.kind),
-    title: String(item.title),
-    snippet: item.snippet ? String(item.snippet) : undefined,
-    tags: (item.tags ?? []) as string[],
-    updatedAt: String(item.updatedAt),
-  }))
+const latelyRows = async (): Promise<{ rows: LatelyRow[]; cutShort: boolean }> => {
+  const rows: LatelyRow[] = []
+  let startKey: Record<string, unknown> | undefined
+
+  for (let page = 0; page < LATELY_MAX_PAGES; page += 1) {
+    const { Items, LastEvaluatedKey } = await client.send(
+      new QueryCommand({
+        TableName: table('OBJECT_TABLE'),
+        IndexName: 'byWorkspaceUpdated',
+        KeyConditionExpression: 'wsUpdatedPk = :pk',
+        ExpressionAttributeValues: { ':pk': wsUpdatedPk(WORKSPACE_ID) },
+        ScanIndexForward: false,
+        Limit: LATELY_ROWS_READ,
+        ExclusiveStartKey: startKey,
+      }),
+    )
+    for (const item of Items ?? []) {
+      if (!belongsInLately(item)) continue
+      rows.push({
+        objectId: String(item.objectId),
+        kind: String(item.kind),
+        title: String(item.title),
+        snippet: item.snippet ? String(item.snippet) : undefined,
+        tags: (item.tags ?? []) as string[],
+        updatedAt: String(item.updatedAt),
+      })
+    }
+    startKey = LastEvaluatedKey as Record<string, unknown> | undefined
+    // Enough in hand, or the index really is that short. Neither is being cut
+    // off: the second is the one case where a short list means what it looks
+    // like it means.
+    if (rows.length >= LATELY_ROWS_SHOWN || !startKey) return { rows, cutShort: false }
+  }
+
+  return { rows, cutShort: rows.length < LATELY_ROWS_SHOWN }
 }
 
 /**
@@ -3744,9 +3771,13 @@ const latelyRows = async () => {
  */
 const latelyBlock = async (where: string): Promise<Lately | undefined> => {
   try {
-    const [rows, vocabulary] = await Promise.all([latelyRows(), vocabularyInUse(LATELY_TAGS_PER_NAMESPACE)])
+    const [recent, vocabulary] = await Promise.all([
+      latelyRows(),
+      vocabularyInUse(LATELY_TAGS_PER_NAMESPACE),
+    ])
     return packLately({
-      rows,
+      rows: recent.rows,
+      cutShort: recent.cutShort,
       vocabulary,
       shown: LATELY_ROWS_SHOWN,
       snippetBytes: LATELY_SNIPPET_BYTES,
