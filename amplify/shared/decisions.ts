@@ -12,6 +12,7 @@ import {
   CONTEXT_KINDS,
   DEFAULT_TASK_STATUS,
   DURABLE_TYPES,
+  LATELY_KINDS,
   MAX_CONTEXT_ANCHORS,
   MAX_TAGS_PER_OBJECT,
   MAX_TRANSACT_ACTIONS,
@@ -21,7 +22,7 @@ import {
   WORKSPACE_PURPOSES,
 } from './constants'
 import type { ContextKind } from './constants'
-import { utf8ByteLength } from './content'
+import { clampBytes, utf8ByteLength } from './content'
 import { finishedByTag } from './keys'
 import {
   TOPIC_NAMESPACE,
@@ -1192,6 +1193,365 @@ export const normalizeProjectScope = (scope: readonly string[]): string[] => {
   }
   return projects
 }
+
+/**
+ * What has happened here lately, and the words in use, as it rides on an answer.
+ *
+ * ==== which answers carry it ====
+ *
+ * The ones an agent already calls in the course of working: the writes that
+ * record something, and `find_context`.
+ *
+ * Three are deliberately outside it, for three different reasons. `get_updates`
+ * *is* the feed, and a feed does not need a feed on it. `get_object`, a listing
+ * and anything to do with files are calls where the caller named exactly what it
+ * wanted, and giving it more is the fault the file rules were written to stop.
+ *
+ * And `orient` is out because it already *is* this answer. It returns what has
+ * changed recently and the vocabulary in use, in a fuller form — twenty-five
+ * tags a namespace against eight — so attaching a smaller copy of its own reply
+ * to it says everything twice and reads the vocabulary from the database twice
+ * to do it. Worse, `orient`'s document is not the `orient` tool's alone: the MCP
+ * handler builds every session's instructions from it, and that path reads no
+ * block at all — so carrying one there meant four reads and up to a deadline's
+ * wait on every `initialize`, for a value nothing looked at.
+ *
+ * `find_context` stays. It answers about anchors, which is a different question
+ * from what has been happening here.
+ *
+ * Named by resolver field rather than by tool, because the resolver is what
+ * assembles it. The tool layer's job is to ask for it in its selection, and the
+ * test that ties the two together reads this list.
+ */
+export const FIELDS_CARRYING_LATELY = [
+  'blockTask',
+  'capture',
+  'claimTask',
+  'clarifyTask',
+  'completeTask',
+  'createObject',
+  'findContext',
+  'recordFinding',
+  'recordProgress',
+  'updateObject',
+] as const
+
+export const carriesLately = (fieldName: string): boolean =>
+  (FIELDS_CARRYING_LATELY as readonly string[]).includes(fieldName)
+
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+
+/** The one field name the block travels under, from the resolver to the wire. */
+export const LATELY_FIELD = 'lately'
+
+/**
+ * Whether this caller has any other window on the workspace.
+ *
+ * The block exists for one reason: a client with no session hook is oriented
+ * once, at `initialize`, and then has no route at all to what other agents did.
+ * That is an agent. A person on the web has `/search`, the notes and tasks
+ * screens and `/files` — this same information, presented properly, whenever
+ * they want it — so the answer to a write is not where they should meet it, and
+ * the reads that build it are spent on a field their screen never renders.
+ *
+ * So the question is not "did the document ask" but "is this answer the only
+ * window this caller has". A Cognito session carries `sub` and is a person at a
+ * screen; the MCP handler reaches this API under an IAM identity no browser can
+ * obtain, and carries `userArn`. `requireMember` and `purgeCaller` already turn
+ * on exactly that distinction, and this is the same one.
+ *
+ * Phrased as "not a person" rather than "is an agent", which is the safe
+ * direction: a caller this cannot place still gets the block, so a new door
+ * arriving with an identity shape nobody anticipated is over-served rather than
+ * silently cut off.
+ */
+export const latelyReachesCaller = (
+  identity: { sub?: string; userArn?: string } | null | undefined,
+): boolean => !identity?.sub
+
+/**
+ * The one argument name that says whether there is time for the block.
+ *
+ * An argument rather than a selection. The first attempt read
+ * `info.selectionSetList`, and that field does not exist: this repository's
+ * `a.handler.function(...)` becomes an `@function` directive, and the mapping
+ * template the transformer generates builds a payload of exactly `typeName`,
+ * `fieldName`, `arguments`, `identity`, `source`, `request` and `prev`. There
+ * is no `info` in it and no way to put one there without owning the mapping.
+ * So the gate read `undefined` on every call, answered "assemble", and the MCP
+ * layer's decision reached nothing — while a test that injected `info` directly
+ * agreed that it worked.
+ *
+ * `arguments` does arrive, and this repository already sends exactly this kind
+ * of value that way: `actorId` is a value the MCP layer supplies and the schema
+ * declares, for the same reason — the resolver cannot work it out for itself.
+ */
+export const LATELY_ARGUMENT = 'withLately'
+
+/**
+ * Whether the caller wants the block, from the arguments it actually sent.
+ *
+ * Absent means yes, and that is deliberate: only an explicit `false` declines.
+ * Every caller that does not know about this — the web UI, an older client, a
+ * test driving a resolver directly — is served rather than silently cut off,
+ * which is the same direction every other gate here leans.
+ */
+export const wantsLately = (args: unknown): boolean => {
+  const record = asRecord(args)
+  return record?.[LATELY_ARGUMENT] !== false
+}
+
+/**
+ * One row of it: what changed, and the id that opens it.
+ *
+ * The `objectId` is the load-bearing half. Without it a reader who wants the
+ * whole of a finding has only its title to go on, and the route from a title
+ * back to an object runs through the tags — where a retired finding carries an
+ * `objectId:` link to whatever replaced it. Following that link reads the
+ * version that was superseded, confidently. The hook had to be taught this
+ * separately; a row that carries its own id cannot be read the wrong way.
+ */
+export type LatelyRow = {
+  objectId: string
+  kind: string
+  title: string
+  snippet?: string
+  tags: string[]
+  updatedAt: string
+}
+
+export type LatelyNamespace = { namespace: string; tags: { tag: string; count: number }[] }
+
+export type Lately = {
+  /** What to do with a row. A list of ids says nothing about how to read one. */
+  readWith: string
+  recent: LatelyRow[]
+  /**
+   * Whether `recent` is short for a reason other than a quiet workspace.
+   *
+   * Without it the two are one shape. A window of the index filled with files
+   * and directories, or a byte cap with no room in it, both come back as a
+   * short list — and a reader whose only window on this workspace is this block
+   * would take that for "nobody has written anything", which is the opposite of
+   * what happened. So it is said rather than left to be inferred.
+   */
+  cutShort: boolean
+  /**
+   * Absent rather than empty when it could not be answered whole — the tags an
+   * open cleanup job still owes a correction on have to come out first, and a
+   * list that came up short is a list with one of those possibly still in it.
+   * Present and empty when it *was* answered and this workspace uses no tags:
+   * that is a fact, and it is a different one.
+   */
+  vocabulary?: LatelyNamespace[]
+}
+
+export const LATELY_READ_WITH =
+  'what others changed here, not what you asked for: read one in full with get_object and the ' +
+  'objectId on its row, and get_updates for the rest'
+
+/**
+ * Whether a row of `byWorkspaceUpdated` belongs in the block.
+ *
+ * Notes and tasks. That index carries files and directories too, and answering
+ * with those would put a file in front of a caller who did not ask for one —
+ * the rule `find_context` keeps, arrived at in #23, and worth no less here for
+ * being arrived at somewhere else. Tombstones and files still being uploaded
+ * are not news either: one is gone and the other is not there yet.
+ */
+export const belongsInLately = (object: {
+  kind?: unknown
+  deletedAt?: unknown
+  pendingUntil?: unknown
+}): boolean =>
+  (LATELY_KINDS as readonly string[]).includes(String(object.kind)) &&
+  !object.deletedAt &&
+  !object.pendingUntil
+
+/**
+ * The block, packed to a byte cap: rows first, then as much vocabulary as fits.
+ *
+ * Rows first because they are the part that changes. The vocabulary is close to
+ * the same on every call and a session that misses it once loses nothing; a row
+ * dropped is a piece of news that has no second chance, since nothing here
+ * keeps a cursor and nothing will offer it again.
+ *
+ * A row that does not fit ends the list rather than being skipped over. The
+ * order is newest first and it means something — "here is what has happened,
+ * most recent first" — so filling the gap with an older row that happens to be
+ * shorter answers a different question.
+ *
+ * Nothing at all comes back as nothing, not as an empty block: an agent shown
+ * an empty `recent` beside an absent `vocabulary` would read it as a quiet
+ * workspace rather than as a cap with no room in it.
+ */
+export const packLately = (input: {
+  rows: readonly LatelyRow[]
+  /** Absent when the exclusion could not be applied. Not the same as none. */
+  vocabulary?: readonly LatelyNamespace[]
+  /** Whether the search ran out of pages before it had `shown` rows. */
+  cutShort?: boolean
+  shown: number
+  snippetBytes: number
+  cap: number
+}): Lately | undefined => {
+  const block: Lately = { readWith: LATELY_READ_WITH, recent: [], cutShort: Boolean(input.cutShort) }
+  const overCap = () => utf8ByteLength(JSON.stringify(block)) > input.cap
+  if (overCap()) return undefined
+
+  for (const row of input.rows.slice(0, input.shown)) {
+    block.recent.push({
+      objectId: row.objectId,
+      kind: row.kind,
+      title: row.title,
+      ...(row.snippet === undefined ? {} : { snippet: clampBytes(row.snippet, input.snippetBytes) }),
+      tags: row.tags,
+      updatedAt: row.updatedAt,
+    })
+    if (overCap()) {
+      block.recent.pop()
+      // A row that was found and would not fit is the same fact to a reader as
+      // a row the search never reached: the list is short for a reason that is
+      // not "nothing happened". Breaking here always leaves fewer rows than
+      // were asked for, so this is unconditional.
+      block.cutShort = true
+      break
+    }
+  }
+
+  if (input.vocabulary) {
+    const namespaces: LatelyNamespace[] = []
+    block.vocabulary = namespaces
+    // An empty vocabulary is still bytes — the field name, and its brackets.
+    // Assigning it and then only checking the cap inside the loop meant a list
+    // with nothing in it was never checked at all, and a block already at the
+    // cap came back over it.
+    if (overCap()) {
+      delete block.vocabulary
+    } else {
+      for (const group of input.vocabulary) {
+        const tags: { tag: string; count: number }[] = []
+        namespaces.push({ namespace: group.namespace, tags })
+        // The heading costs bytes of its own, so a namespace can be the thing
+        // that does not fit even before its first tag is counted.
+        if (overCap()) {
+          namespaces.pop()
+          break
+        }
+        for (const tag of group.tags) {
+          tags.push(tag)
+          if (overCap()) {
+            tags.pop()
+            break
+          }
+        }
+        // A namespace naming nothing is a heading over an empty list; the room
+        // ran out inside it, so there is none for the next one either.
+        if (tags.length === 0) {
+          namespaces.pop()
+          break
+        }
+      }
+      // Answered and empty is a fact worth keeping — this workspace uses no
+      // tags. Cut to nothing by the cap is not that fact, and says so by being
+      // absent.
+      if (namespaces.length === 0 && input.vocabulary.length > 0) delete block.vocabulary
+    }
+  }
+
+  if (block.recent.length === 0 && block.vocabulary === undefined) return undefined
+  return block
+}
+
+const carriesBlock = (record: Record<string, unknown>): boolean =>
+  record[LATELY_FIELD] !== undefined && record[LATELY_FIELD] !== null
+
+/**
+ * The same answer with the block taken off, for when the payload cannot carry it.
+ *
+ * **It is inside the root field, not beside it.** A tool's value is what
+ * AppSync put in `payload.data` — `{ createObject: { objectId, revisionId,
+ * lately } }` — so a rule that looked at the top level found no `lately` on any
+ * real answer and reported "nothing to drop" every single time. The guarantee
+ * this function exists for was therefore false in production while every test
+ * agreed it held, because the tests handed it the shape it was looking for.
+ *
+ * So both levels, and every root field rather than an assumed one: a document
+ * here names one, but nothing in the shape says so, and a rule that assumed it
+ * would be wrong in exactly the silent way this one already was.
+ *
+ * Returns nothing when there was nothing to take off, which is what tells the
+ * caller that dropping it would not help — the answer is over the ceiling on
+ * its own, and that is a different problem with a different reply. A `lately`
+ * that came back null counts as nothing to take off, for the same reason.
+ *
+ * What this guarantees is the whole point of the block being optional: it can
+ * never cost a caller the confirmation of a write that already happened.
+ */
+export const withoutLately = (value: unknown): Record<string, unknown> | undefined => {
+  const record = asRecord(value)
+  if (!record) return undefined
+
+  let dropped = false
+  const rest: Record<string, unknown> = {}
+  for (const [key, inner] of Object.entries(record)) {
+    if (key === LATELY_FIELD && carriesBlock(record)) {
+      dropped = true
+      continue
+    }
+    const nested = asRecord(inner)
+    if (nested && carriesBlock(nested)) {
+      const kept = { ...nested }
+      delete kept[LATELY_FIELD]
+      rest[key] = kept
+      dropped = true
+      continue
+    }
+    rest[key] = inner
+  }
+  return dropped ? rest : undefined
+}
+
+/**
+ * Whether there is time to ask for the block, given what the rest of the
+ * request still has to do.
+ *
+ * A deadline on one fetch bounds one fetch. It does not bound twenty of them:
+ * an MCP batch answers up to twenty requests in sequence inside one Lambda, and
+ * each waiting its own deadline for the news spends the whole invocation on
+ * waiting alone. Every write commits, every block is correctly omitted, and the
+ * batch still never returns — which is the same loss the per-call deadline was
+ * added to prevent, arriving by a route the per-call deadline cannot see.
+ *
+ * So the batch keeps the clock. Asked once per request against the time that is
+ * actually left, so it self-corrects: a few slow calls at the front make it
+ * stop asking for the rest, and a fast batch never stops at all.
+ *
+ * The reserve is what the remaining calls need *without* the news, plus the
+ * reply. `callsLeft` counts this one.
+ */
+export const latelyAffordable = (input: {
+  msLeft: number
+  callsLeft: number
+  deadlineMs: number
+  perCallMs: number
+  replyMs: number
+}): boolean =>
+  input.msLeft - input.deadlineMs >= input.callsLeft * input.perCallMs + input.replyMs
+
+/**
+ * How long the fetch may take, given the constant and the time it really has.
+ *
+ * The smaller of the two. A constant alone is an assumption about how much of
+ * the invocation is left, and a resolver reached near the end of one has less
+ * than it thinks. Never negative: no time is no time, and the caller reads that
+ * as "do not ask at all".
+ */
+export const latelyDeadline = (input: { msLeft: number; cap: number; reserve: number }): number =>
+  Math.max(0, Math.min(input.cap, input.msLeft - input.reserve))
 
 export type PlacementAdvice = {
   advice: string

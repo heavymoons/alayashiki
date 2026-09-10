@@ -19,6 +19,7 @@ MCP endpoint: `https://<your deployment>.lambda-url.<region>.on.aws/` with `Auth
 - Take tags from the vocabulary orient reports rather than minting a second name for something already named.
 - Looked inside a file somebody will ask about again: say what it was, with describe_file. Nothing else writes that down, so until you do the next reader has to fetch the bytes to find out what they are.
 - Files are answered only when asked for: find_context with kinds: ["file"] and an anchor shows what was put there, and what it is.
+- record_finding, record_progress, capture, create_object, update_object, the four task moves and find_context answer with a lately block: what anyone here touched most recently, each with the objectId that reads it, and the tags in use. Read it when it arrives — nothing sends it twice. A true cutShort means short for a reason other than a quiet workspace.
 
 ### What belongs where, and why they differ
 

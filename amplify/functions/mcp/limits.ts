@@ -157,17 +157,29 @@ const invalidRequestId = () => ({
  */
 export const answerWithinBody = async <Request extends { id?: unknown }>(
   requests: readonly Request[],
-  answer: (request: Request, budgetRemaining: number) => Promise<unknown | null>,
+  answer: (
+    request: Request,
+    budgetRemaining: number,
+    ceilingRemaining: number,
+  ) => Promise<unknown | null>,
 ): Promise<unknown[]> => {
   const responses: unknown[] = []
   let spent = EMPTY_PAYLOAD_BYTES
 
   /**
-   * What one more answer costs, including the comma that joins it to the last.
-   * Asked before the answer is added, since the comma depends on there already
-   * being one.
+   * The comma that joins one more answer to the last, and nothing when it is
+   * the first. Asked before the answer is added, since that is what decides it.
+   *
+   * Its own function because two things read it: what an answer costs, below,
+   * and how much room an answer is told it has. Written out twice, those two
+   * disagree by a byte at exactly the boundary where the disagreement decides
+   * something, and nothing observable happens anywhere else — so the second
+   * copy would be wrong in the one case it is ever consulted about.
    */
-  const cost = (response: unknown) => payloadCost(response) + (responses.length === 0 ? 0 : 1)
+  const joining = () => (responses.length === 0 ? 0 : 1)
+
+  /** What one more answer costs, including that comma. */
+  const cost = (response: unknown) => payloadCost(response) + joining()
 
   /** Adds an answer that is not subject to the ceiling, and charges for it. */
   const send = (response: unknown) => {
@@ -187,7 +199,16 @@ export const answerWithinBody = async <Request extends { id?: unknown }>(
 
     // Never negative: a tool reading this is asking "how much room is there",
     // and the answer to that is none, not a debt.
-    const response = await answer(request, Math.max(0, VIEW_RESPONSE_BUDGET_BYTES - spent))
+    const response = await answer(
+      request,
+      Math.max(0, VIEW_RESPONSE_BUDGET_BYTES - spent),
+      // What is left of the hard ceiling, comma included, measured the way the
+      // check below measures — so an answer that carries something optional can
+      // ask "will this fit" and get the same arithmetic that decides. Without
+      // it the only way to find out is to be refused, and a refusal replaces
+      // the answer rather than trimming it.
+      Math.max(0, MAX_RESPONSE_PAYLOAD_BYTES - spent - joining()),
+    )
     // A notification takes no answer, so it costs the payload nothing.
     if (response === null) continue
 

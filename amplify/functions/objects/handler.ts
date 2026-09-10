@@ -25,6 +25,14 @@ import {
   FINDING_HOLDS,
   FINDING_INDEX_COMPLETE_PHASE,
   GUIDE_CHARACTER_CAP,
+  LATELY_DEADLINE_MS,
+  LATELY_MAX_BYTES,
+  LATELY_MAX_PAGES,
+  LATELY_RESOLVER_RESERVE_MS,
+  LATELY_ROWS_READ,
+  LATELY_ROWS_SHOWN,
+  LATELY_SNIPPET_BYTES,
+  LATELY_TAGS_PER_NAMESPACE,
   MAX_ANCESTOR_HOPS,
   MAX_CONTEXT_ANCHORS,
   MAX_DRIVE_PAGES,
@@ -99,6 +107,12 @@ import {
   attributedActor,
   attributedAgent,
   SUBJECT_PREFIX,
+  belongsInLately,
+  carriesLately,
+  latelyDeadline,
+  latelyReachesCaller,
+  packLately,
+  wantsLately,
   findingIndexFits,
   findingKeyId,
   findingKeysOf,
@@ -107,7 +121,7 @@ import {
   transactionBudgetRefusal,
   validateFinding,
 } from '../../shared/decisions'
-import type { FindingKey } from '../../shared/decisions'
+import type { FindingKey, Lately, LatelyNamespace, LatelyRow } from '../../shared/decisions'
 import {
   addressedTo,
   captureLines,
@@ -3135,6 +3149,79 @@ type OrientArgs = { actorId?: string | null; limit?: number | null }
  */
 const ORIENT_TASK_LIMIT = 5
 
+/** One page of `TagStat`, which is what the vocabulary has always been read from. */
+const VOCABULARY_PAGE = 500
+
+/** How many of a namespace's tags a connecting session is shown. */
+const ORIENT_TAGS_PER_NAMESPACE = 25
+
+/**
+ * The tags in use, grouped by namespace — and nothing at all when the tags that
+ * must be held back could not all be identified.
+ *
+ * Workspace-wide, never per-member: tags exist for cross-agent retrieval, and a
+ * vocabulary that differed by member would encourage the divergence they are
+ * there to prevent.
+ *
+ * Except for the tags an open cleanup job still owes a correction on. A name
+ * answered from here is a name agents will reuse, and the object that carried
+ * it may already be gone — for a purge, the string itself is the thing being
+ * destroyed. `withheldAround` reads the open jobs on both sides of the query,
+ * because one read cannot bracket a query it happens before or after: a job
+ * that closed while the rows were being fetched is in the first set, one that
+ * opened is in the second.
+ *
+ * Where that list ran out of pages, no vocabulary at all. This is one part of a
+ * larger answer, so dropping it costs its reader a list of names and nothing
+ * else — while a half-excluded list would put a withheld name in front of every
+ * agent that reads one, which is the widest reach any reader of this table has.
+ *
+ * One function for every route that answers with it, and that is the point: a
+ * second copy of this is a second place for the exclusion to be left out, and
+ * leaving it out is how a purge's tag gets handed back to an agent.
+ *
+ * The top of the first page, not the top of the table: five hundred rows read
+ * once, and the busiest namespaces within them. `review_vocabulary` is what
+ * walks the whole of it.
+ */
+const vocabularyInUse = async (
+  perNamespace: number,
+): Promise<LatelyNamespace[] | undefined> => {
+  const withheld = await withheldAround(client, async () => {
+    const answer = await client.send(
+      new QueryCommand({
+        TableName: table('TAG_STAT_TABLE'),
+        KeyConditionExpression: 'workspaceId = :ws',
+        ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+        Limit: VOCABULARY_PAGE,
+      }),
+    )
+    return answer.Items
+  })
+  if (!withheld.complete) return undefined
+
+  const grouped = new Map<string, { tag: string; count: number }[]>()
+  for (const row of withheld.value ?? []) {
+    if (Number(row.count ?? 0) <= 0) continue
+    const tag = String(row.tag)
+    if (withheld.tags.has(tag)) continue
+    // Machine-maintained namespaces name people and objects rather than
+    // vocabulary; listing them would drown the part an agent has to choose from.
+    if (/^(userId|objectId|user|finishedBy):/.test(tag)) continue
+    const namespace = namespaceOf(tag)
+    const bucket = grouped.get(namespace) ?? []
+    bucket.push({ tag, count: Number(row.count ?? 0) })
+    grouped.set(namespace, bucket)
+  }
+
+  return Array.from(grouped.entries())
+    .map(([namespace, tags]) => ({
+      namespace,
+      tags: tags.sort((a, b) => b.count - a.count).slice(0, perNamespace),
+    }))
+    .sort((a, b) => a.namespace.localeCompare(b.namespace))
+}
+
 const orient = async (event: ResolverEvent<OrientArgs>) => {
   const member = await requireMember(event)
   const limit = Math.min(event.arguments?.limit ?? 15, 50)
@@ -3279,46 +3366,7 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
     lastEditedByActorId: object.lastEditedByActorId ? String(object.lastEditedByActorId) : undefined,
   })
 
-  // Workspace-wide, never per-member: tags exist for cross-agent retrieval, and
-  // a vocabulary that differed by member would encourage the divergence they
-  // are there to prevent.
-  //
-  // Except for the tags an open cleanup job still owes a correction on. This is
-  // what a session is oriented by, so a name here is a name agents will reuse —
-  // and the object that carried it has already gone. Read on both sides of the
-  // rows, as everywhere the vocabulary is answered from: a job that closed
-  // while they were being fetched is in the first set, one that opened is in
-  // the second.
-  const withheld = await withheldAround(client, async () => {
-    const answer = await client.send(
-      new QueryCommand({
-        TableName: table('TAG_STAT_TABLE'),
-        KeyConditionExpression: 'workspaceId = :ws',
-        ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
-        Limit: 500,
-      }),
-    )
-    return answer.Items
-  })
-  const tagRows = withheld.value
-  // And where that list ran out of pages, no vocabulary at all. This section is
-  // one part of a larger answer, so dropping it costs a session its list of
-  // names and nothing else — while a half-excluded list would put a name in
-  // front of every agent that starts here, which is the widest reach any
-  // reader of this table has.
-  const grouped = new Map<string, { tag: string; count: number }[]>()
-  for (const row of tagRows ?? []) {
-    if (Number(row.count ?? 0) <= 0) continue
-    const tag = String(row.tag)
-    if (withheld.tags.has(tag)) continue
-    // Machine-maintained namespaces name people and objects rather than
-    // vocabulary; listing them would drown the part an agent has to choose from.
-    if (/^(userId|objectId|user|finishedBy):/.test(tag)) continue
-    const namespace = namespaceOf(tag)
-    const bucket = grouped.get(namespace) ?? []
-    bucket.push({ tag, count: Number(row.count ?? 0) })
-    grouped.set(namespace, bucket)
-  }
+  const vocabulary = await vocabularyInUse(ORIENT_TAGS_PER_NAMESPACE)
 
   const workspace = await loadWorkspace()
   return {
@@ -3361,14 +3409,10 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
       .filter((object) => !object.deletedAt && String(object.lastEditedByActorId) !== member.memberId)
       .slice(0, limit)
       .map(summarise),
-    vocabulary: withheld.complete
-      ? Array.from(grouped.entries())
-          .map(([namespace, tags]) => ({
-            namespace,
-            tags: tags.sort((a, b) => b.count - a.count).slice(0, 25),
-          }))
-          .sort((a, b) => a.namespace.localeCompare(b.namespace))
-      : [],
+    // An answer that could not exclude what it must exclude is no answer:
+    // `list_tags` and `orient` have both chosen silence over half a list, and
+    // an empty one here is what a session sees when that happens.
+    vocabulary: vocabulary ?? [],
   }
 }
 
@@ -3642,6 +3686,142 @@ const openTasksAfterWrite = async (
       }),
     )
     return { moreOpenTasks: true }
+  }
+}
+
+/**
+ * What has happened here lately, for the answers that carry it.
+ *
+ * The most recently touched notes and tasks, and the tags in use. Nothing about
+ * this call decides what goes in it: there is no cursor, no per-key mark of
+ * what was last sent, and no attempt to leave out what the caller wrote itself.
+ * Several agents share one API key, so a mark on the key would have them eating
+ * each other's news, and only the receiver knows what it has already seen.
+ *
+ * The caller's own write is therefore not excluded — and is not promised to be
+ * here either. `byWorkspaceUpdated` is a global secondary index, so the row
+ * this very request wrote may not have reached it yet. Those two are different
+ * claims and the tests hold them apart.
+ *
+ * More rows are read than are shown, because the filter runs after the read:
+ * that index carries files, directories and tombstones beside the notes. And
+ * more than one page of them, for the same reason taken seriously — a
+ * workspace where somebody had just dropped thirty files answered with an empty
+ * `recent`, which a reader cannot tell from a workspace where nothing has
+ * happened. Those are opposite facts, and telling one of them is the whole
+ * point.
+ *
+ * Bounded rather than "read until five are found": the tail of that index is
+ * unbounded and this runs after a write has already committed. When the pages
+ * run out with fewer than five in hand, that is said — `cutShort` — rather than
+ * answered with a short list that means something else.
+ */
+const latelyRows = async (): Promise<{ rows: LatelyRow[]; cutShort: boolean }> => {
+  const rows: LatelyRow[] = []
+  let startKey: Record<string, unknown> | undefined
+
+  for (let page = 0; page < LATELY_MAX_PAGES; page += 1) {
+    const { Items, LastEvaluatedKey } = await client.send(
+      new QueryCommand({
+        TableName: table('OBJECT_TABLE'),
+        IndexName: 'byWorkspaceUpdated',
+        KeyConditionExpression: 'wsUpdatedPk = :pk',
+        ExpressionAttributeValues: { ':pk': wsUpdatedPk(WORKSPACE_ID) },
+        ScanIndexForward: false,
+        Limit: LATELY_ROWS_READ,
+        ExclusiveStartKey: startKey,
+      }),
+    )
+    for (const item of Items ?? []) {
+      if (!belongsInLately(item)) continue
+      rows.push({
+        objectId: String(item.objectId),
+        kind: String(item.kind),
+        title: String(item.title),
+        snippet: item.snippet ? String(item.snippet) : undefined,
+        tags: (item.tags ?? []) as string[],
+        updatedAt: String(item.updatedAt),
+      })
+    }
+    startKey = LastEvaluatedKey as Record<string, unknown> | undefined
+    // Enough in hand, or the index really is that short. Neither is being cut
+    // off: the second is the one case where a short list means what it looks
+    // like it means.
+    if (rows.length >= LATELY_ROWS_SHOWN || !startKey) return { rows, cutShort: false }
+  }
+
+  return { rows, cutShort: rows.length < LATELY_ROWS_SHOWN }
+}
+
+/**
+ * The block, or nothing, and never a throw.
+ *
+ * Every caller runs this *after* its own work has committed, so a failure here
+ * has to cost the news and nothing else — the same contract
+ * `openTasksAfterWrite` keeps, and for the same reason: a caller handed an
+ * error for a write that happened writes it again.
+ */
+const latelyBlock = async (where: string): Promise<Lately | undefined> => {
+  try {
+    const [recent, vocabulary] = await Promise.all([
+      latelyRows(),
+      vocabularyInUse(LATELY_TAGS_PER_NAMESPACE),
+    ])
+    return packLately({
+      rows: recent.rows,
+      cutShort: recent.cutShort,
+      vocabulary,
+      shown: LATELY_ROWS_SHOWN,
+      snippetBytes: LATELY_SNIPPET_BYTES,
+      cap: LATELY_MAX_BYTES,
+    })
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        event: 'lately.failed',
+        where,
+        message: error instanceof Error ? error.message : String(error),
+      }),
+    )
+    return undefined
+  }
+}
+
+/** What the race answers with when the clock won it. Not a value the work can return. */
+const LATE = Symbol('lately.deadline')
+
+/**
+ * The block, under a deadline.
+ *
+ * A `try`/`catch` catches a fetch that fails and does nothing at all about one
+ * that is merely slow, which is the case that actually costs a caller
+ * something: the write is already committed, the objects Lambda has thirty
+ * seconds for the whole invocation, and a throttled index can spend all of them
+ * without ever throwing. When the clock wins, the answer goes out without the
+ * block. The read carries on and its result is discarded, which is the right
+ * trade — the thing being protected is the reply to a write that happened.
+ *
+ * The deadline is passed in rather than read from the constant, because the
+ * constant is a cap and not an entitlement: a resolver reached near the end of
+ * an invocation has less time than it assumes, and this is the part that gives
+ * way. This is the second guard, for one slow call; the first is the MCP
+ * layer's, which stops asking at all when a batch cannot afford twenty of
+ * these.
+ */
+const latelyFor = async (where: string, ms: number): Promise<{ lately?: Lately }> => {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<typeof LATE>((resolve) => {
+    timer = setTimeout(() => resolve(LATE), ms)
+  })
+  try {
+    const answer = await Promise.race([latelyBlock(where), deadline])
+    if (answer === LATE) {
+      console.error(JSON.stringify({ event: 'lately.deadline', where, ms }))
+      return {}
+    }
+    return answer ? { lately: answer } : {}
+  } finally {
+    clearTimeout(timer)
   }
 }
 
@@ -5923,7 +6103,10 @@ const listDirectory = async (event: ResolverEvent<ListDirectoryArgs>) => {
   }
 }
 
-export const handler = async (event: ResolverEvent<never>) => {
+/**
+ * Which resolver answers which field. Everything above it, and nothing else.
+ */
+const route = async (event: ResolverEvent<never>): Promise<unknown> => {
   switch (event.fieldName) {
     case 'createObject':
       return createObject(event as unknown as ResolverEvent<CreateArgs>)
@@ -6018,4 +6201,57 @@ export const handler = async (event: ResolverEvent<never>) => {
     default:
       throw new Error(`unsupported field ${event.fieldName}`)
   }
+}
+
+/**
+ * The resolver, plus the news, for the fields that carry it.
+ *
+ * Here rather than inside each of the eleven, for two reasons. One door means
+ * the list in `decisions.ts` is what decides, rather than eleven separate acts
+ * of remembering — the shape this repository keeps getting wrong. And it means
+ * the block is assembled only for a call that arrived as one of these fields:
+ * `createObject` is also reached from inside `putFile`, `saveGuide` and the
+ * work log, and none of those should pay four reads for news nobody asked for.
+ *
+ * After the work, always. Whatever this adds must not be able to take away the
+ * answer it is added to, and the only way to hold to that is to have nothing to
+ * add until the answer exists.
+ */
+export const handler = async (
+  event: ResolverEvent<never>,
+  /**
+   * The invocation's own clock, where the platform provides one.
+   *
+   * Optional because a test drives this directly and because nothing above it
+   * depends on it: with no clock the deadline is the constant, which is what it
+   * was before this existed.
+   */
+  context?: { getRemainingTimeInMillis?: () => number },
+) => {
+  const answer = await route(event)
+  if (!carriesLately(event.fieldName)) return answer
+  // Not for a person at a screen. They have `/search`, the notes and tasks
+  // screens and `/files` — this information presented properly, whenever they
+  // want it — so the block is a field their page never renders and the reads
+  // behind it are spent on nothing.
+  if (!latelyReachesCaller(event.identity)) return answer
+  // And not for a caller that has said it has no time for this. The MCP layer
+  // keeps the clock for a whole invocation and sends `withLately: false` when
+  // what is left will not pay for the rest of a batch — and this is where that
+  // decision stops the reads rather than merely hiding their result.
+  //
+  // An argument, because an argument is what arrives. The mapping template the
+  // `@function` transformer generates carries `typeName`, `fieldName`,
+  // `arguments`, `identity`, `source`, `request` and `prev`, and nothing else.
+  if (!wantsLately(event.arguments)) return answer
+  // The smaller of the constant and what this invocation actually has left.
+  // None left is not a short deadline, it is no fetch: the write has committed
+  // and the reply is what the remaining time is for.
+  const ms = latelyDeadline({
+    msLeft: context?.getRemainingTimeInMillis?.() ?? Number.POSITIVE_INFINITY,
+    cap: LATELY_DEADLINE_MS,
+    reserve: LATELY_RESOLVER_RESERVE_MS,
+  })
+  if (ms <= 0) return answer
+  return { ...(answer as Record<string, unknown>), ...(await latelyFor(event.fieldName, ms)) }
 }
