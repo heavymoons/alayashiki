@@ -10,6 +10,7 @@ import {
 import {
   FIELDS_CARRYING_LATELY,
   LATELY_READ_WITH,
+  selectsLately,
   MAX_PROJECT_SCOPE,
   belongsInLately,
   carriesLately,
@@ -1753,5 +1754,36 @@ describe('dropping the block from an answer', () => {
     ['a string', 'plain'],
   ])('says there is nothing to drop for %s', (_name, value) => {
     expect(withoutLately(value)).toBeUndefined()
+  })
+})
+
+/**
+ * Whether the caller asked for the block, and what to do when that is unknowable.
+ *
+ * Assembling it is a read of the recent index plus the whole vocabulary path —
+ * a `TagStat` query and `withheldAround`'s two open-job reads. A caller that
+ * selects none of it should pay none of it.
+ *
+ * The default is the part worth pinning. Nothing that runs here can prove what
+ * the deployed AppSync puts in `info`, so a gate that guessed wrong in the
+ * silent direction would turn the feature off and look exactly like a workspace
+ * where nobody had written anything. Absent means assemble.
+ */
+describe('whether a caller asked for the block', () => {
+  it.each([
+    ['a runtime that reports no selection at all', undefined, true],
+    ['a runtime that reports a null one', null, true],
+    ['a selection naming it', ['objectId', 'revisionId', 'lately'], true],
+    // AppSync lists the parent beside its children. A runtime that listed only
+    // the leaves would still be recognised, where an exact match would read a
+    // caller who asked for the whole block as one who asked for none of it.
+    ['a selection naming only its leaves', ['objectId', 'lately/recent/objectId'], true],
+    ['a selection that leaves it out', ['objectId', 'revisionId', 'updatedAt'], false],
+    ['a selection of nothing', [], false],
+    // Not a prefix of a path: `latelyish` is a different field, and matching it
+    // would assemble for callers who never asked.
+    ['a field whose name merely starts the same way', ['objectId', 'latelyish'], false],
+  ])('%s', (_name, selection, expected) => {
+    expect(selectsLately(selection)).toBe(expected)
   })
 })

@@ -1230,6 +1230,36 @@ export const carriesLately = (fieldName: string): boolean =>
 export const LATELY_FIELD = 'lately'
 
 /**
+ * Whether this caller asked for the block — and whether that is even knowable.
+ *
+ * Assembling it costs a read of the recent index and the whole vocabulary path,
+ * which is a `TagStat` query plus `withheldAround`'s two open-job reads. The web
+ * UI selects none of it and renders none of it, so on the human path that is
+ * four reads on every write for a field that never reaches a screen.
+ * AppSync's Direct Lambda Resolvers say what was selected, so the resolver can
+ * simply not do the work.
+ *
+ * **The default is to assemble, and that is the load-bearing part.** Nothing
+ * that runs locally can prove what the deployed AppSync really sends: if `info`
+ * turns out to be absent in that runtime, this answers `true` for every call and
+ * everything assembles exactly as it does with no gate at all. The saving is
+ * given up and the feature does not quietly die — which is the failure worth
+ * designing against, because a block that stopped arriving would look from the
+ * outside like a workspace where nobody had written anything.
+ *
+ * A prefix match rather than an exact one, in the same direction. AppSync lists
+ * the parent beside its children, so `lately` is there; a runtime that listed
+ * only the leaves would still be recognised by `lately/recent/objectId`, where
+ * an exact match would read a caller who asked for the whole block as one who
+ * asked for none of it.
+ */
+export const selectsLately = (selectionSetList: readonly string[] | null | undefined): boolean =>
+  !selectionSetList ||
+  selectionSetList.some(
+    (field) => field === LATELY_FIELD || field.startsWith(`${LATELY_FIELD}/`),
+  )
+
+/**
  * One row of it: what changed, and the id that opens it.
  *
  * The `objectId` is the load-bearing half. Without it a reader who wants the

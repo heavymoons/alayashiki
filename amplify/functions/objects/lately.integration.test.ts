@@ -54,8 +54,12 @@ type LatelyRow = {
 type Lately = { readWith: string; recent: LatelyRow[]; vocabulary?: { namespace: string; tags: { tag: string; count: number }[] }[] }
 type Answer = { objectId?: string; revisionId?: string; lately?: Lately }
 
-const call = (typeName: 'Query' | 'Mutation', fieldName: string, args: Record<string, unknown>) =>
-  handler({ typeName, fieldName, arguments: args, identity }) as unknown as Promise<Answer>
+const call = (
+  typeName: 'Query' | 'Mutation',
+  fieldName: string,
+  args: Record<string, unknown>,
+  info?: { selectionSetList?: string[] | null },
+) => handler({ typeName, fieldName, arguments: args, identity, info }) as unknown as Promise<Answer>
 
 /** A write whose only purpose is to be answered — every test needs one. */
 let written = 0
@@ -261,6 +265,69 @@ describe.skipIf(!available)('the caller is not excluded, and is not promised eit
     // test asserting that it always is would be asserting something the
     // storage does not do.
     for (const read of reads) expect(read.consistentRead).not.toBe(true)
+  })
+})
+
+/**
+ * What a caller that never asked for it pays.
+ *
+ * The block is a read of the recent index plus the whole vocabulary path — a
+ * `TagStat` query and `withheldAround`'s two open-job reads. The web UI selects
+ * none of it and renders none of it, so on the human path that was four reads
+ * on every write for a field that never reaches a screen. AppSync's Direct
+ * Lambda Resolvers say what was selected, so the resolver can decline to do the
+ * work.
+ *
+ * Three cases, and the third is why the first two are safe. Nothing here can
+ * prove what the deployed runtime puts in `info`: if it turns out to send none,
+ * every call looks like the third case and everything assembles exactly as it
+ * did before the gate existed. The saving is given up and the feature does not
+ * quietly die.
+ */
+describe.skipIf(!available)('a selection the caller did not make', () => {
+  const indexReads = () => {
+    const seen: DdbEvent[] = []
+    proxy.onRequest = (event) => {
+      if (event.operation === 'Query' && event.index === 'byWorkspaceUpdated') seen.push(event)
+    }
+    return seen
+  }
+
+  it('assembles it when the selection names it', async () => {
+    const answer = await call(
+      'Mutation',
+      'createObject',
+      { kind: 'note', title: 'a caller that asked', content: 'body' },
+      { selectionSetList: ['objectId', 'revisionId', 'updatedAt', 'lately', 'lately/recent'] },
+    )
+    expect(answer.lately).toBeDefined()
+  })
+
+  it('does not assemble it, or read for it, when the selection leaves it out', async () => {
+    const reads = indexReads()
+    const answer = await call(
+      'Mutation',
+      'createObject',
+      { kind: 'note', title: 'a caller that did not ask', content: 'body' },
+      { selectionSetList: ['objectId', 'revisionId', 'updatedAt'] },
+    )
+    proxy.onRequest = undefined
+
+    expect(answer.lately).toBeUndefined()
+    // The saving, not just the absent field. A gate that skipped the assembly
+    // after doing the reads would pass an assertion about the answer and cost
+    // exactly what it was added to save.
+    expect(reads).toHaveLength(0)
+    expect(answer).toMatchObject({ objectId: expect.any(String), revisionId: expect.any(String) })
+  })
+
+  it('assembles it when there is no selection to read, which is the safe direction', async () => {
+    const answer = await call('Mutation', 'createObject', {
+      kind: 'note',
+      title: 'a runtime that says nothing about selections',
+      content: 'body',
+    })
+    expect(answer.lately).toBeDefined()
   })
 })
 

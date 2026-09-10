@@ -108,6 +108,7 @@ import {
   belongsInLately,
   carriesLately,
   packLately,
+  selectsLately,
   findingIndexFits,
   findingKeyId,
   findingKeysOf,
@@ -176,6 +177,16 @@ type ResolverEvent<Args> = {
   // MCP handler's role is granted IAM access to these operations, so the second
   // case is that function and nothing else.
   identity?: { sub?: string; userArn?: string } | null
+  /**
+   * What the caller selected, as AppSync's Direct Lambda Resolvers report it.
+   *
+   * Optional in the type because it is optional in fact: nothing here can prove
+   * what the deployed runtime sends, and every rule that reads it is written so
+   * that its absence changes nothing. Read by `selectsLately` and by nothing
+   * else — a resolver deciding what to *return* from this would be answering a
+   * question GraphQL has already answered.
+   */
+  info?: { selectionSetList?: string[] | null } | null
 }
 
 type Member = { memberId: string; role: string; status: string }
@@ -6178,5 +6189,12 @@ const route = async (event: ResolverEvent<never>): Promise<unknown> => {
 export const handler = async (event: ResolverEvent<never>) => {
   const answer = await route(event)
   if (!carriesLately(event.fieldName)) return answer
+  // And not for a caller that demonstrably did not ask for it. The web UI
+  // selects none of this and renders none of it, and the block costs a read of
+  // the recent index plus the whole vocabulary path — four reads on every write
+  // on the human path, for a field that never reaches a screen. A caller whose
+  // selection cannot be seen is assembled for, which is what keeps a runtime
+  // that reports nothing from turning the feature off.
+  if (!selectsLately(event.info?.selectionSetList)) return answer
   return { ...(answer as Record<string, unknown>), ...(await latelyFor(event.fieldName)) }
 }
