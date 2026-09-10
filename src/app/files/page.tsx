@@ -7,7 +7,12 @@ import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { formatMoment } from '@/lib/dates'
 import { useLocale, useT } from '@/lib/locale'
-import { type PurgeRefusal, purgeOffered, purgeRefusal } from '@/lib/purge'
+import {
+  type PurgeRefusal,
+  purgeOffered,
+  purgeRefusal,
+  showsWhatWasDestroyed,
+} from '@/lib/purge'
 import {
   applies,
   checksumOf,
@@ -543,17 +548,32 @@ export default function Files() {
    * else, one is fixed by pressing the button again, and one will never
    * succeed for this person.
    *
-   * **A response belongs to the selection it was asked from**, which is the
-   * same rule the preview and the history already follow and is the third
-   * place on this page that needs it. Rows stay clickable while this is in
-   * flight, so pressing *Destroy it* on one file and opening another means the
-   * answer to the first arrives while the second is on screen. The request
-   * carries its own `objectId` throughout and destroys nothing else — what
-   * goes wrong is what the reader is told, which on a screen about destroying
-   * things is the whole of it. So the two things that speak to the reader are
-   * held to `chose`, and the directory refetch keeps its own guard, which
-   * answers a different question: not "is this still the file on screen" but
-   * "is this still the directory they are standing in".
+   * **The two answers are guarded differently, and this is the first place on
+   * this page where that is true.** Rows stay clickable while a purge is in
+   * flight, so pressing *Destroy it* on one file and then clicking any row —
+   * another file, or the same one again — means the answer arrives after the
+   * selection has moved. Three guards on this page compare selection tokens
+   * and one compares an id, and the odd one out is the point rather than an
+   * oversight:
+   *
+   * - **The refusal** asks *does this answer belong to the selection episode it
+   *   was asked from?* `applies`, the rule the preview and the history already
+   *   follow. Rendered against another file it would read as that file's
+   *   refusal, and a refusal about the wrong file is the thing this screen
+   *   least affords to get wrong.
+   * - **Closing the detail** asks *is the thing on screen the thing I
+   *   destroyed?* That is identity, so it is `showsWhatWasDestroyed` against
+   *   `showing`. The episode is the wrong question here: re-clicking the same
+   *   row starts a new episode without changing the subject, and the token
+   *   would then leave the pane open — with its *Destroy the content* button —
+   *   on a file that has just left the listing. A purge invalidates the object,
+   *   not the moment somebody clicked it.
+   * - **The directory refetch** asks *is this still the directory they are
+   *   standing in?* — `startedWalk`, its own guard, untouched by either.
+   *
+   * The request carries its own `objectId` throughout and destroys nothing
+   * else. What goes wrong when a guard is wrong is what the reader is told,
+   * which on a screen about destroying things is the whole of it.
    */
   const purge = async (entry: Entry) => {
     setError(null)
@@ -574,9 +594,9 @@ export default function Files() {
       }
       // Shut rather than reopened. What is on screen was this file's history
       // with its bytes offered for download, and none of that is true now —
-      // unless what is on screen is no longer this file, in which case shutting
-      // it would close a pane nothing has happened to.
-      if (applies(startedFor, chose.current)) closeDetail()
+      // unless what is on screen is a different file, in which case shutting it
+      // would close a pane nothing has happened to.
+      if (showsWhatWasDestroyed(entry.objectId, showing.current)) closeDetail()
       await load(startedAt, startedWalk)
     } finally {
       setBusy(false)

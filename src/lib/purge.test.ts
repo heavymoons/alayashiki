@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { purgeOffered, purgeRefusal } from './purge'
+import { purgeOffered, purgeRefusal, showsWhatWasDestroyed } from './purge'
 
 /*
  * The messages `purgeObject` actually throws, copied from
@@ -62,6 +62,38 @@ describe('who is offered the destruction of a file', () => {
   it('treats an absent creator as nobody, the way the server compares it', () => {
     expect(purgeOffered({ kind: 'file', createdByActorId: null, viewer: creator })).toBe(false)
     expect(purgeOffered({ kind: 'file', viewer: creator })).toBe(false)
+  })
+})
+
+describe('whether the pane on screen is the thing that was destroyed', () => {
+  it('closes the file it destroyed', () => {
+    expect(showsWhatWasDestroyed('a', 'a')).toBe(true)
+  })
+
+  it('leaves a different file open, because nothing happened to it', () => {
+    expect(showsWhatWasDestroyed('a', 'b')).toBe(false)
+  })
+
+  it('closes the same file re-selected while the purge was in flight', () => {
+    /*
+     * The case a selection token gets wrong, and why this is not `applies`.
+     *
+     * Clicking A's row again starts a new episode without changing what is on
+     * screen. Asked as "does this answer belong to the episode it was asked
+     * from?" the answer is no and the pane stays open — showing A's title, A's
+     * history and A's *Destroy the content* button, for a file that has just
+     * left the listing. Asked as "is this the thing I destroyed?" it is yes,
+     * because re-selecting A does not make the detail stop being A's.
+     */
+    const reselected = 'a'
+    expect(showsWhatWasDestroyed('a', reselected)).toBe(true)
+  })
+
+  it('has nothing to close when no detail is open', () => {
+    expect(showsWhatWasDestroyed('a', null)).toBe(false)
+    expect(showsWhatWasDestroyed('a', undefined)).toBe(false)
+    // An id is never the empty string, and an empty `showing` is not a pane.
+    expect(showsWhatWasDestroyed('', null)).toBe(false)
   })
 })
 

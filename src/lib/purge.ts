@@ -17,6 +17,32 @@
 export type PurgeViewer = { memberId: string; role: string } | null | undefined
 
 /**
+ * Whether the detail on screen is showing the thing that was just destroyed.
+ *
+ * **This is identity, and it is deliberately not the rule beside it.** The
+ * other answers a purge comes back with are held to the selection episode they
+ * were asked from — `applies`, in `uploads.ts`, which is what stops one file's
+ * refusal being rendered as another's. Closing the detail cannot use that
+ * comparison, because re-clicking the same row starts a new episode while
+ * leaving the reader looking at the same file: the episode has changed and the
+ * subject has not.
+ *
+ * The two costs are why they differ. A late answer applied to the wrong
+ * selection tells the reader something untrue and is dropped. A pane left open
+ * on a file that has just left the listing offers a *Destroy the content*
+ * button for something that no longer exists — so a purge invalidates the
+ * object, not the moment somebody clicked it, and what closes the pane has to
+ * ask about the object.
+ *
+ * `showing` is null when no detail is open, which is not the destroyed thing
+ * and so is not a pane to close.
+ */
+export const showsWhatWasDestroyed = (
+  destroyedObjectId: string,
+  showing: string | null | undefined,
+): boolean => Boolean(showing) && showing === destroyedObjectId
+
+/**
  * Whether to offer this person the destruction of this object.
  *
  * The canon's two axes, in the order the canon puts them: whoever placed the
