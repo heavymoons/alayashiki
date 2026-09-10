@@ -266,6 +266,99 @@ describe.skipIf(!available)('the listing while both forms of the date are in the
     expect(listed.items[1]?.dueAt).toBe('2026-10-02T00:00:00.000Z')
   })
 
+  /**
+   * The key `statusDueSk` wrote before `b29c06c` (2026-08-30).
+   *
+   * The old function is gone, so this is a string built to match it exactly —
+   * `amplify/shared/keys.ts` at `b29c06c^`, lines 38-39, was
+   * `` `${dueAt ?? DUE_AT_SENTINEL}#${objectId}` ``, and the sentinel of that
+   * day was the instant one. That commit left the rows already written alone,
+   * so two-element keys are still in the table beside four-element ones.
+   */
+  const legacyStatusDueSk = (dueAt: string, objectId: string): string => `${dueAt}#${objectId}`
+
+  const setFacet = (objectId: string, dueAt: string, sk: string) =>
+    db.send(
+      new UpdateCommand({
+        TableName: tableName('TaskFacet', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+        UpdateExpression: 'SET dueAt = :due, statusDueSk = :sk',
+        ExpressionAttributeValues: { ':due': dueAt, ':sk': sk },
+      }),
+    )
+
+  it('sorts both key shapes and both date forms together, part way through', async () => {
+    /*
+     * The table as the migration actually finds it, and leaves it for a while.
+     *
+     * Four rows, one of each combination that can be in `byStatusDue` at once:
+     * a day in today's four-element key, an instant in the two-element key
+     * written before 2026-08-30, a day in a two-element key — which is what a
+     * migrated old row looks like, because the migration replaces the date and
+     * keeps the shape — and an instant still in a four-element key. The
+     * listing is the index in key order, so all four have to fall on their own
+     * dates whatever is behind them.
+     */
+    const made: Record<string, string> = {}
+    for (const day of ['2026-11-01', '2026-11-02', '2026-11-03', '2026-11-04']) {
+      const { objectId } = await call('createObject', {
+        kind: 'task',
+        title: `next on ${day}`,
+        status: 'next',
+        dueAt: day,
+      })
+      made[day] = objectId
+    }
+
+    // The 2nd: never migrated, and written before the middle two elements
+    // existed.
+    await setFacet(
+      String(made['2026-11-02']),
+      '2026-11-02T00:00:00.000Z',
+      legacyStatusDueSk('2026-11-02T00:00:00.000Z', String(made['2026-11-02'])),
+    )
+    // The 3rd: the same era, already converted — the date replaced, the key
+    // still two elements.
+    await setFacet(
+      String(made['2026-11-03']),
+      '2026-11-03',
+      legacyStatusDueSk('2026-11-03', String(made['2026-11-03'])),
+    )
+    // The 4th: written after 2026-08-30 and not converted yet, so the instant
+    // sits in a four-element key.
+    const fourth = await facetOf(String(made['2026-11-04']))
+    const parts = String(fourth?.statusDueSk).split('#')
+    await setFacet(
+      String(made['2026-11-04']),
+      '2026-11-04T00:00:00.000Z',
+      statusDueSk(
+        '2026-11-04T00:00:00.000Z',
+        String(parts[parts.length - 3]),
+        Number(parts[parts.length - 2]),
+        String(made['2026-11-04']),
+      ),
+    )
+
+    const listed = (await query('listTasks', { status: 'next', limit: 50 })) as {
+      items: { objectId: string; dueAt?: string }[]
+    }
+
+    expect(listed.items.map((row) => row.objectId)).toEqual([
+      made['2026-11-01'],
+      made['2026-11-02'],
+      made['2026-11-03'],
+      made['2026-11-04'],
+    ])
+    // And it really is the stored mixture being read, not four days that were
+    // quietly normalised on the way in.
+    expect(listed.items.map((row) => row.dueAt)).toEqual([
+      '2026-11-01',
+      '2026-11-02T00:00:00.000Z',
+      '2026-11-03',
+      '2026-11-04T00:00:00.000Z',
+    ])
+  })
+
   it('keeps an undated task last against a sentinel of either shape', async () => {
     const dated = await call('createObject', {
       kind: 'task',

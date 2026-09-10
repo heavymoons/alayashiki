@@ -29,6 +29,15 @@ const dueDate = '2026-09-02'
 /** The same date as it was stored before this was a day: the previous evening in Los Angeles. */
 const asInstant = '2026-09-02T00:00:00.000Z'
 
+/**
+ * The stored value that names two days and says which nobody knows.
+ *
+ * Normalised it is the 3rd; read as the wall clock somebody typed it on it is
+ * the 2nd. The description said "ISO 8601", so this was storable, and the
+ * migration counts one rather than guessing.
+ */
+const namesTwoDays = '2026-09-02T23:00:00-08:00'
+
 describe('the day a date field shows for a stored due date', () => {
   it('is the day that was picked, west of UTC', () => {
     stand('America/Los_Angeles')
@@ -73,6 +82,50 @@ describe('the day a date field shows for a stored due date', () => {
     // in the table: the migration counts it rather than guessing, which means
     // the screen still has to survive meeting one.
     expect(dueAtInputValue('sometime soon')).toBe('')
+  })
+
+  it('is empty for a stored instant that names two days, rather than picking one', () => {
+    // The migration will not say whether this is the 2nd or the 3rd, because
+    // nothing recorded which was meant. Neither may the screen.
+    stand('America/Los_Angeles')
+    expect(dueAtInputValue(namesTwoDays)).toBe('')
+    stand('Asia/Tokyo')
+    expect(dueAtInputValue(namesTwoDays)).toBe('')
+  })
+
+  it('is empty for a stored instant at some other time of day', () => {
+    // Midnight UTC is the form the web UI wrote and the only one whose day is
+    // not in question; nine in the morning is somebody else's writer.
+    expect(dueAtInputValue('2026-09-02T09:00:00.000Z')).toBe('')
+  })
+})
+
+describe('a save that did not touch the date', () => {
+  /*
+   * The whole of the fix, in one round trip.
+   *
+   * Somebody opens a task to change its title or its state and saves. The date
+   * field was filled from what is stored and sent back untouched — and for a
+   * value the migration refuses to decide, "untouched" has to mean the stored
+   * bytes are still there afterwards. Before this, the field showed a day the
+   * screen had picked by normalising in UTC, and the save wrote it.
+   */
+  it('sends nothing for a stored value the migration will not decide', () => {
+    stand('America/Los_Angeles')
+    expect(dueAtFromInput(dueAtInputValue(namesTwoDays))).toBeUndefined()
+    expect(dueAtFromInput(dueAtInputValue('2026-09-02T09:00:00.000Z'))).toBeUndefined()
+    expect(dueAtFromInput(dueAtInputValue('sometime soon'))).toBeUndefined()
+    // The right shape and no such day: the server refuses it and the screen
+    // does not offer it back either.
+    expect(dueAtFromInput(dueAtInputValue('2026-02-30'))).toBeUndefined()
+  })
+
+  it('still sends back the values there is only one reading of', () => {
+    // The blanking is for what cannot be decided, not for everything old. A day
+    // and the midnight instant the web UI wrote both survive the round trip.
+    stand('America/Los_Angeles')
+    expect(dueAtFromInput(dueAtInputValue(dueDate))).toBe('2026-09-02')
+    expect(dueAtFromInput(dueAtInputValue(asInstant))).toBe('2026-09-02')
   })
 })
 

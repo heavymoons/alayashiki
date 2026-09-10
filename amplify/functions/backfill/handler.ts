@@ -845,18 +845,39 @@ const hasFindingRow = async (objectId: string, key: FindingKey): Promise<boolean
 }
 
 /**
- * The three elements at the end of a `statusDueSk`, recovered from the right.
+ * The date at the front of a `statusDueSk`, and whatever followed it.
  *
  * **Not a split on `#`.** `dueAt` was never validated, so the value in front of
  * everything else may contain one — and a value containing a `#` is exactly the
  * kind of row this migration exists for. What can be recognised instead is the
- * end: the object's own id, then a position padded to two digits, then an ISO
- * instant. Each is stripped once, anchored at the end, so whatever is left is
- * the stored due date however it is spelled.
+ * end.
  *
- * Nothing is returned when the tail is not that shape. A key nobody can take
- * apart is not one to rewrite from a guess; it is counted, and the flag stays
- * down until a person has looked at it.
+ * **The end has had two shapes, and both are still in the table.** From the
+ * first commit until `b29c06c` (2026-08-30) the key was `{dueAt}#{objectId}`,
+ * two elements. That commit put `{createdAt}` and the capture position in the
+ * middle so an inbox could be ordered at all, and its own message settles what
+ * happened to what was already there: *"Existing rows keep the old key until
+ * next written."* So a facet written before that day and not rewritten since
+ * still carries two elements, and reading only the four would answer `undefined`
+ * for it — which is what the `unreadable-key` branch is, and it returns before
+ * the date is looked at. A two-element key is not an ambiguity a person has to
+ * settle; it is an older shape, and the date in front of it can be perfectly
+ * unambiguous. No comment written from the code as it stands today can know
+ * that. Only the history says it, and this is the second claim in this change
+ * about this key's shape that the history contradicted.
+ *
+ * Four is tried first, and the shorter shape cannot swallow the longer one:
+ * what remains of a four-element key once `#{objectId}` comes off ends in
+ * `#{createdAt}#{seq}`, so it matches before the fallback is reached.
+ *
+ * The suffix is whatever followed the date, so the caller rebuilds the key it
+ * found rather than the key today's writer would produce. `b29c06c` already
+ * decided a two-element key may stay two; only the date in front of it needs
+ * replacing, and the ordering the index gives is decided by that date alone.
+ *
+ * Nothing is returned when the key does not even end in the object's own id. A
+ * key nobody can take apart is not one to rewrite from a guess; it is counted,
+ * and the flag stays down until a person has looked at it.
  */
 const SEQ_TAIL = /#\d{2,}$/
 const CREATED_AT_TAIL = /#\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
@@ -870,15 +891,17 @@ export const splitStatusDueSk = (
   const withoutId = sk.slice(0, -tail.length)
 
   const seq = SEQ_TAIL.exec(withoutId)
-  if (!seq) return undefined
-  const withoutSeq = withoutId.slice(0, seq.index)
+  if (seq) {
+    const withoutSeq = withoutId.slice(0, seq.index)
+    const created = CREATED_AT_TAIL.exec(withoutSeq)
+    // `withoutSeq` is a prefix of `sk`, so an index into one is an index into
+    // the other: the suffix is everything from where the instant begins.
+    if (created) {
+      return { dueAt: withoutSeq.slice(0, created.index), suffix: sk.slice(created.index) }
+    }
+  }
 
-  const created = CREATED_AT_TAIL.exec(withoutSeq)
-  if (!created) return undefined
-
-  // `withoutSeq` is a prefix of `sk`, so an index into one is an index into the
-  // other: the suffix is everything from where the instant begins.
-  return { dueAt: withoutSeq.slice(0, created.index), suffix: sk.slice(created.index) }
+  return { dueAt: withoutId, suffix: tail }
 }
 
 /** What the row should say, given a due date that is now a day or absent. */

@@ -387,9 +387,27 @@ named in the log with what is wrong with it:
 - `form: non-midnight` — an instant at some other time of day.
 - `form: impossible` — the right shape and not a day, such as `2026-02-30`.
 - `form: unreadable` — never a date at all.
-- `form: unreadable-key` — a `statusDueSk` whose tail is not the `{createdAt}#{seq}#{objectId}` every
-  writer has always written. **The key is never split on `#`**: `dueAt` was unvalidated, so the value
-  in front may contain one, and the three elements at the end are recognised from the right instead.
+- `form: unreadable-key` — a `statusDueSk` that does not even end in the object's own id, so there is
+  no date in it to replace. **The key is never split on `#`**: `dueAt` was unvalidated, so the value
+  in front may contain one, and what follows it is recognised from the right instead.
+
+**`statusDueSk` has had two shapes, and the migration reads both.** From the first commit until
+`b29c06c` (2026-08-30) it was `{dueAt}#{objectId}`; that commit added `{createdAt}` and the capture
+position in the middle and left the rows already written alone — *"Existing rows keep the old key
+until next written."* A row untouched since then still carries two elements. The longer shape is
+tried first, and a converted row keeps the number of elements it had: both order by the date in
+front, which is the only thing the index is read for.
+
+The re-scan that decides the flag logs its own event, `backfill.due_date_unmigrated`, with a `fault`
+rather than a `form`. Four of those faults are the `form:` values above, still there after a pass;
+two are only ever its own:
+
+- `fault: key-disagrees` — the date in the key is not the date in `dueAt`. Nothing writes that today;
+  a row this refuses to convert and refuses to re-key keeps it.
+- `fault: midnight` — a value that *could* have been converted and was not, which means the pass
+  stopped before it on the key. Unlike the others it does not name something undecidable, so it is
+  the one to look at first: a row counted for it is a bug or a key nobody could read, not somebody's
+  ambiguous deadline.
 
 **One of those left is enough to keep the flag down**, and that is deliberate: the flag says every due
 date in this workspace is a day. Read the log, decide what each one meant, edit those tasks, then

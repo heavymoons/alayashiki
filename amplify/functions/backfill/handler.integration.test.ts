@@ -4,6 +4,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 import {
   BACKFILL_COMPLETE_PHASE,
+  DUE_AT_SENTINEL,
   DUE_DATE_COMPLETE_PHASE,
   FINDING_INDEX_COMPLETE_PHASE,
   LEGACY_DUE_AT_SENTINEL,
@@ -790,10 +791,31 @@ describe.skipIf(!available)('a row for every finding that is current', () => {
  */
 const FACET_CREATED = '2026-08-30T00:00:00.000Z'
 
+/**
+ * The key `statusDueSk` wrote before `b29c06c` (2026-08-30), which is two
+ * elements and not four.
+ *
+ * The old function cannot be imported — it does not exist any more — so this is
+ * a string built to match it exactly. `amplify/shared/keys.ts` at `b29c06c^`,
+ * lines 38-39:
+ *
+ * ```
+ * export const statusDueSk = (dueAt: string | null | undefined, objectId: string): string =>
+ *   `${dueAt ?? DUE_AT_SENTINEL}#${objectId}`
+ * ```
+ *
+ * The sentinel of that day is the instant one, which is what
+ * `LEGACY_DUE_AT_SENTINEL` now holds. `b29c06c`'s own message is why rows in
+ * this shape are still in the table: *"Existing rows keep the old key until next
+ * written."*
+ */
+const legacyStatusDueSk = (dueAt: string | undefined, objectId: string): string =>
+  `${dueAt ?? LEGACY_DUE_AT_SENTINEL}#${objectId}`
+
 const facetRow = async (
   objectId: string,
   dueAt: string | undefined,
-  options: { status?: string; seq?: number; keyed?: boolean } = {},
+  options: { status?: string; seq?: number; keyed?: boolean; twoElement?: boolean } = {},
 ) => {
   const status = options.status ?? 'next'
   const seq = options.seq ?? 0
@@ -808,7 +830,9 @@ const facetRow = async (
           statusDuePk: statusDuePk(WORKSPACE_ID, status as never),
           // The old default, spelled out: an undated task carried the instant
           // sentinel in its key and nothing in its `dueAt`.
-          statusDueSk: statusDueSk(dueAt ?? LEGACY_DUE_AT_SENTINEL, FACET_CREATED, seq, objectId),
+          statusDueSk: options.twoElement
+            ? legacyStatusDueSk(dueAt, objectId)
+            : statusDueSk(dueAt ?? LEGACY_DUE_AT_SENTINEL, FACET_CREATED, seq, objectId),
         }),
     __typename: 'TaskFacet',
   })
@@ -977,15 +1001,16 @@ describe.skipIf(!available)('every due date becomes the day it means', () => {
   })
 
   it('holds the flag down for a key it cannot take apart, converted date or not', async () => {
-    // A key whose tail is not the three elements every writer has always
-    // written. Rewriting it would mean inventing the two that are missing.
+    // A key that does not end in this row's own id. Neither shape the writers
+    // have used is recoverable from it, so there is nothing in it that can be
+    // identified as the date; rewriting it would mean inventing the rest.
     await put('TaskFacet', {
       workspaceId: WORKSPACE_ID,
       objectId: 'task-odd-key',
       status: 'next',
       dueAt: '2026-09-02T00:00:00.000Z',
       statusDuePk: statusDuePk(WORKSPACE_ID, 'next'),
-      statusDueSk: '2026-09-02T00:00:00.000Z#task-odd-key',
+      statusDueSk: '2026-09-02T00:00:00.000Z#some-other-task',
       __typename: 'TaskFacet',
     })
 
@@ -995,7 +1020,138 @@ describe.skipIf(!available)('every due date becomes the day it means', () => {
     expect(result.missing).toBeGreaterThan(0)
     const facet = await facetOf('task-odd-key')
     expect(facet?.dueAt).toBe('2026-09-02T00:00:00.000Z')
-    expect(facet?.statusDueSk).toBe('2026-09-02T00:00:00.000Z#task-odd-key')
+    expect(facet?.statusDueSk).toBe('2026-09-02T00:00:00.000Z#some-other-task')
+  })
+
+  /*
+   * The rows written before `b29c06c` (2026-08-30), which nobody has touched
+   * since.
+   *
+   * That commit put `{createdAt}` and the capture position into the middle of
+   * `statusDueSk` and said so: *"Existing rows keep the old key until next
+   * written."* So the two-element key is not a corruption and not an ambiguity
+   * — it is the shape this table was written in for the first two weeks of its
+   * life, and a migration that could not read it would leave a date nobody has
+   * ever been in doubt about unconverted, and hold the flag down for ever.
+   */
+  it('converts a two-element key written before the middle two were added', async () => {
+    await facetRow('task-two-element', '2026-09-02T00:00:00.000Z', { twoElement: true })
+    // What is actually in the table, before anything runs.
+    expect((await facetOf('task-two-element'))?.statusDueSk).toBe(
+      '2026-09-02T00:00:00.000Z#task-two-element',
+    )
+    expect(splitStatusDueSk('2026-09-02T00:00:00.000Z#task-two-element', 'task-two-element')).toEqual(
+      { dueAt: '2026-09-02T00:00:00.000Z', suffix: '#task-two-element' },
+    )
+
+    const result = await runDueDateBackfill(Date.now() + 60_000)
+
+    expect(result.complete).toBe(true)
+    expect(result.missing).toBe(0)
+    expect(await stateOf(DUE_DATE_COMPLETE_PHASE)).toBeTruthy()
+
+    const facet = await facetOf('task-two-element')
+    expect(facet?.dueAt).toBe('2026-09-02')
+    // Still two elements. `b29c06c` decided these may keep the key they have,
+    // and the index orders on the date in front of it either way.
+    expect(facet?.statusDueSk).toBe('2026-09-02#task-two-element')
+  })
+
+  it('shortens the sentinel in a two-element key, without giving it a date', async () => {
+    await facetRow('task-two-undated', undefined, { twoElement: true })
+    expect((await facetOf('task-two-undated'))?.statusDueSk).toBe(
+      `${LEGACY_DUE_AT_SENTINEL}#task-two-undated`,
+    )
+
+    expect(await runDueDateBackfill(Date.now() + 60_000)).toMatchObject({ complete: true })
+
+    const facet = await facetOf('task-two-undated')
+    expect(facet?.dueAt).toBeUndefined()
+    expect(facet?.statusDueSk).toBe(`${DUE_AT_SENTINEL}#task-two-undated`)
+  })
+
+  it('counts a two-element key whose date it will not read, and leaves the key too', async () => {
+    // The older shape is not a licence to convert what is in front of it. This
+    // one names the 3rd normalised and the 2nd as a wall clock, exactly as it
+    // does in a four-element key, so it is counted and nothing is touched.
+    const sk = '2026-09-02T23:00:00-08:00#task-two-offset'
+    await facetRow('task-two-offset', '2026-09-02T23:00:00-08:00', { twoElement: true })
+    expect((await facetOf('task-two-offset'))?.statusDueSk).toBe(sk)
+
+    const result = await runDueDateBackfill(Date.now() + 60_000)
+
+    expect(result.complete).toBe(false)
+    // One fault, not two: the key agrees with what is stored, and the pass that
+    // would have re-keyed it returned before it got there.
+    expect(result.missing).toBe(1)
+    expect(await stateOf(DUE_DATE_COMPLETE_PHASE)).toBeUndefined()
+
+    const facet = await facetOf('task-two-offset')
+    expect(facet?.dueAt).toBe('2026-09-02T23:00:00-08:00')
+    expect(facet?.statusDueSk).toBe(sk)
+  })
+
+  it('raises the flag once the last two-element key nobody could convert is gone', async () => {
+    await facetRow('task-two-element', '2026-09-02T00:00:00.000Z', { twoElement: true })
+    await facetRow('task-two-offset', '2026-09-02T23:00:00-08:00', { twoElement: true })
+
+    expect(await runDueDateBackfill(Date.now() + 60_000)).toMatchObject({
+      complete: false,
+      missing: 1,
+    })
+    // The one there is only one reading of moved anyway.
+    expect((await facetOf('task-two-element'))?.dueAt).toBe('2026-09-02')
+    expect((await facetOf('task-two-element'))?.statusDueSk).toBe('2026-09-02#task-two-element')
+
+    await db.send(
+      new DeleteCommand({
+        TableName: tableName('TaskFacet', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: 'task-two-offset' },
+      }),
+    )
+    await forgetProgress()
+
+    const second = await runDueDateBackfill(Date.now() + 60_000)
+    expect(second.complete).toBe(true)
+    expect(second.missing).toBe(0)
+    expect(await stateOf(DUE_DATE_COMPLETE_PHASE)).toBeTruthy()
+  })
+
+  it('reads a date containing a # out of a two-element key without splitting on it', async () => {
+    // The reason the recovery is from the right holds for the shorter shape as
+    // well: `dueAt` was unvalidated in both eras.
+    const sk = '2026-09-02#maybe#task-two-hash'
+    expect(splitStatusDueSk(sk, 'task-two-hash')).toEqual({
+      dueAt: '2026-09-02#maybe',
+      suffix: '#task-two-hash',
+    })
+
+    await facetRow('task-two-hash', '2026-09-02#maybe', { twoElement: true })
+    const result = await runDueDateBackfill(Date.now() + 60_000)
+
+    const facet = await facetOf('task-two-hash')
+    expect(facet?.dueAt).toBe('2026-09-02#maybe')
+    expect(facet?.statusDueSk).toBe(sk)
+    expect(result.missing).toBe(1)
+  })
+
+  it('reads a four-element key as four, even though the shorter shape would fit', async () => {
+    // The ordering is what keeps the fallback safe. What is left of a
+    // four-element key once `#{objectId}` comes off ends in `#{createdAt}#{seq}`,
+    // so the longer shape matches first and the date is the date, not the date
+    // with two more elements stuck to it.
+    const sk = statusDueSk('2026-09-02T00:00:00.000Z', FACET_CREATED, 3, 'task-four')
+    expect(splitStatusDueSk(sk, 'task-four')).toEqual({
+      dueAt: '2026-09-02T00:00:00.000Z',
+      suffix: `#${FACET_CREATED}#03#task-four`,
+    })
+
+    await facetRow('task-four', '2026-09-02T00:00:00.000Z', { seq: 3 })
+    expect(await runDueDateBackfill(Date.now() + 60_000)).toMatchObject({ complete: true })
+
+    const facet = await facetOf('task-four')
+    expect(facet?.dueAt).toBe('2026-09-02')
+    expect(facet?.statusDueSk).toBe(statusDueSk('2026-09-02', FACET_CREATED, 3, 'task-four'))
   })
 
   it('raises the flag once nothing is left that nobody could convert', async () => {

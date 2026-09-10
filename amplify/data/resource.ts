@@ -362,9 +362,14 @@ const schema = a
         /**
          * `{dueAt ?? "9999-12-31"}#{createdAt}#{seq}#{objectId}` — an undated
          * task still belongs in the list, and one captured in the same
-         * transaction as another still has a place in it. Four elements, which
-         * is what `statusDueSk` has always written; this said two of them for
-         * as long as it has existed.
+         * transaction as another still has a place in it.
+         *
+         * **Two shapes are stored.** `b29c06c` (2026-08-30) added the two
+         * elements in the middle and left what was already written alone, so a
+         * row untouched since then still carries the `{dueAt}#{objectId}` this
+         * comment described until that day. Both order by the date in front,
+         * which is the only thing the index is read for, and the migration in
+         * `functions/backfill` reads and rewrites both.
          */
         statusDueSk: a.string(),
       })
