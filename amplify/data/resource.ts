@@ -558,6 +558,56 @@ const schema = a
       .authorization((allow) => [allow.authenticated()]),
 
     /**
+     * Which findings are current about one thing — the authority, not a cache.
+     *
+     * `record_finding` decided what to retire from `byTag`: one eventually
+     * consistent page per anchor, deduped and cut to fifty, then narrowed by
+     * comparing tags. Both halves of that were wrong for a write. Fifty newer
+     * findings about another subject pushed the real predecessor out of reach,
+     * and a finding written moments before might not be in the index at all —
+     * and `status:` has no index and no filter anywhere, so nothing could even
+     * ask which findings are current. Two things stayed marked current and
+     * nothing noticed.
+     *
+     * So the partition is the question: `(anchor, type, subject)`, read
+     * strongly consistently off the base table, because "is there anything
+     * else" is a question about absence and an index that lags cannot answer
+     * one. `objectId` is the sort key rather than the row being one per
+     * partition, because **several current findings may legitimately share one
+     * key** — a finding about `[A]` and one about `[A, B]` do not retire each
+     * other however alike their subjects — and a single row would have to
+     * contradict that rule to exist. Retirement is the intersection of the ids
+     * under each of the new finding's anchors, which is that same rule as a set
+     * operation.
+     *
+     * No secondary index, deliberately. Every question asked of this table is
+     * answered by its own partition, and an index could only answer it less
+     * certainly.
+     *
+     * The rows are written and deleted **inside the transaction that writes the
+     * tags they mirror** — `createObject`, `writeRevision` and `deleteObject`
+     * are the three, and nothing else changes a note's tags. A separate write
+     * would open a window in which the tags and this table disagree, and the
+     * whole value of the table is that they cannot.
+     */
+    FindingCurrent: a
+      .model({
+        /** `WS#{workspaceId}#FINDING#{type}#{len(anchor)}#{anchor}#{subject}` — see `keys.ts`. */
+        findingPk: a.id().required(),
+        objectId: a.id().required(),
+        workspaceId: a.string().required(),
+        /** The three components again, as their own fields: a row has to be readable without parsing its key. */
+        anchor: a.string().required(),
+        type: a.string().required(),
+        /** Empty for a finding written before subjects existed. Never retired automatically; named instead. */
+        subject: a.string(),
+        updatedAt: a.string().required(),
+      })
+      .identifier(['findingPk', 'objectId'])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
      * Keyed by the token hash so authentication is a strongly-consistent
      * `GetItem` with no index hop. Not workspace-partitioned: authentication
      * resolves the workspace *from* the token, so demanding the workspace to

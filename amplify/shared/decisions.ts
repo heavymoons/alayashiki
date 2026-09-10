@@ -7,10 +7,14 @@
  */
 
 import {
+  ANCHOR_NAMESPACES,
   CONTEXT_DEFAULT_KINDS,
   CONTEXT_KINDS,
   DEFAULT_TASK_STATUS,
   DURABLE_TYPES,
+  MAX_CONTEXT_ANCHORS,
+  MAX_TAGS_PER_OBJECT,
+  MAX_TRANSACT_ACTIONS,
   MAX_WORKSPACE_DESCRIPTION_BYTES,
   MIXED_ANSWER_FILE_LIMIT,
   TASK_STATUSES,
@@ -159,7 +163,30 @@ export const uploadMatchesDeclaration = (
   return { ok: true }
 }
 
-/** A finding has to be one of the kinds worth carrying forward, and has to be findable. */
+/**
+ * A finding has to be one of the kinds worth carrying forward, and has to be findable.
+ *
+ * The anchors arrive **already normalised and deduplicated** — `normalizeTags`
+ * is what the tags are stored through, and a rule applied to what somebody typed
+ * is a rule about a string nothing is filed under. That also settles the cap: a
+ * caller passing the same anchor twice is one anchor, not two, and would
+ * otherwise be refused for a repetition that costs nothing.
+ *
+ * Three things are checked, and the last two are new because the index makes
+ * them load-bearing.
+ *
+ * The **namespace** — this function's own error message has promised `repo:`,
+ * `url:` or `project:` since it was written and has never checked it. It has to
+ * be checked now: those tags are what `FindingCurrent` is partitioned by, so a
+ * finding anchored on anything else would carry no row for that anchor and
+ * would be neither found nor retired by the next finding about the same thing.
+ *
+ * The **cap** — `find_context` has refused more than `MAX_CONTEXT_ANCHORS`
+ * since it was written while this door had no limit at all, which is backwards:
+ * retirement costs one strongly consistent query per anchor and one row per
+ * anchor in a transaction with a hard action limit, and reading costs one
+ * stream per anchor. The same number bounds both.
+ */
 export const validateFinding = (
   type: string,
   anchors: readonly string[],
@@ -170,8 +197,166 @@ export const validateFinding = (
   if (anchors.length === 0) {
     return { ok: false, reason: 'at least one anchor is required (repo:, url: or project:)' }
   }
+  const foreign = anchors.filter(
+    (anchor) => !ANCHOR_NAMESPACES.some((namespace) => anchor.startsWith(namespace)),
+  )
+  if (foreign.length > 0) {
+    return {
+      ok: false,
+      reason:
+        `an anchor has to name where the work is: ${ANCHOR_NAMESPACES.join(' ')} — ` +
+        `${foreign.join(', ')} ${foreign.length === 1 ? 'does' : 'do'} not`,
+    }
+  }
+  if (anchors.length > MAX_CONTEXT_ANCHORS) {
+    return {
+      ok: false,
+      reason: `at most ${MAX_CONTEXT_ANCHORS} anchors: ${anchors.length} distinct ones were given`,
+    }
+  }
   return { ok: true }
 }
+
+/**
+ * The `FindingCurrent` rows an object's tags claim, read off the tags alone.
+ *
+ * This is the whole membership rule, in one place, so that every door that can
+ * change an object's tags reaches the same answer. There is no second spelling
+ * of "is this a current finding": `record_finding`, `create_object`,
+ * `update_object`, `retag` and `delete_object` all end up in one of three
+ * transactions, and all three ask this.
+ *
+ * Four conditions, and each of them is a reason a row would otherwise be wrong.
+ * A **note** — findings are notes, and a task tagged `type:decision` is somebody
+ * filing a task, not a finding to be retired. **`status:current`** — the tags
+ * and the index have to say the same thing, and this is the tag that says it.
+ * A **durable type** — the four kinds `record_finding` writes; `type:progress`
+ * is a log. And at least one **anchor**, because a finding nothing is filed
+ * under cannot be found again whatever else is true of it.
+ *
+ * The subject is the one that may be missing. Findings written before the field
+ * existed carry none, and they are filed under the empty subject rather than
+ * left out: they are what `mayReplace` names, and a reply cannot name what
+ * nothing recorded.
+ *
+ * **More than one `subject:` tag is a deliberate change of behaviour.** The
+ * search this replaces tested `tags.includes(subject:x)`, so a note carrying
+ * two was retired by a finding about *either* of them. A partition cannot hold
+ * a row under both without the two answering for each other — retire it under
+ * one and the other row stays, naming a note that is no longer current — so one
+ * has to be chosen, and it is the smallest. Chosen rather than taken first,
+ * because "first" is whatever order a query returned the tags in, and a rule
+ * that depends on that is a rule nobody can predict. `record_finding` writes
+ * exactly one, so this only ever decides for a note assembled by hand.
+ *
+ * Pure, and returning rather than throwing. Whether the count is affordable is
+ * a question about a transaction, and it is asked where the transaction is
+ * built; the backfill has no transaction to bound and writes whatever it finds.
+ */
+export type FindingKey = { anchor: string; type: string; subject: string }
+
+export const findingKeysOf = (kind: string, tags: readonly string[]): FindingKey[] => {
+  if (kind !== 'note') return []
+  if (!tags.includes('status:current')) return []
+
+  // No early exit for "no type" or "no anchor": the product below is empty
+  // whenever either side is, and a guard that cannot change an answer is a
+  // guard nothing can be tested against.
+  const types = DURABLE_TYPES.filter((type) => tags.includes(`type:${type}`))
+  const anchors = tags.filter((tag) =>
+    ANCHOR_NAMESPACES.some((namespace) => tag.startsWith(namespace)),
+  )
+
+  const subjects = tags
+    .filter((tag) => tag.startsWith(SUBJECT_PREFIX))
+    .map((tag) => tag.slice(SUBJECT_PREFIX.length))
+    .sort()
+  const subject = subjects[0] ?? ''
+
+  return anchors.flatMap((anchor) => types.map((type) => ({ anchor, type, subject })))
+}
+
+/**
+ * What a write about an object costs beyond one action per tag row and one per
+ * index row.
+ *
+ * Counted rather than guessed, from the largest of the three transactions that
+ * carry index rows — a retirement. It writes the new revision, updates the
+ * object, and writes the one action a body kept in S3 needs; then, on top of
+ * rewriting every surviving tag row, it adds `status:superseded` and the
+ * backlink and deletes `status:current`. Three plus two.
+ *
+ * A delete is smaller by two, and a create smaller again, so bounding by this
+ * one bounds all three.
+ */
+export const FINDING_WRITE_OVERHEAD = 5
+
+/**
+ * How many actions the heaviest write about this object would take.
+ *
+ * The tag count is floored at `MAX_TAGS_PER_OBJECT`, not taken as it stands.
+ * A note indexed while it carries eight tags may be edited up to forty
+ * afterwards, and the transaction that does it would then be the one that
+ * cannot fit — after the index rows are already there and the only ways out are
+ * writes of the same size. What is bounded has to be what the object may
+ * *become*, not what it happens to be while the backfill is looking at it.
+ */
+export const findingIndexCost = (tagCount: number, rowCount: number): number =>
+  Math.max(tagCount, MAX_TAGS_PER_OBJECT) + rowCount + FINDING_WRITE_OVERHEAD
+
+/**
+ * Whether indexing an object leaves it deletable and retirable afterwards.
+ *
+ * The question the migration turns on, and the one the first version of it did
+ * not ask. The old rules allowed a note carrying twenty anchors and four
+ * durable types, which is eighty index rows; indexing it makes its own delete
+ * cost a hundred and ten actions and its retirement a hundred and eleven,
+ * against a hard limit of a hundred. Both then fail with a `ValidationException`
+ * that says nothing about tags, and the ordinary way out — editing it down to
+ * five anchors — is a write of the same size and fails too. The rows can only
+ * be removed by a write that cannot be made.
+ *
+ * So the answer is not to index it. A note this asks about and refuses stays
+ * exactly as it was: no rows, deletable, editable, and retirable by the search
+ * that `record_finding` falls back on while the flag this holds down stays
+ * down. Trim it and the next run indexes it.
+ */
+export const findingIndexFits = (tagCount: number, rowCount: number): boolean =>
+  findingIndexCost(tagCount, rowCount) <= MAX_TRANSACT_ACTIONS
+
+/**
+ * Why a transaction was refused, in words a caller can act on.
+ *
+ * DynamoDB's own answer is `Member must have length less than or equal to 100`,
+ * which names neither the object nor the thing to change about it. This names
+ * both. Kept here, away from the write it guards, because a message is a thing
+ * to read rather than a thing to reach a database for.
+ *
+ * Nothing should ever see it. `findingIndexFits` is what keeps both sides of
+ * every one of those transactions inside the limit, and its arithmetic is the
+ * same arithmetic — the boundary is exercised as arithmetic instead, which is
+ * the level the claim actually lives at. This is what turns a future miscount
+ * into a sentence rather than into a raw `ValidationException`, and it is worth
+ * having for that alone.
+ */
+export const transactionBudgetRefusal = (about: {
+  actions: number
+  doing: string
+  tags: number
+  rows: number
+}): string | null => {
+  if (about.actions <= MAX_TRANSACT_ACTIONS) return null
+  return (
+    `this object is filed under too much to ${about.doing} in one transaction:` +
+    ` ${about.tags} tags and ${about.rows} finding index rows need ${about.actions} actions,` +
+    ` and one transaction takes at most ${MAX_TRANSACT_ACTIONS}.` +
+    ' Give it fewer anchors or fewer tags first.'
+  )
+}
+
+/** Whether two key sets name the same rows, so a diff can be taken by string. */
+export const findingKeyId = (key: FindingKey): string =>
+  `${key.type}\u0000${key.anchor}\u0000${key.subject}`
 
 /**
  * Who is holding a task, if anyone.

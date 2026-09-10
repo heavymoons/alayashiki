@@ -23,10 +23,12 @@ import {
   DURABLE_TYPES,
   FINDING_CANDIDATE_LIMIT,
   FINDING_HOLDS,
+  FINDING_INDEX_COMPLETE_PHASE,
   GUIDE_CHARACTER_CAP,
   MAX_ANCESTOR_HOPS,
   MAX_CONTEXT_ANCHORS,
   MAX_DRIVE_PAGES,
+  MAX_FINDING_INDEX_ROWS,
   MAX_INLINE_FILE_BYTES,
   OPEN_TASKS_SHOWN,
   PURGED_TITLE,
@@ -75,6 +77,7 @@ import {
   actorSk,
   addressedTag,
   cleanupOpenPk,
+  findingCurrentPk,
   finishedByTag,
   kindTitlePk,
   kindUpdatedPk,
@@ -96,10 +99,15 @@ import {
   attributedActor,
   attributedAgent,
   SUBJECT_PREFIX,
+  findingIndexFits,
+  findingKeyId,
+  findingKeysOf,
   findingsToSupersede,
   mergedTaskFacet,
+  transactionBudgetRefusal,
   validateFinding,
 } from '../../shared/decisions'
+import type { FindingKey } from '../../shared/decisions'
 import {
   addressedTo,
   captureLines,
@@ -132,6 +140,7 @@ import {
   captureRoutingTags,
   isoWeek,
   namespaceOf,
+  normalizeTagValue,
   normalizeTags,
   weekAttribute,
 } from '../../shared/vocabulary'
@@ -322,6 +331,147 @@ const tagActions = (
       Delete: { TableName: table('OBJECT_TAG_TABLE'), Key: { workspaceObjectId: key, tag } },
     })),
   ]
+}
+
+/**
+ * The `FindingCurrent` rows one write adds and takes away.
+ *
+ * Beside `tagActions` and used by the same three transactions, because it is
+ * the same fact told twice: `status:current` on a note carrying a durable
+ * `type:` and an anchor is a claim to be the current finding about something,
+ * and this table is where that claim can actually be *asked about*. The rows
+ * go into the caller's transaction rather than after it — a separate write
+ * would leave a window where the tags say one thing and the index another, and
+ * the entire worth of the index is that it cannot.
+ *
+ * Only the difference is written. A finding edited without changing its
+ * anchors, type, subject or status costs nothing here, which is what keeps this
+ * bounded: the extra actions are proportional to what the write *changed*.
+ *
+ * The cap is refused rather than trimmed. Silently indexing the first five
+ * anchors of six would be exactly the failure this whole table exists to end —
+ * a rule that holds until the data gets big enough, and then quietly does not.
+ * Refusing is visible at the door that did it, and `record_finding` refuses the
+ * same number one step earlier with a message about anchors rather than about
+ * rows.
+ */
+const findingIndexActions = (
+  objectId: string,
+  updatedAt: string,
+  kind: string,
+  before: readonly string[],
+  after: readonly string[],
+): NonNullable<TransactWriteCommandInput['TransactItems']> => {
+  const wanted = findingKeysOf(kind, after)
+  const already = findingKeysOf(kind, before)
+
+  /*
+   * The door rule, and it bounds **growth** rather than size.
+   *
+   * Asked of what the object claims rather than of what will be written:
+   * putting it after the affordability filter below would let a note claiming
+   * eighty pairs through by the very fact that it is too big to index.
+   *
+   * But a flat refusal on the resulting size makes an already-over-cap finding
+   * not merely unindexable — *uneditable*. `record_finding` had no anchor cap
+   * before this, and two `type:` tags on `create_object` reach the same place,
+   * so those notes exist; a rule on the result alone refuses a change of title,
+   * refuses a `retag` (which reports `changed: 0` and skips), and — the one
+   * that matters — refuses the edit that would bring it back under the cap. The
+   * only way out of the state would be barred by the rule that defines it.
+   *
+   * So: no new claim past the cap, and no growth of an old one, while shrinking
+   * and standing still are always allowed. Between them this and
+   * `findingIndexFits` below divide the work — this one governs what a caller
+   * may *claim*, that one whether a claim of that size is *stored*, and the
+   * second is what keeps every write about such a note cheap enough to make.
+   */
+  if (wanted.length > MAX_FINDING_INDEX_ROWS && wanted.length > already.length) {
+    throw new Error(
+      `a finding may be current under at most ${MAX_FINDING_INDEX_ROWS} anchor and type pairs:` +
+        ` this one would be current under ${wanted.length}` +
+        (already.length > 0 ? ` (it is under ${already.length} now, and may only shrink)` : ''),
+    )
+  }
+
+  /*
+   * Both sides filtered by whether an object that size is indexed at all, and
+   * the `before` side is the one that matters.
+   *
+   * A note the old rules allowed — twenty anchors and four durable types — has
+   * eighty keys and no rows, because the migration refuses to index it for
+   * exactly the reason this filter exists. Taking its keys at face value would
+   * put eighty deletes into every write about it, for rows that were never
+   * written: its delete would need a hundred and ten actions, and the ordinary
+   * way out of the state — editing it down to five anchors — a hundred and
+   * eleven. The only ways to remove the rows would be writes that cannot be
+   * sent, and the note would be stuck for good.
+   *
+   * So the same question decides both: an object too large to index has no
+   * rows, and therefore nothing to delete. `findingIndexFits` is what the
+   * backfill asks too, which is what keeps the two from disagreeing about which
+   * objects have rows at all.
+   */
+  const keep = (tags: readonly string[], keys: FindingKey[]) =>
+    findingIndexFits(tags.length, keys.length) ? keys : []
+
+  const had = new Map(keep(before, already).map((key) => [findingKeyId(key), key]))
+  const has = new Map(keep(after, wanted).map((key) => [findingKeyId(key), key]))
+
+  const key = (of: FindingKey) => ({
+    findingPk: findingCurrentPk(WORKSPACE_ID, of.anchor, of.type, of.subject),
+    objectId,
+  })
+
+  const actions: NonNullable<TransactWriteCommandInput['TransactItems']> = []
+  for (const [id, of] of has) {
+    if (had.has(id)) continue
+    actions.push({
+      Put: {
+        TableName: table('FINDING_CURRENT_TABLE'),
+        Item: {
+          ...key(of),
+          workspaceId: WORKSPACE_ID,
+          anchor: of.anchor,
+          type: of.type,
+          subject: of.subject,
+          updatedAt,
+          __typename: 'FindingCurrent',
+        },
+      },
+    })
+  }
+  for (const [id, of] of had) {
+    if (has.has(id)) continue
+    actions.push({ Delete: { TableName: table('FINDING_CURRENT_TABLE'), Key: key(of) } })
+  }
+  return actions
+}
+
+/**
+ * The transaction, checked against the limit it is actually held to.
+ *
+ * `findingIndexActions` bounds the rows a write **ends up** claiming and says
+ * nothing about the ones it takes away, which is the half that bites: the
+ * deletes for an object's old keys go into the same transaction with no limit
+ * of their own. A note the old rules allowed — twenty anchors and four durable
+ * types — carries eighty index rows, and its delete then needs a hundred and
+ * ten actions against a hard hundred.
+ *
+ * Counting the assembled list is the only count that cannot be out of step with
+ * what is sent. Refusing with a sentence naming the tags and the rows is the
+ * point of it: DynamoDB's own answer is `Member must have length less than or
+ * equal to 100`, which tells a caller nothing about which object, or that the
+ * way out is to file it under fewer things.
+ */
+const withinBudget = (
+  items: NonNullable<TransactWriteCommandInput['TransactItems']>,
+  about: { objectId: string; doing: string; tags: number; rows: number },
+): NonNullable<TransactWriteCommandInput['TransactItems']> => {
+  const refusal = transactionBudgetRefusal({ ...about, actions: items.length })
+  if (!refusal) return items
+  console.error(JSON.stringify({ event: 'object.over_budget', ...about, actions: items.length }))
+  throw new Error(refusal)
 }
 
 /**
@@ -699,9 +849,20 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
       : []),
     ...bodyLiveActions(objectId, body, now),
     ...tagActions(objectId, now, [], tags),
+    // In the same transaction as the tags it mirrors, not after them.
+    ...findingIndexActions(objectId, now, kind, [], tags),
   ]
 
-  await client.send(new TransactWriteCommand({ TransactItems: items }))
+  await client.send(
+    new TransactWriteCommand({
+      TransactItems: withinBudget(items, {
+        objectId,
+        doing: 'create',
+        tags: tags.length,
+        rows: findingKeysOf(kind, tags).length,
+      }),
+    }),
+  )
   await updateTagStats(client, tags, [], now, { objectId })
   await bumpTagPairs(client, [], tags, now, { objectId })
   console.log(JSON.stringify({ event: 'object.created', objectId, kind, actorId: member.memberId }))
@@ -819,10 +980,30 @@ const writeRevision = async (args: {
     ...(args.facet ?? []),
     ...bodyLiveActions(objectId, body, now),
     ...tagActions(objectId, now, args.beforeTags, args.afterTags),
+    // Every edit of a note's tags arrives here — `update_object`, `retag`, and
+    // the retirement `record_finding` performs — so this is where the index
+    // follows them, once, rather than at each of those doors.
+    ...findingIndexActions(objectId, now, args.kind, args.beforeTags, args.afterTags),
   ]
 
+  // The rows named are the ones this write has to *touch*, which for a
+  // retirement is every row the object had rather than the none it keeps.
+  const touched = new Set([
+    ...findingKeysOf(args.kind, args.beforeTags).map(findingKeyId),
+    ...findingKeysOf(args.kind, args.afterTags).map(findingKeyId),
+  ])
+
   try {
-    await client.send(new TransactWriteCommand({ TransactItems: items }))
+    await client.send(
+      new TransactWriteCommand({
+        TransactItems: withinBudget(items, {
+          objectId,
+          doing: 'write',
+          tags: args.afterTags.length,
+          rows: touched.size,
+        }),
+      }),
+    )
   } catch (error) {
     const refused = cancelledGuard(error, guards.length)
     // Thrown as itself rather than as a conflict: nothing about retrying this
@@ -1027,11 +1208,22 @@ const deleteObject = async (event: ResolverEvent<DeleteArgs>) => {
         ]
       : []),
     ...tagActions(objectId, now, before, []),
+    // A tombstone is not current about anything. Its rows go with its tags.
+    ...findingIndexActions(objectId, now, current.kind, before, []),
     cleanup.action,
   ]
 
   try {
-    await client.send(new TransactWriteCommand({ TransactItems: items }))
+    await client.send(
+      new TransactWriteCommand({
+        TransactItems: withinBudget(items, {
+          objectId,
+          doing: 'delete',
+          tags: before.length,
+          rows: findingKeysOf(current.kind, before).length,
+        }),
+      }),
+    )
   } catch (error) {
     if (isConflict(error)) {
       throw new Error('conflict: this object changed since you loaded it')
@@ -3897,8 +4089,19 @@ const findContext = async (event: ResolverEvent<ContextArgs>) => {
  * twice spends the budget on rows that were already in hand while pushing real
  * candidates out of reach.
  *
- * Whether this reach is the right one is a separate question, and #26 has it.
- * What matters here is that it is the same one as before.
+ * This is no longer what decides a retirement. `record_finding` reads
+ * `FindingCurrent` — the base table's own partitions, strongly consistent,
+ * intersected across the anchors — because neither of this function's two
+ * weaknesses is survivable in a write. One page per anchor means fifty newer
+ * findings about another subject hide the real predecessor, and `byTag` is
+ * eventually consistent, so a finding written moments ago may not be here at
+ * all. Both are answers about *absence*, and an index cannot give one.
+ *
+ * What is left for it is `find_context`'s own reach, where approximate is the
+ * right shape: a reader shown the newest fifty and told there may be more has
+ * lost nothing. It is also still the fallback `record_finding` uses until the
+ * `FindingCurrent` backfill has settled, because until then the exact answer
+ * would be exactly and silently empty.
  *
  * Exported so a test can pin the order it returns. Asserting through
  * `record_finding` would only show which findings were retired, and the steps
@@ -4248,6 +4451,114 @@ type FindingArgs = {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /**
+ * Every object currently claiming one `(anchor, type, subject)`, read strongly.
+ *
+ * The base table's own partition, not an index, because the question is about
+ * absence — "is there anything else current about this" — and an index that has
+ * not caught up says nothing about absence. It is the same reason the open
+ * cleanup jobs are a base-table partition.
+ *
+ * Read to the end rather than to a page. A page was the whole of the old fault,
+ * and the ceiling here is not a page size but the number of findings that are
+ * current about one subject under one anchor, which is one in health.
+ *
+ * Running out of the page budget answers with what was read, and says so.
+ * That is the same policy as the retirement below, for the same reason written
+ * out there: a finding written whose predecessor was not retired leaves two
+ * things marked current — visible, and repaired by the next finding about that
+ * subject — while refusing loses the finding, and refusing again on the next
+ * attempt loses it again, because nothing about retrying makes the partition
+ * smaller. Both directions of "not everything was read" are safe here: a
+ * truncated set makes the intersection *smaller*, so the failure is a
+ * predecessor left current and never a finding retired that should not have
+ * been.
+ *
+ * The budget itself is not something a test reaches — a partition would have to
+ * hold ten pages, and a page is a megabyte of rows a hundred bytes wide — so
+ * the log line is the whole of what a workspace in that state gets.
+ */
+const findingRowsUnder = async (
+  anchor: string,
+  type: string,
+  subject: string,
+): Promise<Set<string>> => {
+  const ids = new Set<string>()
+  let startKey: Record<string, unknown> | undefined
+  for (let page = 0; page < MAX_DRIVE_PAGES; page += 1) {
+    const { Items, LastEvaluatedKey } = await client.send(
+      new QueryCommand({
+        TableName: table('FINDING_CURRENT_TABLE'),
+        KeyConditionExpression: 'findingPk = :pk',
+        ExpressionAttributeValues: { ':pk': findingCurrentPk(WORKSPACE_ID, anchor, type, subject) },
+        ConsistentRead: true,
+        ExclusiveStartKey: startKey,
+      }),
+    )
+    for (const item of Items ?? []) ids.add(String(item.objectId))
+    startKey = LastEvaluatedKey as Record<string, unknown> | undefined
+    if (!startKey) return ids
+  }
+  console.error(
+    JSON.stringify({
+      event: 'finding.partition_truncated',
+      anchor,
+      type,
+      subject,
+      pages: MAX_DRIVE_PAGES,
+      read: ids.size,
+    }),
+  )
+  return ids
+}
+
+/**
+ * The findings a new one covers: current under **every** one of its anchors.
+ *
+ * The intersection is the `⊇` rule and not an approximation of it. An object
+ * appears in the partition of each anchor it carries, so it survives every
+ * intersection exactly when its anchors include all of the new finding's — and
+ * a finding about `[A]` is therefore untouched by one about `[A, B]`, while one
+ * about `[A, B, C]` is not. That rule used to be re-derived by comparing tag
+ * lists on whatever candidates a search happened to return; here it falls out
+ * of the reads themselves.
+ *
+ * Anchors are asked in order and the intersection narrows as it goes, so an
+ * empty one ends the work.
+ */
+const findingsCurrentUnder = async (
+  anchors: readonly string[],
+  type: string,
+  subject: string,
+): Promise<string[]> => {
+  let covered: Set<string> | undefined
+  for (const anchor of anchors) {
+    const here = await findingRowsUnder(anchor, type, subject)
+    covered = covered === undefined ? here : new Set([...covered].filter((id) => here.has(id)))
+    if (covered.size === 0) return []
+  }
+  return [...(covered ?? [])]
+}
+
+/** What the reply has to say about a finding it retired or is offering to. */
+type FindingRow = { objectId: string; title: string }
+
+/**
+ * The rows behind those ids, read from the base table.
+ *
+ * The index says which; the object says what it is called. A row the index
+ * names and the table has lost — a tombstone written by a path that somehow
+ * left the index behind — is dropped here rather than retired, because there is
+ * nothing left to write a revision of.
+ */
+const hydrateFindings = async (objectIds: readonly string[]): Promise<FindingRow[]> => {
+  if (objectIds.length === 0) return []
+  const objects = await batchGetObjects(objectIds, true)
+  return objects
+    .filter((object) => !object.deletedAt && !object.pendingUntil)
+    .map((object) => ({ objectId: String(object.objectId), title: String(object.title) }))
+}
+
+/**
  * Record what an investigation or a plan concluded, and retire what it replaces.
  *
  * The reason this is not just `create_object` with tags is the retiring. The
@@ -4259,11 +4570,29 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
  */
 const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
   const member = await requireMember(event)
-  const { anchors, type, title, content, holds } = event.arguments
+  const { type, title, content, holds } = event.arguments
   const subject = event.arguments.subject?.trim()
   if (!subject) throw new Error('a subject is required: what this finding is about, in a word or two')
+  /*
+   * Normalised and deduplicated at the door, before anything is decided on them.
+   *
+   * Two reasons, and the first is the one that has bitten this repository
+   * before. Tags reach storage through `normalizeTags`, so `url:.../HeavyMoons`
+   * is stored folded while the argument is not — and every key below, the index
+   * partitions included, has to be built from the form the rows are actually
+   * in. Look under the anchor as it is stored, not as somebody typed it.
+   *
+   * The second is arithmetic. The same anchor passed twice used to cost a
+   * second query and now would cost a second partition read, for a duplicate.
+   * Deduplicating first also means the cap counts distinct anchors, so nobody
+   * is refused for a repetition.
+   */
+  const anchors = normalizeTags(event.arguments.anchors ?? [])
   const valid = validateFinding(type, anchors)
   if (!valid.ok) throw new Error(valid.reason)
+  // The subject, in the form the `subject:` tag will carry — which is what the
+  // index partitions on, and what `findingsToSupersede` compares.
+  const storedSubject = normalizeTagValue(subject)
   if (!(FINDING_HOLDS as readonly string[]).includes(holds)) {
     throw new Error(`holds must be one of ${FINDING_HOLDS.join(', ')}`)
   }
@@ -4278,18 +4607,73 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
   }
   if (originRef && !UUID.test(originRef)) throw new Error('originRef is not a workspace ref')
 
-  // Read what is current before writing, so the new object can link to it.
-  // Through `findingCandidates` rather than `findContext`: what is retired
-  // depends on which candidates are in hand and in what order, and the search
-  // this used to share is now free to change both.
-  const previous = await findingCandidates({
-    anchors,
-    types: [type],
-    limit: FINDING_CANDIDATE_LIMIT,
-  })
-  // The candidates are the union of the anchors, which is right for reading and
-  // wrong for retiring — see `findingsToSupersede`.
-  const { superseded, unclaimed } = findingsToSupersede(previous, anchors, subject)
+  /*
+   * Which of the two answers to "what does this replace" this deployment may use.
+   *
+   * The exact one reads `FindingCurrent`, and that table only tells the truth
+   * about findings written since the writers that maintain it were deployed.
+   * Before the backfill has given the older ones their rows, an exact read
+   * would find nothing and retire nothing — which is worse than the search it
+   * replaces, because it would be silently, confidently wrong. So the old path
+   * stays in force until the backfill says otherwise, exactly as `purgeObject`
+   * refuses until its own backfill has settled.
+   *
+   * Settled rather than merely finished, and the grace is not superstition
+   * here: a Lambda that started under the previous deployment writes no index
+   * rows, and one still running when the scan ends would put a finding into the
+   * world that this table has never heard of. The grace period is how long that
+   * can go on for, which is the same question the sweep asks about bytes.
+   */
+  const indexFinishedAt = await backfillFinishedAt(
+    client,
+    table('BACKFILL_STATE_TABLE'),
+    FINDING_INDEX_COMPLETE_PHASE,
+  )
+  const exact = backfillHasSettled(
+    indexFinishedAt,
+    new Date(Date.now() - SWEEP_GRACE_MS).toISOString(),
+  )
+
+  let superseded: FindingRow[]
+  let unclaimed: FindingRow[]
+  if (exact) {
+    /*
+     * Read before the new finding is written, so that it cannot retire itself,
+     * and read strongly, so that a finding written a moment ago is seen.
+     *
+     * Both partitions: the subject's own, which is what this replaces, and the
+     * empty one, which holds the findings written before subjects existed.
+     * Those are never retired automatically — guessing at what an unlabelled
+     * finding was about is how #13 happened — so they are named back to the
+     * caller to decide on.
+     */
+    const [covers, unlabelled] = await Promise.all([
+      findingsCurrentUnder(anchors, type, storedSubject),
+      findingsCurrentUnder(anchors, type, ''),
+    ])
+    ;[superseded, unclaimed] = await Promise.all([
+      hydrateFindings(covers),
+      hydrateFindings(unlabelled),
+    ])
+  } else {
+    // The search this replaces, unchanged: one eventually consistent page per
+    // anchor, cut to fifty, narrowed by comparing tags. Its two failures are
+    // written up on `findingCandidates` and are why the table above exists.
+    const previous = await findingCandidates({
+      anchors,
+      types: [type],
+      limit: FINDING_CANDIDATE_LIMIT,
+    })
+    const narrowed = findingsToSupersede(previous, anchors, subject)
+    superseded = narrowed.superseded.map((item) => ({
+      objectId: item.objectId,
+      title: String(item.title),
+    }))
+    unclaimed = narrowed.unclaimed.map((item) => ({
+      objectId: item.objectId,
+      title: String(item.title),
+    }))
+  }
 
   const created = await createObject({
     ...event,
@@ -4323,6 +4707,21 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
     },
   } as unknown as ResolverEvent<CreateArgs>)
 
+  /*
+   * Two findings born at the same instant are both left current, deliberately.
+   *
+   * Two agents recording the same subject at once both read an empty partition
+   * and both write, and a conditional write could stop that. It is not put in,
+   * for two reasons. With an exact index the state **self-heals**: the next
+   * finding about that subject intersects the same partitions and retires both
+   * of them, which is the same mechanism as the failed retirement below. And it
+   * matches the decision already taken for tasks — roughly knowing what is
+   * piled up and what is done is enough, and a little duplicated effort is
+   * cheaper than strict exclusion (issue #38, 2026-09-05).
+   *
+   * What was worth fixing here is "past fifty it silently breaks", not "two in
+   * the same millisecond".
+   */
   const retired: string[] = []
   for (const item of superseded) {
     try {
@@ -4348,9 +4747,26 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
       })
       retired.push(item.objectId)
     } catch (error) {
-      // A finding that was written but whose predecessor was not retired leaves
-      // two things marked current — visible, and fixable — which is a better
-      // failure than losing the finding.
+      /*
+       * Logged and carried on from, and the index is what makes that the right
+       * way to fail rather than merely the least bad one.
+       *
+       * The retirement's index row is deleted by the very transaction that
+       * marks it superseded, so a retirement that fails leaves the tags and the
+       * index **agreeing**: both still say that finding is current. There is no
+       * state here in which one contradicts the other, which was the thing to
+       * be afraid of when the index became the authority.
+       *
+       * What is left is two current findings about one subject — and that
+       * repairs itself, because the next finding recorded about it intersects
+       * the same partitions and retires **both**. The reply names exactly which
+       * ones were retired, so the shortfall is visible to the caller in the same
+       * breath rather than only in a log.
+       *
+       * Failing the whole call instead would be worse in the way that matters:
+       * the new finding is already written by this point, and a caller told the
+       * call failed writes it again.
+       */
       console.error(
         JSON.stringify({
           event: 'finding.supersede_failed',

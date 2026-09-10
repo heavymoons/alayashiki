@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 
-import { MAX_WORKSPACE_DESCRIPTION_BYTES } from './constants'
+import {
+  MAX_CONTEXT_ANCHORS,
+  MAX_TAGS_PER_OBJECT,
+  MAX_TRANSACT_ACTIONS,
+  MAX_WORKSPACE_DESCRIPTION_BYTES,
+} from './constants'
 import {
   MAX_PROJECT_SCOPE,
   descriptionBytes,
@@ -10,7 +15,12 @@ import {
   attributedAgent,
   captureLines,
   captureProjectTag,
+  FINDING_WRITE_OVERHEAD,
+  findingIndexCost,
+  findingIndexFits,
+  findingKeysOf,
   findingsToSupersede,
+  transactionBudgetRefusal,
   finishedTags,
   localeFromAcceptLanguage,
   mergedTaskFacet,
@@ -167,6 +177,98 @@ describe('validateFinding', () => {
 
   it('requires an anchor, because nothing could find it otherwise', () => {
     expect(validateFinding('plan', []).ok).toBe(false)
+  })
+
+  it('requires the anchor to say where the work is', () => {
+    // The message has always promised these three namespaces. They are what the
+    // finding index is partitioned by, so anything else would carry no row for
+    // that anchor and be neither found nor retired.
+    expect(validateFinding('plan', ['topic:rollout']).ok).toBe(false)
+    expect(validateFinding('plan', ['url:example.com/a']).ok).toBe(true)
+    expect(validateFinding('plan', ['project:alayashiki']).ok).toBe(true)
+  })
+
+  it('refuses more anchors than a retirement will read', () => {
+    const many = Array.from({ length: MAX_CONTEXT_ANCHORS + 1 }, (_, i) => `repo:${i}`)
+    expect(validateFinding('plan', many).ok).toBe(false)
+    expect(validateFinding('plan', many.slice(0, MAX_CONTEXT_ANCHORS)).ok).toBe(true)
+  })
+})
+
+describe('what indexing an object would cost', () => {
+  it('counts the heaviest write about it, not the lightest', () => {
+    // A retirement: the revision, the object, the body action, every tag row
+    // rewritten, plus the two it adds and the one it drops.
+    expect(findingIndexCost(10, 3)).toBe(MAX_TAGS_PER_OBJECT + 3 + FINDING_WRITE_OVERHEAD)
+  })
+
+  it('bounds by what an object may become rather than by what it is', () => {
+    // A note indexed while it carries eight tags may be edited up to forty
+    // afterwards, and that edit is the write that would not fit — after the
+    // rows are already there and every way out is a write of the same size.
+    expect(findingIndexCost(8, 20)).toBe(findingIndexCost(MAX_TAGS_PER_OBJECT, 20))
+  })
+
+  it('fits exactly at the limit and not one row past it', () => {
+    const room = MAX_TRANSACT_ACTIONS - MAX_TAGS_PER_OBJECT - FINDING_WRITE_OVERHEAD
+    expect(findingIndexCost(MAX_TAGS_PER_OBJECT, room)).toBe(MAX_TRANSACT_ACTIONS)
+    expect(findingIndexFits(MAX_TAGS_PER_OBJECT, room)).toBe(true)
+    expect(findingIndexFits(MAX_TAGS_PER_OBJECT, room + 1)).toBe(false)
+  })
+
+  it('refuses the note the old rules allowed', () => {
+    // Twenty anchors and four durable types, plus subject, status and the
+    // participant tag: eighty rows, and a delete of a hundred and ten actions.
+    expect(findingIndexFits(27, 80)).toBe(false)
+    expect(findingIndexCost(27, 80)).toBeGreaterThan(MAX_TRANSACT_ACTIONS)
+    // Five anchors of one type is what a conformant finding costs, and there is
+    // room to spare.
+    expect(findingIndexFits(27, 5)).toBe(true)
+  })
+
+  it('says what to do rather than repeating the limit', () => {
+    expect(transactionBudgetRefusal({ actions: 100, doing: 'delete', tags: 27, rows: 80 })).toBe(null)
+    const refusal = transactionBudgetRefusal({ actions: 110, doing: 'delete', tags: 27, rows: 80 })
+    expect(refusal).toContain('delete')
+    expect(refusal).toContain('27 tags')
+    expect(refusal).toContain('80 finding index rows')
+    expect(refusal).toContain('110 actions')
+    expect(refusal).toContain('fewer anchors')
+  })
+})
+
+describe('findingKeysOf', () => {
+  const finding = ['repo:x', 'url:y', 'type:research', 'status:current', 'subject:rollout']
+
+  it('names one row per anchor, which is what makes the intersection the rule', () => {
+    expect(findingKeysOf('note', finding)).toEqual([
+      { anchor: 'repo:x', type: 'research', subject: 'rollout' },
+      { anchor: 'url:y', type: 'research', subject: 'rollout' },
+    ])
+  })
+
+  it('claims nothing for what is not a current finding', () => {
+    // A task filed under a type is somebody filing a task.
+    expect(findingKeysOf('task', finding)).toEqual([])
+    // Superseded is exactly what this table must not say is current.
+    expect(findingKeysOf('note', finding.map((t) => (t === 'status:current' ? 'status:superseded' : t)))).toEqual([])
+    // A log entry is not a finding.
+    expect(findingKeysOf('note', ['repo:x', 'type:progress', 'status:current'])).toEqual([])
+    // And a finding nothing is filed under could not be found again anyway.
+    expect(findingKeysOf('note', ['type:research', 'status:current', 'subject:rollout'])).toEqual([])
+  })
+
+  it('files a finding with no subject under the empty one rather than leaving it out', () => {
+    // Those predate the field, are never retired automatically, and are named
+    // back to the caller instead — which needs somewhere to read them from.
+    expect(findingKeysOf('note', ['repo:x', 'type:decision', 'status:current'])).toEqual([
+      { anchor: 'repo:x', type: 'decision', subject: '' },
+    ])
+  })
+
+  it('picks the same subject whatever order the tags arrive in', () => {
+    const tags = ['repo:x', 'type:research', 'status:current', 'subject:b', 'subject:a']
+    expect(findingKeysOf('note', tags)).toEqual(findingKeysOf('note', [...tags].reverse()))
   })
 })
 

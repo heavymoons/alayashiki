@@ -513,7 +513,16 @@ describe.skipIf(!available)('the anchors a phase was filed under', () => {
 
   it('cannot rule out anchors it was given but had no head for', async () => {
     const extra = Array.from({ length: MAX_CONTEXT_ANCHORS }, (_, i) => `repo:extra-${i}`)
-    const result = await finding([OR_A, OR_B, ...extra], 'the overflow')
+    // Through the log rather than through a finding. `record_finding` now
+    // refuses more than `MAX_CONTEXT_ANCHORS` outright — retirement reads one
+    // partition per anchor and writes one row per anchor, so the cap it always
+    // showed for reading now bounds writing too — and this property is about
+    // `openTasksUnder`, which is reached by both.
+    const result = (await write('recordProgress', {
+      project: PROJECT,
+      summary: 'the overflow',
+      anchors: [OR_A, OR_B, ...extra],
+    })) as Written
     // Past the cap the merge cannot hold a head for every stream, so the
     // anchors beyond it are not read — and an unread anchor is not an empty one.
     expect(result.moreOpenTasks).toBe(true)

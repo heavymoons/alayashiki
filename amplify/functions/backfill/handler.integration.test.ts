@@ -2,8 +2,12 @@ import { ScanCommand } from '@aws-sdk/client-dynamodb'
 import { DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand } from '@aws-sdk/lib-dynamodb'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
-import { BACKFILL_COMPLETE_PHASE, WORKSPACE_ID } from '../../shared/constants'
-import { blobStatePk, tagPk, tagSk, workspaceObjectId } from '../../shared/keys'
+import {
+  BACKFILL_COMPLETE_PHASE,
+  FINDING_INDEX_COMPLETE_PHASE,
+  WORKSPACE_ID,
+} from '../../shared/constants'
+import { blobStatePk, findingCurrentPk, tagPk, tagSk, workspaceObjectId } from '../../shared/keys'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
 
@@ -26,6 +30,7 @@ type Runner = (deadline: number) => Promise<Record<string, unknown>>
 
 let handler: Handler
 let runBackfill: Runner
+let runFindingIndexBackfill: Runner
 
 const past = '2020-01-01T00:00:00.000Z'
 const future = '2999-01-01T00:00:00.000Z'
@@ -81,6 +86,17 @@ const statOf = async (tag: string) => {
   return Item
 }
 
+const findingRow = async (objectId: string, anchor: string, type: string, subject: string) => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: tableName('FindingCurrent', suffix),
+      Key: { findingPk: findingCurrentPk(WORKSPACE_ID, anchor, type, subject), objectId },
+      ConsistentRead: true,
+    }),
+  )
+  return Item
+}
+
 const pairOf = async (pair: string) => {
   const { Item } = await db.send(
     new GetCommand({
@@ -119,7 +135,7 @@ beforeAll(async () => {
   if (!available) return
   await createTables(client, suffix)
   useLocalEnvironment(env)
-  ;({ handler, runBackfill } = (await import('./handler')) as never)
+  ;({ handler, runBackfill, runFindingIndexBackfill } = (await import('./handler')) as never)
 
   // Two files and the bytes they have named over time, in the shape they were
   // left in before any of this existed.
@@ -211,6 +227,44 @@ beforeAll(async () => {
   await tagRow('obj-b', 'topic:alpha', '2026-08-27T00:00:00.000Z')
   await tagRow('obj-b', 'topic:beta', '2026-08-27T00:00:00.000Z')
 
+  /*
+   * Findings as they were left before anything maintained an index of them.
+   *
+   * Written by hand, and here that is not a shortcut but the case itself: what
+   * this pass is for is rows that were laid down when nothing wrote a
+   * `FindingCurrent` row, and there is no way to produce one through the
+   * handlers any more. The `tags` list on the object is what the pass's own
+   * condition reads, so the fixture carries it exactly as a write leaves it.
+   */
+  for (const note of [
+    { objectId: 'note-current', tags: ['repo:one', 'repo:two', 'type:research', 'status:current', 'subject:rollout'] },
+    { objectId: 'note-retired', tags: ['repo:one', 'type:research', 'status:superseded', 'subject:rollout'] },
+    { objectId: 'note-unlabelled', tags: ['repo:one', 'type:decision', 'status:current'] },
+    { objectId: 'note-gone', tags: [], was: ['repo:one', 'type:research', 'status:current', 'subject:rollout'] },
+    // Tag rows saying current beside an object whose own list says otherwise.
+    // The pass decides from the list, because the list is what its condition
+    // can read — deciding from one source and checking another is how a row
+    // gets written for a finding that has already been retired.
+    {
+      objectId: 'note-drifted',
+      tags: ['repo:one', 'type:research', 'status:superseded', 'subject:drift'],
+      rows: ['repo:one', 'type:research', 'status:current', 'subject:drift'],
+    },
+  ]) {
+    await put('Object', {
+      workspaceId: WORKSPACE_ID,
+      objectId: note.objectId,
+      kind: 'note',
+      title: note.objectId,
+      currentRevisionId: `${note.objectId}-rev-1`,
+      tags: note.tags,
+      createdAt: past,
+      updatedAt: past,
+      ...(note.was ? { deletedAt: past } : {}),
+    })
+    for (const tag of note.rows ?? note.tags) await tagRow(note.objectId, tag, past)
+  }
+
   // What the best-effort updates left: a count that drifted, a row for a tag
   // nothing carries any more, and one that reached zero and stayed.
   await put('TagStat', { workspaceId: WORKSPACE_ID, tag: 'topic:alpha', count: 99 })
@@ -284,7 +338,7 @@ describe.skipIf(!available)('naming what was written before there was anywhere t
     // Every write is a conditional put or a computed set, never an add of a
     // delta, so a row visited twice is a row written once.
     expect((await rows('ObjectBlob')).length).toBe(before)
-    const wrote = second.written as Record<string, number>
+    const wrote = (second.blobs as Record<string, unknown>).written as Record<string, number>
     expect(wrote.revisions).toBe(0)
     expect(wrote.artifacts).toBe(0)
     // And the counts are recomputed rather than adjusted, so a second recount
@@ -298,7 +352,10 @@ describe.skipIf(!available)('naming what was written before there was anywhere t
     const again = await handler()
 
     expect(again.complete).toBe(true)
-    expect(again.written).toBe(0)
+    // Both halves, each answering for its own flag: one repair reporting
+    // nothing to do says nothing about the other.
+    expect((again.blobs as Record<string, unknown>).written).toBe(0)
+    expect((again.findings as Record<string, unknown>).written).toBe(0)
   })
 })
 
@@ -381,7 +438,7 @@ describe.skipIf(!available)('the flag, and what it is worth', () => {
     // The verifying passes ask about the whole of two tables, which is why the
     // passes that write the rows cannot make this claim themselves.
     expect(result.complete).toBe(false)
-    expect(Number(result.missing)).toBeGreaterThan(0)
+    expect(Number((result.blobs as Record<string, unknown>).missing)).toBeGreaterThan(0)
     expect(
       (await rows('BackfillState')).find((row) => row.phase === BACKFILL_COMPLETE_PHASE),
     ).toBeUndefined()
@@ -391,7 +448,7 @@ describe.skipIf(!available)('the flag, and what it is worth', () => {
     const result = await handler()
 
     expect(result.complete).toBe(true)
-    expect(Number(result.missing)).toBe(0)
+    expect(Number((result.blobs as Record<string, unknown>).missing)).toBe(0)
     expect(
       (await rows('BackfillState')).find((row) => row.phase === BACKFILL_COMPLETE_PHASE)?.finishedAt,
     ).toBeTruthy()
@@ -564,4 +621,113 @@ describe.skipIf(!available)('a tag many objects carry', () => {
     expect(Number((await statOf('topic:crowd-b'))?.count)).toBe(crowd)
     expect(Number((await pairOf('topic:crowd-a|topic:crowd-b'))?.count)).toBe(crowd)
   }, 300_000)
+})
+
+/**
+ * The second repair: a row for every finding that is current now.
+ *
+ * It is a campaign of its own rather than two more phases on the first one's
+ * list, and that is the property most worth pinning here. `runBackfill` does
+ * nothing at all once `complete` is up, and that flag is already up wherever
+ * the `ObjectBlob` repair finished — so phases appended to it would never run
+ * while the flag they gate went on saying everything was done.
+ */
+describe.skipIf(!available)('a row for every finding that is current', () => {
+  beforeEach(async () => {
+    if (available) await forgetProgress()
+  })
+
+  it('writes one row per anchor for a current finding, and none for what is not one', async () => {
+    const result = await runFindingIndexBackfill(Date.now() + 60_000)
+    expect(result.complete).toBe(true)
+
+    // One row per anchor: the intersection of those partitions is what decides a
+    // retirement, so a finding about two things has to be in both.
+    expect(await findingRow('note-current', 'repo:one', 'research', 'rollout')).toBeTruthy()
+    expect(await findingRow('note-current', 'repo:two', 'research', 'rollout')).toBeTruthy()
+
+    // Filed under the empty subject, which is how a finding written before the
+    // field existed can be named back to a caller at all.
+    expect(await findingRow('note-unlabelled', 'repo:one', 'decision', '')).toBeTruthy()
+
+    // Superseded is not current, and a tombstone is not anything.
+    expect(await findingRow('note-retired', 'repo:one', 'research', 'rollout')).toBeUndefined()
+    expect(await findingRow('note-gone', 'repo:one', 'research', 'rollout')).toBeUndefined()
+  })
+
+  it('writes no row for a finding the object itself no longer claims', async () => {
+    const result = await runFindingIndexBackfill(Date.now() + 60_000)
+
+    // One source, and it is the one the condition on the write can read. The
+    // writers are deployed before this runs, so a finding retired between the
+    // walk reading it and the write landing would have had its row deleted
+    // before the row existed — and nothing afterwards ever looks again.
+    expect(await findingRow('note-drifted', 'repo:one', 'research', 'drift')).toBeUndefined()
+    // And the re-scan agrees with the writer rather than raising `missing` on
+    // a row it had itself decided not to write.
+    expect(result.complete).toBe(true)
+  })
+
+  it('writes nothing the second time', async () => {
+    await runFindingIndexBackfill(Date.now() + 60_000)
+    const before = (await rows('FindingCurrent')).length
+
+    await forgetProgress()
+    const second = await runFindingIndexBackfill(Date.now() + 60_000)
+
+    // A conditional put that yields to whatever is there, so a row visited twice
+    // is a row written once — which is what makes running it again free.
+    expect(second.complete).toBe(true)
+    expect((second.written as Record<string, number>).findings).toBe(0)
+    expect((await rows('FindingCurrent')).length).toBe(before)
+  })
+
+  it('refuses to raise its flag while a finding is still unindexed', async () => {
+    // No rows, and a writing pass that believes it is done — which is what a
+    // re-scan is for. The claim the flag stands on is about the whole of a
+    // table, and the pass that writes the rows cannot make it about itself.
+    for (const row of await rows('FindingCurrent')) {
+      await db.send(
+        new DeleteCommand({
+          TableName: tableName('FindingCurrent', suffix),
+          Key: { findingPk: String(row.findingPk), objectId: String(row.objectId) },
+        }),
+      )
+    }
+    await put('BackfillState', {
+      phase: 'findings',
+      generation: 'interrupted',
+      finishedAt: past,
+      updatedAt: past,
+    })
+
+    const result = await runFindingIndexBackfill(Date.now() + 60_000)
+    expect(result.complete).toBe(false)
+    expect(Number(result.missing)).toBeGreaterThan(0)
+    expect(await stateOf(FINDING_INDEX_COMPLETE_PHASE)).toBeUndefined()
+
+    // And the one answer an operator acts on says so too. "Invoke it until it
+    // says complete" has to mean both repairs once there are two, or somebody
+    // stops at the first `true` and leaves the second one half done behind a
+    // gate that stays shut.
+    const both = await handler()
+    expect(both.complete).toBe(false)
+    expect((both.blobs as Record<string, unknown>).complete).toBe(true)
+    expect((both.findings as Record<string, unknown>).complete).toBe(false)
+  }, 120_000)
+
+  it('does not let one repair raise the other one\u2019s flag', async () => {
+    // The whole reason for a second completion row. A deployment that finished
+    // the blob repair long ago has `complete` up and would never run a phase
+    // appended to that list — so this flag is raised only by the pass that
+    // verified this relation, and neither answers for the other.
+    await runBackfill(Date.now() + 60_000)
+    expect(await stateOf(BACKFILL_COMPLETE_PHASE)).toBeTruthy()
+    expect(await stateOf(FINDING_INDEX_COMPLETE_PHASE)).toBeUndefined()
+
+    await runFindingIndexBackfill(Date.now() + 60_000)
+    expect(await stateOf(FINDING_INDEX_COMPLETE_PHASE)).toBeTruthy()
+    // The blob repair walks the whole of two tables, which is more than the
+    // default five seconds allows for on a loaded machine.
+  }, 120_000)
 })

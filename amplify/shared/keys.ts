@@ -122,6 +122,55 @@ export const parentNameSk = (normalizedName: string, objectId: string): string =
 export const tagPk = (workspaceId: string, tag: string): string => `WS#${workspaceId}#TAG#${tag}`
 export const tagSk = (updatedAt: string, objectId: string): string => `${updatedAt}#${objectId}`
 
+/**
+ * `FindingCurrent` — which findings are current about one thing, exactly.
+ *
+ * Not an index key: the base table's own partition, so that "what is current
+ * under this anchor, of this type, about this subject" can be read strongly
+ * consistently. `record_finding` used to answer it from `byTag` — one
+ * eventually consistent page per anchor, cut to fifty — which failed twice
+ * over. Fifty newer findings about something else pushed the real predecessor
+ * out of reach, and a finding written moments earlier might not be in the index
+ * at all. Neither is a question an index can be asked, because both are
+ * questions about *absence*, and an index that has not caught up says nothing
+ * about that.
+ *
+ * One row per `(anchor, type, subject, objectId)`, and children rather than one
+ * row per key because **several current findings may legitimately share one
+ * `(anchor, type, subject)`**: a finding about `[A]` and one about `[A, B]` do
+ * not retire each other even when their subject is the same, since a finding
+ * about one thing is not replaced by one about that thing and another. A single
+ * row per key would contradict that rule rather than record it.
+ *
+ * Retirement is then the intersection of the object ids under each of the new
+ * finding's anchors: an object appears in every one of those partitions exactly
+ * when its anchors cover all of them, which is the `⊇` rule stated as a set
+ * operation rather than re-derived from tags.
+ *
+ * A finding carrying no subject is filed under the empty one. Those predate the
+ * field and are never retired automatically — the reply names them and the
+ * caller decides — and they need a partition of their own for the reply to be
+ * able to name them at all.
+ *
+ * **The anchor's length is in the key, and that is not decoration.** Every other
+ * composite key here joins components that cannot contain `#` — ISO timestamps,
+ * uuids, a zero-padded ordinal — while an anchor is a tag and a `url:` tag may
+ * hold anything. Without the length, `anchor="a"` with `subject="research#b"`
+ * and `anchor="a#research"` with `subject="b"` are the same string, and one
+ * finding would retire another it has nothing to do with. The length makes the
+ * split unique, which is what a key made of two free-form strings has to buy
+ * somehow.
+ *
+ * Both parts are taken **as they are stored** — `normalizeTags` for the anchor,
+ * `normalizeTagValue` for the subject — never as somebody typed them.
+ */
+export const findingCurrentPk = (
+  workspaceId: string,
+  anchor: string,
+  type: string,
+  subject: string,
+): string => `WS#${workspaceId}#FINDING#${type}#${anchor.length}#${anchor}#${subject}`
+
 /** `byActor` — "what have I worked on recently". Returns revisions; the caller dedupes by object. */
 export const actorPk = (workspaceId: string, createdByActorId: string): string =>
   `WS#${workspaceId}#ACTOR#${createdByActorId}`

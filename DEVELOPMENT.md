@@ -245,6 +245,17 @@ is what makes the next one safe.
    passes should have covered was not. Delete the `BackfillState` rows and run it from the start
    rather than pressing on.
 
+   **The same invocation carries a second repair, with a flag of its own.** `FindingCurrent` holds
+   one row per `(anchor, type, subject)` a finding is current under, and `record_finding` reads it
+   to decide what a new finding retires — strongly consistent, off the base table's own partitions,
+   because the search it replaces answered from one eventually consistent page per anchor and lost a
+   predecessor the moment fifty newer findings about something else sat on top of it. The findings
+   written before this existed have no rows, so a pass walks the objects and writes them. Its flag
+   is **`complete-finding-current`**, not `complete`: this deployment may have raised `complete`
+   years ago, and a run that finds that flag up does nothing at all. The top-level `complete: true`
+   is the conjunction of the two, so "invoke it until it says complete" is still the whole
+   instruction; `blobs` and `findings` beside it say which repair is still going.
+
    **The vocabulary passes are also the repair for the drift that came before them.** Counts were
    maintained best-effort by every write, so they are short wherever one of those failed, and a row
    that fell to zero was never removed. Deletion no longer works that way — it records what it owes
@@ -307,6 +318,37 @@ is what makes the next one safe.
    The first two are the deployment's answer and are the same for every file; the last two are about
    this file and this caller. Reading them as one message is how a workspace concludes it cannot
    purge anything when what actually happened was that one person could not purge one file.
+
+**What a caller sees that they did not before.** Three refusals are new, and each says what to do:
+
+- `an anchor has to name where the work is: repo: url: project: — topic:x does not`. `record_finding`
+  has promised those three namespaces in its own error message since it was written and never
+  checked them; they are what `FindingCurrent` is partitioned by, so a finding anchored anywhere
+  else would carry no row for that anchor and would be neither found nor retired.
+- `at most 5 anchors: 7 distinct ones were given`. The cap `find_context` has always read under,
+  now applied to writing too — retirement costs one exact read and one row per anchor. Anchors are
+  deduplicated first, so a repetition costs nobody a place.
+- `a finding may be current under at most 5 anchor and type pairs`. This bounds **growth**, not
+  size: a note that is already past it — the old rules had no cap, and two `type:` tags reach the
+  same place — can still be edited, retagged and, above all, shrunk. Only a write that would leave
+  it claiming more than it claims now is refused.
+
+**A finding too large to index is left alone, and says so.** A note the old rules allowed — twenty
+anchors and four durable types — would be eighty index rows, and indexing it would make its own
+delete a hundred and ten actions and its retirement a hundred and eleven, against DynamoDB's hard
+hundred. Every way out would then be a write of that size, the trim included. So the pass refuses to
+index it, logs `backfill.finding_blocked` with the object and the count, and the re-scan logs
+`backfill.finding_blocks_flag` and **will not raise the flag while one exists**. That is what keeps
+those notes workable: the flag being down keeps `record_finding` on the search, which can still
+retire them, and their own writes stay cheap because there are no rows to maintain. Trim them to
+five pairs, delete the `BackfillState` rows, and run it again.
+
+**`record_finding` is gated the same way, and fails soft rather than refusing.** Until
+`complete-finding-current` has stood for `SWEEP_GRACE_MS`, a retirement is decided the way it was
+before — the fifty-row search — because an exact read of a table that has no rows yet would retire
+nothing at all, silently and confidently. Afterwards it is decided by intersecting the index
+partitions. The rows themselves are written from the moment this code is deployed, by the same
+transaction that writes the tags, which is what makes the order of the two halves safe.
 
 Steps 3, 4 and 5 are gated on the flag rather than on a deploy, so shipping the sweep before running
 the backfill changes nothing until the backfill says so. Step 5 is gated on the flag *and* on the

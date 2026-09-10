@@ -21,22 +21,31 @@ import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb'
 import { BACKFILL_COMPLETE_PHASE } from '../../shared/constants'
 
 /**
- * When the backfill said it was finished, if it has.
+ * When a backfill said it was finished, if it has.
  *
  * Read strongly consistent and never cached: a sweeper that had been running
  * for a week would otherwise still be acting on what was true when it started.
  *
  * The moment is returned rather than a yes, because the flag is not usable the
  * instant it goes up — see `backfillHasSettled`.
+ *
+ * The phase is a parameter because there is more than one repair now, and they
+ * are not one claim. `ObjectBlob`'s flag went up on deployments that had never
+ * heard of `FindingCurrent`, and a run that finds a flag already up does
+ * nothing at all — so a second repair sharing the first one's row would be
+ * declared complete by a run that had not written a single row of it. Each
+ * flag is raised by the pass that verified its own relation, and read by the
+ * gates that depend on that relation and no others.
  */
 export const backfillFinishedAt = async (
   client: DynamoDBDocumentClient,
   tableName: string,
+  phase: string = BACKFILL_COMPLETE_PHASE,
 ): Promise<string | undefined> => {
   const { Item } = await client.send(
     new GetCommand({
       TableName: tableName,
-      Key: { phase: BACKFILL_COMPLETE_PHASE },
+      Key: { phase },
       ConsistentRead: true,
     }),
   )

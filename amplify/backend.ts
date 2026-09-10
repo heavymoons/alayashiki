@@ -209,6 +209,9 @@ const objectTables = {
   TASK_FACET_TABLE: 'TaskFacet',
   FILE_FACET_TABLE: 'FileFacet',
   OBJECT_TAG_TABLE: 'ObjectTag',
+  // Which findings are current about one thing, written by the same transaction
+  // as the tags it mirrors and read strongly when one has to be retired.
+  FINDING_CURRENT_TABLE: 'FindingCurrent',
   TAG_STAT_TABLE: 'TagStat',
   // Co-occurrence between subjects, which is where relatedness comes from.
   TAG_PAIR_TABLE: 'TagPair',
@@ -536,6 +539,9 @@ const backfillTables = {
   ARTIFACT_TABLE: 'Artifact',
   OBJECT_BLOB_TABLE: 'ObjectBlob',
   OBJECT_TAG_TABLE: 'ObjectTag',
+  // The second relation it repairs: a row for every finding that is current
+  // now, so that retirement may stop asking an index that lags.
+  FINDING_CURRENT_TABLE: 'FindingCurrent',
   TAG_STAT_TABLE: 'TagStat',
   TAG_PAIR_TABLE: 'TagPair',
   BACKFILL_STATE_TABLE: 'BackfillState',
