@@ -20,21 +20,22 @@ incomplete until the other says the same thing. This file's counterpart is [READ
 
 ## Status
 
-The first vertical slice ([#1](https://github.com/heavymoons/alayashiki/issues/1)) is under
-construction. Its data model decisions were approved in
-[#3](https://github.com/heavymoons/alayashiki/issues/3); the distribution method
-([#2](https://github.com/heavymoons/alayashiki/issues/2)) is still open and blocks only the deploy
-scripts.
+Deployed and in use. The first vertical slice ([#1](https://github.com/heavymoons/alayashiki/issues/1))
+is built: the schema and its indexes, the sign-up bootstrap, the web UI, and the MCP surface an
+agent connects to. Notes; tasks with the loop that closes them; a file tree with uploads, a fixed
+retention for what is temporary, and an audited purge that really destroys what should never have
+been stored; findings that retire the version they replace.
 
-Built so far: the Amplify Gen 2 backend definition — the full first-slice schema with its
-identifiers and secondary indexes, and the sign-up triggers that bootstrap the workspace.
+**How to run it is decided** ([#2](https://github.com/heavymoons/alayashiki/issues/2)): a copy of
+this repository in an account of your own, with Amplify pointed at it. There is no installer and
+none is planned — [SETUP.md](SETUP.md) is the whole of it.
 
 ## Layout
 
 ```text
 amplify/
   auth/          Cognito, and the two triggers that claim and complete the bootstrap
-  data/          the first slice schema: eleven models, their indexes, no generated operations
+  data/          the schema: twenty models, their indexes, no generated operations
   shared/        index key builders and deployment constants, shared by every Lambda
 src/app/         the web UI, a static export — the browser holds a Cognito token, never AWS credentials
 ```

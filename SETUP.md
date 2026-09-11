@@ -17,10 +17,12 @@ AWS CloudShell has both and already holds the credentials you signed in with.
 
 ## Deploy
 
-There is no deploy script yet — the one described in
-[Distribution](https://github.com/heavymoons/alayashiki/wiki/Distribution) and tracked in
-[#1](https://github.com/heavymoons/alayashiki/issues/1) section 5 will automate exactly what follows.
-Until then, this is the whole of it, done by hand. It works; it is just not one command.
+**This is the method, not a placeholder.** A copy of this repository in your own account, and
+Amplify pointed at it — that is the whole distribution, decided in
+[#2](https://github.com/heavymoons/alayashiki/issues/2). There is no installer and none is planned:
+every step below is either something the Amplify console already does better than a script could
+(the IAM role, the CDK bootstrap) or a `git` command you can read. What a script would add is one
+more thing to trust, and one more thing to break when AWS changes a console flow.
 
 **If you are going to serve this from your own domain, decide the domain now**, before you start.
 It has to be set inside the wizard in step 3, and it cannot be changed afterwards — the one step
@@ -94,7 +96,17 @@ here that is not reversible. "Serving from your own domain" below is the whole o
 7. **Say what the workspace is for** at `/admin/settings`, and check what it reports about passkeys
    before adding one.
 
-8. **Issue an API key** at `/account/keys` and point an MCP client at the Function URL shown there.
+8. **Issue an API key** at `/account/keys`, point an MCP client at the Function URL shown there,
+   **and call `orient`.** Connecting is not the test — `initialize` and `tools/list` answer without
+   reading a single table, so a client that connects tells you the key was accepted and nothing
+   more. `orient` comes back with the workspace's own name and what is owed in it, and that answer
+   can only have come through the resolvers and the tables.
+
+**Steps 5 and 8 are how you know it worked**, and there is nothing else to check. Registering
+exercises Cognito, the sign-up triggers and the first write to DynamoDB; `orient` answering
+exercises the Function URL, the resolvers and the tables behind them. If both happened, the
+deployment is good. If the site does not come up at all, the Amplify console's build log says why,
+and it is almost always the build spec — see step 3a.
 
 ## Claiming the workspace
 
@@ -315,5 +327,6 @@ worth keeping, read it out through the API first.
 The S3 bucket may survive, depending on how it was configured; check for a leftover bucket and empty
 it if you want the storage costs to stop.
 
-A one-command teardown is part of [#1](https://github.com/heavymoons/alayashiki/issues/1) section 5.
+There is no teardown command and none is planned, for the same reason there is no deploy script:
+deleting the app is one action in the console and it takes the backend with it.
 A sandbox is removed with `pnpm sandbox:delete` — see [DEVELOPMENT.md](DEVELOPMENT.md).

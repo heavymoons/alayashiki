@@ -17,9 +17,12 @@ alayashiki 自体を開発する場合は [DEVELOPMENT.ja.md](DEVELOPMENT.ja.md)
 
 ## デプロイ
 
-deploy スクリプトはまだありません。[Distribution](https://github.com/heavymoons/alayashiki/wiki/Distribution)
-に記録され [#1](https://github.com/heavymoons/alayashiki/issues/1) のセクション5で追跡しているスクリプトは、
-**以下をそのまま自動化するもの**です。それまでは手で行います。**動きます。1コマンドでないだけです。**
+**これが方式であって、仮の手順ではありません。** このリポジトリの写しを自分のアカウントに置き、
+Amplify にそれを指させる——配布はそれだけです（[#2](https://github.com/heavymoons/alayashiki/issues/2)
+で確定）。**インストーラはありませんし、作る予定もありません。** 以下の各手順は、Amplify コンソールが
+スクリプトより上手くやること（IAM ロール、CDK bootstrap）か、読めば分かる `git` のコマンドのどちらかです。
+スクリプトが足すのは、**信用すべきものが1つ増えること**と、**AWS がコンソールの流れを変えたときに壊れる
+ものが1つ増えること**です。
 
 **独自ドメインで公開するつもりなら、始める前にドメインを決めてください。** 手順3のウィザードの**中で**
 設定する必要があり、あとから変更できません。ここで唯一やり直しの効かない箇所です。その判断のすべては
@@ -90,7 +93,17 @@ deploy スクリプトはまだありません。[Distribution](https://github.c
 7. **`/admin/settings` でこの workspace が何のためのものかを書き**、パスキーについて何と表示されるかを
    確認してから追加します
 
-8. **`/account/keys` で API キーを発行**し、そこに表示される Function URL に MCP クライアントを向けます
+8. **`/account/keys` で API キーを発行**し、そこに表示される Function URL に MCP クライアントを
+   向け、**`orient` を呼びます。** 繋がることは検査になりません——`initialize` と `tools/list` は
+   テーブルを1つも読まずに応答するので、繋がったクライアントが教えてくれるのは**キーが受理された
+   ことだけ**です。`orient` は workspace 自身の名前と、そこで負っているものを返します。**その答えは
+   resolver とテーブルを通らなければ出てきません。**
+
+**動いたかどうかは手順5と手順8で分かります。** 他に確かめるものはありません。登録は Cognito と
+sign-up トリガーと DynamoDB への最初の書き込みを通り、`orient` が応答することは Function URL と
+resolver とその背後のテーブルを通ったことです。**両方が起きたなら、そのデプロイは正常です。** サイトが
+そもそも上がらない場合は Amplify コンソールのビルドログが理由を言い、**ほぼ必ずビルド設定**です
+（手順3a）。
 
 ## workspace を取得する（最初の登録）
 
@@ -301,5 +314,6 @@ Amplify コンソールでアプリを削除します。バックエンドのス
 
 S3 バケットは設定によっては残ります。ストレージ料金を止めたいなら、残っていないか確認して空にしてください。
 
-1コマンドの teardown は [#1](https://github.com/heavymoons/alayashiki/issues/1) のセクション5に含まれます。
+teardown のコマンドはありませんし、作る予定もありません。deploy スクリプトを作らないのと同じ理由です——
+アプリの削除はコンソールの1操作で、それがバックエンドごと持っていきます。
 sandbox の削除は `pnpm sandbox:delete` です（[DEVELOPMENT.ja.md](DEVELOPMENT.ja.md)）。

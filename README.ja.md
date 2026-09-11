@@ -21,20 +21,21 @@ alayashiki は、owner が自分の AWS アカウントへデプロイして使�
 
 ## 現状
 
-最初の vertical slice（[#1](https://github.com/heavymoons/alayashiki/issues/1)）を実装中です。
-データモデルの判断は [#3](https://github.com/heavymoons/alayashiki/issues/3) で承認済み、配布方式
-（[#2](https://github.com/heavymoons/alayashiki/issues/2)）は未確定ですが、これがブロックするのは
-deploy スクリプトのみです。
+デプロイ済みで、実際に使っています。最初の vertical slice（[#1](https://github.com/heavymoons/alayashiki/issues/1)）
+は実装済みです——スキーマと索引、sign-up のブートストラップ、Web UI、そしてエージェントが繋ぐ MCP。
+ノート、閉じるところまで通るタスクの一周、アップロードと一時ファイルの固定期限を備えたファイルツリー、
+保存すべきでなかったものを本当に破壊する監査付きの purge、そして置き換えた版を退役させる finding。
 
-ここまでの実装: Amplify Gen 2 の backend 定義 — 第一slice のスキーマ全体（主識別子と secondary
-index を含む）と、workspace をブートストラップする sign-up トリガー。
+**動かし方は決まっています**（[#2](https://github.com/heavymoons/alayashiki/issues/2)）。自分のアカウントに
+このリポジトリの写しを置き、Amplify にそれを指させる。**インストーラはありませんし、作る予定もありません**
+——[SETUP.ja.md](SETUP.ja.md) がその全部です。
 
 ## 構成
 
 ```text
 amplify/
   auth/          Cognito と、bootstrap を予約・確定する2つのトリガー
-  data/          第一slice のスキーマ: 11 model とその index。生成operationは持たない
+  data/          スキーマ: 20 model とその index。生成operationは持たない
   shared/        index キーの生成関数とデプロイ定数。全 Lambda が共有する
 src/app/         Web UI（static export）。ブラウザが持つのは Cognito トークンだけで、AWS credentials は持たない
 ```
