@@ -359,7 +359,18 @@ const schema = a
         dueAt: a.string(),
         completedAt: a.string(),
         statusDuePk: a.string(),
-        /** `{dueAt ?? "9999-12-31T00:00:00.000Z"}#{objectId}` — an undated task still belongs in the list. */
+        /**
+         * `{dueAt ?? "9999-12-31"}#{createdAt}#{seq}#{objectId}` — an undated
+         * task still belongs in the list, and one captured in the same
+         * transaction as another still has a place in it.
+         *
+         * **Two shapes are stored.** `b29c06c` (2026-08-30) added the two
+         * elements in the middle and left what was already written alone, so a
+         * row untouched since then still carries the `{dueAt}#{objectId}` this
+         * comment described until that day. Both order by the date in front,
+         * which is the only thing the index is read for, and the migration in
+         * `functions/backfill` reads and rewrites both.
+         */
         statusDueSk: a.string(),
       })
       .identifier(['workspaceId', 'objectId'])
@@ -1490,7 +1501,7 @@ const schema = a
        * means something for the kind.
        */
       status: a.string().required(),
-      /** Tasks only, and only when dated. */
+      /** Tasks only, and only when dated. A calendar day, `YYYY-MM-DD`. */
       dueAt: a.string(),
       /** Tasks only: who the task is addressed to. Empty means nobody holds it. */
       holders: a.string().array(),
@@ -1786,6 +1797,7 @@ const schema = a
         content: a.string(),
         tags: a.string().array(),
         status: a.string(),
+        /** A calendar day, `YYYY-MM-DD`. Tasks only; refused in any other shape. */
         dueAt: a.string(),
         priority: a.integer(),
         // Named by the MCP handler after it verified an API key. A signed-in
@@ -1810,6 +1822,7 @@ const schema = a
         content: a.string(),
         tags: a.string().array(),
         status: a.string(),
+        /** A calendar day, `YYYY-MM-DD`. Tasks only; refused in any other shape. */
         dueAt: a.string(),
         priority: a.integer(),
         actorId: a.string(),
@@ -2476,7 +2489,7 @@ const schema = a
         criteria: a.string().required(),
         /** Whether an agent may take it: sets or clears `context:agent`. Omitted leaves it. */
         forAgent: a.boolean(),
-        /** Required by `scheduled`, which says nothing without it. */
+        /** Required by `scheduled`, which says nothing without it. A calendar day, `YYYY-MM-DD`. */
         dueAt: a.string(),
         actorId: a.string(),
         agent: a.string(),

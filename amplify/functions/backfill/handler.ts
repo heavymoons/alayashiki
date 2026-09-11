@@ -12,6 +12,8 @@ import {
 
 import {
   BACKFILL_COMPLETE_PHASE,
+  DUE_AT_SENTINEL,
+  DUE_DATE_COMPLETE_PHASE,
   FINDING_INDEX_COMPLETE_PHASE,
   MAX_FINDING_INDEX_ROWS,
   WORKSPACE_ID,
@@ -21,6 +23,8 @@ import {
   findingIndexFits,
   findingKeyId,
   findingKeysOf,
+  isCalendarDay,
+  readLegacyDueAt,
 } from '../../shared/decisions'
 import type { FindingKey } from '../../shared/decisions'
 import { cancelledGuard, isConflict } from '../shared/conflict'
@@ -95,7 +99,24 @@ const PHASES = [
  */
 const FINDING_PHASES = ['findings', 'verify-findings', 'verify-finding-rows'] as const
 
-type Phase = (typeof PHASES)[number] | (typeof FINDING_PHASES)[number]
+/**
+ * The third repair, and a third flag for the same reason the second one has.
+ *
+ * A due date used to be an instant and is now a calendar day. What is stored
+ * has to catch up, and the sort key with it — `statusDueSk` carries the date
+ * itself in front of everything else, so a row left in the old form is a row
+ * ordered by a longer string than its neighbours.
+ *
+ * Its own completion row because both of the flags above are already up on
+ * deployments that never had a task in them, and a run that finds a flag up
+ * does nothing at all.
+ */
+const DUE_DATE_PHASES = ['due-dates', 'verify-due-dates'] as const
+
+type Phase =
+  | (typeof PHASES)[number]
+  | (typeof FINDING_PHASES)[number]
+  | (typeof DUE_DATE_PHASES)[number]
 
 /** The marking pass each recounting pass reads the generation of. */
 const MARKED_BY: Partial<Record<Phase, Phase>> = { tags: 'tags-seen', pairs: 'pairs-seen' }
@@ -823,6 +844,166 @@ const hasFindingRow = async (objectId: string, key: FindingKey): Promise<boolean
   return Boolean(Item)
 }
 
+/**
+ * The date at the front of a `statusDueSk`, and whatever followed it.
+ *
+ * **Not a split on `#`.** `dueAt` was never validated, so the value in front of
+ * everything else may contain one — and a value containing a `#` is exactly the
+ * kind of row this migration exists for. What can be recognised instead is the
+ * end.
+ *
+ * **The end has had two shapes, and both are still in the table.** From the
+ * first commit until `b29c06c` (2026-08-30) the key was `{dueAt}#{objectId}`,
+ * two elements. That commit put `{createdAt}` and the capture position in the
+ * middle so an inbox could be ordered at all, and its own message settles what
+ * happened to what was already there: *"Existing rows keep the old key until
+ * next written."* So a facet written before that day and not rewritten since
+ * still carries two elements, and reading only the four would answer `undefined`
+ * for it — which is what the `unreadable-key` branch is, and it returns before
+ * the date is looked at. A two-element key is not an ambiguity a person has to
+ * settle; it is an older shape, and the date in front of it can be perfectly
+ * unambiguous. No comment written from the code as it stands today can know
+ * that. Only the history says it, and this is the second claim in this change
+ * about this key's shape that the history contradicted.
+ *
+ * Four is tried first, and the shorter shape cannot swallow the longer one:
+ * what remains of a four-element key once `#{objectId}` comes off ends in
+ * `#{createdAt}#{seq}`, so it matches before the fallback is reached.
+ *
+ * The suffix is whatever followed the date, so the caller rebuilds the key it
+ * found rather than the key today's writer would produce. `b29c06c` already
+ * decided a two-element key may stay two; only the date in front of it needs
+ * replacing, and the ordering the index gives is decided by that date alone.
+ *
+ * Nothing is returned when the key does not even end in the object's own id. A
+ * key nobody can take apart is not one to rewrite from a guess; it is counted,
+ * and the flag stays down until a person has looked at it.
+ */
+const SEQ_TAIL = /#\d{2,}$/
+const CREATED_AT_TAIL = /#\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
+
+export const splitStatusDueSk = (
+  sk: string,
+  objectId: string,
+): { dueAt: string; suffix: string } | undefined => {
+  const tail = `#${objectId}`
+  if (!sk.endsWith(tail)) return undefined
+  const withoutId = sk.slice(0, -tail.length)
+
+  const seq = SEQ_TAIL.exec(withoutId)
+  if (seq) {
+    const withoutSeq = withoutId.slice(0, seq.index)
+    const created = CREATED_AT_TAIL.exec(withoutSeq)
+    // `withoutSeq` is a prefix of `sk`, so an index into one is an index into
+    // the other: the suffix is everything from where the instant begins.
+    if (created) {
+      return { dueAt: withoutSeq.slice(0, created.index), suffix: sk.slice(created.index) }
+    }
+  }
+
+  return { dueAt: withoutId, suffix: tail }
+}
+
+/** What the row should say, given a due date that is now a day or absent. */
+const dueKeyPrefix = (day: string | undefined): string => day ?? DUE_AT_SENTINEL
+
+/**
+ * Rewrites one facet's date and its place in the index, bound to what was read.
+ *
+ * Conditioned on both attributes still being what the scan saw. A live writer
+ * puts the whole facet in one transaction, so a row that moved under the walk
+ * is a row already written in the new form — or one about to be — and either
+ * way this must not put the old values back. A refused write is left to the
+ * verifying pass rather than retried here.
+ */
+const rewriteDueAt = async (
+  objectId: string,
+  was: { dueAt?: string; statusDueSk?: string },
+  next: { dueAt?: string; statusDueSk?: string },
+): Promise<boolean> => {
+  const sets: string[] = []
+  const removes: string[] = []
+  const names: Record<string, string> = {}
+  const values: Record<string, unknown> = {}
+  const conditions: string[] = []
+
+  for (const field of ['dueAt', 'statusDueSk'] as const) {
+    const before = was[field]
+    const after = next[field]
+    names[`#${field}`] = field
+    if (before === undefined) conditions.push(`attribute_not_exists(#${field})`)
+    else {
+      conditions.push(`#${field} = :was_${field}`)
+      values[`:was_${field}`] = before
+    }
+    if (after === before) continue
+    if (after === undefined) removes.push(`#${field}`)
+    else {
+      sets.push(`#${field} = :new_${field}`)
+      values[`:new_${field}`] = after
+    }
+  }
+
+  if (sets.length === 0 && removes.length === 0) return false
+
+  try {
+    await db.send(
+      new UpdateCommand({
+        TableName: table('TASK_FACET_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+        UpdateExpression: [
+          sets.length ? `SET ${sets.join(', ')}` : '',
+          removes.length ? `REMOVE ${removes.join(', ')}` : '',
+        ]
+          .filter(Boolean)
+          .join(' '),
+        ExpressionAttributeNames: names,
+        ...(Object.keys(values).length ? { ExpressionAttributeValues: values } : {}),
+        ConditionExpression: conditions.join(' AND '),
+      }),
+    )
+    return true
+  } catch (error) {
+    if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
+      console.log(JSON.stringify({ event: 'backfill.due_date_moved', objectId }))
+      return false
+    }
+    throw error
+  }
+}
+
+/**
+ * Everything still wrong with one facet's due date, in the verifier's terms.
+ *
+ * The claim the flag stands on, asked of one row: the stored date is a day, and
+ * the sort key says the same day. Both halves matter and the second is the one
+ * that would go unnoticed — a converted `dueAt` beside a key still ordered by
+ * the instant it used to be sorts correctly against nothing.
+ */
+type DueFault = { fault: string; detail?: string }
+
+const faultsOfFacet = (item: Record<string, unknown>): DueFault[] => {
+  const faults: DueFault[] = []
+  const objectId = String(item.objectId)
+  const stored =
+    item.dueAt === undefined || item.dueAt === null ? undefined : String(item.dueAt)
+  const sk = item.statusDueSk === undefined ? undefined : String(item.statusDueSk)
+
+  if (stored !== undefined && !isCalendarDay(stored)) {
+    faults.push({ fault: readLegacyDueAt(stored).form, detail: stored })
+  }
+
+  if (sk !== undefined) {
+    const parts = splitStatusDueSk(sk, objectId)
+    if (!parts) faults.push({ fault: 'unreadable-key', detail: sk })
+    else if (parts.dueAt !== dueKeyPrefix(stored)) {
+      faults.push({ fault: 'key-disagrees', detail: parts.dueAt })
+    }
+  }
+
+  return faults
+}
+
 /** What a pass does with one row, and how to say where that row was. */
 const visitors: Record<Phase, { table: string; visit: Visit; keyOf: KeyOf }> = {
   revisions: {
@@ -1165,6 +1346,99 @@ const visitors: Record<Phase, { table: string; visit: Visit; keyOf: KeyOf }> = {
     },
   },
 
+  /**
+   * Every due date becomes the day it means, or is counted and left alone.
+   *
+   * Only exact midnight UTC is converted, which is the form the web UI wrote —
+   * `new Date("2026-09-02")`. The description said "ISO 8601", so
+   * `2026-09-02T23:00:00-08:00` could be stored too: normalised that is the
+   * 3rd, read as a wall-clock day it is the 2nd, and nothing recorded which was
+   * meant. Guessing would move somebody's deadline by a day without saying so,
+   * so those are named in the log and left exactly as they are — including
+   * their sort key, because rewriting the key of a value this refuses to read
+   * is reading it.
+   */
+  'due-dates': {
+    table: 'TASK_FACET_TABLE',
+    keyOf: (item) => ({ workspaceId: String(item.workspaceId), objectId: String(item.objectId) }),
+    visit: async (item) => {
+      const objectId = String(item.objectId)
+      const stored =
+        item.dueAt === undefined || item.dueAt === null ? undefined : String(item.dueAt)
+      const sk = item.statusDueSk === undefined ? undefined : String(item.statusDueSk)
+
+      let day = stored
+      if (stored !== undefined) {
+        const reading = readLegacyDueAt(stored)
+        if (reading.form === 'midnight') day = reading.day
+        else if (reading.form !== 'day') {
+          console.log(
+            JSON.stringify({
+              event: 'backfill.due_date_unconvertible',
+              objectId,
+              form: reading.form,
+              dueAt: stored,
+            }),
+          )
+          return { done: true, written: 0 }
+        }
+      }
+
+      // A facet whose task was deleted has no key at all — `deleteObject`
+      // removes both index attributes — and there is then nothing to rewrite
+      // beside the date itself.
+      let nextSk = sk
+      if (sk !== undefined) {
+        const parts = splitStatusDueSk(sk, objectId)
+        if (!parts) {
+          console.log(
+            JSON.stringify({
+              event: 'backfill.due_date_unconvertible',
+              objectId,
+              form: 'unreadable-key',
+              statusDueSk: sk,
+            }),
+          )
+          return { done: true, written: 0 }
+        }
+        nextSk = `${dueKeyPrefix(day)}${parts.suffix}`
+      }
+
+      const changed = await rewriteDueAt(
+        objectId,
+        { dueAt: stored, statusDueSk: sk },
+        { dueAt: day, statusDueSk: nextSk },
+      )
+      return { done: true, written: changed ? 1 : 0 }
+    },
+  },
+
+  /**
+   * The re-scan, and the only thing that raises this flag.
+   *
+   * It counts rather than converts, and what it counts is what a person has to
+   * decide: an instant carrying an offset, an instant that is not midnight, a
+   * day that does not exist, something that was never a date at all. One of
+   * them is enough to hold the flag down for as long as it is there, which is
+   * the whole point — the flag says every due date in this workspace is a day,
+   * and a single row nobody has looked at makes that untrue.
+   */
+  'verify-due-dates': {
+    table: 'TASK_FACET_TABLE',
+    keyOf: (item) => ({ workspaceId: String(item.workspaceId), objectId: String(item.objectId) }),
+    visit: async (item) => {
+      const objectId = String(item.objectId)
+      const faults = faultsOfFacet(item)
+      for (const fault of faults) {
+        console.log(
+          JSON.stringify({ event: 'backfill.due_date_unmigrated', objectId, ...fault }),
+        )
+      }
+      await countMissing('verify-due-dates', faults.length)
+      return { done: true, written: faults.length }
+    },
+  },
+
   'verify-revisions': {
     table: 'REVISION_TABLE',
     keyOf: (item) => ({
@@ -1333,17 +1607,79 @@ export const runFindingIndexBackfill = async (deadline: number) => {
 }
 
 /**
- * Both repairs, under one budget.
+ * The due-date migration, on the same machinery and with its own flag.
+ *
+ * **Run it only once the old writers are gone.** Every door that can write a
+ * `dueAt` now refuses anything but a calendar day, so once this deployment is
+ * live nothing new arrives in the old form — and until it is, a converted row
+ * could be written back as an instant by a Lambda started under the previous
+ * version. Nothing here depends on that having happened, because both forms
+ * read and sort correctly side by side; what depends on it is the flag being
+ * worth anything, which is the same reason the `ObjectBlob` repair has a wait
+ * in front of it.
+ *
+ * The flag stays down while a single value nobody can convert is left. That is
+ * not a failure to be worked around: those are somebody's deadlines, spelled in
+ * a way that does not say which day was meant, and a person decides.
+ */
+export const runDueDateBackfill = async (deadline: number) => {
+  const done = await readPhase(DUE_DATE_COMPLETE_PHASE)
+  if (done.finished) {
+    console.log(JSON.stringify({ event: 'backfill.due_dates_already_complete' }))
+    return { complete: true, phase: null, written: 0, missing: 0, remaining: 0 }
+  }
+
+  const written: Record<string, number> = {}
+  let stoppedAt: Phase | null = null
+
+  for (const phase of DUE_DATE_PHASES) {
+    const result = await scanPhase(
+      phase,
+      visitors[phase].table,
+      visitors[phase].visit,
+      visitors[phase].keyOf,
+      deadline,
+    )
+    written[phase] = result.written
+    if (!result.finished) {
+      stoppedAt = phase
+      break
+    }
+  }
+
+  const missing = (await readPhase('verify-due-dates')).missing
+
+  let remaining = 0
+  for (const phase of DUE_DATE_PHASES) if (!(await readPhase(phase)).finished) remaining += 1
+
+  if (!stoppedAt && missing === 0) {
+    await finishPhase(DUE_DATE_COMPLETE_PHASE, new Date().toISOString())
+    console.log(JSON.stringify({ event: 'backfill.due_dates_complete', written }))
+    return { complete: true, phase: null, written, missing, remaining: 0 }
+  }
+
+  console.log(JSON.stringify({ event: 'backfill.due_dates_suspended', stoppedAt, written, missing }))
+  return { complete: false, phase: stoppedAt, written, missing, remaining }
+}
+
+/**
+ * All three repairs, under one budget.
  *
  * `complete` is the conjunction, because that is what "invoke it again until it
  * says complete" has to mean once there is more than one: an operator who stops
- * at the first `true` would leave the second repair half done and its gate
- * shut. Each repair's own answer is still there beside it, so a run that
- * stalled can be told apart from one that finished.
+ * at the first `true` would leave the others half done and their gates shut.
+ * Each repair's own answer is still there beside it, so a run that stalled can
+ * be told apart from one that finished.
  */
 export const handler = async () => {
   const deadline = Date.now() + BUDGET_MS
   const blobs = await runBackfill(deadline)
   const findings = await runFindingIndexBackfill(deadline)
-  return { complete: blobs.complete && findings.complete, blobs, findings }
+  const dates = await runDueDateBackfill(deadline)
+  return {
+    complete: blobs.complete && findings.complete && dates.complete,
+    blobs,
+    findings,
+    dates,
+  }
 }

@@ -253,8 +253,9 @@ is what makes the next one safe.
    written before this existed have no rows, so a pass walks the objects and writes them. Its flag
    is **`complete-finding-current`**, not `complete`: this deployment may have raised `complete`
    years ago, and a run that finds that flag up does nothing at all. The top-level `complete: true`
-   is the conjunction of the two, so "invoke it until it says complete" is still the whole
-   instruction; `blobs` and `findings` beside it say which repair is still going.
+   is the conjunction of all three — the due-date migration below is the third — so "invoke it
+   until it says complete" is still the whole instruction; `blobs`, `findings` and `dates` beside
+   it say which repair is still going.
 
    **The vocabulary passes are also the repair for the drift that came before them.** Counts were
    maintained best-effort by every write, so they are short wherever one of those failed, and a row
@@ -354,6 +355,68 @@ Steps 3, 4 and 5 are gated on the flag rather than on a deploy, so shipping the 
 the backfill changes nothing until the backfill says so. Step 5 is gated on the flag *and* on the
 constant, and the constant is the only one of the two a person moves. The wait in step 2 is the only
 part that cannot be enforced by code, which is why it is written down here.
+
+## Making every due date a day
+
+A due date used to be an instant. `new Date("2026-09-02")` is midnight UTC, so the task screen stored
+`2026-09-02T00:00:00.000Z` — which in Tokyo never showed and in California read as **September 1st**.
+It is a `YYYY-MM-DD` now, checked for the shape *and* for the day existing, at every door that can
+write one: `createObject`, `updateObject` and `clarifyTask`, which is `create_object` and
+`clarify_task` from MCP and the task screen from the browser.
+
+The order is the same shape as the one above, and shorter, because nothing here acts on an absence.
+
+1. **Deploy first.** From then on the three doors refuse anything that is not a day, so nothing new
+   arrives in the old form. Both forms read and sort correctly while the table holds a mixture:
+   `statusDueSk` puts the date in front and the two spellings differ only after the ten characters
+   that decide which day it is, so a listing read half way through the migration is still in date
+   order. **A save also converts the date it carries through** — most saves are given no date at
+   all and put back whatever they read, so a writer that read a row before the migration and
+   commits after it would otherwise store the instant again, with the flag already up and nothing
+   saying so. `storedDueAt` asks `readLegacyDueAt`, the same question the migration asks, at the
+   one place a facet is built; what it will not decide it writes back untouched, so those rows stay
+   counted.
+2. **Then run the backfill**, which is the same Lambda and the same instruction — invoke it until it
+   answers `complete: true`. Its own answer is `dates` beside `blobs` and `findings`, and its flag is
+   **`complete-due-dates`**. It converts the date and the sort key in one conditional write per row,
+   yields to any row a live writer has moved under it, and writes nothing at all the second time.
+
+**What it will not convert is the point of it.** Only exact midnight UTC becomes a day, because that
+is the form the web UI wrote and its day is not in question. The description said "ISO 8601", so
+`2026-09-02T23:00:00-08:00` could be stored too — normalised that is the 3rd, read as a wall-clock day
+it is the 2nd, and nothing recorded which was meant. Guessing would move somebody's deadline by a day
+without saying so. So every other value is **counted, not dropped and not rewritten**, and each is
+named in the log with what is wrong with it:
+
+- `backfill.due_date_unconvertible` with `form: offset` — an instant carrying an offset.
+- `form: non-midnight` — an instant at some other time of day.
+- `form: impossible` — the right shape and not a day, such as `2026-02-30`.
+- `form: unreadable` — never a date at all.
+- `form: unreadable-key` — a `statusDueSk` that does not even end in the object's own id, so there is
+  no date in it to replace. **The key is never split on `#`**: `dueAt` was unvalidated, so the value
+  in front may contain one, and what follows it is recognised from the right instead.
+
+**`statusDueSk` has had two shapes, and the migration reads both.** From the first commit until
+`b29c06c` (2026-08-30) it was `{dueAt}#{objectId}`; that commit added `{createdAt}` and the capture
+position in the middle and left the rows already written alone — *"Existing rows keep the old key
+until next written."* A row untouched since then still carries two elements. The longer shape is
+tried first, and a converted row keeps the number of elements it had: both order by the date in
+front, which is the only thing the index is read for.
+
+The re-scan that decides the flag logs its own event, `backfill.due_date_unmigrated`, with a `fault`
+rather than a `form`. Four of those faults are the `form:` values above, still there after a pass;
+two are only ever its own:
+
+- `fault: key-disagrees` — the date in the key is not the date in `dueAt`. Nothing writes that today;
+  a row this refuses to convert and refuses to re-key keeps it.
+- `fault: midnight` — a value that *could* have been converted and was not, which means the pass
+  stopped before it on the key. Unlike the others it does not name something undecidable, so it is
+  the one to look at first: a row counted for it is a bug or a key nobody could read, not somebody's
+  ambiguous deadline.
+
+**One of those left is enough to keep the flag down**, and that is deliberate: the flag says every due
+date in this workspace is a day. Read the log, decide what each one meant, edit those tasks, then
+delete the `BackfillState` rows and run it again.
 
 ## Where the design lives
 

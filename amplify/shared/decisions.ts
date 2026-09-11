@@ -72,6 +72,134 @@ export const attributedActor = (
 export const isTaskStatus = (value: string): boolean =>
   (TASK_STATUSES as readonly string[]).includes(value)
 
+/**
+ * A due date is a day, and this is what makes that true rather than intended.
+ *
+ * Nothing checked it before, so any string at all was stored and concatenated
+ * into `statusDueSk`. That is not a cosmetic problem: the sort key is compared
+ * as bytes, and it only orders by date because every value in front of the
+ * first `#` is the same length. One value a character longer or shorter puts
+ * the whole partition in an order nobody chose.
+ *
+ * The calendar is checked as well as the shape, because a regular expression
+ * has no opinion about February. `2026-02-30` is the right shape and is not a
+ * day, and a task due on it is a task due never.
+ */
+const DAY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/
+
+/** The Gregorian rule, spelled out rather than inferred from `Date`. */
+const daysInMonth = (year: number, month: number): number => {
+  if (month === 2) {
+    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0
+    return leap ? 29 : 28
+  }
+  return [4, 6, 9, 11].includes(month) ? 30 : 31
+}
+
+export const isCalendarDay = (value: string): boolean => {
+  const match = DAY_PATTERN.exec(value)
+  if (!match) return false
+  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])]
+  if (month < 1 || month > 12) return false
+  return day >= 1 && day <= daysInMonth(year, month)
+}
+
+/**
+ * What a caller may store as a due date.
+ *
+ * Absent means "no date" on the way in and "unchanged" on an edit, and neither
+ * is this function's business — only a value that is actually there is judged.
+ * Two refusals rather than one, because a caller sending an instant and a
+ * caller sending the thirtieth of February have made different mistakes and
+ * only one of them is about the format.
+ */
+export const validateDueAt = (
+  value: string | null | undefined,
+): { ok: true } | { ok: false; reason: string } => {
+  if (value === null || value === undefined) return { ok: true }
+  if (!DAY_PATTERN.test(value)) {
+    return {
+      ok: false,
+      reason:
+        `dueAt is a calendar day, YYYY-MM-DD, not an instant: ${JSON.stringify(value)} is not ` +
+        'that shape. A day is what a due date means, and an instant read in another zone is ' +
+        'the day before.',
+    }
+  }
+  if (!isCalendarDay(value)) {
+    return { ok: false, reason: `there is no such day as ${value}` }
+  }
+  return { ok: true }
+}
+
+/**
+ * What a `dueAt` written before the rule above can be read as.
+ *
+ * Only the migration asks this, and the answer it needs is not "what day is
+ * this" but "is there a day this can only mean". Exact midnight UTC is the
+ * form the web UI wrote — `new Date("2026-09-02")` — and its day is not in
+ * question. Everything else is: the description said "ISO 8601", so
+ * `2026-09-02T23:00:00-08:00` could be stored, and normalised it is the 3rd
+ * while read as a wall-clock day it is the 2nd. Nothing recorded which was
+ * meant, so nothing here guesses; each such value is named by what is wrong
+ * with it and counted, and a person decides.
+ */
+export type DueAtReading =
+  | { form: 'day'; day: string }
+  | { form: 'midnight'; day: string }
+  | { form: 'offset' | 'non-midnight' | 'impossible' | 'unreadable' }
+
+/** Exactly midnight, exactly UTC. A trailing `+00:00` is an offset and is not this. */
+const MIDNIGHT_UTC = /^(\d{4}-\d{2}-\d{2})T00:00:00(\.0+)?Z$/
+const INSTANT = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})$/
+
+export const readLegacyDueAt = (value: string): DueAtReading => {
+  if (DAY_PATTERN.test(value)) {
+    return isCalendarDay(value) ? { form: 'day', day: value } : { form: 'impossible' }
+  }
+
+  const instant = INSTANT.exec(value)
+  if (!instant) return { form: 'unreadable' }
+  // Asked before the clock, so a value that names no day is reported as that
+  // rather than as whatever else is also wrong with it.
+  if (!isCalendarDay(instant[1] ?? '')) return { form: 'impossible' }
+
+  const midnight = MIDNIGHT_UTC.exec(value)
+  if (midnight) return { form: 'midnight', day: String(midnight[1]) }
+  return { form: instant[3] === 'Z' ? 'non-midnight' : 'offset' }
+}
+
+/**
+ * A due date on its way into a facet, asked the migration's own question.
+ *
+ * Every write of a task facet rewrites the whole of it, and three of the four
+ * doors carry a date through that they read rather than one a caller gave —
+ * `updateObject` when the argument is omitted, and `transitionTask` for a
+ * `clarify_task` that names no date, a `claim_task`, a `complete_task` or a
+ * `block_task`. `validateDueAt` never sees those, because they were not given.
+ *
+ * Which is how a converted row goes back. A writer reads the facet, the
+ * migration converts it and raises its flag, the writer's transaction commits —
+ * and the instant is stored again. The revision compare-and-swap does not catch
+ * it: the migration writes `TaskFacet` and moves no revision, so there is
+ * nothing for the writer's condition to disagree with. Nor does retiring the old
+ * writers help, because this is a current one racing the migration. The
+ * campaign's whole claim — the flag is up, therefore every due date is a day —
+ * would be false with nothing saying so.
+ *
+ * So the writer converts what the migration would have converted, at the one
+ * place every facet is built. Exact midnight UTC becomes its day; a day stays
+ * as it is; and everything else is written back **untouched**, because those are
+ * exactly the values nobody has decided the meaning of. Left alone they stay
+ * counted, and the flag stays down until a person settles them. One rule, one
+ * implementation, asked on both sides.
+ */
+export const storedDueAt = (value: string | null | undefined): string | undefined => {
+  if (value === null || value === undefined) return undefined
+  const reading = readLegacyDueAt(value)
+  return reading.form === 'midnight' ? reading.day : value
+}
+
 export const mergedTaskFacet = (
   existing: { status?: unknown; dueAt?: unknown; priority?: unknown } | undefined,
   update: { status?: string | null; dueAt?: string | null; priority?: number | null },
@@ -487,6 +615,10 @@ export const validateClarification = (args: {
   if (args.status === 'scheduled' && !args.dueAt?.trim()) {
     return { ok: false, reason: 'scheduled needs dueAt: the date is the whole of what it says' }
   }
+  // An omitted date leaves the one that is there, which is why the emptiness is
+  // asked about first and only a value somebody actually sent is judged.
+  const day = args.dueAt?.trim()
+  if (day) return validateDueAt(day)
   return { ok: true }
 }
 

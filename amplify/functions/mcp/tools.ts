@@ -689,7 +689,9 @@ export const tools: Tool[] = [
         },
         dueAt: {
           type: 'string',
-          description: 'Required by scheduled, which says nothing without it. ISO 8601.',
+          description:
+            'Required by scheduled, which says nothing without it. A calendar day, YYYY-MM-DD ' +
+            '— a due date is a day, and an instant read in another zone is the day before.',
         },
       },
       required: ['objectId', 'status', 'criteria'],
@@ -1393,7 +1395,12 @@ export const tools: Tool[] = [
             'Tasks only. Defaults to inbox — captured, not yet decided on. Use next only for what ' +
             'is actionable now.',
         },
-        dueAt: { type: 'string', description: 'Tasks only. ISO 8601.' },
+        dueAt: {
+          type: 'string',
+          description:
+            'Tasks only. A calendar day, YYYY-MM-DD — a due date is a day, and an instant read ' +
+            'in another zone is the day before.',
+        },
       },
       required: ['kind', 'title'],
     },

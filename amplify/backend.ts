@@ -542,6 +542,9 @@ const backfillTables = {
   // The second relation it repairs: a row for every finding that is current
   // now, so that retirement may stop asking an index that lags.
   FINDING_CURRENT_TABLE: 'FindingCurrent',
+  // The third: every due date written while one was an instant, and the sort
+  // key that carries it.
+  TASK_FACET_TABLE: 'TaskFacet',
   TAG_STAT_TABLE: 'TagStat',
   TAG_PAIR_TABLE: 'TagPair',
   BACKFILL_STATE_TABLE: 'BackfillState',
