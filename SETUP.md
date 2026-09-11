@@ -17,10 +17,12 @@ AWS CloudShell has both and already holds the credentials you signed in with.
 
 ## Deploy
 
-There is no deploy script yet — the one described in
-[Distribution](https://github.com/heavymoons/alayashiki/wiki/Distribution) and tracked in
-[#1](https://github.com/heavymoons/alayashiki/issues/1) section 5 will automate exactly what follows.
-Until then, this is the whole of it, done by hand. It works; it is just not one command.
+**This is the method, not a placeholder.** A copy of this repository in your own account, and
+Amplify pointed at it — that is the whole distribution, decided in
+[#2](https://github.com/heavymoons/alayashiki/issues/2). There is no installer and none is planned:
+every step below is either something the Amplify console already does better than a script could
+(the IAM role, the CDK bootstrap) or a `git` command you can read. What a script would add is one
+more thing to trust, and one more thing to break when AWS changes a console flow.
 
 **If you are going to serve this from your own domain, decide the domain now**, before you start.
 It has to be set inside the wizard in step 3, and it cannot be changed afterwards — the one step
