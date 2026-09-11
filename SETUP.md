@@ -96,13 +96,17 @@ here that is not reversible. "Serving from your own domain" below is the whole o
 7. **Say what the workspace is for** at `/admin/settings`, and check what it reports about passkeys
    before adding one.
 
-8. **Issue an API key** at `/account/keys` and point an MCP client at the Function URL shown there.
+8. **Issue an API key** at `/account/keys`, point an MCP client at the Function URL shown there,
+   **and call `orient`.** Connecting is not the test — `initialize` and `tools/list` answer without
+   reading a single table, so a client that connects tells you the key was accepted and nothing
+   more. `orient` comes back with the workspace's own name and what is owed in it, and that answer
+   can only have come through the resolvers and the tables.
 
 **Steps 5 and 8 are how you know it worked**, and there is nothing else to check. Registering
-exercises Cognito, the sign-up triggers and the first write to DynamoDB; an agent that connects and
-answers has gone through the Function URL, the resolvers and the tables behind them. If both
-happened, the deployment is good. If the site does not come up at all, the Amplify console's build
-log says why, and it is almost always the build spec — see step 3a.
+exercises Cognito, the sign-up triggers and the first write to DynamoDB; `orient` answering
+exercises the Function URL, the resolvers and the tables behind them. If both happened, the
+deployment is good. If the site does not come up at all, the Amplify console's build log says why,
+and it is almost always the build spec — see step 3a.
 
 ## Claiming the workspace
 
