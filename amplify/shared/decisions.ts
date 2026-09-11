@@ -169,6 +169,37 @@ export const readLegacyDueAt = (value: string): DueAtReading => {
   return { form: instant[3] === 'Z' ? 'non-midnight' : 'offset' }
 }
 
+/**
+ * A due date on its way into a facet, asked the migration's own question.
+ *
+ * Every write of a task facet rewrites the whole of it, and three of the four
+ * doors carry a date through that they read rather than one a caller gave —
+ * `updateObject` when the argument is omitted, and `transitionTask` for a
+ * `clarify_task` that names no date, a `claim_task`, a `complete_task` or a
+ * `block_task`. `validateDueAt` never sees those, because they were not given.
+ *
+ * Which is how a converted row goes back. A writer reads the facet, the
+ * migration converts it and raises its flag, the writer's transaction commits —
+ * and the instant is stored again. The revision compare-and-swap does not catch
+ * it: the migration writes `TaskFacet` and moves no revision, so there is
+ * nothing for the writer's condition to disagree with. Nor does retiring the old
+ * writers help, because this is a current one racing the migration. The
+ * campaign's whole claim — the flag is up, therefore every due date is a day —
+ * would be false with nothing saying so.
+ *
+ * So the writer converts what the migration would have converted, at the one
+ * place every facet is built. Exact midnight UTC becomes its day; a day stays
+ * as it is; and everything else is written back **untouched**, because those are
+ * exactly the values nobody has decided the meaning of. Left alone they stay
+ * counted, and the flag stays down until a person settles them. One rule, one
+ * implementation, asked on both sides.
+ */
+export const storedDueAt = (value: string | null | undefined): string | undefined => {
+  if (value === null || value === undefined) return undefined
+  const reading = readLegacyDueAt(value)
+  return reading.form === 'midnight' ? reading.day : value
+}
+
 export const mergedTaskFacet = (
   existing: { status?: unknown; dueAt?: unknown; priority?: unknown } | undefined,
   update: { status?: string | null; dueAt?: string | null; priority?: number | null },

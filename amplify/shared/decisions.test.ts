@@ -30,6 +30,7 @@ import {
   findingIndexCost,
   isCalendarDay,
   readLegacyDueAt,
+  storedDueAt,
   validateDueAt,
   findingIndexFits,
   findingKeysOf,
@@ -1394,6 +1395,47 @@ describe('what a due date written before that rule can be read as', () => {
     for (const value of ['', 'next tuesday', '2026/09/02', '1757030400', '2026-09-02#00']) {
       expect(readLegacyDueAt(value)).toEqual({ form: 'unreadable' })
     }
+  })
+})
+
+/**
+ * The same question, asked on the way in rather than during the migration.
+ *
+ * A facet is rewritten whole on every save, and most saves carry through a date
+ * they read rather than one a caller gave — so without this, a save that lands
+ * after the migration puts the old spelling back, and the flag saying every due
+ * date is a day is already false when it goes up.
+ */
+describe('a due date on its way into a facet', () => {
+  it('converts the one instant whose day is not in question', () => {
+    expect(storedDueAt('2026-09-02T00:00:00.000Z')).toBe('2026-09-02')
+    expect(storedDueAt('2026-09-02T00:00:00Z')).toBe('2026-09-02')
+  })
+
+  it('leaves a day exactly as it is', () => {
+    expect(storedDueAt('2026-09-02')).toBe('2026-09-02')
+  })
+
+  it('writes back untouched every value a person has to decide', () => {
+    // Converting any of these would be the guess the migration refuses to make,
+    // and it would also take the row out of the count holding the flag down —
+    // silently, since nothing would then be left to count.
+    for (const value of [
+      '2026-09-02T23:00:00-08:00',
+      '2026-09-02T00:00:00+00:00',
+      '2026-09-02T09:00:00.000Z',
+      '2026-02-30',
+      'next tuesday',
+      '2026-09-02#maybe',
+      '',
+    ]) {
+      expect(storedDueAt(value)).toBe(value)
+    }
+  })
+
+  it('is nothing at all for a task with no date', () => {
+    expect(storedDueAt(undefined)).toBeUndefined()
+    expect(storedDueAt(null)).toBeUndefined()
   })
 })
 

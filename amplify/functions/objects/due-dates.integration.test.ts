@@ -1,5 +1,11 @@
-import { DynamoDBDocumentClient, GetCommand, PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import {
+  DeleteCommand,
+  DynamoDBDocumentClient,
+  GetCommand,
+  PutCommand,
+  UpdateCommand,
+} from '@aws-sdk/lib-dynamodb'
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 
 import { WORKSPACE_ID } from '../../shared/constants'
 import { statusDueSk } from '../../shared/keys'
@@ -204,6 +210,139 @@ describe.skipIf(!available)('a due date is a day, wherever one is written', () =
     await expect(
       call('createObject', { kind: 'task', title: 'empty', status: 'inbox', dueAt: '' }),
     ).rejects.toThrow(/YYYY-MM-DD/)
+  })
+})
+
+/**
+ * The writers that carry a date through rather than being given one.
+ *
+ * `validateDueAt` guards what a caller *sends*, and most saves send nothing:
+ * a facet is rewritten whole every time, so `updateObject` with only a title
+ * and every task transition put back whatever they read. While the old form is
+ * still in the table that is how a converted row goes back — a writer reads the
+ * facet, the migration converts it and raises its flag, the writer commits, and
+ * the instant is stored again with nothing to say so. The revision
+ * compare-and-swap cannot catch it: the migration writes `TaskFacet` and moves
+ * no revision.
+ *
+ * So the writer asks the migration's own question at the one place a facet is
+ * built. Here that is asked of each door in turn, because "every door" is the
+ * claim and a fixture cannot make it.
+ */
+describe.skipIf(!available)('a save that carries a date through', () => {
+  /*
+   * These tasks move between states — `blockTask` leaves one waiting,
+   * `completeTask` leaves one done — so their facets are taken out again
+   * afterwards. The listing tests below read whole status partitions, and a
+   * task parked in one of them by a test about something else would be read as
+   * part of the ordering under test.
+   */
+  const made: string[] = []
+
+  afterEach(async () => {
+    for (const objectId of made.splice(0)) {
+      await db.send(
+        new DeleteCommand({
+          TableName: tableName('TaskFacet', suffix),
+          Key: { workspaceId: WORKSPACE_ID, objectId },
+        }),
+      )
+    }
+  })
+
+  /** A task as the old writer left it: the instant, and a key ordered by it. */
+  const asTheOldWriterLeftIt = async (objectId: string, dueAt: string) => {
+    const facet = await facetOf(objectId)
+    const parts = String(facet?.statusDueSk).split('#')
+    await db.send(
+      new UpdateCommand({
+        TableName: tableName('TaskFacet', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+        UpdateExpression: 'SET dueAt = :due, statusDueSk = :sk',
+        ExpressionAttributeValues: {
+          ':due': dueAt,
+          ':sk': statusDueSk(
+            dueAt,
+            String(parts[parts.length - 3]),
+            Number(parts[parts.length - 2]),
+            objectId,
+          ),
+        },
+      }),
+    )
+  }
+
+  const aTask = async (title: string, status = 'inbox', dueAt = '2026-12-01') => {
+    const written = await call('createObject', { kind: 'task', title, content: '', status, dueAt })
+    made.push(written.objectId)
+    await asTheOldWriterLeftIt(written.objectId, '2026-09-02T00:00:00.000Z')
+    return written
+  }
+
+  it('converts it on updateObject, which sends no date when only the title changed', async () => {
+    const task = await aTask('renamed, not re-dated')
+    expect((await facetOf(task.objectId))?.dueAt).toBe('2026-09-02T00:00:00.000Z')
+
+    await call('updateObject', {
+      objectId: task.objectId,
+      expectedRevisionId: task.revisionId,
+      title: 'renamed',
+      content: '',
+    })
+
+    const facet = await facetOf(task.objectId)
+    expect(facet?.dueAt).toBe('2026-09-02')
+    expect(String(facet?.statusDueSk).startsWith('2026-09-02#')).toBe(true)
+  })
+
+  it('converts it on clarifyTask, which re-saves a date it was not given', async () => {
+    const task = await aTask('clarified, not re-dated')
+
+    await call('clarifyTask', { objectId: task.objectId, status: 'next', criteria: 'a' })
+
+    const facet = await facetOf(task.objectId)
+    expect(facet?.dueAt).toBe('2026-09-02')
+    expect(String(facet?.statusDueSk).startsWith('2026-09-02#')).toBe(true)
+  })
+
+  it('converts it on completeTask, which is a transition and re-saves it too', async () => {
+    const task = await aTask('finished, not re-dated')
+    await call('clarifyTask', { objectId: task.objectId, status: 'next', criteria: 'a' })
+    await asTheOldWriterLeftIt(task.objectId, '2026-09-02T00:00:00.000Z')
+
+    await call('completeTask', { objectId: task.objectId, note: 'done' })
+
+    const facet = await facetOf(task.objectId)
+    expect(facet?.dueAt).toBe('2026-09-02')
+  })
+
+  it('converts it on blockTask', async () => {
+    const task = await aTask('blocked, not re-dated')
+    await call('clarifyTask', { objectId: task.objectId, status: 'next', criteria: 'a' })
+    await asTheOldWriterLeftIt(task.objectId, '2026-09-02T00:00:00.000Z')
+
+    await call('blockTask', { objectId: task.objectId, note: 'waiting on somebody' })
+
+    expect((await facetOf(task.objectId))?.dueAt).toBe('2026-09-02')
+  })
+
+  it('writes a value nobody can decide back exactly as it was', async () => {
+    // The other half of the same rule. Converting this would be the guess the
+    // migration refuses to make, and it would take the row out of the count
+    // that holds the flag down — so the save leaves it, and it stays counted.
+    const task = await aTask('ambiguous, and still ambiguous')
+    await asTheOldWriterLeftIt(task.objectId, '2026-09-02T23:00:00-08:00')
+
+    await call('updateObject', {
+      objectId: task.objectId,
+      expectedRevisionId: task.revisionId,
+      title: 'renamed',
+      content: '',
+    })
+
+    const facet = await facetOf(task.objectId)
+    expect(facet?.dueAt).toBe('2026-09-02T23:00:00-08:00')
+    expect(String(facet?.statusDueSk).startsWith('2026-09-02T23:00:00-08:00#')).toBe(true)
   })
 })
 

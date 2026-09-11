@@ -370,7 +370,12 @@ The order is the same shape as the one above, and shorter, because nothing here 
    arrives in the old form. Both forms read and sort correctly while the table holds a mixture:
    `statusDueSk` puts the date in front and the two spellings differ only after the ten characters
    that decide which day it is, so a listing read half way through the migration is still in date
-   order.
+   order. **A save also converts the date it carries through** — most saves are given no date at
+   all and put back whatever they read, so a writer that read a row before the migration and
+   commits after it would otherwise store the instant again, with the flag already up and nothing
+   saying so. `storedDueAt` asks `readLegacyDueAt`, the same question the migration asks, at the
+   one place a facet is built; what it will not decide it writes back untouched, so those rows stay
+   counted.
 2. **Then run the backfill**, which is the same Lambda and the same instruction — invoke it until it
    answers `complete: true`. Its own answer is `dates` beside `blobs` and `findings`, and its flag is
    **`complete-due-dates`**. It converts the date and the sort key in one conditional write per row,

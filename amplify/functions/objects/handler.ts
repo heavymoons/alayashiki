@@ -118,6 +118,7 @@ import {
   findingKeysOf,
   findingsToSupersede,
   mergedTaskFacet,
+  storedDueAt,
   transactionBudgetRefusal,
   validateFinding,
 } from '../../shared/decisions'
@@ -650,22 +651,28 @@ const taskFacetItem = (
    * several at once; everything else is the first and only item.
    */
   seq = 0,
-) => ({
-  Put: {
-    TableName: table('TASK_FACET_TABLE'),
-    Item: {
-      workspaceId: WORKSPACE_ID,
-      objectId,
-      status,
-      dueAt: dueAt ?? undefined,
-      priority: priority ?? undefined,
-      completedAt: status === 'done' ? new Date().toISOString() : undefined,
-      statusDuePk: statusDuePk(WORKSPACE_ID, status),
-      statusDueSk: statusDueSk(dueAt, createdAt, seq, objectId),
-      __typename: 'TaskFacet',
+) => {
+  // The one place a facet is built, which is why the conversion is here. Three
+  // of the four callers carry a date through that they read rather than one a
+  // caller gave, and `validateDueAt` never sees those — see `storedDueAt`.
+  const day = storedDueAt(dueAt)
+  return {
+    Put: {
+      TableName: table('TASK_FACET_TABLE'),
+      Item: {
+        workspaceId: WORKSPACE_ID,
+        objectId,
+        status,
+        dueAt: day,
+        priority: priority ?? undefined,
+        completedAt: status === 'done' ? new Date().toISOString() : undefined,
+        statusDuePk: statusDuePk(WORKSPACE_ID, status),
+        statusDueSk: statusDueSk(day, createdAt, seq, objectId),
+        __typename: 'TaskFacet',
+      },
     },
-  },
-})
+  }
+}
 
 type WritableKind = 'note' | 'task'
 
