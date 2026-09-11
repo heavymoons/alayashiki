@@ -35,7 +35,7 @@ alayashiki は、owner が自分の AWS アカウントへデプロイして使�
 ```text
 amplify/
   auth/          Cognito と、bootstrap を予約・確定する2つのトリガー
-  data/          第一slice のスキーマ: 11 model とその index。生成operationは持たない
+  data/          スキーマ: 20 model とその index。生成operationは持たない
   shared/        index キーの生成関数とデプロイ定数。全 Lambda が共有する
 src/app/         Web UI（static export）。ブラウザが持つのは Cognito トークンだけで、AWS credentials は持たない
 ```

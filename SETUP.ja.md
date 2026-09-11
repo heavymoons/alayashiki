@@ -304,5 +304,6 @@ Amplify コンソールでアプリを削除します。バックエンドのス
 
 S3 バケットは設定によっては残ります。ストレージ料金を止めたいなら、残っていないか確認して空にしてください。
 
-1コマンドの teardown は [#1](https://github.com/heavymoons/alayashiki/issues/1) のセクション5に含まれます。
+teardown のコマンドはありませんし、作る予定もありません。deploy スクリプトを作らないのと同じ理由です——
+アプリの削除はコンソールの1操作で、それがバックエンドごと持っていきます。
 sandbox の削除は `pnpm sandbox:delete` です（[DEVELOPMENT.ja.md](DEVELOPMENT.ja.md)）。

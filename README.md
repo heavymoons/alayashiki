@@ -35,7 +35,7 @@ none is planned — [SETUP.md](SETUP.md) is the whole of it.
 ```text
 amplify/
   auth/          Cognito, and the two triggers that claim and complete the bootstrap
-  data/          the first slice schema: eleven models, their indexes, no generated operations
+  data/          the schema: twenty models, their indexes, no generated operations
   shared/        index key builders and deployment constants, shared by every Lambda
 src/app/         the web UI, a static export — the browser holds a Cognito token, never AWS credentials
 ```

@@ -317,5 +317,6 @@ worth keeping, read it out through the API first.
 The S3 bucket may survive, depending on how it was configured; check for a leftover bucket and empty
 it if you want the storage costs to stop.
 
-A one-command teardown is part of [#1](https://github.com/heavymoons/alayashiki/issues/1) section 5.
+There is no teardown command and none is planned, for the same reason there is no deploy script:
+deleting the app is one action in the console and it takes the backend with it.
 A sandbox is removed with `pnpm sandbox:delete` — see [DEVELOPMENT.md](DEVELOPMENT.md).
