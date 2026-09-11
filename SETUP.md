@@ -98,6 +98,12 @@ here that is not reversible. "Serving from your own domain" below is the whole o
 
 8. **Issue an API key** at `/account/keys` and point an MCP client at the Function URL shown there.
 
+**Steps 5 and 8 are how you know it worked**, and there is nothing else to check. Registering
+exercises Cognito, the sign-up triggers and the first write to DynamoDB; an agent that connects and
+answers has gone through the Function URL, the resolvers and the tables behind them. If both
+happened, the deployment is good. If the site does not come up at all, the Amplify console's build
+log says why, and it is almost always the build spec — see step 3a.
+
 ## Claiming the workspace
 
 Open the deployed site and register. **The first account to register becomes this workspace's
