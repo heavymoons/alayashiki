@@ -16,6 +16,7 @@ import {
 import { WORKSPACE_ID } from '../../shared/constants'
 import { newId } from '../../shared/ids'
 import { apiKeyMemberPk } from '../../shared/keys'
+import { cancelledGuard } from '../shared/conflict'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
 const cognito = new CognitoIdentityProviderClient({})
@@ -266,6 +267,132 @@ const setMemberRole = async (event: ResolverEvent<RoleArgs>) => {
 type BanArgs = { memberId: string }
 
 /**
+ * How many times a ban reads the role again and asks again.
+ *
+ * The transaction below is bound to the role it read, so a promote or a demote
+ * landing between the read and the write cancels the ban rather than letting it
+ * commit against a stale assumption. Nothing about the request has changed when
+ * that happens — whoever asked still wants this member banned — so the answer is
+ * to read the role again and ask again, not to hand the caller a conflict.
+ *
+ * The bound is what keeps that from being unbounded. Each attempt costs a read
+ * and a transaction, and a role that keeps moving under this one is another
+ * administrator working against it rather than a race that settles: three
+ * retries cover the interleavings that happen by accident, and a fourth
+ * conflict is reported rather than fought.
+ */
+const BAN_ROLE_RETRIES = 3
+
+/**
+ * ① of a ban: the `Member` row marked banned, and the admin count moved with it.
+ *
+ * The count is decremented only when the row says `admin`, and *that decision is
+ * part of the transaction* rather than something read beforehand. It has to be:
+ * the decision is made from a read, and between that read and this write the
+ * role can be anything. A ban that read `member` and committed after a promote
+ * would leave an admin banned and the count still counting them, and
+ * `adminCount > 1` — which is the whole of what keeps a workspace from reaching
+ * zero administrators — is only as good as the number it compares.
+ *
+ * Answers with the timestamp it committed under, which ② records on the keys it
+ * revokes.
+ */
+const markBanned = async (actorId: string, memberId: string): Promise<string> => {
+  let target = await loadMember(memberId)
+  if (!target) throw new Error('no such member')
+
+  for (let attempt = 0; ; attempt += 1) {
+    const now = new Date().toISOString()
+    const wasAdmin = target.role === 'admin'
+
+    try {
+      await db.send(
+        new TransactWriteCommand({
+          TransactItems: [
+            {
+              Update: {
+                TableName: table('MEMBER_TABLE'),
+                Key: { workspaceId: WORKSPACE_ID, memberId },
+                UpdateExpression: 'SET #status = :banned, updatedAt = :now',
+                // The role as well as the status: the count beneath this action
+                // is moved, or not moved, on the strength of the role this
+                // transaction was built from, so the row has to still hold it.
+                ConditionExpression: '#status = :active AND #role = :role',
+                ExpressionAttributeNames: { '#status': 'status', '#role': 'role' },
+                ExpressionAttributeValues: {
+                  ':banned': 'banned',
+                  ':active': 'active',
+                  ':role': target.role,
+                  ':now': now,
+                },
+              },
+            },
+            // Banning an admin removes an admin: the same condition that protects
+            // the last one applies here too.
+            ...(wasAdmin
+              ? [
+                  {
+                    Update: {
+                      TableName: table('WORKSPACE_TABLE'),
+                      Key: { workspaceId: WORKSPACE_ID },
+                      UpdateExpression: 'ADD adminCount :minusOne',
+                      ConditionExpression: 'adminCount > :one',
+                      ExpressionAttributeValues: { ':minusOne': -1, ':one': 1 },
+                    },
+                  },
+                ]
+              : []),
+            membershipEvent({
+              actorId,
+              targetMemberId: memberId,
+              action: 'ban',
+              occurredAt: now,
+            }),
+          ],
+        }),
+      )
+      return now
+    } catch (error) {
+      const name = error instanceof Error ? error.name : ''
+      if (name !== 'TransactionCanceledException') throw error
+
+      /*
+       * Which action refused decides whether asking again can help, and the two
+       * must not be confused. The `Member` update leads the transaction, so
+       * `cancelledGuard` names it as 0; anything else is the `adminCount > 1`
+       * beneath it, which says this is the last administrator — an answer that
+       * does not change however many times it is asked.
+       */
+      const movedUnderneath = cancelledGuard(error, 1) === 0
+      const again =
+        movedUnderneath && attempt < BAN_ROLE_RETRIES ? await loadMember(memberId) : null
+
+      // A row that is gone, or already banned, is not a role that moved: there
+      // is nothing left for another attempt to do differently.
+      if (again && again.status === 'active') {
+        console.log(
+          JSON.stringify({
+            event: 'membership.ban.role_moved',
+            memberId,
+            from: target.role,
+            to: again.role,
+            attempt: attempt + 1,
+          }),
+        )
+        target = again
+        continue
+      }
+
+      throw new Error(
+        movedUnderneath
+          ? 'the member changed while this was being applied; re-read and retry'
+          : 'this would leave the workspace without an administrator, or the member changed meanwhile',
+      )
+    }
+  }
+}
+
+/**
  * A ban in three steps, in this order.
  *
  * ① marks the `Member` row banned — the ban takes effect here, because every
@@ -278,61 +405,7 @@ const banMember = async (event: ResolverEvent<BanArgs>) => {
   const { memberId } = event.arguments
   if (memberId === admin.memberId) throw new Error('an administrator cannot ban themselves')
 
-  const target = await loadMember(memberId)
-  if (!target) throw new Error('no such member')
-
-  const now = new Date().toISOString()
-  const wasAdmin = target.role === 'admin'
-
-  try {
-    await db.send(
-      new TransactWriteCommand({
-        TransactItems: [
-          {
-            Update: {
-              TableName: table('MEMBER_TABLE'),
-              Key: { workspaceId: WORKSPACE_ID, memberId },
-              UpdateExpression: 'SET #status = :banned, updatedAt = :now',
-              ConditionExpression: '#status = :active',
-              ExpressionAttributeNames: { '#status': 'status' },
-              ExpressionAttributeValues: { ':banned': 'banned', ':active': 'active', ':now': now },
-            },
-          },
-          // Banning an admin removes an admin: the same condition that protects
-          // the last one applies here too.
-          ...(wasAdmin
-            ? [
-                {
-                  Update: {
-                    TableName: table('WORKSPACE_TABLE'),
-                    Key: { workspaceId: WORKSPACE_ID },
-                    UpdateExpression: 'ADD adminCount :minusOne',
-                    ConditionExpression: 'adminCount > :one',
-                    ExpressionAttributeValues: { ':minusOne': -1, ':one': 1 },
-                  },
-                },
-              ]
-            : []),
-          membershipEvent({
-            actorId: admin.memberId,
-            targetMemberId: memberId,
-            action: 'ban',
-            occurredAt: now,
-          }),
-        ],
-      }),
-    )
-  } catch (error) {
-    const name = error instanceof Error ? error.name : ''
-    if (name === 'TransactionCanceledException') {
-      throw new Error(
-        wasAdmin
-          ? 'this would leave the workspace without an administrator, or the member changed meanwhile'
-          : 'the member changed while this was being applied; re-read and retry',
-      )
-    }
-    throw error
-  }
+  const now = await markBanned(admin.memberId, memberId)
 
   // ② and ③: retryable cleanup, logged rather than allowed to undo ①.
   const revoked = await revokeKeysOf(memberId, now)
