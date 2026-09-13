@@ -11,8 +11,11 @@ import { memberCountPhrase, membersContradictPurpose } from '../../amplify/share
  * and not of the function: that the warning is rendered where a reader will
  * meet it, and that it does not stop the save. Neither can be asked of the
  * function, and there is no DOM in this suite to ask them of a render — so they
- * are read out of the source, which is the same trick `guidance.test.ts` plays
- * on the checked-in blocks.
+ * are read out of the source, the way `purge-not-offered.test.ts` reads it for
+ * the same reason: a route that could only be written in one place, asked of
+ * that place because there is nothing else to ask. (Not the trick
+ * `guidance.test.ts` plays — that one compares generated text against a
+ * checked-in document, which is two artifacts agreeing, not a source read.)
  *
  * The one that matters is the second. A mismatch is fixed either by changing
  * the purpose or by removing somebody, this page can only do the first, and a
