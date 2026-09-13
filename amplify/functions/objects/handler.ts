@@ -3157,6 +3157,30 @@ const listRevisions = async (event: ResolverEvent<HistoryArgs>) => {
 type OrientArgs = { actorId?: string | null; limit?: number | null; withIdentity?: boolean | null }
 
 /**
+ * The workspace's identity as `orient` answers with it.
+ *
+ * A second assembly of the fields `readWorkspaceIdentity` returns, in a
+ * different Lambda that shares no code with it — so a field added there and not
+ * here is a field `orient` alone never carries. Named rather than written into
+ * the answer so that the caller who declines it can be read at a glance beside
+ * the caller who does not.
+ */
+const orientIdentity = async (ref: string) => {
+  const workspace = await loadWorkspace()
+  return {
+    // Through the same path as everything else: a row that predates the field
+    // is backfilled here rather than reported as having no identity.
+    workspaceRef: ref,
+    label: workspace.label as string | undefined,
+    purpose: workspace.purpose as string | undefined,
+    projectScope: (workspace.projectScope ?? []) as string[],
+    describedBy: workspace.describedBy as string | undefined,
+    describedAt: workspace.describedAt as string | undefined,
+    members: await countActiveMembers(client, table('MEMBER_TABLE')),
+  }
+}
+
+/**
  * What this workspace is like, right now.
  *
  * Two guides, what the caller has been doing, what everyone else has been
@@ -3407,28 +3431,7 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
    * a selection to travel in.
    */
   const identity =
-    event.arguments?.withIdentity === false
-      ? undefined
-      : await (async () => {
-          const workspace = await loadWorkspace()
-          return {
-            // Through the same path as everything else: a row that predates the
-            // field is backfilled here rather than reported as having no
-            // identity.
-            workspaceRef: ref,
-            label: workspace.label as string | undefined,
-            purpose: workspace.purpose as string | undefined,
-            projectScope: (workspace.projectScope ?? []) as string[],
-            describedBy: workspace.describedBy as string | undefined,
-            describedAt: workspace.describedAt as string | undefined,
-            // The same count `readWorkspaceIdentity` answers with, through the
-            // same helper. This block assembles the identity a second time — it
-            // is a different Lambda and shares no code with the one that does —
-            // so a field added there and not here is a field `orient` alone
-            // never carries.
-            members: await countActiveMembers(client, table('MEMBER_TABLE')),
-          }
-        })()
+    event.arguments?.withIdentity === false ? undefined : await orientIdentity(ref)
 
   return {
     identity,
