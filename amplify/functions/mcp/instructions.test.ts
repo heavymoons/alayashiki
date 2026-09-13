@@ -172,3 +172,36 @@ describe('when orientation cannot be read', () => {
     expect(instructions).toContain('## What is owed here')
   })
 })
+
+/**
+ * A field the resolver fills and the query does not ask for.
+ *
+ * AppSync answers the selection and nothing else, so a field added to the
+ * resolver and forgotten in `identityQuery` is a field that never leaves the
+ * server — and nothing fails: the identity arrives, correct, one field short.
+ * The mock below therefore answers the way the service does, by looking at what
+ * was asked, so that dropping the field from the selection puts the number out
+ * of the instructions here.
+ */
+describe('what the identity query has to ask for to be told', () => {
+  const answeringAsAppSyncWould = (members: { count: number; complete: boolean }) => {
+    callAppSync.mockImplementation(async (query: string) => {
+      if (!query.includes('readWorkspaceIdentity')) return { orient: ORIENT }
+      // Only what the selection names. This is the whole point of the test.
+      const asked = query.includes('members { count complete }')
+      return { readWorkspaceIdentity: { ...IDENTITY, ...(asked ? { members } : {}) } }
+    })
+  }
+
+  it('hands a connecting session the number of people in the workspace', async () => {
+    answeringAsAppSyncWould({ count: 23, complete: true })
+    const { instructions } = await connectionInstructions(caller)
+    expect(instructions).toContain('23 people')
+  })
+
+  it('hands it as a floor when the count gave up', async () => {
+    answeringAsAppSyncWould({ count: 20, complete: false })
+    const { instructions } = await connectionInstructions(caller)
+    expect(instructions).toContain('at least 20 people')
+  })
+})

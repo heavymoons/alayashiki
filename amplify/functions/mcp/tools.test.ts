@@ -16,7 +16,8 @@ import {
 const { callAppSync } = vi.hoisted(() => ({ callAppSync: vi.fn() }))
 vi.mock('./appsync', () => ({ callAppSync }))
 
-const { MCP_DOCUMENTS, TASK_ROW_QUERIES, toolByName } = await import('./tools')
+const { MCP_DOCUMENTS, TASK_ROW_QUERIES, identityQuery, orientQuery, toolByName } =
+  await import('./tools')
 const { FIELDS_CARRYING_LATELY, carriesLately } = await import('../../shared/decisions')
 
 /**
@@ -487,5 +488,54 @@ describe('which tools an agent sees it on', () => {
     await toolByName.get(name)!.handler(args, ctx, 0, true)
     const [, variables] = callAppSync.mock.calls[0] as [string, Record<string, unknown>]
     expect(variables).not.toHaveProperty('withLately')
+  })
+})
+
+/**
+ * The two places the workspace's own identity is selected.
+ *
+ * `readWorkspaceIdentity` and `orient` return the same type and are assembled
+ * by two different Lambdas, and each is asked for by its own query. A field
+ * present in the resolver and absent from a selection does not fail: the answer
+ * arrives, valid, without it — so the only place this can be caught is here.
+ */
+const selectionOf = (query: string, opening: string): Set<string> => {
+  const start = query.indexOf(opening)
+  if (start < 0) return new Set()
+  const open = query.indexOf('{', start)
+  let depth = 0
+  let end = open
+  for (; end < query.length; end += 1) {
+    if (query[end] === '{') depth += 1
+    else if (query[end] === '}') {
+      depth -= 1
+      if (depth === 0) break
+    }
+  }
+  // Nested blocks keep the name that introduced them and lose their body, so
+  // `members { count complete }` reads as `members` at this level.
+  const flat = query.slice(open + 1, end).replace(/\{[^{}]*\}/g, ' ')
+  return new Set(flat.split(/\s+/).filter(Boolean))
+}
+
+describe('both identity selections ask for the member count', () => {
+  it.each([
+    ['the identity query, which is what initialize renders', identityQuery, 'readWorkspaceIdentity'],
+    ['the nested one in orient, which a long session re-reads', orientQuery, 'identity {'],
+  ])('%s', (_name, query, opening) => {
+    const selected = selectionOf(query, opening)
+    // The block was found at all — a rename here would otherwise make every
+    // assertion below pass against an empty set.
+    expect(selected.has('workspaceRef')).toBe(true)
+    expect(selected.has('members')).toBe(true)
+  })
+
+  it.each([
+    ['the identity query', identityQuery],
+    ['the nested one in orient', orientQuery],
+  ])('%s asks for both halves of it, since a floor read as a total is the failure', (_name, query) => {
+    // `count` without `complete` is the specific way this goes wrong: the
+    // number arrives, and nothing says whether it finished counting.
+    expect(query).toContain('members { count complete }')
   })
 })

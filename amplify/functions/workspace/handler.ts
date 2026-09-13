@@ -3,6 +3,8 @@ import { DynamoDBDocumentClient, GetCommand, UpdateCommand } from '@aws-sdk/lib-
 
 import { WORKSPACE_ID } from '../../shared/constants'
 import { validateWorkspaceDescription } from '../../shared/decisions'
+import type { MemberCount } from '../../shared/decisions'
+import { countActiveMembers } from '../shared/members'
 import { ensureWorkspaceRef } from '../shared/workspace'
 
 const client = DynamoDBDocumentClient.from(new DynamoDBClient({}))
@@ -48,7 +50,11 @@ const requireMember = async (event: ResolverEvent<unknown>) => {
   return Item as { memberId: string; role: string }
 }
 
-const identityOf = (item: Record<string, unknown> | undefined, workspaceRef: string) => ({
+const identityOf = (
+  item: Record<string, unknown> | undefined,
+  workspaceRef: string,
+  members: MemberCount | undefined,
+) => ({
   workspaceRef,
   // Reported so a person can see the mismatch that would otherwise show up as
   // passkeys simply not working, at sign-in, with nothing saying why.
@@ -60,6 +66,12 @@ const identityOf = (item: Record<string, unknown> | undefined, workspaceRef: str
   projectScope: (item?.projectScope as string[] | undefined) ?? [],
   describedBy: (item?.describedBy as string | undefined) ?? undefined,
   describedAt: (item?.describedAt as string | undefined) ?? undefined,
+  /**
+   * Counted, never read from a row. Absent means the count could not be
+   * obtained, which is a different answer from any number at all — see
+   * `countActiveMembers`.
+   */
+  members,
 })
 
 /**
@@ -109,7 +121,7 @@ const describeWorkspace = async (event: ResolverEvent<DescribeArgs>) => {
       actorId: member.memberId,
     }),
   )
-  return identityOf(Attributes, workspaceRef)
+  return identityOf(Attributes, workspaceRef, await countActiveMembers(client, table('MEMBER_TABLE')))
 }
 
 /**
@@ -129,7 +141,7 @@ const readWorkspaceIdentity = async (event: ResolverEvent<{ actorId?: string | n
       ConsistentRead: true,
     }),
   )
-  return identityOf(Item, workspaceRef)
+  return identityOf(Item, workspaceRef, await countActiveMembers(client, table('MEMBER_TABLE')))
 }
 
 export const handler = async (event: ResolverEvent<unknown>) => {

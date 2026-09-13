@@ -18,7 +18,8 @@ import {
   MAX_WORKSPACE_DESCRIPTION_BYTES,
 } from './constants'
 import { clampBytes, utf8ByteLength } from './content'
-import { descriptionOversize } from './decisions'
+import { descriptionOversize, memberCountPhrase } from './decisions'
+import type { MemberCount } from './decisions'
 
 type Section = { heading: string; lines: string[] }
 
@@ -88,6 +89,15 @@ export type WorkspaceIdentity = {
   projectScope?: readonly string[] | null
   /** Absent means nobody has said what this workspace is for. */
   describedAt?: string | null
+  /**
+   * How many people are in it, counted when this was read.
+   *
+   * Absent means unknown — the count failed, or this identity came from
+   * somewhere that does not carry one — and unknown renders as silence rather
+   * than as a number. The same name in `data/resource.ts` is the wire type;
+   * this one is what the renderer needs and nothing more.
+   */
+  members?: MemberCount | null
 }
 
 /**
@@ -137,10 +147,26 @@ const identityText = (identity: WorkspaceIdentity | undefined): string[] => {
    */
   const oversize = descriptionOversize(identity)
 
+  /*
+   * The size of the audience, when it is known.
+   *
+   * It sits on the `Kept for:` line because it is the same fact said in the
+   * other direction — what the workspace is declared for, and who is actually
+   * in it — and the two disagreeing is worth noticing at a glance. It is
+   * deliberately not part of any routing rule: purpose decides where something
+   * belongs, and a number that changes when somebody is hired would move the
+   * answer without anyone deciding to.
+   *
+   * Absent when unknown, on the reasoning `descriptionOversize` is already
+   * decided by: a number is read as a fact, so a number that is not one must
+   * not be printed at all.
+   */
+  const people = memberCountPhrase(identity.members)
+
   return [
     ...ref,
     `Label:        ${identity.label ?? '(unnamed)'}`,
-    `Kept for:     ${audience} (${identity.purpose})`,
+    `Kept for:     ${audience} (${identity.purpose})${people ? ` — ${people}` : ''}`,
     oversize
       ? `Covers:       not shown — this workspace's description is over the ${MAX_WORKSPACE_DESCRIPTION_BYTES}-byte limit`
       : `Covers:       ${scope.length > 0 ? scope.join(', ') : 'all work'}`,

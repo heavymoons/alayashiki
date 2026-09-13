@@ -106,6 +106,22 @@ export const GUIDE_CHARACTER_CAP = 4000
 export const MAX_WORKSPACE_DESCRIPTION_BYTES = 2048
 
 /**
+ * How many pages the member count reads before it stops and says it stopped.
+ *
+ * There is no stored counter: the number is counted from the `Member`
+ * partition every time somebody reads the workspace's identity, because a
+ * counter is what you reach for when counting is expensive, and counting one
+ * partition once per connection is not. What a count has to admit instead is
+ * that it can run out of patience, which is what the ceiling is for.
+ *
+ * Twenty, which is the ceiling `countObjects` and `readAll` already stop at —
+ * the same number for the same reason, and the first of the three to be given
+ * a name. The other two keep their bare `20` until somebody cleans them up
+ * together; this is not that change.
+ */
+export const MEMBER_COUNT_MAX_PAGES = 20
+
+/**
  * What the whole of `initialize.instructions` may come to, in UTF-8 bytes.
  *
  * Clients truncate, and the one this was measured against cut at about ten

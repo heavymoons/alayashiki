@@ -173,3 +173,80 @@ describe('guidance', () => {
     }
   })
 })
+
+/**
+ * The number of people, on the line that says who the workspace is for.
+ *
+ * It is there so an agent can tell how much it has to spell out: two people
+ * who have been in the same conversation all week need less than forty who
+ * have not. It is *not* there to decide anything — purpose does that — which
+ * is why what matters about this rendering is only that it cannot be misread.
+ */
+const withMembers = (members: { count: number; complete: boolean } | undefined) =>
+  renderInstructions({
+    identity: {
+      workspaceRef: 'ref-1',
+      label: 'acme-b',
+      purpose: 'organization',
+      projectScope: [],
+      describedAt: '2026-08-30T00:00:00.000Z',
+      members,
+    },
+    owed: [],
+    context: [],
+  })
+
+/** The `Kept for:` line alone, which is where the count is said. */
+const keptFor = (rendered: string): string =>
+  rendered.split('\n').find((line) => line.startsWith('Kept for:')) ?? ''
+
+describe('the size of the audience, in the identity block', () => {
+  it('says a finished count as a count', () => {
+    expect(keptFor(withMembers({ count: 23, complete: true }))).toBe(
+      'Kept for:     an organization (organization) — 23 people',
+    )
+  })
+
+  it('says one person as one person, not as one people', () => {
+    expect(keptFor(withMembers({ count: 1, complete: true }))).toContain('1 person')
+  })
+
+  it('says a count that gave up as the floor it is', () => {
+    // The precedent is the oversize scope a few lines above this in
+    // `guidance.ts`: a list trimmed to what fits reads as a complete list that
+    // happens to be short. A count that stopped at twenty pages reads as a
+    // workspace of twenty people unless it says otherwise.
+    expect(keptFor(withMembers({ count: 20, complete: false }))).toContain('at least 20 people')
+  })
+
+  it('says nothing at all when the count is unknown', () => {
+    // Unknown is not zero and not one. The line is correct without it, and any
+    // number here would be a fact nobody established.
+    const line = keptFor(withMembers(undefined))
+    expect(line).toBe('Kept for:     an organization (organization)')
+    expect(line).not.toContain('person')
+    expect(line).not.toContain('people')
+    expect(line).not.toContain('0')
+  })
+
+  it('leaves an identity that carries no count rendering as it always did', () => {
+    // Every other caller of `renderInstructions` — the checked-in blocks, an
+    // older client, a test — hands an identity with no `members` at all, and
+    // that has to keep meaning "no claim made" rather than "nobody here".
+    expect(keptFor(withMembers(undefined))).toBe(
+      keptFor(
+        renderInstructions({
+          identity: {
+            workspaceRef: 'ref-1',
+            label: 'acme-b',
+            purpose: 'organization',
+            projectScope: [],
+            describedAt: '2026-08-30T00:00:00.000Z',
+          },
+          owed: [],
+          context: [],
+        }),
+      ),
+    )
+  })
+})

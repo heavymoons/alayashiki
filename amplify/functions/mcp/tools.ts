@@ -257,12 +257,13 @@ const recordFinding = `mutation Finding($anchors: [String]!, $type: String!, $ti
 export const identityQuery = `query Identity($actorId: String) {
   readWorkspaceIdentity(actorId: $actorId) {
     workspaceRef relyingPartyId label purpose projectScope describedBy describedAt
+    members { count complete }
   }
 }`
 
 export const orientQuery = `query Orient($limit: Int, $actorId: String) {
   orient(limit: $limit, actorId: $actorId) {
-    identity { workspaceRef label purpose projectScope describedAt }
+    identity { workspaceRef label purpose projectScope describedAt members { count complete } }
     workspaceGuide { objectId title content truncated updatedAt }
     personalGuide { objectId title content truncated updatedAt }
     myTasks { hasMore items { objectId title status dueAt tags holders availability } }

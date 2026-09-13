@@ -21,6 +21,8 @@ import {
   withoutLately,
   descriptionBytes,
   descriptionOversize,
+  memberCountPhrase,
+  membersContradictPurpose,
   addressedTo,
   attributedActor,
   attributedAgent,
@@ -2203,5 +2205,69 @@ describe('whether the block reaches this caller at all', () => {
     ['both, which the rest of this file also reads as the person', { sub: 'member-1', userArn: 'arn:x' }, false],
   ])('%s', (_name, identity, expected) => {
     expect(latelyReachesCaller(identity)).toBe(expected)
+  })
+})
+
+/**
+ * A number of people, said in a way that cannot be read as more than it is.
+ *
+ * Three answers, not two: a total, a floor, and nothing. The third is the one
+ * worth having a test for — an unknown count is not a small one, and the ways
+ * of getting that wrong all render as a perfectly ordinary-looking number.
+ */
+describe('how a member count is said', () => {
+  it.each([
+    ['one person, counted to the end', { count: 1, complete: true }, '1 person'],
+    ['several, counted to the end', { count: 4, complete: true }, '4 people'],
+    // The floor is said as a floor. "4 people" about a count that gave up at
+    // four is the failure this whole pair of fields exists to avoid.
+    ['a walk that gave up', { count: 4, complete: false }, 'at least 4 people'],
+    ['a floor of one, which is still a floor', { count: 1, complete: false }, 'at least 1 person'],
+    // Nothing was learnt, so nothing is said. Not "0 people", which is a claim.
+    ['a count that failed', undefined, undefined],
+    ['a count that was never carried', null, undefined],
+    // True of every workspace that has ever existed, so it is not worth a line.
+    ['a floor of nobody', { count: 0, complete: false }, undefined],
+    // A counted zero is a different thing: it finished, and it found nobody.
+    ['a counted zero', { count: 0, complete: true }, '0 people'],
+  ])('%s', (_name, members, expected) => {
+    expect(memberCountPhrase(members)).toBe(expected)
+  })
+
+  it('never says a bare number about a count that is not a total', () => {
+    // Asked as the property rather than as a string, because the string is what
+    // a rewording would change and the property is what must survive one.
+    expect(memberCountPhrase({ count: 9, complete: false })).toContain('at least')
+    expect(memberCountPhrase({ count: 9, complete: true })).not.toContain('at least')
+  })
+})
+
+/**
+ * A purpose the membership contradicts.
+ *
+ * `personal` and two people is very nearly always a mistake, and it is the one
+ * mismatch worth saying out loud: the other purposes cover any number. What
+ * this must not do is invent the mismatch out of a count nobody obtained.
+ */
+describe('whether the membership contradicts what the workspace says it is for', () => {
+  it.each([
+    ['personal, and two people', 'personal', { count: 2, complete: true }, true],
+    ['personal, and forty', 'personal', { count: 40, complete: true }, true],
+    // A floor of two is two or more, which is the same contradiction.
+    ['personal, and at least two', 'personal', { count: 2, complete: false }, true],
+    ['personal, and one person', 'personal', { count: 1, complete: true }, false],
+    ['personal, and nobody counted yet', 'personal', { count: 0, complete: true }, false],
+    // Unknown is not two, and a warning raised by a failed query is a warning
+    // people learn to click past.
+    ['personal, and an unknown count', 'personal', undefined, false],
+    ['personal, and no count carried', 'personal', null, false],
+    // A floor of one says nothing: the workspace may hold one person or fifty,
+    // and warning on it would warn on every workspace whose count gave up.
+    ['personal, and at least one', 'personal', { count: 1, complete: false }, false],
+    ['an organization of two, which is what one is', 'organization', { count: 2, complete: true }, false],
+    ['a project of forty', 'project', { count: 40, complete: true }, false],
+    ['a workspace nobody has described', undefined, { count: 9, complete: true }, false],
+  ])('%s', (_name, purpose, members, expected) => {
+    expect(membersContradictPurpose(purpose, members)).toBe(expected)
   })
 })

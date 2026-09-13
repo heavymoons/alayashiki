@@ -78,6 +78,7 @@ import { bumpTagPairs, updateTagStats } from '../shared/tagstats'
 import { artifactSnapshotOf, recoverSnapshot } from '../shared/snapshots'
 import type { ArtifactSnapshot } from '../shared/snapshots'
 import { cancelledGuard, isConflict } from '../shared/conflict'
+import { countActiveMembers } from '../shared/members'
 import { ensureWorkspaceRef } from '../shared/workspace'
 import { newId, snippetOf } from '../../shared/ids'
 import {
@@ -3400,6 +3401,11 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
       projectScope: (workspace.projectScope ?? []) as string[],
       describedBy: workspace.describedBy as string | undefined,
       describedAt: workspace.describedAt as string | undefined,
+      // The same count `readWorkspaceIdentity` answers with, through the same
+      // helper. This block assembles the identity a second time — it is a
+      // different Lambda and shares no code with the one that does — so a field
+      // added there and not here is a field `orient` alone never carries.
+      members: await countActiveMembers(client, table('MEMBER_TABLE')),
     },
     workspaceGuide: await guideOf(WORKSPACE_GUIDE_OBJECT_ID),
     personalGuide: await guideOf(personalGuideObjectId(member.memberId)),
