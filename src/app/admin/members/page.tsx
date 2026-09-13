@@ -31,7 +31,7 @@ export default function Members() {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [fetchingMore, setFetchingMore] = useState({ members: false, pending: false })
-  /** Moved on by every reload; an answer started under an older one is dropped. */
+  /** Moved on by every reload; an answer carrying an older generation is dropped. */
   const generation = useRef(0)
   /** The cursor each list is fetching from, so a second click cannot ask for it again. */
   const paging = useRef<{ members: string | null; pending: string | null }>({
@@ -88,7 +88,10 @@ await reload()
     // The same page twice adds the same rows twice, and a click landing before
     // the button re-renders as disabled is the ordinary way that happens.
     if (!cursor || busy || paging.current[list] === cursor) return
-    const started = generation.current
+    // The generation of the list this cursor was read from, not the counter: a
+    // reload that has already begun — with or without an action holding `busy` —
+    // has moved the counter on, and this page belongs to the list it replaces.
+    const started = listing.generation
     paging.current[list] = cursor
     setFetchingMore((flags) => ({ ...flags, [list]: true }))
     try {

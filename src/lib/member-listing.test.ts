@@ -70,6 +70,7 @@ describe('reloading after an approval, a role change or a ban', () => {
 
     const after = settle(shown, reset(m('a', 'c'), 'm-1b', p('y'), null), 2, 2)
     expect(after).toEqual({
+      generation: 2,
       members: { items: m('a', 'c'), cursor: 'm-1b' },
       pending: { items: p('y'), cursor: null },
     })
@@ -106,6 +107,7 @@ describe('reloading after an approval, a role change or a ban', () => {
     shown = settle(shown, reset(firstMembers, 'm-1', firstPending, 'p-1'), generation, generation)
 
     expect(shown).toEqual({
+      generation: 2,
       members: { items: firstMembers, cursor: 'm-1' },
       pending: { items: firstPending, cursor: 'p-1' },
     })
@@ -141,8 +143,59 @@ describe('an answer that arrives after a reload has begun', () => {
     shown = settle(shown, more('members', m('e', 'f'), 'm-3'), thirdAskedUnder, generation)
 
     expect(shown).toEqual({
+      generation: 2,
       members: { items: m('a', 'b'), cursor: 'm-1' },
       pending: { items: p('y'), cursor: null },
+    })
+  })
+})
+
+describe('which generation a page is tagged with', () => {
+  it('records the generation a reload reset the lists under', () => {
+    expect(emptyListing().generation).toBe(0)
+    expect(opened().generation).toBe(1)
+    // An append does not move it: the list is still the one that reload made.
+    expect(settle(opened(), more('members', m('c'), 'm-2'), 1, 1).generation).toBe(1)
+  })
+
+  it('still merges a page asked for from a list reset under the current generation', () => {
+    // No reload since the list was reset, so the list's generation is the
+    // counter, and the page belongs beneath it. A rule that passed by dropping
+    // every page would fail here.
+    const generation = 3
+    let shown = settle(emptyListing<M, P>(), reset(m('a', 'b'), 'm-1', p(), null), generation, generation)
+
+    const askedUnder = shown.generation
+    shown = settle(shown, more('members', m('c', 'd'), 'm-2'), askedUnder, generation)
+
+    expect(shown.members).toEqual({ items: m('a', 'b', 'c', 'd'), cursor: 'm-2' })
+  })
+
+  it('does not merge a page clicked for while a reload with no action behind it is in flight', () => {
+    // The screen reloads when its viewer changes, and nothing disables the
+    // buttons then. The list on screen was reset under 1.
+    let counter = 1
+    let shown = settle(emptyListing<M, P>(), reset(m('a', 'b'), 'm-1', p(), null), counter, counter)
+    shown = settle(shown, more('members', m('c', 'd'), 'm-2'), shown.generation, counter)
+
+    // The reload begins: the counter moves to 2 before its answer comes back.
+    counter += 1
+    const reloadUnder = counter
+
+    // More members is clicked now. Its cursor, `m-2`, is read from the list
+    // reset under 1, so that is what the page carries — not the counter.
+    expect(shown.members.cursor).toBe('m-2')
+    const pageAskedUnder = shown.generation
+
+    // The reload answers first, with a fresh first page...
+    shown = settle(shown, reset(m('a', 'b'), 'm-1', p(), null), reloadUnder, counter)
+    // ...and then the old list's third page.
+    shown = settle(shown, more('members', m('e', 'f'), 'm-3'), pageAskedUnder, counter)
+
+    expect(shown).toEqual({
+      generation: 2,
+      members: { items: m('a', 'b'), cursor: 'm-1' },
+      pending: { items: [], cursor: null },
     })
   })
 })
