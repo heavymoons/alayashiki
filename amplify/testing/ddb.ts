@@ -8,10 +8,11 @@
  * happily against code that read the two separately, because afterwards the
  * rows agree either way.
  *
- * It forwards every request untouched. DynamoDB Local does not verify
- * signatures, so a request signed for one host arrives here and goes on to the
- * real endpoint unchanged — which is what keeps this a proxy rather than a
- * second implementation with opinions of its own.
+ * It forwards every request untouched unless a hook says otherwise. DynamoDB
+ * Local does not verify signatures, so a request signed for one host arrives
+ * here and goes on to the real endpoint unchanged — which is what keeps this a
+ * proxy rather than a second implementation with opinions of its own, and what
+ * lets `rewriteRequest` change a request without having to sign it again.
  */
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
@@ -43,6 +44,15 @@ export type DdbEvent = {
    * not tell them apart would have to break both to break either.
    */
   index?: string
+  /**
+   * What a query asked to be given back: `COUNT`, `ALL_ATTRIBUTES`, and so on.
+   *
+   * What separates a count from the reads beside it. A handler that counts a
+   * partition also reads rows out of it, and a test that only matched on the
+   * table would count both — so an assertion that a count was *not* sent would
+   * be answered by whichever other read happened to go to the same table.
+   */
+  select?: string
   /**
    * The tables a transaction writes, in the order its actions arrive.
    *
@@ -79,6 +89,23 @@ export type DdbProxy = {
   onRequest:
     | ((event: DdbEvent) => Promise<void | DdbAnswer> | void | DdbAnswer)
     | undefined
+  /**
+   * Changes a request on its way past, for the properties that only show up at
+   * a size no test wants to build.
+   *
+   * Paging is the one: a walk that stops after twenty pages cannot be reached
+   * with a handful of rows unless something makes the pages small, and the
+   * alternatives are both worse than this. A page size threaded through the
+   * production code as a parameter would mean the tested walk is not the walk
+   * that runs, and thousands of rows would mean a suite nobody waits for.
+   *
+   * It receives the parsed body and returns what to send instead; returning
+   * nothing forwards the original bytes untouched, which is what every request
+   * no hook is interested in does.
+   */
+  rewriteRequest:
+    | ((event: DdbEvent, body: Record<string, unknown>) => Record<string, unknown> | undefined)
+    | undefined
   close: () => Promise<void>
 }
 
@@ -89,7 +116,10 @@ const readBody = async (request: IncomingMessage): Promise<Buffer> => {
 }
 
 export const startDdbProxy = async (upstream: string): Promise<DdbProxy> => {
-  const hooks: { onRequest: DdbProxy['onRequest'] } = { onRequest: undefined }
+  const hooks: { onRequest: DdbProxy['onRequest']; rewriteRequest: DdbProxy['rewriteRequest'] } = {
+    onRequest: undefined,
+    rewriteRequest: undefined,
+  }
 
   const handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const body = await readBody(request)
@@ -98,49 +128,62 @@ export const startDdbProxy = async (upstream: string): Promise<DdbProxy> => {
     let tables: string[] | undefined
     let consistentRead: boolean | undefined
     let index: string | undefined
+    let select: string | undefined
     let transactTables: string[] | undefined
+    let parsed: Record<string, unknown> | undefined
     try {
-      const parsed = JSON.parse(body.toString('utf8')) as {
+      parsed = JSON.parse(body.toString('utf8')) as Record<string, unknown>
+      const fields = parsed as {
         TableName?: string
         ConsistentRead?: boolean
         IndexName?: string
+        Select?: string
         RequestItems?: Record<string, { ConsistentRead?: boolean }>
         TransactItems?: Record<string, { TableName?: string }>[]
       }
-      table = parsed.TableName
-      index = parsed.IndexName
-      consistentRead = parsed.ConsistentRead
-      if (parsed.TransactItems) {
-        transactTables = parsed.TransactItems.flatMap((action) =>
+      table = fields.TableName
+      index = fields.IndexName
+      select = fields.Select
+      consistentRead = fields.ConsistentRead
+      if (fields.TransactItems) {
+        transactTables = fields.TransactItems.flatMap((action) =>
           Object.values(action)
             .map((operation) => operation?.TableName)
             .filter((name): name is string => Boolean(name)),
         )
       }
-      if (parsed.RequestItems) {
-        tables = Object.keys(parsed.RequestItems)
+      if (fields.RequestItems) {
+        tables = Object.keys(fields.RequestItems)
         // A batch asks per table. Every table in one request is asked the same
         // way by the code that builds these, so the first answers for it.
-        consistentRead = Object.values(parsed.RequestItems)[0]?.ConsistentRead
+        consistentRead = Object.values(fields.RequestItems)[0]?.ConsistentRead
       }
     } catch {
       // A body that is not JSON is not something to hook on; forward it anyway.
     }
 
-    const injected = await hooks.onRequest?.({
+    const event: DdbEvent = {
       operation: target.split('.').pop() ?? '',
       table,
       tables,
       consistentRead,
       index,
+      select,
       transactTables,
-    })
+    }
+
+    const injected = await hooks.onRequest?.(event)
 
     if (injected) {
       response.writeHead(injected.status, { 'content-type': 'application/x-amz-json-1.0' })
       response.end(JSON.stringify({ __type: injected.type, message: injected.message }))
       return
     }
+
+    // Rewritten only when a hook says so, and only then re-serialised: every
+    // other request goes on as the bytes that arrived.
+    const rewritten = parsed ? hooks.rewriteRequest?.(event, parsed) : undefined
+    const forwarded = rewritten ? Buffer.from(JSON.stringify(rewritten), 'utf8') : body
 
     const upstreamResponse = await fetch(upstream, {
       method: 'POST',
@@ -151,7 +194,7 @@ export const startDdbProxy = async (upstream: string): Promise<DdbProxy> => {
           .map(([name, value]) => [name, Array.isArray(value) ? value.join(',') : String(value)]),
       ),
       // A view rather than the Buffer itself: `fetch` types accept the former.
-      body: new Uint8Array(body),
+      body: new Uint8Array(forwarded),
     })
 
     const answer = Buffer.from(await upstreamResponse.arrayBuffer())
@@ -186,6 +229,12 @@ export const startDdbProxy = async (upstream: string): Promise<DdbProxy> => {
     },
     set onRequest(handler: DdbProxy['onRequest']) {
       hooks.onRequest = handler
+    },
+    get rewriteRequest() {
+      return hooks.rewriteRequest
+    },
+    set rewriteRequest(handler: DdbProxy['rewriteRequest']) {
+      hooks.rewriteRequest = handler
     },
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   }

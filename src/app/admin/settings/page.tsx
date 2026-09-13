@@ -4,7 +4,13 @@ import Link from 'next/link'
 import { useEffect, useState } from 'react'
 
 import { MAX_WORKSPACE_DESCRIPTION_BYTES } from '@/../amplify/shared/constants'
-import { descriptionBytes, scopeFromForm } from '@/../amplify/shared/decisions'
+import {
+  descriptionBytes,
+  memberCountPhrase,
+  membersContradictPurpose,
+  scopeFromForm,
+} from '@/../amplify/shared/decisions'
+import type { MemberCount } from '@/../amplify/shared/decisions'
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { formatMoment } from '@/lib/dates'
@@ -19,6 +25,8 @@ type Identity = {
   projectScope: string[]
   describedBy?: string | null
   describedAt?: string | null
+  /** Counted when this was read. Absent means the count could not be obtained. */
+  members?: MemberCount | null
 }
 
 const PURPOSES = [
@@ -116,6 +124,20 @@ await load()
   // registrable suffix of the host the page is served from. When it is not,
   // registration simply fails, at sign-in, with nothing saying why — so say it
   // here, where it can still be fixed before anybody has a passkey to lose.
+  /*
+   * A declaration the membership contradicts.
+   *
+   * Read against the purpose in the form rather than the saved one, for the
+   * reason the size warning is: the useful moment is while somebody is choosing
+   * it. Picking "One person" for a workspace three people are in says so at
+   * once, and picking something else makes it go away — which is the fix.
+   *
+   * It warns and does not block. What is wrong may be the purpose or may be the
+   * membership, this page can only change one of them, and refusing the save
+   * would refuse the correction as often as the mistake.
+   */
+  const purposeContradicted = membersContradictPurpose(purpose, identity?.members)
+  const members = memberCountPhrase(identity?.members)
   const servedFrom = typeof window === 'undefined' ? '' : window.location.hostname
   const passkeyDomainWrong =
     Boolean(identity?.relyingPartyId) &&
@@ -140,6 +162,15 @@ await load()
           and send work about the projects it dropped somewhere else. Until this is shortened,
           they are told to ask a person before writing, copying or capturing anything here on the
           strength of its scope.
+        </p>
+      ) : null}
+
+      {purposeContradicted ? (
+        <p role="alert">
+          This workspace is being kept for <strong>one person</strong>, but{' '}
+          <strong>{members}</strong> are active members of it. Either the purpose is out of date,
+          or somebody was admitted who was not meant to be — and every active member reads
+          everything here, whichever it is. You can still save; nothing about this is enforced.
         </p>
       ) : null}
 

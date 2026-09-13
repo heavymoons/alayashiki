@@ -1978,6 +1978,67 @@ export const descriptionOversize = (input: {
 }): boolean => descriptionBytes(input) > MAX_WORKSPACE_DESCRIPTION_BYTES
 
 /**
+ * How many people are in a workspace, as far as anyone was able to find out.
+ *
+ * `complete: false` means *at least* `count` — a floor, never a ceiling. The
+ * whole value being absent means the number is unknown, which is a third thing
+ * again: not zero, not one, and not a small number.
+ */
+export type MemberCount = { count: number; complete: boolean }
+
+/**
+ * The number of members, in words, or nothing when there are no words for it.
+ *
+ * Nothing is what an unknown count renders as. Every alternative is a claim:
+ * "0 people" and "unknown" both read as facts about the workspace, and the
+ * first of them is a fact that is false. The line above it already says what
+ * the workspace is kept for, and it says it correctly without this.
+ *
+ * An incomplete count is said as the floor it is. This is the rule
+ * `descriptionOversize` is already built on, one size smaller: a number that
+ * stopped early looks exactly like a number that finished, so it has to carry
+ * the word that says which it is or it will be read as the other. An incomplete
+ * zero has no floor worth saying — "at least 0 people" is true of every
+ * workspace there has ever been — so it renders as nothing too.
+ *
+ * One function for the instructions and for the settings screen, because two
+ * spellings of "at least" is how one of them comes to say "2 people" about a
+ * count that only knows there are two or more.
+ */
+export const memberCountPhrase = (
+  members: MemberCount | null | undefined,
+): string | undefined => {
+  if (!members) return undefined
+  const { count, complete } = members
+  if (!complete && count === 0) return undefined
+  const people = count === 1 ? '1 person' : `${count} people`
+  return complete ? people : `at least ${people}`
+}
+
+/**
+ * Whether the number of members contradicts what the workspace says it is for.
+ *
+ * `personal` with two or more people in it is very nearly always a mistake —
+ * either the purpose was never updated when somebody else was let in, or
+ * somebody was let in who was not meant to be. Both are worth saying out loud,
+ * and neither is worth refusing a save over: this reads what is true today and
+ * the person may be about to fix it in the other direction.
+ *
+ * An incomplete count still answers, because its floor is a floor: two or more
+ * *at least* two is two or more. An unknown count answers `false` — there is
+ * nothing to contradict anything with, and a warning raised by a failed query
+ * teaches people to ignore warnings.
+ */
+export const membersContradictPurpose = (
+  purpose: string | null | undefined,
+  members: MemberCount | null | undefined,
+): boolean => {
+  if (purpose !== 'personal') return false
+  if (!members) return false
+  return members.count >= 2
+}
+
+/**
  * The scope a settings form means, from the text somebody typed.
  *
  * An empty scope means "all work", so this must never turn typed characters

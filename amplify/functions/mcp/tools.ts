@@ -257,12 +257,23 @@ const recordFinding = `mutation Finding($anchors: [String]!, $type: String!, $ti
 export const identityQuery = `query Identity($actorId: String) {
   readWorkspaceIdentity(actorId: $actorId) {
     workspaceRef relyingPartyId label purpose projectScope describedBy describedAt
+    members { count complete }
   }
 }`
 
-export const orientQuery = `query Orient($limit: Int, $actorId: String) {
-  orient(limit: $limit, actorId: $actorId) {
-    identity { workspaceRef label purpose projectScope describedAt }
+/**
+ * One document, two callers, and `$withIdentity` is what separates them.
+ *
+ * The connecting session sends `false` because it has just rendered the
+ * identity from `readWorkspaceIdentity`; the `orient` tool sends nothing and
+ * gets one, which is how a long session notices a change without reconnecting.
+ * The selection stays either way — taking `identity` out of the document would
+ * drop the field from the answer and leave the resolver counting members for
+ * nobody.
+ */
+export const orientQuery = `query Orient($limit: Int, $actorId: String, $withIdentity: Boolean) {
+  orient(limit: $limit, actorId: $actorId, withIdentity: $withIdentity) {
+    identity { workspaceRef label purpose projectScope describedAt members { count complete } }
     workspaceGuide { objectId title content truncated updatedAt }
     personalGuide { objectId title content truncated updatedAt }
     myTasks { hasMore items { objectId title status dueAt tags holders availability } }

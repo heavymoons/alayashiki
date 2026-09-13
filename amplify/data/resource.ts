@@ -1644,6 +1644,22 @@ const schema = a
      * of undescribed - `projectScope: []` means "all work, deliberately",
      * which is a different thing.
      */
+    /**
+     * How many people are in this workspace, counted at the moment it is read.
+     *
+     * A pair rather than a number, because a number cannot say what it does not
+     * know. `Select: 'COUNT'` filtered down to active rows answers with the
+     * matches on one page, so a walk that runs out of pages has a floor and not
+     * a total — and a floor handed over as a total is worse than no answer:
+     * "one person" is exactly what a workspace kept for one person should say,
+     * and it would be said about a workspace with forty.
+     */
+    MemberCount: a.customType({
+      /** With `complete: false`, *at least* this many. Never a ceiling. */
+      count: a.integer().required(),
+      complete: a.boolean().required(),
+    }),
+
     WorkspaceIdentity: a.customType({
       workspaceRef: a.string().required(),
       /** The domain passkeys are bound to. Deployment config, not workspace state. */
@@ -1653,6 +1669,15 @@ const schema = a
       projectScope: a.string().array().required(),
       describedBy: a.string(),
       describedAt: a.string(),
+      /**
+       * Nullable, and null means *unknown*.
+       *
+       * The count is not stored anywhere, so the only thing that can be said
+       * when the query behind it fails is nothing. Absent is that nothing —
+       * distinct from `{ count: 0 }`, which would be a claim that this
+       * workspace has nobody in it.
+       */
+      members: a.ref('MemberCount'),
     }),
 
     VocabularySignal: a.customType({
@@ -2281,7 +2306,23 @@ const schema = a
 
     orient: a
       .query()
-      .arguments({ limit: a.integer(), actorId: a.string() })
+      .arguments({
+        limit: a.integer(),
+        actorId: a.string(),
+        /**
+         * False when the caller already has the workspace's identity and does
+         * not want it assembled again. Absent means it does.
+         *
+         * The connecting session is the one caller that already has it: it
+         * reads `readWorkspaceIdentity` first and renders that, so the block
+         * `orient` would build is counted, paged and then thrown away — and
+         * the count walks the `Member` partition strongly consistent, so it is
+         * the expensive half. A session calling `orient` later sends nothing
+         * and gets the identity, which is how it notices a change without
+         * reconnecting.
+         */
+        withIdentity: a.boolean(),
+      })
       .returns(a.ref('Orientation'))
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),
