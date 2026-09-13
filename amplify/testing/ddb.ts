@@ -45,6 +45,15 @@ export type DdbEvent = {
    */
   index?: string
   /**
+   * What a query asked to be given back: `COUNT`, `ALL_ATTRIBUTES`, and so on.
+   *
+   * What separates a count from the reads beside it. A handler that counts a
+   * partition also reads rows out of it, and a test that only matched on the
+   * table would count both — so an assertion that a count was *not* sent would
+   * be answered by whichever other read happened to go to the same table.
+   */
+  select?: string
+  /**
    * The tables a transaction writes, in the order its actions arrive.
    *
    * A transaction names its tables per action rather than at the top level, so
@@ -119,6 +128,7 @@ export const startDdbProxy = async (upstream: string): Promise<DdbProxy> => {
     let tables: string[] | undefined
     let consistentRead: boolean | undefined
     let index: string | undefined
+    let select: string | undefined
     let transactTables: string[] | undefined
     let parsed: Record<string, unknown> | undefined
     try {
@@ -127,11 +137,13 @@ export const startDdbProxy = async (upstream: string): Promise<DdbProxy> => {
         TableName?: string
         ConsistentRead?: boolean
         IndexName?: string
+        Select?: string
         RequestItems?: Record<string, { ConsistentRead?: boolean }>
         TransactItems?: Record<string, { TableName?: string }>[]
       }
       table = fields.TableName
       index = fields.IndexName
+      select = fields.Select
       consistentRead = fields.ConsistentRead
       if (fields.TransactItems) {
         transactTables = fields.TransactItems.flatMap((action) =>
@@ -156,6 +168,7 @@ export const startDdbProxy = async (upstream: string): Promise<DdbProxy> => {
       tables,
       consistentRead,
       index,
+      select,
       transactTables,
     }
 

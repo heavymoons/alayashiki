@@ -196,6 +196,10 @@ const orientationParts = async (
     const { orient } = await callAppSync<OrientationPayload>(orientQuery, {
       limit: 10,
       actorId: caller.actorId,
+      // Not the identity: `identityFor` read it a moment ago and that is what
+      // gets rendered. Asking for it again costs a strongly consistent walk of
+      // the `Member` partition whose answer this function never reads.
+      withIdentity: false,
     })
 
     // Three lists, in the order a reader should act on them: what is already
@@ -288,6 +292,12 @@ const orientationParts = async (
  * its own failures, so the workspace's ref, label, readers and scope reach the
  * session whether or not the second query answered. Merging them into a single
  * query would trade that away for one round trip.
+ *
+ * Two queries, but the identity is assembled once: the first has it, so the
+ * second says `withIdentity: false` and the resolver skips the workspace row
+ * and the member count rather than counting a number this function discards.
+ * That is why the order above is load-bearing in a second way — the caller
+ * that declines is the one that already asked.
  *
  * Exported so a test can drive both halves through the boundary they actually
  * cross — the AppSync call — rather than re-assembling them itself and proving

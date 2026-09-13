@@ -2306,7 +2306,23 @@ const schema = a
 
     orient: a
       .query()
-      .arguments({ limit: a.integer(), actorId: a.string() })
+      .arguments({
+        limit: a.integer(),
+        actorId: a.string(),
+        /**
+         * False when the caller already has the workspace's identity and does
+         * not want it assembled again. Absent means it does.
+         *
+         * The connecting session is the one caller that already has it: it
+         * reads `readWorkspaceIdentity` first and renders that, so the block
+         * `orient` would build is counted, paged and then thrown away — and
+         * the count walks the `Member` partition strongly consistent, so it is
+         * the expensive half. A session calling `orient` later sends nothing
+         * and gets the identity, which is how it notices a change without
+         * reconnecting.
+         */
+        withIdentity: a.boolean(),
+      })
       .returns(a.ref('Orientation'))
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),

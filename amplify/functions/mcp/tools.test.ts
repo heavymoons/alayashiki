@@ -518,6 +518,28 @@ const selectionOf = (query: string, opening: string): Set<string> => {
   return new Set(flat.split(/\s+/).filter(Boolean))
 }
 
+/**
+ * The other caller of the same document.
+ *
+ * `connectionInstructions` declines the identity because it has one. A session
+ * that calls `orient` later has nothing newer than what it was handed at
+ * connect time, and re-reading `orient` is how it notices the workspace being
+ * described or renamed without reconnecting. So this caller sends nothing, and
+ * the resolver's rule — only an explicit `false` declines — hands it one.
+ */
+describe('calling orient directly', () => {
+  it('says nothing about the identity, and is given one', async () => {
+    callAppSync.mockClear()
+    callAppSync.mockResolvedValue({})
+    await toolByName.get('orient')!.handler({ limit: 5 }, ctx, 0, true)
+    const [, variables] = callAppSync.mock.calls[0] as [string, Record<string, unknown>]
+
+    // Absent rather than `true`: sending nothing is what keeps every caller
+    // that has not been taught about this on the served side of the gate.
+    expect(variables).not.toHaveProperty('withIdentity')
+  })
+})
+
 describe('both identity selections ask for the member count', () => {
   it.each([
     ['the identity query, which is what initialize renders', identityQuery, 'readWorkspaceIdentity'],

@@ -174,6 +174,36 @@ describe('when orientation cannot be read', () => {
 })
 
 /**
+ * What the connecting session pays for, and what it declines.
+ *
+ * The identity reaches it from `readWorkspaceIdentity`, which counts the
+ * workspace's members. `orient` would count them again, strongly consistent,
+ * up to twenty pages — and this function reads only `owed` and `context`, so
+ * the second number is walked and then dropped. Asserted on the variables
+ * because that is what reaches the resolver: the selection cannot carry it,
+ * since the payload the `@function` transformer builds has no `info` in it.
+ */
+describe('what the second query is asked for', () => {
+  it('declines the identity, having just rendered one', async () => {
+    answering(() => ORIENT)
+    callAppSync.mockClear()
+    await connectionInstructions(caller)
+
+    const orientCall = (callAppSync.mock.calls as [string, Record<string, unknown>][]).find(
+      (call) => call[0].includes('orient('),
+    )
+    expect(orientCall).toBeDefined()
+    const [document, variables] = orientCall!
+    expect(variables.withIdentity).toBe(false)
+    // The document still selects it, and still declares the variable. Taking
+    // the field out of the selection would change nothing about what the
+    // resolver does — it would only stop the answer carrying what it built.
+    expect(document).toContain('$withIdentity: Boolean')
+    expect(document).toContain('identity {')
+  })
+})
+
+/**
  * A field the resolver fills and the query does not ask for.
  *
  * AppSync answers the selection and nothing else, so a field added to the

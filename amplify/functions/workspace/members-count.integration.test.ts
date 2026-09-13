@@ -53,6 +53,33 @@ const describeIt = () =>
 const oriented = async (): Promise<Identity> =>
   ((await asAdmin(objects, 'Query', 'orient')) as { identity: Identity }).identity
 
+/** `orient`, whichever way the caller asked about the identity. */
+const orientAsking = (args: Record<string, unknown>) =>
+  asAdmin(objects, 'Query', 'orient', args) as Promise<{ identity?: Identity | null }>
+
+/**
+ * The counts sent while something runs, and nothing else the handler reads.
+ *
+ * `Select: 'COUNT'` rather than the table alone: `requireMember` resolves the
+ * caller out of the same partition, and a hook that matched on `Member` would
+ * count that too — so "no count was sent" would be answered by a read that has
+ * nothing to do with counting.
+ */
+const countsDuring = async (run: () => Promise<unknown>): Promise<number> => {
+  let counts = 0
+  proxy.onRequest = (event) => {
+    if (event.operation === 'Query' && event.table === memberTable && event.select === 'COUNT') {
+      counts += 1
+    }
+  }
+  try {
+    await run()
+  } finally {
+    proxy.onRequest = undefined
+  }
+  return counts
+}
+
 const put = (memberId: string, status: 'active' | 'banned', role = 'member') =>
   db.send(
     new PutCommand({
@@ -241,6 +268,43 @@ describe.skipIf(!available)('counting the people in a workspace', () => {
       .find((line) => line.startsWith('Kept for:'))
     // Unknown is not zero and not one, so the line says nothing about people.
     expect(keptFor).toBe('Kept for:     an organization (organization)')
+  })
+
+  /*
+   * What the MCP connection declines, measured rather than asserted about.
+   *
+   * A connecting session reads `readWorkspaceIdentity` first and renders that,
+   * then calls `orient` for what is owed. Both counted the members, and the
+   * second number was walked — strongly consistent, up to twenty pages — and
+   * then thrown away, so every connection paid for the count twice.
+   *
+   * Both halves, because "zero" on its own would pass just as happily against
+   * a build that had stopped counting altogether.
+   */
+  it('sends no count when the caller says it already has the identity', async () => {
+    await put('bbb', 'active')
+
+    let answer: { identity?: Identity | null } | undefined
+    const counts = await countsDuring(async () => {
+      answer = await orientAsking({ withIdentity: false })
+    })
+
+    expect(counts).toBe(0)
+    expect(answer?.identity ?? undefined).toBeUndefined()
+  })
+
+  it('sends exactly one when nobody said otherwise', async () => {
+    await put('bbb', 'active')
+
+    let answer: { identity?: Identity | null } | undefined
+    const counts = await countsDuring(async () => {
+      answer = await orientAsking({})
+    })
+
+    // One walk, not none and not two. Absent means yes, so the web UI and every
+    // client that predates the argument keep the identity they had.
+    expect(counts).toBe(1)
+    expect(answer?.identity?.members).toEqual({ count: 2, complete: true })
   })
 
   it('answers the same on all three paths, which share no code between two of them', async () => {

@@ -3154,7 +3154,7 @@ const listRevisions = async (event: ResolverEvent<HistoryArgs>) => {
   }
 }
 
-type OrientArgs = { actorId?: string | null; limit?: number | null }
+type OrientArgs = { actorId?: string | null; limit?: number | null; withIdentity?: boolean | null }
 
 /**
  * What this workspace is like, right now.
@@ -3390,23 +3390,48 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
 
   const vocabulary = await vocabularyInUse(ORIENT_TAGS_PER_NAMESPACE)
 
-  const workspace = await loadWorkspace()
+  /*
+   * The workspace's own identity, unless the caller said it already has it.
+   *
+   * Only an explicit `false` declines, so the web UI, an older client and a
+   * test driving this resolver directly are all served — the same direction
+   * `withLately` leans, and for the same reason. The one caller that declines
+   * is the MCP connection, which read `readWorkspaceIdentity` a moment ago and
+   * renders that: assembling this block for it means a `GetItem` and a
+   * strongly consistent walk of the `Member` partition, up to twenty pages,
+   * whose answer is then dropped on the floor.
+   *
+   * An argument rather than the selection set: the mapping template the
+   * `@function` transformer generates carries `typeName`, `fieldName`,
+   * `arguments`, `identity`, `source`, `request` and `prev`, and no `info` for
+   * a selection to travel in.
+   */
+  const identity =
+    event.arguments?.withIdentity === false
+      ? undefined
+      : await (async () => {
+          const workspace = await loadWorkspace()
+          return {
+            // Through the same path as everything else: a row that predates the
+            // field is backfilled here rather than reported as having no
+            // identity.
+            workspaceRef: ref,
+            label: workspace.label as string | undefined,
+            purpose: workspace.purpose as string | undefined,
+            projectScope: (workspace.projectScope ?? []) as string[],
+            describedBy: workspace.describedBy as string | undefined,
+            describedAt: workspace.describedAt as string | undefined,
+            // The same count `readWorkspaceIdentity` answers with, through the
+            // same helper. This block assembles the identity a second time — it
+            // is a different Lambda and shares no code with the one that does —
+            // so a field added there and not here is a field `orient` alone
+            // never carries.
+            members: await countActiveMembers(client, table('MEMBER_TABLE')),
+          }
+        })()
+
   return {
-    identity: {
-      // Through the same path as everything else: a row that predates the field
-      // is backfilled here rather than reported as having no identity.
-      workspaceRef: ref,
-      label: workspace.label as string | undefined,
-      purpose: workspace.purpose as string | undefined,
-      projectScope: (workspace.projectScope ?? []) as string[],
-      describedBy: workspace.describedBy as string | undefined,
-      describedAt: workspace.describedAt as string | undefined,
-      // The same count `readWorkspaceIdentity` answers with, through the same
-      // helper. This block assembles the identity a second time — it is a
-      // different Lambda and shares no code with the one that does — so a field
-      // added there and not here is a field `orient` alone never carries.
-      members: await countActiveMembers(client, table('MEMBER_TABLE')),
-    },
+    identity,
     workspaceGuide: await guideOf(WORKSPACE_GUIDE_OBJECT_ID),
     personalGuide: await guideOf(personalGuideObjectId(member.memberId)),
     // Neither list claims to be complete, and neither carries a total: a single
