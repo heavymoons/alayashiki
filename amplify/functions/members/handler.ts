@@ -13,10 +13,18 @@ import {
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb'
 
-import { WORKSPACE_ID } from '../../shared/constants'
+import {
+  MAX_MEMBER_PAGE_SIZE,
+  MAX_PENDING_PAGE_SIZE,
+  MEMBER_PAGE_SIZE,
+  PENDING_PAGE_SIZE,
+  WORKSPACE_ID,
+} from '../../shared/constants'
+import { openCursor, sealCursor } from '../../shared/decisions'
 import { newId } from '../../shared/ids'
 import { apiKeyMemberPk } from '../../shared/keys'
 import { cancelledGuard } from '../shared/conflict'
+import { ensureWorkspaceRef } from '../shared/workspace'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
 const cognito = new CognitoIdentityProviderClient({})
@@ -85,44 +93,144 @@ const membershipEvent = (args: {
 })
 
 /**
- * Everyone in the workspace, and everyone waiting to be let in.
+ * This deployment's ref, resolved once per container.
  *
- * The waiting ones have no row here: an unapproved sign-up is a Cognito user in
- * `UNCONFIRMED` and nothing else, which is what makes the gate cheap — they
- * hold no token, so nothing of theirs can reach the data at all.
+ * The cursors below are sealed with it, so that one issued by a different
+ * alayashiki is refused rather than read as a position in this one. It never
+ * changes after the first write; cached at module scope, as the objects
+ * function caches it.
  */
-const listMembers = async (event: ResolverEvent<unknown>) => {
-  await requireAdmin(event)
+let cachedRef: string | undefined
+const workspaceRef = async (): Promise<string> => {
+  cachedRef ??= await ensureWorkspaceRef(db, table('WORKSPACE_TABLE'))
+  return cachedRef
+}
 
-  const { Items } = await db.send(
+/**
+ * Opens a cursor for one of the two listings here, refusing what that listing
+ * did not issue.
+ *
+ * **An unsealed cursor is refused, not restarted.** `openCursor` restarts on
+ * one because older listings did hand out unsealed cursors, and a caller still
+ * holding one has done nothing wrong. Neither of these listings ever issued
+ * one, so no honest caller can hold one — and restarting would be worse than
+ * wrong here: the screen appends what comes back, so a restart would show the
+ * first page a second time beneath itself.
+ *
+ * **The other listing's cursor is refused too**, told apart by the shape of
+ * `k`: `{memberKey}` for the members, `{pendingToken}` for the sign-ups. Both
+ * are sealed with the same ref, so the ref alone cannot tell them apart, and
+ * either one handed to the wrong listing would otherwise reach DynamoDB or
+ * Cognito as a position it never was.
+ */
+const openListingCursor = (
+  ref: string,
+  cursor: string | null | undefined,
+  listing: string,
+): Record<string, unknown> | undefined => {
+  // Through `openCursor`, so a cursor from a different deployment is refused
+  // here exactly as it is by every other listing.
+  const opened = openCursor(ref, cursor)
+  if (opened.kind === 'none') return undefined
+  if (opened.kind === 'legacy') {
+    throw new Error(
+      `this cursor was not issued by ${listing}; ask again without one to start from the beginning`,
+    )
+  }
+  return typeof opened.k === 'object' && opened.k !== null
+    ? (opened.k as Record<string, unknown>)
+    : {}
+}
+
+const foreignCursor = (listing: string): Error =>
+  new Error(`this cursor belongs to a different listing; pass back the one ${listing} gave you`)
+
+type PageArgs = { limit?: number | null; cursor?: string | null }
+
+/**
+ * Everyone in the workspace, a page at a time.
+ *
+ * Ordered by `memberId`, which is a UUID, so the order means nothing; what it
+ * promises is that the pages do not overlap and, followed to the end, leave
+ * nobody out. **The end is the absence of a cursor and nothing else.** A page
+ * that stopped exactly on the last row still carries `LastEvaluatedKey`, and
+ * the page after it is empty — deciding the end from how many rows came back
+ * would drop the rows of every page that happened to come back short.
+ */
+const listMembers = async (event: ResolverEvent<PageArgs>) => {
+  await requireAdmin(event)
+  const limit = Math.min(event.arguments?.limit ?? MEMBER_PAGE_SIZE, MAX_MEMBER_PAGE_SIZE)
+
+  const ref = await workspaceRef()
+  const k = openListingCursor(ref, event.arguments?.cursor, 'listMembers')
+  const memberKey = k?.memberKey
+  if (k && (typeof memberKey !== 'object' || memberKey === null)) {
+    throw foreignCursor('listMembers')
+  }
+
+  const { Items, LastEvaluatedKey } = await db.send(
     new QueryCommand({
       TableName: table('MEMBER_TABLE'),
       KeyConditionExpression: 'workspaceId = :ws',
       ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
-    }),
-  )
-
-  const pending = await cognito.send(
-    new ListUsersCommand({
-      UserPoolId: process.env.USER_POOL_ID,
-      Filter: 'cognito:user_status = "UNCONFIRMED"',
-      Limit: 60,
+      Limit: limit,
+      ExclusiveStartKey: memberKey as Record<string, unknown> | undefined,
     }),
   )
 
   return {
-    members: (Items ?? []).map((item) => ({
+    items: (Items ?? []).map((item) => ({
       memberId: String(item.memberId),
       email: item.email ? String(item.email) : undefined,
       role: String(item.role),
       status: String(item.status),
       createdAt: String(item.createdAt),
     })),
-    pending: (pending.Users ?? []).map((user) => ({
+    cursor: LastEvaluatedKey ? sealCursor(ref, { memberKey: LastEvaluatedKey }) : undefined,
+  }
+}
+
+/**
+ * Everyone waiting to be let in, a page at a time.
+ *
+ * The waiting ones have no row here: an unapproved sign-up is a Cognito user in
+ * `UNCONFIRMED` and nothing else, which is what makes the gate cheap — they
+ * hold no token, so nothing of theirs can reach the data at all.
+ *
+ * **One `ListUsers` request per call**, with the token that came in passed on
+ * and the token that came back handed out. Nothing loops, so nothing needs a
+ * ceiling on how many pages one call reads. A page with fewer users than
+ * `limit` may still have more behind it — the `Limit` section of the ListUsers
+ * API reference says so — which is why only the token decides whether there is
+ * a next page.
+ */
+const listPendingSignUps = async (event: ResolverEvent<PageArgs>) => {
+  await requireAdmin(event)
+  const limit = Math.min(event.arguments?.limit ?? PENDING_PAGE_SIZE, MAX_PENDING_PAGE_SIZE)
+
+  const ref = await workspaceRef()
+  const k = openListingCursor(ref, event.arguments?.cursor, 'listPendingSignUps')
+  const pendingToken = k?.pendingToken
+  if (k && typeof pendingToken !== 'string') throw foreignCursor('listPendingSignUps')
+
+  const page = await cognito.send(
+    new ListUsersCommand({
+      UserPoolId: process.env.USER_POOL_ID,
+      Filter: 'cognito:user_status = "UNCONFIRMED"',
+      Limit: limit,
+      PaginationToken: pendingToken as string | undefined,
+    }),
+  )
+
+  return {
+    items: (page.Users ?? []).map((user) => ({
       username: String(user.Username),
       email: user.Attributes?.find((attribute) => attribute.Name === 'email')?.Value ?? undefined,
       requestedAt: user.UserCreateDate?.toISOString() ?? undefined,
     })),
+    cursor: page.PaginationToken
+      ? sealCursor(ref, { pendingToken: page.PaginationToken })
+      : undefined,
   }
 }
 
@@ -534,7 +642,9 @@ const listAuditEvents = async (event: ResolverEvent<EventsArgs>) => {
 export const handler = async (event: ResolverEvent<never>) => {
   switch (event.fieldName) {
     case 'listMembers':
-      return listMembers(event)
+      return listMembers(event as unknown as ResolverEvent<PageArgs>)
+    case 'listPendingSignUps':
+      return listPendingSignUps(event as unknown as ResolverEvent<PageArgs>)
     case 'approveMember':
       return approveMember(event as unknown as ResolverEvent<ApproveArgs>)
     case 'setMemberRole':

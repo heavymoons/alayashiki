@@ -1224,9 +1224,28 @@ const schema = a
       requestedAt: a.string(),
     }),
 
-    MemberList: a.customType({
-      members: a.ref('MemberSummary').array().required(),
-      pending: a.ref('PendingMember').array().required(),
+    /**
+     * One page of the members, plus the cursor that says whether more remains.
+     *
+     * The absence of a cursor is the only end. A page that carries one may be
+     * followed by an empty page: DynamoDB's `LastEvaluatedKey` says where the
+     * read stopped, not that anything lies beyond it.
+     */
+    MemberPage: a.customType({
+      items: a.ref('MemberSummary').array().required(),
+      cursor: a.string(),
+    }),
+
+    /**
+     * One page of the sign-ups waiting for approval, and the cursor to the next.
+     *
+     * Its own page and its own cursor rather than a second half of `MemberPage`:
+     * the two lists come from two places, and reading more of one should not
+     * mean reading the other again.
+     */
+    PendingPage: a.customType({
+      items: a.ref('PendingMember').array().required(),
+      cursor: a.string(),
     }),
 
     MembershipChange: a.customType({
@@ -1991,9 +2010,25 @@ const schema = a
       .handler(a.handler.function(artifacts))
       .authorization((allow) => [allow.authenticated()]),
 
+    /**
+     * Everyone in the workspace, a page at a time.
+     *
+     * `allow.authenticated()` says only that the caller signed in to this
+     * deployment. Whether they administer is `requireAdmin`'s to decide, from
+     * the caller's own `Member` row, in the resolver.
+     */
     listMembers: a
       .query()
-      .returns(a.ref('MemberList'))
+      .arguments({ limit: a.integer(), cursor: a.string() })
+      .returns(a.ref('MemberPage'))
+      .handler(a.handler.function(members))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** Everyone waiting to be let in, a page at a time. Admin-only, as `listMembers` is. */
+    listPendingSignUps: a
+      .query()
+      .arguments({ limit: a.integer(), cursor: a.string() })
+      .returns(a.ref('PendingPage'))
       .handler(a.handler.function(members))
       .authorization((allow) => [allow.authenticated()]),
 

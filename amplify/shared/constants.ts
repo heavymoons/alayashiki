@@ -122,6 +122,27 @@ export const MAX_WORKSPACE_DESCRIPTION_BYTES = 2048
 export const MEMBER_COUNT_MAX_PAGES = 20
 
 /**
+ * One page of `listMembers`, and the most a caller may ask for in one.
+ *
+ * Fifty, the same first page `listPendingSignUps` gives, because both lists sit
+ * on one screen and fill at the same rate. The ceiling is `DRIVE_PAGE_SIZE`'s
+ * hundred: a larger request is clamped rather than refused, and what it would
+ * have read is still reachable by the cursor.
+ */
+export const MEMBER_PAGE_SIZE = 50
+export const MAX_MEMBER_PAGE_SIZE = 100
+
+/**
+ * One page of `listPendingSignUps`, and the most a caller may ask for in one.
+ *
+ * The ceiling is Cognito's rather than ours: `ListUsers` takes at most sixty
+ * per request, and each call of the listing is exactly one request. Clamped
+ * rather than refused, like `MAX_MEMBER_PAGE_SIZE`.
+ */
+export const PENDING_PAGE_SIZE = 50
+export const MAX_PENDING_PAGE_SIZE = 60
+
+/**
  * What the whole of `initialize.instructions` may come to, in UTF-8 bytes.
  *
  * Clients truncate, and the one this was measured against cut at about ten
