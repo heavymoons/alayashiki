@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { formatDay } from '@/lib/dates'
+import { canLoadMore, empty, settle, type Answer, type Shown } from '@/lib/listing'
 import { useLocale, useT } from '@/lib/locale'
 import { contentKeepsCriteria, criteriaIn, dueAtFromInput, dueAtInputValue } from '@/lib/tasks'
 // The same token check the file screen uses, and deliberately the same one: two
@@ -62,7 +63,7 @@ export default function Tasks() {
   const t = useT()
   const locale = useLocale()
   const [status, setStatus] = useState<(typeof STATUSES)[number]>('inbox')
-  const [tasks, setTasks] = useState<Task[]>([])
+  const [shown, setShown] = useState<Shown<Task>>(() => empty())
   // The form for capturing and the form for editing keep their own fields.
   // Shared, tapping a row to check something threw away a half-typed capture.
   const [title, setTitle] = useState('')
@@ -75,6 +76,9 @@ export default function Tasks() {
   const [editStatus, setEditStatus] = useState<(typeof STATUSES)[number]>('inbox')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  /** A reload is in flight, whichever path began it: the viewer effect, a tab, a save or a retry. */
+  const [reloading, setReloading] = useState(false)
+  const [fetchingMore, setFetchingMore] = useState(false)
 
   /*
    * Which listing and which task the screen is waiting for.
@@ -87,31 +91,100 @@ export default function Tasks() {
    */
   const listed = useRef(0)
   const opened = useRef<string | null>(null)
+  /** The cursor being fetched from, so a second click cannot ask for it again. */
+  const paging = useRef<string | null>(null)
 
   useEffect(() => {
     if (!viewer) return
     void (async () => {
-      await load(status, listed.current)
+      await load(status)
     })()
     // The status filter drives its own reload below.
   }, [viewer])
 
-  const load = async (which: (typeof STATUSES)[number], token: number) => {
-    const { data, errors } = await client.queries.listTasks({ status: which, limit: 50 })
-    if (!applies(token, listed.current)) return
-    if (errors?.length) {
-      setError(errors[0]?.message ?? 'listTasks failed')
-      return
+  /**
+   * `listed` is the listing's generation: moved on by every reload, and an
+   * answer carrying an older one is dropped by `settle`.
+   */
+  const apply = (answer: Answer<Task>, startedUnder: number) => {
+    const current = listed.current
+    setShown((shown) => settle(shown, answer, startedUnder, current))
+  }
+
+  /**
+   * The first page of one tab, replacing the list and its cursor — the cursor
+   * belongs to the tab it was read from. If it fails, the tasks on screen are
+   * kept but marked stale, so More stops offering pages that would be dropped and
+   * the screen offers to load them again.
+   */
+  const load = async (which: (typeof STATUSES)[number]) => {
+    const started = (listed.current += 1)
+    setReloading(true)
+    try {
+      const { data, errors } = await client.queries.listTasks({ status: which, limit: 50 })
+      if (errors?.length) {
+        console.error('reloading the tasks failed', which, errors)
+        setError(errors[0]?.message ?? 'listTasks failed')
+        apply({ kind: 'reload-failed' }, started)
+        return
+      }
+      apply(
+        { kind: 'reset', page: { items: (data?.items ?? []) as Task[], cursor: data?.cursor } },
+        started,
+      )
+    } catch (cause) {
+      console.error('reloading the tasks threw', which, cause)
+      setError(cause instanceof Error ? cause.message : 'reloading the tasks failed')
+      apply({ kind: 'reload-failed' }, started)
+    } finally {
+      // Only the latest reload says none is in flight.
+      if (listed.current === started) setReloading(false)
     }
-    setTasks((data?.items ?? []) as Task[])
   }
 
   const show = async (which: (typeof STATUSES)[number]) => {
-    listed.current += 1
     setStatus(which)
     setError(null)
-    await load(which, listed.current)
+    await load(which)
   }
+
+  /** Loads the tab again after a reload failed, from the button beside the notice. */
+  const retry = () => {
+    setError(null)
+    void load(status)
+  }
+
+  /** The next page of this tab, added beneath what is already shown. */
+  const loadMore = async () => {
+    const cursor = shown.list.cursor
+    // The same page twice adds the same rows twice, and a click landing before
+    // the button re-renders as disabled is the ordinary way that happens.
+    if (!cursor || !canLoadMore(shown, { busy, reloading }) || paging.current === cursor) return
+    // The generation of the list this cursor was read from, not the counter.
+    const started = shown.generation
+    paging.current = cursor
+    setFetchingMore(true)
+    try {
+      const { data, errors } = await client.queries.listTasks({ status, limit: 50, cursor })
+      if (errors?.length) {
+        console.error('loading more tasks failed', status, errors)
+        setError(errors[0]?.message ?? 'listTasks failed')
+        return
+      }
+      apply(
+        { kind: 'append', page: { items: (data?.items ?? []) as Task[], cursor: data?.cursor } },
+        started,
+      )
+    } catch (cause) {
+      console.error('loading more tasks threw', status, cause)
+      setError(cause instanceof Error ? cause.message : 'loading more tasks failed')
+    } finally {
+      paging.current = null
+      setFetchingMore(false)
+    }
+  }
+
+  const tasks = shown.list.items
 
   const closeDetail = () => {
     opened.current = null
@@ -215,8 +288,9 @@ export default function Tasks() {
       }
       closeDetail()
       // Reload the tab that is showing, which a status change may have just
-      // taken the task out of.
-      await load(status, listed.current)
+      // taken the task out of. A reload, so it moves the generation on: a page
+      // of the list it replaces arriving after it is dropped.
+      await load(status)
     } finally {
       setBusy(false)
     }
@@ -343,7 +417,11 @@ export default function Tasks() {
           decided in the detail, because six states are six buttons on every
           row, and six buttons do not fit a phone. */}
       <ul className="rows stack">
-        {tasks.length === 0 ? <p className="hint">Nothing here.</p> : null}
+        {/* Empty and ended, not merely empty: deleted tasks are dropped after a
+            page is read, so a page can hold no rows and still have more after it. */}
+        {tasks.length === 0 && shown.list.cursor === null ? (
+          <p className="hint">Nothing here.</p>
+        ) : null}
         {tasks.map((task) => (
           <li key={task.objectId}>
             <button type="button" className="link" onClick={() => open(task)}>
@@ -354,6 +432,24 @@ export default function Tasks() {
           </li>
         ))}
       </ul>
+      {shown.list.cursor && !shown.stale ? (
+        <button
+          type="button"
+          disabled={!canLoadMore(shown, { busy, reloading }) || fetchingMore}
+          onClick={() => void loadMore()}
+        >
+          More tasks
+        </button>
+      ) : null}
+      {shown.stale ? (
+        <p className="hint">
+          These tasks are as they were before loading them again failed, and more of them cannot be
+          shown until they load.{' '}
+          <button type="button" disabled={busy || reloading} onClick={retry}>
+            Load again
+          </button>
+        </p>
+      ) : null}
     </Chrome>
   )
 }

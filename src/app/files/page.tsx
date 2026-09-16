@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { formatMoment } from '@/lib/dates'
+import { canLoadMore, empty, settle, type Answer, type Shown } from '@/lib/listing'
 import { useLocale, useT } from '@/lib/locale'
 import {
   type PurgeRefusal,
@@ -72,7 +73,10 @@ export default function Files() {
   const [trail, setTrail] = useState<{ objectId: string; title: string }[]>([
     { objectId: ROOT, title: 'root' },
   ])
-  const [entries, setEntries] = useState<Entry[]>([])
+  const [shown, setShown] = useState<Shown<Entry>>(() => empty())
+  /** A directory listing is being loaded from its first page. Only the latest load clears it. */
+  const [reloading, setReloading] = useState(false)
+  const [fetchingMoreEntries, setFetchingMoreEntries] = useState(false)
   const [name, setName] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -120,6 +124,20 @@ export default function Files() {
   const showing = useRef<string | null>(null)
   /** The page of history in flight, so a second click on the same one does nothing. */
   const paging = useRef<string | null>(null)
+  /*
+   * The directory listing's generation, moved on by every load of its first
+   * page — walking somewhere, and every refresh after a write too.
+   *
+   * Not `walkedTo`. That one answers "is the reader still standing where this
+   * began", and a refresh must not advance it: two writes in the same directory
+   * would each drop the other's refresh as though the reader had walked away.
+   * This one answers "is the list on screen still the one this page belongs
+   * to", and a refresh has to advance it: the next page of the list a refresh
+   * replaced would otherwise be appended beneath the list that replaced it.
+   */
+  const listed = useRef(0)
+  /** The directory page in flight, so a second click on the same one does nothing. */
+  const pagingEntries = useRef<string | null>(null)
 
   const here = trail[trail.length - 1]?.objectId ?? ROOT
 
@@ -139,19 +157,97 @@ export default function Files() {
    * answer to the place they left stale.
    */
   const load = async (parentObjectId: string, token: number, latest?: Entry) => {
-    const { data, errors } = await client.queries.listDirectory({ parentObjectId, limit: 100 })
+    // A refresh for a directory already left is not begun at all. Begun, it would
+    // move the listing's generation on and drop the load of the place the reader
+    // is standing in now.
     if (!applies(token, walkedTo.current)) return
-    if (errors?.length) {
-      setError(errors[0]?.message ?? 'listDirectory failed')
+    const started = (listed.current += 1)
+    setReloading(true)
+    try {
+      const { data, errors } = await client.queries.listDirectory({ parentObjectId, limit: 100 })
+      if (!applies(token, walkedTo.current)) return
+      if (errors?.length) {
+        console.error('listing the directory failed', parentObjectId, errors)
+        setError(errors[0]?.message ?? 'listDirectory failed')
+        apply({ kind: 'reload-failed' }, started)
+        return
+      }
+      const items = (data?.items ?? []) as Entry[]
+      // `byParentName` is an index, and an index is not readable the instant the
+      // write that fills it returns. A file that was just committed is folded in
+      // from what the commit said, so the moment somebody is watching for it is
+      // not the moment it is missing. The first page only: it is where the list
+      // starts, and a later page is no place to put it.
+      apply(
+        {
+          kind: 'reset',
+          page: {
+            items: latest ? withLatest(items, latest, (entry) => entry.objectId) : items,
+            cursor: data?.cursor,
+          },
+        },
+        started,
+      )
+    } catch (cause) {
+      console.error('listing the directory threw', parentObjectId, cause)
+      if (!applies(token, walkedTo.current)) return
+      setError(cause instanceof Error ? cause.message : 'listing the directory failed')
+      apply({ kind: 'reload-failed' }, started)
+    } finally {
+      if (listed.current === started) setReloading(false)
+    }
+  }
+
+  const apply = (answer: Answer<Entry>, startedUnder: number) => {
+    const current = listed.current
+    setShown((shown) => settle(shown, answer, startedUnder, current))
+  }
+
+  /** Loads the directory again after a load failed, from the button beside the notice. */
+  const retryEntries = () => {
+    setError(null)
+    void load(here, walkedTo.current)
+  }
+
+  /** The next page of this directory, added beneath what is already shown. */
+  const loadMoreEntries = async () => {
+    const cursor = shown.list.cursor
+    if (
+      !cursor ||
+      !canLoadMore(shown, { busy, reloading }) ||
+      pagingEntries.current === cursor
+    ) {
       return
     }
-    const items = (data?.items ?? []) as Entry[]
-    // `byParentName` is an index, and an index is not readable the instant the
-    // write that fills it returns. A file that was just committed is folded in
-    // from what the commit said, so the moment somebody is watching for it is
-    // not the moment it is missing.
-    setEntries(latest ? withLatest(items, latest, (entry) => entry.objectId) : items)
+    // The generation of the list this cursor was read from, not the counter.
+    const started = shown.generation
+    pagingEntries.current = cursor
+    setFetchingMoreEntries(true)
+    try {
+      const { data, errors } = await client.queries.listDirectory({
+        parentObjectId: here,
+        limit: 100,
+        cursor,
+      })
+      if (errors?.length) {
+        console.error('listing more of the directory failed', here, errors)
+        setError(errors[0]?.message ?? 'listDirectory failed')
+        return
+      }
+      apply(
+        { kind: 'append', page: { items: (data?.items ?? []) as Entry[], cursor: data?.cursor } },
+        started,
+      )
+    } catch (cause) {
+      console.error('listing more of the directory threw', here, cause)
+      setError(cause instanceof Error ? cause.message : 'listing more of the directory failed')
+    } finally {
+      pagingEntries.current = null
+      setFetchingMoreEntries(false)
+    }
   }
+
+  const entries = shown.list.items
 
   const closeDetail = () => {
     chose.current += 1
@@ -695,7 +791,11 @@ export default function Files() {
       {error ? <p className="error">{error}</p> : null}
 
       <ul className="rows">
-        {entries.length === 0 ? <p className="hint">This directory is empty.</p> : null}
+        {/* Empty and ended, not merely empty: deleted entries are dropped after a
+            page is read, so a page can hold no rows and still have more after it. */}
+        {entries.length === 0 && shown.list.cursor === null ? (
+          <p className="hint">This directory is empty.</p>
+        ) : null}
         {entries.map((entry) => (
           <li key={entry.objectId}>
             {entry.kind === 'directory' ? (
@@ -735,6 +835,24 @@ export default function Files() {
           </li>
         ))}
       </ul>
+      {shown.list.cursor && !shown.stale ? (
+        <button
+          type="button"
+          disabled={!canLoadMore(shown, { busy, reloading }) || fetchingMoreEntries}
+          onClick={() => void loadMoreEntries()}
+        >
+          More entries
+        </button>
+      ) : null}
+      {shown.stale ? (
+        <p className="hint">
+          This directory is as it was before loading it again failed, and more of it cannot be
+          shown until it loads.{' '}
+          <button type="button" disabled={busy || reloading} onClick={retryEntries}>
+            Load again
+          </button>
+        </p>
+      ) : null}
 
       {opened ? (
         <section className="detail">
