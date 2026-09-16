@@ -1,0 +1,11 @@
+{
+  "auth": {
+    "aws_region": "us-east-1"
+  },
+  "data": {
+    "url": "https://example.invalid/graphql"
+  },
+  "custom": {
+    "mcpEndpoint": "https://example.invalid/mcp"
+  }
+}

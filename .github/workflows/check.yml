@@ -19,6 +19,14 @@
 # starts before the container is listening reports every integration test
 # skipped and goes green having checked nothing. So the job waits for an answer
 # before it runs anything, and gives up rather than waiting forever.
+#
+# **`lint` and `build` need an `amplify_outputs.json`, and no checkout has one.**
+# It is deployment output, never tracked, and the app imports it: `tsc` cannot
+# type the import and `next build` cannot load the config without it. So those
+# two copy in `.github/ci/outputs.json`, whose values are placeholders that reach
+# nothing. It holds only the three properties the code reads by name, not the
+# whole shape, and that is deliberate: when the code starts reading a fourth, the
+# check fails naming it, which is the prompt to add it here.
 name: Check
 
 on:
@@ -52,6 +60,8 @@ jobs:
           node-version-file: .nvmrc
       - run: corepack enable
       - run: pnpm install --frozen-lockfile
+      - name: Stand in for the deployment's outputs
+        run: cp .github/ci/outputs.json amplify_outputs.json
       - run: pnpm lint
 
   build:
@@ -63,6 +73,8 @@ jobs:
           node-version-file: .nvmrc
       - run: corepack enable
       - run: pnpm install --frozen-lockfile
+      - name: Stand in for the deployment's outputs
+        run: cp .github/ci/outputs.json amplify_outputs.json
       - run: pnpm build
 
   integration:

@@ -113,6 +113,12 @@ Node のバージョンを [.nvmrc](.nvmrc) から取り、`--frozen-lockfile` �
 このテスト群は失敗せず skip します。1秒早く始まった実行は統合テストを全件 skip と
 報告し、何も確かめないまま緑になります。待機は60秒で諦めます。
 
+`lint` と `build` は最初に [.github/ci/outputs.json](.github/ci/outputs.json) を
+`amplify_outputs.json` にコピーします。アプリがこのファイルを import しているのに、
+checkout には存在しないからです。値はプレースホルダです。コードが名前で読んでいる
+プロパティだけを持たせてあるので、変更が別のプロパティを読み始めると `lint` が
+`Property '…' does not exist` で落ちます。そのプロパティをそこへ足してください。
+
 ## sandbox
 
 ```sh

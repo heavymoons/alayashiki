@@ -122,6 +122,12 @@ because a suite that finds nothing listening skips rather than fails: a run that
 started a second too early would report every integration test skipped, and go
 green having checked nothing. The wait gives up after sixty seconds.
 
+`lint` and `build` copy [.github/ci/outputs.json](.github/ci/outputs.json) to
+`amplify_outputs.json` first, because the app imports that file and no checkout
+has one. Its values are placeholders. It carries only the properties the code
+reads by name, so if a change starts reading another, `lint` fails with
+`Property '…' does not exist` — add that property there.
+
 ## A sandbox
 
 ```sh
