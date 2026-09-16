@@ -7,7 +7,13 @@ import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { formatMoment } from '@/lib/dates'
 import { useLocale, useT } from '@/lib/locale'
-import { emptyListing, settle, type ListingAnswer, type MemberListing } from '@/lib/member-listing'
+import {
+  canLoadMore,
+  emptyListing,
+  settle,
+  type ListingAnswer,
+  type MemberListing,
+} from '@/lib/member-listing'
 import { useViewer } from '@/lib/viewer'
 
 type MemberRow = {
@@ -30,6 +36,8 @@ export default function Members() {
   const [listing, setListing] = useState<Shown>(() => emptyListing())
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  /** A reload is in flight, whichever path began it: the viewer effect, an action or a retry. */
+  const [reloading, setReloading] = useState(false)
   const [fetchingMore, setFetchingMore] = useState({ members: false, pending: false })
   /** Moved on by every reload; an answer carrying an older generation is dropped. */
   const generation = useRef(0)
@@ -51,35 +59,58 @@ await reload()
     setListing((shown) => settle(shown, answer, startedUnder, current))
   }
 
-  /** First pages of both lists, replacing both lists and both cursors. */
+  /**
+   * First pages of both lists, replacing both lists and both cursors. If either
+   * fails, the lists on screen are kept but marked stale, so More stops offering
+   * pages that would be dropped and the screen offers to load them again.
+   */
   const reload = async () => {
     const started = (generation.current += 1)
-    const [members, pending] = await Promise.all([
-      client.queries.listMembers({}),
-      client.queries.listPendingSignUps({}),
-    ])
-    if (members.errors?.length) {
-      setError(members.errors[0]?.message ?? 'listMembers failed')
-      return
-    }
-    if (pending.errors?.length) {
-      setError(pending.errors[0]?.message ?? 'listPendingSignUps failed')
-      return
-    }
-    apply(
-      {
-        kind: 'reset',
-        members: {
-          items: (members.data?.items ?? []) as MemberRow[],
-          cursor: members.data?.cursor,
+    setReloading(true)
+    try {
+      const [members, pending] = await Promise.all([
+        client.queries.listMembers({}),
+        client.queries.listPendingSignUps({}),
+      ])
+      const failures = [
+        members.errors?.length ? (members.errors[0]?.message ?? 'listMembers failed') : null,
+        pending.errors?.length ? (pending.errors[0]?.message ?? 'listPendingSignUps failed') : null,
+      ].filter((message): message is string => message !== null)
+      if (failures.length) {
+        console.error('reloading the members screen failed', members.errors, pending.errors)
+        setError(failures.join(' · '))
+        apply({ kind: 'reload-failed' }, started)
+        return
+      }
+      apply(
+        {
+          kind: 'reset',
+          members: {
+            items: (members.data?.items ?? []) as MemberRow[],
+            cursor: members.data?.cursor,
+          },
+          pending: {
+            items: (pending.data?.items ?? []) as PendingRow[],
+            cursor: pending.data?.cursor,
+          },
         },
-        pending: {
-          items: (pending.data?.items ?? []) as PendingRow[],
-          cursor: pending.data?.cursor,
-        },
-      },
-      started,
-    )
+        started,
+      )
+    } catch (cause) {
+      console.error('reloading the members screen threw', cause)
+      setError(cause instanceof Error ? cause.message : 'reloading the members failed')
+      apply({ kind: 'reload-failed' }, started)
+    } finally {
+      // Only the latest reload says none is in flight: an earlier one finishing
+      // while a later one waits must not re-enable More beneath it.
+      if (generation.current === started) setReloading(false)
+    }
+  }
+
+  /** Loads both lists again after a reload failed, from the retry beside the error. */
+  const retry = () => {
+    setError(null)
+    void reload()
   }
 
   /** The next page of one list, added beneath what is already shown. */
@@ -87,7 +118,9 @@ await reload()
     const cursor = listing[list].cursor
     // The same page twice adds the same rows twice, and a click landing before
     // the button re-renders as disabled is the ordinary way that happens.
-    if (!cursor || busy || paging.current[list] === cursor) return
+    if (!cursor || !canLoadMore(listing, list, { busy, reloading }) || paging.current[list] === cursor) {
+      return
+    }
     // The generation of the list this cursor was read from, not the counter: a
     // reload that has already begun — with or without an action holding `busy` —
     // has moved the counter on, and this page belongs to the list it replaces.
@@ -184,12 +217,14 @@ await reload()
             ))}
           </ul>
         )}
-        {pending.cursor ? (
-          /* Only while a cursor exists, and not while an action or its reload is
-             in flight: a page asked for then belongs to the list being replaced. */
+        {pending.cursor && !listing.stale ? (
+          /* Only while a cursor exists, and not while an action or a reload is in
+             flight: a page asked for then belongs to the list being replaced. Not
+             offered at all while the lists are stale — a failed reload left them,
+             every page from them would be dropped, and loading again is the way on. */
           <button
             type="button"
-            disabled={busy || fetchingMore.pending}
+            disabled={!canLoadMore(listing, 'pending', { busy, reloading }) || fetchingMore.pending}
             onClick={() => void loadMore('pending')}
           >
             More waiting
@@ -246,10 +281,10 @@ await reload()
             ))}
           </ul>
         )}
-        {members.cursor ? (
+        {members.cursor && !listing.stale ? (
           <button
             type="button"
-            disabled={busy || fetchingMore.members}
+            disabled={!canLoadMore(listing, 'members', { busy, reloading }) || fetchingMore.members}
             onClick={() => void loadMore('members')}
           >
             More members
@@ -262,6 +297,15 @@ await reload()
       </section>
 
       {error ? <p className="error">{error}</p> : null}
+      {listing.stale ? (
+        <p className="hint">
+          These lists are as they were before loading them again failed, and more of them
+          cannot be shown until they load.{' '}
+          <button type="button" disabled={busy || reloading} onClick={retry}>
+            Load again
+          </button>
+        </p>
+      ) : null}
       <Link href="/">{t('common.back')}</Link>
     </Chrome>
   )

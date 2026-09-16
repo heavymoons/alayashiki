@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 
-import { emptyListing, settle, type ListingAnswer, type MemberListing } from './member-listing'
+import {
+  canLoadMore,
+  emptyListing,
+  settle,
+  type ListingAnswer,
+  type MemberListing,
+} from './member-listing'
 
 /*
  * The screen's half of paging `/admin/members`, walked the way the screen walks
@@ -71,6 +77,7 @@ describe('reloading after an approval, a role change or a ban', () => {
     const after = settle(shown, reset(m('a', 'c'), 'm-1b', p('y'), null), 2, 2)
     expect(after).toEqual({
       generation: 2,
+      stale: false,
       members: { items: m('a', 'c'), cursor: 'm-1b' },
       pending: { items: p('y'), cursor: null },
     })
@@ -108,6 +115,7 @@ describe('reloading after an approval, a role change or a ban', () => {
 
     expect(shown).toEqual({
       generation: 2,
+      stale: false,
       members: { items: firstMembers, cursor: 'm-1' },
       pending: { items: firstPending, cursor: 'p-1' },
     })
@@ -144,6 +152,7 @@ describe('an answer that arrives after a reload has begun', () => {
 
     expect(shown).toEqual({
       generation: 2,
+      stale: false,
       members: { items: m('a', 'b'), cursor: 'm-1' },
       pending: { items: p('y'), cursor: null },
     })
@@ -172,8 +181,9 @@ describe('which generation a page is tagged with', () => {
   })
 
   it('does not merge a page clicked for while a reload with no action behind it is in flight', () => {
-    // The screen reloads when its viewer changes, and nothing disables the
-    // buttons then. The list on screen was reset under 1.
+    // The screen reloads when its viewer changes, and no action disables the
+    // buttons then; a click can land before the screen re-renders with
+    // `reloading`. The list on screen was reset under 1.
     let counter = 1
     let shown = settle(emptyListing<M, P>(), reset(m('a', 'b'), 'm-1', p(), null), counter, counter)
     shown = settle(shown, more('members', m('c', 'd'), 'm-2'), shown.generation, counter)
@@ -194,7 +204,133 @@ describe('which generation a page is tagged with', () => {
 
     expect(shown).toEqual({
       generation: 2,
+      stale: false,
       members: { items: m('a', 'b'), cursor: 'm-1' },
+      pending: { items: [], cursor: null },
+    })
+  })
+})
+
+const reloadFailed: Answer = { kind: 'reload-failed' }
+const idle = { busy: false, reloading: false }
+
+describe('a reload that fails', () => {
+  it('keeps both lists and both cursors, and marks the listing stale', () => {
+    let shown = opened()
+    shown = settle(shown, more('members', m('c'), 'm-2'), 1, 1)
+
+    // The reload moved the counter to 2 before either first page came back.
+    const after = settle(shown, reloadFailed, 2, 2)
+
+    expect(after).toEqual({
+      generation: 1,
+      stale: true,
+      members: { items: m('a', 'b', 'c'), cursor: 'm-2' },
+      pending: { items: p('x', 'y'), cursor: 'p-1' },
+    })
+  })
+
+  it('starts out not stale', () => {
+    expect(emptyListing().stale).toBe(false)
+    expect(opened().stale).toBe(false)
+  })
+
+  it('is cleared by a reload that succeeds after it', () => {
+    const failed = settle(opened(), reloadFailed, 2, 2)
+    expect(canLoadMore(failed, 'members', idle)).toBe(false)
+
+    const retried = settle(failed, reset(m('a'), 'm-1b', p(), null), 3, 3)
+
+    expect(retried.stale).toBe(false)
+    expect(canLoadMore(retried, 'members', idle)).toBe(true)
+    // A reset clears a cursor its first page no longer has, stale or not.
+    expect(canLoadMore(retried, 'pending', idle)).toBe(false)
+  })
+
+  it('does not mark fresh lists stale when it began before a reload that succeeded', () => {
+    // Two reloads overlap: the first moved the counter to 2, the second to 3.
+    // The second answers first, with fresh lists; then the first fails.
+    let shown = opened()
+    shown = settle(shown, reset(m('a', 'n'), 'm-1b', p('y'), 'p-1b'), 3, 3)
+    const fresh = shown
+
+    shown = settle(shown, reloadFailed, 2, 3)
+
+    expect(shown).toBe(fresh)
+    expect(shown.stale).toBe(false)
+    expect(canLoadMore(shown, 'members', idle)).toBe(true)
+  })
+})
+
+describe('whether More may ask for the next page', () => {
+  it('may, for a list with a cursor, when nothing is busy, reloading or stale', () => {
+    expect(canLoadMore(opened(), 'members', idle)).toBe(true)
+    expect(canLoadMore(opened(), 'pending', idle)).toBe(true)
+  })
+
+  it('may not for either list while stale, cursors or not', () => {
+    const failed = settle(opened(), reloadFailed, 2, 2)
+    expect(failed.members.cursor).toBe('m-1')
+    expect(failed.pending.cursor).toBe('p-1')
+    expect(canLoadMore(failed, 'members', idle)).toBe(false)
+    expect(canLoadMore(failed, 'pending', idle)).toBe(false)
+  })
+
+  it('may not while a reload is in flight', () => {
+    const flags = { busy: false, reloading: true }
+    expect(canLoadMore(opened(), 'members', flags)).toBe(false)
+    expect(canLoadMore(opened(), 'pending', flags)).toBe(false)
+  })
+
+  it('may not while an action is busy', () => {
+    const flags = { busy: true, reloading: false }
+    expect(canLoadMore(opened(), 'members', flags)).toBe(false)
+    expect(canLoadMore(opened(), 'pending', flags)).toBe(false)
+  })
+
+  it('may not for a list without a cursor', () => {
+    const ended = settle(emptyListing<M, P>(), reset(m('a'), null, p('x'), 'p-1'), 1, 1)
+    expect(canLoadMore(ended, 'members', idle)).toBe(false)
+    expect(canLoadMore(ended, 'pending', idle)).toBe(true)
+  })
+})
+
+describe('an approval whose reload fails, then loading again', () => {
+  it('holds More back until the lists load again, and then appends as before', () => {
+    let counter = 1
+    let shown = settle(emptyListing<M, P>(), reset(m('a', 'b'), 'm-1', p('x'), null), counter, counter)
+    shown = settle(shown, more('members', m('c', 'd'), 'm-2'), shown.generation, counter)
+
+    // Approve succeeded on the server. `act` then reloads: `reload` moves the
+    // counter on before it awaits...
+    counter += 1
+    const reloadUnder = counter
+    expect(canLoadMore(shown, 'members', { busy: true, reloading: true })).toBe(false)
+
+    // ...and one of its first-page queries fails.
+    shown = settle(shown, reloadFailed, reloadUnder, counter)
+    expect(shown.stale).toBe(true)
+    expect(shown.members.items).toEqual(m('a', 'b', 'c', 'd'))
+
+    // Everything has settled, and the old cursor is still there, but More is
+    // not offered: a page from it would carry generation 1 and be dropped.
+    expect(shown.members.cursor).toBe('m-2')
+    expect(canLoadMore(shown, 'members', idle)).toBe(false)
+    expect(settle(shown, more('members', m('e'), 'm-3'), shown.generation, counter)).toBe(shown)
+
+    // Load again: the retry is a reload, and this one succeeds. `x` was approved.
+    counter += 1
+    const retryUnder = counter
+    shown = settle(shown, reset(m('a', 'b'), 'm-1', p(), null), retryUnder, counter)
+    expect(shown.stale).toBe(false)
+    expect(canLoadMore(shown, 'members', idle)).toBe(true)
+
+    // More members now asks from the fresh list, and its page is appended.
+    shown = settle(shown, more('members', m('c', 'x'), null), shown.generation, counter)
+    expect(shown).toEqual({
+      generation: 3,
+      stale: false,
+      members: { items: m('a', 'b', 'c', 'x'), cursor: null },
       pending: { items: [], cursor: null },
     })
   })
