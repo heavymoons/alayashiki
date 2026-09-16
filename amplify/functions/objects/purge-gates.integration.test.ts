@@ -189,7 +189,7 @@ beforeAll(async () => {
       },
     }),
   )
-}, 60_000)
+})
 
 afterAll(async () => {
   if (!available) return

@@ -186,14 +186,14 @@ beforeAll(async () => {
   process.env.USER_POOL_ID = 'local-pool'
   ;({ handler: members } = (await import('./handler')) as never)
   ;({ handler: bootstrap } = (await import('../bootstrap/handler')) as never)
-}, 60_000)
+})
 
 afterAll(async () => {
   if (!available) return
   proxy.rewriteRequest = undefined
   await proxy.close()
   await dropTables(client, suffix)
-}, 60_000)
+})
 
 beforeEach(async () => {
   if (!available) return
@@ -213,7 +213,7 @@ beforeEach(async () => {
     fieldName: 'completeBootstrap',
     arguments: { userName: founder, memberId: founder, email: 'founder@example.com' },
   })
-}, 60_000)
+})
 
 describe.skipIf(!available)('listMembers, followed to the end', () => {
   it('ends on an empty page when the rows are an exact multiple of the page, and loses nobody', async () => {
@@ -232,7 +232,7 @@ describe.skipIf(!available)('listMembers, followed to the end', () => {
     const seen = ids(pages, 'memberId')
     expect(seen).toHaveLength(new Set(seen).size)
     expect([...seen].sort()).toEqual(inserted)
-  }, 60_000)
+  })
 
   it('ends on a short page when the rows are not a multiple of the page, and loses nobody', async () => {
     for (const id of ['m-1', 'm-2', 'm-3', 'm-4']) await admit(id)
@@ -244,7 +244,7 @@ describe.skipIf(!available)('listMembers, followed to the end', () => {
     const seen = ids(pages, 'memberId')
     expect(seen).toHaveLength(new Set(seen).size)
     expect([...seen].sort()).toEqual(inserted)
-  }, 60_000)
+  })
 
   it('keeps going past a page shorter than it asked for, when that page has a cursor', async () => {
     // DynamoDB stops a page early at a megabyte; here the proxy stands in for
@@ -263,14 +263,14 @@ describe.skipIf(!available)('listMembers, followed to the end', () => {
     const seen = ids(pages, 'memberId')
     expect(seen).toHaveLength(new Set(seen).size)
     expect([...seen].sort()).toEqual(inserted)
-  }, 60_000)
+  })
 
   it('asks for the default page when given no limit, and clamps a larger one rather than refusing it', async () => {
     watchMemberQueries()
     await list('listMembers', {}, { sub: founder })
     await list('listMembers', { limit: 5000 }, { sub: founder })
     expect(sentLimits).toEqual([50, 100])
-  }, 60_000)
+  })
 })
 
 describe.skipIf(!available)('listPendingSignUps, one Cognito request per call', () => {
@@ -314,7 +314,7 @@ describe.skipIf(!available)('listPendingSignUps, one Cognito request per call', 
         PaginationToken: 'token-1',
       },
     ])
-  }, 60_000)
+  })
 
   it('shows the sixty-first sign-up and everyone after it', async () => {
     const waiting = Array.from({ length: 61 }, (_, index) => `u-${String(index).padStart(2, '0')}`)
@@ -335,7 +335,7 @@ describe.skipIf(!available)('listPendingSignUps, one Cognito request per call', 
     // One request per page, never a loop inside one call.
     expect(listUsersCalls()).toHaveLength(pages.length)
     expect(listUsersCalls().map((sent) => sent.input.Limit)).toEqual([50, 50])
-  }, 60_000)
+  })
 
   it('clamps a limit above sixty to Cognito’s own maximum, and still filters to the unconfirmed', async () => {
     cognito.listUsers = () => ({ Users: [] })
@@ -348,7 +348,7 @@ describe.skipIf(!available)('listPendingSignUps, one Cognito request per call', 
       Limit: 60,
       Filter: 'cognito:user_status = "UNCONFIRMED"',
     })
-  }, 60_000)
+  })
 })
 
 describe.skipIf(!available)('a cursor the listing did not issue', () => {
@@ -374,7 +374,7 @@ describe.skipIf(!available)('a cursor the listing did not issue', () => {
     ).toContain('belongs to a different listing')
     // Refused before Cognito was asked anything.
     expect(listUsersCalls()).toEqual([])
-  }, 60_000)
+  })
 
   it('refuses a cursor sealed by a different deployment, on both listings', async () => {
     cognito.listUsers = () => ({ Users: [] })
@@ -399,7 +399,7 @@ describe.skipIf(!available)('a cursor the listing did not issue', () => {
       ),
     ).toContain('different alayashiki')
     expect(listUsersCalls()).toEqual([])
-  }, 60_000)
+  })
 
   it('refuses an unsealed cursor on both listings, rather than starting again from the first page', async () => {
     cognito.listUsers = () => ({ Users: [signUp('u-1')] })
@@ -418,7 +418,7 @@ describe.skipIf(!available)('a cursor the listing did not issue', () => {
       )
     }
     expect(listUsersCalls()).toEqual([])
-  }, 60_000)
+  })
 })
 
 describe.skipIf(!available)('who may list', () => {
@@ -431,7 +431,7 @@ describe.skipIf(!available)('who may list', () => {
       expect(await refusal(list(fieldName, {}, { sub: 'plain' }))).toContain('administrators')
     }
     expect(listUsersCalls()).toEqual([])
-  }, 60_000)
+  })
 
   it('refuses an administrator who has been banned, on the row rather than the token', async () => {
     cognito.listUsers = () => ({ Users: [] })
@@ -442,7 +442,7 @@ describe.skipIf(!available)('who may list', () => {
       expect(await refusal(list(fieldName, {}, { sub: 'gone' }))).toContain('not an active member')
     }
     expect(listUsersCalls()).toEqual([])
-  }, 60_000)
+  })
 
   it('refuses an administrator who has been demoted', async () => {
     cognito.listUsers = () => ({ Users: [] })
@@ -453,7 +453,7 @@ describe.skipIf(!available)('who may list', () => {
       expect(await refusal(list(fieldName, {}, { sub: 'former' }))).toContain('administrators')
     }
     expect(listUsersCalls()).toEqual([])
-  }, 60_000)
+  })
 
   it('allows an active administrator, including one who was promoted', async () => {
     cognito.listUsers = () => ({ Users: [signUp('u-1')] })
@@ -465,5 +465,5 @@ describe.skipIf(!available)('who may list', () => {
       const waiting = await list('listPendingSignUps', {}, { sub })
       expect(waiting.items.map((item) => item.username)).toEqual(['u-1'])
     }
-  }, 60_000)
+  })
 })

@@ -70,11 +70,11 @@ beforeAll(async () => {
   await put(active, 'active')
   await put(banned, 'banned')
   await put(bystander, 'active')
-}, 60_000)
+})
 
 afterAll(async () => {
   if (available) await dropTables(client, suffix)
-}, 60_000)
+})
 
 describe.skipIf(!available)('setMyLocale writes one row, the callers own', () => {
   it('saves the language and stamps the row', async () => {

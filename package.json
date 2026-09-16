@@ -10,7 +10,7 @@
   },
   "scripts": {
     "build": "next build",
-    "ddb:start": "docker run -d --rm --name alayashiki-ddb -p 8123:8000 amazon/dynamodb-local:latest -jar DynamoDBLocal.jar -inMemory -sharedDb",
+    "ddb:start": "docker run -d --rm --name alayashiki-ddb -p 8123:8000 amazon/dynamodb-local@sha256:ff89bd48ff32cd8d9be5fee8873b65b8854dc408f1afe881be6eb00247bc0dab -jar DynamoDBLocal.jar -inMemory -sharedDb",
     "ddb:stop": "docker rm -f alayashiki-ddb",
     "dev": "next dev",
     "docs:agents": "tsx scripts/write-agents-block.ts",
@@ -19,7 +19,7 @@
     "sandbox:delete": "ampx sandbox delete",
     "start": "next start",
     "test": "vitest run --exclude \"**/*.integration.test.ts\"",
-    "test:integration": "vitest run integration.test.ts",
+    "test:integration": "vitest run -c vitest.integration.config.ts",
     "test:watch": "vitest",
     "hook:install": "node scripts/install-hook.mjs"
   },

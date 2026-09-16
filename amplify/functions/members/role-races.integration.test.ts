@@ -208,14 +208,14 @@ beforeAll(async () => {
 
   ;({ handler: bootstrap } = (await import('../bootstrap/handler')) as never)
   ;({ handler: members } = (await import('./handler')) as never)
-}, 60_000)
+})
 
 afterAll(async () => {
   if (!available) return
   proxy.onRequest = undefined
   await proxy.close()
   await dropTables(client, suffix)
-}, 60_000)
+})
 
 beforeEach(async () => {
   if (!available) return
@@ -238,7 +238,7 @@ beforeEach(async () => {
   await admit(second)
   await admit(target)
   await on(members)('setMemberRole', { memberId: second, role: 'admin' }, founder)
-}, 60_000)
+})
 
 describe.skipIf(!available)('a ban whose target changes role underneath it', () => {
   it('counts the promotion that landed in the gap, instead of banning an administrator nobody subtracted', async () => {
@@ -262,7 +262,7 @@ describe.skipIf(!available)('a ban whose target changes role underneath it', () 
     // The ban really did have to ask twice, and really did ban.
     expect(seen.transactions).toBe(2)
     expect(await events(target)).toEqual(['approve', 'promote', 'ban'])
-  }, 60_000)
+  })
 
   it('does not subtract for a demotion that landed in the gap and already subtracted', async () => {
     await on(members)('setMemberRole', { memberId: target, role: 'admin' }, founder)
@@ -285,7 +285,7 @@ describe.skipIf(!available)('a ban whose target changes role underneath it', () 
 
     expect(seen.transactions).toBe(2)
     expect(await events(target)).toEqual(['approve', 'promote', 'demote', 'ban'])
-  }, 60_000)
+  })
 
   it('does not ask again when the row is already banned, which is not a role that moved', async () => {
     await on(members)('banMember', { memberId: target }, founder)
@@ -305,7 +305,7 @@ describe.skipIf(!available)('a ban whose target changes role underneath it', () 
 
     expect(seen.transactions).toBe(1)
     expect(await events(target)).toEqual(['approve', 'ban'])
-  }, 60_000)
+  })
 
   it('gives up rather than fighting a role that keeps moving', async () => {
     // Every attempt has the role changed out from under it, which is somebody
@@ -333,7 +333,7 @@ describe.skipIf(!available)('a ban whose target changes role underneath it', () 
     expect(after.of(target)).toMatchObject({ role: 'member', status: 'active' })
     expect(after.adminCount).toBe(after.activeAdmins.length)
     expect(await events(target)).not.toContain('ban')
-  }, 60_000)
+  })
 })
 
 describe.skipIf(!available)('two administrators acting on each other at once', () => {
@@ -359,7 +359,7 @@ describe.skipIf(!available)('two administrators acting on each other at once', (
     // Refused, not retried: the answer to "is this the last administrator" does
     // not change by being asked again.
     expect(seen.transactions).toBe(1)
-  }, 60_000)
+  })
 
   it('lets exactly one ban through, and leaves one administrator standing', async () => {
     const seen = interleaveOn(
@@ -381,7 +381,7 @@ describe.skipIf(!available)('two administrators acting on each other at once', (
     // The last-administrator refusal must not be mistaken for the role having
     // moved: this one is not asked twice.
     expect(seen.transactions).toBe(1)
-  }, 60_000)
+  })
 
   it('counts a member promoted by two administrators at once only once', async () => {
     const seen = interleaveOn(
@@ -402,5 +402,5 @@ describe.skipIf(!available)('two administrators acting on each other at once', (
     expect(await events(target)).toEqual(['approve', 'promote'])
 
     expect(seen.transactions).toBe(1)
-  }, 60_000)
+  })
 })

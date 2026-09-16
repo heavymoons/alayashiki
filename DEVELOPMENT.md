@@ -70,6 +70,58 @@ these tests pass against a shape production does not have.
 
 `pnpm test` skips them, so a machine without Docker still runs everything else.
 
+**How long a test may take.** `pnpm test:integration` runs under
+[vitest.integration.config.ts](vitest.integration.config.ts), which gives a test
+sixty seconds and a hook a hundred and twenty, against vitest's own five and ten.
+These tests talk to a database over a socket, and every file running at that
+moment shares its one instance. Five seconds is a budget for a pure function;
+under it the suite passed on an idle machine and failed on a busy one, with
+nothing wrong in the code either time. The hooks get more again because each
+file's `beforeAll` creates every table, one at a time, before its first test.
+**A test that needs longer than sixty seconds says so itself** — the `120_000`
+and longer written beside some of them — and one that does not, carries no
+timeout at all. The one exception runs the other way: the three `30_000` in
+[lately.integration.test.ts](amplify/functions/objects/lately.integration.test.ts)
+are shorter than the default, not longer. They are the thirty seconds the objects
+Lambda has for a whole invocation, which is what those tests are about, so they
+were left as that number rather than folded into the default.
+
+**The number of workers is not pinned.** vitest's default is
+`availableParallelism - 1`, and what that number does to these tests was
+measured: the slowest test carrying no timeout of its own took **713 ms with 4
+workers, 2065 ms with 9** (the default on a ten-core machine) **and 5081 ms with
+16** — past the old five-second budget, which is exactly how the suite used to
+fail. It rises with every worker added, because every worker is waiting on the
+same database. GitHub's `ubuntu-latest` runners have 4 vCPUs, so CI runs 3
+workers, inside the safest of those. **Raising it is the dangerous direction**:
+more workers do not make one database answer faster, they make each request
+wait longer for it.
+
+## CI
+
+[.github/workflows/check.yml](.github/workflows/check.yml) runs on every push to
+`main` and on every pull request, as four jobs:
+
+- `unit` — `pnpm test`
+- `lint` — `pnpm lint`
+- `build` — `pnpm build`
+- `integration` — `pnpm ddb:start`, a wait until DynamoDB Local answers, then
+  `pnpm test:integration`, and `pnpm ddb:stop` whatever happened
+
+**Those four names are the required checks.** Branch protection refers to them
+by name, so renaming a job removes it from what a merge waits for, without
+anything failing to say so. Every job takes its Node version from
+[.nvmrc](.nvmrc) and installs with `--frozen-lockfile`.
+
+Two things about `integration` look optional and are not. **The database is
+started as a step rather than a `services:` container**, because the image does
+not pass `-sharedDb` by itself and GitHub documents no way for `services:` to
+hand a container arguments — not something to count on for the one flag every
+test depends on. **And the job waits for the database to answer before testing**,
+because a suite that finds nothing listening skips rather than fails: a run that
+started a second too early would report every integration test skipped, and go
+green having checked nothing. The wait gives up after sixty seconds.
+
 ## A sandbox
 
 ```sh

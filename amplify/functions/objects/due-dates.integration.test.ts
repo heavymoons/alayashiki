@@ -93,11 +93,11 @@ beforeAll(async () => {
       Item: { workspaceId: WORKSPACE_ID, adminCount: 1, treeVersion: 0, createdAt: 'now' },
     }),
   )
-}, 60_000)
+})
 
 afterAll(async () => {
   if (available) await dropTables(client, suffix)
-}, 60_000)
+})
 
 describe.skipIf(!available)('a due date is a day, wherever one is written', () => {
   it('stores the day it was given, and puts it in the key unchanged', async () => {

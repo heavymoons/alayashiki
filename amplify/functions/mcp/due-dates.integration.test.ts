@@ -119,7 +119,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (available) await dropTables(client, suffix)
-}, 60_000)
+})
 
 type ToolAnswer = {
   result?: { content?: { text?: string }[]; isError?: boolean }
@@ -176,7 +176,7 @@ describe.skipIf(!available)('a due date an agent sends, from the tool to the tab
     const facet = await facetOf(createdId(answer))
     expect(facet?.dueAt).toBe('2026-09-02')
     expect(String(facet?.statusDueSk).startsWith('2026-09-02#')).toBe(true)
-  }, 60_000)
+  })
 
   it('refuses a day that does not exist at create_object', async () => {
     const answer = await callTool('create_object', {
@@ -186,7 +186,7 @@ describe.skipIf(!available)('a due date an agent sends, from the tool to the tab
     })
     expect(answer.result?.isError).toBe(true)
     expect(said(answer)).toContain('no such day as 2026-02-30')
-  }, 60_000)
+  })
 
   it('refuses an instant at create_object, which its description used to ask for', async () => {
     const answer = await callTool('create_object', {
@@ -196,7 +196,7 @@ describe.skipIf(!available)('a due date an agent sends, from the tool to the tab
     })
     expect(answer.result?.isError).toBe(true)
     expect(said(answer)).toContain('YYYY-MM-DD')
-  }, 60_000)
+  })
 
   it('refuses a day that does not exist at clarify_task, and takes one that does', async () => {
     const created = await callTool('create_object', { kind: 'task', title: 'to be scheduled' })
@@ -223,5 +223,5 @@ describe.skipIf(!available)('a due date an agent sends, from the tool to the tab
     const facet = await facetOf(objectId)
     expect(facet?.dueAt).toBe('2026-09-30')
     expect(String(facet?.statusDueSk).startsWith('2026-09-30#')).toBe(true)
-  }, 60_000)
+  })
 })

@@ -48,11 +48,15 @@ Running it in your own AWS account is [SETUP.md](SETUP.md); pointing an agent at
 
 ```sh
 pnpm install
-pnpm test     # unit tests
-pnpm lint     # eslint and tsc --noEmit
-pnpm build    # static export
-pnpm sandbox  # an Amplify sandbox in your own AWS account
+pnpm test              # unit tests
+pnpm test:integration  # handlers against DynamoDB Local
+pnpm lint              # eslint and tsc --noEmit
+pnpm build             # static export
+pnpm sandbox           # an Amplify sandbox in your own AWS account
 ```
+
+`pnpm test:integration` needs Docker and a running `pnpm ddb:start`; how, and why, is in
+[DEVELOPMENT.md](DEVELOPMENT.md#tests-that-need-a-database).
 
 `amplify_outputs.json` is deployment output and is never tracked, along with everything else
 specific to one owner. That is what keeps an upgrade a fast-forward.
