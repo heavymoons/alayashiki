@@ -1,12 +1,13 @@
 'use client'
 
 import Link from 'next/link'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { Chrome } from '@/lib/chrome'
 import { Markdown } from '@/lib/markdown'
 import { client } from '@/lib/client'
 import { formatMoment } from '@/lib/dates'
+import { canLoadMore, empty, isCurrent, settle, type Answer, type Shown } from '@/lib/listing'
 import { useLocale, useT } from '@/lib/locale'
 import { useViewer } from '@/lib/viewer'
 
@@ -46,7 +47,7 @@ export default function Notes() {
   const viewer = useViewer()
   const t = useT()
   const locale = useLocale()
-  const [notes, setNotes] = useState<Summary[]>([])
+  const [shown, setShown] = useState<Shown<Summary>>(() => empty())
   const [editing, setEditing] = useState<Editing>(null)
   const [title, setTitle] = useState('')
   const [content, setContent] = useState('')
@@ -55,6 +56,13 @@ export default function Notes() {
   const [busy, setBusy] = useState(false)
   const [history, setHistory] = useState<Revision[]>([])
   const [preview, setPreview] = useState('')
+  /** A reload is in flight, whichever path began it: the viewer effect, a save, a delete or a retry. */
+  const [reloading, setReloading] = useState(false)
+  const [fetchingMore, setFetchingMore] = useState(false)
+  /** Moved on by every reload; an answer carrying an older generation is dropped. */
+  const generation = useRef(0)
+  /** The cursor being fetched from, so a second click cannot ask for it again. */
+  const paging = useRef<string | null>(null)
 
   useEffect(() => {
     if (!viewer) return
@@ -63,15 +71,83 @@ await load()
     })()
   }, [viewer])
 
-  const load = async () => {
-    const { data, errors } = await client.queries.listObjectsByKind({ kind: 'note', limit: 50 })
-    // AppSync reports failures in `errors` rather than throwing.
-    if (errors?.length) {
-      setError(errors[0]?.message ?? 'listObjectsByKind failed')
-      return
-    }
-    setNotes((data?.items ?? []) as Summary[])
+  const apply = (answer: Answer<Summary>, startedUnder: number) => {
+    const current = generation.current
+    setShown((shown) => settle(shown, answer, startedUnder, current))
   }
+
+  /**
+   * The first page again, replacing the list and its cursor. If it fails, the
+   * notes on screen are kept but marked stale, so More stops offering pages that
+   * would be dropped and the screen offers to load them again.
+   */
+  const load = async () => {
+    const started = (generation.current += 1)
+    setReloading(true)
+    try {
+      const { data, errors } = await client.queries.listObjectsByKind({ kind: 'note', limit: 50 })
+      // AppSync reports failures in `errors` rather than throwing.
+      if (errors?.length) {
+        console.error('reloading the notes failed', errors)
+        if (isCurrent(started, generation.current)) setError(errors[0]?.message ?? 'listObjectsByKind failed')
+        apply({ kind: 'reload-failed' }, started)
+        return
+      }
+      apply(
+        { kind: 'reset', page: { items: (data?.items ?? []) as Summary[], cursor: data?.cursor } },
+        started,
+      )
+    } catch (cause) {
+      console.error('reloading the notes threw', cause)
+      if (isCurrent(started, generation.current)) setError(cause instanceof Error ? cause.message : 'reloading the notes failed')
+      apply({ kind: 'reload-failed' }, started)
+    } finally {
+      // Only the latest reload says none is in flight.
+      if (generation.current === started) setReloading(false)
+    }
+  }
+
+  /** Loads the notes again after a reload failed, from the button beside the notice. */
+  const retry = () => {
+    setError(null)
+    void load()
+  }
+
+  /** The next page of notes, added beneath what is already shown. */
+  const loadMore = async () => {
+    const cursor = shown.list.cursor
+    // The same page twice adds the same rows twice, and a click landing before
+    // the button re-renders as disabled is the ordinary way that happens.
+    if (!cursor || !canLoadMore(shown, { busy, reloading }) || paging.current === cursor) return
+    // The generation of the list this cursor was read from, not the counter.
+    const started = shown.generation
+    paging.current = cursor
+    setFetchingMore(true)
+    try {
+      const { data, errors } = await client.queries.listObjectsByKind({
+        kind: 'note',
+        limit: 50,
+        cursor,
+      })
+      if (errors?.length) {
+        console.error('loading more notes failed', errors)
+        if (isCurrent(started, generation.current)) setError(errors[0]?.message ?? 'listObjectsByKind failed')
+        return
+      }
+      apply(
+        { kind: 'append', page: { items: (data?.items ?? []) as Summary[], cursor: data?.cursor } },
+        started,
+      )
+    } catch (cause) {
+      console.error('loading more notes threw', cause)
+      if (isCurrent(started, generation.current)) setError(cause instanceof Error ? cause.message : 'loading more notes failed')
+    } finally {
+      paging.current = null
+      setFetchingMore(false)
+    }
+  }
+
+  const notes = shown.list.items
 
   const reset = () => {
     setEditing(null)
@@ -224,7 +300,11 @@ await load()
       ) : null}
 
       <ul className="notes">
-        {notes.length === 0 ? <p className="hint">No notes yet.</p> : null}
+        {/* Empty and ended, not merely empty: a page can hold no rows and still
+            have more after it. */}
+        {notes.length === 0 && shown.list.cursor === null ? (
+          <p className="hint">No notes yet.</p>
+        ) : null}
         {notes.map((note) => (
           <li key={note.objectId}>
             <button type="button" className="link" onClick={() => open(note)}>
@@ -249,6 +329,24 @@ await load()
           </li>
         ))}
       </ul>
+      {shown.list.cursor && !shown.stale ? (
+        <button
+          type="button"
+          disabled={!canLoadMore(shown, { busy, reloading }) || fetchingMore}
+          onClick={() => void loadMore()}
+        >
+          More notes
+        </button>
+      ) : null}
+      {shown.stale ? (
+        <p className="hint">
+          These notes are as they were before loading them again failed, and more of them cannot be
+          shown until they load.{' '}
+          <button type="button" disabled={busy || reloading} onClick={retry}>
+            Load again
+          </button>
+        </p>
+      ) : null}
     </Chrome>
   )
 }
