@@ -12,6 +12,7 @@ import { preSignUp } from './auth/pre-sign-up/resource'
 import { data } from './data/resource'
 import { apiKeys } from './functions/api-keys/resource'
 import { bootstrap } from './functions/bootstrap/resource'
+import { exportWorkspace } from './functions/export/resource'
 import { mcp } from './functions/mcp/resource'
 import { members } from './functions/members/resource'
 import { reconcile } from './functions/reconcile/resource'
@@ -31,6 +32,7 @@ const backend = defineBackend({
   postConfirmation,
   apiKeys,
   bootstrap,
+  exportWorkspace,
   mcp,
   members,
   reconcile,
@@ -558,6 +560,98 @@ for (const [variable, model] of Object.entries(backfillTables)) {
 grantIndexQuery(backend.backfill.resources.lambda, 'ObjectTag')
 bucket.grantReadWrite(backend.reconcile.resources.lambda)
 bucket.grantReadWrite(backend.artifacts.resources.lambda)
+
+/**
+ * The export: reads everything a personal workspace is, writes it under
+ * `exports/`, and deletes it from there again.
+ *
+ * Every grant is named, never asked for by helper, for the reason the purge
+ * worker's revision grant is: this function has no business writing a single
+ * row of the workspace it copies, and `grantReadWriteData` on any of these
+ * tables would say otherwise. The one write it makes is the transfer hold on
+ * `Workspace`, an `UpdateItem` conditioned in `shared/transfer.ts`.
+ *
+ * No index is granted because none is read. Objects are a `Scan` of the base
+ * table — the question really is "every row" — and each one is read again by
+ * key, in a `TransactGetItems` that IAM authorises as `GetItem` on each table.
+ * Revisions, members, audit rows and open cleanup jobs are each one partition
+ * of a base table, read strongly.
+ */
+const exportTables = {
+  WORKSPACE_TABLE: { model: 'Workspace', actions: ['dynamodb:GetItem', 'dynamodb:UpdateItem'] },
+  OBJECT_TABLE: { model: 'Object', actions: ['dynamodb:Scan', 'dynamodb:GetItem'] },
+  TASK_FACET_TABLE: { model: 'TaskFacet', actions: ['dynamodb:GetItem'] },
+  FILE_FACET_TABLE: { model: 'FileFacet', actions: ['dynamodb:GetItem'] },
+  REVISION_TABLE: { model: 'ObjectRevision', actions: ['dynamodb:Query'] },
+  MEMBER_TABLE: { model: 'Member', actions: ['dynamodb:Query'] },
+  AUDIT_EVENT_TABLE: { model: 'AuditEvent', actions: ['dynamodb:Query'] },
+  BACKFILL_STATE_TABLE: { model: 'BackfillState', actions: ['dynamodb:GetItem'] },
+  // Read after the hold is taken, which is the whole of the serialisation with
+  // a purge that got in first.
+  CLEANUP_JOB_TABLE: { model: 'CleanupJob', actions: ['dynamodb:Query'] },
+} as const
+
+for (const [variable, { model, actions }] of Object.entries(exportTables)) {
+  const table = tables[model]!
+  backend.exportWorkspace.addEnvironment(variable, table.tableName)
+  backend.exportWorkspace.resources.lambda.addToRolePolicy(
+    new PolicyStatement({ actions: [...actions], resources: [table.tableArn] }),
+  )
+}
+
+backend.exportWorkspace.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
+const exportLambda = backend.exportWorkspace.resources.lambda
+/*
+ * The bytes history names, read by version and copied — never written. The
+ * `…Version` actions are what a read or a copy source naming a `versionId`
+ * is authorised as. `pending/` is absent: no revision names bytes there.
+ */
+exportLambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['s3:GetObject', 's3:GetObjectVersion'],
+    resources: ['committed/*', 'ephemeral/*', 'content/*'].map((prefix) => bucket.arnForObjects(prefix)),
+  }),
+)
+/*
+ * Its own prefix, whole: the archive is written, read back to resume and to
+ * skip what is already there, and deleted version by version.
+ */
+exportLambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: [
+      's3:PutObject',
+      's3:GetObject',
+      's3:GetObjectVersion',
+      's3:DeleteObject',
+      's3:DeleteObjectVersion',
+    ],
+    resources: [bucket.arnForObjects('exports/*')],
+  }),
+)
+/*
+ * Listing, for two reasons that are different.
+ *
+ * `ListBucketVersions`, limited to the prefix, is how `delete` finds every
+ * version and delete marker to take out.
+ *
+ * `ListBucket` is not a listing this function makes at all. Without it S3
+ * answers a read of a key that is not there with 403 rather than 404, and the
+ * export asks exactly that question — is this `bytes/` file already here, has
+ * `progress.json` been written — expecting "no" as an ordinary answer. It
+ * cannot be limited by `s3:prefix`, because a `HeadObject` carries no prefix to
+ * compare, so it is granted on the bucket; what it exposes is key names, which
+ * are ids.
+ */
+exportLambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['s3:ListBucketVersions'],
+    resources: [bucket.bucketArn],
+    conditions: { StringLike: { 's3:prefix': ['exports/*'] } },
+  }),
+)
+exportLambda.addToRolePolicy(
+  new PolicyStatement({ actions: ['s3:ListBucket'], resources: [bucket.bucketArn] }),
+)
 
 // The viewer query reads one row and writes nothing.
 backend.viewer.addEnvironment('MEMBER_TABLE', tables['Member']!.tableName)

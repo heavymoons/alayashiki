@@ -17,7 +17,7 @@
  */
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 
 type Version = {
   versionId: string
@@ -28,6 +28,12 @@ type Version = {
   lastModified: string
   contentType?: string
   checksumSha256?: string
+  /**
+   * What a conditional write compares against. The MD5 of the body, quoted, as
+   * S3 gives it for a single PUT — so two identical bodies share one, exactly as
+   * they do against the real thing.
+   */
+  etag: string
 }
 
 export type S3Event = {
@@ -80,10 +86,14 @@ export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
     pageSize: number | undefined
   }
 
-  const put = (key: string, version: Omit<Version, 'versionId' | 'lastModified'>): string => {
+  const put = (
+    key: string,
+    version: Omit<Version, 'versionId' | 'lastModified' | 'etag'>,
+  ): string => {
     const versionId = randomUUID()
     const versions = store.get(key) ?? []
-    versions.push({ ...version, versionId, lastModified: new Date().toISOString() })
+    const etag = `"${createHash('md5').update(version.body).digest('hex')}"`
+    versions.push({ ...version, versionId, etag, lastModified: new Date().toISOString() })
     store.set(key, versions)
     return versionId
   }
@@ -203,33 +213,87 @@ export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
 
     if (operation === 'put') {
       const body = await readBody(request)
+      /*
+       * Conditional writes, as S3 has answered them since 2024: `If-None-Match:
+       * *` refuses when the key already has a current version, and `If-Match`
+       * refuses unless the current version carries that ETag — or, when there is
+       * no current version at all, answers that there is no such key. Both are
+       * what lets two invocations of one Lambda find out that the other one
+       * wrote first, which is the property a test of that has to be able to see.
+       */
+      const current = (store.get(key) ?? []).at(-1)
+      const live = current && !current.deleteMarker ? current : undefined
+      const ifNoneMatch = request.headers['if-none-match']
+      const ifMatch = request.headers['if-match']
+      if (ifNoneMatch === '*' && live) {
+        response.writeHead(412, { 'content-type': 'application/xml' })
+        response.end('<?xml version="1.0"?><Error><Code>PreconditionFailed</Code></Error>')
+        return
+      }
+      if (ifMatch !== undefined) {
+        if (!live) {
+          response.writeHead(404, { 'content-type': 'application/xml' })
+          response.end('<?xml version="1.0"?><Error><Code>NoSuchKey</Code></Error>')
+          return
+        }
+        if (ifMatch !== live.etag) {
+          response.writeHead(412, { 'content-type': 'application/xml' })
+          response.end('<?xml version="1.0"?><Error><Code>PreconditionFailed</Code></Error>')
+          return
+        }
+      }
       const versionId = put(key, {
         deleteMarker: false,
         body,
         contentType: request.headers['content-type'],
         checksumSha256: request.headers['x-amz-checksum-sha256'] as string | undefined,
       })
-      response.writeHead(200, { 'x-amz-version-id': versionId, etag: '"x"' })
+      response.writeHead(200, {
+        'x-amz-version-id': versionId,
+        etag: store.get(key)!.at(-1)!.etag,
+      })
       response.end()
       return
     }
 
     if (operation === 'copy') {
-      // `{bucket}/{key}?versionId=...`, as `completeUpload` builds it.
-      const source = decodeURIComponent(String(request.headers['x-amz-copy-source']))
-      const [sourcePath] = source.split('?')
-      const sourceKey = sourcePath!.slice(bucket.length + 1)
-      const latest = (store.get(sourceKey) ?? []).at(-1)
-      if (!latest) {
-        response.writeHead(404)
-        response.end()
+      // `{bucket}/{key}?versionId=...`, as `completeUpload` builds it. The
+      // version is honoured when it is named, because the whole point of naming
+      // one is that a later version of the same key is not what gets copied.
+      const source = String(request.headers['x-amz-copy-source'])
+      const [rawPath, rawQuery] = source.split('?')
+      const sourceKey = decodeURIComponent(rawPath!.replace(/^\/+/, '')).slice(bucket.length + 1)
+      const sourceVersionId = new URLSearchParams(rawQuery ?? '').get('versionId')
+      const candidates = (store.get(sourceKey) ?? []).filter((version) => !version.deleteMarker)
+      const chosen = sourceVersionId
+        ? candidates.find((version) => version.versionId === sourceVersionId)
+        : candidates.at(-1)
+      if (!chosen) {
+        response.writeHead(404, { 'content-type': 'application/xml' })
+        response.end(
+          `<?xml version="1.0"?><Error><Code>${sourceVersionId ? 'NoSuchVersion' : 'NoSuchKey'}</Code></Error>`,
+        )
         return
       }
-      const versionId = put(key, { ...latest, deleteMarker: false })
+      // Asked for a SHA-256, S3 computes one over the bytes it copied and
+      // hands it back; asked for nothing, the copy keeps what the source had.
+      const algorithm = request.headers['x-amz-checksum-algorithm']
+      const checksumSha256 =
+        String(algorithm ?? '').toUpperCase() === 'SHA256'
+          ? createHash('sha256').update(chosen.body).digest('base64')
+          : chosen.checksumSha256
+      const versionId = put(key, {
+        deleteMarker: false,
+        body: chosen.body,
+        contentType: chosen.contentType,
+        checksumSha256,
+      })
+      const etag = store.get(key)!.at(-1)!.etag
       response.writeHead(200, { 'content-type': 'application/xml', 'x-amz-version-id': versionId })
       response.end(
         '<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult>' +
-          '<LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>&quot;x&quot;</ETag>' +
+          `<LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>${escapeXml(etag).replace(/"/g, '&quot;')}</ETag>` +
+          (checksumSha256 ? `<ChecksumSHA256>${checksumSha256}</ChecksumSHA256>` : '') +
           '</CopyObjectResult>',
       )
       return
@@ -250,16 +314,28 @@ export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
       return
     }
 
-    const latest = (store.get(key) ?? []).filter((version) => !version.deleteMarker).at(-1)
+    // A read that names a version gets that version or nothing; one that does
+    // not gets the current version, and a key whose current version is a delete
+    // marker has none.
+    const readVersionId = url.searchParams.get('versionId')
+    const all = store.get(key) ?? []
+    const current = all.at(-1)
+    const latest = readVersionId
+      ? all.find((version) => version.versionId === readVersionId && !version.deleteMarker)
+      : current && !current.deleteMarker
+        ? current
+        : undefined
     if (!latest) {
       response.writeHead(404, { 'content-type': 'application/xml' })
-      response.end('<?xml version="1.0"?><Error><Code>NoSuchKey</Code></Error>')
+      response.end(
+        `<?xml version="1.0"?><Error><Code>${readVersionId ? 'NoSuchVersion' : 'NoSuchKey'}</Code></Error>`,
+      )
       return
     }
     response.writeHead(200, {
       'content-length': String(latest.body.length),
       'x-amz-version-id': latest.versionId,
-      etag: '"x"',
+      etag: latest.etag,
       ...(latest.contentType ? { 'content-type': latest.contentType } : {}),
       ...(latest.checksumSha256 ? { 'x-amz-checksum-sha256': latest.checksumSha256 } : {}),
     })

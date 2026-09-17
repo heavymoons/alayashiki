@@ -14,6 +14,7 @@
     "ddb:stop": "docker rm -f alayashiki-ddb",
     "dev": "next dev",
     "docs:agents": "tsx scripts/write-agents-block.ts",
+    "export:verify": "tsx scripts/export-verify.ts",
     "lint": "eslint . && tsc --noEmit",
     "sandbox": "ampx sandbox",
     "sandbox:delete": "ampx sandbox delete",
