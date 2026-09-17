@@ -230,7 +230,7 @@ admin か。admin だけなら「各人が自分の間違いを壊せる」で�
 
 **backfill が済んで落ち着くまで、デプロイは purge を拒みます。** `ObjectBlob` より前に置かれた
 ファイルはバイト列を名指していないので、purge は成功したと答えながらバケットに全バージョンを
-残します。2つの拒否は意図的に別の文言で、そのあとの2つも別です:
+残します。2つの拒否は意図的に別の文言で、そのあとの3つも別です:
 
 - `purge cannot run until the ObjectBlob backfill has finished and settled` —
   [DEVELOPMENT.ja.md](DEVELOPMENT.ja.md) の「blob relation の rollout」手順3 のとおり、
@@ -240,8 +240,11 @@ admin か。admin だけなら「各人が自分の間違いを壊せる」で�
 - `this file changed while the purge was being prepared` — もう一度頼んでください
 - `a purge is for whoever placed this file, or for an administrator` — その人はそのファイルを
   purge できません
+- `purge is held by a workspace transfer` — export か import がこの workspace の複製を bucket に
+  置いています。メッセージがその transfer を名指します。もう一度頼んでも通りません。export なら
+  その id の `delete` を起動し（archive を消して hold を外します）、import なら完了まで走らせます
 
-**4つとも何も壊しません。** すべて何かが書かれる前の拒否です。
+**5つとも何も壊しません。** すべて何かが書かれる前の拒否です。
 
 **すべての purge は `/admin/audit` に記録されます。** メンバーシップの変更の隣に、誰がいつ、どの
 オブジェクトを、どの job で壊したかが並びます。**purge を purge するものはありません** — この一覧から

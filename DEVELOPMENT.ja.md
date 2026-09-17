@@ -335,8 +335,9 @@ pnpm install
    `identity.sub` だけを見て `actorId` 引数を持たないので、IAM 署名の呼び出しは誰も名乗れず拒まれ、
    purge は MCP のツール一覧にも出ません
 
-   **どの拒否を見ているのか。** 区別できる拒否は4つあり、画面は1つの文言を4回使うのではなく
-   それぞれの言葉で出します。**4つとも何も壊しません**——すべてトランザクションより前の拒否なので、
+   **どの拒否を見ているのか。** 区別できる拒否は5つあり、画面は1つの文言を5回使うのではなく
+   それぞれの言葉で出します。
+   **5つとも何も壊しません**——どれもトランザクションより前か、トランザクション全体としての拒否なので、
    拒否は「半分だけ済んだ purge」ではなく「起きなかった request」です:
 
    - `purge is not enabled in this deployment` — 上の定数が `false`。worker をデプロイして戻します。
@@ -350,9 +351,18 @@ pnpm install
    - `a purge is for whoever placed this file, or for an administrator` — どちらの軸にも当たりません。
      ログの `reason` は `not-creator-or-admin`。隣にエージェントの呼び出しの `no-subject` と、
      active でないアカウントの `not-a-member` があります
+   - `purge is held by a workspace transfer: <kind> <transferId> (phase <phase>)` — export か
+     import が `Workspace` 行に hold（`transferKind` / `transferId` / `transferSince` /
+     `transferPhase`）を置いています。`exports/` や `imports/` の下の archive は、purge が届かない
+     中身の複製だからです。hold は purge 自身のトランザクションの条件です——live なファイルでは
+     `treeVersion` の更新に、tombstone では `ConditionCheck` に、どちらも先頭に置きます——なので、
+     purge が読んだ直後に取られた hold もすり抜けません。もう一度頼んでも通りません。export なら
+     その `transferId` の `delete` を起動し（archive を消して hold を外します）、import なら完了まで
+     走らせます（同じことをします）。tree も同時に変わっていた場合は、長く続く方であるこちらを
+     返します。ログの `reason` は `transfer-held` で、`transferId`・kind・phase を添えます
 
-   最初の2つはデプロイの答えで、どのファイルでも同じです。あとの2つはこのファイルとこの呼び手の
-   話です。これを1つの文言にまとめると、実際には「1人が1ファイルを purge できなかった」だけなのに
+   最初の2つと最後の1つはデプロイの答えで、どのファイルでも同じです。間の2つはこのファイルと
+   この呼び手の話です。これを1つの文言にまとめると、実際には「1人が1ファイルを purge できなかった」だけなのに
    「このワークスペースでは purge が何もできない」という結論に至ります
 
 **呼び手に新しく見える拒否が3つあります。** どれも「どうすればよいか」を言います:

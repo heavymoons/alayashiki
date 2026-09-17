@@ -80,6 +80,8 @@ import type { ArtifactSnapshot } from '../shared/snapshots'
 import { cancelledGuard, isConflict } from '../shared/conflict'
 import { countActiveMembers } from '../shared/members'
 import { ensureWorkspaceRef } from '../shared/workspace'
+import { heldTransfer } from '../shared/transfer'
+import type { HeldTransfer } from '../shared/transfer'
 import { newId, snippetOf } from '../../shared/ids'
 import {
   actorPk,
@@ -5150,8 +5152,17 @@ const loadWorkspace = async () => {
   return Item
 }
 
-/** Serialises structural change. Every create, move and delete carries it. */
-const treeVersionCas = (current: number) => ({
+/**
+ * Serialises structural change. Every create, move and delete carries it.
+ *
+ * `unheld` is for a purge, and only for a purge: it adds the transfer hold to
+ * the same condition, because a live file's purge already updates this row and
+ * a transaction cannot name one item twice. It also asks for the row back on
+ * failure, which is how the purge tells a hold from a moved tree without
+ * reading again. Nothing else is fenced by a hold — an export does not stop
+ * writes — so every other caller leaves it off.
+ */
+const treeVersionCas = (current: number, options: { unheld?: boolean } = {}) => ({
   Update: {
     TableName: table('WORKSPACE_TABLE'),
     Key: { workspaceId: WORKSPACE_ID },
@@ -5159,8 +5170,10 @@ const treeVersionCas = (current: number) => ({
     // Walking the ancestors is not enough on its own: two moves that each read
     // the old tree can both pass and leave a cycle. Committing against the
     // version that walk saw is what closes that window.
-    ConditionExpression: 'treeVersion = :current',
+    ConditionExpression:
+      'treeVersion = :current' + (options.unheld ? ' AND attribute_not_exists(transferId)' : ''),
     ExpressionAttributeValues: { ':next': current + 1, ':current': current },
+    ...(options.unheld ? { ReturnValuesOnConditionCheckFailure: 'ALL_OLD' as const } : {}),
   },
 })
 
@@ -5712,14 +5725,41 @@ const purgeAuditItem = (args: {
 }
 
 /**
+ * What a purge refused by a transfer hold says, naming the way out.
+ *
+ * Worded apart from every other refusal on purpose: nothing in it says the file
+ * changed, because nothing did, and asking again will be refused again for as
+ * long as the hold stands.
+ */
+const transferHeldMessage = (held: HeldTransfer): string => {
+  const kind = held.transferKind ?? 'unknown'
+  const phase = held.transferPhase ?? 'unknown'
+  const release =
+    held.transferKind === 'export'
+      ? `invoke the export's delete for ${held.transferId}, which removes its archive from the` +
+        ' bucket and releases the hold'
+      : held.transferKind === 'import'
+        ? `let import ${held.transferId} run to completion, which removes its archive from the` +
+          ' bucket and releases the hold'
+        : 'finish or remove that transfer to release the hold'
+  return (
+    `purge is held by a workspace transfer: ${kind} ${held.transferId} (phase ${phase}) keeps a` +
+    ' copy of this workspace in the bucket, and a purge now would leave that copy behind. To' +
+    ` purge, ${release}`
+  )
+}
+
+/**
  * Everything a purge destroys that is bounded, in one transaction.
  *
  * The bound is the tag limit: forty tags is forty `ObjectTag` rows, and with
  * the revision, the object, the facet, the parent's counter, the tree version,
- * the audit row and the job that is forty-seven actions against a hundred. The
- * tombstone branch writes no revision, touches no counter and no tree version,
- * so its ceiling is forty-four — and its real worst case is four, because the
- * delete took the tag rows already and `before` comes back empty. What
+ * the audit row and the job that is forty-seven actions against a hundred — the
+ * tree version's update also carries the transfer hold. The tombstone branch
+ * writes no revision, touches no counter and no tree version, and checks the
+ * hold on its own, so its ceiling is forty-five — and its real worst case is
+ * five, because the delete took the tag rows already and `before` comes back
+ * empty. What
  * has no bound — every S3 version of every artifact every revision ever named,
  * the revisions themselves, seven hundred and eighty tag pairs — is the job's,
  * and the job is written here so that the request cannot succeed without it.
@@ -5960,6 +6000,32 @@ const purgeObject = async (event: ResolverEvent<PurgeArgs>) => {
 
   const items: NonNullable<TransactWriteCommandInput['TransactItems']> = [
     /*
+     * The transfer hold, first, on either branch.
+     *
+     * An export or import that holds the workspace has a copy of this file's
+     * bytes under a prefix the worker never walks, so a purge that ran now
+     * would report the bytes destroyed and leave that copy. Conditioned here
+     * rather than read at the door, because the hold is taken by a conditional
+     * update on this same row: whichever of the two commits first, the other
+     * sees it.
+     *
+     * One action per branch, because a transaction cannot name one item twice.
+     * A live file already moves `treeVersion`, so the hold joins that
+     * condition; a tombstone does not touch the tree, so it gets a
+     * `ConditionCheck` of its own. Index 0 on both, so the refusal below can
+     * say it was this row by position, and the row comes back with it.
+     */
+    deleted
+      ? {
+          ConditionCheck: {
+            TableName: table('WORKSPACE_TABLE'),
+            Key: { workspaceId: WORKSPACE_ID },
+            ConditionExpression: 'attribute_not_exists(transferId)',
+            ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
+          },
+        }
+      : treeVersionCas(Number(workspace!.treeVersion ?? 0), { unheld: true }),
+    /*
      * A live file is tombstoned by this transaction, and an already-deleted one
      * is not touched by the tree at all.
      *
@@ -6054,7 +6120,6 @@ const purgeObject = async (event: ResolverEvent<PurgeArgs>) => {
     ...(!deleted && facet.parentNamePk && parentObjectId
       ? [childCountDelta(parentObjectId, -1)]
       : []),
-    ...(deleted ? [] : [treeVersionCas(Number(workspace!.treeVersion ?? 0))]),
     /*
      * The tag rows themselves, because a tag is any string a caller chose.
      *
@@ -6071,6 +6136,35 @@ const purgeObject = async (event: ResolverEvent<PurgeArgs>) => {
   try {
     await client.send(new TransactWriteCommand({ TransactItems: items }))
   } catch (error) {
+    /*
+     * A hold, told apart from a moved tree by the row that refused.
+     *
+     * On a live file both are the same condition on the same action, so the
+     * position alone cannot separate them — the row as it stood when the
+     * condition failed can, and it arrives in the same answer. Reading it again
+     * afterwards would not do: the hold may have been released, or taken, in
+     * between. When both hold at once the hold is what is said, because it
+     * lasts until somebody acts on it and the moved tree is gone on the next
+     * attempt.
+     */
+    if (cancelledGuard(error, 1) === 0) {
+      const reasons = (error as { CancellationReasons?: { Item?: unknown }[] }).CancellationReasons
+      const held = heldTransfer(reasons?.[0]?.Item)
+      if (held) {
+        console.log(
+          JSON.stringify({
+            event: 'purge.refused',
+            reason: 'transfer-held',
+            objectId,
+            transferId: held.transferId,
+            transferKind: held.transferKind,
+            transferPhase: held.transferPhase,
+            transferSince: held.transferSince,
+          }),
+        )
+        throw new Error(transferHeldMessage(held))
+      }
+    }
     if (isConflict(error)) {
       throw new Error('this file changed while the purge was being prepared; read it again and retry')
     }

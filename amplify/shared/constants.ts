@@ -739,6 +739,32 @@ export const AUDIT_ACTIONS = ['purge'] as const
 export type AuditAction = (typeof AUDIT_ACTIONS)[number]
 
 /**
+ * What a transfer hold on the `Workspace` row is holding the workspace for.
+ *
+ * `export` writes the workspace out into the bucket, and `import` writes an
+ * archive back into an empty deployment. Both put a copy of content somewhere a
+ * purge does not look — an archive under `exports/` or `imports/` — so both
+ * keep purge out for as long as that copy is in the bucket. One hold at a time:
+ * a personal workspace moving house has no use for two.
+ */
+export const TRANSFER_KINDS = ['export', 'import'] as const
+export type TransferKind = (typeof TRANSFER_KINDS)[number]
+
+/**
+ * Where a transfer has got to, kept on the hold rather than in the archive.
+ *
+ * The archive is what a transfer's last step deletes, so it cannot also be what
+ * a restart reads to learn whether that step had begun. An export is
+ * `exporting`, then `exported` once its manifest is written, then `deleting`
+ * while the archive is taken out of the bucket; an import is `importing`, then
+ * `cleanup` once every step is confirmed and its archive is being taken out.
+ * Which moves between them are allowed is `amplify/functions/shared/transfer.ts`,
+ * and nothing else may write this attribute.
+ */
+export const TRANSFER_PHASES = ['exporting', 'exported', 'deleting', 'importing', 'cleanup'] as const
+export type TransferPhase = (typeof TRANSFER_PHASES)[number]
+
+/**
  * The phase row that says the backfill finished.
  *
  * It is read by anything that may only delete once every key laid down before

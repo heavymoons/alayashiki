@@ -12,7 +12,14 @@ import { objects } from '../functions/objects/resource'
 import { preferences } from '../functions/preferences/resource'
 import { viewer } from '../functions/viewer/resource'
 import { workspace } from '../functions/workspace/resource'
-import { AUDIT_ACTIONS, CLEANUP_KINDS, CLEANUP_PHASES, TASK_STATUSES } from '../shared/constants'
+import {
+  AUDIT_ACTIONS,
+  CLEANUP_KINDS,
+  CLEANUP_PHASES,
+  TASK_STATUSES,
+  TRANSFER_KINDS,
+  TRANSFER_PHASES,
+} from '../shared/constants'
 
 /**
  * A Cognito group nobody is ever placed in.
@@ -79,6 +86,35 @@ const schema = a
         // CAS'd by every structural mutation of the tree. An ancestor walk alone
         // lets A and B move under each other concurrently and form a cycle.
         treeVersion: a.integer().required(),
+        /**
+         * A transfer hold: an export or import has a copy of this workspace's
+         * content in the bucket, and no purge may start until it is released.
+         *
+         * An archive sits under `exports/` or `imports/`, where neither the
+         * purge worker nor the sweep looks, so a purge that ran beside one
+         * would destroy every byte the deployment tracks and leave the copy.
+         * Checking for a transfer before the purge is a TOCTOU; the hold has
+         * to be a condition inside the purge's own transaction.
+         *
+         * **Why on this row.** It is the one row both sides can condition on.
+         * `treeVersion` and `adminCount` are already transaction conditions
+         * here, a live file's purge already updates this row for
+         * `treeVersion`, and a tombstone's purge checks it. So taking a hold
+         * (`attribute_not_exists(transferId)`) and requesting a purge
+         * (`attribute_not_exists(transferId)` on the same item) are serialised
+         * by DynamoDB itself: whichever commits first, the other sees it.
+         *
+         * All four are present together or absent together, and only
+         * `amplify/functions/shared/transfer.ts` writes them. `transferPhase`
+         * is where a restart learns what it was doing — not the archive, which
+         * is what the last phase deletes.
+         */
+        transferKind: a.enum([...TRANSFER_KINDS]),
+        /** The export or import holding it. Every phase move and the release are conditioned on it. */
+        transferId: a.string(),
+        /** When the hold was taken, so a forgotten one can be told from a running one. */
+        transferSince: a.string(),
+        transferPhase: a.enum([...TRANSFER_PHASES]),
         createdAt: a.string().required(),
       })
       .identifier(['workspaceId'])
