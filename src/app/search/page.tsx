@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react'
 
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
-import { canLoadMore, empty, settle, type Answer, type Shown } from '@/lib/listing'
+import { canLoadMore, empty, isCurrent, settle, type Answer, type Shown } from '@/lib/listing'
 import { useT } from '@/lib/locale'
 import { useViewer } from '@/lib/viewer'
 
@@ -107,20 +107,20 @@ export default function Search() {
       const { data, errors } = await find(list)
       if (errors?.length) {
         console.error('searching failed', list, errors)
-        setError(errors[0]?.message ?? 'findContext failed')
+        if (isCurrent(started, generation.current)) setError(errors[0]?.message ?? 'findContext failed')
         apply({ kind: 'reload-failed' }, started)
         return
       }
       // The same comparison `settle` makes, so the tags change exactly when the
       // results they answer do.
-      if (started === generation.current) setSearched(list)
+      if (isCurrent(started, generation.current)) setSearched(list)
       apply(
         { kind: 'reset', page: { items: (data?.items ?? []) as Row[], cursor: data?.cursor } },
         started,
       )
     } catch (cause) {
       console.error('searching threw', cause)
-      setError(cause instanceof Error ? cause.message : 'searching failed')
+      if (isCurrent(started, generation.current)) setError(cause instanceof Error ? cause.message : 'searching failed')
       apply({ kind: 'reload-failed' }, started)
     } finally {
       if (generation.current === started) setReloading(false)
@@ -158,7 +158,7 @@ export default function Search() {
       const { data, errors } = await find(searched, cursor)
       if (errors?.length) {
         console.error('loading more results failed', searched, errors)
-        setError(errors[0]?.message ?? 'findContext failed')
+        if (isCurrent(started, generation.current)) setError(errors[0]?.message ?? 'findContext failed')
         return
       }
       apply(
@@ -167,7 +167,7 @@ export default function Search() {
       )
     } catch (cause) {
       console.error('loading more results threw', cause)
-      setError(cause instanceof Error ? cause.message : 'loading more results failed')
+      if (isCurrent(started, generation.current)) setError(cause instanceof Error ? cause.message : 'loading more results failed')
     } finally {
       paging.current = null
       setFetchingMore(false)

@@ -190,3 +190,19 @@ export const withLatest = <T>(
   latest: T,
   id: (item: T) => string,
 ): T[] => [latest, ...items.filter((item) => id(item) !== id(latest))]
+
+/**
+ * The id {@link withLatest} put into a page that did not already hold it, or null.
+ *
+ * On a list read a page at a time that entry is a guest on the first page. Its
+ * real place may be further on — a file replaced from the second page of a
+ * directory, or a new one whose name sorts past the first hundred — and the
+ * cursor still leads there, so the page that holds it would add it a second
+ * time. That one id, and only that one, is what later pages leave out. Anything
+ * else appearing twice is the server's doing and is left for somebody to see.
+ */
+export const foldedIn = <T>(
+  items: readonly T[],
+  latest: T,
+  id: (item: T) => string,
+): string | null => (items.some((item) => id(item) === id(latest)) ? null : id(latest))

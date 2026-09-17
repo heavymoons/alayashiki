@@ -4,6 +4,7 @@ import { MAX_ARTIFACT_BYTES } from '../../amplify/shared/constants'
 import {
   applies,
   currentVersion,
+  foldedIn,
   formatBytes,
   isStaleWrite,
   previewKind,
@@ -203,5 +204,23 @@ describe('showing what a write said, without waiting for an index to agree', () 
 
   it('leaves the order of everything else alone', () => {
     expect(withLatest([{ id: 'c' }, { id: 'b' }], { id: 'a' }, id).map(id)).toEqual(['a', 'c', 'b'])
+  })
+})
+
+describe('which entry a first page is only borrowing', () => {
+  const id = (item: { id: string }) => item.id
+
+  it('names the written entry when the page did not hold it', () => {
+    // Its real place is further on, and the page that holds it would add it again.
+    expect(foldedIn([{ id: 'b' }, { id: 'c' }], { id: 'a' }, id)).toBe('a')
+  })
+
+  it('names nothing when the page already held it', () => {
+    // Then it was moved, not added, and no later page can hold it.
+    expect(foldedIn([{ id: 'b' }, { id: 'a' }], { id: 'a' }, id)).toBeNull()
+  })
+
+  it('names it on an empty page too', () => {
+    expect(foldedIn([], { id: 'a' }, id)).toBe('a')
   })
 })

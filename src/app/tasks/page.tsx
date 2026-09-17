@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { formatDay } from '@/lib/dates'
-import { canLoadMore, empty, settle, type Answer, type Shown } from '@/lib/listing'
+import { canLoadMore, empty, isCurrent, settle, type Answer, type Shown } from '@/lib/listing'
 import { useLocale, useT } from '@/lib/locale'
 import { contentKeepsCriteria, criteriaIn, dueAtFromInput, dueAtInputValue } from '@/lib/tasks'
 // The same token check the file screen uses, and deliberately the same one: two
@@ -124,7 +124,7 @@ export default function Tasks() {
       const { data, errors } = await client.queries.listTasks({ status: which, limit: 50 })
       if (errors?.length) {
         console.error('reloading the tasks failed', which, errors)
-        setError(errors[0]?.message ?? 'listTasks failed')
+        if (isCurrent(started, listed.current)) setError(errors[0]?.message ?? 'listTasks failed')
         apply({ kind: 'reload-failed' }, started)
         return
       }
@@ -134,7 +134,7 @@ export default function Tasks() {
       )
     } catch (cause) {
       console.error('reloading the tasks threw', which, cause)
-      setError(cause instanceof Error ? cause.message : 'reloading the tasks failed')
+      if (isCurrent(started, listed.current)) setError(cause instanceof Error ? cause.message : 'reloading the tasks failed')
       apply({ kind: 'reload-failed' }, started)
     } finally {
       // Only the latest reload says none is in flight.
@@ -168,7 +168,7 @@ export default function Tasks() {
       const { data, errors } = await client.queries.listTasks({ status, limit: 50, cursor })
       if (errors?.length) {
         console.error('loading more tasks failed', status, errors)
-        setError(errors[0]?.message ?? 'listTasks failed')
+        if (isCurrent(started, listed.current)) setError(errors[0]?.message ?? 'listTasks failed')
         return
       }
       apply(
@@ -177,7 +177,7 @@ export default function Tasks() {
       )
     } catch (cause) {
       console.error('loading more tasks threw', status, cause)
-      setError(cause instanceof Error ? cause.message : 'loading more tasks failed')
+      if (isCurrent(started, listed.current)) setError(cause instanceof Error ? cause.message : 'loading more tasks failed')
     } finally {
       paging.current = null
       setFetchingMore(false)

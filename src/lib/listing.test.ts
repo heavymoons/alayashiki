@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { canLoadMore, empty, settle, type Answer, type Shown } from './listing'
+import { canLoadMore, empty, isCurrent, settle, type Answer, type Shown } from './listing'
 
 /*
  * The screen's half of paging one list — the notes, one tab of tasks, a
@@ -246,5 +246,33 @@ describe('whether More may ask for the next page', () => {
     const failed = settle(opened(), reloadFailed, 2, 2)
     expect(failed.list.cursor).toBe('c-1')
     expect(canLoadMore(failed, idle)).toBe(false)
+  })
+})
+
+describe('whether a failure is one to report', () => {
+  it('is, for the request the list on screen is waiting on', () => {
+    expect(isCurrent(2, 2)).toBe(true)
+  })
+
+  it('is not, once a later reload has begun', () => {
+    // Tapping one tag and then another: the first search failing after the
+    // second succeeded says nothing about the results on screen.
+    expect(isCurrent(1, 2)).toBe(false)
+  })
+
+  it('gives the answer settle acts on, for every kind of answer', () => {
+    // The two are the same question. If they ever disagreed, an error would
+    // stand over rows that are fine, or a failure would go unreported.
+    const shown = opened()
+    for (const answer of [reset(r('x'), null), more(r('x'), null), reloadFailed]) {
+      for (const [startedUnder, current] of [
+        [1, 1],
+        [1, 2],
+        [2, 1],
+      ] as const) {
+        const folded = settle(shown, answer, startedUnder, current) !== shown
+        expect(folded).toBe(isCurrent(startedUnder, current))
+      }
+    }
   })
 })

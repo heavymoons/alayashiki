@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { formatMoment } from '@/lib/dates'
-import { canLoadMore, empty, settle, type Answer, type Shown } from '@/lib/listing'
+import { canLoadMore, empty, isCurrent, settle, type Answer, type Shown } from '@/lib/listing'
 import { useLocale, useT } from '@/lib/locale'
 import {
   type PurgeRefusal,
@@ -18,6 +18,7 @@ import {
   applies,
   checksumOf,
   currentVersion,
+  foldedIn,
   formatBytes,
   isStaleWrite,
   previewKind,
@@ -138,6 +139,15 @@ export default function Files() {
   const listed = useRef(0)
   /** The directory page in flight, so a second click on the same one does nothing. */
   const pagingEntries = useRef<string | null>(null)
+  /**
+   * The entry a refresh after a write put on the first page although the index
+   * had not listed it there, and the generation of the list it was put in.
+   * Later pages of that list leave it out: see `foldedIn`.
+   */
+  const folded = useRef<{ generation: number; objectId: string | null }>({
+    generation: 0,
+    objectId: null,
+  })
 
   const here = trail[trail.length - 1]?.objectId ?? ROOT
 
@@ -168,7 +178,7 @@ export default function Files() {
       if (!applies(token, walkedTo.current)) return
       if (errors?.length) {
         console.error('listing the directory failed', parentObjectId, errors)
-        setError(errors[0]?.message ?? 'listDirectory failed')
+        if (isCurrent(started, listed.current)) setError(errors[0]?.message ?? 'listDirectory failed')
         apply({ kind: 'reload-failed' }, started)
         return
       }
@@ -178,6 +188,12 @@ export default function Files() {
       // from what the commit said, so the moment somebody is watching for it is
       // not the moment it is missing. The first page only: it is where the list
       // starts, and a later page is no place to put it.
+      if (isCurrent(started, listed.current)) {
+        folded.current = {
+          generation: started,
+          objectId: latest ? foldedIn(items, latest, (entry) => entry.objectId) : null,
+        }
+      }
       apply(
         {
           kind: 'reset',
@@ -191,7 +207,7 @@ export default function Files() {
     } catch (cause) {
       console.error('listing the directory threw', parentObjectId, cause)
       if (!applies(token, walkedTo.current)) return
-      setError(cause instanceof Error ? cause.message : 'listing the directory failed')
+      if (isCurrent(started, listed.current)) setError(cause instanceof Error ? cause.message : 'listing the directory failed')
       apply({ kind: 'reload-failed' }, started)
     } finally {
       if (listed.current === started) setReloading(false)
@@ -231,16 +247,15 @@ export default function Files() {
       })
       if (errors?.length) {
         console.error('listing more of the directory failed', here, errors)
-        setError(errors[0]?.message ?? 'listDirectory failed')
+        if (isCurrent(started, listed.current)) setError(errors[0]?.message ?? 'listDirectory failed')
         return
       }
-      apply(
-        { kind: 'append', page: { items: (data?.items ?? []) as Entry[], cursor: data?.cursor } },
-        started,
-      )
+      const guest = folded.current.generation === started ? folded.current.objectId : null
+      const items = ((data?.items ?? []) as Entry[]).filter((entry) => entry.objectId !== guest)
+      apply({ kind: 'append', page: { items, cursor: data?.cursor } }, started)
     } catch (cause) {
       console.error('listing more of the directory threw', here, cause)
-      setError(cause instanceof Error ? cause.message : 'listing more of the directory failed')
+      if (isCurrent(started, listed.current)) setError(cause instanceof Error ? cause.message : 'listing more of the directory failed')
     } finally {
       pagingEntries.current = null
       setFetchingMoreEntries(false)

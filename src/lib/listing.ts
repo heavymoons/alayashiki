@@ -76,6 +76,19 @@ export const empty = <T>(): Shown<T> => ({
 })
 
 /**
+ * Whether an answer is about the list on screen: nothing has been reloaded since
+ * the request it answers was made.
+ *
+ * {@link settle} asks this before folding anything in, and a screen asks it
+ * before reporting a failure. They are the same question and have to get the
+ * same answer. A search for one tag that fails after a search for another has
+ * already succeeded is no failure of what is on screen, and saying so would put
+ * an error above results that are correct.
+ */
+export const isCurrent = (startedUnder: number, current: number): boolean =>
+  startedUnder === current
+
+/**
  * Folds one answer into what is shown, or leaves it as it was.
  *
  * `startedUnder` is the generation the request carries — the counter a reload
@@ -90,7 +103,7 @@ export const settle = <T>(
   startedUnder: number,
   current: number,
 ): Shown<T> => {
-  if (startedUnder !== current) return shown
+  if (!isCurrent(startedUnder, current)) return shown
 
   if (answer.kind === 'reload-failed') {
     return { ...shown, stale: true }

@@ -7,7 +7,7 @@ import { Chrome } from '@/lib/chrome'
 import { Markdown } from '@/lib/markdown'
 import { client } from '@/lib/client'
 import { formatMoment } from '@/lib/dates'
-import { canLoadMore, empty, settle, type Answer, type Shown } from '@/lib/listing'
+import { canLoadMore, empty, isCurrent, settle, type Answer, type Shown } from '@/lib/listing'
 import { useLocale, useT } from '@/lib/locale'
 import { useViewer } from '@/lib/viewer'
 
@@ -89,7 +89,7 @@ await load()
       // AppSync reports failures in `errors` rather than throwing.
       if (errors?.length) {
         console.error('reloading the notes failed', errors)
-        setError(errors[0]?.message ?? 'listObjectsByKind failed')
+        if (isCurrent(started, generation.current)) setError(errors[0]?.message ?? 'listObjectsByKind failed')
         apply({ kind: 'reload-failed' }, started)
         return
       }
@@ -99,7 +99,7 @@ await load()
       )
     } catch (cause) {
       console.error('reloading the notes threw', cause)
-      setError(cause instanceof Error ? cause.message : 'reloading the notes failed')
+      if (isCurrent(started, generation.current)) setError(cause instanceof Error ? cause.message : 'reloading the notes failed')
       apply({ kind: 'reload-failed' }, started)
     } finally {
       // Only the latest reload says none is in flight.
@@ -131,7 +131,7 @@ await load()
       })
       if (errors?.length) {
         console.error('loading more notes failed', errors)
-        setError(errors[0]?.message ?? 'listObjectsByKind failed')
+        if (isCurrent(started, generation.current)) setError(errors[0]?.message ?? 'listObjectsByKind failed')
         return
       }
       apply(
@@ -140,7 +140,7 @@ await load()
       )
     } catch (cause) {
       console.error('loading more notes threw', cause)
-      setError(cause instanceof Error ? cause.message : 'loading more notes failed')
+      if (isCurrent(started, generation.current)) setError(cause instanceof Error ? cause.message : 'loading more notes failed')
     } finally {
       paging.current = null
       setFetchingMore(false)
