@@ -48,11 +48,15 @@ src/app/         Web UI（static export）。ブラウザが持つのは Cognito
 
 ```sh
 pnpm install
-pnpm test     # ユニットテスト
-pnpm lint     # eslint と tsc --noEmit
-pnpm build    # static export
-pnpm sandbox  # 自分の AWS アカウント上の Amplify sandbox
+pnpm test              # ユニットテスト
+pnpm test:integration  # ハンドラを DynamoDB Local に対して動かす
+pnpm lint              # eslint と tsc --noEmit
+pnpm build             # static export
+pnpm sandbox           # 自分の AWS アカウント上の Amplify sandbox
 ```
+
+`pnpm test:integration` には Docker と、起動済みの `pnpm ddb:start` が要ります。手順と理由は
+[DEVELOPMENT.ja.md](DEVELOPMENT.ja.md#データベースを必要とするテスト) にあります。
 
 `amplify_outputs.json` はデプロイ出力であり track しません。owner 固有の値はすべて同様です。
 これがアップグレードを常に fast-forward に保ちます。

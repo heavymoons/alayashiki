@@ -65,6 +65,60 @@ pnpm ddb:stop
 
 `pnpm test` はこれらを除外するので、Docker の無い環境でも他は全部動きます。
 
+**1つのテストにかけてよい時間。** `pnpm test:integration` は
+[vitest.integration.config.ts](vitest.integration.config.ts) の下で動き、テストに
+60秒、hook に120秒を与えます（vitest 自身の既定は5秒と10秒）。これらのテストは
+ソケット越しにデータベースと話し、しかもその1インスタンスを、その時点で動いている
+全ファイルが共有しています。5秒は純粋関数のための予算です。その下では、暇な
+マシンでは通り、負荷の高いマシンでは落ちていました。どちらのときもコードに問題は
+ありません。hook がさらに長いのは、各ファイルの `beforeAll` が最初のテストの前に
+全テーブルを1つずつ作るからです。**60秒より長く要るテストだけが、自分でそう
+書きます**（一部のテストに添えてある `120_000` 以上がそれです）。そうでない
+テストは timeout を持ちません。唯一の例外は向きが逆です。
+[lately.integration.test.ts](amplify/functions/objects/lately.integration.test.ts)
+の `30_000` 3つは既定より長いのではなく短い指定です。objects Lambda が1回の呼び出し
+全体に持つ30秒であり、それがこれらのテストの主題なので、既定に吸収せずその数の
+まま残しています。
+
+**worker 数は固定しません。** vitest の既定は `availableParallelism - 1` で、
+その数がこれらのテストに何をするかは測ってあります。自前の timeout を持たない
+テストのうち最も遅いものが、**4 workers で 713 ms、9 で 2065 ms**（10コアの
+マシンでの既定）、**16 で 5081 ms** でした。最後は旧来の5秒の予算を超えており、
+まさにこれがかつての失敗の形です。全 worker が同じデータベースを待つので、
+worker を足すたびに伸びます。GitHub の `ubuntu-latest` は 4 vCPU なので CI は
+3 workers で動き、上の中で最も安全な領域に入ります。**上げる方向が危険です。**
+worker を増やしてもデータベースが速く答えるようにはならず、1つ1つの要求が
+長く待つようになるだけです。
+
+## CI
+
+[.github/workflows/check.yml](.github/workflows/check.yml) は `main` への push と
+すべての pull request で、4つの job として動きます。
+
+- `unit` — `pnpm test`
+- `lint` — `pnpm lint`
+- `build` — `pnpm build`
+- `integration` — `pnpm ddb:start`、DynamoDB Local が応答するまでの待機、
+  `pnpm test:integration`、そして何があっても `pnpm ddb:stop`
+
+**この4つの名前が required check です。** branch protection は名前で参照するので、
+job の名前を変えると、何も失敗しないまま merge が待つ対象から外れます。どの job も
+Node のバージョンを [.nvmrc](.nvmrc) から取り、`--frozen-lockfile` でインストールします。
+
+`integration` には、省けそうに見えて省けないものが2つあります。**データベースは
+`services:` コンテナではなく step で起動します。** イメージは自分では `-sharedDb` を
+付けず、`services:` からコンテナへ引数を渡す方法は GitHub のドキュメントに書かれて
+いません。全テストが依存するフラグを、それに賭けることはしません。**そして
+テストの前に、データベースが応答するまで待ちます。** 誰も待ち受けていないとき、
+このテスト群は失敗せず skip します。1秒早く始まった実行は統合テストを全件 skip と
+報告し、何も確かめないまま緑になります。待機は60秒で諦めます。
+
+`lint` と `build` は最初に [.github/ci/outputs.json](.github/ci/outputs.json) を
+`amplify_outputs.json` にコピーします。アプリがこのファイルを import しているのに、
+checkout には存在しないからです。値はプレースホルダです。コードが名前で読んでいる
+プロパティだけを持たせてあるので、変更が別のプロパティを読み始めると `lint` が
+`Property '…' does not exist` で落ちます。そのプロパティをそこへ足してください。
+
 ## sandbox
 
 ```sh

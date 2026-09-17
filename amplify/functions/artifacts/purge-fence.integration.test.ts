@@ -270,7 +270,7 @@ beforeAll(async () => {
       },
     }),
   )
-}, 60_000)
+})
 
 afterEach(() => {
   if (available) proxy.onRequest = undefined

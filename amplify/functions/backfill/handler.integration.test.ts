@@ -313,7 +313,7 @@ beforeAll(async () => {
   await put('TagStat', { workspaceId: WORKSPACE_ID, tag: 'topic:zero', count: 0 })
   await put('TagPair', { workspaceId: WORKSPACE_ID, pair: 'topic:alpha|topic:beta', count: 99 })
   await put('TagPair', { workspaceId: WORKSPACE_ID, pair: 'topic:gone|topic:zero', count: 4 })
-}, 60_000)
+})
 
 afterAll(async () => {
   if (available) await dropTables(client, suffix)

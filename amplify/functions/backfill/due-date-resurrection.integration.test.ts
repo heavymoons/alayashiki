@@ -96,14 +96,14 @@ beforeAll(async () => {
       Item: { workspaceId: WORKSPACE_ID, adminCount: 1, treeVersion: 0, createdAt: 'now' },
     }),
   )
-}, 60_000)
+})
 
 afterAll(async () => {
   if (!available) return
   proxy.onRequest = undefined
   await proxy.close()
   await dropTables(client, suffix)
-}, 60_000)
+})
 
 describe.skipIf(!available)('a save that read the facet before the migration ran', () => {
   it('cannot put the old spelling back after the flag has gone up', async () => {
@@ -177,5 +177,5 @@ describe.skipIf(!available)('a save that read the facet before the migration ran
     const again = await runDueDateBackfill(Date.now() + 60_000)
     expect(again).toMatchObject({ complete: true, missing: 0 })
     expect((await facetOf(task.objectId))?.dueAt).toBe('2026-09-02')
-  }, 60_000)
+  })
 })

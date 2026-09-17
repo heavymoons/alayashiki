@@ -100,11 +100,11 @@ beforeAll(async () => {
       Item: { workspaceId: WORKSPACE_ID, objectId: 'root', normalizedName: 'root', childCount: 0 },
     }),
   )
-}, 60_000)
+})
 
 afterAll(async () => {
   if (available) await dropTables(client, suffix)
-}, 60_000)
+})
 
 describe.skipIf(!available)('a pair counts objects, not occasions', () => {
   it('does not rise again when a third topic joins', async () => {

@@ -28,7 +28,7 @@ beforeAll(async () => {
   // Imported after the environment is set: the handler builds its client at
   // module scope, as it does in Lambda.
   ;({ handler } = (await import('./handler')) as never)
-}, 60_000)
+})
 
 afterAll(async () => {
   if (available) await dropTables(client, suffix)

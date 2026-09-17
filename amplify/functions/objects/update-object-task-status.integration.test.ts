@@ -74,7 +74,7 @@ beforeAll(async () => {
       Item: { workspaceId: WORKSPACE_ID, adminCount: 1, treeVersion: 0, createdAt: 'now' },
     }),
   )
-}, 60_000)
+})
 
 afterAll(async () => {
   if (!available) return

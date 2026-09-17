@@ -56,13 +56,13 @@ beforeAll(async () => {
   // where it will look before the import.
   process.env.AWS_ENDPOINT_URL_DYNAMODB = proxy.endpoint
   ;({ runDueDateBackfill } = (await import('./handler')) as never)
-}, 60_000)
+})
 
 afterAll(async () => {
   if (!available) return
   await proxy.close()
   await dropTables(client, suffix)
-}, 60_000)
+})
 
 describe.skipIf(!available)('a task saved while the migration is walking', () => {
   it('keeps what the live writer said, rather than the conversion of what it replaced', async () => {
@@ -119,5 +119,5 @@ describe.skipIf(!available)('a task saved while the migration is walking', () =>
     // And the row is in the new form either way, so the campaign still finishes:
     // yielding is not the same as failing.
     expect(result.complete).toBe(true)
-  }, 60_000)
+  })
 })

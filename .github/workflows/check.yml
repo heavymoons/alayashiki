@@ -1,0 +1,100 @@
+# What every push and every pull request has to pass.
+#
+# Four jobs, and their names are a contract: branch protection names the checks
+# it requires, so renaming one here silently removes it from what a merge waits
+# for. Add a job rather than rename one.
+#
+# **The database is started as a step, not as a `services:` container.**
+# DynamoDB Local's image runs `java -jar DynamoDBLocal.jar -inMemory`, and
+# GitHub documents no way for `services:` to hand a container arguments, so it
+# is not something to count on for the one that matters: without `-sharedDb` the
+# database is keyed by access key and region, and the tables a test creates are
+# invisible to the handler that reads them — every test fails, or, worse, a
+# misconfiguration skips them all. `pnpm ddb:start` passes it, and it is the
+# same line a developer runs.
+#
+# **The health check is not a formality.** `localAvailable()` skips the suite
+# when nothing answers rather than failing it — the right behaviour on a laptop
+# without Docker, and the wrong thing to let past here, because a run that
+# starts before the container is listening reports every integration test
+# skipped and goes green having checked nothing. So the job waits for an answer
+# before it runs anything, and gives up rather than waiting forever.
+#
+# **`lint` and `build` need an `amplify_outputs.json`, and no checkout has one.**
+# It is deployment output, never tracked, and the app imports it: `tsc` cannot
+# type the import and `next build` cannot load the config without it. So those
+# two copy in `.github/ci/outputs.json`, whose values are placeholders that reach
+# nothing. It holds only the three properties the code reads by name, not the
+# whole shape, and that is deliberate: when the code starts reading a fourth, the
+# check fails naming it, which is the prompt to add it here.
+name: Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A second push to the same branch makes the first run's answer worthless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - name: Stand in for the deployment's outputs
+        run: cp .github/ci/outputs.json amplify_outputs.json
+      - run: pnpm lint
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - name: Stand in for the deployment's outputs
+        run: cp .github/ci/outputs.json amplify_outputs.json
+      - run: pnpm build
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm ddb:start
+      - name: Wait for DynamoDB Local to answer
+        # `curl -f` is deliberately absent: DynamoDB Local answers a bare GET
+        # with 400, and -f would read that as the server being down and wait out
+        # the whole minute. Any HTTP response at all means the port is serving,
+        # which is the question `localAvailable()` asks too.
+        run: timeout 60 bash -c 'until curl -s -o /dev/null http://localhost:8123; do sleep 1; done'
+      - run: pnpm test:integration
+      - name: Stop DynamoDB Local
+        if: always()
+        run: pnpm ddb:stop

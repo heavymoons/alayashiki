@@ -185,12 +185,12 @@ beforeAll(async () => {
   process.env.USER_POOL_ID = 'local-pool'
   ;({ handler: members } = (await import('./handler')) as never)
   ;({ handler: bootstrap } = (await import('../bootstrap/handler')) as never)
-}, 60_000)
+})
 
 afterAll(async () => {
   if (!available) return
   await dropTables(client, suffix)
-}, 60_000)
+})
 
 beforeEach(async () => {
   if (!available) return
@@ -210,7 +210,7 @@ beforeEach(async () => {
     fieldName: 'completeBootstrap',
     arguments: { userName: founder, memberId: founder, email: 'founder@example.com' },
   })
-}, 60_000)
+})
 
 describe.skipIf(!available)('the ordinary membership changes', () => {
   it('approves a waiting sign-up, and admits an ordinary member', async () => {
@@ -247,7 +247,7 @@ describe.skipIf(!available)('the ordinary membership changes', () => {
     expect(await events()).toEqual([
       { actorId: founder, targetMemberId: 'newcomer', action: 'approve' },
     ])
-  }, 60_000)
+  })
 
   it('promotes a member, and counts the new administrator once', async () => {
     await admit('second')
@@ -264,7 +264,7 @@ describe.skipIf(!available)('the ordinary membership changes', () => {
       targetMemberId: 'second',
       action: 'promote',
     })
-  }, 60_000)
+  })
 
   it('demotes an administrator, and takes the count back down', async () => {
     await admit('second')
@@ -282,7 +282,7 @@ describe.skipIf(!available)('the ordinary membership changes', () => {
       targetMemberId: 'second',
       action: 'demote',
     })
-  }, 60_000)
+  })
 
   it('bans an ordinary member, and leaves the count where it was', async () => {
     await admit('second')
@@ -303,7 +303,7 @@ describe.skipIf(!available)('the ordinary membership changes', () => {
       targetMemberId: 'second',
       action: 'ban',
     })
-  }, 60_000)
+  })
 
   it('bans an administrator, and stops counting them', async () => {
     await admit('second')
@@ -322,7 +322,7 @@ describe.skipIf(!available)('the ordinary membership changes', () => {
       targetMemberId: 'second',
       action: 'ban',
     })
-  }, 60_000)
+  })
 })
 
 describe.skipIf(!available)('what a single caller cannot do', () => {
@@ -340,7 +340,7 @@ describe.skipIf(!available)('what a single caller cannot do', () => {
     expect(after.adminCount).toBe(2)
     expect(after.activeAdmins).toEqual(['second', founder].sort())
     expect((await events()).filter((row) => row.action === 'promote')).toHaveLength(1)
-  }, 60_000)
+  })
 
   it('refuses a second ban of somebody already banned', async () => {
     await admit('second')
@@ -357,7 +357,7 @@ describe.skipIf(!available)('what a single caller cannot do', () => {
     expect(after.adminCount).toBe(1)
     expect(after.activeAdmins).toEqual([founder])
     expect((await events()).filter((row) => row.action === 'ban')).toHaveLength(1)
-  }, 60_000)
+  })
 
   it('refuses a role change for somebody who has been banned', async () => {
     await admit('second')
@@ -373,7 +373,7 @@ describe.skipIf(!available)('what a single caller cannot do', () => {
     expect(after.of('second')).toMatchObject({ role: 'member', status: 'banned' })
     expect(after.adminCount).toBe(1)
     expect(after.activeAdmins).toEqual([founder])
-  }, 60_000)
+  })
 
   it('refuses a role that is neither admin nor member', async () => {
     await admit('second')
@@ -381,7 +381,7 @@ describe.skipIf(!available)('what a single caller cannot do', () => {
       await refusal(call('setMemberRole', { memberId: 'second', role: 'owner' }, { sub: founder })),
     ).toContain('role must be admin or member')
     expect((await state()).of('second')).toMatchObject({ role: 'member' })
-  }, 60_000)
+  })
 
   it('refuses a change to somebody who is not a member of this workspace', async () => {
     expect(
@@ -391,7 +391,7 @@ describe.skipIf(!available)('what a single caller cannot do', () => {
       'no such member',
     )
     expect((await state()).adminCount).toBe(1)
-  }, 60_000)
+  })
 
   it('refuses a member who does not administer', async () => {
     await admit('second')
@@ -403,7 +403,7 @@ describe.skipIf(!available)('what a single caller cannot do', () => {
       'administrators',
     )
     expect((await state()).adminCount).toBe(1)
-  }, 60_000)
+  })
 
   it('refuses an administrator whose membership has been revoked, on the row rather than the token', async () => {
     await admit('second')
@@ -418,7 +418,7 @@ describe.skipIf(!available)('what a single caller cannot do', () => {
       'not an active member',
     )
     expect((await state()).adminCount).toBe(1)
-  }, 60_000)
+  })
 
   it('refuses a call carrying no person, which is what an agent’s is', async () => {
     await admit('second')
@@ -435,7 +435,7 @@ describe.skipIf(!available)('what a single caller cannot do', () => {
       'unauthenticated',
     )
     expect((await state()).adminCount).toBe(1)
-  }, 60_000)
+  })
 })
 
 /**
@@ -464,7 +464,7 @@ describe.skipIf(!available)('the last administrator', () => {
     expect(after.of(founder)).toMatchObject({ role: 'admin', status: 'active' })
     expect(after.adminCount).toBe(1)
     expect(after.activeAdmins).toEqual([founder])
-  }, 60_000)
+  })
 
   it('cannot be banned, because the only ban of them is their own', async () => {
     await admit('second')
@@ -480,5 +480,5 @@ describe.skipIf(!available)('the last administrator', () => {
     expect(await events()).toEqual([
       { actorId: founder, targetMemberId: 'second', action: 'approve' },
     ])
-  }, 60_000)
+  })
 })

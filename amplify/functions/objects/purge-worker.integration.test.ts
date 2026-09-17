@@ -640,7 +640,7 @@ describe.skipIf(!available)('what a finished purge leaves', () => {
      * and the bucket no longer has that version.
      */
     expect((await fetch(url)).status).toBe(404)
-  }, 60_000)
+  })
 })
 
 describe.skipIf(!available)('stopping, and carrying on', () => {

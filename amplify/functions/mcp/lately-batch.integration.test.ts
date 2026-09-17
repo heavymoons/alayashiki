@@ -145,7 +145,7 @@ afterAll(async () => {
   if (!available) return
   await proxy.close()
   await dropTables(client, suffix)
-}, 60_000)
+})
 
 /** One `create_object` request, as a client sends it. */
 const request = (id: number) => ({

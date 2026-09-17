@@ -374,7 +374,7 @@ afterAll(async () => {
   if (!available) return
   await proxy.close()
   await dropTables(client, suffix)
-}, 60_000)
+})
 
 describe.skipIf(!available)('a delete corrects what it made wrong', () => {
   it('takes a shared count down and leaves the emptied row at nothing', async () => {
@@ -793,7 +793,7 @@ describe.skipIf(!available)('what a reader is told while a job is open', () => {
     expect(review.signals).toEqual([])
 
     await done()
-  }, 60_000)
+  })
 
   it('answers listTags with nothing rather than with what it reached', async () => {
     // There is no field on this answer to say the list was short, and
@@ -806,7 +806,7 @@ describe.skipIf(!available)('what a reader is told while a job is open', () => {
     expect(listed.items).toEqual([])
 
     await done()
-  }, 60_000)
+  })
 
   it('drops the vocabulary out of orient rather than naming part of it', async () => {
     // Orientation is what every session starts from, so a name that leaks here
@@ -822,7 +822,7 @@ describe.skipIf(!available)('what a reader is told while a job is open', () => {
     expect(oriented.inbox).toBeDefined()
 
     await done()
-  }, 60_000)
+  })
 
   it('drops the vocabulary out of a write\'s block rather than naming part of it', async () => {
     // The same choice `orient` and `listTags` make, on the route that reaches
@@ -849,7 +849,7 @@ describe.skipIf(!available)('what a reader is told while a job is open', () => {
     expect(answer.lately?.recent.length).toBeGreaterThan(0)
 
     await done()
-  }, 60_000)
+  })
 
   it('asks the open jobs strongly consistently, because absence is the answer', async () => {
     const reads: DdbEvent[] = []

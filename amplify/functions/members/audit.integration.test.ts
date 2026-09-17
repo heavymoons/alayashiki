@@ -137,7 +137,7 @@ beforeAll(async () => {
   await purged('2026-09-03T00:00:00.000Z', 'object-newest', 'job-newest', plain)
   await purged('2026-09-01T00:00:00.000Z', 'object-oldest', 'job-oldest')
   await bulk()
-}, 60_000)
+})
 
 afterAll(async () => {
   if (!available) return

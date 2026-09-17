@@ -174,7 +174,7 @@ afterAll(async () => {
   if (!available) return
   await proxy.close()
   await dropTables(client, suffix)
-}, 60_000)
+})
 
 describe.skipIf(!available)('what the block is made of', () => {
   it('answers with notes and tasks, and with neither files nor directories', async () => {
@@ -315,7 +315,7 @@ describe.skipIf(!available)('a window full of things it does not answer with', (
     // Found, so nothing was cut off — the honest signal stays down when the
     // search really did reach what it was looking for.
     expect(answer.lately?.cutShort).toBe(false)
-  }, 60_000)
+  })
 
   it('says the list is short rather than letting it read as a quiet workspace', async () => {
     // Past what the page budget allows, so the notes below are out of reach.

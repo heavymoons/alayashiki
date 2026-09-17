@@ -143,7 +143,7 @@ afterAll(async () => {
   proxy.rewriteRequest = undefined
   await proxy.close()
   await dropTables(client, suffix)
-}, 60_000)
+})
 
 beforeEach(async () => {
   if (!available) return

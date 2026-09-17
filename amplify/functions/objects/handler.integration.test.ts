@@ -76,7 +76,7 @@ beforeAll(async () => {
       Item: { workspaceId: WORKSPACE_ID, objectId: 'root', normalizedName: 'root', childCount: 0 },
     }),
   )
-}, 60_000)
+})
 
 afterAll(async () => {
   if (available) await dropTables(client, suffix)

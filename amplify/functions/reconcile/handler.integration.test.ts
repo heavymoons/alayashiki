@@ -144,7 +144,7 @@ beforeAll(async () => {
   } = (await import('./handler')) as never)
   ;({ cleanupJobItem } = (await import('../shared/cleanup')) as never)
   s3 = new S3Client({})
-}, 60_000)
+})
 
 afterEach(() => {
   proxy.onRequest = undefined
