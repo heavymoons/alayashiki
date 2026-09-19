@@ -1,0 +1,1636 @@
+import {
+  CopyObjectCommand,
+  DeleteObjectCommand,
+  GetObjectCommand,
+  HeadObjectCommand,
+  ListObjectVersionsCommand,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3'
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
+import {
+  DynamoDBDocumentClient,
+  GetCommand,
+  PutCommand,
+  QueryCommand,
+  ScanCommand,
+  TransactWriteCommand,
+  UpdateCommand,
+} from '@aws-sdk/lib-dynamodb'
+import type { TransactWriteCommandInput } from '@aws-sdk/lib-dynamodb'
+import { createHash } from 'node:crypto'
+
+import {
+  MAX_TRANSACT_ACTIONS,
+  RESERVATION_MS,
+  ROOT_OBJECT_ID,
+  WORKSPACE_ID,
+} from '../../shared/constants'
+import type { ObjectKind, TaskStatus } from '../../shared/constants'
+import { findingIndexFits, findingKeysOf } from '../../shared/decisions'
+import {
+  AUDIT_PATH,
+  FORMAT_VERSION,
+  MANIFEST_PATH,
+  WORKSPACE_PATH,
+  bytesPath,
+  objectPath,
+  verifyArchive,
+} from '../../shared/export-format'
+import type {
+  ArchiveAuditEvent,
+  ArchiveObject,
+  ArchiveRevision,
+  ArchiveWorkspace,
+  Manifest,
+} from '../../shared/export-format'
+import { newId, snippetOf } from '../../shared/ids'
+import {
+  actorPk,
+  actorSk,
+  blobExpiryPk,
+  blobStatePk,
+  findingCurrentPk,
+  kindTitlePk,
+  kindUpdatedPk,
+  kindUpdatedSk,
+  normalizeName,
+  parentNamePk,
+  parentNameSk,
+  statusDuePk,
+  statusDueSk,
+  tagPk,
+  tagSk,
+  workspaceObjectId,
+  wsUpdatedPk,
+  wsUpdatedSk,
+} from '../../shared/keys'
+import { epochSeconds } from '../../shared/retention'
+import {
+  acquireTransferHold,
+  advanceTransferHold,
+  releaseTransferHold,
+  releaseUnstartedImport,
+} from '../shared/transfer'
+import { PRESENT, blobStep, commitStep, orderObjects, rowStep } from './replay'
+import type { Expected } from './replay'
+
+const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
+const s3 = new S3Client({})
+
+/**
+ * Taking an archive back into a deployment that has nothing in it.
+ *
+ * **What makes it safe to run twice.** No journal. Every key this writes is
+ * derived from an id the archive carries, and the deployment it writes into was
+ * empty and is held, so nothing else can name those keys. Before each step it
+ * reads what is actually there, strongly, builds what it would have written, and
+ * goes on only when the two are identical; anything else stops the run. The
+ * rules for that comparison are in `replay.ts`, once, so the table in the plan
+ * and the code cannot drift apart.
+ *
+ * **What a restart reads to learn where it was.** The phase on the transfer
+ * hold, never the archive — the archive is what the last step deletes.
+ * `importing` needs the archive back if it has gone, and says so rather than
+ * calling a half-restored deployment finished; `cleanup` carries on emptying
+ * whether or not anything is left to empty.
+ *
+ * **Why the order within an object is what it is.** Bytes are reserved before
+ * they are put, because the sweep only walks `committed/` and a version nothing
+ * names under that prefix is a version nothing will ever collect. Revisions come
+ * next, oldest first, so a chain is never briefly broken. The commit — the
+ * object row, its facet, its artifacts, its tags, its finding rows and the tick
+ * on its parent's child count — is one transaction, and that transaction is the
+ * object's completion point.
+ *
+ * **Who wrote all of it.** The owner of this deployment, for every actor the
+ * archive records. The originals are in the manifest and stay there; there is
+ * nowhere in a new user pool for them to resolve to.
+ */
+
+/** How long one invocation works before stopping at the next object. */
+const BUDGET_MS = 13 * 60 * 1000
+
+/** One listing's worth of versions to delete, before asking again from the start. */
+const DELETE_PAGE = 1000
+
+/** Object files read per invocation of the ordering pass before the place is saved. */
+const ORDER_PAGE = 50
+
+const table = (variable: string): string => {
+  const name = process.env[variable]
+  if (!name) throw new Error(`${variable} is not set`)
+  return name
+}
+
+const bucket = (): string => table('ARTIFACT_BUCKET')
+
+/**
+ * The ids this accepts.
+ *
+ * An id is spliced into the prefix the archive is read from and the prefix the
+ * last step empties, so one containing a slash would read — and then delete —
+ * somewhere else entirely.
+ */
+const IMPORT_ID = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/
+
+const prefixOf = (importId: string): string => `imports/${importId}/`
+
+/**
+ * Where an import keeps its place, and why it is not called `progress.json`.
+ *
+ * An archive arrives by `aws s3 sync` from a directory somebody synced out of
+ * `exports/{exportId}/`, and the export's own `progress.json` is in there. Under
+ * that name this would read the export's place as its own on the very first
+ * invocation. The manifest does not list either file, so a name of its own costs
+ * nothing and removes the collision entirely.
+ */
+const PROGRESS = 'import-progress.json'
+
+export type ImportEvent = { mode?: string; importId?: string }
+
+export type ImportResult = {
+  complete: boolean
+  importId: string
+  phase: string
+  /** Where an unfinished import stopped: `order`, `objects`, `finish` or `cleanup`. */
+  step?: string
+  objectsWritten?: number
+  counts?: ImportCounts
+  versionsDeleted?: number
+  released?: boolean
+}
+
+type ImportCounts = {
+  objects: number
+  revisions: number
+  bytes: number
+  artifacts: number
+  auditEvents: number
+  expiredBytes: number
+}
+
+const zeroCounts = (): ImportCounts => ({
+  objects: 0,
+  revisions: 0,
+  bytes: 0,
+  artifacts: 0,
+  auditEvents: 0,
+  expiredBytes: 0,
+})
+
+/**
+ * The three ways an invocation ends without doing what was asked.
+ *
+ * - **refused**: nothing was taken and nothing was written. The condition is
+ *   about the deployment or the archive, and fixing it is what to do next.
+ * - **conflict**: what is already there is not what this import would write, or
+ *   the archive it needs has gone. The hold stays exactly as it was, because a
+ *   half-restored deployment is still a deployment a purge must not run in.
+ * - **failed**: the archive said something this will not paper over.
+ */
+const refuse = (reason: string, detail: Record<string, unknown> = {}): Error => {
+  console.error(JSON.stringify({ event: 'import.refused', reason, ...detail }))
+  return new Error(`import refused: ${reason}`)
+}
+
+const conflict = (reason: string, detail: Record<string, unknown> = {}): Error => {
+  console.error(JSON.stringify({ event: 'import.conflict', reason, ...detail }))
+  return new Error(`import conflict: ${reason}`)
+}
+
+const failure = (reason: string, detail: Record<string, unknown> = {}): Error => {
+  console.error(JSON.stringify({ event: 'import.failed', reason, ...detail }))
+  return new Error(`import failed: ${reason}`)
+}
+
+const errorName = (error: unknown): string => (error instanceof Error ? error.name : String(error))
+
+const httpStatus = (error: unknown): number | undefined =>
+  (error as { $metadata?: { httpStatusCode?: number } } | undefined)?.$metadata?.httpStatusCode
+
+const isNotFound = (error: unknown): boolean =>
+  ['NoSuchKey', 'NotFound', 'NoSuchVersion'].includes(errorName(error)) || httpStatus(error) === 404
+
+const isConditionFailed = (error: unknown): boolean =>
+  errorName(error) === 'ConditionalCheckFailedException'
+
+const isTransactionCancelled = (error: unknown): boolean =>
+  errorName(error) === 'TransactionCanceledException'
+
+/** Drops the keys whose value is `undefined`, so an absent field is absent from the row. */
+const compact = <T extends Record<string, unknown>>(value: T): T =>
+  Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as T
+
+// ---------------------------------------------------------------------------
+// The hold, and what the deployment has to look like
+// ---------------------------------------------------------------------------
+
+const readWorkspace = async (): Promise<Record<string, unknown> | undefined> => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: table('WORKSPACE_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID },
+      ConsistentRead: true,
+    }),
+  )
+  return Item as Record<string, unknown> | undefined
+}
+
+const holdOf = (workspace: Record<string, unknown> | undefined) =>
+  workspace?.transferId
+    ? {
+        transferId: String(workspace.transferId),
+        transferKind: String(workspace.transferKind ?? ''),
+        transferPhase: String(workspace.transferPhase ?? ''),
+        transferSince: String(workspace.transferSince ?? ''),
+      }
+    : undefined
+
+/**
+ * That this import still holds the workspace in `importing`.
+ *
+ * Asked before every save of the place. Nothing else may take a hold while this
+ * one is up, but a person can release one by hand, and an import that went on
+ * writing rows into a deployment it no longer holds would be writing them
+ * alongside whatever took the hold next.
+ */
+const assertStillImporting = async (importId: string): Promise<void> => {
+  const hold = holdOf(await readWorkspace())
+  if (hold?.transferId !== importId || hold.transferKind !== 'import' || hold.transferPhase !== 'importing') {
+    throw conflict(
+      `import ${importId} no longer holds the workspace in phase importing` +
+        ` (now: ${hold ? `${hold.transferKind} ${hold.transferId} ${hold.transferPhase}` : 'no hold'})`,
+      { importId, hold },
+    )
+  }
+}
+
+/** The one active member this import writes everything as, or a reason there is not one. */
+const soleOwner = async (): Promise<string> => {
+  const active: Record<string, unknown>[] = []
+  let startKey: Record<string, unknown> | undefined
+  do {
+    const page = await db.send(
+      new QueryCommand({
+        TableName: table('MEMBER_TABLE'),
+        KeyConditionExpression: 'workspaceId = :ws',
+        ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+        ConsistentRead: true,
+        ExclusiveStartKey: startKey,
+      }),
+    )
+    for (const row of page.Items ?? []) if (row.status === 'active') active.push(row as Record<string, unknown>)
+    startKey = page.LastEvaluatedKey as Record<string, unknown> | undefined
+  } while (startKey)
+
+  if (active.length !== 1) {
+    throw refuse(
+      `an import writes every actor in the archive as this deployment's owner, so there has to be exactly one` +
+        ` active member to be: this deployment has ${active.length}` +
+        (active.length > 1 ? ` (${active.map((row) => String(row.memberId)).sort().join(', ')})` : ''),
+      { reason: 'not-one-member', members: active.length },
+    )
+  }
+  return String(active[0]!.memberId)
+}
+
+/** That nothing but the root directory is in the deployment, which is what makes the ids free. */
+const assertEmpty = async (): Promise<void> => {
+  let startKey: Record<string, unknown> | undefined
+  do {
+    const page = await db.send(
+      new ScanCommand({
+        TableName: table('OBJECT_TABLE'),
+        ProjectionExpression: 'workspaceId, objectId',
+        ExclusiveStartKey: startKey,
+        Limit: 50,
+      }),
+    )
+    for (const item of page.Items ?? []) {
+      if (String(item.workspaceId) !== WORKSPACE_ID) continue
+      if (String(item.objectId) === ROOT_OBJECT_ID) continue
+      throw refuse(
+        `this deployment is not empty: object ${String(item.objectId)} is already here. An import restores ids` +
+          ' from the archive, so it can only be run into a deployment that has nothing but its root directory',
+        { reason: 'not-empty', objectId: item.objectId },
+      )
+    }
+    startKey = page.LastEvaluatedKey as Record<string, unknown> | undefined
+  } while (startKey)
+}
+
+// ---------------------------------------------------------------------------
+// The archive in the bucket
+// ---------------------------------------------------------------------------
+
+const readArchive = async (importId: string, path: string): Promise<Buffer | undefined> => {
+  try {
+    const got = await s3.send(new GetObjectCommand({ Bucket: bucket(), Key: `${prefixOf(importId)}${path}` }))
+    return Buffer.from((await got.Body?.transformToByteArray()) ?? new Uint8Array())
+  } catch (error) {
+    if (isNotFound(error)) return undefined
+    throw error
+  }
+}
+
+const readArchiveJson = async <T>(importId: string, path: string): Promise<T | undefined> => {
+  const data = await readArchive(importId, path)
+  if (!data) return undefined
+  try {
+    return JSON.parse(data.toString('utf8')) as T
+  } catch (error) {
+    throw failure(`${path} in the archive is not valid JSON: ${String(error)}`, { importId, path })
+  }
+}
+
+type Progress = {
+  importId: string
+  startedAt: string
+  /** Which invocation saved this, so two saves of the same place are never byte-identical. */
+  invocation: string
+  savedAt: string
+  step: 'order' | 'objects' | 'finish'
+  /**
+   * Each object's parent, as the archive gives it, which is all the ordering
+   * needs. Parents commit before their children so that a child's tick on the
+   * child count lands on a facet that is already there.
+   */
+  parents: Record<string, string>
+  /** How far through the ordered objects this has committed. */
+  at: number
+  counts: ImportCounts
+}
+
+type Saved = { progress: Progress; etag: string | undefined }
+
+const readProgress = async (importId: string): Promise<Saved | undefined> => {
+  try {
+    const got = await s3.send(
+      new GetObjectCommand({ Bucket: bucket(), Key: `${prefixOf(importId)}${PROGRESS}` }),
+    )
+    const text = (await got.Body?.transformToString('utf-8')) ?? ''
+    return { progress: JSON.parse(text) as Progress, etag: String(got.ETag) }
+  } catch (error) {
+    if (isNotFound(error)) return undefined
+    throw error
+  }
+}
+
+/**
+ * Saves the place, and finds out whether another invocation has.
+ *
+ * Conditional on the ETag this invocation last read or wrote, as the export's
+ * is. The place is a convenience here rather than the truth — the replay rules
+ * are what make a second run safe — but two invocations running at once would
+ * still do every step twice, so the loser stops.
+ */
+const saveProgress = async (progress: Progress, etag: string | undefined): Promise<string> => {
+  progress.savedAt = new Date().toISOString()
+  const body = JSON.stringify(progress)
+  try {
+    const put = await s3.send(
+      new PutObjectCommand({
+        Bucket: bucket(),
+        Key: `${prefixOf(progress.importId)}${PROGRESS}`,
+        Body: body,
+        ContentType: 'application/json',
+        ChecksumSHA256: createHash('sha256').update(body).digest('base64'),
+        ...(etag ? { IfMatch: etag } : { IfNoneMatch: '*' }),
+      }),
+    )
+    return String(put.ETag)
+  } catch (error) {
+    if (errorName(error) === 'PreconditionFailed' || httpStatus(error) === 412 || isNotFound(error)) {
+      throw conflict(
+        `another invocation saved import ${progress.importId}'s place first; this one stops. Invoke again once` +
+          ' the other has returned',
+        { importId: progress.importId, message: String(error) },
+      )
+    }
+    throw error
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bytes
+// ---------------------------------------------------------------------------
+
+/** Which retention a destination key means, and a refusal for a key that means neither. */
+const retentionOfKey = (s3Key: string, artifactId: string, where: Record<string, unknown>) => {
+  if (s3Key === `committed/${artifactId}`) return 'permanent' as const
+  if (s3Key === `ephemeral/${artifactId}`) return 'ephemeral' as const
+  throw failure(
+    `the archive names bytes at ${s3Key}, which is neither committed/${artifactId} nor ephemeral/${artifactId}.` +
+      ' An import only ever writes a key it can derive from the id in the archive',
+    { ...where, s3Key, artifactId },
+  )
+}
+
+/**
+ * The bytes at one destination key, and the version they ended up as.
+ *
+ * The version is read back from S3 rather than remembered anywhere: a copy that
+ * landed and a run that died before recording it are the same thing to the next
+ * invocation, which heads the key, finds the checksum it expected, and takes
+ * that version's id. A key already holding something that hashes differently is
+ * a conflict — nothing else should be able to write these keys, so something did.
+ */
+const putBytes = async (args: {
+  importId: string
+  s3Key: string
+  /** Base64, as a revision and S3 both carry it. */
+  checksumSha256: string
+  /** The file under `bytes/` in the archive, by its hex name. */
+  sourcePath: string
+  where: Record<string, unknown>
+}): Promise<{ versionId: string; copied: boolean }> => {
+  try {
+    const there = await s3.send(
+      new HeadObjectCommand({ Bucket: bucket(), Key: args.s3Key, ChecksumMode: 'ENABLED' }),
+    )
+    if (there.ChecksumSHA256 === args.checksumSha256) {
+      if (!there.VersionId) throw failure('the bucket is not versioned; refusing to import into it', args.where)
+      return { versionId: there.VersionId, copied: false }
+    }
+    throw conflict(
+      `${args.s3Key} already holds bytes that hash to ${String(there.ChecksumSHA256)}, not the` +
+        ` ${args.checksumSha256} the archive names. Nothing else should be writing this key`,
+      { ...args.where, s3Key: args.s3Key },
+    )
+  } catch (error) {
+    if (!isNotFound(error)) throw error
+  }
+
+  const source = `${bucket()}/${encodeURIComponent(`${prefixOf(args.importId)}${args.sourcePath}`)}`
+  let copied
+  try {
+    copied = await s3.send(
+      new CopyObjectCommand({
+        Bucket: bucket(),
+        Key: args.s3Key,
+        CopySource: source,
+        ChecksumAlgorithm: 'SHA256',
+      }),
+    )
+  } catch (error) {
+    if (isNotFound(error)) {
+      throw conflict(
+        `the archive's ${args.sourcePath} is not in the bucket any more. Put the archive back under` +
+          ` ${prefixOf(args.importId)} and invoke again`,
+        { ...args.where, sourcePath: args.sourcePath },
+      )
+    }
+    throw error
+  }
+
+  const computed = copied.CopyObjectResult?.ChecksumSHA256
+  if (computed !== args.checksumSha256) {
+    if (copied.VersionId) {
+      await s3.send(
+        new DeleteObjectCommand({ Bucket: bucket(), Key: args.s3Key, VersionId: copied.VersionId }),
+      )
+    }
+    throw failure(
+      `${args.sourcePath} hashes to ${String(computed)}, not the ${args.checksumSha256} the archive names`,
+      { ...args.where, s3Key: args.s3Key },
+    )
+  }
+  if (!copied.VersionId) throw failure('the bucket is not versioned; refusing to import into it', args.where)
+  return { versionId: copied.VersionId, copied: true }
+}
+
+// ---------------------------------------------------------------------------
+// One object
+// ---------------------------------------------------------------------------
+
+/** Bytes one revision names, at the key they will be written to here. */
+type Bytes = {
+  s3Key: string
+  /** Exactly one of these, which is what a blob row says the bytes are for. */
+  artifactId?: string
+  revisionId?: string
+  checksumSha256: string
+  sourcePath: string
+  /** The deadline ephemeral bytes keep. Not extended by being moved. */
+  expiresAt?: string
+}
+
+const blobKey = (objectId: string, s3Key: string) => ({
+  workspaceObjectId: workspaceObjectId(WORKSPACE_ID, objectId),
+  s3Key,
+})
+
+const blobExpectations = (objectId: string, bytes: Bytes): { reserved: Expected; live: Expected } => {
+  const common = {
+    ...blobKey(objectId, bytes.s3Key),
+    workspaceId: WORKSPACE_ID,
+    objectId,
+    artifactId: bytes.artifactId,
+    revisionId: bytes.revisionId,
+    createdAt: PRESENT,
+    __typename: 'ObjectBlob',
+  }
+  return {
+    reserved: {
+      ...common,
+      state: 'reserved',
+      reservedUntil: PRESENT,
+      blobStatePk: blobStatePk(WORKSPACE_ID, 'reserved'),
+      expiresAt: undefined,
+      blobExpiryPk: undefined,
+    },
+    live: {
+      ...common,
+      state: 'live',
+      reservedUntil: undefined,
+      blobStatePk: undefined,
+      expiresAt: bytes.expiresAt,
+      blobExpiryPk: bytes.expiresAt ? blobExpiryPk(WORKSPACE_ID) : undefined,
+    },
+  }
+}
+
+const readBlob = async (objectId: string, s3Key: string) => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: table('OBJECT_BLOB_TABLE'),
+      Key: blobKey(objectId, s3Key),
+      ConsistentRead: true,
+    }),
+  )
+  return Item as Record<string, unknown> | undefined
+}
+
+/**
+ * One stretch of bytes, from the archive into the deployment, with the row that
+ * names it in place before and after.
+ *
+ * Reserve, put, go live — the order every writer here follows, because the
+ * sweep collects a version under `committed/` that no row names and nothing
+ * collects one that is never swept. Each of the three is judged against what is
+ * already there, so an invocation that died anywhere in the middle picks up at
+ * the point it stopped.
+ */
+const restoreBytes = async (
+  progress: Progress,
+  objectId: string,
+  bytes: Bytes,
+  where: Record<string, unknown>,
+): Promise<string> => {
+  const expectations = blobExpectations(objectId, bytes)
+  const at = { ...where, s3Key: bytes.s3Key }
+
+  let row = await readBlob(objectId, bytes.s3Key)
+  let step = blobStep({ ...expectations, actual: row, now: new Date().toISOString() })
+
+  if (step.do === 'reserve') {
+    const now = new Date()
+    try {
+      await db.send(
+        new PutCommand({
+          TableName: table('OBJECT_BLOB_TABLE'),
+          Item: compact({
+            ...blobKey(objectId, bytes.s3Key),
+            workspaceId: WORKSPACE_ID,
+            objectId,
+            artifactId: bytes.artifactId,
+            revisionId: bytes.revisionId,
+            state: 'reserved',
+            reservedUntil: new Date(now.getTime() + RESERVATION_MS).toISOString(),
+            blobStatePk: blobStatePk(WORKSPACE_ID, 'reserved'),
+            createdAt: now.toISOString(),
+            __typename: 'ObjectBlob',
+          }),
+          ConditionExpression: 'attribute_not_exists(s3Key)',
+        }),
+      )
+    } catch (error) {
+      if (!isConditionFailed(error)) throw error
+      // Somebody — almost certainly another invocation of this import — put the
+      // row between the read and the write. Judge it rather than assume.
+    }
+    row = await readBlob(objectId, bytes.s3Key)
+    step = blobStep({ ...expectations, actual: row, now: new Date().toISOString() })
+  }
+
+  if (step.do === 'extend') {
+    /*
+     * A reservation this import made, past its hour.
+     *
+     * Restarting a day later is ordinary here — an import is run by hand — so
+     * the window closing is not a fault. Extending is conditional on the exact
+     * value read, which is the same row the collector claims by moving to
+     * `reaping`: one of the two wins, and the collector moves the row *before*
+     * it touches the bytes, so winning here means the bytes are untouched.
+     */
+    try {
+      await db.send(
+        new UpdateCommand({
+          TableName: table('OBJECT_BLOB_TABLE'),
+          Key: blobKey(objectId, bytes.s3Key),
+          UpdateExpression: 'SET reservedUntil = :next',
+          ConditionExpression: '#state = :reserved AND reservedUntil = :read',
+          ExpressionAttributeNames: { '#state': 'state' },
+          ExpressionAttributeValues: {
+            ':next': new Date(Date.now() + RESERVATION_MS).toISOString(),
+            ':reserved': 'reserved',
+            ':read': step.reservedUntil,
+          },
+        }),
+      )
+    } catch (error) {
+      if (!isConditionFailed(error)) throw error
+    }
+    row = await readBlob(objectId, bytes.s3Key)
+    step = blobStep({ ...expectations, actual: row, now: new Date().toISOString() })
+  }
+
+  if (step.do === 'conflict') throw conflict(step.reason, at)
+
+  const put = await putBytes({
+    importId: progress.importId,
+    s3Key: bytes.s3Key,
+    checksumSha256: bytes.checksumSha256,
+    sourcePath: bytes.sourcePath,
+    where: at,
+  })
+  if (put.copied) progress.counts.bytes += 1
+
+  if (step.do === 'commit') {
+    try {
+      await db.send(
+        new UpdateCommand({
+          TableName: table('OBJECT_BLOB_TABLE'),
+          Key: blobKey(objectId, bytes.s3Key),
+          UpdateExpression:
+            'SET #state = :live' +
+            (bytes.expiresAt ? ', expiresAt = :expiresAt, blobExpiryPk = :expiryPk' : '') +
+            ' REMOVE blobStatePk, reservedUntil',
+          ConditionExpression: '#state = :reserved AND reservedUntil > :now',
+          ExpressionAttributeNames: { '#state': 'state' },
+          ExpressionAttributeValues: {
+            ':live': 'live',
+            ':reserved': 'reserved',
+            ':now': new Date().toISOString(),
+            ...(bytes.expiresAt
+              ? { ':expiresAt': bytes.expiresAt, ':expiryPk': blobExpiryPk(WORKSPACE_ID) }
+              : {}),
+          },
+        }),
+      )
+    } catch (error) {
+      if (!isConditionFailed(error)) throw error
+      const after = blobStep({ ...expectations, actual: await readBlob(objectId, bytes.s3Key), now: new Date().toISOString() })
+      if (after.do !== 'done') {
+        throw conflict(
+          after.do === 'conflict'
+            ? after.reason
+            : `the reservation for ${bytes.s3Key} could not be made live and is now ${after.do}`,
+          at,
+        )
+      }
+    }
+  }
+
+  return put.versionId
+}
+
+/** The revisions of one object, oldest first, walked from the current one. */
+const chainOf = (object: ArchiveObject): ArchiveRevision[] => {
+  const byId = new Map(object.revisions.map((revision) => [revision.revisionId, revision]))
+  const chain: ArchiveRevision[] = []
+  const seen = new Set<string>()
+  let cursor: string | undefined = object.currentRevisionId
+  while (cursor) {
+    if (seen.has(cursor)) {
+      throw failure(`the archive's chain for object ${object.objectId} loops at ${cursor}`, {
+        objectId: object.objectId,
+      })
+    }
+    const revision = byId.get(cursor)
+    if (!revision) {
+      throw failure(
+        `the archive's chain for object ${object.objectId} names revision ${cursor}, which it does not carry`,
+        { objectId: object.objectId },
+      )
+    }
+    seen.add(cursor)
+    chain.push(revision)
+    cursor = revision.parentRevisionId
+  }
+  return chain.reverse()
+}
+
+/** The bytes one revision names here, if it names any that this import carries. */
+const bytesOf = (
+  object: ArchiveObject,
+  revision: ArchiveRevision,
+  where: Record<string, unknown>,
+): Bytes[] => {
+  const found: Bytes[] = []
+  if (revision.contentSha256) {
+    found.push({
+      s3Key: `content/${object.objectId}/${revision.revisionId}`,
+      revisionId: revision.revisionId,
+      checksumSha256: Buffer.from(revision.contentSha256, 'hex').toString('base64'),
+      sourcePath: bytesPath(revision.contentSha256),
+    })
+  }
+  const artifact = revision.artifact
+  if (artifact && revision.bytes !== 'expired') {
+    const retention = retentionOfKey(artifact.s3Key, artifact.artifactId, where)
+    if (retention === 'ephemeral' && !artifact.expiresAt) {
+      throw failure(
+        `the archive's artifact ${artifact.artifactId} is under ephemeral/ and records no deadline`,
+        where,
+      )
+    }
+    if (retention === 'permanent' && artifact.expiresAt) {
+      throw failure(
+        `the archive's artifact ${artifact.artifactId} is under committed/ and records a deadline of` +
+          ` ${artifact.expiresAt}`,
+        where,
+      )
+    }
+    const checksum =
+      artifact.checksumSha256 ??
+      (artifact.sha256 ? Buffer.from(artifact.sha256, 'hex').toString('base64') : undefined)
+    if (!checksum || !artifact.sha256) {
+      throw failure(`the archive's artifact ${artifact.artifactId} names bytes with no SHA-256`, where)
+    }
+    found.push({
+      s3Key: artifact.s3Key,
+      artifactId: artifact.artifactId,
+      checksumSha256: checksum,
+      sourcePath: bytesPath(artifact.sha256),
+      expiresAt: artifact.expiresAt,
+    })
+  }
+  return found
+}
+
+/** The revision row this import would write, with every actor rewritten to the owner. */
+const revisionExpectation = (args: {
+  object: ArchiveObject
+  revision: ArchiveRevision
+  owner: string
+  /** The destination version of the bytes this revision names, where it names some. */
+  artifactVersionId?: string
+}): Expected => {
+  const { object, revision, owner } = args
+  const artifact = revision.artifact
+  return compact({
+    workspaceObjectId: workspaceObjectId(WORKSPACE_ID, object.objectId),
+    revisionId: revision.revisionId,
+    workspaceId: WORKSPACE_ID,
+    objectId: object.objectId,
+    parentRevisionId: revision.parentRevisionId,
+    content: revision.content,
+    contentS3Key: revision.contentSha256
+      ? `content/${object.objectId}/${revision.revisionId}`
+      : undefined,
+    contentBytes: revision.contentBytes,
+    metadata: revision.metadata,
+    createdByActorId: owner,
+    createdByAgent: revision.createdByAgent,
+    createdAt: revision.createdAt,
+    // `byActor` is sparse, and the archive records which revisions were kept out
+    // of it — a file's first revision, written before its bytes arrived.
+    ...(revision.unattributed
+      ? {}
+      : {
+          actorPk: actorPk(WORKSPACE_ID, owner),
+          actorSk: actorSk(revision.createdAt, revision.revisionId),
+        }),
+    ...(artifact
+      ? compact({
+          artifactId: artifact.artifactId,
+          artifactVersionId: args.artifactVersionId,
+          artifactChecksumSha256: artifact.checksumSha256,
+          artifactSize: artifact.size,
+          artifactDeclaredMimeType: artifact.declaredMimeType,
+          artifactS3Key: artifact.s3Key,
+          artifactExpiresAt: artifact.expiresAt,
+        })
+      : {}),
+    redactedAt: revision.redactedAt,
+    redactedByActorId: revision.redactedByActorId ? owner : undefined,
+    purgeJobId: revision.purgeJobId,
+    __typename: 'ObjectRevision',
+  })
+}
+
+/**
+ * Whether an object is one its parent counts.
+ *
+ * The same rule the writers keep: a directory's `childCount` counts what is
+ * shown in it, because that count is what decides whether the directory may be
+ * deleted. A tombstone and a purged file are out of the listing and out of the
+ * count; a file still waiting for its first upload is neither here nor in the
+ * archive at all.
+ */
+const listed = (object: ArchiveObject): boolean => !object.deletedAt && !object.purgeState
+
+/** The `Object` row, index keys and all, from the archive's logical form. */
+const objectExpectation = (object: ArchiveObject, owner: string, snippet: string | undefined): Expected => {
+  const purged = Boolean(object.purgeState)
+  const kind = object.kind as ObjectKind
+  return compact({
+    workspaceId: WORKSPACE_ID,
+    objectId: object.objectId,
+    kind: object.kind,
+    title: object.title,
+    // A purge takes the title index and the body's copy off the row; everything
+    // else, tombstones included, keeps them.
+    normalizedTitle: purged ? undefined : normalizeName(object.title),
+    snippet: purged ? undefined : snippet,
+    currentRevisionId: object.currentRevisionId,
+    createdByActorId: object.createdByActorId ? owner : undefined,
+    lastEditedByActorId: object.lastEditedByActorId ? owner : undefined,
+    tags: object.tags,
+    createdAt: object.createdAt,
+    updatedAt: object.updatedAt,
+    deletedAt: object.deletedAt,
+    purgeState: object.purgeState,
+    // The change feed keeps tombstones deliberately; the kind listing and the
+    // title index do not.
+    wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
+    wsUpdatedSk: wsUpdatedSk(object.updatedAt, object.objectId),
+    ...(listed(object)
+      ? {
+          kindUpdatedPk: kindUpdatedPk(WORKSPACE_ID, kind),
+          kindUpdatedSk: kindUpdatedSk(object.updatedAt, object.objectId),
+          kindTitlePk: kindTitlePk(WORKSPACE_ID, kind),
+        }
+      : {}),
+    __typename: 'Object',
+  })
+}
+
+/**
+ * One object, and everything that belongs to it, into the deployment.
+ *
+ * Answers whether anything was written, so that an invocation that skipped
+ * everything as already done can say so.
+ */
+const importObject = async (
+  progress: Progress,
+  object: ArchiveObject,
+  owner: string,
+): Promise<boolean> => {
+  const where = { importId: progress.importId, objectId: object.objectId }
+  const chain = chainOf(object)
+
+  /*
+   * Bytes first, keyed by where they land.
+   *
+   * Two revisions of one file name the same artifact whenever a rename or a
+   * move carried the snapshot forward, and that is one key, one row and one
+   * copy — and, further down, one action in a transaction that may not name an
+   * item twice.
+   */
+  const wanted = new Map<string, Bytes>()
+  for (const revision of chain) {
+    for (const bytes of bytesOf(object, revision, { ...where, revisionId: revision.revisionId })) {
+      const already = wanted.get(bytes.s3Key)
+      if (already && already.checksumSha256 !== bytes.checksumSha256) {
+        throw failure(
+          `the archive names ${bytes.s3Key} with two different checksums`,
+          { ...where, s3Key: bytes.s3Key },
+        )
+      }
+      wanted.set(bytes.s3Key, bytes)
+    }
+    if (revision.bytes === 'expired') progress.counts.expiredBytes += 1
+  }
+
+  const versions = new Map<string, string>()
+  for (const bytes of wanted.values()) {
+    versions.set(bytes.s3Key, await restoreBytes(progress, object.objectId, bytes, where))
+  }
+
+  // The body of the current revision, for the snippet the object row carries.
+  let snippet: string | undefined
+  if (!object.purgeState) {
+    const current = chain.at(-1)!
+    if (current.contentSha256) {
+      const data = await readArchive(progress.importId, bytesPath(current.contentSha256))
+      if (!data) {
+        throw conflict(
+          `the archive's ${bytesPath(current.contentSha256)} is not in the bucket any more. Put the archive` +
+            ` back under ${prefixOf(progress.importId)} and invoke again`,
+          where,
+        )
+      }
+      snippet = snippetOf(data.toString('utf8'))
+    } else {
+      snippet = snippetOf(current.content ?? '')
+    }
+  }
+
+  let wrote = false
+
+  for (const revision of chain) {
+    const expected = revisionExpectation({
+      object,
+      revision,
+      owner,
+      artifactVersionId: revision.artifact ? versions.get(revision.artifact.s3Key) : undefined,
+    })
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: table('REVISION_TABLE'),
+        Key: { workspaceObjectId: workspaceObjectId(WORKSPACE_ID, object.objectId), revisionId: revision.revisionId },
+        ConsistentRead: true,
+      }),
+    )
+    const step = rowStep(`revision ${revision.revisionId}`, expected, Item as Record<string, unknown> | undefined)
+    if (step.do === 'conflict') throw conflict(step.reason, { ...where, revisionId: revision.revisionId })
+    if (step.do === 'done') continue
+    try {
+      await db.send(
+        new PutCommand({
+          TableName: table('REVISION_TABLE'),
+          Item: expected as Record<string, unknown>,
+          ConditionExpression: 'attribute_not_exists(revisionId)',
+        }),
+      )
+    } catch (error) {
+      if (!isConditionFailed(error)) throw error
+      throw conflict(
+        `revision ${revision.revisionId} of object ${object.objectId} appeared while this import was writing it`,
+        { ...where, revisionId: revision.revisionId },
+      )
+    }
+    progress.counts.revisions += 1
+    wrote = true
+  }
+
+  const { Item: existing } = await db.send(
+    new GetCommand({
+      TableName: table('OBJECT_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, objectId: object.objectId },
+      ConsistentRead: true,
+    }),
+  )
+  const commit = commitStep(
+    { objectId: object.objectId, createdAt: object.createdAt },
+    existing as Record<string, unknown> | undefined,
+  )
+  if (commit.do === 'conflict') throw conflict(commit.reason, where)
+  if (commit.do === 'done') return wrote
+
+  const items = commitActions(object, owner, snippet, chain, versions)
+  if (items.length > MAX_TRANSACT_ACTIONS) {
+    throw failure(
+      `object ${object.objectId} needs ${items.length} actions to commit, and one transaction takes` +
+        ` ${MAX_TRANSACT_ACTIONS}. It carries ${object.tags.length} tags and` +
+        ` ${chain.filter((revision) => revision.artifact).length} artifacts`,
+      { ...where, actions: items.length },
+    )
+  }
+
+  try {
+    await db.send(new TransactWriteCommand({ TransactItems: items }))
+  } catch (error) {
+    if (!isTransactionCancelled(error) && !isConditionFailed(error)) throw error
+    throw conflict(
+      `object ${object.objectId} could not be committed: ${String((error as Error).message)}`,
+      where,
+    )
+  }
+  progress.counts.objects += 1
+  progress.counts.artifacts += artifactActions(object, owner, chain, versions).length
+  return true
+}
+
+/** The `Artifact` rows the archive does not carry, rebuilt from the snapshots that do. */
+const artifactActions = (
+  object: ArchiveObject,
+  owner: string,
+  chain: readonly ArchiveRevision[],
+  versions: ReadonlyMap<string, string>,
+): NonNullable<TransactWriteCommandInput['TransactItems']> => {
+  const seen = new Set<string>()
+  const actions: NonNullable<TransactWriteCommandInput['TransactItems']> = []
+  for (const revision of chain) {
+    const artifact = revision.artifact
+    // Bytes past their deadline have no row: DynamoDB's own TTL took the one in
+    // the deployment this came from, which is why the archive has no version of
+    // them to carry either.
+    if (!artifact || revision.bytes === 'expired' || seen.has(artifact.artifactId)) continue
+    seen.add(artifact.artifactId)
+    actions.push({
+      Put: {
+        TableName: table('ARTIFACT_TABLE'),
+        Item: compact({
+          artifactId: artifact.artifactId,
+          workspaceId: WORKSPACE_ID,
+          objectId: object.objectId,
+          memberId: owner,
+          s3Key: artifact.s3Key,
+          versionId: versions.get(artifact.s3Key),
+          size: artifact.size,
+          checksumSha256: artifact.checksumSha256,
+          declaredMimeType: artifact.declaredMimeType,
+          state: 'committed',
+          retention: artifact.s3Key.startsWith('ephemeral/') ? 'ephemeral' : 'permanent',
+          expiresAt: artifact.expiresAt,
+          expiresAtEpoch: artifact.expiresAt ? epochSeconds(artifact.expiresAt) : undefined,
+          createdAt: revision.createdAt,
+          __typename: 'Artifact',
+        }),
+        ConditionExpression: 'attribute_not_exists(artifactId)',
+      },
+    })
+  }
+  return actions
+}
+
+/** Everything one object's commit writes, in one transaction. */
+const commitActions = (
+  object: ArchiveObject,
+  owner: string,
+  snippet: string | undefined,
+  chain: readonly ArchiveRevision[],
+  versions: ReadonlyMap<string, string>,
+): NonNullable<TransactWriteCommandInput['TransactItems']> => {
+  const objectId = object.objectId
+  const keys = findingKeysOf(object.kind, object.tags)
+  const findingRows = findingIndexFits(object.tags.length, keys.length) ? keys : []
+
+  return [
+    {
+      Put: {
+        TableName: table('OBJECT_TABLE'),
+        Item: objectExpectation(object, owner, snippet) as Record<string, unknown>,
+        // The whole transaction turns on this one: a second invocation that got
+        // past the read above cannot add a second tick to the parent's count.
+        ConditionExpression: 'attribute_not_exists(objectId)',
+      },
+    },
+    ...(object.task
+      ? [
+          {
+            Put: {
+              TableName: table('TASK_FACET_TABLE'),
+              Item: compact({
+                workspaceId: WORKSPACE_ID,
+                objectId,
+                status: object.task.status,
+                dueAt: object.task.dueAt,
+                priority: object.task.priority,
+                completedAt: object.task.completedAt,
+                /*
+                 * A tombstoned task keeps its facet and loses its place in
+                 * `byStatusDue`, exactly as `deleteObject` leaves it: the index
+                 * is sparse, and a tombstone is not owed by anybody.
+                 *
+                 * `seq` is the item's position within the write that created a
+                 * task, and only `capture` ever writes more than one. The
+                 * archive does not record it — a sort key is an index key, and
+                 * index keys are rebuilt rather than carried — so tasks
+                 * captured together come back ordered by id among themselves
+                 * instead of by the order they were captured in. Everything
+                 * else about them is exact.
+                 */
+                ...(listed(object)
+                  ? {
+                      statusDuePk: statusDuePk(WORKSPACE_ID, object.task.status as TaskStatus),
+                      statusDueSk: statusDueSk(object.task.dueAt, object.createdAt, 0, objectId),
+                    }
+                  : {}),
+                __typename: 'TaskFacet',
+              }),
+            },
+          },
+        ]
+      : []),
+    ...(object.file
+      ? [
+          {
+            Put: {
+              TableName: table('FILE_FACET_TABLE'),
+              Item: compact({
+                workspaceId: WORKSPACE_ID,
+                objectId,
+                parentObjectId: object.file.parentObjectId,
+                normalizedName: object.file.normalizedName,
+                // Counted up by the children as they commit, never copied: the
+                // archive's number is what the source believed, and this one is
+                // what the children actually are.
+                ...(object.kind === 'directory' ? { childCount: 0 } : {}),
+                currentArtifactId: object.file.currentArtifactId,
+                declaredMimeType: object.file.declaredMimeType,
+                size: object.file.size,
+                ...(object.file.normalizedName && listed(object) && object.file.parentObjectId
+                  ? {
+                      parentNamePk: parentNamePk(WORKSPACE_ID, object.file.parentObjectId),
+                      parentNameSk: parentNameSk(object.file.normalizedName, objectId),
+                    }
+                  : {}),
+                __typename: 'FileFacet',
+              }),
+            },
+          },
+        ]
+      : []),
+    ...artifactActions(object, owner, chain, versions),
+    ...object.tags.map((tag) => ({
+      Put: {
+        TableName: table('OBJECT_TAG_TABLE'),
+        Item: {
+          workspaceObjectId: workspaceObjectId(WORKSPACE_ID, objectId),
+          tag,
+          workspaceId: WORKSPACE_ID,
+          objectId,
+          tagPk: tagPk(WORKSPACE_ID, tag),
+          tagSk: tagSk(object.updatedAt, objectId),
+          updatedAt: object.updatedAt,
+          __typename: 'ObjectTag',
+        },
+      },
+    })),
+    ...findingRows.map((key) => ({
+      Put: {
+        TableName: table('FINDING_CURRENT_TABLE'),
+        Item: {
+          findingPk: findingCurrentPk(WORKSPACE_ID, key.anchor, key.type, key.subject),
+          objectId,
+          workspaceId: WORKSPACE_ID,
+          anchor: key.anchor,
+          type: key.type,
+          subject: key.subject,
+          updatedAt: object.updatedAt,
+          __typename: 'FindingCurrent',
+        },
+      },
+    })),
+    ...(object.file?.parentObjectId && listed(object)
+      ? [
+          {
+            Update: {
+              TableName: table('FILE_FACET_TABLE'),
+              Key: { workspaceId: WORKSPACE_ID, objectId: object.file.parentObjectId },
+              UpdateExpression: 'ADD childCount :one',
+              ConditionExpression: 'attribute_exists(objectId)',
+              ExpressionAttributeValues: { ':one': 1 },
+            },
+          },
+        ]
+      : []),
+  ]
+}
+
+// ---------------------------------------------------------------------------
+// The run
+// ---------------------------------------------------------------------------
+
+const objectIdsOf = (manifest: Manifest): string[] =>
+  manifest.files
+    .map((file) => file.path)
+    .filter((path) => /^objects\/[^/]+\.json$/.test(path))
+    .map((path) => path.slice('objects/'.length, -'.json'.length))
+    .sort()
+
+const freshProgress = (importId: string, manifest: Manifest): Progress => ({
+  importId,
+  startedAt: new Date().toISOString(),
+  invocation: newId(),
+  savedAt: new Date().toISOString(),
+  step: 'order',
+  parents: Object.fromEntries(objectIdsOf(manifest).map((objectId) => [objectId, ''])),
+  at: 0,
+  counts: zeroCounts(),
+})
+
+/**
+ * Starts an import, in the order that leaves a refusal costing nothing.
+ *
+ * Everything that can be read without holding the workspace is read first, so
+ * that a refusal for it leaves no hold behind and no trace in the deployment.
+ * Then the hold. Then the two questions asked again — one active member, nothing
+ * but the root — because between the first asking and the hold somebody could
+ * have signed up or written a note, and after the hold nobody can.
+ */
+const beginImport = async (importId: string, deadline: number): Promise<ImportResult> => {
+  const workspace = await readWorkspace()
+  if (!workspace) throw refuse('this deployment has no Workspace row; bootstrap it before importing into it')
+
+  const manifest = await readArchiveJson<Manifest>(importId, MANIFEST_PATH)
+  if (!manifest) {
+    throw refuse(
+      `there is no archive at ${prefixOf(importId)}${MANIFEST_PATH}. Copy the archive there with` +
+        ' `aws s3 sync` and invoke again',
+      { reason: 'no-archive', importId },
+    )
+  }
+  if (manifest.formatVersion !== FORMAT_VERSION) {
+    throw refuse(
+      `the archive's formatVersion is ${String(manifest.formatVersion)}, which this deployment does not know` +
+        ` (it reads ${FORMAT_VERSION})`,
+      { reason: 'unknown-format', importId, formatVersion: manifest.formatVersion },
+    )
+  }
+
+  const verified = await verifyArchive(async (path) => readArchive(importId, path))
+  if (!verified.ok) {
+    throw refuse(
+      `the archive at ${prefixOf(importId)} does not verify, so nothing was written. ` +
+        verified.problems
+          .slice(0, 10)
+          .map((problem) => `${problem.path}: ${problem.problem}`)
+          .join('; ') +
+        (verified.problems.length > 10 ? ` (and ${verified.problems.length - 10} more)` : ''),
+      { reason: 'archive-broken', importId, problems: verified.problems.length },
+    )
+  }
+
+  await soleOwner()
+  await assertEmpty()
+
+  const startedAt = new Date().toISOString()
+  const existing = holdOf(workspace)
+  if (existing) {
+    throw refuse(
+      `the workspace is already held by ${existing.transferKind} ${existing.transferId} (phase` +
+        ` ${existing.transferPhase})`,
+      { reason: 'held', ...existing },
+    )
+  }
+  try {
+    await db.send(new UpdateCommand(acquireTransferHold({ kind: 'import', transferId: importId, since: startedAt })))
+  } catch (error) {
+    if (isConditionFailed(error)) {
+      throw refuse('another transfer took the workspace hold while this import was starting', {
+        reason: 'held',
+        importId,
+      })
+    }
+    throw error
+  }
+
+  /*
+   * Asked again, now that nobody else can write.
+   *
+   * A refusal here has a hold to give back and an archive it must not touch —
+   * the owner's copy of their workspace is not this function's to delete — so it
+   * goes through the one release that leaves `imports/` alone, and only while
+   * there is no `progress.json`, which is what says no step has begun.
+   */
+  try {
+    await soleOwner()
+    await assertEmpty()
+  } catch (error) {
+    await abandonFreshHold(importId)
+    throw error
+  }
+
+  const progress = freshProgress(importId, manifest)
+  const etag = await saveProgress(progress, undefined)
+  console.log(JSON.stringify({ event: 'import.started', importId, objects: Object.keys(progress.parents).length }))
+  return proceed({ progress, etag }, deadline)
+}
+
+/** Gives back a hold this invocation took a moment ago and may not use. */
+const abandonFreshHold = async (importId: string): Promise<void> => {
+  const saved = await readProgress(importId)
+  if (saved) {
+    console.error(JSON.stringify({ event: 'import.hold_kept', importId, reason: 'progress-exists' }))
+    return
+  }
+  try {
+    await db.send(new UpdateCommand(releaseUnstartedImport({ transferId: importId })))
+  } catch (error) {
+    console.error(JSON.stringify({ event: 'import.release_failed', importId, message: String(error) }))
+  }
+}
+
+const continueImport = async (importId: string, deadline: number): Promise<ImportResult> => {
+  /*
+   * The archive has to be there, and its absence is a conflict rather than a
+   * finish.
+   *
+   * `importing` means the deployment is part-restored. An archive that has gone
+   * cannot be used to restore the rest, and releasing the hold would announce a
+   * workspace that is missing whatever had not been written yet.
+   */
+  const manifest = await readArchiveJson<Manifest>(importId, MANIFEST_PATH)
+  if (!manifest) {
+    throw conflict(
+      `import ${importId} is importing but there is no archive at ${prefixOf(importId)}. The hold stays, because` +
+        ' this deployment is part-restored. Put the same archive back under that prefix and invoke again: every' +
+        ' step already done is recognised and skipped rather than written twice',
+      { reason: 'archive-missing', importId },
+    )
+  }
+  if (manifest.formatVersion !== FORMAT_VERSION) {
+    throw conflict(
+      `the archive at ${prefixOf(importId)} now reads formatVersion ${String(manifest.formatVersion)}, not the` +
+        ` ${FORMAT_VERSION} this import began with`,
+      { reason: 'unknown-format', importId },
+    )
+  }
+
+  const saved = await readProgress(importId)
+  if (saved) {
+    saved.progress.invocation = newId()
+    return proceed(saved, deadline)
+  }
+  // The place is a convenience, not the truth: every step is judged against the
+  // deployment itself, so a lost `progress.json` costs a walk from the start
+  // rather than the import.
+  console.log(JSON.stringify({ event: 'import.progress_rebuilt', importId }))
+  return proceed({ progress: freshProgress(importId, manifest), etag: undefined }, deadline)
+}
+
+const suspended = (progress: Progress, written: number): ImportResult => {
+  console.log(JSON.stringify({ event: 'import.suspended', importId: progress.importId, step: progress.step, written }))
+  return {
+    complete: false,
+    importId: progress.importId,
+    phase: 'importing',
+    step: progress.step,
+    objectsWritten: written,
+    counts: progress.counts,
+  }
+}
+
+const proceed = async (saved: Saved, deadline: number): Promise<ImportResult> => {
+  const { progress } = saved
+  let etag = saved.etag
+  let written = 0
+
+  const save = async () => {
+    await assertStillImporting(progress.importId)
+    etag = await saveProgress(progress, etag)
+  }
+
+  if (progress.step === 'order') {
+    // Which object is whose child, read once, so that the walk below can put
+    // parents first without asking again.
+    let read = 0
+    for (const objectId of Object.keys(progress.parents).sort()) {
+      if (progress.parents[objectId] !== '') continue
+      const object = await readArchiveJson<ArchiveObject>(progress.importId, objectPath(objectId))
+      if (!object) {
+        throw conflict(
+          `the archive's ${objectPath(objectId)} is not in the bucket any more. Put the archive back under` +
+            ` ${prefixOf(progress.importId)} and invoke again`,
+          { importId: progress.importId, objectId },
+        )
+      }
+      progress.parents[objectId] = object.file?.parentObjectId ?? ROOT_OBJECT_ID
+      read += 1
+      if (read % ORDER_PAGE === 0) {
+        await save()
+        if (Date.now() >= deadline) return suspended(progress, written)
+      }
+    }
+    progress.step = 'objects'
+    progress.at = 0
+    await save()
+    if (Date.now() >= deadline) return suspended(progress, written)
+  }
+
+  if (progress.step === 'objects') {
+    const owner = await soleOwner()
+    const order = orderObjects(progress.parents)
+    while (progress.at < order.length) {
+      const objectId = order[progress.at]!
+      const object = await readArchiveJson<ArchiveObject>(progress.importId, objectPath(objectId))
+      if (!object) {
+        throw conflict(
+          `the archive's ${objectPath(objectId)} is not in the bucket any more. Put the archive back under` +
+            ` ${prefixOf(progress.importId)} and invoke again`,
+          { importId: progress.importId, objectId },
+        )
+      }
+      if (await importObject(progress, object, owner)) written += 1
+      progress.at += 1
+      await save()
+      if (Date.now() >= deadline) return suspended(progress, written)
+    }
+    progress.step = 'finish'
+    await save()
+    if (Date.now() >= deadline) return suspended(progress, written)
+  }
+
+  const owner = await soleOwner()
+  await restoreAudit(progress, owner)
+  await restoreWorkspace(progress, owner)
+  await save()
+
+  try {
+    await db.send(new UpdateCommand(advanceTransferHold({ transferId: progress.importId, step: 'importing->cleanup' })))
+  } catch (error) {
+    if (!isConditionFailed(error)) throw error
+    throw conflict(`import ${progress.importId} left phase importing before its last step was recorded`, {
+      importId: progress.importId,
+    })
+  }
+  console.log(JSON.stringify({ event: 'import.restored', importId: progress.importId, counts: progress.counts }))
+  const cleaned = await runCleanup(progress.importId, deadline)
+  return { ...cleaned, objectsWritten: written, counts: progress.counts }
+}
+
+/** The record of what was purged, which is the one thing a purge cannot take away. */
+const restoreAudit = async (progress: Progress, owner: string): Promise<void> => {
+  const events = (await readArchiveJson<ArchiveAuditEvent[]>(progress.importId, AUDIT_PATH)) ?? []
+  for (const event of events) {
+    const expected = compact({
+      workspaceId: WORKSPACE_ID,
+      eventSk: `${event.occurredAt}#${event.eventId}`,
+      eventId: event.eventId,
+      occurredAt: event.occurredAt,
+      actorId: owner,
+      action: event.action,
+      objectId: event.objectId,
+      jobId: event.jobId,
+      note: event.note,
+      __typename: 'AuditEvent',
+    })
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: table('AUDIT_EVENT_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, eventSk: expected.eventSk },
+        ConsistentRead: true,
+      }),
+    )
+    const step = rowStep(`audit event ${event.eventId}`, expected, Item as Record<string, unknown> | undefined)
+    if (step.do === 'conflict') throw conflict(step.reason, { importId: progress.importId, eventId: event.eventId })
+    if (step.do === 'done') continue
+    await db.send(
+      new PutCommand({
+        TableName: table('AUDIT_EVENT_TABLE'),
+        Item: expected,
+        ConditionExpression: 'attribute_not_exists(eventSk)',
+      }),
+    )
+    progress.counts.auditEvents += 1
+  }
+}
+
+/**
+ * What the workspace calls itself, restored onto the row this import holds.
+ *
+ * Absolute values rather than a difference, so re-running it costs nothing and
+ * changes nothing. `workspaceRef`, `treeVersion` and `adminCount` are the
+ * destination's own and are not touched: this deployment is not the one the
+ * archive came from and must not claim to be.
+ */
+const restoreWorkspace = async (progress: Progress, owner: string): Promise<void> => {
+  const archived = (await readArchiveJson<ArchiveWorkspace>(progress.importId, WORKSPACE_PATH)) ?? {}
+  const sets: string[] = []
+  const removes: string[] = []
+  const values: Record<string, unknown> = {
+    ':id': progress.importId,
+    ':importing': 'importing',
+  }
+  const field = (name: string, value: unknown) => {
+    if (value === undefined) {
+      removes.push(name)
+      return
+    }
+    sets.push(`${name} = :${name}`)
+    values[`:${name}`] = value
+  }
+  field('label', archived.label)
+  field('purpose', archived.purpose)
+  field('projectScope', archived.projectScope)
+  field('describedBy', archived.describedBy ? owner : undefined)
+  field('describedAt', archived.describedAt)
+
+  await db.send(
+    new UpdateCommand({
+      TableName: table('WORKSPACE_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID },
+      UpdateExpression:
+        (sets.length > 0 ? `SET ${sets.join(', ')}` : '') +
+        (removes.length > 0 ? `${sets.length > 0 ? ' ' : ''}REMOVE ${removes.join(', ')}` : ''),
+      ConditionExpression: 'transferId = :id AND transferPhase = :importing',
+      ExpressionAttributeValues: values,
+    }),
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Cleanup
+// ---------------------------------------------------------------------------
+
+/**
+ * Takes the archive out of the bucket, and only then lets the workspace go.
+ *
+ * Every version and every delete marker, because the bucket is versioned and a
+ * plain delete would leave the bytes as a noncurrent version — a copy a later
+ * purge would walk straight past. The listing is asked again from the start of
+ * the prefix each round rather than paged from a marker naming something this
+ * has just deleted.
+ *
+ * `cleanup` is the phase where the archive is no longer needed, so a restart
+ * carries on even with nothing left to delete, and releases once a listing has
+ * come back empty.
+ */
+const runCleanup = async (importId: string, deadline: number): Promise<ImportResult> => {
+  const hold = holdOf(await readWorkspace())
+  if (hold && (hold.transferId !== importId || hold.transferKind !== 'import')) {
+    throw refuse(
+      `the workspace is held by ${hold.transferKind} ${hold.transferId}, not import ${importId}; nothing was deleted`,
+      { reason: 'held-by-other', importId, hold },
+    )
+  }
+  if (hold && hold.transferPhase !== 'cleanup') {
+    throw conflict(`import ${importId} is in phase ${hold.transferPhase}, not cleanup`, { importId, hold })
+  }
+
+  const prefix = prefixOf(importId)
+  let versionsDeleted = 0
+  for (;;) {
+    const page = await s3.send(
+      new ListObjectVersionsCommand({ Bucket: bucket(), Prefix: prefix, MaxKeys: DELETE_PAGE }),
+    )
+    const entries = [...(page.Versions ?? []), ...(page.DeleteMarkers ?? [])].filter(
+      (entry) => entry.Key?.startsWith(prefix) && entry.VersionId,
+    )
+    if (entries.length === 0) break
+    for (const entry of entries) {
+      await s3.send(new DeleteObjectCommand({ Bucket: bucket(), Key: entry.Key!, VersionId: entry.VersionId! }))
+      versionsDeleted += 1
+      if (Date.now() >= deadline) {
+        console.log(JSON.stringify({ event: 'import.cleanup_suspended', importId, versionsDeleted }))
+        return { complete: false, importId, phase: 'cleanup', step: 'cleanup', versionsDeleted, released: false }
+      }
+    }
+  }
+
+  if (!hold) {
+    console.log(JSON.stringify({ event: 'import.cleaned_unheld', importId, versionsDeleted }))
+    return { complete: true, importId, phase: 'released', versionsDeleted, released: false }
+  }
+
+  try {
+    await db.send(new UpdateCommand(releaseTransferHold({ kind: 'import', transferId: importId })))
+  } catch (error) {
+    if (!isConditionFailed(error)) throw error
+    const now = holdOf(await readWorkspace())
+    if (now?.transferId === importId) {
+      throw conflict(`import ${importId}'s hold could not be released from phase ${now.transferPhase}`, { importId })
+    }
+  }
+  console.log(JSON.stringify({ event: 'import.complete', importId, versionsDeleted }))
+  return { complete: true, importId, phase: 'released', versionsDeleted, released: true }
+}
+
+// ---------------------------------------------------------------------------
+// Entry
+// ---------------------------------------------------------------------------
+
+const requireImportId = (importId: unknown): string => {
+  if (typeof importId !== 'string' || !IMPORT_ID.test(importId)) {
+    throw refuse(
+      `importId must be the name of the prefix the archive was copied to, made of letters, digits and hyphens,` +
+        ` not ${JSON.stringify(importId)}`,
+      { reason: 'bad-import-id' },
+    )
+  }
+  return importId
+}
+
+/**
+ * Runs one invocation's worth, against a deadline the caller chooses.
+ *
+ * Exported with the deadline as a parameter, as the export and the backfill are,
+ * so a test can hand it one that has already passed and watch every invocation
+ * still move by at least one object.
+ */
+export const runImport = async (event: ImportEvent, deadline: number): Promise<ImportResult> => {
+  const mode = event.mode ?? 'import'
+  if (mode !== 'import') throw refuse(`mode must be import, not ${JSON.stringify(mode)}`)
+  const importId = requireImportId(event.importId)
+
+  const hold = holdOf(await readWorkspace())
+  if (!hold) return beginImport(importId, deadline)
+  if (hold.transferKind !== 'import' || hold.transferId !== importId) {
+    throw refuse(
+      `the workspace is held by ${hold.transferKind} ${hold.transferId} (phase ${hold.transferPhase}), not by` +
+        ` import ${importId}`,
+      { reason: 'held-by-other', importId, hold },
+    )
+  }
+  if (hold.transferPhase === 'cleanup') return runCleanup(importId, deadline)
+  if (hold.transferPhase !== 'importing') {
+    throw conflict(`import ${importId} is in an unknown phase ${hold.transferPhase}`, { importId, hold })
+  }
+  return continueImport(importId, deadline)
+}
+
+/**
+ * `{ importId }` starts an import of the archive under `imports/{importId}/`,
+ * and carries it on; invoke it again until it answers `complete: true`, at which
+ * point the archive has been taken out of the bucket and the workspace is no
+ * longer held. Then run `backfill-blobs` until it says complete, which is what
+ * rebuilds the tag counts.
+ */
+export const handler = async (event: ImportEvent = {}): Promise<ImportResult> =>
+  runImport(event ?? {}, Date.now() + BUDGET_MS)

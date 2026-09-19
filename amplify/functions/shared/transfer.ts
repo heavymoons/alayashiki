@@ -269,6 +269,34 @@ export const releaseTransferHold = (args: {
   }
 }
 
+/**
+ * Gives back an import hold that has not written anything yet.
+ *
+ * The release above insists on `cleanup`, and that is right for every import
+ * that started: `cleanup` means "the archive is being taken out of the bucket",
+ * and reaching it is the proof that everything was written. But an import is
+ * refused *after* the hold is taken — the deployment has to be read again once
+ * nobody else can write to it — and the only way out through `cleanup` would be
+ * to delete the archive the owner just uploaded. Refusing to start is not a
+ * reason to destroy somebody's backup.
+ *
+ * So this is the one release from `importing`, and the caller owes it a fact
+ * this cannot check: that no `progress.json` exists under the import's prefix,
+ * which is what says no step of the import has begun. An import that has
+ * written a row has a place saved, and this must not be how its hold goes.
+ */
+export const releaseUnstartedImport = (args: { transferId: string }): UpdateCommandInput => ({
+  TableName: workspaceTable(),
+  Key: { workspaceId: WORKSPACE_ID },
+  UpdateExpression: 'REMOVE transferKind, transferId, transferSince, transferPhase',
+  ConditionExpression: 'transferId = :id AND transferKind = :import AND transferPhase = :expected',
+  ExpressionAttributeValues: {
+    ':id': args.transferId,
+    ':import': 'import',
+    ':expected': TRANSFER_START.import,
+  },
+})
+
 export type HeldTransfer = {
   transferId: string
   transferKind?: string

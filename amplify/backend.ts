@@ -13,6 +13,7 @@ import { data } from './data/resource'
 import { apiKeys } from './functions/api-keys/resource'
 import { bootstrap } from './functions/bootstrap/resource'
 import { exportWorkspace } from './functions/export/resource'
+import { importWorkspace } from './functions/import/resource'
 import { mcp } from './functions/mcp/resource'
 import { members } from './functions/members/resource'
 import { reconcile } from './functions/reconcile/resource'
@@ -33,6 +34,7 @@ const backend = defineBackend({
   apiKeys,
   bootstrap,
   exportWorkspace,
+  importWorkspace,
   mcp,
   members,
   reconcile,
@@ -650,6 +652,103 @@ exportLambda.addToRolePolicy(
   }),
 )
 exportLambda.addToRolePolicy(
+  new PolicyStatement({ actions: ['s3:ListBucket'], resources: [bucket.bucketArn] }),
+)
+
+/**
+ * The import: reads an archive out of `imports/`, writes the workspace it
+ * describes, and deletes the archive again.
+ *
+ * Named grant by named grant, as the export's are, because what this may do to
+ * each table is genuinely different and a helper would flatten that. It writes
+ * rows — that is the whole job — but it writes them by `PutItem` and never
+ * deletes one: an import into a deployment that already had something in it is
+ * refused at the door rather than defended by IAM, and `DeleteItem` anywhere
+ * here would be a capability nothing calls and the design says no path has.
+ *
+ * `Scan` on `Object` is the emptiness check, which is a question about absence
+ * and therefore one only a base-table read can answer. `UpdateItem` appears on
+ * three tables for three different reasons: the transfer hold and the
+ * workspace's own label on `Workspace`, the tick on a directory's `childCount`
+ * on `FileFacet`, and a reservation being extended or made live on `ObjectBlob`.
+ * `ConditionCheckItem` is not granted because no action here is a bare
+ * `ConditionCheck`.
+ */
+const importTables = {
+  WORKSPACE_TABLE: { model: 'Workspace', actions: ['dynamodb:GetItem', 'dynamodb:UpdateItem'] },
+  MEMBER_TABLE: { model: 'Member', actions: ['dynamodb:Query'] },
+  OBJECT_TABLE: { model: 'Object', actions: ['dynamodb:Scan', 'dynamodb:GetItem', 'dynamodb:PutItem'] },
+  REVISION_TABLE: { model: 'ObjectRevision', actions: ['dynamodb:GetItem', 'dynamodb:PutItem'] },
+  TASK_FACET_TABLE: { model: 'TaskFacet', actions: ['dynamodb:PutItem'] },
+  FILE_FACET_TABLE: { model: 'FileFacet', actions: ['dynamodb:PutItem', 'dynamodb:UpdateItem'] },
+  OBJECT_TAG_TABLE: { model: 'ObjectTag', actions: ['dynamodb:PutItem'] },
+  FINDING_CURRENT_TABLE: { model: 'FindingCurrent', actions: ['dynamodb:PutItem'] },
+  ARTIFACT_TABLE: { model: 'Artifact', actions: ['dynamodb:PutItem'] },
+  OBJECT_BLOB_TABLE: {
+    model: 'ObjectBlob',
+    actions: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem'],
+  },
+  AUDIT_EVENT_TABLE: { model: 'AuditEvent', actions: ['dynamodb:GetItem', 'dynamodb:PutItem'] },
+} as const
+
+for (const [variable, { model, actions }] of Object.entries(importTables)) {
+  const table = tables[model]!
+  backend.importWorkspace.addEnvironment(variable, table.tableName)
+  backend.importWorkspace.resources.lambda.addToRolePolicy(
+    new PolicyStatement({ actions: [...actions], resources: [table.tableArn] }),
+  )
+}
+
+backend.importWorkspace.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
+const importLambda = backend.importWorkspace.resources.lambda
+/*
+ * The archive: read to verify it and to copy out of, then deleted version by
+ * version once every row it describes is in place.
+ */
+importLambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: [
+      's3:GetObject',
+      's3:GetObjectVersion',
+      's3:PutObject',
+      's3:DeleteObject',
+      's3:DeleteObjectVersion',
+    ],
+    resources: [bucket.arnForObjects('imports/*')],
+  }),
+)
+/*
+ * Where the bytes land, and nowhere else.
+ *
+ * `PutObject` is what a `CopyObject` is authorised as at the destination, and
+ * `GetObject` is the head that reads back the version and checksum of what
+ * landed. `pending/` is absent: no revision an archive carries names bytes
+ * there, and nothing here uploads.
+ */
+importLambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['s3:PutObject', 's3:GetObject', 's3:GetObjectVersion'],
+    resources: ['committed/*', 'ephemeral/*', 'content/*'].map((prefix) => bucket.arnForObjects(prefix)),
+  }),
+)
+/*
+ * Listing, for the two reasons the export has.
+ *
+ * `ListBucketVersions` over the prefix is how the last step finds every version
+ * and delete marker of the archive to take out. `ListBucket` is not a listing
+ * this makes at all: without it S3 answers a read of a key that is not there
+ * with 403 rather than 404, and this asks that question of every destination
+ * key — have these bytes already been copied — expecting "no" as the ordinary
+ * answer.
+ */
+importLambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['s3:ListBucketVersions'],
+    resources: [bucket.bucketArn],
+    conditions: { StringLike: { 's3:prefix': ['imports/*'] } },
+  }),
+)
+importLambda.addToRolePolicy(
   new PolicyStatement({ actions: ['s3:ListBucket'], resources: [bucket.bucketArn] }),
 )
 

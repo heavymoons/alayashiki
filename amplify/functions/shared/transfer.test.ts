@@ -13,6 +13,7 @@ import {
   standDownTransferLease,
   transferLease,
   transferLeaseUntil,
+  releaseUnstartedImport,
 } from './transfer'
 import type { TransferStep } from './transfer'
 
@@ -184,6 +185,28 @@ describe('letting a hold go', () => {
     expect(releasable).not.toContain('exporting')
     expect(releasable).not.toContain('exported')
     expect(releasable).not.toContain('importing')
+  })
+
+  it('gives an import back from importing, named apart from the ordinary release', () => {
+    const command = releaseUnstartedImport({ transferId: 'i1' })
+    expect(command.UpdateExpression).toBe('REMOVE transferKind, transferId, transferSince, transferPhase')
+    expect(command.ConditionExpression).toBe(
+      'transferId = :id AND transferKind = :import AND transferPhase = :expected',
+    )
+    expect(command.ExpressionAttributeValues).toEqual({
+      ':id': 'i1',
+      ':import': 'import',
+      ':expected': 'importing',
+    })
+  })
+
+  it('cannot be turned on an export, whatever phase that export is in', () => {
+    // An export's way out is `delete`, which empties the prefix first. This one
+    // leaves the archive where it is, so it may only ever answer for an import
+    // that wrote nothing.
+    const command = releaseUnstartedImport({ transferId: 'x1' })
+    expect(command.ExpressionAttributeValues?.[':import']).toBe('import')
+    expect(command.ExpressionAttributeValues?.[':expected']).toBe('importing')
   })
 })
 
