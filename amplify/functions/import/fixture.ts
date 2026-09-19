@@ -44,6 +44,7 @@ import type { FakeS3 } from '../../testing/s3'
 import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
 import type { ExportEvent, ExportResult } from '../export/handler'
 import type { ImportEvent, ImportResult } from './handler'
+import { actorTagPrefix } from './actors'
 
 type Handler = (event: unknown) => Promise<Record<string, unknown>>
 type RunExport = (event: ExportEvent, deadline: number) => Promise<ExportResult>
@@ -559,6 +560,25 @@ export const failureOf = async (promise: Promise<unknown>): Promise<string> => {
  */
 export const ACTOR = '<owner>'
 
+/**
+ * One tag with its actor named `<owner>`, having first insisted that it is this
+ * deployment's owner it names.
+ *
+ * `userId:` is on every object, `user:` says who holds a task and `finishedBy:`
+ * who finished one, and all three are built out of a member id — so they are
+ * actor fields stored as strings and are normalised exactly as the actor fields
+ * beside them. The insistence is the assertion: a destination whose tags still
+ * carried the *source's* member id would compare equal to the source under a
+ * plain replacement, which is the bug this is here to catch.
+ */
+export const normaliseActorTag = (tag: string, owner: string): string => {
+  const prefix = actorTagPrefix(tag)
+  if (prefix === undefined) return tag
+  const named = tag.slice(prefix.length)
+  if (named !== owner) throw new Error(`tag ${tag} names ${named}, not this deployment's owner ${owner}`)
+  return `${prefix}${ACTOR}`
+}
+
 const normaliseActors = (value: unknown, owner: string): unknown => {
   if (Array.isArray(value)) return value.map((item) => normaliseActors(item, owner))
   if (!value || typeof value !== 'object') return value
@@ -569,13 +589,16 @@ const normaliseActors = (value: unknown, owner: string): unknown => {
       row[field] = ACTOR
     }
   }
+  if (Array.isArray(row.tags)) {
+    row.tags = (row.tags as unknown[]).map((tag) => normaliseActorTag(String(tag), owner))
+  }
   if (row.artifact && typeof row.artifact === 'object') {
     const artifact = { ...(row.artifact as Record<string, unknown>) }
     delete artifact.versionId
     row.artifact = artifact
   }
   for (const [key, nested] of Object.entries(row)) {
-    if (key === 'artifact') continue
+    if (key === 'artifact' || key === 'tags') continue
     if (nested && typeof nested === 'object') row[key] = normaliseActors(nested, owner)
   }
   return row

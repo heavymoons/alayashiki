@@ -288,7 +288,8 @@ export const releaseTransferHold = (args: {
 export const releaseUnstartedImport = (args: { transferId: string }): UpdateCommandInput => ({
   TableName: workspaceTable(),
   Key: { workspaceId: WORKSPACE_ID },
-  UpdateExpression: 'REMOVE transferKind, transferId, transferSince, transferPhase',
+  UpdateExpression:
+    'REMOVE transferKind, transferId, transferSince, transferPhase, transferLeaseUntil',
   ConditionExpression: 'transferId = :id AND transferKind = :import AND transferPhase = :expected',
   ExpressionAttributeValues: {
     ':id': args.transferId,

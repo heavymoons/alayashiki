@@ -5,8 +5,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { WORKSPACE_ID } from '../../shared/constants'
 import { bytesPath, objectPath, sha256Hex } from '../../shared/export-format'
 import type { ArchiveObject, Manifest } from '../../shared/export-format'
-import { workspaceObjectId } from '../../shared/keys'
+import { addressedTag, participantTag, workspaceObjectId } from '../../shared/keys'
 import { localAvailable } from '../../testing/local'
+import { actorTagPrefix } from './actors'
 import {
   ACTOR,
   archiveOf,
@@ -19,6 +20,7 @@ import {
   fileNode,
   importToCompletion,
   json,
+  normaliseActorTag,
   note,
   placeArchive,
   scanAll,
@@ -86,6 +88,9 @@ beforeAll(async () => {
   made.someday = await task(source, 'someday', { status: 'someday' })
   made.next = await task(source, 'actionable', { status: 'next' })
   made.done = await task(source, 'finished', { status: 'done' })
+  // Held by the source's owner, so that `user:` — the namespace a reader slices
+  // to decide whether a task is theirs — is in the archive too.
+  made.held = await task(source, 'held', { status: 'waiting', tags: [addressedTag(source.owner)] })
 
   const gone = await note(source, 'gone', 'about to go')
   await source.call('deleteObject', { objectId: gone.objectId, expectedRevisionId: gone.revisionId })
@@ -269,16 +274,21 @@ describe.skipIf(!available)('a workspace carried from one deployment to another'
     const tally = (rows: Record<string, unknown>[], key: string) =>
       Object.fromEntries(rows.map((row) => [String(row[key]), Number(row.objects ?? row.count ?? 0)]))
 
-    const stats = tally(await scanAll(destination, 'TagStat'), 'tag')
-    const sourceStats = tally(await scanAll(source, 'TagStat'), 'tag')
+    // The tag *names* differ across the two deployments wherever a member id is
+    // part of one, so they are normalised exactly as the archive's are — which
+    // also insists that the destination's carry the destination's owner.
+    const named = (rows: Record<string, unknown>[], owner: string) =>
+      Object.fromEntries(
+        Object.entries(tally(rows, 'tag')).map(([tag, count]) => [normaliseActorTag(tag, owner), count]),
+      )
+    const stats = named(await scanAll(destination, 'TagStat'), destination.owner)
+    const sourceStats = named(await scanAll(source, 'TagStat'), source.owner)
     // One object is in the source and deliberately not in the archive: the file
     // still waiting for its first upload. It carries exactly one tag — the
     // `userId:` every write gets — so that is the one tally that differs, by
     // one, and naming it here is what keeps the rest of the comparison exact.
-    expect(stats).toEqual({
-      ...sourceStats,
-      [`userId:${source.owner}`]: sourceStats[`userId:${source.owner}`]! - 1,
-    })
+    const signature = `${participantTag('')}${ACTOR}`
+    expect(stats).toEqual({ ...sourceStats, [signature]: sourceStats[signature]! - 1 })
     expect(Object.keys(stats).length).toBeGreaterThan(0)
 
     const pairs = tally(await scanAll(destination, 'TagPair'), 'pair')
@@ -301,14 +311,65 @@ describe.skipIf(!available)('what a reader finds on the far side', () => {
     expect(titles(answers.destination)).toContain('a finding')
   })
 
-  it('answers listTasks the same way, status by status', async () => {
+  /**
+   * A task row as the two deployments should agree on it, holder and all.
+   *
+   * `holders` and `availability` are computed against whoever is asking, out of
+   * the `user:` tags on the task — so before the import named those tags after
+   * the destination's owner, these two fields were the ones that could not
+   * agree, and comparing titles alone was all that was left. They agree now,
+   * and that is the point of comparing them.
+   */
+  const taskRow = (item: Record<string, unknown>, owner: string) => ({
+    objectId: item.objectId,
+    title: item.title,
+    status: item.status,
+    dueAt: item.dueAt,
+    availability: item.availability,
+    holders: ((item.holders ?? []) as string[]).map((holder) =>
+      holder === owner ? ACTOR : `somebody else: ${holder}`,
+    ),
+    tags: ((item.tags ?? []) as string[]).map((tag) => normaliseActorTag(tag, owner)).sort(),
+  })
+
+  it('answers listTasks the same way, status by status, holders included', async () => {
+    let held = 0
     for (const status of ['inbox', 'next', 'waiting', 'scheduled', 'someday', 'done']) {
       const answers = await both('listTasks', { status })
-      const rows = (answer: Record<string, unknown>) =>
-        ((answer.items ?? []) as { objectId: string; title: string; status?: string }[]).map(
-          (item) => `${item.title}#${item.objectId}`,
-        )
-      expect(rows(answers.destination), status).toEqual(rows(answers.source))
+      const rows = (answer: Record<string, unknown>, owner: string) =>
+        ((answer.items ?? []) as Record<string, unknown>[]).map((item) => taskRow(item, owner))
+      const theirs = rows(answers.destination, destination.owner)
+      expect(theirs, status).toEqual(rows(answers.source, source.owner))
+      held += theirs.filter((row) => row.holders.length > 0).length
+    }
+    // The held task is in there, named after the destination's own owner.
+    expect(held).toBe(1)
+  })
+
+  it('signs every object on the far side with the far side’s owner', async () => {
+    const rows = await scanAll(destination, 'Object')
+    const signed = rows.filter((row) => String(row.objectId) !== 'root')
+    expect(signed.length).toBeGreaterThan(10)
+    let carriers = 0
+    for (const row of signed) {
+      const tags = ((row.tags ?? []) as string[]).filter((tag) => actorTagPrefix(tag) !== undefined)
+      for (const tag of tags) {
+        expect(tag.endsWith(`:${destination.owner}`), `${String(row.title)}: ${tag}`).toBe(true)
+      }
+      if (tags.some((tag) => tag.startsWith(participantTag('')))) carriers += 1
+      // A tombstone and a purged object have had every tag released, so neither
+      // is signed at all.
+      if (row.deletedAt || row.purgeState) expect(tags, String(row.title)).toEqual([])
+    }
+    // Every object a person wrote carries the signature, and it is the
+    // destination's. The directories `putFile` makes on the way to a file are
+    // the ones with no tags at all.
+    expect(carriers).toBeGreaterThan(10)
+    // And the rows the tags are mirrored in say exactly the same thing.
+    for (const row of await scanAll(destination, 'ObjectTag')) {
+      const tag = String(row.tag)
+      if (actorTagPrefix(tag) === undefined) continue
+      expect(tag.endsWith(`:${destination.owner}`), tag).toBe(true)
     }
   })
 

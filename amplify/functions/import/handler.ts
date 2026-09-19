@@ -71,7 +71,9 @@ import {
   advanceTransferHold,
   releaseTransferHold,
   releaseUnstartedImport,
+  transferLeaseUntil,
 } from '../shared/transfer'
+import { rewriteActorTags } from './actors'
 import { PRESENT, blobStep, commitStep, orderObjects, rowStep } from './replay'
 import type { Expected } from './replay'
 
@@ -97,15 +99,19 @@ const s3 = new S3Client({})
  *
  * **Why the order within an object is what it is.** Bytes are reserved before
  * they are put, because the sweep only walks `committed/` and a version nothing
- * names under that prefix is a version nothing will ever collect. Revisions come
- * next, oldest first, so a chain is never briefly broken. The commit — the
- * object row, its facet, its artifacts, its tags, its finding rows and the tick
- * on its parent's child count — is one transaction, and that transaction is the
- * object's completion point.
+ * names under that prefix is a version nothing will ever collect. The `Artifact`
+ * rows that describe those bytes go in beside them, for the same reason and one
+ * more: there is no bound on how many a much-replaced file has, and anything
+ * unbounded has to be outside the transaction below. Revisions come next, oldest
+ * first, so a chain is never briefly broken. The commit — the object row, its
+ * facet, its tags, its finding rows and the tick on its parent's child count —
+ * is one transaction, and that transaction is the object's completion point.
  *
  * **Who wrote all of it.** The owner of this deployment, for every actor the
- * archive records. The originals are in the manifest and stay there; there is
- * nowhere in a new user pool for them to resolve to.
+ * archive records — in the actor fields and equally in the three tag namespaces
+ * that are a member id by another name (`actors.ts`). The originals are in the
+ * manifest and stay there; there is nowhere in a new user pool for them to
+ * resolve to.
  */
 
 /** How long one invocation works before stopping at the next object. */
@@ -832,8 +838,21 @@ const revisionExpectation = (args: {
  */
 const listed = (object: ArchiveObject): boolean => !object.deletedAt && !object.purgeState
 
-/** The `Object` row, index keys and all, from the archive's logical form. */
-const objectExpectation = (object: ArchiveObject, owner: string, snippet: string | undefined): Expected => {
+/**
+ * The `Object` row, index keys and all, from the archive's logical form.
+ *
+ * `tags` is passed in rather than taken off the archive, because the tags this
+ * deployment stores are not quite the ones the archive carries: the three
+ * namespaces built out of a member id are named as this deployment's owner. The
+ * `ObjectTag` rows in the same transaction are built from the same list, so the
+ * row and the cache on the object cannot say different things.
+ */
+const objectExpectation = (
+  object: ArchiveObject,
+  owner: string,
+  snippet: string | undefined,
+  tags: readonly string[],
+): Expected => {
   const purged = Boolean(object.purgeState)
   const kind = object.kind as ObjectKind
   return compact({
@@ -848,7 +867,7 @@ const objectExpectation = (object: ArchiveObject, owner: string, snippet: string
     currentRevisionId: object.currentRevisionId,
     createdByActorId: object.createdByActorId ? owner : undefined,
     lastEditedByActorId: object.lastEditedByActorId ? owner : undefined,
-    tags: object.tags,
+    tags,
     createdAt: object.createdAt,
     updatedAt: object.updatedAt,
     deletedAt: object.deletedAt,
@@ -881,14 +900,17 @@ const importObject = async (
 ): Promise<boolean> => {
   const where = { importId: progress.importId, objectId: object.objectId }
   const chain = chainOf(object)
+  // Every actor the archive names, named as this deployment's owner — in the
+  // tags as much as in the actor fields. See `actors.ts`.
+  const tags = rewriteActorTags(object.tags, owner)
 
   /*
    * Bytes first, keyed by where they land.
    *
    * Two revisions of one file name the same artifact whenever a rename or a
    * move carried the snapshot forward, and that is one key, one row and one
-   * copy — and, further down, one action in a transaction that may not name an
-   * item twice.
+   * copy — `ObjectBlob` is keyed by the destination key, so a second pass over
+   * it would be a second reservation of a key already live.
    */
   const wanted = new Map<string, Bytes>()
   for (const revision of chain) {
@@ -910,6 +932,10 @@ const importObject = async (
     versions.set(bytes.s3Key, await restoreBytes(progress, object.objectId, bytes, where))
   }
 
+  // The rows that say what those bytes are, beside them and before the
+  // revisions that name them, for the reason `restoreArtifacts` gives.
+  let wrote = await restoreArtifacts(progress, object, owner, chain, versions, where)
+
   // The body of the current revision, for the snippet the object row carries.
   let snippet: string | undefined
   if (!object.purgeState) {
@@ -928,8 +954,6 @@ const importObject = async (
       snippet = snippetOf(current.content ?? '')
     }
   }
-
-  let wrote = false
 
   for (const revision of chain) {
     const expected = revisionExpectation({
@@ -981,12 +1005,11 @@ const importObject = async (
   if (commit.do === 'conflict') throw conflict(commit.reason, where)
   if (commit.do === 'done') return wrote
 
-  const items = commitActions(object, owner, snippet, chain, versions)
+  const items = commitActions(object, owner, snippet, tags)
   if (items.length > MAX_TRANSACT_ACTIONS) {
     throw failure(
       `object ${object.objectId} needs ${items.length} actions to commit, and one transaction takes` +
-        ` ${MAX_TRANSACT_ACTIONS}. It carries ${object.tags.length} tags and` +
-        ` ${chain.filter((revision) => revision.artifact).length} artifacts`,
+        ` ${MAX_TRANSACT_ACTIONS}. It carries ${tags.length} tags`,
       { ...where, actions: items.length },
     )
   }
@@ -1001,70 +1024,123 @@ const importObject = async (
     )
   }
   progress.counts.objects += 1
-  progress.counts.artifacts += artifactActions(object, owner, chain, versions).length
   return true
 }
 
-/** The `Artifact` rows the archive does not carry, rebuilt from the snapshots that do. */
-const artifactActions = (
+/**
+ * The `Artifact` rows the archive does not carry, rebuilt from the snapshots
+ * that do — and written in a step of their own.
+ *
+ * They used to ride in the object's commit transaction, which was wrong for a
+ * reason that only shows up at size: a file replaced eighty times names eighty
+ * artifacts, and eighty actions plus the row, the facet, the tags and the
+ * finding rows is past the hundred a transaction takes. An `Artifact` row is
+ * keyed by an id the archive carries, is written once and never changed, and is
+ * of no use to a reader until the revision naming it exists — exactly like the
+ * bytes it describes. So it belongs beside them, judged the same way: written
+ * when absent, skipped when identical, and a conflict when it is neither.
+ *
+ * A row for bytes past their deadline is not written at all. DynamoDB's own TTL
+ * took that row in the deployment the archive came from, which is the same
+ * reason the archive has no bytes of it to carry.
+ */
+const restoreArtifacts = async (
+  progress: Progress,
   object: ArchiveObject,
   owner: string,
   chain: readonly ArchiveRevision[],
   versions: ReadonlyMap<string, string>,
-): NonNullable<TransactWriteCommandInput['TransactItems']> => {
+  where: Record<string, unknown>,
+): Promise<boolean> => {
   const seen = new Set<string>()
-  const actions: NonNullable<TransactWriteCommandInput['TransactItems']> = []
+  let wrote = false
   for (const revision of chain) {
     const artifact = revision.artifact
-    // Bytes past their deadline have no row: DynamoDB's own TTL took the one in
-    // the deployment this came from, which is why the archive has no version of
-    // them to carry either.
     if (!artifact || revision.bytes === 'expired' || seen.has(artifact.artifactId)) continue
     seen.add(artifact.artifactId)
-    actions.push({
-      Put: {
-        TableName: table('ARTIFACT_TABLE'),
-        Item: compact({
-          artifactId: artifact.artifactId,
-          workspaceId: WORKSPACE_ID,
-          objectId: object.objectId,
-          memberId: owner,
-          s3Key: artifact.s3Key,
-          versionId: versions.get(artifact.s3Key),
-          size: artifact.size,
-          checksumSha256: artifact.checksumSha256,
-          declaredMimeType: artifact.declaredMimeType,
-          state: 'committed',
-          retention: artifact.s3Key.startsWith('ephemeral/') ? 'ephemeral' : 'permanent',
-          expiresAt: artifact.expiresAt,
-          expiresAtEpoch: artifact.expiresAt ? epochSeconds(artifact.expiresAt) : undefined,
-          createdAt: revision.createdAt,
-          __typename: 'Artifact',
-        }),
-        ConditionExpression: 'attribute_not_exists(artifactId)',
-      },
+
+    const expected = compact({
+      artifactId: artifact.artifactId,
+      workspaceId: WORKSPACE_ID,
+      objectId: object.objectId,
+      memberId: owner,
+      s3Key: artifact.s3Key,
+      versionId: versions.get(artifact.s3Key),
+      size: artifact.size,
+      checksumSha256: artifact.checksumSha256,
+      declaredMimeType: artifact.declaredMimeType,
+      state: 'committed',
+      retention: artifact.s3Key.startsWith('ephemeral/') ? 'ephemeral' : 'permanent',
+      expiresAt: artifact.expiresAt,
+      expiresAtEpoch: artifact.expiresAt ? epochSeconds(artifact.expiresAt) : undefined,
+      createdAt: revision.createdAt,
+      __typename: 'Artifact',
     })
+
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: table('ARTIFACT_TABLE'),
+        Key: { artifactId: artifact.artifactId },
+        ConsistentRead: true,
+      }),
+    )
+    const step = rowStep(
+      `artifact ${artifact.artifactId}`,
+      expected,
+      Item as Record<string, unknown> | undefined,
+    )
+    const at = { ...where, artifactId: artifact.artifactId }
+    if (step.do === 'conflict') throw conflict(step.reason, at)
+    if (step.do === 'done') continue
+    try {
+      await db.send(
+        new PutCommand({
+          TableName: table('ARTIFACT_TABLE'),
+          Item: expected,
+          ConditionExpression: 'attribute_not_exists(artifactId)',
+        }),
+      )
+    } catch (error) {
+      if (!isConditionFailed(error)) throw error
+      throw conflict(
+        `artifact ${artifact.artifactId} appeared while this import was writing it`,
+        at,
+      )
+    }
+    progress.counts.artifacts += 1
+    wrote = true
   }
-  return actions
+  return wrote
 }
 
-/** Everything one object's commit writes, in one transaction. */
+/**
+ * Everything one object's commit writes, in one transaction.
+ *
+ * What is in it, and therefore how big it can get: the `Object` row, at most one
+ * facet, one `ObjectTag` row per tag, one `FindingCurrent` row per anchor-and-
+ * type pair the object claims, and the tick on its parent's child count. The
+ * tag budget caps the third at forty and `MAX_FINDING_INDEX_ROWS` the fourth at
+ * five, so the ceiling is forty-eight against a hundred — which is why the bytes
+ * and the `Artifact` rows, neither of which is bounded by anything, are written
+ * before this rather than inside it. The check on the assembled list stays all
+ * the same: counting what is actually being sent is the only count that cannot
+ * be out of step with it.
+ */
 const commitActions = (
   object: ArchiveObject,
   owner: string,
   snippet: string | undefined,
-  chain: readonly ArchiveRevision[],
-  versions: ReadonlyMap<string, string>,
+  tags: readonly string[],
 ): NonNullable<TransactWriteCommandInput['TransactItems']> => {
   const objectId = object.objectId
-  const keys = findingKeysOf(object.kind, object.tags)
-  const findingRows = findingIndexFits(object.tags.length, keys.length) ? keys : []
+  const keys = findingKeysOf(object.kind, tags)
+  const findingRows = findingIndexFits(tags.length, keys.length) ? keys : []
 
   return [
     {
       Put: {
         TableName: table('OBJECT_TABLE'),
-        Item: objectExpectation(object, owner, snippet) as Record<string, unknown>,
+        Item: objectExpectation(object, owner, snippet, tags) as Record<string, unknown>,
         // The whole transaction turns on this one: a second invocation that got
         // past the read above cannot add a second tick to the parent's count.
         ConditionExpression: 'attribute_not_exists(objectId)',
@@ -1136,8 +1212,7 @@ const commitActions = (
           },
         ]
       : []),
-    ...artifactActions(object, owner, chain, versions),
-    ...object.tags.map((tag) => ({
+    ...tags.map((tag) => ({
       Put: {
         TableName: table('OBJECT_TAG_TABLE'),
         Item: {
@@ -1259,8 +1334,35 @@ const beginImport = async (importId: string, deadline: number): Promise<ImportRe
       { reason: 'held', ...existing },
     )
   }
+  /*
+   * The hold, with a lease on it, and why the lease is never renewed here.
+   *
+   * An export's lease exists because a `delete` invocation can arrive while an
+   * export is mid-copy, empty the prefix and release the hold, leaving the copy
+   * to land in a prefix nothing guards. **An import has no such second caller.**
+   * There is no delete mode, no abort, and the only thing that empties
+   * `imports/` is this function's own `cleanup` — reached by the invocation that
+   * has just confirmed every step, under the one hold. So there is nobody to
+   * take the transfer away mid-write, and nothing for a per-invocation lease to
+   * refuse.
+   *
+   * It is still set once, at the hold, so that the attribute means the same
+   * thing on every held workspace and `heldTransfer` reads it the same way for
+   * either kind. `importing->cleanup` is a move the writer makes for itself
+   * (`takesOver: false`), so it is not conditioned on the lease having run out,
+   * and neither is the release from `cleanup`.
+   */
   try {
-    await db.send(new UpdateCommand(acquireTransferHold({ kind: 'import', transferId: importId, since: startedAt })))
+    await db.send(
+      new UpdateCommand(
+        acquireTransferHold({
+          kind: 'import',
+          transferId: importId,
+          since: startedAt,
+          leaseUntil: transferLeaseUntil(new Date()),
+        }),
+      ),
+    )
   } catch (error) {
     if (isConditionFailed(error)) {
       throw refuse('another transfer took the workspace hold while this import was starting', {

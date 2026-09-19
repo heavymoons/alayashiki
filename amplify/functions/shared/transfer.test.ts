@@ -189,7 +189,15 @@ describe('letting a hold go', () => {
 
   it('gives an import back from importing, named apart from the ordinary release', () => {
     const command = releaseUnstartedImport({ transferId: 'i1' })
-    expect(command.UpdateExpression).toBe('REMOVE transferKind, transferId, transferSince, transferPhase')
+    // The lease goes with the rest of the hold. Left behind, it would be a
+    // stale claim on a workspace nobody holds, and the next transfer's move
+    // into `deleting` would wait out somebody else's twenty minutes.
+    expect(command.UpdateExpression).toBe(
+      'REMOVE transferKind, transferId, transferSince, transferPhase, transferLeaseUntil',
+    )
+    expect(command.UpdateExpression).toBe(
+      releaseTransferHold({ kind: 'import', transferId: 'i1' }).UpdateExpression,
+    )
     expect(command.ConditionExpression).toBe(
       'transferId = :id AND transferKind = :import AND transferPhase = :expected',
     )

@@ -152,6 +152,34 @@ describe.skipIf(!available)('an import interrupted part-way through an object', 
     await finishes(d)
   })
 
+  it('after the artifact row and before the revision that names it', async () => {
+    const d = await freshDestination('rw3a')
+    let artifact = false
+    d.proxy.onRequest = (event: DdbEvent) => {
+      if (event.operation === 'PutItem' && event.table === d.table('Artifact')) {
+        artifact = true
+        return
+      }
+      if (artifact && event.operation === 'PutItem' && event.table === d.table('ObjectRevision')) died()
+    }
+    expect(await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))).not.toBe('it succeeded')
+    d.proxy.onRequest = undefined
+
+    // The artifact rows are there and the object they belong to is not: like the
+    // bytes they describe, they are written before the revisions and are of no
+    // use to a reader until one names them. All of an object's go in together,
+    // so this is however many that object has.
+    const rows = await scanAll(d, 'Artifact')
+    expect(rows.length).toBeGreaterThan(0)
+    const committed = new Set((await scanAll(d, 'Object')).map((row) => String(row.objectId)))
+    for (const row of rows) {
+      expect(row).toMatchObject({ state: 'committed' })
+      expect(committed.has(String(row.objectId)), String(row.artifactId)).toBe(false)
+    }
+
+    await finishes(d)
+  })
+
   it('after the bytes are live, before the revision that names them', async () => {
     const d = await freshDestination('rw3')
     let live = false

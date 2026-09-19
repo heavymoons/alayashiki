@@ -683,7 +683,9 @@ const importTables = {
   FILE_FACET_TABLE: { model: 'FileFacet', actions: ['dynamodb:PutItem', 'dynamodb:UpdateItem'] },
   OBJECT_TAG_TABLE: { model: 'ObjectTag', actions: ['dynamodb:PutItem'] },
   FINDING_CURRENT_TABLE: { model: 'FindingCurrent', actions: ['dynamodb:PutItem'] },
-  ARTIFACT_TABLE: { model: 'Artifact', actions: ['dynamodb:PutItem'] },
+  // Read as well as written: an `Artifact` row is one of the steps that is
+  // skipped when the row already there is exactly what this import would write.
+  ARTIFACT_TABLE: { model: 'Artifact', actions: ['dynamodb:GetItem', 'dynamodb:PutItem'] },
   OBJECT_BLOB_TABLE: {
     model: 'ObjectBlob',
     actions: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem'],
