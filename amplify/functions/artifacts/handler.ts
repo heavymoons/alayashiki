@@ -13,6 +13,7 @@ import {
   TransactGetCommand,
   TransactWriteCommand,
 } from '@aws-sdk/lib-dynamodb'
+import type { TransactWriteCommandInput } from '@aws-sdk/lib-dynamodb'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 
 import { MAX_ARTIFACT_BYTES, RESERVATION_MS, WORKSPACE_ID } from '../../shared/constants'
@@ -25,6 +26,7 @@ import {
   retentionExpiry,
 } from '../../shared/retention'
 import { newId } from '../../shared/ids'
+import { fenceForImport, importInProgressMessage, refusedByImport } from '../shared/transfer'
 import {
   actorPk,
   actorSk,
@@ -56,6 +58,31 @@ const bucket = (): string => {
   const name = process.env.ARTIFACT_BUCKET
   if (!name) throw new Error('ARTIFACT_BUCKET is not set')
   return name
+}
+
+/**
+ * Sends a write transaction with the import fence on it.
+ *
+ * The same wrapper `objects/handler.ts` has, over the same rule in
+ * `shared/transfer.ts`: an upload is a write like any other, and one that
+ * committed while an import was restoring the deployment would leave a file in
+ * a workspace the import is about to declare restored from an archive that
+ * never carried it.
+ */
+const sendFenced = async (
+  items: NonNullable<TransactWriteCommandInput['TransactItems']>,
+): Promise<void> => {
+  const fenced = fenceForImport(items)
+  try {
+    await db.send(new TransactWriteCommand({ TransactItems: fenced.items }))
+  } catch (error) {
+    const held = refusedByImport(error, fenced.at)
+    if (held) {
+      console.log(JSON.stringify({ event: 'artifact.import_held', importId: held.transferId }))
+      throw new Error(importInProgressMessage(held))
+    }
+    throw error
+  }
 }
 
 type ResolverEvent<Args> = {
@@ -155,9 +182,7 @@ const initiateUpload = async (event: ResolverEvent<InitiateArgs>) => {
   // `pending/` alone would leave the copy's bytes named by nothing every time
   // that transaction failed.
   try {
-    await db.send(
-      new TransactWriteCommand({
-          TransactItems: [
+    await sendFenced([
             {
               ConditionCheck: {
                 TableName: table('OBJECT_TABLE'),
@@ -202,9 +227,7 @@ const initiateUpload = async (event: ResolverEvent<InitiateArgs>) => {
             },
             reserveBlob({ objectId, s3Key, artifactId, now }),
             reserveBlob({ objectId, s3Key: destinationKey, artifactId, now }),
-          ],
-        }),
-      )
+    ])
     } catch (error) {
       if (isConflict(error)) {
         throw new Error('this file changed while the upload was being reserved; re-read and retry')
@@ -391,9 +414,7 @@ const initiateUpload = async (event: ResolverEvent<InitiateArgs>) => {
 
     // 4. Everything else, at once.
     try {
-      await db.send(
-        new TransactWriteCommand({
-        TransactItems: [
+      await sendFenced([
           {
             Put: {
               TableName: table('REVISION_TABLE'),
@@ -572,9 +593,7 @@ const initiateUpload = async (event: ResolverEvent<InitiateArgs>) => {
            * already handed out are waited out rather than worked around.
            */
           blobLive(objectId, committedKey, now, artifactExpiresAt),
-        ],
-      }),
-    )
+      ])
   } catch (error) {
     // Every other write here turns a cancelled transaction into a sentence.
     // This one let the raw exception out, so a caller could not tell "somebody

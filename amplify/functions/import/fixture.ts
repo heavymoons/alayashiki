@@ -462,6 +462,28 @@ export const describeWorkspaceRow = async (
   )
 }
 
+/**
+ * Lets go of the lease a killed invocation left behind, as time would.
+ *
+ * An invocation that returns — finished, out of budget, refused — hands its
+ * lease back on the way out, so the next one need not wait. One that is *killed*
+ * cannot, and the next invocation is refused until the twenty minutes are up.
+ * A test that injects a failure broad enough to catch the hand-back itself is
+ * simulating exactly that, so it waits the window out here rather than in real
+ * time.
+ */
+export const expireLease = async (d: Deployment): Promise<void> => {
+  d.use()
+  await d.db.send(
+    new UpdateCommand({
+      TableName: d.table('Workspace'),
+      Key: { workspaceId: WORKSPACE_ID },
+      UpdateExpression: 'REMOVE transferLeaseUntil, transferLeaseOwner',
+      ConditionExpression: 'attribute_exists(transferId)',
+    }),
+  )
+}
+
 export const workspaceRow = async (d: Deployment) => {
   d.use()
   return (

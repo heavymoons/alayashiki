@@ -26,7 +26,7 @@ import {
   ROOT_OBJECT_ID,
   WORKSPACE_ID,
 } from '../../shared/constants'
-import type { ObjectKind, TaskStatus } from '../../shared/constants'
+import type { ObjectKind, TaskStatus, TransferPhase } from '../../shared/constants'
 import { findingIndexFits, findingKeysOf } from '../../shared/decisions'
 import {
   AUDIT_PATH,
@@ -71,6 +71,8 @@ import {
   advanceTransferHold,
   releaseTransferHold,
   releaseUnstartedImport,
+  standDownTransferLease,
+  transferLease,
   transferLeaseUntil,
 } from '../shared/transfer'
 import { rewriteActorTags } from './actors'
@@ -250,8 +252,90 @@ const holdOf = (workspace: Record<string, unknown> | undefined) =>
         transferKind: String(workspace.transferKind ?? ''),
         transferPhase: String(workspace.transferPhase ?? ''),
         transferSince: String(workspace.transferSince ?? ''),
+        transferLeaseUntil: workspace.transferLeaseUntil
+          ? String(workspace.transferLeaseUntil)
+          : undefined,
+        transferLeaseOwner: workspace.transferLeaseOwner
+          ? String(workspace.transferLeaseOwner)
+          : undefined,
       }
     : undefined
+
+/**
+ * Takes this invocation's claim to be the one writing, in the phase it is
+ * writing in.
+ *
+ * Both of an import's phases write — rows and bytes while `importing`, the
+ * archive's own deletion while `cleanup` — so both are leased. A second
+ * invocation of the same import that arrives while the first is still inside
+ * its lease is refused **before it writes anything**, which is the point: two
+ * invocations reserving the same blob key, or two emptying the same prefix, are
+ * races the lease exists to stop rather than to clean up after.
+ */
+const takeLease = async (importId: string, owner: string, phase: TransferPhase): Promise<void> => {
+  const at = new Date()
+  try {
+    await db.send(
+      new UpdateCommand(
+        transferLease({
+          kind: 'import',
+          transferId: importId,
+          owner,
+          until: transferLeaseUntil(at),
+          now: at.toISOString(),
+          phase,
+        }),
+      ),
+    )
+  } catch (error) {
+    if (!isConditionFailed(error)) throw error
+    const now = holdOf(await readWorkspace())
+    if (
+      now?.transferId === importId &&
+      now.transferLeaseUntil &&
+      now.transferLeaseUntil > at.toISOString()
+    ) {
+      throw refuse(
+        `another invocation of import ${importId} may still be writing; nothing was written.` +
+          ` Invoke again after ${now.transferLeaseUntil}`,
+        { reason: 'leased-elsewhere', importId, leaseUntil: now.transferLeaseUntil },
+      )
+    }
+    throw conflict(
+      `import ${importId} is no longer in phase ${phase}` +
+        (now ? ` (it is ${now.transferKind} ${now.transferId} in ${now.transferPhase})` : ' (no hold)'),
+      { importId, hold: now },
+    )
+  }
+}
+
+/**
+ * Hands this invocation's lease back, whatever it is on its way out of.
+ *
+ * Every return goes through here — finished, out of budget, refused, failed —
+ * so that the next invocation need not wait the window out. Only an invocation
+ * that was killed leaves anybody waiting, which is what the window is long for.
+ *
+ * It never raises: the lease not being ours any more is the ordinary end of an
+ * import that released its whole hold.
+ */
+const standDownLease = async (importId: string, owner: string): Promise<void> => {
+  try {
+    await db.send(new UpdateCommand(standDownTransferLease({ transferId: importId, owner })))
+  } catch (error) {
+    if (isConditionFailed(error)) return
+    console.error(JSON.stringify({ event: 'import.lease_stuck', importId, message: String(error) }))
+  }
+}
+
+/** The work of one invocation, with its lease given back however that work ends. */
+const withLease = async <T>(importId: string, owner: string, work: () => Promise<T>): Promise<T> => {
+  try {
+    return await work()
+  } finally {
+    await standDownLease(importId, owner)
+  }
+}
 
 /**
  * That this import still holds the workspace in `importing`.
@@ -261,8 +345,14 @@ const holdOf = (workspace: Record<string, unknown> | undefined) =>
  * writing rows into a deployment it no longer holds would be writing them
  * alongside whatever took the hold next.
  */
-const assertStillImporting = async (importId: string): Promise<void> => {
+const assertStillImporting = async (importId: string, owner: string): Promise<void> => {
   const hold = holdOf(await readWorkspace())
+  if (hold?.transferLeaseOwner !== undefined && hold.transferLeaseOwner !== owner) {
+    throw conflict(
+      `another invocation of import ${importId} has taken it on; this one stops before writing anything else`,
+      { importId, hold },
+    )
+  }
   if (hold?.transferId !== importId || hold.transferKind !== 'import' || hold.transferPhase !== 'importing') {
     throw conflict(
       `import ${importId} no longer holds the workspace in phase importing` +
@@ -365,6 +455,27 @@ type Progress = {
   parents: Record<string, string>
   /** How far through the ordered objects this has committed. */
   at: number
+  /**
+   * Where inside the object at `at` this had got to, when an invocation ran out
+   * of budget in the middle of one.
+   *
+   * A single file whose history is long enough — thousands of revisions, an
+   * artifact for each — is more work than one invocation of a Lambda has, and
+   * an import that could only stop between objects would start that object
+   * again every time and never finish it. So the clock is read between units as
+   * well, and this is what the next invocation carries on from.
+   *
+   * The three counts are how far each kind of unit got. The bytes are still
+   * **walked** from the start on every invocation, because what a byte unit
+   * produces is the version its copy landed as and that is read back from S3
+   * rather than remembered; the count says which of them this import has
+   * already confirmed, and so which of them may be passed without stopping
+   * again. Re-walking one costs a point read and a head, while the copy — the
+   * expensive half — is skipped because the checksum already matches.
+   */
+  within?: { objectId: string; bytes: number; artifacts: number; revisions: number }
+  /** The sort key of the last audit event written, for the same reason. */
+  audit?: string
   counts: ImportCounts
 }
 
@@ -890,19 +1001,47 @@ const objectExpectation = (
 /**
  * One object, and everything that belongs to it, into the deployment.
  *
- * Answers whether anything was written, so that an invocation that skipped
- * everything as already done can say so.
+ * **Stoppable in the middle of one object**, which is the point of the deadline
+ * being read between units rather than only between objects. A file whose
+ * history is thousands of revisions long is more work than one invocation of a
+ * Lambda has, and an import that could only save its place between objects
+ * would begin that file again on every invocation and never reach the end of
+ * it. Answers whether the object is finished, and whether anything was written.
+ *
+ * The bytes are walked from the start every time and the artifacts and
+ * revisions from where the place says. That difference is not an oversight: a
+ * byte unit's product is the version its copy landed as, which is read back from
+ * S3, so the ones already done have to be looked at again — at one point read
+ * and one head apiece, with the copy itself skipped because the checksum
+ * already matches. Skipping the other two is the same trust `progress.at`
+ * already asks for: the place was saved by this import, under its own lease,
+ * against the ETag of the file it saved.
  */
 const importObject = async (
   progress: Progress,
   object: ArchiveObject,
   owner: string,
-): Promise<boolean> => {
+  deadline: number,
+  save: () => Promise<void>,
+): Promise<{ done: boolean; wrote: boolean }> => {
   const where = { importId: progress.importId, objectId: object.objectId }
   const chain = chainOf(object)
   // Every actor the archive names, named as this deployment's owner — in the
   // tags as much as in the actor fields. See `actors.ts`.
   const tags = rewriteActorTags(object.tags, owner)
+
+  const within =
+    progress.within?.objectId === object.objectId
+      ? progress.within
+      : { objectId: object.objectId, bytes: 0, artifacts: 0, revisions: 0 }
+  progress.within = within
+
+  let wrote = false
+  /** Out of budget, with the place saved and the object unfinished. */
+  const suspend = async (): Promise<{ done: false; wrote: boolean }> => {
+    await save()
+    return { done: false, wrote }
+  }
 
   /*
    * Bytes first, keyed by where they land.
@@ -924,17 +1063,35 @@ const importObject = async (
       }
       wanted.set(bytes.s3Key, bytes)
     }
-    if (revision.bytes === 'expired') progress.counts.expiredBytes += 1
   }
 
+  const units = [...wanted.values()]
   const versions = new Map<string, string>()
-  for (const bytes of wanted.values()) {
+  for (let i = 0; i < units.length; i += 1) {
+    const bytes = units[i]!
+    // Every unit, every invocation: the version this one landed as is what the
+    // revisions below name, and it is read back from S3 rather than carried in
+    // the place. A unit an earlier invocation already confirmed costs a point
+    // read and a head; the copy is skipped because the checksum matches.
     versions.set(bytes.s3Key, await restoreBytes(progress, object.objectId, bytes, where))
+    // Only a unit this invocation is the first to confirm may stop the run.
+    // Stopping on one that was already confirmed would save the place it was
+    // already at, and the next invocation would stop in the same spot for ever.
+    if (i < within.bytes) continue
+    within.bytes = i + 1
+    // The last one falls through: stopping there would save a place identical
+    // to the one the next step reaches anyway.
+    if (i + 1 < units.length && Date.now() >= deadline) return suspend()
   }
 
   // The rows that say what those bytes are, beside them and before the
-  // revisions that name them, for the reason `restoreArtifacts` gives.
-  let wrote = await restoreArtifacts(progress, object, owner, chain, versions, where)
+  // revisions that name them, for the reason `artifactRows` gives.
+  const artifacts = artifactRows(object, owner, chain, versions)
+  for (let i = within.artifacts; i < artifacts.length; i += 1) {
+    if (await restoreArtifact(progress, artifacts[i]!, where)) wrote = true
+    within.artifacts = i + 1
+    if (Date.now() >= deadline) return suspend()
+  }
 
   // The body of the current revision, for the snippet the object row carries.
   let snippet: string | undefined
@@ -955,7 +1112,8 @@ const importObject = async (
     }
   }
 
-  for (const revision of chain) {
+  for (let i = within.revisions; i < chain.length; i += 1) {
+    const revision = chain[i]!
     const expected = revisionExpectation({
       object,
       revision,
@@ -971,24 +1129,27 @@ const importObject = async (
     )
     const step = rowStep(`revision ${revision.revisionId}`, expected, Item as Record<string, unknown> | undefined)
     if (step.do === 'conflict') throw conflict(step.reason, { ...where, revisionId: revision.revisionId })
-    if (step.do === 'done') continue
-    try {
-      await db.send(
-        new PutCommand({
-          TableName: table('REVISION_TABLE'),
-          Item: expected as Record<string, unknown>,
-          ConditionExpression: 'attribute_not_exists(revisionId)',
-        }),
-      )
-    } catch (error) {
-      if (!isConditionFailed(error)) throw error
-      throw conflict(
-        `revision ${revision.revisionId} of object ${object.objectId} appeared while this import was writing it`,
-        { ...where, revisionId: revision.revisionId },
-      )
+    if (step.do === 'write') {
+      try {
+        await db.send(
+          new PutCommand({
+            TableName: table('REVISION_TABLE'),
+            Item: expected as Record<string, unknown>,
+            ConditionExpression: 'attribute_not_exists(revisionId)',
+          }),
+        )
+      } catch (error) {
+        if (!isConditionFailed(error)) throw error
+        throw conflict(
+          `revision ${revision.revisionId} of object ${object.objectId} appeared while this import was writing it`,
+          { ...where, revisionId: revision.revisionId },
+        )
+      }
+      progress.counts.revisions += 1
+      wrote = true
     }
-    progress.counts.revisions += 1
-    wrote = true
+    within.revisions = i + 1
+    if (Date.now() >= deadline) return suspend()
   }
 
   const { Item: existing } = await db.send(
@@ -1003,7 +1164,10 @@ const importObject = async (
     existing as Record<string, unknown> | undefined,
   )
   if (commit.do === 'conflict') throw conflict(commit.reason, where)
-  if (commit.do === 'done') return wrote
+  if (commit.do === 'done') {
+    progress.within = undefined
+    return { done: true, wrote }
+  }
 
   const items = commitActions(object, owner, snippet, tags)
   if (items.length > MAX_TRANSACT_ACTIONS) {
@@ -1024,7 +1188,11 @@ const importObject = async (
     )
   }
   progress.counts.objects += 1
-  return true
+  // Counted at the commit, which happens once per object however many
+  // invocations the object took, so a resumed run does not count them twice.
+  progress.counts.expiredBytes += chain.filter((revision) => revision.bytes === 'expired').length
+  progress.within = undefined
+  return { done: true, wrote: true }
 }
 
 /**
@@ -1044,73 +1212,73 @@ const importObject = async (
  * took that row in the deployment the archive came from, which is the same
  * reason the archive has no bytes of it to carry.
  */
-const restoreArtifacts = async (
-  progress: Progress,
+const artifactRows = (
   object: ArchiveObject,
   owner: string,
   chain: readonly ArchiveRevision[],
   versions: ReadonlyMap<string, string>,
-  where: Record<string, unknown>,
-): Promise<boolean> => {
+): Expected[] => {
   const seen = new Set<string>()
-  let wrote = false
+  const rows: Expected[] = []
   for (const revision of chain) {
     const artifact = revision.artifact
     if (!artifact || revision.bytes === 'expired' || seen.has(artifact.artifactId)) continue
     seen.add(artifact.artifactId)
-
-    const expected = compact({
-      artifactId: artifact.artifactId,
-      workspaceId: WORKSPACE_ID,
-      objectId: object.objectId,
-      memberId: owner,
-      s3Key: artifact.s3Key,
-      versionId: versions.get(artifact.s3Key),
-      size: artifact.size,
-      checksumSha256: artifact.checksumSha256,
-      declaredMimeType: artifact.declaredMimeType,
-      state: 'committed',
-      retention: artifact.s3Key.startsWith('ephemeral/') ? 'ephemeral' : 'permanent',
-      expiresAt: artifact.expiresAt,
-      expiresAtEpoch: artifact.expiresAt ? epochSeconds(artifact.expiresAt) : undefined,
-      createdAt: revision.createdAt,
-      __typename: 'Artifact',
-    })
-
-    const { Item } = await db.send(
-      new GetCommand({
-        TableName: table('ARTIFACT_TABLE'),
-        Key: { artifactId: artifact.artifactId },
-        ConsistentRead: true,
+    rows.push(
+      compact({
+        artifactId: artifact.artifactId,
+        workspaceId: WORKSPACE_ID,
+        objectId: object.objectId,
+        memberId: owner,
+        s3Key: artifact.s3Key,
+        versionId: versions.get(artifact.s3Key),
+        size: artifact.size,
+        checksumSha256: artifact.checksumSha256,
+        declaredMimeType: artifact.declaredMimeType,
+        state: 'committed',
+        retention: artifact.s3Key.startsWith('ephemeral/') ? 'ephemeral' : 'permanent',
+        expiresAt: artifact.expiresAt,
+        expiresAtEpoch: artifact.expiresAt ? epochSeconds(artifact.expiresAt) : undefined,
+        createdAt: revision.createdAt,
+        __typename: 'Artifact',
       }),
     )
-    const step = rowStep(
-      `artifact ${artifact.artifactId}`,
-      expected,
-      Item as Record<string, unknown> | undefined,
-    )
-    const at = { ...where, artifactId: artifact.artifactId }
-    if (step.do === 'conflict') throw conflict(step.reason, at)
-    if (step.do === 'done') continue
-    try {
-      await db.send(
-        new PutCommand({
-          TableName: table('ARTIFACT_TABLE'),
-          Item: expected,
-          ConditionExpression: 'attribute_not_exists(artifactId)',
-        }),
-      )
-    } catch (error) {
-      if (!isConditionFailed(error)) throw error
-      throw conflict(
-        `artifact ${artifact.artifactId} appeared while this import was writing it`,
-        at,
-      )
-    }
-    progress.counts.artifacts += 1
-    wrote = true
   }
-  return wrote
+  return rows
+}
+
+/** One of those rows, written or recognised. Answers whether it was written. */
+const restoreArtifact = async (
+  progress: Progress,
+  expected: Expected,
+  where: Record<string, unknown>,
+): Promise<boolean> => {
+  const artifactId = String(expected.artifactId)
+  const at = { ...where, artifactId }
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: table('ARTIFACT_TABLE'),
+      Key: { artifactId },
+      ConsistentRead: true,
+    }),
+  )
+  const step = rowStep(`artifact ${artifactId}`, expected, Item as Record<string, unknown> | undefined)
+  if (step.do === 'conflict') throw conflict(step.reason, at)
+  if (step.do === 'done') return false
+  try {
+    await db.send(
+      new PutCommand({
+        TableName: table('ARTIFACT_TABLE'),
+        Item: expected as Record<string, unknown>,
+        ConditionExpression: 'attribute_not_exists(artifactId)',
+      }),
+    )
+  } catch (error) {
+    if (!isConditionFailed(error)) throw error
+    throw conflict(`artifact ${artifactId} appeared while this import was writing it`, at)
+  }
+  progress.counts.artifacts += 1
+  return true
 }
 
 /**
@@ -1289,7 +1457,11 @@ const freshProgress = (importId: string, manifest: Manifest): Progress => ({
  * but the root — because between the first asking and the hold somebody could
  * have signed up or written a note, and after the hold nobody can.
  */
-const beginImport = async (importId: string, deadline: number): Promise<ImportResult> => {
+const beginImport = async (
+  importId: string,
+  owner: string,
+  deadline: number,
+): Promise<ImportResult> => {
   const workspace = await readWorkspace()
   if (!workspace) throw refuse('this deployment has no Workspace row; bootstrap it before importing into it')
 
@@ -1360,6 +1532,7 @@ const beginImport = async (importId: string, deadline: number): Promise<ImportRe
           transferId: importId,
           since: startedAt,
           leaseUntil: transferLeaseUntil(new Date()),
+          leaseOwner: owner,
         }),
       ),
     )
@@ -1390,9 +1563,10 @@ const beginImport = async (importId: string, deadline: number): Promise<ImportRe
   }
 
   const progress = freshProgress(importId, manifest)
+  progress.invocation = owner
   const etag = await saveProgress(progress, undefined)
   console.log(JSON.stringify({ event: 'import.started', importId, objects: Object.keys(progress.parents).length }))
-  return proceed({ progress, etag }, deadline)
+  return proceed({ progress, etag }, owner, deadline)
 }
 
 /** Gives back a hold this invocation took a moment ago and may not use. */
@@ -1409,7 +1583,16 @@ const abandonFreshHold = async (importId: string): Promise<void> => {
   }
 }
 
-const continueImport = async (importId: string, deadline: number): Promise<ImportResult> => {
+const continueImport = async (
+  importId: string,
+  owner: string,
+  deadline: number,
+): Promise<ImportResult> => {
+  // Before anything is read that this invocation would go on to write against,
+  // and before the first write: an invocation that arrives while another is
+  // still inside its lease stops here, having done nothing.
+  await takeLease(importId, owner, 'importing')
+
   /*
    * The archive has to be there, and its absence is a conflict rather than a
    * finish.
@@ -1437,14 +1620,16 @@ const continueImport = async (importId: string, deadline: number): Promise<Impor
 
   const saved = await readProgress(importId)
   if (saved) {
-    saved.progress.invocation = newId()
-    return proceed(saved, deadline)
+    saved.progress.invocation = owner
+    return proceed(saved, owner, deadline)
   }
   // The place is a convenience, not the truth: every step is judged against the
   // deployment itself, so a lost `progress.json` costs a walk from the start
   // rather than the import.
   console.log(JSON.stringify({ event: 'import.progress_rebuilt', importId }))
-  return proceed({ progress: freshProgress(importId, manifest), etag: undefined }, deadline)
+  const fresh = freshProgress(importId, manifest)
+  fresh.invocation = owner
+  return proceed({ progress: fresh, etag: undefined }, owner, deadline)
 }
 
 const suspended = (progress: Progress, written: number): ImportResult => {
@@ -1459,13 +1644,13 @@ const suspended = (progress: Progress, written: number): ImportResult => {
   }
 }
 
-const proceed = async (saved: Saved, deadline: number): Promise<ImportResult> => {
+const proceed = async (saved: Saved, owner: string, deadline: number): Promise<ImportResult> => {
   const { progress } = saved
   let etag = saved.etag
   let written = 0
 
   const save = async () => {
-    await assertStillImporting(progress.importId)
+    await assertStillImporting(progress.importId, owner)
     etag = await saveProgress(progress, etag)
   }
 
@@ -1497,7 +1682,7 @@ const proceed = async (saved: Saved, deadline: number): Promise<ImportResult> =>
   }
 
   if (progress.step === 'objects') {
-    const owner = await soleOwner()
+    const ownerId = await soleOwner()
     const order = orderObjects(progress.parents)
     while (progress.at < order.length) {
       const objectId = order[progress.at]!
@@ -1509,8 +1694,13 @@ const proceed = async (saved: Saved, deadline: number): Promise<ImportResult> =>
           { importId: progress.importId, objectId },
         )
       }
-      if (await importObject(progress, object, owner)) written += 1
+      const done = await importObject(progress, object, ownerId, deadline, save)
+      if (done.wrote) written += 1
+      // Not finished, and its place inside the object is saved: the next
+      // invocation carries that object on rather than beginning it again.
+      if (!done.done) return suspended(progress, written)
       progress.at += 1
+      progress.within = undefined
       await save()
       if (Date.now() >= deadline) return suspended(progress, written)
     }
@@ -1519,9 +1709,12 @@ const proceed = async (saved: Saved, deadline: number): Promise<ImportResult> =>
     if (Date.now() >= deadline) return suspended(progress, written)
   }
 
-  const owner = await soleOwner()
-  await restoreAudit(progress, owner)
-  await restoreWorkspace(progress, owner)
+  const ownerId = await soleOwner()
+  if (!(await restoreAudit(progress, ownerId, deadline, save))) return suspended(progress, written)
+  await restoreWorkspace(progress, ownerId)
+  // The last question, and the one that does not depend on having fenced every
+  // writer: is this deployment the archive and nothing else?
+  await assertNothingOutsideArchive(progress)
   await save()
 
   try {
@@ -1533,14 +1726,37 @@ const proceed = async (saved: Saved, deadline: number): Promise<ImportResult> =>
     })
   }
   console.log(JSON.stringify({ event: 'import.restored', importId: progress.importId, counts: progress.counts }))
-  const cleaned = await runCleanup(progress.importId, deadline)
+  // Straight on into the cleanup, still under this invocation's lease: the
+  // phase moved but the claim did not, so there is nothing to take again.
+  const cleaned = await runCleanup(progress.importId, owner, deadline)
   return { ...cleaned, objectsWritten: written, counts: progress.counts }
 }
 
-/** The record of what was purged, which is the one thing a purge cannot take away. */
-const restoreAudit = async (progress: Progress, owner: string): Promise<void> => {
+/**
+ * The record of what was purged, which is the one thing a purge cannot take
+ * away.
+ *
+ * Walked in sort-key order and resumed from the last one written, for the same
+ * reason an object is: a workspace with tens of thousands of purges behind it
+ * is more of this than one invocation has, and starting from the top every time
+ * would mean never reaching the bottom. Answers whether it got to the end.
+ */
+const restoreAudit = async (
+  progress: Progress,
+  owner: string,
+  deadline: number,
+  save: () => Promise<void>,
+): Promise<boolean> => {
   const events = (await readArchiveJson<ArchiveAuditEvent[]>(progress.importId, AUDIT_PATH)) ?? []
-  for (const event of events) {
+  const ordered = [...events].sort((a, b) => {
+    const left = `${a.occurredAt}#${a.eventId}`
+    const right = `${b.occurredAt}#${b.eventId}`
+    return left < right ? -1 : left > right ? 1 : 0
+  })
+  for (const event of ordered) {
+    if (progress.audit !== undefined && `${event.occurredAt}#${event.eventId}` <= progress.audit) {
+      continue
+    }
     const expected = compact({
       workspaceId: WORKSPACE_ID,
       eventSk: `${event.occurredAt}#${event.eventId}`,
@@ -1562,16 +1778,67 @@ const restoreAudit = async (progress: Progress, owner: string): Promise<void> =>
     )
     const step = rowStep(`audit event ${event.eventId}`, expected, Item as Record<string, unknown> | undefined)
     if (step.do === 'conflict') throw conflict(step.reason, { importId: progress.importId, eventId: event.eventId })
-    if (step.do === 'done') continue
-    await db.send(
-      new PutCommand({
-        TableName: table('AUDIT_EVENT_TABLE'),
-        Item: expected,
-        ConditionExpression: 'attribute_not_exists(eventSk)',
+    if (step.do === 'write') {
+      await db.send(
+        new PutCommand({
+          TableName: table('AUDIT_EVENT_TABLE'),
+          Item: expected,
+          ConditionExpression: 'attribute_not_exists(eventSk)',
+        }),
+      )
+      progress.counts.auditEvents += 1
+    }
+    progress.audit = String(expected.eventSk)
+    if (Date.now() >= deadline) {
+      await save()
+      return false
+    }
+  }
+  return true
+}
+
+/**
+ * That nothing has appeared in the deployment that the archive does not carry.
+ *
+ * The last thing asked before the archive is taken out of the bucket, and the
+ * one check that does not depend on having guessed every way in. Ordinary
+ * writes are fenced on this import's own hold, so a note written while it ran
+ * is refused — but the fence was added to the writers this code knows about,
+ * and "the deployment holds only what was restored" is the completion condition
+ * itself. So it is asked of the deployment rather than inferred from the
+ * writers, and the import stops short of `cleanup` if the answer is no: the
+ * hold stays, the archive stays, and what is extra is named.
+ */
+const assertNothingOutsideArchive = async (progress: Progress): Promise<void> => {
+  const carried = new Set(Object.keys(progress.parents))
+  const extra: string[] = []
+  let startKey: Record<string, unknown> | undefined
+  do {
+    const page = await db.send(
+      new ScanCommand({
+        TableName: table('OBJECT_TABLE'),
+        ProjectionExpression: 'workspaceId, objectId',
+        ExclusiveStartKey: startKey,
+        Limit: 100,
       }),
     )
-    progress.counts.auditEvents += 1
-  }
+    for (const item of page.Items ?? []) {
+      if (String(item.workspaceId) !== WORKSPACE_ID) continue
+      const objectId = String(item.objectId)
+      if (objectId === ROOT_OBJECT_ID || carried.has(objectId)) continue
+      if (extra.length < 20) extra.push(objectId)
+    }
+    startKey = page.LastEvaluatedKey as Record<string, unknown> | undefined
+  } while (startKey)
+
+  if (extra.length === 0) return
+  throw conflict(
+    `this deployment holds ${extra.length === 20 ? 'at least 20' : String(extra.length)} object(s) the` +
+      ` archive does not carry (${extra.slice(0, 5).join(', ')}${extra.length > 5 ? ', …' : ''}), so it is` +
+      ' not the workspace the archive describes. The hold and the archive both stay. Remove what does not' +
+      ' belong and invoke again, or start again from an empty deployment',
+    { reason: 'not-only-the-archive', importId: progress.importId, extra: extra.slice(0, 5) },
+  )
 }
 
 /**
@@ -1634,8 +1901,19 @@ const restoreWorkspace = async (progress: Progress, owner: string): Promise<void
  * carries on even with nothing left to delete, and releases once a listing has
  * come back empty.
  */
-const runCleanup = async (importId: string, deadline: number): Promise<ImportResult> => {
+const runCleanup = async (
+  importId: string,
+  owner: string,
+  deadline: number,
+): Promise<ImportResult> => {
   const hold = holdOf(await readWorkspace())
+  if (hold?.transferLeaseOwner !== undefined && hold.transferLeaseOwner !== owner) {
+    throw conflict(
+      `another invocation of import ${importId} is emptying its archive; this one stops before deleting` +
+        ' anything',
+      { importId, hold },
+    )
+  }
   if (hold && (hold.transferId !== importId || hold.transferKind !== 'import')) {
     throw refuse(
       `the workspace is held by ${hold.transferKind} ${hold.transferId}, not import ${importId}; nothing was deleted`,
@@ -1711,8 +1989,11 @@ export const runImport = async (event: ImportEvent, deadline: number): Promise<I
   if (mode !== 'import') throw refuse(`mode must be import, not ${JSON.stringify(mode)}`)
   const importId = requireImportId(event.importId)
 
+  // This invocation's own name, minted before anything is read, and given back
+  // on every way out. See `takeLease`.
+  const owner = newId()
   const hold = holdOf(await readWorkspace())
-  if (!hold) return beginImport(importId, deadline)
+  if (!hold) return withLease(importId, owner, () => beginImport(importId, owner, deadline))
   if (hold.transferKind !== 'import' || hold.transferId !== importId) {
     throw refuse(
       `the workspace is held by ${hold.transferKind} ${hold.transferId} (phase ${hold.transferPhase}), not by` +
@@ -1720,11 +2001,18 @@ export const runImport = async (event: ImportEvent, deadline: number): Promise<I
       { reason: 'held-by-other', importId, hold },
     )
   }
-  if (hold.transferPhase === 'cleanup') return runCleanup(importId, deadline)
+  if (hold.transferPhase === 'cleanup') {
+    return withLease(importId, owner, async () => {
+      // Leased in `cleanup` as well as in `importing`: emptying the prefix is a
+      // write, and two invocations doing it at once is the race the lease is for.
+      await takeLease(importId, owner, 'cleanup')
+      return runCleanup(importId, owner, deadline)
+    })
+  }
   if (hold.transferPhase !== 'importing') {
     throw conflict(`import ${importId} is in an unknown phase ${hold.transferPhase}`, { importId, hold })
   }
-  return continueImport(importId, deadline)
+  return withLease(importId, owner, () => continueImport(importId, owner, deadline))
 }
 
 /**

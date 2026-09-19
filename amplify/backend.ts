@@ -416,6 +416,26 @@ for (const [variable, model] of Object.entries(artifactTables)) {
   table.grantReadWriteData(backend.artifacts.resources.lambda)
 }
 
+/**
+ * The `Workspace` row, to condition on and never to write.
+ *
+ * An upload is an ordinary write, and every ordinary write is refused while an
+ * import is restoring this deployment — `fenceForImport` in
+ * `functions/shared/transfer.ts` says why. The fence is a `ConditionCheck`
+ * inside the upload's own transaction, which IAM authorises as
+ * `ConditionCheckItem` and as nothing else: this function has no business
+ * changing a single attribute of that row, and `grantReadWriteData` would say
+ * otherwise. The name has to be handed over separately, because a permission is
+ * not an address.
+ */
+backend.artifacts.addEnvironment('WORKSPACE_TABLE', tables['Workspace']!.tableName)
+backend.artifacts.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:ConditionCheckItem'],
+    resources: [tables['Workspace']!.tableArn],
+  }),
+)
+
 backend.artifacts.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
 
 // Bodies past the inline limit live in the same bucket, under `content/`.

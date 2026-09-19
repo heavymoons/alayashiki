@@ -13,6 +13,7 @@ import {
   describeWorkspaceRow,
   directory,
   dropFile,
+  expireLease,
   exportToCompletion,
   failureOf,
   fileNode,
@@ -268,6 +269,15 @@ describe.skipIf(!available)('an import interrupted part-way through an object', 
     d.proxy.onRequest = undefined
     d.fake.onRequest = undefined
     expect(await scanAll(d, 'Object')).toHaveLength(2)
+
+    // This one's fault catches every request after the place was saved — the
+    // hand-back of the lease included — so it stands for an invocation that was
+    // killed, and the next one waits the window out rather than being let
+    // straight in.
+    expect(await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))).toMatch(
+      /^import refused: another invocation of import .* may still be writing/,
+    )
+    await expireLease(d)
 
     await finishes(d)
   })
@@ -536,13 +546,21 @@ describe.skipIf(!available)('the phases an import passes through', () => {
     expect(await workspaceRow(d)).toMatchObject({ transferPhase: 'cleanup' })
 
     // 3. Interrupted once the prefix was empty and before the hold was let go.
+    // The first update to the `Workspace` row is this invocation taking the
+    // lease; everything after it is the release.
+    let workspaceUpdates = 0
     d.proxy.onRequest = (event: DdbEvent) => {
-      if (event.operation === 'UpdateItem' && event.table === d.table('Workspace')) died()
+      if (event.operation !== 'UpdateItem' || event.table !== d.table('Workspace')) return
+      workspaceUpdates += 1
+      if (workspaceUpdates > 1) died()
     }
     expect(await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))).not.toBe('it succeeded')
     d.proxy.onRequest = undefined
     expect(versionsUnder(d, `imports/${ID}/`)).toBe(0)
     expect(await workspaceRow(d)).toMatchObject({ transferId: ID, transferPhase: 'cleanup' })
+    // The hand-back was one of the updates that died, so this one stands for a
+    // killed invocation too.
+    await expireLease(d)
 
     const done = await importToCompletion(d, ID)
     expect(done.last).toMatchObject({ complete: true, released: true, versionsDeleted: 0 })

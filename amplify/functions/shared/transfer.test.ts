@@ -193,7 +193,8 @@ describe('letting a hold go', () => {
     // stale claim on a workspace nobody holds, and the next transfer's move
     // into `deleting` would wait out somebody else's twenty minutes.
     expect(command.UpdateExpression).toBe(
-      'REMOVE transferKind, transferId, transferSince, transferPhase, transferLeaseUntil',
+      'REMOVE transferKind, transferId, transferSince, transferPhase, transferLeaseUntil,' +
+        ' transferLeaseOwner',
     )
     expect(command.UpdateExpression).toBe(
       releaseTransferHold({ kind: 'import', transferId: 'i1' }).UpdateExpression,
