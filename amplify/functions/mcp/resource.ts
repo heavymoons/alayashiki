@@ -1,5 +1,7 @@
 import { defineFunction } from '@aws-amplify/backend'
 
+import { WRITE_REQUEST_TIMEOUT_SECONDS } from '../../shared/constants'
+
 /**
  * The MCP endpoint an agent connects to.
  *
@@ -13,6 +15,8 @@ export const mcp = defineFunction({
   entry: './handler.ts',
   runtime: 22,
   memoryMB: 512,
-  timeoutSeconds: 30,
+  // Named rather than written out, for the reason `objects` names it: an
+  // import's settling window is a multiple of it. See `IMPORT_SETTLE_MS`.
+  timeoutSeconds: WRITE_REQUEST_TIMEOUT_SECONDS,
   resourceGroupName: 'data',
 })

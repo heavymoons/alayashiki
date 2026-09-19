@@ -21,6 +21,7 @@ import type { TransactWriteCommandInput } from '@aws-sdk/lib-dynamodb'
 import { createHash } from 'node:crypto'
 
 import {
+  IMPORT_SETTLE_MS,
   MAX_TRANSACT_ACTIONS,
   RESERVATION_MS,
   ROOT_OBJECT_ID,
@@ -161,8 +162,14 @@ export type ImportResult = {
   complete: boolean
   importId: string
   phase: string
-  /** Where an unfinished import stopped: `order`, `objects`, `finish` or `cleanup`. */
+  /** Where an unfinished import stopped: `settling`, `order`, `objects`, `finish` or `cleanup`. */
   step?: string
+  /**
+   * When the settling window closes, on a reply that stopped inside it. Nothing
+   * has been read or written, the hold is kept, and invoking again after this
+   * moment carries on.
+   */
+  settlingUntil?: string
   objectsWritten?: number
   counts?: ImportCounts
   versionsDeleted?: number
@@ -362,6 +369,70 @@ const assertStillImporting = async (importId: string, owner: string): Promise<vo
   }
 }
 
+/**
+ * How long this deployment waits for writers already running to stop.
+ *
+ * `IMPORT_SETTLE_MS` in real life, and the reasoning for that number is there.
+ * The environment may shorten it, and only a test ever does: every integration
+ * test of an import would otherwise sit out a minute of wall clock proving
+ * something it is not about, and the one suite that *is* about the settling
+ * window leaves the variable alone.
+ */
+const settleMs = (): number => {
+  const override = process.env.IMPORT_SETTLE_MS_OVERRIDE
+  if (override === undefined) return IMPORT_SETTLE_MS
+  const ms = Number(override)
+  if (!Number.isFinite(ms) || ms < 0) throw refuse(`IMPORT_SETTLE_MS_OVERRIDE is not a number of milliseconds: ${override}`)
+  return ms
+}
+
+/** How long one wait sleeps before looking at the clock again. */
+const SETTLE_TICK_MS = 500
+
+type Settled = { ok: true } | { ok: false; result: ImportResult }
+
+/**
+ * Waits out the writers that were already running when the hold went up.
+ *
+ * Measured from `transferSince` — the moment the hold was taken — rather than
+ * from now, so a second invocation of an import that was refused for time does
+ * not start the wait again, and an import that sat overnight waits not at all.
+ *
+ * If the budget will not cover the rest of the wait, this answers rather than
+ * blocks: the hold stays, nothing has been read or written, and the reply says
+ * the minute to come back at. Sleeping past a Lambda's own timeout would be the
+ * one way to make the wait worthless — an invocation killed mid-wait proves
+ * nothing, and the next one would begin it again from the same `transferSince`
+ * and be killed in the same place.
+ */
+const settle = async (importId: string, since: string, deadline: number): Promise<Settled> => {
+  const until = Date.parse(since) + settleMs()
+  if (!Number.isFinite(until)) {
+    throw conflict(`import ${importId} has an unreadable transferSince (${since})`, { importId })
+  }
+  if (Date.now() >= until) return { ok: true }
+
+  const readyAt = new Date(until).toISOString()
+  console.log(JSON.stringify({ event: 'import.settling', importId, until: readyAt }))
+  while (Date.now() < until) {
+    if (Date.now() + SETTLE_TICK_MS >= deadline) {
+      console.log(JSON.stringify({ event: 'import.settle_suspended', importId, until: readyAt }))
+      return {
+        ok: false,
+        result: {
+          complete: false,
+          importId,
+          phase: 'importing',
+          step: 'settling',
+          settlingUntil: readyAt,
+        },
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, SETTLE_TICK_MS))
+  }
+  return { ok: true }
+}
+
 /** The one active member this import writes everything as, or a reason there is not one. */
 const soleOwner = async (): Promise<string> => {
   const active: Record<string, unknown>[] = []
@@ -399,6 +470,10 @@ const assertEmpty = async (): Promise<void> => {
       new ScanCommand({
         TableName: table('OBJECT_TABLE'),
         ProjectionExpression: 'workspaceId, objectId',
+        // Strongly, because the question is about **absence** and an index or a
+        // stale replica says nothing about that: a note written a moment ago is
+        // exactly the row an eventually consistent scan is entitled to miss.
+        ConsistentRead: true,
         ExclusiveStartKey: startKey,
         Limit: 50,
       }),
@@ -1065,30 +1140,57 @@ const importObject = async (
     }
   }
 
+  /*
+   * The units this invocation still has to do, and **only** those.
+   *
+   * Nothing is read or written for a unit an earlier invocation confirmed. That
+   * is not an optimisation: re-walking them cost a point read and a head
+   * apiece, and an object with enough of them spends a whole invocation on work
+   * that is already done and reaches the first undone unit never — the same
+   * shape of failure as stopping between objects, one level down.
+   *
+   * What re-walking bought was the version each copy landed as, which the rows
+   * below name. That is fetched one key at a time instead, at the moment a row
+   * needs it, by `versionOf`: a resumed invocation pays for the versions its
+   * own rows want and for no others. The place still records only a position —
+   * the version is never carried in it, and is always read back from S3.
+   */
   const units = [...wanted.values()]
-  const versions = new Map<string, string>()
-  for (let i = 0; i < units.length; i += 1) {
+  const heads = new Map<string, string>()
+  for (let i = within.bytes; i < units.length; i += 1) {
     const bytes = units[i]!
-    // Every unit, every invocation: the version this one landed as is what the
-    // revisions below name, and it is read back from S3 rather than carried in
-    // the place. A unit an earlier invocation already confirmed costs a point
-    // read and a head; the copy is skipped because the checksum matches.
-    versions.set(bytes.s3Key, await restoreBytes(progress, object.objectId, bytes, where))
-    // Only a unit this invocation is the first to confirm may stop the run.
-    // Stopping on one that was already confirmed would save the place it was
-    // already at, and the next invocation would stop in the same spot for ever.
-    if (i < within.bytes) continue
+    heads.set(bytes.s3Key, await restoreBytes(progress, object.objectId, bytes, where))
     within.bytes = i + 1
     // The last one falls through: stopping there would save a place identical
     // to the one the next step reaches anyway.
     if (i + 1 < units.length && Date.now() >= deadline) return suspend()
   }
 
+  const byKey = new Map(units.map((bytes) => [bytes.s3Key, bytes]))
+  /** The destination version of one key, read from S3 once and remembered for this run. */
+  const versionOf = async (s3Key: string): Promise<string> => {
+    const known = heads.get(s3Key)
+    if (known !== undefined) return known
+    const bytes = byKey.get(s3Key)
+    if (!bytes) throw failure(`nothing in this object names ${s3Key}`, { ...where, s3Key })
+    const put = await putBytes({
+      importId: progress.importId,
+      s3Key,
+      checksumSha256: bytes.checksumSha256,
+      sourcePath: bytes.sourcePath,
+      where: { ...where, s3Key },
+    })
+    if (put.copied) progress.counts.bytes += 1
+    heads.set(s3Key, put.versionId)
+    return put.versionId
+  }
+
   // The rows that say what those bytes are, beside them and before the
   // revisions that name them, for the reason `artifactRows` gives.
-  const artifacts = artifactRows(object, owner, chain, versions)
+  const artifacts = artifactRows(object, chain)
   for (let i = within.artifacts; i < artifacts.length; i += 1) {
-    if (await restoreArtifact(progress, artifacts[i]!, where)) wrote = true
+    const row = await artifacts[i]!(owner, versionOf)
+    if (await restoreArtifact(progress, row, where)) wrote = true
     within.artifacts = i + 1
     if (Date.now() >= deadline) return suspend()
   }
@@ -1118,7 +1220,14 @@ const importObject = async (
       object,
       revision,
       owner,
-      artifactVersionId: revision.artifact ? versions.get(revision.artifact.s3Key) : undefined,
+      // Asked of S3 only for a revision this invocation is about to look at,
+      // and only once per key however many revisions name it. A revision whose
+      // bytes the archive records as expired names no key here, and gets no
+      // version — which is what it had before any of this was lazy.
+      artifactVersionId:
+        revision.artifact && byKey.has(revision.artifact.s3Key)
+          ? await versionOf(revision.artifact.s3Key)
+          : undefined,
     })
     const { Item } = await db.send(
       new GetCommand({
@@ -1212,26 +1321,29 @@ const importObject = async (
  * took that row in the deployment the archive came from, which is the same
  * reason the archive has no bytes of it to carry.
  */
+type VersionOf = (s3Key: string) => Promise<string>
+
 const artifactRows = (
   object: ArchiveObject,
-  owner: string,
   chain: readonly ArchiveRevision[],
-  versions: ReadonlyMap<string, string>,
-): Expected[] => {
+): ((owner: string, versionOf: VersionOf) => Promise<Expected>)[] => {
   const seen = new Set<string>()
-  const rows: Expected[] = []
+  const rows: ((owner: string, versionOf: VersionOf) => Promise<Expected>)[] = []
   for (const revision of chain) {
     const artifact = revision.artifact
     if (!artifact || revision.bytes === 'expired' || seen.has(artifact.artifactId)) continue
     seen.add(artifact.artifactId)
-    rows.push(
+    // Built when it is wanted rather than up front, because the version is the
+    // one field that has to be asked of S3 and only a row about to be written
+    // should pay for it.
+    rows.push(async (owner, versionOf) =>
       compact({
         artifactId: artifact.artifactId,
         workspaceId: WORKSPACE_ID,
         objectId: object.objectId,
         memberId: owner,
         s3Key: artifact.s3Key,
-        versionId: versions.get(artifact.s3Key),
+        versionId: await versionOf(artifact.s3Key),
         size: artifact.size,
         checksumSha256: artifact.checksumSha256,
         declaredMimeType: artifact.declaredMimeType,
@@ -1547,15 +1659,34 @@ const beginImport = async (
   }
 
   /*
-   * Asked again, now that nobody else can write.
+   * The hold is up; now wait for everything that was already writing to stop.
    *
-   * A refusal here has a hold to give back and an archive it must not touch —
-   * the owner's copy of their workspace is not this function's to delete — so it
-   * goes through the one release that leaves `imports/` alone, and only while
-   * there is no `progress.json`, which is what says no step has begun.
+   * The fence a write carries is a condition inside its own transaction, so a
+   * write that reaches its transaction from here on is refused. What that
+   * cannot reach is a request that passed the door check a moment *before* the
+   * hold existed and has not sent its transaction yet — nothing in that
+   * transaction mentions the hold, and no check made afterwards can see a write
+   * that has not landed.
+   *
+   * What bounds it is the writer's own life: `IMPORT_SETTLE_MS`. After that
+   * long, every request that was in flight when the hold went up has committed
+   * or been killed, and only then is "the deployment is empty" a fact rather
+   * than a reading taken too early. So the wait comes first and the question
+   * comes after it, in that order, and never the other way round.
    */
+  const settled = await settle(importId, startedAt, deadline)
+  if (!settled.ok) return settled.result
+
   try {
     await soleOwner()
+    /*
+     * Asked again, now that nobody else can write and nobody else still is.
+     *
+     * A refusal here has a hold to give back and an archive it must not touch —
+     * the owner's copy of their workspace is not this function's to delete — so
+     * it goes through the one release that leaves `imports/` alone, and only
+     * while there is no place saved, which is what says no step has begun.
+     */
     await assertEmpty()
   } catch (error) {
     await abandonFreshHold(importId)
@@ -1586,12 +1717,20 @@ const abandonFreshHold = async (importId: string): Promise<void> => {
 const continueImport = async (
   importId: string,
   owner: string,
+  since: string,
   deadline: number,
 ): Promise<ImportResult> => {
   // Before anything is read that this invocation would go on to write against,
   // and before the first write: an invocation that arrives while another is
   // still inside its lease stops here, having done nothing.
   await takeLease(importId, owner, 'importing')
+
+  // And the settling window, measured from when the hold was taken. An import
+  // whose first invocation ran out of budget inside it has written nothing and
+  // saved no place, so this is where it is waited out — and an import that has
+  // been running for minutes is past it and waits not at all.
+  const settled = await settle(importId, since, deadline)
+  if (!settled.ok) return settled.result
 
   /*
    * The archive has to be there, and its absence is a conflict rather than a
@@ -1818,6 +1957,9 @@ const assertNothingOutsideArchive = async (progress: Progress): Promise<void> =>
       new ScanCommand({
         TableName: table('OBJECT_TABLE'),
         ProjectionExpression: 'workspaceId, objectId',
+        // Strongly, for the reason `assertEmpty` is: this is a question about
+        // absence, asked at the last moment it can still be acted on.
+        ConsistentRead: true,
         ExclusiveStartKey: startKey,
         Limit: 100,
       }),
@@ -2012,7 +2154,7 @@ export const runImport = async (event: ImportEvent, deadline: number): Promise<I
   if (hold.transferPhase !== 'importing') {
     throw conflict(`import ${importId} is in an unknown phase ${hold.transferPhase}`, { importId, hold })
   }
-  return withLease(importId, owner, () => continueImport(importId, owner, deadline))
+  return withLease(importId, owner, () => continueImport(importId, owner, hold.transferSince, deadline))
 }
 
 /**

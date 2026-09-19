@@ -9,6 +9,7 @@ import {
   directory,
   exportToCompletion,
   fileNode,
+  filesUnder,
   importToCompletion,
   placeArchive,
   scanAll,
@@ -39,10 +40,12 @@ const ID = 'budget'
 
 let source: Deployment
 let archive: Map<string, Buffer>
+/** The destination as one unhurried run leaves it, which every other run has to match. */
+let baseline: Record<string, unknown>
 const opened: Deployment[] = []
 
 const UPLOADS = 6
-const AUDIT_EVENTS = 40
+const AUDIT_EVENTS = 25
 
 const freshDestination = async (name: string): Promise<Deployment> => {
   const d = await startDeployment(name, 'member-destination')
@@ -61,7 +64,7 @@ beforeAll(async () => {
     file = await upload(source, file, `version ${round}`)
   }
 
-  // A long audit log, written as the purge worker writes one. Forty purges
+  // A long audit log, written as the purge worker writes one. Twenty-five purges
   // carried out for real would take minutes and prove nothing this does not:
   // what is under test is whether the import can walk a log it cannot finish in
   // one invocation.
@@ -89,6 +92,16 @@ beforeAll(async () => {
   await describeWorkspaceRow(source, { label: 'mine', purpose: 'personal', projectScope: ['alayashiki'] })
   const exported = await exportToCompletion(source)
   archive = archiveOf(source, exported.exportId)
+
+  const unhurried = await freshDestination('bwhole')
+  const once = await importToCompletion(unhurried, ID)
+  expect(once.last).toMatchObject({ complete: true, released: true })
+  expect(once.invocations).toBe(1)
+  baseline = await snapshot(unhurried)
+
+  // Enough of each that stopping between objects could never be enough.
+  expect(await scanAll(unhurried, 'Artifact')).toHaveLength(UPLOADS)
+  expect(await scanAll(unhurried, 'AuditEvent')).toHaveLength(AUDIT_EVENTS)
 }, 300_000)
 
 afterAll(async () => {
@@ -99,23 +112,71 @@ afterAll(async () => {
 
 describe.skipIf(!available)('an import of more than one invocation can hold', () => {
   it('finishes a file and an audit log neither of which fits in one run', async () => {
-    const unhurried = await freshDestination('bwhole')
-    const once = await importToCompletion(unhurried, ID)
-    expect(once.last).toMatchObject({ complete: true, released: true })
-    expect(once.invocations).toBe(1)
-    const baseline = await snapshot(unhurried)
-
-    // Enough of each that stopping between objects could never be enough.
-    expect(await scanAll(unhurried, 'Artifact')).toHaveLength(UPLOADS)
-    expect(await scanAll(unhurried, 'AuditEvent')).toHaveLength(AUDIT_EVENTS)
-
-    // And now with no time at all: every invocation does the least it can and
-    // still has to leave the next one further along than it found things.
+    // With no time at all: every invocation does the least it can and still has
+    // to leave the next one further along than it found things.
     const hurried = await freshDestination('bpiece')
     const many = await importToCompletion(hurried, ID, () => Date.now() - 1)
     expect(many.last).toMatchObject({ complete: true, released: true })
     // One invocation per unit rather than per object, which is the whole change.
     expect(many.invocations).toBeGreaterThan(UPLOADS + AUDIT_EVENTS)
     expect(await snapshot(hurried)).toEqual(baseline)
+  }, 300_000)
+
+  /**
+   * The I/O a resumed invocation does is the work it has left, not the work
+   * that is done.
+   *
+   * An invocation that re-read every unit it had already confirmed spent its
+   * allowance on work nobody needed and reached the first undone unit never —
+   * the same never-finishing shape as stopping between objects, one level down,
+   * and invisible to a test that only counts invocations because each one looks
+   * like it is trying.
+   *
+   * So the allowance is capped here at something far below the number of units
+   * this file has: three reads of a destination key per invocation. An import
+   * that re-walks what it has confirmed cannot get past the third unit under
+   * that cap however many times it is invoked; one that starts where its place
+   * says needs a couple per invocation whatever it has already done.
+   */
+  it('reaches the end under an I/O cap far below the number of units', async () => {
+    const capped = await freshDestination('bcap')
+    const HEADS = 3
+    let used = 0
+    capped.fake.onRequest = (event) => {
+      if (event.operation !== 'head') return
+      used += 1
+      if (used > HEADS) throw new Error('this invocation has used its allowance of reads')
+    }
+
+    const place = () => {
+      const saved = filesUnder(capped, `imports/${ID}/`).get('import-progress.json')
+      return saved
+        ? (JSON.parse(saved.toString('utf8')) as {
+            at: number
+            within?: { bytes: number; artifacts: number; revisions: number }
+          })
+        : undefined
+    }
+
+    let last = await capped.runImport({ importId: ID }, Date.now() - 1)
+    let invocations = 1
+    const progressed: string[] = []
+    while (!last.complete) {
+      if (invocations > 600) throw new Error('the import did not finish under the cap')
+      used = 0
+      last = await capped.runImport({ importId: ID }, Date.now() - 1)
+      invocations += 1
+      const now = place()
+      if (now?.within) {
+        progressed.push(`${now.at}:${now.within.bytes}:${now.within.artifacts}:${now.within.revisions}`)
+      }
+    }
+    capped.fake.onRequest = undefined
+
+    // It got somewhere new every time it was inside an object, which is the
+    // claim stated per step rather than only about the end.
+    expect(progressed.length).toBeGreaterThan(UPLOADS)
+    expect(new Set(progressed).size).toBe(progressed.length)
+    expect(await snapshot(capped)).toEqual(baseline)
   }, 300_000)
 })

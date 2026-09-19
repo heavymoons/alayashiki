@@ -38,6 +38,7 @@ import {
   MAX_DRIVE_PAGES,
   MAX_FINDING_INDEX_ROWS,
   MAX_INLINE_FILE_BYTES,
+  MAX_TRANSACT_ACTIONS,
   OPEN_TASKS_SHOWN,
   PURGED_TITLE,
   PURGE_ENABLED,
@@ -550,10 +551,28 @@ const sendFenced = async (
   items: NonNullable<TransactWriteCommandInput['TransactItems']>,
 ): Promise<void> => {
   const fenced = fenceForImport(items)
+  /*
+   * And the one case where the fence has to be left out.
+   *
+   * Four of these transactions are sized to fill `MAX_TRANSACT_ACTIONS`
+   * exactly — `findingIndexFits` allows a note whose delete is a hundred
+   * actions, `captureMaxItems` allows the lines that fill it — so at the
+   * ceiling there is no hundred-and-first action to spend. Every object under
+   * it, which is all but the largest the rules allow, is fenced atomically; the
+   * ceiling relies on `assertNotImporting` at the door and on the settling
+   * window that makes the door check sound. Dropping the fence is therefore
+   * narrowing the guarantee rather than losing it, and it happens where the
+   * alternative would be refusing to write an object the rules allow — or,
+   * worse, refusing to delete one.
+   */
+  const room = fenced.items.length <= MAX_TRANSACT_ACTIONS
+  if (!room) {
+    console.log(JSON.stringify({ event: 'write.fence_skipped', actions: items.length }))
+  }
   try {
-    await client.send(new TransactWriteCommand({ TransactItems: fenced.items }))
+    await client.send(new TransactWriteCommand({ TransactItems: room ? fenced.items : items }))
   } catch (error) {
-    const held = refusedByImport(error, fenced.at)
+    const held = room ? refusedByImport(error, fenced.at) : undefined
     if (held) {
       console.log(JSON.stringify({ event: 'write.import_held', importId: held.transferId }))
       throw new Error(importInProgressMessage(held))
@@ -955,14 +974,12 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
     ...findingIndexActions(objectId, now, kind, [], tags),
   ]
 
-  await client.send(
-    new TransactWriteCommand({
-      TransactItems: withinBudget(items, {
-        objectId,
-        doing: 'create',
-        tags: tags.length,
-        rows: findingKeysOf(kind, tags).length,
-      }),
+  await sendFenced(
+    withinBudget(items, {
+      objectId,
+      doing: 'create',
+      tags: tags.length,
+      rows: findingKeysOf(kind, tags).length,
     }),
   )
   await updateTagStats(client, tags, [], now, { objectId })
@@ -1099,14 +1116,12 @@ const writeRevision = async (args: {
   ])
 
   try {
-    await client.send(
-      new TransactWriteCommand({
-        TransactItems: withinBudget(items, {
-          objectId,
-          doing: 'write',
-          tags: args.afterTags.length,
-          rows: touched.size,
-        }),
+    await sendFenced(
+      withinBudget(items, {
+        objectId,
+        doing: 'write',
+        tags: args.afterTags.length,
+        rows: touched.size,
       }),
     )
   } catch (error) {
@@ -1326,14 +1341,12 @@ const deleteObject = async (event: ResolverEvent<DeleteArgs>) => {
   ]
 
   try {
-    await client.send(
-      new TransactWriteCommand({
-        TransactItems: withinBudget(items, {
-          objectId,
-          doing: 'delete',
-          tags: before.length,
-          rows: findingKeysOf(current.kind, before).length,
-        }),
+    await sendFenced(
+      withinBudget(items, {
+        objectId,
+        doing: 'delete',
+        tags: before.length,
+        rows: findingKeysOf(current.kind, before).length,
       }),
     )
   } catch (error) {
@@ -1961,16 +1974,14 @@ const capture = async (event: ResolverEvent<CaptureArgs>) => {
   const now = new Date().toISOString()
   const objectIds = lines.map(() => newId())
 
-  await client.send(
-    new TransactWriteCommand({
-      TransactItems: captureTransactItems({
-        lines,
-        objectIds,
-        routingTags,
-        memberId: member.memberId,
-        agent: agentOf(event),
-        now,
-      }),
+  await sendFenced(
+    captureTransactItems({
+      lines,
+      objectIds,
+      routingTags,
+      memberId: member.memberId,
+      agent: agentOf(event),
+      now,
     }),
   )
 

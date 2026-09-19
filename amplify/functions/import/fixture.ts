@@ -88,15 +88,31 @@ export type Deployment = {
 export const startDeployment = async (
   name: string,
   owner: string,
-  /**
-   * Whether the `ObjectBlob` backfill is already up and settled on this
-   * deployment.
-   *
-   * A purge refuses to run until it is, so a deployment that has to purge
-   * something starts with the flag down long enough ago to count as settled. A
-   * deployment whose backfill this suite wants to *watch* run starts without it.
-   */
-  options: { backfillSettled?: boolean } = {},
+  options: {
+    /**
+     * Whether the `ObjectBlob` backfill is already up and settled on this
+     * deployment.
+     *
+     * A purge refuses to run until it is, so a deployment that has to purge
+     * something starts with the flag down long enough ago to count as settled.
+     * A deployment whose backfill this suite wants to *watch* run starts
+     * without it.
+     */
+    backfillSettled?: boolean
+    /**
+     * How long an import waits, after taking the hold, for writers that were
+     * already running to stop.
+     *
+     * Zero here, and in every suite but the one that is about the wait itself.
+     * `IMPORT_SETTLE_MS` is twice the life of a writing request, which is a
+     * minute of wall clock; a suite that sat out a minute per import would be
+     * spending real time proving something it is not testing, and the whole
+     * integration run is already the thing that goes flaky when it gets slow.
+     *
+     * A suite that *is* about the wait says so by passing a number of its own.
+     */
+    settleMs?: number
+  } = {},
 ): Promise<Deployment> => {
   const suffix = `${name}${Date.now()}`
   const bucket = `alayashiki-${name}-test`
@@ -111,6 +127,7 @@ export const startDeployment = async (
     useLocalEnvironment(environment)
     process.env.AWS_ENDPOINT_URL_S3 = fake.endpoint
     process.env.AWS_ENDPOINT_URL_DYNAMODB = proxy.endpoint
+    process.env.IMPORT_SETTLE_MS_OVERRIDE = String(options.settleMs ?? 0)
   }
   use()
 

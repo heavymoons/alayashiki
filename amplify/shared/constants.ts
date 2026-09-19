@@ -729,6 +729,34 @@ export const WRITE_REQUEST_TIMEOUT_SECONDS = 30
 export const VOCABULARY_GRACE_MS = 20 * WRITE_REQUEST_TIMEOUT_SECONDS * 1000
 
 /**
+ * How long an import waits, after taking the hold, before it reads or writes
+ * anything.
+ *
+ * The fence an ordinary write carries is a condition inside its own
+ * transaction, so a write that reaches its transaction after the hold is taken
+ * is refused. But four write paths cannot afford that action — their
+ * transactions are sized to fill `MAX_TRANSACT_ACTIONS` exactly — and ask at
+ * the door instead. A request that passed *that* question a moment before the
+ * hold existed is still on its way, and nothing in the transaction it is about
+ * to send mentions the hold at all. No check the import makes, however late,
+ * can see a write that has not landed yet.
+ *
+ * What bounds it is the writer's own life. Every function that writes objects
+ * is given `WRITE_REQUEST_TIMEOUT_SECONDS` and no more, so a request that was
+ * in flight when the hold went up has either committed or been killed by the
+ * time that many seconds have passed. Waiting that long and *then* asking
+ * whether the deployment is empty is what turns "no writer can still be
+ * running" from a hope into a fact — the same shape as the backfill's settling
+ * window in DEVELOPMENT, and for the same reason.
+ *
+ * Twice the timeout, because the bound that matters is one request's life and
+ * the rest is room for the clock skew between whoever stamped the hold and
+ * whoever is reading the stamp, and for a request already on the wire when its
+ * Lambda was killed.
+ */
+export const IMPORT_SETTLE_MS = 2 * WRITE_REQUEST_TIMEOUT_SECONDS * 1000
+
+/**
  * What an audit row records. One value, and it is the one act that destroys.
  *
  * Deletion is not here and does not belong here: a tombstone adds a revision
