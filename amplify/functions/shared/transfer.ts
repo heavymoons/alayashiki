@@ -15,7 +15,7 @@
  */
 import type { UpdateCommandInput } from '@aws-sdk/lib-dynamodb'
 
-import { WORKSPACE_ID } from '../../shared/constants'
+import { TRANSFER_LEASE_MS, WORKSPACE_ID } from '../../shared/constants'
 import type { TransferKind, TransferPhase } from '../../shared/constants'
 
 const workspaceTable = (): string => {
@@ -40,11 +40,29 @@ export const TRANSFER_START = {
  * step has been confirmed.
  */
 export const TRANSFER_STEPS = {
-  'exporting->exported': { kind: 'export', from: 'exporting', to: 'exported' },
-  'exporting->deleting': { kind: 'export', from: 'exporting', to: 'deleting' },
-  'exported->deleting': { kind: 'export', from: 'exported', to: 'deleting' },
-  'importing->cleanup': { kind: 'import', from: 'importing', to: 'cleanup' },
-} as const satisfies Record<string, { kind: TransferKind; from: TransferPhase; to: TransferPhase }>
+  'exporting->exported': { kind: 'export', from: 'exporting', to: 'exported', takesOver: false },
+  'exporting->deleting': { kind: 'export', from: 'exporting', to: 'deleting', takesOver: true },
+  'exported->deleting': { kind: 'export', from: 'exported', to: 'deleting', takesOver: true },
+  'importing->cleanup': { kind: 'import', from: 'importing', to: 'cleanup', takesOver: false },
+} as const satisfies Record<
+  string,
+  {
+    kind: TransferKind
+    from: TransferPhase
+    to: TransferPhase
+    /**
+     * Whether this move takes the transfer away from whoever was writing it.
+     *
+     * The two moves into `deleting` do: they are the `delete` invocation saying
+     * that the archive is going, and after them the hold can be released. Those
+     * are the ones that have to wait for an invocation's lease to run out. The
+     * other two are made by the invocation that has just finished the work
+     * itself, holding its own lease, so requiring the lease to be idle there
+     * would refuse the writer its own last step.
+     */
+    takesOver: boolean
+  }
+>
 
 export type TransferStep = keyof typeof TRANSFER_STEPS
 
@@ -81,21 +99,67 @@ export const acquireTransferHold = (args: {
   kind: TransferKind
   transferId: string
   since: string
+  /** When this invocation stops claiming the right to write. See `transferLease`. */
+  leaseUntil: string
 }): UpdateCommandInput => {
   const phase = known(TRANSFER_START, args.kind, 'kind')
   if (!args.transferId) throw new Error('a transfer hold needs a transferId')
   return {
     TableName: workspaceTable(),
     Key: { workspaceId: WORKSPACE_ID },
+    // The lease goes on in the same update as the hold, because the invocation
+    // that takes a hold writes immediately afterwards: a hold taken now and
+    // leased a moment later has the same window between them that the lease
+    // exists to close.
     UpdateExpression:
-      'SET transferKind = :kind, transferId = :id, transferSince = :since, transferPhase = :phase',
+      'SET transferKind = :kind, transferId = :id, transferSince = :since, transferPhase = :phase,' +
+      ' transferLeaseUntil = :lease',
     ConditionExpression: 'attribute_exists(workspaceId) AND attribute_not_exists(transferId)',
     ExpressionAttributeValues: {
       ':kind': args.kind,
       ':id': args.transferId,
       ':since': args.since,
       ':phase': phase,
+      ':lease': args.leaseUntil,
     },
+  }
+}
+
+/** When a lease taken at this moment runs out. */
+export const transferLeaseUntil = (now: Date): string =>
+  new Date(now.getTime() + TRANSFER_LEASE_MS).toISOString()
+
+/**
+ * An invocation's claim to be the one writing this transfer's archive.
+ *
+ * Taken before the first write of every invocation that carries a transfer on,
+ * and conditioned on the phase the work happens in — so an invocation that
+ * arrives after a `delete` has moved the phase fails here, **before it has
+ * written anything**, rather than landing bytes in a prefix that is being
+ * emptied.
+ *
+ * That is the whole of the serialisation, and it works because both sides are
+ * conditional updates of the same `Workspace` row: if the writer's lease lands
+ * first, the delete's move into `deleting` fails its own `transferLeaseUntil`
+ * condition and refuses; if the delete's move lands first, this fails its phase
+ * condition. One of the two always loses, and neither loses after the fact.
+ *
+ * It is not renewed. `TRANSFER_LEASE_MS` is longer than an invocation can live,
+ * so one lease covers everything this invocation could still be doing.
+ */
+export const transferLease = (args: {
+  kind: TransferKind
+  transferId: string
+  until: string
+}): UpdateCommandInput => {
+  const phase = known(TRANSFER_START, args.kind, 'kind')
+  if (!args.transferId) throw new Error('a transfer lease needs a transferId')
+  return {
+    TableName: workspaceTable(),
+    Key: { workspaceId: WORKSPACE_ID },
+    UpdateExpression: 'SET transferLeaseUntil = :lease',
+    ConditionExpression: 'transferId = :id AND transferPhase = :phase',
+    ExpressionAttributeValues: { ':id': args.transferId, ':phase': phase, ':lease': args.until },
   }
 }
 
@@ -109,14 +173,33 @@ export const acquireTransferHold = (args: {
 export const advanceTransferHold = (args: {
   transferId: string
   step: TransferStep
+  /**
+   * Now, for a move that takes the transfer over: it may only be made once no
+   * invocation's lease is still running. Required for those moves and refused
+   * for the others, so that neither can be got wrong by a caller.
+   */
+  now?: string
 }): UpdateCommandInput => {
   const step = known(TRANSFER_STEPS, args.step, 'step')
+  if (step.takesOver && !args.now) throw new Error(`${args.step} has to wait out the writer's lease`)
+  if (!step.takesOver && args.now) throw new Error(`${args.step} is made by the writer itself`)
   return {
     TableName: workspaceTable(),
     Key: { workspaceId: WORKSPACE_ID },
     UpdateExpression: 'SET transferPhase = :next',
-    ConditionExpression: 'transferId = :id AND transferPhase = :expected',
-    ExpressionAttributeValues: { ':id': args.transferId, ':expected': step.from, ':next': step.to },
+    ConditionExpression:
+      'transferId = :id AND transferPhase = :expected' +
+      // An invocation still inside a write holds this, and taking the archive
+      // out from under it would leave whatever it writes next unheld.
+      (step.takesOver
+        ? ' AND (attribute_not_exists(transferLeaseUntil) OR transferLeaseUntil < :now)'
+        : ''),
+    ExpressionAttributeValues: {
+      ':id': args.transferId,
+      ':expected': step.from,
+      ':next': step.to,
+      ...(step.takesOver ? { ':now': args.now } : {}),
+    },
   }
 }
 
@@ -129,7 +212,8 @@ export const releaseTransferHold = (args: {
   return {
     TableName: workspaceTable(),
     Key: { workspaceId: WORKSPACE_ID },
-    UpdateExpression: 'REMOVE transferKind, transferId, transferSince, transferPhase',
+    UpdateExpression:
+      'REMOVE transferKind, transferId, transferSince, transferPhase, transferLeaseUntil',
     ConditionExpression: 'transferId = :id AND transferPhase = :expected',
     ExpressionAttributeValues: { ':id': args.transferId, ':expected': expected },
   }
@@ -140,6 +224,7 @@ export type HeldTransfer = {
   transferKind?: string
   transferPhase?: string
   transferSince?: string
+  transferLeaseUntil?: string
 }
 
 /**
@@ -168,5 +253,6 @@ export const heldTransfer = (item: unknown): HeldTransfer | undefined => {
     transferKind: text('transferKind'),
     transferPhase: text('transferPhase'),
     transferSince: text('transferSince'),
+    transferLeaseUntil: text('transferLeaseUntil'),
   }
 }

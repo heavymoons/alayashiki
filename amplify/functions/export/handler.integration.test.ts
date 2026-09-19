@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 import { DeleteObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3'
-import { UpdateCommand } from '@aws-sdk/lib-dynamodb'
+import { GetCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 
 import { WORKSPACE_ID } from '../../shared/constants'
@@ -20,6 +20,7 @@ import {
   deleteToCompletion,
   directory,
   dropFile,
+  expireWriterLease,
   exportToCompletion,
   failureOf,
   fileNode,
@@ -371,12 +372,27 @@ describe.skipIf(!available)('the phases of an export', () => {
         }),
       )
     }
-    const said = await failureOf(fx.runExport({ mode: 'export', exportId: started.exportId }, Date.now() - 1))
+    // A budget rather than none, so this invocation certainly reaches an object
+    // to write: with the deadline already past it may stop on one the export
+    // skips — the root, or a file still waiting for bytes — and never reach the
+    // hook at all.
+    const said = await failureOf(fx.runExport({ mode: 'export', exportId: started.exportId }, Date.now() + 60_000))
     expect(said).toMatch(/^export conflict: another invocation saved export .*'s place first/)
     await deleteToCompletion(fx, started.exportId)
   })
 
-  const exported = async (): Promise<string> => (await exportToCompletion(fx)).exportId
+  /**
+   * A finished archive whose writer is no longer claiming to be writing.
+   *
+   * The cases below invoke `delete` directly, to watch it die part-way, and a
+   * delete refuses while an invocation's lease still runs — which is the
+   * subject of its own suite further down. Here the wait is written away.
+   */
+  const exported = async (): Promise<string> => {
+    const { exportId } = await exportToCompletion(fx)
+    await expireWriterLease(fx)
+    return exportId
+  }
 
   it('finishes a delete interrupted just after it recorded deleting', async () => {
     const exportId = await exported()
@@ -445,4 +461,157 @@ describe.skipIf(!available)('the phases of an export', () => {
       /^export refused: exportId must be/,
     )
   })
+})
+
+describe.skipIf(!available)("a delete beside an invocation that is still writing", () => {
+  /** A copy held open, so that a delete really does arrive mid-write rather than beside one. */
+  const heldCopy = (): { released: Promise<void>; release: () => void; reached: Promise<void> } => {
+    let release!: () => void
+    let arrived!: () => void
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const reached = new Promise<void>((resolve) => {
+      arrived = resolve
+    })
+    fx.fake.onRequest = async (event: S3Event) => {
+      if (event.operation !== 'copy' || !event.key.includes('/bytes/')) return
+      fx.fake.onRequest = undefined
+      arrived()
+      await released
+    }
+    return { released, release, reached }
+  }
+
+  it('refuses the delete while the lease runs, and deletes once it has run out', async () => {
+    const target = await dropFile(fx, 'in-flight.txt', 'bytes still being copied')
+    const copy = heldCopy()
+    const running = exportToCompletion(fx)
+    await copy.reached
+
+    const exportId = String((await workspaceRow(fx))?.transferId)
+    const said = await failureOf(fx.runExport({ mode: 'delete', exportId }, Date.now() + 60_000))
+    expect(said).toMatch(/^export refused: an invocation of export .* may still be writing its archive/)
+    expect(said).toContain('Invoke delete again after')
+    // Refused before anything: the phase has not moved and the archive is whole.
+    expect((await workspaceRow(fx))?.transferPhase).toBe('exporting')
+
+    copy.release()
+    const finished = await running
+    expect(finished.exportId).toBe(exportId)
+    expect((await verifyFiles(archiveOf(fx, exportId))).ok).toBe(true)
+
+    // A delete is still refused while the lease stands, even once the archive
+    // is finished: the invocation that wrote it could still be running.
+    expect(await failureOf(fx.runExport({ mode: 'delete', exportId }, Date.now() + 60_000))).toMatch(
+      /may still be writing its archive/,
+    )
+
+    await expireWriterLease(fx)
+    const { last } = await deleteToCompletion(fx, exportId)
+    expect(last).toMatchObject({ complete: true, released: true })
+    expect(versionsUnder(fx, exportId)).toBe(0)
+    expect((await workspaceRow(fx))?.transferId).toBeUndefined()
+
+    // And with nothing holding the workspace, a purge is allowed again.
+    await purgeCompletely(fx, target.objectId)
+    expect((await fx.db.send(
+      new GetCommand({
+        TableName: fx.table('Object'),
+        Key: { workspaceId: WORKSPACE_ID, objectId: target.objectId },
+        ConsistentRead: true,
+      }),
+    )).Item).toMatchObject({ purgeState: expect.any(String) })
+  }, 120_000)
+
+  it('writes nothing from an invocation that arrives after the delete moved the phase', async () => {
+    const started = await fx.runExport({ mode: 'export' }, Date.now() - 1)
+    expect(started.complete).toBe(false)
+    await expireWriterLease(fx)
+
+    // The delete gets as far as recording `deleting` and then dies.
+    fx.fake.onRequest = (event: S3Event) => {
+      if (event.operation === 'list') throw new Error('the invocation died here')
+    }
+    await failureOf(fx.runExport({ mode: 'delete', exportId: started.exportId }, Date.now() + 60_000))
+    fx.fake.onRequest = undefined
+    expect((await workspaceRow(fx))?.transferPhase).toBe('deleting')
+
+    const before = versionsUnder(fx, started.exportId)
+    const said = await failureOf(fx.runExport({ mode: 'export', exportId: started.exportId }, Date.now() + 60_000))
+    expect(said).toMatch(/is being deleted/)
+    expect(versionsUnder(fx, started.exportId)).toBe(before)
+
+    await deleteToCompletion(fx, started.exportId)
+    expect((await workspaceRow(fx))?.transferId).toBeUndefined()
+  }, 120_000)
+})
+
+describe.skipIf(!available)('an export of a tree that moved underneath it', () => {
+  it('fails rather than finishing an archive whose tree is not one', async () => {
+    /*
+     * A cycle no read ever saw.
+     *
+     * Two directories, nested so that the **inner** one is the one the scan
+     * reaches first — the scan goes in objectId order, so which is inside is
+     * decided after both ids are known, and the interleaving below is then the
+     * same every run. Once the inner one has been written, naming the outer as
+     * its parent, the two are turned around: the outer goes to the root and the
+     * inner becomes its parent. The database is a correct tree at every moment;
+     * the archive ends up holding both halves of a loop.
+     */
+    const one = await directory(fx, 'first')
+    const two = await directory(fx, 'second')
+    const [inner, outer] = one.objectId < two.objectId ? [one, two] : [two, one]
+    let moved = (await fx.call('moveNode', {
+      objectId: inner.objectId,
+      expectedRevisionId: inner.revisionId,
+      newParentObjectId: outer.objectId,
+    })) as unknown as Written
+
+    /*
+     * The turn-around, made at the moment the inner one has just been written.
+     *
+     * Anything thrown in here would be answered with a 500 the SDK simply
+     * retries — by which time the hook has stood down — so a failure is kept
+     * and asserted on rather than trusted to surface by itself.
+     */
+    let hookError: string | undefined
+    fx.fake.onRequest = async (event: S3Event) => {
+      if (event.operation !== 'put' || !event.key.endsWith(`/objects/${inner.objectId}.json`)) return
+      fx.fake.onRequest = undefined
+      try {
+        moved = (await fx.call('moveNode', {
+          objectId: moved.objectId,
+          expectedRevisionId: moved.revisionId,
+          newParentObjectId: 'root',
+        })) as unknown as Written
+        await fx.call('moveNode', {
+          objectId: outer.objectId,
+          expectedRevisionId: outer.revisionId,
+          newParentObjectId: inner.objectId,
+        })
+      } catch (error) {
+        hookError = String(error)
+      }
+    }
+
+    const said = await failureOf(exportToCompletion(fx))
+    expect(hookError).toBeUndefined()
+    const exportId = String((await workspaceRow(fx))?.transferId)
+    expect(said).toMatch(/^export failed: the tree in this archive is not one: object /)
+    expect(said).toMatch(/the tree loops: /)
+    expect(said).toContain(inner.objectId)
+    expect(said).toContain(`{ mode: "delete", exportId: "${exportId}" }`)
+    // Stopped before the manifest, and still holding, as every failure does.
+    expect(fx.fake.keys()).not.toContain(`exports/${exportId}/manifest.json`)
+    expect((await workspaceRow(fx))?.transferPhase).toBe('exporting')
+
+    await deleteToCompletion(fx, exportId)
+
+    // The tree is sound again now that nothing is moving, so an export of it is too.
+    const { exportId: second } = await exportToCompletion(fx)
+    expect((await verifyFiles(archiveOf(fx, second))).ok).toBe(true)
+    await deleteToCompletion(fx, second)
+  }, 180_000)
 })

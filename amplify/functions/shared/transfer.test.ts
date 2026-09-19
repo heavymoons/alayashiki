@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import { TRANSFER_KINDS, TRANSFER_PHASES } from '../../shared/constants'
+import { TRANSFER_LEASE_MS } from '../../shared/constants'
 import {
   TRANSFER_RELEASE,
   TRANSFER_START,
@@ -9,6 +10,8 @@ import {
   advanceTransferHold,
   heldTransfer,
   releaseTransferHold,
+  transferLease,
+  transferLeaseUntil,
 } from './transfer'
 import type { TransferStep } from './transfer'
 
@@ -33,12 +36,18 @@ afterEach(() => {
 })
 
 describe('taking a hold', () => {
-  it('sets all four attributes, only when nobody holds it', () => {
-    const command = acquireTransferHold({ kind: 'export', transferId: 'x1', since: '2026-09-17T00:00:00.000Z' })
+  it('sets every attribute, lease included, only when nobody holds it', () => {
+    const command = acquireTransferHold({
+      kind: 'export',
+      transferId: 'x1',
+      since: '2026-09-17T00:00:00.000Z',
+      leaseUntil: '2026-09-17T00:20:00.000Z',
+    })
     expect(command.TableName).toBe('Workspace-test')
     expect(command.Key).toEqual({ workspaceId: 'ws-default' })
     expect(command.UpdateExpression).toBe(
-      'SET transferKind = :kind, transferId = :id, transferSince = :since, transferPhase = :phase',
+      'SET transferKind = :kind, transferId = :id, transferSince = :since, transferPhase = :phase,' +
+        ' transferLeaseUntil = :lease',
     )
     expect(command.ConditionExpression).toContain('attribute_not_exists(transferId)')
     // An update creates what is not there; a hold on a workspace that was never
@@ -49,24 +58,28 @@ describe('taking a hold', () => {
       ':id': 'x1',
       ':since': '2026-09-17T00:00:00.000Z',
       ':phase': 'exporting',
+      ':lease': '2026-09-17T00:20:00.000Z',
     })
   })
 
   it('starts each kind in its own first phase, and nowhere else', () => {
-    expect(acquireTransferHold({ kind: 'import', transferId: 'i1', since: 't' }).ExpressionAttributeValues?.[':phase']).toBe(
-      'importing',
-    )
+    expect(
+      acquireTransferHold({ kind: 'import', transferId: 'i1', since: 't', leaseUntil: 'l' })
+        .ExpressionAttributeValues?.[':phase'],
+    ).toBe('importing')
     expect(Object.keys(TRANSFER_START).sort()).toEqual([...TRANSFER_KINDS].sort())
   })
 
   it('refuses a kind that is not one', () => {
     expect(() =>
-      acquireTransferHold({ kind: 'backup' as never, transferId: 'x', since: 't' }),
+      acquireTransferHold({ kind: 'backup' as never, transferId: 'x', since: 't', leaseUntil: 'l' }),
     ).toThrow(/not a transfer kind/)
   })
 
   it('refuses an empty id, which the conditions below could never match', () => {
-    expect(() => acquireTransferHold({ kind: 'export', transferId: '', since: 't' })).toThrow(/transferId/)
+    expect(() => acquireTransferHold({ kind: 'export', transferId: '', since: 't', leaseUntil: 'l' })).toThrow(
+      /transferId/,
+    )
   })
 })
 
@@ -87,14 +100,47 @@ describe('moving a hold on', () => {
   })
 
   it('conditions on the id and on the phase it leaves', () => {
-    const command = advanceTransferHold({ transferId: 'x1', step: 'exported->deleting' })
+    const command = advanceTransferHold({ transferId: 'x1', step: 'exporting->exported' })
     expect(command.UpdateExpression).toBe('SET transferPhase = :next')
     expect(command.ConditionExpression).toBe('transferId = :id AND transferPhase = :expected')
     expect(command.ExpressionAttributeValues).toEqual({
       ':id': 'x1',
+      ':expected': 'exporting',
+      ':next': 'exported',
+    })
+  })
+
+  /**
+   * The two moves that take a transfer away from whoever was writing it also
+   * wait for that invocation's lease to run out. Without the wait, a `delete`
+   * empties the prefix and releases the hold while a copy is still in flight,
+   * and those bytes land in a prefix nothing guards — the one copy of the
+   * workspace a purge could never find.
+   */
+  it('waits out the writer, on the moves that take over and on no others', () => {
+    const command = advanceTransferHold({ transferId: 'x1', step: 'exported->deleting', now: 'T' })
+    expect(command.ConditionExpression).toBe(
+      'transferId = :id AND transferPhase = :expected' +
+        ' AND (attribute_not_exists(transferLeaseUntil) OR transferLeaseUntil < :now)',
+    )
+    expect(command.ExpressionAttributeValues).toEqual({
+      ':id': 'x1',
       ':expected': 'exported',
       ':next': 'deleting',
+      ':now': 'T',
     })
+    expect(advanceTransferHold({ transferId: 'x1', step: 'exporting->deleting', now: 'T' }).ConditionExpression).toContain(
+      'transferLeaseUntil',
+    )
+    // And neither move can be built without one, nor the writer's own with one.
+    expect(() => advanceTransferHold({ transferId: 'x1', step: 'exporting->deleting' })).toThrow(/lease/)
+    expect(() => advanceTransferHold({ transferId: 'x1', step: 'exported->deleting' })).toThrow(/lease/)
+    expect(() => advanceTransferHold({ transferId: 'x1', step: 'exporting->exported', now: 'T' })).toThrow(
+      /made by the writer itself/,
+    )
+    expect(() => advanceTransferHold({ transferId: 'i1', step: 'importing->cleanup', now: 'T' })).toThrow(
+      /made by the writer itself/,
+    )
   })
 
   it('cannot be asked for a move that is not in the table', () => {
@@ -117,9 +163,11 @@ describe('moving a hold on', () => {
 })
 
 describe('letting a hold go', () => {
-  it('removes all four, from the phase that deletes the archive', () => {
+  it('removes every attribute, from the phase that deletes the archive', () => {
     const command = releaseTransferHold({ kind: 'export', transferId: 'x1' })
-    expect(command.UpdateExpression).toBe('REMOVE transferKind, transferId, transferSince, transferPhase')
+    expect(command.UpdateExpression).toBe(
+      'REMOVE transferKind, transferId, transferSince, transferPhase, transferLeaseUntil',
+    )
     expect(command.ConditionExpression).toBe('transferId = :id AND transferPhase = :expected')
     expect(command.ExpressionAttributeValues).toEqual({ ':id': 'x1', ':expected': 'deleting' })
     expect(releaseTransferHold({ kind: 'import', transferId: 'i1' }).ExpressionAttributeValues).toEqual({
@@ -136,6 +184,30 @@ describe('letting a hold go', () => {
   })
 })
 
+describe("an invocation's lease on the hold", () => {
+  it('is conditioned on the phase the work happens in, so a delete that moved it wins', () => {
+    const command = transferLease({ kind: 'export', transferId: 'x1', until: 'T' })
+    expect(command.UpdateExpression).toBe('SET transferLeaseUntil = :lease')
+    expect(command.ConditionExpression).toBe('transferId = :id AND transferPhase = :phase')
+    expect(command.ExpressionAttributeValues).toEqual({ ':id': 'x1', ':phase': 'exporting', ':lease': 'T' })
+    expect(transferLease({ kind: 'import', transferId: 'i1', until: 'T' }).ExpressionAttributeValues?.[':phase']).toBe(
+      'importing',
+    )
+    expect(() => transferLease({ kind: 'export', transferId: '', until: 'T' })).toThrow(/transferId/)
+  })
+
+  /**
+   * Longer than a Lambda can live, which is what lets it be taken once. A lease
+   * shorter than an invocation would run out underneath one still writing, and
+   * the delete it was meant to hold off would proceed.
+   */
+  it('outlasts the longest invocation there can be', () => {
+    expect(TRANSFER_LEASE_MS).toBeGreaterThan(15 * 60 * 1000)
+    const now = new Date('2026-09-19T00:00:00.000Z')
+    expect(transferLeaseUntil(now)).toBe(new Date(now.getTime() + TRANSFER_LEASE_MS).toISOString())
+  })
+})
+
 describe('reading the hold off a refused row', () => {
   it('reads the row as the SDK hands it over from a cancellation, still marshalled', () => {
     expect(
@@ -147,7 +219,13 @@ describe('reading the hold off a refused row', () => {
         transferPhase: { S: 'exported' },
         transferSince: { S: 't' },
       }),
-    ).toEqual({ transferId: 'x1', transferKind: 'export', transferPhase: 'exported', transferSince: 't' })
+    ).toEqual({
+      transferId: 'x1',
+      transferKind: 'export',
+      transferPhase: 'exported',
+      transferSince: 't',
+      transferLeaseUntil: undefined,
+    })
   })
 
   it('reads the same row unmarshalled, in case a later SDK does that for it', () => {

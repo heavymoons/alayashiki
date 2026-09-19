@@ -114,6 +114,19 @@ const schema = a
         transferId: a.string(),
         /** When the hold was taken, so a forgotten one can be told from a running one. */
         transferSince: a.string(),
+        /**
+         * How long the invocation that is writing the archive claims to be
+         * writing it.
+         *
+         * A write into the bucket and a move of the phase are not one act, so a
+         * `delete` that moved the phase while a copy was in flight would empty
+         * the prefix, release the hold, and let those bytes land unheld — the
+         * one copy a purge would then never find. Every invocation sets this
+         * before its first write, and the moves that take the transfer over
+         * refuse while it runs. `TRANSFER_LEASE_MS` outlasts a Lambda, so it is
+         * taken once rather than renewed.
+         */
+        transferLeaseUntil: a.string(),
         transferPhase: a.enum([...TRANSFER_PHASES]),
         createdAt: a.string().required(),
       })

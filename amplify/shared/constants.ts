@@ -765,6 +765,27 @@ export const TRANSFER_PHASES = ['exporting', 'exported', 'deleting', 'importing'
 export type TransferPhase = (typeof TRANSFER_PHASES)[number]
 
 /**
+ * How long an invocation of a transfer claims the right to be writing.
+ *
+ * A phase move and a write into the archive are not one act: an invocation that
+ * is inside a `CopyObject` when another invocation deletes the archive and
+ * releases the hold lands its bytes afterwards, into a prefix nothing guards
+ * any more — which is exactly the copy a purge is promised never to leave
+ * behind. So an invocation takes this lease on the hold before its first write,
+ * and the moves that mean "somebody else is taking over" refuse while it runs.
+ *
+ * **Longer than a Lambda can live, deliberately.** Fifteen minutes is the most
+ * an invocation gets, so twenty covers every moment one of them could still be
+ * running — including a request that is retrying inside the SDK as the runtime
+ * ends it. Covering the whole life is what lets the lease be taken once, at the
+ * start, rather than renewed on a timer that a stalled invocation would stop
+ * feeding at exactly the wrong moment. The cost is the other side: a transfer
+ * whose invocation died is not deletable until this has passed, and the refusal
+ * says which minute to come back at.
+ */
+export const TRANSFER_LEASE_MS = 20 * 60 * 1000
+
+/**
  * The phase row that says the backfill finished.
  *
  * It is read by anything that may only delete once every key laid down before

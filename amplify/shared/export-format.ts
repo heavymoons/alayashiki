@@ -24,6 +24,8 @@
  */
 import { createHash } from 'node:crypto'
 
+import { MAX_ANCESTOR_HOPS } from './constants'
+
 /** Bumped when a reader of version N could misread version N+1. An importer refuses one it does not know. */
 export const FORMAT_VERSION = 1
 
@@ -196,6 +198,96 @@ export const sha256Hex = (data: Uint8Array | string): string =>
 export const serialise = (value: unknown): string => `${JSON.stringify(value, null, 2)}\n`
 
 // ---------------------------------------------------------------------------
+// The tree
+// ---------------------------------------------------------------------------
+
+/** All the tree asks of a node: what it is, where it hangs, and whether it is still there. */
+export type TreeNode = {
+  objectId: string
+  kind: string
+  parentObjectId?: string
+  /** Deleted or purged: either way it is out of every listing. */
+  deleted: boolean
+}
+
+export type TreeProblem = { objectId: string; problem: string }
+
+/**
+ * Every way the tree in an archive can fail to be a tree.
+ *
+ * An export reads one object at a time and does not stop the writers, so the
+ * archive is a set of object-sized snapshots taken at different moments. Across
+ * them the tree can say things the deployment never said: write B, move B to
+ * the root, move A under B, write A, and the archive holds a cycle although
+ * every read was of a correct database. The same interleaving can leave a live
+ * file hanging from a directory that was deleted after the file was read.
+ *
+ * Neither is a state an importer could restore — a cycle has no order to write
+ * the parents in, and a live child of a tombstone is a file no listing would
+ * ever reach — so both have to be found, and found by reading the archive
+ * rather than by trusting the export that produced it.
+ *
+ * Only what is still there is walked. A tombstone's parent may perfectly well
+ * be another tombstone, and a purged file keeps the parent it had; the rule is
+ * about what somebody would open.
+ *
+ * `MAX_ANCESTOR_HOPS` is the depth every ancestor walk in this system stops at,
+ * so an archive deeper than that is one the deployment's own reads would refuse
+ * to follow.
+ */
+export const treeProblems = (nodes: ReadonlyMap<string, TreeNode>): TreeProblem[] => {
+  const problems: TreeProblem[] = []
+
+  for (const node of nodes.values()) {
+    if (node.deleted) continue
+    if (node.kind !== 'file' && node.kind !== 'directory') continue
+    if (node.parentObjectId === undefined) {
+      problems.push({ objectId: node.objectId, problem: `a ${node.kind} in the tree with no parent` })
+      continue
+    }
+
+    const seen = new Set<string>([node.objectId])
+    let cursor: string | undefined = node.parentObjectId
+    for (let hop = 0; ; hop += 1) {
+      if (cursor === undefined || cursor === ARCHIVE_ROOT_ID) break
+      if (seen.has(cursor)) {
+        problems.push({ objectId: node.objectId, problem: `the tree loops: ${[...seen, cursor].join(' → ')}` })
+        break
+      }
+      if (hop >= MAX_ANCESTOR_HOPS) {
+        problems.push({
+          objectId: node.objectId,
+          problem: `more than ${MAX_ANCESTOR_HOPS} levels below the root, which no ancestor walk here follows`,
+        })
+        break
+      }
+      const parent: TreeNode | undefined = nodes.get(cursor)
+      if (!parent) {
+        // Named as missing here as well as by the archive-wide check, because
+        // this walk is also run by the export, where there is no such check.
+        problems.push({ objectId: node.objectId, problem: `its ancestor ${cursor} is not in the archive` })
+        break
+      }
+      if (parent.kind !== 'directory') {
+        problems.push({ objectId: node.objectId, problem: `its parent ${cursor} is a ${parent.kind}, not a directory` })
+        break
+      }
+      if (parent.deleted) {
+        problems.push({
+          objectId: node.objectId,
+          problem: `its ancestor ${cursor} is gone, so nothing could reach this again`,
+        })
+        break
+      }
+      seen.add(cursor)
+      cursor = parent.parentObjectId
+    }
+  }
+
+  return problems.sort((a, b) => (a.objectId < b.objectId ? -1 : a.objectId > b.objectId ? 1 : 0))
+}
+
+// ---------------------------------------------------------------------------
 // Verification
 // ---------------------------------------------------------------------------
 
@@ -254,7 +346,9 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
  *    loop, and nothing in the list that is not on it.
  * 5. Every revision that names bytes has them under `bytes/`, unless it
  *    records them as `expired`. A spilled body likewise.
- * 6. Every `parentObjectId` is `root` or an object in the archive.
+ * 6. Every `parentObjectId` is `root` or an object in the archive, and the
+ *    live objects make a tree: every ancestor of something still there is a
+ *    directory that is still there, no loop, no deeper than the walks here go.
  * 7. A redacted revision carries no body and no bytes, and neither does any
  *    revision of a purged object. Nor does any file under `bytes/` exist that
  *    no revision names — which is where purged content would hide.
@@ -464,6 +558,23 @@ export const verifyArchive = async (read: ArchiveReader): Promise<VerifyResult> 
         needBytes(where, String(revision.artifact.sha256), `${at}'s artifact ${revision.artifact.artifactId}`)
       }
     }
+  }
+
+  // 6, again: the tree the live objects make, whole.
+  for (const { objectId, problem } of treeProblems(
+    new Map(
+      [...objects.values()].map((entry) => [
+        entry.objectId,
+        {
+          objectId: entry.objectId,
+          kind: entry.kind,
+          parentObjectId: entry.file?.parentObjectId,
+          deleted: Boolean(entry.deletedAt || entry.purgeState),
+        },
+      ]),
+    ),
+  )) {
+    report(objectPath(objectId), problem)
   }
 
   // 7, again: nothing under bytes/ that nobody names.

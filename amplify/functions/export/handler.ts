@@ -39,6 +39,7 @@ import {
   objectPath,
   serialise,
   sha256HexOfBase64,
+  treeProblems,
 } from '../../shared/export-format'
 import type {
   ArchiveActor,
@@ -55,7 +56,13 @@ import { newId } from '../../shared/ids'
 import { cleanupOpenPk, workspaceObjectId } from '../../shared/keys'
 import { artifactSnapshotOf } from '../shared/snapshots'
 import type { ArtifactSnapshot } from '../shared/snapshots'
-import { acquireTransferHold, advanceTransferHold, releaseTransferHold } from '../shared/transfer'
+import {
+  acquireTransferHold,
+  advanceTransferHold,
+  releaseTransferHold,
+  transferLease,
+  transferLeaseUntil,
+} from '../shared/transfer'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
 const s3 = new S3Client({})
@@ -203,6 +210,7 @@ const holdOf = (workspace: Record<string, unknown> | undefined) =>
         transferKind: String(workspace.transferKind ?? ''),
         transferPhase: String(workspace.transferPhase ?? ''),
         transferSince: String(workspace.transferSince ?? ''),
+        transferLeaseUntil: workspace.transferLeaseUntil ? String(workspace.transferLeaseUntil) : undefined,
       }
     : undefined
 
@@ -260,7 +268,28 @@ const openPurgeJob = async (): Promise<Record<string, unknown> | undefined> => {
  * empty.
  */
 const abandonFreshHold = async (exportId: string): Promise<void> => {
-  await db.send(new UpdateCommand(advanceTransferHold({ transferId: exportId, step: 'exporting->deleting' })))
+  // Its own lease is in the way of its own abandonment, and only its own can
+  // be: nothing has been written, and no other invocation of an export that has
+  // just been minted exists. So the lease is stood down first, by moving with a
+  // moment past it.
+  await db.send(
+    new UpdateCommand({
+      TableName: table('WORKSPACE_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID },
+      UpdateExpression: 'REMOVE transferLeaseUntil',
+      ConditionExpression: 'transferId = :id AND transferPhase = :phase',
+      ExpressionAttributeValues: { ':id': exportId, ':phase': 'exporting' },
+    }),
+  )
+  await db.send(
+    new UpdateCommand(
+      advanceTransferHold({
+        transferId: exportId,
+        step: 'exporting->deleting',
+        now: new Date().toISOString(),
+      }),
+    ),
+  )
   await db.send(new UpdateCommand(releaseTransferHold({ kind: 'export', transferId: exportId })))
 }
 
@@ -839,7 +868,17 @@ const beginExport = async (deadline: number): Promise<ExportResult> => {
   const exportId = newId()
   const startedAt = new Date().toISOString()
   try {
-    await db.send(new UpdateCommand(acquireTransferHold({ kind: 'export', transferId: exportId, since: startedAt })))
+    await db.send(
+      new UpdateCommand(
+        acquireTransferHold({
+          kind: 'export',
+          transferId: exportId,
+          since: startedAt,
+          // Taken with the hold, because the first write follows immediately.
+          leaseUntil: transferLeaseUntil(new Date()),
+        }),
+      ),
+    )
   } catch (error) {
     if (isConditionFailed(error)) {
       throw refuse('another transfer took the workspace hold while this export was starting', {
@@ -918,6 +957,32 @@ const continueExport = async (exportId: string, deadline: number): Promise<Expor
   }
   if (hold.transferPhase !== 'exporting') {
     throw conflict(`export ${exportId} is in an unknown phase ${hold.transferPhase}`, { exportId, hold })
+  }
+
+  /*
+   * The claim to be the one writing, before anything is read or written.
+   *
+   * A `delete` invoked at the same moment moves the phase to `deleting`, and
+   * from there it empties the prefix and lets the hold go. This is conditioned
+   * on the phase still being `exporting`, so exactly one of the two wins, and
+   * the loser here has written nothing at all.
+   */
+  try {
+    await db.send(
+      new UpdateCommand(
+        transferLease({ kind: 'export', transferId: exportId, until: transferLeaseUntil(new Date()) }),
+      ),
+    )
+  } catch (error) {
+    if (isConditionFailed(error)) {
+      const now = holdOf(await readWorkspace())
+      throw refuse(
+        `export ${exportId} is no longer in phase exporting` +
+          `${now ? ` (it is ${now.transferPhase})` : ' (the hold is gone)'}; nothing was written`,
+        { reason: 'lease-lost', exportId, hold: now },
+      )
+    }
+    throw error
   }
 
   const saved = await readProgress(exportId)
@@ -1046,6 +1111,35 @@ const proceed = async (saved: Saved, deadline: number): Promise<ExportResult> =>
     if (Date.now() >= deadline) return suspended(progress, written)
   }
 
+  /*
+   * The tree, before anything says this archive is whole.
+   *
+   * Objects are read one at a time and the writers are not stopped, so the
+   * archive is a set of snapshots taken at different moments: a move that
+   * happens between two of them can leave a cycle or a live file under a
+   * deleted directory, out of reads that were each correct. Neither is
+   * restorable, so the export stops rather than finishing an archive whose
+   * manifest would say it is sound.
+   *
+   * From `progress.nodes`, which every object added as it was written, so this
+   * costs no re-reading and nothing that a suspension would have to redo.
+   */
+  const brokenTree = treeProblems(
+    new Map(Object.values(progress.nodes).map((node) => [node.objectId, node])),
+  )
+  if (brokenTree.length > 0) {
+    for (const problem of brokenTree) {
+      console.error(JSON.stringify({ event: 'export.tree_broken', exportId: progress.exportId, ...problem }))
+    }
+    const first = brokenTree[0]!
+    throw failure(
+      `the tree in this archive is not one: object ${first.objectId} — ${first.problem}` +
+        `${brokenTree.length > 1 ? ` (and ${brokenTree.length - 1} more)` : ''}. Something moved while the` +
+        ` export was reading. Invoke { mode: "delete", exportId: "${progress.exportId}" } and export again`,
+      { exportId: progress.exportId, problems: brokenTree.length },
+    )
+  }
+
   // The manifest is last, and its presence is what says the archive is whole.
   const members = new Map<string, Record<string, unknown>>()
   let startKey: Record<string, unknown> | undefined
@@ -1164,11 +1258,32 @@ const runDelete = async (exportId: string, deadline: number): Promise<ExportResu
           ? ('exported->deleting' as const)
           : undefined
     if (!step) throw conflict(`export ${exportId} is in an unknown phase ${hold.transferPhase}`, { exportId, hold })
+
+    const now = new Date().toISOString()
+    /*
+     * The move waits out whatever invocation may still be writing.
+     *
+     * Both this and the writer's lease are conditional updates of the same
+     * `Workspace` row, so they are serialised by DynamoDB: if the lease landed
+     * first this move fails, and if this move landed first the lease fails
+     * before its invocation has written anything. Without it, an invocation
+     * inside a `CopyObject` would land its bytes after the prefix had been
+     * emptied and the hold let go — a copy of the workspace in the bucket that
+     * nothing guards and no purge would ever find.
+     */
     try {
-      await db.send(new UpdateCommand(advanceTransferHold({ transferId: exportId, step })))
+      await db.send(new UpdateCommand(advanceTransferHold({ transferId: exportId, step, now })))
       console.log(JSON.stringify({ event: 'export.deleting', exportId, from: hold.transferPhase }))
     } catch (error) {
       if (!isConditionFailed(error)) throw error
+      const since = holdOf(await readWorkspace())
+      if (since?.transferId === exportId && since.transferLeaseUntil && since.transferLeaseUntil > now) {
+        throw refuse(
+          `an invocation of export ${exportId} may still be writing its archive; nothing was deleted. Invoke` +
+            ` delete again after ${since.transferLeaseUntil}`,
+          { reason: 'writer-leased', exportId, leaseUntil: since.transferLeaseUntil },
+        )
+      }
     }
     hold = holdOf(await readWorkspace())
     if (hold && hold.transferId !== exportId) {

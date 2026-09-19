@@ -158,8 +158,25 @@ const tombstone = async (title: string) => {
   return target
 }
 
+/**
+ * A hold whose writer has already gone: the lease is in the past, so the phase
+ * moves below are not held up by it. What these tests are about is the purge's
+ * own condition, which asks only whether a hold exists at all.
+ */
 const hold = (kind: TransferKind, transferId: string) =>
-  db.send(new UpdateCommand(acquireTransferHold({ kind, transferId, since: new Date().toISOString() })))
+  db.send(
+    new UpdateCommand(
+      acquireTransferHold({
+        kind,
+        transferId,
+        since: new Date().toISOString(),
+        leaseUntil: '2020-01-01T00:00:00.000Z',
+      }),
+    ),
+  )
+
+/** Now, for the moves that have to wait out a writer's lease. */
+const past = () => new Date().toISOString()
 
 /** Whatever a test left behind, taken off without going through the phases. */
 const clearHold = () =>
@@ -398,7 +415,7 @@ describe.skipIf(!available)('the hold itself', () => {
     ).toBe(true)
     expect(
       await conditionFailed(
-        db.send(new UpdateCommand(advanceTransferHold({ transferId: 'export-a', step: 'exported->deleting' }))),
+        db.send(new UpdateCommand(advanceTransferHold({ transferId: 'export-a', step: 'exported->deleting', now: past() }))),
       ),
     ).toBe(true)
     expect((await workspaceRow())?.transferPhase).toBe('exporting')
@@ -411,7 +428,7 @@ describe.skipIf(!available)('the hold itself', () => {
         db.send(new UpdateCommand(advanceTransferHold({ transferId: 'export-a', step: 'exporting->exported' }))),
       ),
     ).toBe(true)
-    await db.send(new UpdateCommand(advanceTransferHold({ transferId: 'export-a', step: 'exported->deleting' })))
+    await db.send(new UpdateCommand(advanceTransferHold({ transferId: 'export-a', step: 'exported->deleting', now: past() })))
 
     // An import's release does not match an export's phase, nor another id.
     expect(
@@ -439,7 +456,7 @@ describe.skipIf(!available)('the hold itself', () => {
     // An export's move is not an import's.
     expect(
       await conditionFailed(
-        db.send(new UpdateCommand(advanceTransferHold({ transferId: 'import-a', step: 'exporting->deleting' }))),
+        db.send(new UpdateCommand(advanceTransferHold({ transferId: 'import-a', step: 'exporting->deleting', now: past() }))),
       ),
     ).toBe(true)
     await db.send(new UpdateCommand(advanceTransferHold({ transferId: 'import-a', step: 'importing->cleanup' })))
@@ -455,7 +472,7 @@ describe.skipIf(!available)('the hold itself', () => {
     expect(await refusal(call('Mutation', 'purgeObject', { objectId: live.objectId }))).toMatch(/held by a workspace transfer/)
     expect(await refusal(call('Mutation', 'purgeObject', { objectId: gone.objectId }))).toMatch(/held by a workspace transfer/)
 
-    await db.send(new UpdateCommand(advanceTransferHold({ transferId: 'export-released', step: 'exporting->deleting' })))
+    await db.send(new UpdateCommand(advanceTransferHold({ transferId: 'export-released', step: 'exporting->deleting', now: past() })))
     await db.send(new UpdateCommand(releaseTransferHold({ kind: 'export', transferId: 'export-released' })))
 
     const treeBefore = Number((await workspaceRow())?.treeVersion)

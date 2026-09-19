@@ -9,9 +9,11 @@ import {
   serialise,
   sha256Hex,
   treePath,
+  treeProblems,
   verifyArchive,
 } from './export-format'
-import type { ArchiveCounts, ArchiveObject, Manifest, MarkdownNode } from './export-format'
+import type { ArchiveCounts, ArchiveObject, Manifest, MarkdownNode, TreeNode } from './export-format'
+import { MAX_ANCESTOR_HOPS } from './constants'
 
 /**
  * The verifier, one rule at a time.
@@ -351,6 +353,67 @@ describe('verifyArchive', () => {
     })
   })
 
+  /**
+   * A tree the deployment never had, made of object-sized snapshots taken at
+   * different moments. None of these is a state an import could restore, and
+   * none of them is visible from any one object on its own.
+   */
+  it('names a loop the archive holds even though no read ever saw one', async () => {
+    const objects = baseObjects()
+    // dir-1 is under file-1's parent; file-1 says it is under dir-1.
+    objects[0]!.file!.parentObjectId = 'dir-2'
+    objects.push({
+      objectId: 'dir-2',
+      kind: 'directory',
+      title: 'other',
+      tags: [],
+      currentRevisionId: 'd2-r1',
+      createdAt: 't',
+      updatedAt: 't',
+      file: { parentObjectId: 'dir-1' },
+      revisions: [{ revisionId: 'd2-r1', createdAt: 't', createdByActorId: 'a', content: '' }],
+    })
+    const problems = await problemsOf(build(objects))
+    expect(problems).toContainEqual({
+      path: objectPath('dir-1'),
+      problem: 'the tree loops: dir-1 → dir-2 → dir-1',
+    })
+    expect(problems).toContainEqual({
+      path: objectPath('dir-2'),
+      problem: 'the tree loops: dir-2 → dir-1 → dir-2',
+    })
+  })
+
+  it('names a live file left hanging from a directory that is gone', async () => {
+    const objects = baseObjects()
+    objects[0]!.deletedAt = '2026-09-04T00:00:00.000Z'
+    const problems = await problemsOf(build(objects, (_f, manifest) => {
+      manifest.counts.tombstones += 1
+    }))
+    expect(problems).toContainEqual({
+      path: objectPath('file-1'),
+      problem: 'its ancestor dir-1 is gone, so nothing could reach this again',
+    })
+  })
+
+  it('names a node whose parent is not a directory at all', async () => {
+    const objects = baseObjects()
+    objects[1]!.file!.parentObjectId = 'eph-1'
+    expect(await problemsOf(build(objects))).toContainEqual({
+      path: objectPath('file-1'),
+      problem: 'its parent eph-1 is a file, not a directory',
+    })
+  })
+
+  it('names a live file in the tree with no parent recorded at all', async () => {
+    const objects = baseObjects()
+    delete objects[1]!.file!.parentObjectId
+    expect(await problemsOf(build(objects))).toContainEqual({
+      path: objectPath('file-1'),
+      problem: 'a file in the tree with no parent',
+    })
+  })
+
   it('names a redacted revision that still carries a body', async () => {
     const objects = baseObjects()
     objects[4]!.revisions[0]!.content = 'the secret'
@@ -478,5 +541,61 @@ describe('markdown', () => {
     expect(index).toContain('- /old.png (bytes expired)')
     expect(index).toContain('- [hello](notes/n.md)')
     expect(index).not.toContain('gone')
+  })
+})
+
+describe('the tree on its own', () => {
+  const node = (objectId: string, parentObjectId?: string, over: Partial<TreeNode> = {}): TreeNode => ({
+    objectId,
+    kind: 'directory',
+    parentObjectId,
+    deleted: false,
+    ...over,
+  })
+
+  const map = (nodes: TreeNode[]) => new Map(nodes.map((entry) => [entry.objectId, entry]))
+
+  it('is content with a tree', () => {
+    expect(
+      treeProblems(
+        map([
+          node('a', 'root'),
+          node('b', 'a'),
+          node('c', 'b', { kind: 'file' }),
+          // A tombstone may hang from anything, including another tombstone.
+          node('gone', 'also-gone', { deleted: true }),
+          // Notes and tasks are not in the tree and are not asked about it.
+          node('note', undefined, { kind: 'note' }),
+        ]),
+      ),
+    ).toEqual([])
+  })
+
+  /**
+   * The depth every ancestor walk in this system stops at. An archive deeper
+   * than that holds a tree the deployment's own reads would refuse to follow,
+   * so it is named here rather than after an import has written it.
+   */
+  it('refuses a tree deeper than any walk here follows', () => {
+    const chain = [node('d0', 'root')]
+    for (let level = 1; level <= MAX_ANCESTOR_HOPS + 2; level += 1) {
+      chain.push(node(`d${level}`, `d${level - 1}`))
+    }
+    const problems = treeProblems(map(chain))
+    expect(problems.map((problem) => problem.objectId)).toEqual([
+      `d${MAX_ANCESTOR_HOPS + 1}`,
+      `d${MAX_ANCESTOR_HOPS + 2}`,
+    ])
+    expect(problems[0]!.problem).toBe(
+      `more than ${MAX_ANCESTOR_HOPS} levels below the root, which no ancestor walk here follows`,
+    )
+    // One level shallower is a tree this is content with.
+    expect(treeProblems(map(chain.slice(0, MAX_ANCESTOR_HOPS + 1)))).toEqual([])
+  })
+
+  it('names an ancestor that is not in the archive at all', () => {
+    expect(treeProblems(map([node('a', 'elsewhere')]))).toEqual([
+      { objectId: 'a', problem: 'its ancestor elsewhere is not in the archive' },
+    ])
   })
 })
