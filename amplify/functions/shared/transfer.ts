@@ -101,6 +101,8 @@ export const acquireTransferHold = (args: {
   since: string
   /** When this invocation stops claiming the right to write. See `transferLease`. */
   leaseUntil: string
+  /** Which invocation is claiming it. See `transferLease`. */
+  leaseOwner: string
 }): UpdateCommandInput => {
   const phase = known(TRANSFER_START, args.kind, 'kind')
   if (!args.transferId) throw new Error('a transfer hold needs a transferId')
@@ -113,7 +115,7 @@ export const acquireTransferHold = (args: {
     // exists to close.
     UpdateExpression:
       'SET transferKind = :kind, transferId = :id, transferSince = :since, transferPhase = :phase,' +
-      ' transferLeaseUntil = :lease',
+      ' transferLeaseUntil = :lease, transferLeaseOwner = :owner',
     ConditionExpression: 'attribute_exists(workspaceId) AND attribute_not_exists(transferId)',
     ExpressionAttributeValues: {
       ':kind': args.kind,
@@ -121,6 +123,7 @@ export const acquireTransferHold = (args: {
       ':since': args.since,
       ':phase': phase,
       ':lease': args.leaseUntil,
+      ':owner': args.leaseOwner,
     },
   }
 }
@@ -130,38 +133,84 @@ export const transferLeaseUntil = (now: Date): string =>
   new Date(now.getTime() + TRANSFER_LEASE_MS).toISOString()
 
 /**
- * An invocation's claim to be the one writing this transfer's archive.
+ * One invocation's claim to be the one writing this transfer's archive.
  *
  * Taken before the first write of every invocation that carries a transfer on,
- * and conditioned on the phase the work happens in — so an invocation that
+ * and it is **exclusive**: an invocation of the same transfer that is still
+ * inside its own lease keeps everybody else out, itself included on a second
+ * attempt, until it hands the lease back or the lease runs out.
+ *
+ * Both halves of that matter, and the second is why the owner exists. The phase
+ * alone would let two invocations of one `exportId` — a retry beside the
+ * original, a person invoking twice — both take the lease and write. The ETag
+ * on `progress.json` makes one of them lose, but only *after* both have written
+ * object files and bytes: the loser can have overwritten an object the winner
+ * had already hashed into its manifest, and the archive then fails its own
+ * verification while the export reports success.
+ *
+ * Conditioned on the phase the work happens in as well, so an invocation that
  * arrives after a `delete` has moved the phase fails here, **before it has
  * written anything**, rather than landing bytes in a prefix that is being
  * emptied.
  *
- * That is the whole of the serialisation, and it works because both sides are
- * conditional updates of the same `Workspace` row: if the writer's lease lands
- * first, the delete's move into `deleting` fails its own `transferLeaseUntil`
- * condition and refuses; if the delete's move lands first, this fails its phase
- * condition. One of the two always loses, and neither loses after the fact.
+ * All of it works because every side is a conditional update of the same
+ * `Workspace` row: whichever lands first, the others see it and lose, and
+ * nobody loses after the fact.
  *
  * It is not renewed. `TRANSFER_LEASE_MS` is longer than an invocation can live,
- * so one lease covers everything this invocation could still be doing.
+ * so one lease covers everything this invocation could still be doing — and an
+ * invocation that returns at all gives it back with `standDownTransferLease`,
+ * so only one that was killed leaves anybody waiting.
  */
 export const transferLease = (args: {
   kind: TransferKind
   transferId: string
+  owner: string
   until: string
+  now: string
 }): UpdateCommandInput => {
   const phase = known(TRANSFER_START, args.kind, 'kind')
   if (!args.transferId) throw new Error('a transfer lease needs a transferId')
+  if (!args.owner) throw new Error('a transfer lease needs an owner')
   return {
     TableName: workspaceTable(),
     Key: { workspaceId: WORKSPACE_ID },
-    UpdateExpression: 'SET transferLeaseUntil = :lease',
-    ConditionExpression: 'transferId = :id AND transferPhase = :phase',
-    ExpressionAttributeValues: { ':id': args.transferId, ':phase': phase, ':lease': args.until },
+    UpdateExpression: 'SET transferLeaseUntil = :lease, transferLeaseOwner = :owner',
+    ConditionExpression:
+      'transferId = :id AND transferPhase = :phase AND (attribute_not_exists(transferLeaseUntil)' +
+      ' OR transferLeaseUntil < :now OR transferLeaseOwner = :owner)',
+    ExpressionAttributeValues: {
+      ':id': args.transferId,
+      ':phase': phase,
+      ':lease': args.until,
+      ':owner': args.owner,
+      ':now': args.now,
+    },
   }
 }
+
+/**
+ * Hands the lease back, so that the next invocation need not wait it out.
+ *
+ * Done on every way out of an invocation that took one — finished, out of
+ * budget, refused, or failed — because the lease is long on purpose: it has to
+ * cover an invocation that was killed without warning, and a killed one is the
+ * only case anybody should have to wait twenty minutes for.
+ *
+ * Conditioned on the owner, so an invocation whose lease had already run out
+ * and been taken by somebody else cannot take that somebody's claim away on its
+ * way out of the door.
+ */
+export const standDownTransferLease = (args: {
+  transferId: string
+  owner: string
+}): UpdateCommandInput => ({
+  TableName: workspaceTable(),
+  Key: { workspaceId: WORKSPACE_ID },
+  UpdateExpression: 'REMOVE transferLeaseUntil, transferLeaseOwner',
+  ConditionExpression: 'transferId = :id AND transferLeaseOwner = :owner',
+  ExpressionAttributeValues: { ':id': args.transferId, ':owner': args.owner },
+})
 
 /**
  * Moves a held transfer from one phase to the next.
@@ -213,7 +262,8 @@ export const releaseTransferHold = (args: {
     TableName: workspaceTable(),
     Key: { workspaceId: WORKSPACE_ID },
     UpdateExpression:
-      'REMOVE transferKind, transferId, transferSince, transferPhase, transferLeaseUntil',
+      'REMOVE transferKind, transferId, transferSince, transferPhase, transferLeaseUntil,' +
+      ' transferLeaseOwner',
     ConditionExpression: 'transferId = :id AND transferPhase = :expected',
     ExpressionAttributeValues: { ':id': args.transferId, ':expected': expected },
   }
@@ -225,6 +275,7 @@ export type HeldTransfer = {
   transferPhase?: string
   transferSince?: string
   transferLeaseUntil?: string
+  transferLeaseOwner?: string
 }
 
 /**
@@ -254,5 +305,6 @@ export const heldTransfer = (item: unknown): HeldTransfer | undefined => {
     transferPhase: text('transferPhase'),
     transferSince: text('transferSince'),
     transferLeaseUntil: text('transferLeaseUntil'),
+    transferLeaseOwner: text('transferLeaseOwner'),
   }
 }

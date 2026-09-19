@@ -22,6 +22,7 @@ import {
   dropFile,
   expireWriterLease,
   exportToCompletion,
+  leaveALeaseBehind,
   failureOf,
   fileNode,
   json,
@@ -381,18 +382,8 @@ describe.skipIf(!available)('the phases of an export', () => {
     await deleteToCompletion(fx, started.exportId)
   })
 
-  /**
-   * A finished archive whose writer is no longer claiming to be writing.
-   *
-   * The cases below invoke `delete` directly, to watch it die part-way, and a
-   * delete refuses while an invocation's lease still runs — which is the
-   * subject of its own suite further down. Here the wait is written away.
-   */
-  const exported = async (): Promise<string> => {
-    const { exportId } = await exportToCompletion(fx)
-    await expireWriterLease(fx)
-    return exportId
-  }
+  /** A finished archive. Its writer handed the lease back on its way out, so a delete may begin at once. */
+  const exported = async (): Promise<string> => (await exportToCompletion(fx)).exportId
 
   it('finishes a delete interrupted just after it recorded deleting', async () => {
     const exportId = await exported()
@@ -483,7 +474,7 @@ describe.skipIf(!available)("a delete beside an invocation that is still writing
     return { released, release, reached }
   }
 
-  it('refuses the delete while the lease runs, and deletes once it has run out', async () => {
+  it('refuses the delete while the lease runs, and deletes the moment it is handed back', async () => {
     const target = await dropFile(fx, 'in-flight.txt', 'bytes still being copied')
     const copy = heldCopy()
     const running = exportToCompletion(fx)
@@ -500,14 +491,12 @@ describe.skipIf(!available)("a delete beside an invocation that is still writing
     const finished = await running
     expect(finished.exportId).toBe(exportId)
     expect((await verifyFiles(archiveOf(fx, exportId))).ok).toBe(true)
+    // The invocation that finished it gave the lease up on its way out, so
+    // nobody waits the window out for an invocation that is demonstrably over.
+    const afterwards = await workspaceRow(fx)
+    expect(afterwards?.transferLeaseUntil).toBeUndefined()
+    expect(afterwards?.transferLeaseOwner).toBeUndefined()
 
-    // A delete is still refused while the lease stands, even once the archive
-    // is finished: the invocation that wrote it could still be running.
-    expect(await failureOf(fx.runExport({ mode: 'delete', exportId }, Date.now() + 60_000))).toMatch(
-      /may still be writing its archive/,
-    )
-
-    await expireWriterLease(fx)
     const { last } = await deleteToCompletion(fx, exportId)
     expect(last).toMatchObject({ complete: true, released: true })
     expect(versionsUnder(fx, exportId)).toBe(0)
@@ -527,7 +516,6 @@ describe.skipIf(!available)("a delete beside an invocation that is still writing
   it('writes nothing from an invocation that arrives after the delete moved the phase', async () => {
     const started = await fx.runExport({ mode: 'export' }, Date.now() - 1)
     expect(started.complete).toBe(false)
-    await expireWriterLease(fx)
 
     // The delete gets as far as recording `deleting` and then dies.
     fx.fake.onRequest = (event: S3Event) => {
@@ -615,3 +603,104 @@ describe.skipIf(!available)('an export of a tree that moved underneath it', () =
     await deleteToCompletion(fx, second)
   }, 180_000)
 })
+
+describe.skipIf(!available)('two invocations of one export', () => {
+  /**
+   * The second one must not write a single file.
+   *
+   * The compare-and-swap on `progress.json` is not enough on its own, and the
+   * archive this would leave is the reason: two invocations that both got past
+   * it would each write `objects/X.json` and its bytes, and the one that
+   * finished would list in its manifest the hash of a file the other had since
+   * replaced. That archive reports `complete: true` and fails its own
+   * verification, which is the one outcome an export must never produce.
+   *
+   * So the first one is stopped inside the PUT of an object file — really
+   * inside it, with the response held open — and the second is invoked against
+   * the same id while it is there.
+   */
+  it('refuses the second while the first is inside a write, and writes nothing from it', async () => {
+    const started = await fx.runExport({ mode: 'export' }, Date.now() - 1)
+    expect(started.complete).toBe(false)
+
+    let release!: () => void
+    let arrived!: () => void
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const reached = new Promise<void>((resolve) => {
+      arrived = resolve
+    })
+    fx.fake.onRequest = async (event: S3Event) => {
+      if (event.operation !== 'put' || !event.key.includes('/objects/')) return
+      fx.fake.onRequest = undefined
+      arrived()
+      await held
+    }
+
+    const first = fx.runExport({ mode: 'export', exportId: started.exportId }, Date.now() + 60_000)
+    await reached
+
+    const before = versionsUnder(fx, started.exportId)
+    const said = await failureOf(fx.runExport({ mode: 'export', exportId: started.exportId }, Date.now() + 60_000))
+    expect(said).toMatch(/^export refused: another invocation of export .* may still be writing its archive/)
+    expect(said).toContain('Invoke again after')
+    // Nothing at all: not an object, not a byte, not a place.
+    expect(versionsUnder(fx, started.exportId)).toBe(before)
+
+    release()
+    const finished = await first
+    expect(finished.complete).toBe(true)
+    const files = archiveOf(fx, started.exportId)
+    expect((await verifyFiles(files)).ok).toBe(true)
+
+    await deleteToCompletion(fx, started.exportId)
+  }, 120_000)
+
+  it('carries straight on from an invocation that ran out of budget', async () => {
+    const started = await fx.runExport({ mode: 'export' }, Date.now() - 1)
+    expect(started.complete).toBe(false)
+    // Out of budget is an ordinary end, so the lease is already back.
+    const between = await workspaceRow(fx)
+    expect(between?.transferLeaseUntil).toBeUndefined()
+
+    // And the next invocation is not made to wait for anything.
+    const next = await fx.runExport({ mode: 'export', exportId: started.exportId }, Date.now() - 1)
+    expect(next).toMatchObject({ complete: false, exportId: started.exportId, phase: 'exporting' })
+
+    const { last } = await exportToCompletionFrom(started.exportId)
+    expect(last.complete).toBe(true)
+    await deleteToCompletion(fx, started.exportId)
+  }, 120_000)
+
+  it('waits out the lease of an invocation that was killed, and then carries on', async () => {
+    const started = await fx.runExport({ mode: 'export' }, Date.now() - 1)
+    const until = new Date(Date.now() + 20 * 60 * 1000).toISOString()
+    await leaveALeaseBehind(fx, until)
+
+    const said = await failureOf(fx.runExport({ mode: 'export', exportId: started.exportId }, Date.now() + 60_000))
+    expect(said).toBe(
+      `export refused: another invocation of export ${started.exportId} may still be writing its archive;` +
+        ` nothing was written. Invoke again after ${until}`,
+    )
+    // A delete is held off by the same lease, for the same reason.
+    expect(await failureOf(fx.runExport({ mode: 'delete', exportId: started.exportId }, Date.now() + 60_000))).toMatch(
+      /may still be writing its archive/,
+    )
+
+    await expireWriterLease(fx)
+    const { last } = await exportToCompletionFrom(started.exportId)
+    expect(last.complete).toBe(true)
+    expect((await verifyFiles(archiveOf(fx, started.exportId))).ok).toBe(true)
+    await deleteToCompletion(fx, started.exportId)
+  }, 120_000)
+})
+
+/** Invokes one export, by id, until it says it is done. */
+const exportToCompletionFrom = async (exportId: string) => {
+  for (let invocation = 0; invocation < 200; invocation += 1) {
+    const last = await fx.runExport({ mode: 'export', exportId }, Date.now() + 60_000)
+    if (last.complete) return { last, invocations: invocation + 1 }
+  }
+  throw new Error('the export did not finish')
+}

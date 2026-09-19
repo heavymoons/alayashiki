@@ -10,6 +10,7 @@ import {
   advanceTransferHold,
   heldTransfer,
   releaseTransferHold,
+  standDownTransferLease,
   transferLease,
   transferLeaseUntil,
 } from './transfer'
@@ -42,12 +43,13 @@ describe('taking a hold', () => {
       transferId: 'x1',
       since: '2026-09-17T00:00:00.000Z',
       leaseUntil: '2026-09-17T00:20:00.000Z',
+      leaseOwner: 'invocation-1',
     })
     expect(command.TableName).toBe('Workspace-test')
     expect(command.Key).toEqual({ workspaceId: 'ws-default' })
     expect(command.UpdateExpression).toBe(
       'SET transferKind = :kind, transferId = :id, transferSince = :since, transferPhase = :phase,' +
-        ' transferLeaseUntil = :lease',
+        ' transferLeaseUntil = :lease, transferLeaseOwner = :owner',
     )
     expect(command.ConditionExpression).toContain('attribute_not_exists(transferId)')
     // An update creates what is not there; a hold on a workspace that was never
@@ -59,12 +61,13 @@ describe('taking a hold', () => {
       ':since': '2026-09-17T00:00:00.000Z',
       ':phase': 'exporting',
       ':lease': '2026-09-17T00:20:00.000Z',
+      ':owner': 'invocation-1',
     })
   })
 
   it('starts each kind in its own first phase, and nowhere else', () => {
     expect(
-      acquireTransferHold({ kind: 'import', transferId: 'i1', since: 't', leaseUntil: 'l' })
+      acquireTransferHold({ kind: 'import', transferId: 'i1', since: 't', leaseUntil: 'l', leaseOwner: 'o' })
         .ExpressionAttributeValues?.[':phase'],
     ).toBe('importing')
     expect(Object.keys(TRANSFER_START).sort()).toEqual([...TRANSFER_KINDS].sort())
@@ -72,14 +75,14 @@ describe('taking a hold', () => {
 
   it('refuses a kind that is not one', () => {
     expect(() =>
-      acquireTransferHold({ kind: 'backup' as never, transferId: 'x', since: 't', leaseUntil: 'l' }),
+      acquireTransferHold({ kind: 'backup' as never, transferId: 'x', since: 't', leaseUntil: 'l', leaseOwner: 'o' }),
     ).toThrow(/not a transfer kind/)
   })
 
   it('refuses an empty id, which the conditions below could never match', () => {
-    expect(() => acquireTransferHold({ kind: 'export', transferId: '', since: 't', leaseUntil: 'l' })).toThrow(
-      /transferId/,
-    )
+    expect(() =>
+      acquireTransferHold({ kind: 'export', transferId: '', since: 't', leaseUntil: 'l', leaseOwner: 'o' }),
+    ).toThrow(/transferId/)
   })
 })
 
@@ -166,7 +169,7 @@ describe('letting a hold go', () => {
   it('removes every attribute, from the phase that deletes the archive', () => {
     const command = releaseTransferHold({ kind: 'export', transferId: 'x1' })
     expect(command.UpdateExpression).toBe(
-      'REMOVE transferKind, transferId, transferSince, transferPhase, transferLeaseUntil',
+      'REMOVE transferKind, transferId, transferSince, transferPhase, transferLeaseUntil, transferLeaseOwner',
     )
     expect(command.ConditionExpression).toBe('transferId = :id AND transferPhase = :expected')
     expect(command.ExpressionAttributeValues).toEqual({ ':id': 'x1', ':expected': 'deleting' })
@@ -185,15 +188,42 @@ describe('letting a hold go', () => {
 })
 
 describe("an invocation's lease on the hold", () => {
+  const lease = (over: Partial<Parameters<typeof transferLease>[0]> = {}) =>
+    transferLease({ kind: 'export', transferId: 'x1', owner: 'inv-1', until: 'T', now: 'N', ...over })
+
   it('is conditioned on the phase the work happens in, so a delete that moved it wins', () => {
-    const command = transferLease({ kind: 'export', transferId: 'x1', until: 'T' })
-    expect(command.UpdateExpression).toBe('SET transferLeaseUntil = :lease')
-    expect(command.ConditionExpression).toBe('transferId = :id AND transferPhase = :phase')
-    expect(command.ExpressionAttributeValues).toEqual({ ':id': 'x1', ':phase': 'exporting', ':lease': 'T' })
-    expect(transferLease({ kind: 'import', transferId: 'i1', until: 'T' }).ExpressionAttributeValues?.[':phase']).toBe(
-      'importing',
+    const command = lease()
+    expect(command.UpdateExpression).toBe('SET transferLeaseUntil = :lease, transferLeaseOwner = :owner')
+    expect(command.ConditionExpression).toContain('transferId = :id AND transferPhase = :phase')
+    expect(command.ExpressionAttributeValues).toEqual({
+      ':id': 'x1',
+      ':phase': 'exporting',
+      ':lease': 'T',
+      ':owner': 'inv-1',
+      ':now': 'N',
+    })
+    expect(lease({ kind: 'import', transferId: 'i1' }).ExpressionAttributeValues?.[':phase']).toBe('importing')
+    expect(() => lease({ transferId: '' })).toThrow(/transferId/)
+    expect(() => lease({ owner: '' })).toThrow(/owner/)
+  })
+
+  /**
+   * The exclusion the ETag on `progress.json` cannot provide: that one catches
+   * the second invocation only after both have written files, by which time the
+   * archive holds one invocation's objects under another's manifest.
+   */
+  it('cannot be taken from an invocation that still holds it', () => {
+    expect(lease().ConditionExpression).toBe(
+      'transferId = :id AND transferPhase = :phase AND (attribute_not_exists(transferLeaseUntil)' +
+        ' OR transferLeaseUntil < :now OR transferLeaseOwner = :owner)',
     )
-    expect(() => transferLease({ kind: 'export', transferId: '', until: 'T' })).toThrow(/transferId/)
+  })
+
+  it('is handed back on the way out, and only by whoever holds it', () => {
+    const command = standDownTransferLease({ transferId: 'x1', owner: 'inv-1' })
+    expect(command.UpdateExpression).toBe('REMOVE transferLeaseUntil, transferLeaseOwner')
+    expect(command.ConditionExpression).toBe('transferId = :id AND transferLeaseOwner = :owner')
+    expect(command.ExpressionAttributeValues).toEqual({ ':id': 'x1', ':owner': 'inv-1' })
   })
 
   /**
@@ -218,13 +248,16 @@ describe('reading the hold off a refused row', () => {
         transferKind: { S: 'export' },
         transferPhase: { S: 'exported' },
         transferSince: { S: 't' },
+        transferLeaseUntil: { S: 'l' },
+        transferLeaseOwner: { S: 'inv-1' },
       }),
     ).toEqual({
       transferId: 'x1',
       transferKind: 'export',
       transferPhase: 'exported',
       transferSince: 't',
-      transferLeaseUntil: undefined,
+      transferLeaseUntil: 'l',
+      transferLeaseOwner: 'inv-1',
     })
   })
 

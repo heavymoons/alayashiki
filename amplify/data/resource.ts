@@ -127,6 +127,19 @@ const schema = a
          * taken once rather than renewed.
          */
         transferLeaseUntil: a.string(),
+        /**
+         * Which invocation that claim belongs to.
+         *
+         * Two invocations of one transfer — a retry beside the original, a
+         * person invoking twice — would otherwise both take the lease and
+         * write: the compare-and-swap on the archive's own progress file only
+         * catches the second of them after both have written files, leaving a
+         * manifest that describes one of them and files from the other. The
+         * owner is what makes the lease exclusive, and what lets an invocation
+         * that returns hand it straight back instead of leaving the next one to
+         * wait the whole window out.
+         */
+        transferLeaseOwner: a.string(),
         transferPhase: a.enum([...TRANSFER_PHASES]),
         createdAt: a.string().required(),
       })

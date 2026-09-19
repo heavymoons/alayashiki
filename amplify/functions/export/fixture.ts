@@ -296,27 +296,43 @@ export const purgeCompletely = async (fx: ExportFixture, objectId: string): Prom
 // ---------------------------------------------------------------------------
 
 /**
- * Writes away the wait a person would sit out.
+ * An invocation that was killed without handing its lease back.
  *
- * An invocation leases the hold for longer than a Lambda can live, so a
- * `delete` right after an export is refused until that lease runs out. In life
- * the minutes pass; here the row is moved back, which is the one part of the
- * sequence a test has to fake. The refusal itself is asserted where it belongs,
- * in the suite about the lease.
+ * The only case anybody has to wait a lease out, since an invocation that
+ * returns at all gives it up — so it is the one a test has to arrange, and the
+ * way to arrange it is to put a live lease on the row under somebody else's
+ * name.
  */
-export const expireWriterLease = async (fx: ExportFixture): Promise<void> => {
+export const leaveALeaseBehind = async (fx: ExportFixture, until: string): Promise<string> => {
+  const owner = `killed-invocation-${until}`
   await fx.db.send(
     new UpdateCommand({
       TableName: fx.table('Workspace'),
       Key: { workspaceId: WORKSPACE_ID },
-      UpdateExpression: 'SET transferLeaseUntil = :past',
+      UpdateExpression: 'SET transferLeaseUntil = :until, transferLeaseOwner = :owner',
       ConditionExpression: 'attribute_exists(transferId)',
-      ExpressionAttributeValues: { ':past': '2020-01-01T00:00:00.000Z' },
+      ExpressionAttributeValues: { ':until': until, ':owner': owner },
     }),
-  ).catch((error: unknown) => {
-    // No hold, so no lease to wait out.
-    if (!(error instanceof Error && error.name === 'ConditionalCheckFailedException')) throw error
-  })
+  )
+  return owner
+}
+
+/** Writes away the wait, for a lease a killed invocation left behind. */
+export const expireWriterLease = async (fx: ExportFixture): Promise<void> => {
+  await fx.db
+    .send(
+      new UpdateCommand({
+        TableName: fx.table('Workspace'),
+        Key: { workspaceId: WORKSPACE_ID },
+        UpdateExpression: 'SET transferLeaseUntil = :past',
+        ConditionExpression: 'attribute_exists(transferId)',
+        ExpressionAttributeValues: { ':past': '2020-01-01T00:00:00.000Z' },
+      }),
+    )
+    .catch((error: unknown) => {
+      // No hold, so no lease to wait out.
+      if (!(error instanceof Error && error.name === 'ConditionalCheckFailedException')) throw error
+    })
 }
 
 export const workspaceRow = async (fx: ExportFixture) =>
@@ -371,7 +387,6 @@ export const deleteToCompletion = async (
   exportId: string,
   deadline: () => number = () => Date.now() + 60_000,
 ): Promise<{ invocations: number; last: ExportResult }> => {
-  await expireWriterLease(fx)
   let invocations = 0
   let last: ExportResult
   do {

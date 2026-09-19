@@ -171,6 +171,7 @@ const hold = (kind: TransferKind, transferId: string) =>
         transferId,
         since: new Date().toISOString(),
         leaseUntil: '2020-01-01T00:00:00.000Z',
+        leaseOwner: 'a-writer-that-has-gone',
       }),
     ),
   )

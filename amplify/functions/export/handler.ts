@@ -60,6 +60,7 @@ import {
   acquireTransferHold,
   advanceTransferHold,
   releaseTransferHold,
+  standDownTransferLease,
   transferLease,
   transferLeaseUntil,
 } from '../shared/transfer'
@@ -211,19 +212,22 @@ const holdOf = (workspace: Record<string, unknown> | undefined) =>
         transferPhase: String(workspace.transferPhase ?? ''),
         transferSince: String(workspace.transferSince ?? ''),
         transferLeaseUntil: workspace.transferLeaseUntil ? String(workspace.transferLeaseUntil) : undefined,
+        transferLeaseOwner: workspace.transferLeaseOwner ? String(workspace.transferLeaseOwner) : undefined,
       }
     : undefined
 
 /**
- * That this export still holds the workspace in `exporting`.
+ * That this invocation is still the one writing this export.
  *
- * Asked before every save of the place, because `delete` can be invoked while
- * an export is running: it moves the phase to `deleting` and empties the
- * prefix, and an export that did not look would go on writing into a prefix
- * whose hold is about to be released. Looking costs a point read per object and
- * narrows that to the one object in flight.
+ * Asked before every save of the place, because two things can happen beside a
+ * running export. A `delete` moves the phase to `deleting`, empties the prefix
+ * and releases the hold — and an export that did not look would go on writing
+ * into a prefix nothing guards any more. And an invocation whose own lease had
+ * run out can find another one carrying the same export on, in which case the
+ * one to stop is this one. Looking costs a point read per object, and narrows
+ * both to the object in flight.
  */
-const assertStillExporting = async (exportId: string): Promise<void> => {
+const assertStillExporting = async (exportId: string, owner: string): Promise<void> => {
   const hold = holdOf(await readWorkspace())
   if (hold?.transferId !== exportId || hold.transferKind !== 'export' || hold.transferPhase !== 'exporting') {
     throw conflict(
@@ -231,6 +235,44 @@ const assertStillExporting = async (exportId: string): Promise<void> => {
         ` (now: ${hold ? `${hold.transferKind} ${hold.transferId} ${hold.transferPhase}` : 'no hold'})`,
       { exportId, hold },
     )
+  }
+  if (hold.transferLeaseOwner !== owner) {
+    throw conflict(
+      `another invocation of export ${exportId} has taken it on; this one stops before writing anything else`,
+      { exportId, hold },
+    )
+  }
+}
+
+/**
+ * Hands this invocation's lease back, whatever it is on its way out of.
+ *
+ * Every return from an invocation goes through here — finished, out of budget,
+ * refused, failed — so that the next invocation and `delete` need not wait the
+ * window out. Only an invocation that was killed leaves anybody waiting, which
+ * is what the window is long for.
+ *
+ * It never raises. The lease not being ours any more is the ordinary end of an
+ * export that released its whole hold; anything else is worth a line in the log
+ * and is not worth losing the answer the caller came for.
+ */
+const standDownLease = async (exportId: string, owner: string): Promise<void> => {
+  try {
+    await db.send(new UpdateCommand(standDownTransferLease({ transferId: exportId, owner })))
+  } catch (error) {
+    if (isConditionFailed(error)) return
+    console.error(
+      JSON.stringify({ event: 'export.lease_stuck', exportId, message: String(error) }),
+    )
+  }
+}
+
+/** The work of one invocation, with its lease given back however that work ends. */
+const withLease = async <T>(exportId: string, owner: string, work: () => Promise<T>): Promise<T> => {
+  try {
+    return await work()
+  } finally {
+    await standDownLease(exportId, owner)
   }
 }
 
@@ -839,7 +881,7 @@ const readFlag = async (phase: string): Promise<string | undefined> => {
  * because a purge that commits after this read is refused by the hold, and one
  * that committed before it is in this read.
  */
-const beginExport = async (deadline: number): Promise<ExportResult> => {
+const beginExport = async (deadline: number, owner: string): Promise<ExportResult> => {
   const workspace = await readWorkspace()
   if (!workspace) throw refuse('this deployment has no Workspace row')
   if (workspace.purpose !== 'personal') {
@@ -876,6 +918,7 @@ const beginExport = async (deadline: number): Promise<ExportResult> => {
           since: startedAt,
           // Taken with the hold, because the first write follows immediately.
           leaseUntil: transferLeaseUntil(new Date()),
+          leaseOwner: owner,
         }),
       ),
     )
@@ -889,6 +932,22 @@ const beginExport = async (deadline: number): Promise<ExportResult> => {
     throw error
   }
 
+  return withLease(exportId, owner, () => beginHeld(exportId, startedAt, workspace, deadline, owner))
+}
+
+/**
+ * The rest of a new export, once it holds the workspace and is leased.
+ *
+ * Split out so that every way out of it — the purge refusal, a failure, the
+ * ordinary end — gives the lease back, without each of them remembering to.
+ */
+const beginHeld = async (
+  exportId: string,
+  startedAt: string,
+  workspace: Record<string, unknown>,
+  deadline: number,
+  owner: string,
+): Promise<ExportResult> => {
   let job: Record<string, unknown> | undefined
   try {
     job = await openPurgeJob()
@@ -934,10 +993,10 @@ const beginExport = async (deadline: number): Promise<ExportResult> => {
   }
   const etag = await saveProgress(progress, undefined)
   console.log(JSON.stringify({ event: 'export.started', exportId }))
-  return proceed({ progress, etag }, deadline)
+  return proceed({ progress, etag }, deadline, owner)
 }
 
-const continueExport = async (exportId: string, deadline: number): Promise<ExportResult> => {
+const continueExport = async (exportId: string, deadline: number, owner: string): Promise<ExportResult> => {
   const hold = holdOf(await readWorkspace())
   if (!hold || hold.transferId !== exportId || hold.transferKind !== 'export') {
     throw refuse(
@@ -962,20 +1021,43 @@ const continueExport = async (exportId: string, deadline: number): Promise<Expor
   /*
    * The claim to be the one writing, before anything is read or written.
    *
-   * A `delete` invoked at the same moment moves the phase to `deleting`, and
-   * from there it empties the prefix and lets the hold go. This is conditioned
-   * on the phase still being `exporting`, so exactly one of the two wins, and
-   * the loser here has written nothing at all.
+   * Two things can take it away. A `delete` invoked at the same moment moves
+   * the phase to `deleting`, from where it empties the prefix and lets the hold
+   * go. And another invocation of this same export — a retry beside the
+   * original, a person invoking twice — may be inside its own lease, in which
+   * case this one must not write at all: the compare-and-swap on
+   * `progress.json` would catch it only after it had written object files and
+   * bytes over the ones the other invocation had already hashed.
+   *
+   * Either way the loser has written nothing.
    */
+  const at = new Date()
   try {
     await db.send(
       new UpdateCommand(
-        transferLease({ kind: 'export', transferId: exportId, until: transferLeaseUntil(new Date()) }),
+        transferLease({
+          kind: 'export',
+          transferId: exportId,
+          owner,
+          until: transferLeaseUntil(at),
+          now: at.toISOString(),
+        }),
       ),
     )
   } catch (error) {
     if (isConditionFailed(error)) {
       const now = holdOf(await readWorkspace())
+      if (
+        now?.transferId === exportId &&
+        now.transferLeaseUntil &&
+        now.transferLeaseUntil > at.toISOString()
+      ) {
+        throw refuse(
+          `another invocation of export ${exportId} may still be writing its archive; nothing was written.` +
+            ` Invoke again after ${now.transferLeaseUntil}`,
+          { reason: 'leased-elsewhere', exportId, leaseUntil: now.transferLeaseUntil },
+        )
+      }
       throw refuse(
         `export ${exportId} is no longer in phase exporting` +
           `${now ? ` (it is ${now.transferPhase})` : ' (the hold is gone)'}; nothing was written`,
@@ -985,6 +1067,11 @@ const continueExport = async (exportId: string, deadline: number): Promise<Expor
     throw error
   }
 
+  return withLease(exportId, owner, () => continueHeld(exportId, deadline, owner))
+}
+
+/** The rest of a resumed export, once this invocation holds the lease. */
+const continueHeld = async (exportId: string, deadline: number, owner: string): Promise<ExportResult> => {
   const saved = await readProgress(exportId)
   if (!saved) {
     // The hold says the export is part-way, and the only record of how far is
@@ -996,8 +1083,8 @@ const continueExport = async (exportId: string, deadline: number): Promise<Expor
       { reason: 'progress-missing', exportId },
     )
   }
-  saved.progress.invocation = newId()
-  return proceed(saved, deadline)
+  saved.progress.invocation = owner
+  return proceed(saved, deadline, owner)
 }
 
 const suspended = (progress: Progress, written: number): ExportResult => {
@@ -1019,13 +1106,13 @@ const suspended = (progress: Progress, written: number): ExportResult => {
  * The clock is read after each object, never before, so every invocation moves
  * by at least one — a budget too small for one object would otherwise spin.
  */
-const proceed = async (saved: Saved, deadline: number): Promise<ExportResult> => {
+const proceed = async (saved: Saved, deadline: number, owner: string): Promise<ExportResult> => {
   const { progress } = saved
   let etag = saved.etag
   let written = 0
 
   const save = async () => {
-    await assertStillExporting(progress.exportId)
+    await assertStillExporting(progress.exportId, owner)
     etag = await saveProgress(progress, etag)
   }
 
@@ -1182,7 +1269,7 @@ const proceed = async (saved: Saved, deadline: number): Promise<ExportResult> =>
     files: paths.map((path) => ({ path, size: progress.files[path]!.size, sha256: progress.files[path]!.sha256 })),
   }
 
-  await assertStillExporting(progress.exportId)
+  await assertStillExporting(progress.exportId, owner)
   const body = serialise(manifest)
   await s3.send(
     new PutObjectCommand({
@@ -1359,8 +1446,11 @@ export const runExport = async (event: ExportEvent, deadline: number): Promise<E
   const mode = event.mode ?? 'export'
   if (mode === 'delete') return runDelete(requireExportId(event.exportId), deadline)
   if (mode !== 'export') throw refuse(`mode must be export or delete, not ${JSON.stringify(mode)}`)
-  if (event.exportId === undefined) return beginExport(deadline)
-  return continueExport(requireExportId(event.exportId), deadline)
+  // This invocation's name, and nothing else's: it is what the lease is held
+  // under and what every check that this is still the writer compares against.
+  const owner = newId()
+  if (event.exportId === undefined) return beginExport(deadline, owner)
+  return continueExport(requireExportId(event.exportId), deadline, owner)
 }
 
 /**
