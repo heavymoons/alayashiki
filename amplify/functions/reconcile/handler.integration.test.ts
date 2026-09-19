@@ -125,6 +125,41 @@ const rowExists = async (objectId: string, s3Key: string): Promise<boolean> => {
 const write = (key: string) =>
   s3.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: Buffer.from(key) }))
 
+/**
+ * A budget the listing spends, rather than the machine.
+ *
+ * The committed sweep stops on a wall clock, and a test that hands it a
+ * handful of milliseconds is not asking what it does when its budget runs out.
+ * It is asking what this machine manages in a handful of milliseconds — a page
+ * of keys when nothing else is running, and not even the cursor read that
+ * comes before the first listing when four other files are talking to the same
+ * database. That second answer is a different case entirely: the pass declines
+ * at the door without moving, and the run that was supposed to stop in the
+ * middle of a page never started.
+ *
+ * So the budget is made wide enough that nothing ahead of the first listing
+ * can spend it, and the listing is made to spend all of it — the fake bucket
+ * holds the page back until the budget the run was opened with has gone. The
+ * run then stops on the same event on an idle machine and on a busy one, and
+ * it is still the pass's own deadline that stops it: this only decides *when*
+ * the deadline passes, and nothing about what the pass does about it.
+ *
+ * Returns the function that opens a run's budget; call it once per run, as the
+ * `deadline` argument. Clear `fake.onRequest` when the test is done with it.
+ */
+const budgetSpentByListing = (ms: number) => {
+  let deadline = 0
+  fake.onRequest = async (event) => {
+    if (event.operation !== 'list') return
+    const left = deadline - Date.now()
+    if (left > 0) await new Promise((resolve) => setTimeout(resolve, left + 5))
+  }
+  return () => {
+    deadline = Date.now() + ms
+    return deadline
+  }
+}
+
 beforeAll(async () => {
   if (!available) return
   await createTables(client, suffix)
@@ -584,12 +619,14 @@ describe.skipIf(!available)('a backlog larger than one run', () => {
 })
 
 describe.skipIf(!available)('no pass may spend another pass\'s share', () => {
+  /** Named, because the number of runs this can take is a fact about it. */
+  const crowd = 400
   const keyOf = (i: number) => `content/obj-crowd/rev-${String(i).padStart(4, '0')}`
 
   beforeAll(async () => {
     if (!available) return
     fake.reset()
-    for (let i = 0; i < 400; i += 1) {
+    for (let i = 0; i < crowd; i += 1) {
       await write(keyOf(i))
       await reserve({ objectId: 'obj-crowd', s3Key: keyOf(i), state: 'reserved' })
     }
@@ -606,11 +643,34 @@ describe.skipIf(!available)('no pass may spend another pass\'s share', () => {
     expect(first.drained).toBe(false)
     expect(first.settled).toBeGreaterThan(0)
 
+    /*
+     * How many runs this can take, and why the ceiling is where it is.
+     *
+     * The clock is consulted after a row rather than before one, so every run
+     * settles at least one however little it is given — which makes four
+     * hundred rows at most four hundred runs, plus the one that finds the list
+     * empty and says so. That is a fact about the code, the same one the
+     * ephemeral backlog above leans on, and it is the only honest ceiling:
+     * anything lower is a guess at how many rows this machine settles in fifty
+     * milliseconds, and on a loaded one the answer is one. The old cap of two
+     * hundred was such a guess, and it ran out with a hundred and seventy rows
+     * still in the bucket.
+     *
+     * The later runs are given more than the first because the total work does
+     * not change with the budget — four hundred rows cost what they cost — and
+     * a wider one spends fewer queries getting through them. What it does not
+     * change is what is being asserted: every run still stops on its own
+     * deadline, and only the last of them drains the list.
+     */
     let runs = 1
     let result = first
-    while (!result.drained && runs < 200) {
-      result = await collectLapsedReservations(bucket, cutoff, Date.now() + 50)
+    while (!result.drained && runs <= crowd + 1) {
+      result = await collectLapsedReservations(bucket, cutoff, Date.now() + 200)
       runs += 1
+      // A run that settles nothing and does not drain would come back
+      // identical for ever, so the loop above would be a timeout rather than a
+      // failure. Say it here instead, where it names what went wrong.
+      expect(result.settled > 0 || result.drained).toBe(true)
     }
 
     expect(runs).toBeGreaterThan(1)
@@ -680,7 +740,19 @@ describe.skipIf(!available)('a page it cannot finish', () => {
     // One page holds all of them — no truncation anywhere — so a place kept per
     // page has nowhere to point and the run would simply finish. Only a place
     // kept inside the page can stop here at all.
-    const first = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 5, false)
+    //
+    // The budget goes on the listing rather than on however many keys this
+    // machine got through, so the run stops after the first key every time
+    // instead of after five on an idle box and before the door on a busy one.
+    const open = budgetSpentByListing(200)
+    let first = await collectUnnamedCommitted(bucket, cutoff, open(), false)
+    // A run declined at the door read nothing and wrote nothing, so it is not
+    // a result to assert on — it is the case the test above this one makes,
+    // and here it is only a turn the machine took for itself. Open another.
+    for (let retry = 0; first.skipped && retry < 5; retry += 1) {
+      first = await collectUnnamedCommitted(bucket, cutoff, open(), false)
+    }
+    fake.onRequest = undefined
     expect(first.skipped).toBe(false)
     expect(first.suspended).toBe(true)
     expect(first.examined).toBeGreaterThan(0)
@@ -754,16 +826,19 @@ describe.skipIf(!available)('pages holding nothing but delete markers', () => {
   it('stops on them, writes a place down, and carries on from it', async () => {
     const cutoff = new Date().toISOString()
 
-    // Every listing costs something, so what the budget buys is pages rather
-    // than whatever the machine managed this time. There is no per-key work
-    // here to spend it on — that is the whole point of the fixture — so without
-    // this the run finishes on a fast machine and the case goes untested.
-    fake.onRequest = async (event) => {
-      if (event.operation === 'list') await new Promise((resolve) => setTimeout(resolve, 5))
+    // The listing is what spends the budget, because there is no per-key work
+    // here to spend it on — that is the whole point of the fixture, and without
+    // it the run finishes on a fast machine and the case goes untested. A
+    // fixed sleep against a fixed dozen milliseconds does not do it either: on
+    // a loaded machine the dozen is gone before the door, and a run declined
+    // there suspends nothing and writes nothing down.
+    const open = budgetSpentByListing(200)
+    let first = await collectUnnamedCommitted(bucket, cutoff, open(), false)
+    for (let retry = 0; first.skipped && retry < 5; retry += 1) {
+      first = await collectUnnamedCommitted(bucket, cutoff, open(), false)
     }
-
-    const first = await collectUnnamedCommitted(bucket, cutoff, Date.now() + 12, false)
     fake.onRequest = undefined
+    expect(first.skipped).toBe(false)
     // Nothing to examine — every entry here is a delete marker — and yet it
     // must have stopped and recorded where.
     expect(first.examined).toBe(0)
@@ -879,12 +954,6 @@ describe.skipIf(!available)('one key wider than a page', () => {
 
   it('carries on through the key instead of reopening the same page', async () => {
     const cutoff = new Date().toISOString()
-    // Every listing costs something, so the budget is spent before the key loop
-    // reaches its clock — which is the moment the place has to have been
-    // written down already.
-    fake.onRequest = async (event) => {
-      if (event.operation === 'list') await new Promise((resolve) => setTimeout(resolve, 30))
-    }
     /*
      * Enough to open the pass, and gone by the time the first page is in hand.
      *
@@ -894,25 +963,35 @@ describe.skipIf(!available)('one key wider than a page', () => {
      * that stopped on its second page would appear to advance however the key
      * loop behaved. A budget already spent is a third thing again, declined at
      * the door, and tested elsewhere.
+     *
+     * Which is why the listing is what spends it rather than a fixed sleep
+     * against a fixed number of milliseconds. Fifteen milliseconds is gone
+     * before the door on a loaded machine, and a run declined there leaves the
+     * place exactly as it found it — two identical entries below, and a test
+     * that fails for having measured the machine instead of the pass.
      */
-    const budget = () => Date.now() + 15
+    const budget = budgetSpentByListing(200)
 
     const places: string[] = []
     let result = await collectUnnamedCommitted(bucket, cutoff, budget(), false)
     let runs = 1
-    places.push(JSON.stringify(await cursor()))
+    // A run declined at the door stopped nowhere, because it never started, so
+    // it is not one of the places. It still spends a turn of the loop below,
+    // which is what keeps "it ends" something this test can fail on.
+    if (!result.skipped) places.push(JSON.stringify(await cursor()))
 
     // The failure this replaces is not a wrong answer but no answer: the run
     // stops in the same spot every time and the sweep never reaches the keys
     // after this one. So what is asserted is that it ends at all.
-    while (result.suspended && runs < 30) {
+    while ((result.suspended || result.skipped) && runs < 30) {
       result = await collectUnnamedCommitted(bucket, cutoff, budget(), false)
       runs += 1
-      places.push(JSON.stringify(await cursor()))
+      if (!result.skipped) places.push(JSON.stringify(await cursor()))
     }
     fake.onRequest = undefined
 
     expect(result.suspended).toBe(false)
+    expect(result.skipped).toBe(false)
     expect(runs).toBeGreaterThan(1)
     expect(places.length).toBeGreaterThan(2)
     // And every stop was somewhere new, which is the same statement made about
