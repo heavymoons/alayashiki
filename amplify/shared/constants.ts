@@ -729,6 +729,34 @@ export const WRITE_REQUEST_TIMEOUT_SECONDS = 30
 export const VOCABULARY_GRACE_MS = 20 * WRITE_REQUEST_TIMEOUT_SECONDS * 1000
 
 /**
+ * How long an import waits, after taking the hold, before it reads or writes
+ * anything.
+ *
+ * The fence an ordinary write carries is a condition inside its own
+ * transaction, so a write that reaches its transaction after the hold is taken
+ * is refused. But four write paths cannot afford that action — their
+ * transactions are sized to fill `MAX_TRANSACT_ACTIONS` exactly — and ask at
+ * the door instead. A request that passed *that* question a moment before the
+ * hold existed is still on its way, and nothing in the transaction it is about
+ * to send mentions the hold at all. No check the import makes, however late,
+ * can see a write that has not landed yet.
+ *
+ * What bounds it is the writer's own life. Every function that writes objects
+ * is given `WRITE_REQUEST_TIMEOUT_SECONDS` and no more, so a request that was
+ * in flight when the hold went up has either committed or been killed by the
+ * time that many seconds have passed. Waiting that long and *then* asking
+ * whether the deployment is empty is what turns "no writer can still be
+ * running" from a hope into a fact — the same shape as the backfill's settling
+ * window in DEVELOPMENT, and for the same reason.
+ *
+ * Twice the timeout, because the bound that matters is one request's life and
+ * the rest is room for the clock skew between whoever stamped the hold and
+ * whoever is reading the stamp, and for a request already on the wire when its
+ * Lambda was killed.
+ */
+export const IMPORT_SETTLE_MS = 2 * WRITE_REQUEST_TIMEOUT_SECONDS * 1000
+
+/**
  * What an audit row records. One value, and it is the one act that destroys.
  *
  * Deletion is not here and does not belong here: a tombstone adds a revision
@@ -756,12 +784,33 @@ export type TransferKind = (typeof TRANSFER_KINDS)[number]
  * The archive is what a transfer's last step deletes, so it cannot also be what
  * a restart reads to learn whether that step had begun. An export is
  * `exporting`, then `exported` once its manifest is written, then `deleting`
- * while the archive is taken out of the bucket; an import is `importing`, then
- * `cleanup` once every step is confirmed and its archive is being taken out.
+ * while the archive is taken out of the bucket.
+ *
+ * An import is `settling` first, then `importing`, then `cleanup` once every
+ * step is confirmed and its archive is being taken out. `settling` is the phase
+ * an import's hold is *taken* in, and while it lasts the import does exactly
+ * two things: wait out the writers that were already inside the door, and then
+ * ask whether the deployment is empty. Only passing that question moves it on.
+ *
+ * That the waiting has its own phase is the whole of it. An invocation can run
+ * out of budget inside the wait, or be killed in it, and the next one has to be
+ * able to tell "the question has not been asked yet" from "the restore began
+ * and its place was lost" — those need opposite answers, and only something
+ * persistent can tell them apart. The place in the bucket cannot: it is absent
+ * in both. The phase is written by the same conditional update as the hold, so
+ * it is never half-moved.
+ *
  * Which moves between them are allowed is `amplify/functions/shared/transfer.ts`,
  * and nothing else may write this attribute.
  */
-export const TRANSFER_PHASES = ['exporting', 'exported', 'deleting', 'importing', 'cleanup'] as const
+export const TRANSFER_PHASES = [
+  'exporting',
+  'exported',
+  'deleting',
+  'settling',
+  'importing',
+  'cleanup',
+] as const
 export type TransferPhase = (typeof TRANSFER_PHASES)[number]
 
 /**

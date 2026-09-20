@@ -38,6 +38,7 @@ import {
   MAX_DRIVE_PAGES,
   MAX_FINDING_INDEX_ROWS,
   MAX_INLINE_FILE_BYTES,
+  MAX_TRANSACT_ACTIONS,
   OPEN_TASKS_SHOWN,
   PURGED_TITLE,
   PURGE_ENABLED,
@@ -80,7 +81,14 @@ import type { ArtifactSnapshot } from '../shared/snapshots'
 import { cancelledGuard, isConflict } from '../shared/conflict'
 import { countActiveMembers } from '../shared/members'
 import { ensureWorkspaceRef } from '../shared/workspace'
-import { heldTransfer } from '../shared/transfer'
+import {
+  NOT_IMPORTING,
+  NOT_IMPORTING_VALUES,
+  fenceForImport,
+  heldTransfer,
+  importInProgressMessage,
+  refusedByImport,
+} from '../shared/transfer'
 import type { HeldTransfer } from '../shared/transfer'
 import { newId, snippetOf } from '../../shared/ids'
 import {
@@ -494,6 +502,86 @@ const withinBudget = (
 }
 
 /**
+ * Refuses a write while an import is restoring this deployment, at the door.
+ *
+ * The other half of the same rule `sendFenced` states below, and it exists
+ * because four of these transactions cannot afford the action the fence costs.
+ * `createObject`, `writeRevision`, `deleteObject` and `capture` are each
+ * bounded by `MAX_TRANSACT_ACTIONS` **exactly**: `findingIndexFits` allows a
+ * note whose delete is a hundred actions and refuses one row more, and
+ * `captureMaxItems` allows the number of lines that fills the hundred. Taking
+ * an action for the fence would mean the largest object the rules allow could
+ * no longer be written — or, worse, no longer deleted, since the way out of
+ * that state is a write of the same size.
+ *
+ * So for those four the question is asked before the write instead of inside
+ * it, strongly, off the row the import conditions on. That leaves a window
+ * between this read and the transaction, and the window is closed from the
+ * other end: an import checks that the deployment holds nothing the archive
+ * does not carry before it moves to `cleanup`, and stops with its hold and its
+ * archive intact if it does. A write that slipped through is therefore caught
+ * and named rather than quietly kept.
+ */
+const assertNotImporting = async (): Promise<void> => {
+  const { Item } = await client.send(
+    new GetCommand({
+      TableName: table('WORKSPACE_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID },
+      ConsistentRead: true,
+    }),
+  )
+  const held = heldTransfer(Item)
+  if (held?.transferKind !== 'import') return
+  console.log(JSON.stringify({ event: 'write.import_held', importId: held.transferId, at: 'door' }))
+  throw new Error(importInProgressMessage(held))
+}
+
+/**
+ * Sends a write transaction with the import fence on it.
+ *
+ * The rule itself — what the fence is and why an ordinary write carries one —
+ * is in `shared/transfer.ts`, because `artifacts/handler.ts` writes too and a
+ * rule about when a workspace may be written that lived in one of them would be
+ * a rule the other could quietly disagree with.
+ *
+ * Used by every write whose transaction has room for one more action. The four
+ * that have not are covered by `assertNotImporting` above.
+ */
+const sendFenced = async (
+  items: NonNullable<TransactWriteCommandInput['TransactItems']>,
+): Promise<void> => {
+  const fenced = fenceForImport(items)
+  /*
+   * And the one case where the fence has to be left out.
+   *
+   * Four of these transactions are sized to fill `MAX_TRANSACT_ACTIONS`
+   * exactly — `findingIndexFits` allows a note whose delete is a hundred
+   * actions, `captureMaxItems` allows the lines that fill it — so at the
+   * ceiling there is no hundred-and-first action to spend. Every object under
+   * it, which is all but the largest the rules allow, is fenced atomically; the
+   * ceiling relies on `assertNotImporting` at the door and on the settling
+   * window that makes the door check sound. Dropping the fence is therefore
+   * narrowing the guarantee rather than losing it, and it happens where the
+   * alternative would be refusing to write an object the rules allow — or,
+   * worse, refusing to delete one.
+   */
+  const room = fenced.items.length <= MAX_TRANSACT_ACTIONS
+  if (!room) {
+    console.log(JSON.stringify({ event: 'write.fence_skipped', actions: items.length }))
+  }
+  try {
+    await client.send(new TransactWriteCommand({ TransactItems: room ? fenced.items : items }))
+  } catch (error) {
+    const held = room ? refusedByImport(error, fenced.at) : undefined
+    if (held) {
+      console.log(JSON.stringify({ event: 'write.import_held', importId: held.transferId }))
+      throw new Error(importInProgressMessage(held))
+    }
+    throw error
+  }
+}
+
+/**
  * What a deletion owes the vocabulary, written into the deletion itself.
  *
  * The action goes into the caller's transaction, beside the `ObjectTag` deletes
@@ -778,6 +866,7 @@ type CreateArgs = {
 
 const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?: string) => {
   const member = await requireMember(event)
+  await assertNotImporting()
   const { kind, title } = event.arguments
   assertWritableKind(kind)
   const content = event.arguments.content ?? ''
@@ -885,14 +974,12 @@ const createObject = async (event: ResolverEvent<CreateArgs>, explicitObjectId?:
     ...findingIndexActions(objectId, now, kind, [], tags),
   ]
 
-  await client.send(
-    new TransactWriteCommand({
-      TransactItems: withinBudget(items, {
-        objectId,
-        doing: 'create',
-        tags: tags.length,
-        rows: findingKeysOf(kind, tags).length,
-      }),
+  await sendFenced(
+    withinBudget(items, {
+      objectId,
+      doing: 'create',
+      tags: tags.length,
+      rows: findingKeysOf(kind, tags).length,
     }),
   )
   await updateTagStats(client, tags, [], now, { objectId })
@@ -956,6 +1043,9 @@ const writeRevision = async (args: {
    */
   artifact?: ArtifactSnapshot
 }): Promise<{ objectId: string; revisionId: string; updatedAt: string }> => {
+  // Before the body is stored, because storing one reserves a key in the
+  // bucket: a write refused after that has left a reservation for the sweep.
+  await assertNotImporting()
   const revisionId = newId()
   const { objectId, now } = args
   const body = await storeBody(objectId, revisionId, args.content)
@@ -1026,14 +1116,12 @@ const writeRevision = async (args: {
   ])
 
   try {
-    await client.send(
-      new TransactWriteCommand({
-        TransactItems: withinBudget(items, {
-          objectId,
-          doing: 'write',
-          tags: args.afterTags.length,
-          rows: touched.size,
-        }),
+    await sendFenced(
+      withinBudget(items, {
+        objectId,
+        doing: 'write',
+        tags: args.afterTags.length,
+        rows: touched.size,
       }),
     )
   } catch (error) {
@@ -1192,6 +1280,7 @@ type DeleteArgs = { objectId: string; expectedRevisionId: string; agent?: string
  */
 const deleteObject = async (event: ResolverEvent<DeleteArgs>) => {
   const member = await requireMember(event)
+  await assertNotImporting()
   const { objectId, expectedRevisionId } = event.arguments
   const current = await loadObject(objectId)
   assertWritableKind(current.kind)
@@ -1252,14 +1341,12 @@ const deleteObject = async (event: ResolverEvent<DeleteArgs>) => {
   ]
 
   try {
-    await client.send(
-      new TransactWriteCommand({
-        TransactItems: withinBudget(items, {
-          objectId,
-          doing: 'delete',
-          tags: before.length,
-          rows: findingKeysOf(current.kind, before).length,
-        }),
+    await sendFenced(
+      withinBudget(items, {
+        objectId,
+        doing: 'delete',
+        tags: before.length,
+        rows: findingKeysOf(current.kind, before).length,
       }),
     )
   } catch (error) {
@@ -1867,6 +1954,7 @@ export const captureTransactItems = (args: {
  */
 const capture = async (event: ResolverEvent<CaptureArgs>) => {
   const member = await requireMember(event)
+  await assertNotImporting()
   const projectTag = captureProjectTag(event.arguments.project)
   const routingTags = captureRoutingTags([
     ...(event.arguments.anchors ?? []),
@@ -1886,16 +1974,14 @@ const capture = async (event: ResolverEvent<CaptureArgs>) => {
   const now = new Date().toISOString()
   const objectIds = lines.map(() => newId())
 
-  await client.send(
-    new TransactWriteCommand({
-      TransactItems: captureTransactItems({
-        lines,
-        objectIds,
-        routingTags,
-        memberId: member.memberId,
-        agent: agentOf(event),
-        now,
-      }),
+  await sendFenced(
+    captureTransactItems({
+      lines,
+      objectIds,
+      routingTags,
+      memberId: member.memberId,
+      agent: agentOf(event),
+      now,
     }),
   )
 
@@ -2264,65 +2350,61 @@ const ensureDirectory = async (
   const workspace = await loadWorkspace()
 
   try {
-    await client.send(
-      new TransactWriteCommand({
-        TransactItems: [
-          revisionItem({
-            objectId,
-            revisionId,
-            content: '',
-            contentBytes: 0,
-            actorId,
-            createdAt: now,
-          }),
-          {
-            Put: {
-              TableName: table('OBJECT_TABLE'),
-              Item: {
-                workspaceId: WORKSPACE_ID,
-                objectId,
-                kind: 'directory',
-                title,
-                normalizedTitle: normalizedName,
-                currentRevisionId: revisionId,
-                snippet: '',
-                createdByActorId: actorId,
-                lastEditedByActorId: actorId,
-                tags: [],
-                createdAt: now,
-                updatedAt: now,
-                wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
-                wsUpdatedSk: wsUpdatedSk(now, objectId),
-                kindUpdatedPk: kindUpdatedPk(WORKSPACE_ID, 'directory'),
-                kindUpdatedSk: kindUpdatedSk(now, objectId),
-                kindTitlePk: kindTitlePk(WORKSPACE_ID, 'directory'),
-                __typename: 'Object',
-              },
-              ConditionExpression: 'attribute_not_exists(objectId)',
-            },
-          },
-          {
-            Put: {
-              TableName: table('FILE_FACET_TABLE'),
-              Item: {
-                workspaceId: WORKSPACE_ID,
-                objectId,
-                parentObjectId,
-                normalizedName,
-                childCount: 0,
-                parentNamePk: parentNamePk(WORKSPACE_ID, parentObjectId),
-                parentNameSk: parentNameSk(normalizedName, objectId),
-                __typename: 'FileFacet',
-              },
-              ConditionExpression: 'attribute_not_exists(objectId)',
-            },
-          },
-          parentCheck(parentObjectId),
-          childCountDelta(parentObjectId, 1),
-          treeVersionCas(Number(workspace.treeVersion ?? 0)),
-        ],
+    await sendFenced([
+      revisionItem({
+        objectId,
+        revisionId,
+        content: '',
+        contentBytes: 0,
+        actorId,
+        createdAt: now,
       }),
-    )
+      {
+        Put: {
+          TableName: table('OBJECT_TABLE'),
+          Item: {
+            workspaceId: WORKSPACE_ID,
+            objectId,
+            kind: 'directory',
+            title,
+            normalizedTitle: normalizedName,
+            currentRevisionId: revisionId,
+            snippet: '',
+            createdByActorId: actorId,
+            lastEditedByActorId: actorId,
+            tags: [],
+            createdAt: now,
+            updatedAt: now,
+            wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
+            wsUpdatedSk: wsUpdatedSk(now, objectId),
+            kindUpdatedPk: kindUpdatedPk(WORKSPACE_ID, 'directory'),
+            kindUpdatedSk: kindUpdatedSk(now, objectId),
+            kindTitlePk: kindTitlePk(WORKSPACE_ID, 'directory'),
+            __typename: 'Object',
+          },
+          ConditionExpression: 'attribute_not_exists(objectId)',
+        },
+      },
+      {
+        Put: {
+          TableName: table('FILE_FACET_TABLE'),
+          Item: {
+            workspaceId: WORKSPACE_ID,
+            objectId,
+            parentObjectId,
+            normalizedName,
+            childCount: 0,
+            parentNamePk: parentNamePk(WORKSPACE_ID, parentObjectId),
+            parentNameSk: parentNameSk(normalizedName, objectId),
+            __typename: 'FileFacet',
+          },
+          ConditionExpression: 'attribute_not_exists(objectId)',
+        },
+      },
+      parentCheck(parentObjectId),
+      childCountDelta(parentObjectId, 1),
+      treeVersionCas(Number(workspace.treeVersion ?? 0)),
+    ])
   } catch (error) {
     // Another agent created it a moment earlier, or the tree moved. Either way
     // the directory this needed now exists.
@@ -2415,22 +2497,18 @@ const putFile = async (event: ResolverEvent<PutFileArgs>) => {
   // The condition is on the file, not on the reservation: `createNode` above
   // just made it, and a reservation for something already deleted would be a
   // promise about bytes nobody may name.
-  await client.send(
-    new TransactWriteCommand({
-      TransactItems: [
-        {
-          ConditionCheck: {
-            TableName: table('OBJECT_TABLE'),
-            Key: { workspaceId: WORKSPACE_ID, objectId: created.objectId },
-            ConditionExpression:
-              'attribute_exists(objectId) AND kind = :file AND attribute_not_exists(deletedAt)',
-            ExpressionAttributeValues: { ':file': 'file' },
-          },
-        },
-        reserveBlob({ objectId: created.objectId, s3Key: key, artifactId, now: new Date() }),
-      ],
-    }),
-  )
+  await sendFenced([
+    {
+      ConditionCheck: {
+        TableName: table('OBJECT_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, objectId: created.objectId },
+        ConditionExpression:
+          'attribute_exists(objectId) AND kind = :file AND attribute_not_exists(deletedAt)',
+        ExpressionAttributeValues: { ':file': 'file' },
+      },
+    },
+    reserveBlob({ objectId: created.objectId, s3Key: key, artifactId, now: new Date() }),
+  ])
 
   const stored = await s3.send(
     new PutObjectCommand({
@@ -2466,115 +2544,111 @@ const putFile = async (event: ResolverEvent<PutFileArgs>) => {
     }),
   )
 
-  await client.send(
-    new TransactWriteCommand({
-      TransactItems: [
-        ...(tagRows ?? []).map((row) => ({
-          Update: {
-            TableName: table('OBJECT_TAG_TABLE'),
-            Key: { workspaceObjectId: String(row.workspaceObjectId), tag: String(row.tag) },
-            UpdateExpression: 'SET tagSk = :sk, updatedAt = :now',
-            ExpressionAttributeValues: { ':sk': tagSk(now, created.objectId), ':now': now },
-          },
-        })),
-        {
-          Put: {
-            TableName: table('ARTIFACT_TABLE'),
-            Item: {
-              artifactId,
-              workspaceId: WORKSPACE_ID,
-              objectId: created.objectId,
-              memberId: member.memberId,
-              s3Key: key,
-              versionId: stored.VersionId,
-              size: bytes.length,
-              checksumSha256: checksum,
-              declaredMimeType: event.arguments.declaredMimeType ?? undefined,
-              state: 'committed',
-              retention,
-              // Epoch seconds, and only where there is an expiry to keep. The
-              // TTL reclaims the row; it is not what refuses a read.
-              expiresAtEpoch: artifactExpiresAt ? epochSeconds(artifactExpiresAt) : undefined,
-              createdAt: now,
-              __typename: 'Artifact',
-            },
-            ConditionExpression: 'attribute_not_exists(artifactId)',
-          },
+  await sendFenced([
+    ...(tagRows ?? []).map((row) => ({
+      Update: {
+        TableName: table('OBJECT_TAG_TABLE'),
+        Key: { workspaceObjectId: String(row.workspaceObjectId), tag: String(row.tag) },
+        UpdateExpression: 'SET tagSk = :sk, updatedAt = :now',
+        ExpressionAttributeValues: { ':sk': tagSk(now, created.objectId), ':now': now },
+      },
+    })),
+    {
+      Put: {
+        TableName: table('ARTIFACT_TABLE'),
+        Item: {
+          artifactId,
+          workspaceId: WORKSPACE_ID,
+          objectId: created.objectId,
+          memberId: member.memberId,
+          s3Key: key,
+          versionId: stored.VersionId,
+          size: bytes.length,
+          checksumSha256: checksum,
+          declaredMimeType: event.arguments.declaredMimeType ?? undefined,
+          state: 'committed',
+          retention,
+          // Epoch seconds, and only where there is an expiry to keep. The
+          // TTL reclaims the row; it is not what refuses a read.
+          expiresAtEpoch: artifactExpiresAt ? epochSeconds(artifactExpiresAt) : undefined,
+          createdAt: now,
+          __typename: 'Artifact',
         },
-        {
-          Put: {
-            TableName: table('REVISION_TABLE'),
-            Item: {
-              workspaceObjectId: workspaceObjectId(WORKSPACE_ID, created.objectId),
-              revisionId,
-              workspaceId: WORKSPACE_ID,
-              objectId: created.objectId,
-              parentRevisionId: created.revisionId,
-              content: '',
-              createdByActorId: member.memberId,
-              createdByAgent: agentOf(event),
-              createdAt: now,
-              actorPk: actorPk(WORKSPACE_ID, member.memberId),
-              actorSk: actorSk(now, revisionId),
-              // The revision names the version, as every other path does: this
-              // one keeps resolving to these bytes whatever happens later.
-              artifactId,
-              artifactVersionId: stored.VersionId,
-              artifactChecksumSha256: checksum,
-              artifactSize: bytes.length,
-              artifactDeclaredMimeType: event.arguments.declaredMimeType ?? undefined,
-              // The revision carries the key and the deadline, because it has
-              // to keep meaning what it means after the artifact row is gone.
-              artifactS3Key: key,
-              artifactExpiresAt,
-              __typename: 'ObjectRevision',
-            },
-            ConditionExpression: 'attribute_not_exists(revisionId)',
-          },
+        ConditionExpression: 'attribute_not_exists(artifactId)',
+      },
+    },
+    {
+      Put: {
+        TableName: table('REVISION_TABLE'),
+        Item: {
+          workspaceObjectId: workspaceObjectId(WORKSPACE_ID, created.objectId),
+          revisionId,
+          workspaceId: WORKSPACE_ID,
+          objectId: created.objectId,
+          parentRevisionId: created.revisionId,
+          content: '',
+          createdByActorId: member.memberId,
+          createdByAgent: agentOf(event),
+          createdAt: now,
+          actorPk: actorPk(WORKSPACE_ID, member.memberId),
+          actorSk: actorSk(now, revisionId),
+          // The revision names the version, as every other path does: this
+          // one keeps resolving to these bytes whatever happens later.
+          artifactId,
+          artifactVersionId: stored.VersionId,
+          artifactChecksumSha256: checksum,
+          artifactSize: bytes.length,
+          artifactDeclaredMimeType: event.arguments.declaredMimeType ?? undefined,
+          // The revision carries the key and the deadline, because it has
+          // to keep meaning what it means after the artifact row is gone.
+          artifactS3Key: key,
+          artifactExpiresAt,
+          __typename: 'ObjectRevision',
         },
-        {
-          Update: {
-            TableName: table('OBJECT_TABLE'),
-            Key: { workspaceId: WORKSPACE_ID, objectId: created.objectId },
-            UpdateExpression:
-              'SET currentRevisionId = :rev, updatedAt = :now, wsUpdatedSk = :wsSk,' +
-              ' kindUpdatedSk = :kindSk',
-            // The node was made by `createNode` a moment ago, so the
-            // compare-and-swap is nearly always a formality — and the fence
-            // beside it is not. The bytes are in the bucket by now: a purge
-            // requested in between must stop this transaction, so that what is
-            // left is a reservation the collector takes rather than a revision
-            // naming bytes the purge went past.
-            ConditionExpression:
-              'currentRevisionId = :expected AND attribute_not_exists(purgeState)',
-            ExpressionAttributeValues: {
-              ':rev': revisionId,
-              ':now': now,
-              ':wsSk': wsUpdatedSk(now, created.objectId),
-              ':kindSk': kindUpdatedSk(now, created.objectId),
-              ':expected': created.revisionId,
-            },
-          },
+        ConditionExpression: 'attribute_not_exists(revisionId)',
+      },
+    },
+    {
+      Update: {
+        TableName: table('OBJECT_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, objectId: created.objectId },
+        UpdateExpression:
+          'SET currentRevisionId = :rev, updatedAt = :now, wsUpdatedSk = :wsSk,' +
+          ' kindUpdatedSk = :kindSk',
+        // The node was made by `createNode` a moment ago, so the
+        // compare-and-swap is nearly always a formality — and the fence
+        // beside it is not. The bytes are in the bucket by now: a purge
+        // requested in between must stop this transaction, so that what is
+        // left is a reservation the collector takes rather than a revision
+        // naming bytes the purge went past.
+        ConditionExpression:
+          'currentRevisionId = :expected AND attribute_not_exists(purgeState)',
+        ExpressionAttributeValues: {
+          ':rev': revisionId,
+          ':now': now,
+          ':wsSk': wsUpdatedSk(now, created.objectId),
+          ':kindSk': kindUpdatedSk(now, created.objectId),
+          ':expected': created.revisionId,
         },
-        {
-          Update: {
-            TableName: table('FILE_FACET_TABLE'),
-            Key: { workspaceId: WORKSPACE_ID, objectId: created.objectId },
-            UpdateExpression: 'SET currentArtifactId = :a, size = :size, declaredMimeType = :mime',
-            ExpressionAttributeValues: {
-              ':a': artifactId,
-              ':size': bytes.length,
-              ':mime': event.arguments.declaredMimeType ?? null,
-            },
-          },
+      },
+    },
+    {
+      Update: {
+        TableName: table('FILE_FACET_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, objectId: created.objectId },
+        UpdateExpression: 'SET currentArtifactId = :a, size = :size, declaredMimeType = :mime',
+        ExpressionAttributeValues: {
+          ':a': artifactId,
+          ':size': bytes.length,
+          ':mime': event.arguments.declaredMimeType ?? null,
         },
-        // The bytes stop being collectable in the same transaction that makes
-        // them history — and, when they expire, join the list of what is due to
-        // be collected later. Either both happen or neither does.
-        blobLive(created.objectId, key, now, artifactExpiresAt),
-      ],
-    }),
-  )
+      },
+    },
+    // The bytes stop being collectable in the same transaction that makes
+    // them history — and, when they expire, join the list of what is due to
+    // be collected later. Either both happen or neither does.
+    blobLive(created.objectId, key, now, artifactExpiresAt),
+  ])
 
   console.log(
     JSON.stringify({
@@ -5170,10 +5244,22 @@ const treeVersionCas = (current: number, options: { unheld?: boolean } = {}) => 
     // Walking the ancestors is not enough on its own: two moves that each read
     // the old tree can both pass and leave a cycle. Committing against the
     // version that walk saw is what closes that window.
+    //
+    // And the import fence, for every caller but the purge — a structural write
+    // is a write like any other and must not land in a deployment an import is
+    // restoring. The purge asks for more than this (no hold of any kind), so
+    // its condition stands in for this one rather than beside it.
     ConditionExpression:
-      'treeVersion = :current' + (options.unheld ? ' AND attribute_not_exists(transferId)' : ''),
-    ExpressionAttributeValues: { ':next': current + 1, ':current': current },
-    ...(options.unheld ? { ReturnValuesOnConditionCheckFailure: 'ALL_OLD' as const } : {}),
+      'treeVersion = :current' +
+      (options.unheld ? ' AND attribute_not_exists(transferId)' : ` AND (${NOT_IMPORTING})`),
+    ExpressionAttributeValues: {
+      ':next': current + 1,
+      ':current': current,
+      ...(options.unheld ? {} : NOT_IMPORTING_VALUES),
+    },
+    // Asked for on both branches now: the purge tells a hold from a moved tree
+    // by it, and everybody else tells an import from a moved tree by it.
+    ReturnValuesOnConditionCheckFailure: 'ALL_OLD' as const,
   },
 })
 
@@ -5354,7 +5440,7 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
   ]
 
   try {
-    await client.send(new TransactWriteCommand({ TransactItems: items }))
+    await sendFenced(items)
   } catch (error) {
     if (isConflict(error)) {
       // Either the parent is gone, is not a directory, or the tree moved while
@@ -5636,7 +5722,7 @@ const deleteNode = async (event: ResolverEvent<DeleteNodeArgs>) => {
   ]
 
   try {
-    await client.send(new TransactWriteCommand({ TransactItems: items }))
+    await sendFenced(items)
   } catch (error) {
     if (isConflict(error)) {
       throw new Error(
@@ -6134,6 +6220,15 @@ const purgeObject = async (event: ResolverEvent<PurgeArgs>) => {
   ]
 
   try {
+    /*
+     * Sent unfenced, and it is the one write that is.
+     *
+     * A purge refuses under *any* hold, an import's included, and it says so in
+     * its own words below — naming the transfer, its phase and how to release
+     * it. Putting the import fence in front of that would answer a purge with
+     * the sentence meant for an ordinary write and lose the one refusal a
+     * person can act on.
+     */
     await client.send(new TransactWriteCommand({ TransactItems: items }))
   } catch (error) {
     /*

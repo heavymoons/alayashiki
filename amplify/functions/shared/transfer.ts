@@ -13,7 +13,7 @@
  * once, so that a phase cannot be skipped or run backwards by a caller that
  * assembled its own `UpdateExpression`.
  */
-import type { UpdateCommandInput } from '@aws-sdk/lib-dynamodb'
+import type { TransactWriteCommandInput, UpdateCommandInput } from '@aws-sdk/lib-dynamodb'
 
 import { TRANSFER_LEASE_MS, WORKSPACE_ID } from '../../shared/constants'
 import type { TransferKind, TransferPhase } from '../../shared/constants'
@@ -24,25 +24,60 @@ const workspaceTable = (): string => {
   return name
 }
 
-/** The phase a hold is taken in. A transfer cannot begin anywhere else. */
+/**
+ * The phase a hold is taken in. A transfer cannot begin anywhere else.
+ *
+ * An import begins in `settling` rather than in `importing`, and that is the
+ * difference between "the deployment has not been asked whether it is empty
+ * yet" and "the restore began". Both look the same in the bucket — no place
+ * saved — and they need opposite answers on a restart: the first has to wait
+ * and ask, the second has to carry on without asking, because by then the
+ * archive's own objects are in there.
+ */
 export const TRANSFER_START = {
   export: 'exporting',
-  import: 'importing',
+  import: 'settling',
 } as const satisfies Record<TransferKind, TransferPhase>
+
+/**
+ * The phases in which one invocation of a transfer may hold the lease.
+ *
+ * An export writes only while `exporting`: `deleting` is the taking-over side,
+ * which waits a lease out rather than holding one.
+ *
+ * All three of an import's are here. `importing` and `cleanup` write — rows and
+ * bytes, then the deletion of its own archive — and two invocations emptying
+ * one prefix at once is the race the lease exists to stop. `settling` writes
+ * nothing at all, and is leased anyway: two invocations waiting out the same
+ * window would both then ask whether the deployment is empty and both move it
+ * on, and the lease is what makes that one invocation's job rather than a race
+ * that happens to come out right.
+ */
+export const TRANSFER_WRITING_PHASES = {
+  export: ['exporting'],
+  import: ['settling', 'importing', 'cleanup'],
+} as const satisfies Record<TransferKind, readonly TransferPhase[]>
 
 /**
  * Every move between phases that exists, and no other.
  *
  * An export is aborted from `exporting` or deleted from `exported`, and either
  * way passes through `deleting`, where a restart may carry on even with the
- * archive already gone. An import has no abort — a half-imported deployment is
- * rebuilt rather than released — so its only move is into `cleanup`, once every
- * step has been confirmed.
+ * archive already gone.
+ *
+ * An import moves twice and has no abort — a half-imported deployment is rebuilt
+ * rather than released. `settling->importing` is the one that matters most: it
+ * is made only by an invocation that has waited the window out *and* found the
+ * deployment empty, so being past it is the proof that the question was asked
+ * and answered. Nothing after it asks again, because by then the archive's own
+ * objects are there to find. `importing->cleanup` is made once every step is
+ * confirmed.
  */
 export const TRANSFER_STEPS = {
   'exporting->exported': { kind: 'export', from: 'exporting', to: 'exported', takesOver: false },
   'exporting->deleting': { kind: 'export', from: 'exporting', to: 'deleting', takesOver: true },
   'exported->deleting': { kind: 'export', from: 'exported', to: 'deleting', takesOver: true },
+  'settling->importing': { kind: 'import', from: 'settling', to: 'importing', takesOver: false },
   'importing->cleanup': { kind: 'import', from: 'importing', to: 'cleanup', takesOver: false },
 } as const satisfies Record<
   string,
@@ -168,8 +203,18 @@ export const transferLease = (args: {
   owner: string
   until: string
   now: string
+  /**
+   * Which of the kind's writing phases this invocation is in. The kind's first
+   * phase when it is not said, which is every export and an import that is
+   * still taking the archive in.
+   */
+  phase?: TransferPhase
 }): UpdateCommandInput => {
-  const phase = known(TRANSFER_START, args.kind, 'kind')
+  const writing: readonly TransferPhase[] = known(TRANSFER_WRITING_PHASES, args.kind, 'kind')
+  const phase = args.phase ?? known(TRANSFER_START, args.kind, 'kind')
+  if (!writing.includes(phase)) {
+    throw new Error(`a ${args.kind} does not write in phase ${phase}, so it takes no lease there`)
+  }
   if (!args.transferId) throw new Error('a transfer lease needs a transferId')
   if (!args.owner) throw new Error('a transfer lease needs an owner')
   return {
@@ -269,6 +314,36 @@ export const releaseTransferHold = (args: {
   }
 }
 
+/**
+ * Gives back an import hold that has not written anything yet.
+ *
+ * The release above insists on `cleanup`, and that is right for every import
+ * that started: `cleanup` means "the archive is being taken out of the bucket",
+ * and reaching it is the proof that everything was written. But an import is
+ * refused *after* the hold is taken — the deployment has to be read again once
+ * nobody else can write to it — and the only way out through `cleanup` would be
+ * to delete the archive the owner just uploaded. Refusing to start is not a
+ * reason to destroy somebody's backup.
+ *
+ * So this is the one release from `settling`, and `settling` is exactly the
+ * phase in which nothing has been written: an import leaves it only by finding
+ * the deployment empty, and everything it writes comes after. The phase is the
+ * whole condition — there is no fact left for the caller to owe.
+ */
+export const releaseUnstartedImport = (args: { transferId: string }): UpdateCommandInput => ({
+  TableName: workspaceTable(),
+  Key: { workspaceId: WORKSPACE_ID },
+  UpdateExpression:
+    'REMOVE transferKind, transferId, transferSince, transferPhase, transferLeaseUntil,' +
+    ' transferLeaseOwner',
+  ConditionExpression: 'transferId = :id AND transferKind = :import AND transferPhase = :expected',
+  ExpressionAttributeValues: {
+    ':id': args.transferId,
+    ':import': 'import',
+    ':expected': TRANSFER_START.import,
+  },
+})
+
 export type HeldTransfer = {
   transferId: string
   transferKind?: string
@@ -308,3 +383,103 @@ export const heldTransfer = (item: unknown): HeldTransfer | undefined => {
     transferLeaseOwner: text('transferLeaseOwner'),
   }
 }
+
+// ---------------------------------------------------------------------------
+// The fence an ordinary write carries while an import is running
+// ---------------------------------------------------------------------------
+
+/**
+ * The condition every ordinary write is held to while an import is restoring
+ * this deployment.
+ *
+ * An import may only run into a deployment that is empty, and it checks that
+ * twice — once before it takes the hold and once after. Neither check is worth
+ * anything on its own: between the second one and the moment the import
+ * finishes, a person or an agent can write a note, and that note is in no
+ * archive. The import would then delete the archive, release the hold and
+ * report a workspace restored that has something in it nobody exported.
+ *
+ * So the condition is stated where it has to be — inside the writing
+ * transaction, on the row the import conditions on too. Whichever commits
+ * first, the other sees it, and neither loses after the fact.
+ *
+ * **Only an import's hold.** An export does not stop writes and never has: it
+ * reads each object whole, and the archive's snapshot boundary is per object by
+ * design. So this asks whether the hold is an *import's* rather than whether
+ * there is one, and `transferKind <> :importKind` on a row with no hold at all
+ * is false — which is why the first half of the disjunction is there.
+ */
+export const NOT_IMPORTING = 'attribute_not_exists(transferId) OR transferKind <> :importKind'
+
+export const NOT_IMPORTING_VALUES: Record<string, string> = { ':importKind': 'import' }
+
+type Action = NonNullable<TransactWriteCommandInput['TransactItems']>[number]
+
+const tableOfAction = (action: Action): string | undefined =>
+  (Object.values(action)[0] as { TableName?: string } | undefined)?.TableName
+
+/**
+ * A transaction with the fence on it, and where in it the fence ended up.
+ *
+ * Appended rather than prepended, because several of these transactions are
+ * read by position — `writeRevision` leads with its guards and `cancelledGuard`
+ * counts from zero — and moving everything down by one would make every one of
+ * those readings point at the wrong action.
+ *
+ * A transaction that already names the `Workspace` row is left alone and its
+ * own action's index is answered instead. One transaction may not name one item
+ * twice, so those carry the condition inside the action they already have —
+ * `treeVersionCas` does exactly that — and the caller tells the two reasons
+ * that action can fail apart by the row that comes back with the refusal.
+ */
+export const fenceForImport = (items: readonly Action[]): { items: Action[]; at: number } => {
+  const named = items.findIndex((action) => tableOfAction(action) === workspaceTable())
+  if (named >= 0) return { items: [...items], at: named }
+  return {
+    items: [
+      ...items,
+      {
+        ConditionCheck: {
+          TableName: workspaceTable(),
+          Key: { workspaceId: WORKSPACE_ID },
+          ConditionExpression: NOT_IMPORTING,
+          ExpressionAttributeValues: { ...NOT_IMPORTING_VALUES },
+          // The row as it stood when the condition failed, so the refusal can
+          // name the import to wait for without reading again.
+          ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
+        },
+      },
+    ],
+    at: items.length,
+  }
+}
+
+/**
+ * The import this write ran into, if that is why it was refused.
+ *
+ * Positional, like every other reading of `CancellationReasons`: the index is
+ * where the `Workspace` action ended up, and the item beside it is the row the
+ * condition saw. A row carrying an export's hold, or none at all, means the
+ * action failed for its own reason — a tree that moved — so this answers with
+ * nothing and the caller's own sentence is the one that gets said.
+ */
+export const refusedByImport = (error: unknown, at: number): HeldTransfer | undefined => {
+  if (at < 0 || !(error instanceof Error) || error.name !== 'TransactionCanceledException') {
+    return undefined
+  }
+  const reasons =
+    (error as { CancellationReasons?: { Code?: string; Item?: unknown }[] }).CancellationReasons ??
+    []
+  const reason = reasons[at]
+  if (reason?.Code !== 'ConditionalCheckFailed') return undefined
+  const held = heldTransfer(reason.Item)
+  return held?.transferKind === 'import' ? held : undefined
+}
+
+/** What a writer is told while an import has the workspace, and what to do about it. */
+export const importInProgressMessage = (held: HeldTransfer): string =>
+  `an import is restoring this workspace: import ${held.transferId} is in phase` +
+  ` ${held.transferPhase ?? 'unknown'}, and nothing may be written until it has finished — anything` +
+  ' written now would be in no archive, and would still be here when the import reported a restored' +
+  ` workspace. Invoke import-workspace with { "importId": "${held.transferId}" } until it answers` +
+  ' complete: true'
