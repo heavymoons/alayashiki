@@ -739,6 +739,53 @@ export const AUDIT_ACTIONS = ['purge'] as const
 export type AuditAction = (typeof AUDIT_ACTIONS)[number]
 
 /**
+ * What a transfer hold on the `Workspace` row is holding the workspace for.
+ *
+ * `export` writes the workspace out into the bucket, and `import` writes an
+ * archive back into an empty deployment. Both put a copy of content somewhere a
+ * purge does not look — an archive under `exports/` or `imports/` — so both
+ * keep purge out for as long as that copy is in the bucket. One hold at a time:
+ * a personal workspace moving house has no use for two.
+ */
+export const TRANSFER_KINDS = ['export', 'import'] as const
+export type TransferKind = (typeof TRANSFER_KINDS)[number]
+
+/**
+ * Where a transfer has got to, kept on the hold rather than in the archive.
+ *
+ * The archive is what a transfer's last step deletes, so it cannot also be what
+ * a restart reads to learn whether that step had begun. An export is
+ * `exporting`, then `exported` once its manifest is written, then `deleting`
+ * while the archive is taken out of the bucket; an import is `importing`, then
+ * `cleanup` once every step is confirmed and its archive is being taken out.
+ * Which moves between them are allowed is `amplify/functions/shared/transfer.ts`,
+ * and nothing else may write this attribute.
+ */
+export const TRANSFER_PHASES = ['exporting', 'exported', 'deleting', 'importing', 'cleanup'] as const
+export type TransferPhase = (typeof TRANSFER_PHASES)[number]
+
+/**
+ * How long an invocation of a transfer claims the right to be writing.
+ *
+ * A phase move and a write into the archive are not one act: an invocation that
+ * is inside a `CopyObject` when another invocation deletes the archive and
+ * releases the hold lands its bytes afterwards, into a prefix nothing guards
+ * any more — which is exactly the copy a purge is promised never to leave
+ * behind. So an invocation takes this lease on the hold before its first write,
+ * and the moves that mean "somebody else is taking over" refuse while it runs.
+ *
+ * **Longer than a Lambda can live, deliberately.** Fifteen minutes is the most
+ * an invocation gets, so twenty covers every moment one of them could still be
+ * running — including a request that is retrying inside the SDK as the runtime
+ * ends it. Covering the whole life is what lets the lease be taken once, at the
+ * start, rather than renewed on a timer that a stalled invocation would stop
+ * feeding at exactly the wrong moment. The cost is the other side: a transfer
+ * whose invocation died is not deletable until this has passed, and the refusal
+ * says which minute to come back at.
+ */
+export const TRANSFER_LEASE_MS = 20 * 60 * 1000
+
+/**
  * The phase row that says the backfill finished.
  *
  * It is read by anything that may only delete once every key laid down before

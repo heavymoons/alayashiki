@@ -3,7 +3,7 @@
  *
  * Two of them, and both are worth having outside the component: who is offered
  * the one operation in this system that destroys something, and which of the
- * four refusals came back when the server said no. Neither touches the network
+ * five refusals came back when the server said no. Neither touches the network
  * or the DOM, which is what lets a test ask them without a browser.
  *
  * Neither is the authority. The server decides both — it reads
@@ -79,16 +79,17 @@ export const purgeOffered = (args: {
 /**
  * Which refusal this is, and what the person in front of it should do.
  *
- * Four of them are distinguishable and each means something different, so each
+ * Five of them are distinguishable and each means something different, so each
  * gets its own words. Flattening them into "the operation failed" would leave
- * the two that are about the deployment — a switch an administrator moves, and
- * a backfill somebody has to run — looking exactly like the one that is about
- * this file and this moment, which is fixed by asking again.
+ * the three that are about the deployment — a switch an administrator moves, a
+ * backfill somebody has to run, and an export or import holding the workspace —
+ * looking exactly like the one that is about this file and this moment, which
+ * is fixed by asking again.
  *
  * Matched on the server's own wording rather than on a code, because there is
  * no code: the resolver throws, and AppSync hands the message through. The
- * `reason` in its log (`not-enabled`, `backfill-unsettled`) names the same two
- * gates, and these patterns are the client-side reading of them.
+ * `reason` in its log (`not-enabled`, `backfill-unsettled`, `transfer-held`)
+ * names the same three, and these patterns are the client-side reading of them.
  *
  * Anything unrecognised is `other` and carries no guidance. Inventing advice
  * for a failure this does not recognise is how a screen tells somebody to
@@ -98,6 +99,7 @@ export type PurgeRefusalKind =
   | 'notEnabled'
   | 'backfillUnsettled'
   | 'conflict'
+  | 'transferHeld'
   | 'notAllowed'
   | 'other'
 
@@ -114,11 +116,12 @@ export type PurgeRefusal = {
  *
  * Every one of them says whether anything was destroyed, because that is the
  * question a person asks first and none of the server's messages answer it.
- * All four are refusals *before* the transaction, so the answer is always no —
+ * All of them are refused before the transaction or by it as a whole, so the
+ * answer is always no —
  * and saying so is what stops somebody assuming a half-purge and going looking
  * for the wreckage.
  */
-const GUIDANCE: Record<Exclude<PurgeRefusalKind, 'other'>, string> = {
+const GUIDANCE: Record<Exclude<PurgeRefusalKind, 'other' | 'transferHeld'>, string> = {
   notEnabled:
     'Nothing was destroyed. This deployment is not carrying out purges: the switch that says a' +
     ' worker can finish one is off, and a request without that worker would make the content' +
@@ -139,6 +142,36 @@ const GUIDANCE: Record<Exclude<PurgeRefusalKind, 'other'>, string> = {
     ' belongs to one of them.',
 }
 
+/**
+ * The transfer hold's words, which have to name the transfer.
+ *
+ * Unlike the other four, what to do depends on what is holding the workspace:
+ * an export is released by deleting its archive, an import by finishing. The
+ * server's message says which and names the id; without the id a person has
+ * nothing to invoke `delete` with.
+ */
+const transferHeldGuidance = (message: string): string => {
+  const held = /purge is held by a workspace transfer: (\S+) (\S+) \(phase ([^)]+)\)/i.exec(message)
+  const kind = held?.[1]
+  const transferId = held?.[2] ?? 'unknown'
+  const phase = held?.[3] ?? 'unknown'
+  const release =
+    kind === 'export'
+      ? ` Invoke the export's delete for ${transferId}: it removes the archive from storage and` +
+        ' releases the hold.'
+      : kind === 'import'
+        ? ` Let import ${transferId} run to completion: it removes its archive from storage and` +
+          ' releases the hold.'
+        : ` Finish or remove transfer ${transferId} to release the hold.`
+  return (
+    'Nothing was destroyed. An export or import is keeping a copy of this workspace in storage' +
+    ` (${kind ?? 'transfer'} ${transferId}, phase ${phase}), and a purge now would destroy the` +
+    ' bytes this deployment tracks while leaving that copy behind, so no purge can run until the' +
+    ' hold is released. Asking again will not help.' +
+    release
+  )
+}
+
 export const purgeRefusal = (message: string): PurgeRefusal => {
   const kind = ((): PurgeRefusalKind => {
     // The outer gate: `PURGE_ENABLED`, refused before anything is read.
@@ -147,6 +180,8 @@ export const purgeRefusal = (message: string): PurgeRefusal => {
     if (/backfill/i.test(message)) return 'backfillUnsettled'
     // The compare-and-swap the request holds itself to, which asking again wins.
     if (/changed while the purge was being prepared/i.test(message)) return 'conflict'
+    // An export or import holding the workspace, which only releasing the hold ends.
+    if (/purge is held by a workspace transfer/i.test(message)) return 'transferHeld'
     // The three ways the caller is the wrong caller: not a person, not a
     // member, not the creator or an admin.
     if (
@@ -157,5 +192,7 @@ export const purgeRefusal = (message: string): PurgeRefusal => {
     return 'other'
   })()
 
-  return { kind, message, guidance: kind === 'other' ? null : GUIDANCE[kind] }
+  const guidance =
+    kind === 'other' ? null : kind === 'transferHeld' ? transferHeldGuidance(message) : GUIDANCE[kind]
+  return { kind, message, guidance }
 }

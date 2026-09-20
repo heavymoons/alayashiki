@@ -240,7 +240,7 @@ not end its having been shared.
 
 **A deployment refuses one until the blob backfill has run and settled.** A file stored before
 `ObjectBlob` existed names no bytes, so purging it would report success with every version still in
-the bucket. The two refusals are distinct on purpose, and so are the two after them:
+the bucket. The two refusals are distinct on purpose, and so are the three after them:
 
 - `purge cannot run until the ObjectBlob backfill has finished and settled` — run it, as
   [DEVELOPMENT.md](DEVELOPMENT.md) → "Rolling out the blob relations" step 3 describes, until it
@@ -250,8 +250,12 @@ the bucket. The two refusals are distinct on purpose, and so are the two after t
 - `this file changed while the purge was being prepared` — ask again.
 - `a purge is for whoever placed this file, or for an administrator` — that person cannot purge
   that file.
+- `purge is held by a workspace transfer` — an export or import is keeping a copy of this workspace
+  in the bucket, and the message names it. Asking again will not help: for an export, invoke its
+  `delete` for that id, which removes the archive and releases the hold; for an import, let it run
+  to completion.
 
-None of the four destroys anything: all are refused before anything is written.
+None of the five destroys anything: all are refused before anything is written.
 
 **Every purge is recorded at `/admin/audit`**, beside the membership changes: who asked, when,
 which object, and the job that carried it out. **Nothing purges the purges** — no operation deletes

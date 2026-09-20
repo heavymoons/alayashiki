@@ -357,10 +357,9 @@ is what makes the next one safe.
    reads `identity.sub` and takes no `actorId` argument, so an IAM-signed call carries nobody and is
    refused; purge appears in no MCP tool list.
 
-   **Which refusal you are looking at.** Four are distinguishable, the screen gives each its own
-   words rather than one message four times, and **none of them destroys anything** — all four are
-   refused before the transaction, so a refusal is a request that did not happen rather than a purge
-   that half did:
+   **Which refusal you are looking at.** Five are distinguishable, the screen gives each its own
+   words rather than one message five times, and **none of them destroys anything** — each is refused before the transaction or by
+   it as a whole, so a refusal is a request that did not happen rather than a purge that half did:
 
    - `purge is not enabled in this deployment` — the constant above is `false`. Deploy a worker and
      turn it back on. Logged as `reason: not-enabled`.
@@ -373,9 +372,19 @@ is what makes the next one safe.
    - `a purge is for whoever placed this file, or for an administrator` — neither axis matched.
      Logged as `reason: not-creator-or-admin`, beside `no-subject` for an agent's call and
      `not-a-member` for an account that is not active.
+   - `purge is held by a workspace transfer: <kind> <transferId> (phase <phase>)` — an export or an
+     import holds the `Workspace` row (`transferKind`, `transferId`, `transferSince`,
+     `transferPhase`), because its archive under `exports/` or `imports/` is a copy of the content
+     that no purge would reach. The hold is a condition in the purge's own transaction — on the
+     `treeVersion` update for a live file, on a `ConditionCheck` for a tombstone, first in both — so
+     it cannot be passed by a hold taken a moment after the purge looked. Asking again does not help:
+     for an export, invoke its `delete` for that `transferId`, which removes the archive and releases
+     the hold; for an import, let it run to completion, which does the same. When the tree also
+     moved, this is the one reported, because it is the one that lasts. Logged as
+     `reason: transfer-held` with the `transferId`, kind and phase.
 
-   The first two are the deployment's answer and are the same for every file; the last two are about
-   this file and this caller. Reading them as one message is how a workspace concludes it cannot
+   The first two and the last are the deployment's answer and are the same for every file; the two
+   between are about this file and this caller. Reading them as one message is how a workspace concludes it cannot
    purge anything when what actually happened was that one person could not purge one file.
 
 **What a caller sees that they did not before.** Three refusals are new, and each says what to do:

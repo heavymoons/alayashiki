@@ -23,6 +23,16 @@ const REFUSALS = {
   notAPerson: 'a purge is asked for by a person; an agent cannot request one',
   notAMember: 'not an active member of this workspace',
   notTheCreator: 'a purge is for whoever placed this file, or for an administrator',
+  exportHeld:
+    'purge is held by a workspace transfer: export export-7f3a (phase exported) keeps a copy of' +
+    ' this workspace in the bucket, and a purge now would leave that copy behind. To purge,' +
+    " invoke the export's delete for export-7f3a, which removes its archive from the bucket and" +
+    ' releases the hold',
+  importHeld:
+    'purge is held by a workspace transfer: import import-91c2 (phase importing) keeps a copy of' +
+    ' this workspace in the bucket, and a purge now would leave that copy behind. To purge, let' +
+    ' import import-91c2 run to completion, which removes its archive from the bucket and' +
+    ' releases the hold',
 }
 
 const creator = { memberId: 'her', role: 'member' }
@@ -120,6 +130,25 @@ describe('which refusal came back', () => {
     expect(refusal.guidance).toContain('Nothing was destroyed')
   })
 
+  it('tells an export holding the workspace apart, names it, and says to delete it', () => {
+    const refusal = purgeRefusal(REFUSALS.exportHeld)
+    expect(refusal.kind).toBe('transferHeld')
+    expect(refusal.guidance).toContain('Nothing was destroyed')
+    expect(refusal.guidance).toContain('export-7f3a')
+    expect(refusal.guidance).toContain('phase exported')
+    expect(refusal.guidance).toContain("export's delete")
+    expect(refusal.guidance).not.toContain('run to completion')
+  })
+
+  it('tells an import holding the workspace apart, names it, and says to let it finish', () => {
+    const refusal = purgeRefusal(REFUSALS.importHeld)
+    expect(refusal.kind).toBe('transferHeld')
+    expect(refusal.guidance).toContain('Nothing was destroyed')
+    expect(refusal.guidance).toContain('import-91c2')
+    expect(refusal.guidance).toContain('run to completion')
+    expect(refusal.guidance).not.toContain("export's delete")
+  })
+
   it('tells all three ways of being the wrong caller apart from the gates', () => {
     for (const message of [REFUSALS.notAPerson, REFUSALS.notAMember, REFUSALS.notTheCreator]) {
       expect(purgeRefusal(message).kind).toBe('notAllowed')
@@ -127,14 +156,15 @@ describe('which refusal came back', () => {
     }
   })
 
-  it('gives the four their own words rather than one message four times', () => {
+  it('gives the five their own words rather than one message five times', () => {
     const said = [
       REFUSALS.notEnabled,
       REFUSALS.backfillUnsettled,
       REFUSALS.conflict,
       REFUSALS.notTheCreator,
+      REFUSALS.exportHeld,
     ].map((message) => purgeRefusal(message).guidance)
-    expect(new Set(said).size).toBe(4)
+    expect(new Set(said).size).toBe(5)
   })
 
   it('keeps what the server said, whichever refusal it was', () => {
