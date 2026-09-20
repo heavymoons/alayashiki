@@ -422,7 +422,7 @@ const settle = async (importId: string, since: string, deadline: number): Promis
         result: {
           complete: false,
           importId,
-          phase: 'importing',
+          phase: 'settling',
           step: 'settling',
           settlingUntil: readyAt,
         },
@@ -1674,78 +1674,25 @@ const beginImport = async (
    * than a reading taken too early. So the wait comes first and the question
    * comes after it, in that order, and never the other way round.
    */
-  const settled = await settle(importId, startedAt, deadline)
-  if (!settled.ok) return settled.result
-
-  try {
-    await soleOwner()
-    /*
-     * Asked again, now that nobody else can write and nobody else still is.
-     *
-     * A refusal here has a hold to give back and an archive it must not touch —
-     * the owner's copy of their workspace is not this function's to delete — so
-     * it goes through the one release that leaves `imports/` alone, and only
-     * while there is no place saved, which is what says no step has begun.
-     */
-    await assertEmpty()
-  } catch (error) {
-    await abandonFreshHold(importId)
-    throw error
-  }
-
-  const progress = freshProgress(importId, manifest)
-  progress.invocation = owner
-  const etag = await saveProgress(progress, undefined)
-  console.log(JSON.stringify({ event: 'import.started', importId, objects: Object.keys(progress.parents).length }))
-  return proceed({ progress, etag }, owner, deadline)
+  return finishSettling(importId, owner, startedAt, manifest, deadline)
 }
 
-/** Gives back a hold this invocation took a moment ago and may not use. */
-const abandonFreshHold = async (importId: string): Promise<void> => {
-  const saved = await readProgress(importId)
-  if (saved) {
-    console.error(JSON.stringify({ event: 'import.hold_kept', importId, reason: 'progress-exists' }))
-    return
-  }
-  try {
-    await db.send(new UpdateCommand(releaseUnstartedImport({ transferId: importId })))
-  } catch (error) {
-    console.error(JSON.stringify({ event: 'import.release_failed', importId, message: String(error) }))
-  }
-}
-
-const continueImport = async (
-  importId: string,
-  owner: string,
-  since: string,
-  deadline: number,
-): Promise<ImportResult> => {
-  // Before anything is read that this invocation would go on to write against,
-  // and before the first write: an invocation that arrives while another is
-  // still inside its lease stops here, having done nothing.
-  await takeLease(importId, owner, 'importing')
-
-  // And the settling window, measured from when the hold was taken. An import
-  // whose first invocation ran out of budget inside it has written nothing and
-  // saved no place, so this is where it is waited out — and an import that has
-  // been running for minutes is past it and waits not at all.
-  const settled = await settle(importId, since, deadline)
-  if (!settled.ok) return settled.result
-
-  /*
-   * The archive has to be there, and its absence is a conflict rather than a
-   * finish.
-   *
-   * `importing` means the deployment is part-restored. An archive that has gone
-   * cannot be used to restore the rest, and releasing the hold would announce a
-   * workspace that is missing whatever had not been written yet.
-   */
+/**
+ * The archive a held import needs, or a conflict that keeps the hold.
+ *
+ * Asked by every invocation that is carrying an import on, in either of the
+ * phases that reads the archive. Its absence is never a finish: a hold in
+ * `settling` or `importing` is guarding a deployment that is either about to be
+ * restored or part-restored, and releasing it would announce a workspace
+ * missing whatever had not been written yet.
+ */
+const requireArchive = async (importId: string): Promise<Manifest> => {
   const manifest = await readArchiveJson<Manifest>(importId, MANIFEST_PATH)
   if (!manifest) {
     throw conflict(
-      `import ${importId} is importing but there is no archive at ${prefixOf(importId)}. The hold stays, because` +
-        ' this deployment is part-restored. Put the same archive back under that prefix and invoke again: every' +
-        ' step already done is recognised and skipped rather than written twice',
+      `import ${importId} holds this workspace but there is no archive at ${prefixOf(importId)}. The hold stays,` +
+        ' because this deployment is part-restored. Put the same archive back under that prefix and invoke' +
+        ' again: every step already done is recognised and skipped rather than written twice',
       { reason: 'archive-missing', importId },
     )
   }
@@ -1756,6 +1703,114 @@ const continueImport = async (
       { reason: 'unknown-format', importId },
     )
   }
+  return manifest
+}
+
+/**
+ * The whole of the `settling` phase: wait, ask, and only then move on.
+ *
+ * Reached both by the invocation that took the hold and by every later one that
+ * finds the phase still `settling` — which is the point of the phase existing.
+ * An invocation can run out of budget inside the wait, or be killed in it, and
+ * the next one has to know that the question has not been asked yet. Nothing in
+ * the bucket says so: an import that has not started and one whose place was
+ * lost look identical there. The phase says so, and it is written by the same
+ * conditional update as the hold.
+ *
+ * Leaving `settling` is therefore the proof, and it is made in one conditional
+ * move *after* the deployment came back empty. Everything the import writes
+ * happens on the far side of it.
+ */
+const finishSettling = async (
+  importId: string,
+  owner: string,
+  since: string,
+  manifest: Manifest,
+  deadline: number,
+): Promise<ImportResult> => {
+  const settled = await settle(importId, since, deadline)
+  if (!settled.ok) return settled.result
+
+  try {
+    await soleOwner()
+    /*
+     * Asked again, now that nobody else can write and nobody else still is.
+     *
+     * A refusal here has a hold to give back and an archive it must not touch —
+     * the owner's copy of their workspace is not this function's to delete — so
+     * it goes through the one release that exists from this phase and leaves
+     * `imports/` alone.
+     */
+    await assertEmpty()
+  } catch (error) {
+    await abandonFreshHold(importId)
+    throw error
+  }
+
+  try {
+    await db.send(
+      new UpdateCommand(advanceTransferHold({ transferId: importId, step: 'settling->importing' })),
+    )
+  } catch (error) {
+    if (!isConditionFailed(error)) throw error
+    throw conflict(
+      `import ${importId} left phase settling while this invocation was asking whether the deployment is empty`,
+      { importId },
+    )
+  }
+
+  const progress = freshProgress(importId, manifest)
+  progress.invocation = owner
+  const etag = await saveProgress(progress, undefined)
+  console.log(JSON.stringify({ event: 'import.started', importId, objects: Object.keys(progress.parents).length }))
+  return proceed({ progress, etag }, owner, deadline)
+}
+
+/**
+ * Gives back a hold this invocation took and may not use.
+ *
+ * Only ever from `settling`, which is the phase in which nothing has been
+ * written — so there is no case to check for and no archive to touch. An import
+ * past that phase keeps its hold whatever goes wrong, because what it is
+ * guarding by then is a part-restored deployment.
+ */
+const abandonFreshHold = async (importId: string): Promise<void> => {
+  try {
+    await db.send(new UpdateCommand(releaseUnstartedImport({ transferId: importId })))
+  } catch (error) {
+    console.error(JSON.stringify({ event: 'import.release_failed', importId, message: String(error) }))
+  }
+}
+
+/**
+ * An import that is past `settling`, carried on.
+ *
+ * Neither the wait nor the emptiness check happens here, and that is not an
+ * omission: being in `importing` at all is the proof that both were done, and
+ * asking again would be asking of a deployment that now holds the archive's own
+ * objects. A lost place is answered by replaying against what is actually
+ * there — see `proceed` — which is what keeps a part-restored deployment
+ * resumable.
+ */
+const continueImport = async (
+  importId: string,
+  owner: string,
+  deadline: number,
+): Promise<ImportResult> => {
+  // Before anything is read that this invocation would go on to write against,
+  // and before the first write: an invocation that arrives while another is
+  // still inside its lease stops here, having done nothing.
+  await takeLease(importId, owner, 'importing')
+
+  /*
+   * The archive has to be there, and its absence is a conflict rather than a
+   * finish.
+   *
+   * `importing` means the deployment is part-restored. An archive that has gone
+   * cannot be used to restore the rest, and releasing the hold would announce a
+   * workspace that is missing whatever had not been written yet.
+   */
+  const manifest = await requireArchive(importId)
 
   const saved = await readProgress(importId)
   if (saved) {
@@ -2151,10 +2206,25 @@ export const runImport = async (event: ImportEvent, deadline: number): Promise<I
       return runCleanup(importId, owner, deadline)
     })
   }
+  /*
+   * Still in `settling`: the wait was interrupted, or the emptiness check was,
+   * and neither has been passed. Both are done again from the top — the wait
+   * from `transferSince`, so it is not restarted, only finished — and nothing
+   * of the archive is written until they are.
+   */
+  if (hold.transferPhase === 'settling') {
+    return withLease(importId, owner, async () => {
+      // Leased here too, so that two invocations do not both wait the window
+      // out and then both decide the deployment is empty.
+      await takeLease(importId, owner, 'settling')
+      const manifest = await requireArchive(importId)
+      return finishSettling(importId, owner, hold.transferSince, manifest, deadline)
+    })
+  }
   if (hold.transferPhase !== 'importing') {
     throw conflict(`import ${importId} is in an unknown phase ${hold.transferPhase}`, { importId, hold })
   }
-  return withLease(importId, owner, () => continueImport(importId, owner, hold.transferSince, deadline))
+  return withLease(importId, owner, () => continueImport(importId, owner, deadline))
 }
 
 /**

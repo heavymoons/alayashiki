@@ -505,7 +505,7 @@ describe.skipIf(!available)('the phases an import passes through', () => {
 
     const before = await snapshot(d)
     const said = await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))
-    expect(said).toMatch(/^import conflict: import .* is importing but there is no archive/)
+    expect(said).toMatch(/^import conflict: import .* holds this workspace but there is no archive/)
     expect(said).toContain('Put the same archive back')
     expect(await workspaceRow(d)).toMatchObject({ transferId: ID, transferPhase: 'importing' })
     expect(await snapshot(d)).toEqual(before)

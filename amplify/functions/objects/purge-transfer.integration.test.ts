@@ -298,7 +298,7 @@ describe.skipIf(!available)('a purge while a transfer holds the workspace', () =
 
     const said = await refusal(call('Mutation', 'purgeObject', { objectId: target.objectId }))
 
-    expect(said).toMatch(/^purge is held by a workspace transfer: import import-tombstone \(phase importing\)/)
+    expect(said).toMatch(/^purge is held by a workspace transfer: import import-tombstone \(phase settling\)/)
     expect(said).toContain('run to completion')
     expect(await everything(target.objectId, target.parentObjectId)).toEqual(before)
   })
@@ -460,6 +460,18 @@ describe.skipIf(!available)('the hold itself', () => {
         db.send(new UpdateCommand(advanceTransferHold({ transferId: 'import-a', step: 'exporting->deleting', now: past() }))),
       ),
     ).toBe(true)
+    // An import's hold goes up in `settling`, and `cleanup` is two moves away:
+    // the phase is what says whether the deployment has been asked yet whether
+    // it is empty, so nothing may skip past it.
+    expect(
+      await conditionFailed(
+        db.send(new UpdateCommand(advanceTransferHold({ transferId: 'import-a', step: 'importing->cleanup' }))),
+      ),
+    ).toBe(true)
+    expect((await workspaceRow())?.transferPhase).toBe('settling')
+
+    await db.send(new UpdateCommand(advanceTransferHold({ transferId: 'import-a', step: 'settling->importing' })))
+    expect((await workspaceRow())?.transferPhase).toBe('importing')
     await db.send(new UpdateCommand(advanceTransferHold({ transferId: 'import-a', step: 'importing->cleanup' })))
     await db.send(new UpdateCommand(releaseTransferHold({ kind: 'import', transferId: 'import-a' })))
     expect((await workspaceRow())?.transferId).toBeUndefined()

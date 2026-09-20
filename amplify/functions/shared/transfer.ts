@@ -24,26 +24,38 @@ const workspaceTable = (): string => {
   return name
 }
 
-/** The phase a hold is taken in. A transfer cannot begin anywhere else. */
+/**
+ * The phase a hold is taken in. A transfer cannot begin anywhere else.
+ *
+ * An import begins in `settling` rather than in `importing`, and that is the
+ * difference between "the deployment has not been asked whether it is empty
+ * yet" and "the restore began". Both look the same in the bucket — no place
+ * saved — and they need opposite answers on a restart: the first has to wait
+ * and ask, the second has to carry on without asking, because by then the
+ * archive's own objects are in there.
+ */
 export const TRANSFER_START = {
   export: 'exporting',
-  import: 'importing',
+  import: 'settling',
 } as const satisfies Record<TransferKind, TransferPhase>
 
 /**
- * The phases in which a kind of transfer writes, and therefore the phases an
- * invocation of it may take the lease in.
+ * The phases in which one invocation of a transfer may hold the lease.
  *
  * An export writes only while `exporting`: `deleting` is the taking-over side,
- * which waits a lease out rather than holding one. An import writes in both of
- * its phases — rows and bytes while `importing`, and the deletion of its own
- * archive while `cleanup` — and two invocations of one import emptying one
- * prefix at once is the same race the lease exists to stop, so `cleanup` is
- * leased too.
+ * which waits a lease out rather than holding one.
+ *
+ * All three of an import's are here. `importing` and `cleanup` write — rows and
+ * bytes, then the deletion of its own archive — and two invocations emptying
+ * one prefix at once is the race the lease exists to stop. `settling` writes
+ * nothing at all, and is leased anyway: two invocations waiting out the same
+ * window would both then ask whether the deployment is empty and both move it
+ * on, and the lease is what makes that one invocation's job rather than a race
+ * that happens to come out right.
  */
 export const TRANSFER_WRITING_PHASES = {
   export: ['exporting'],
-  import: ['importing', 'cleanup'],
+  import: ['settling', 'importing', 'cleanup'],
 } as const satisfies Record<TransferKind, readonly TransferPhase[]>
 
 /**
@@ -51,14 +63,21 @@ export const TRANSFER_WRITING_PHASES = {
  *
  * An export is aborted from `exporting` or deleted from `exported`, and either
  * way passes through `deleting`, where a restart may carry on even with the
- * archive already gone. An import has no abort — a half-imported deployment is
- * rebuilt rather than released — so its only move is into `cleanup`, once every
- * step has been confirmed.
+ * archive already gone.
+ *
+ * An import moves twice and has no abort — a half-imported deployment is rebuilt
+ * rather than released. `settling->importing` is the one that matters most: it
+ * is made only by an invocation that has waited the window out *and* found the
+ * deployment empty, so being past it is the proof that the question was asked
+ * and answered. Nothing after it asks again, because by then the archive's own
+ * objects are there to find. `importing->cleanup` is made once every step is
+ * confirmed.
  */
 export const TRANSFER_STEPS = {
   'exporting->exported': { kind: 'export', from: 'exporting', to: 'exported', takesOver: false },
   'exporting->deleting': { kind: 'export', from: 'exporting', to: 'deleting', takesOver: true },
   'exported->deleting': { kind: 'export', from: 'exported', to: 'deleting', takesOver: true },
+  'settling->importing': { kind: 'import', from: 'settling', to: 'importing', takesOver: false },
   'importing->cleanup': { kind: 'import', from: 'importing', to: 'cleanup', takesOver: false },
 } as const satisfies Record<
   string,
@@ -306,10 +325,10 @@ export const releaseTransferHold = (args: {
  * to delete the archive the owner just uploaded. Refusing to start is not a
  * reason to destroy somebody's backup.
  *
- * So this is the one release from `importing`, and the caller owes it a fact
- * this cannot check: that no `progress.json` exists under the import's prefix,
- * which is what says no step of the import has begun. An import that has
- * written a row has a place saved, and this must not be how its hold goes.
+ * So this is the one release from `settling`, and `settling` is exactly the
+ * phase in which nothing has been written: an import leaves it only by finding
+ * the deployment empty, and everything it writes comes after. The phase is the
+ * whole condition — there is no fact left for the caller to owe.
  */
 export const releaseUnstartedImport = (args: { transferId: string }): UpdateCommandInput => ({
   TableName: workspaceTable(),

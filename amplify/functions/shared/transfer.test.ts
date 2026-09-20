@@ -70,7 +70,10 @@ describe('taking a hold', () => {
     expect(
       acquireTransferHold({ kind: 'import', transferId: 'i1', since: 't', leaseUntil: 'l', leaseOwner: 'o' })
         .ExpressionAttributeValues?.[':phase'],
-    ).toBe('importing')
+      // `settling` rather than `importing`: an import's hold goes up before the
+      // deployment has been asked whether it is empty, and the phase is what
+      // says that question is still outstanding.
+    ).toBe('settling')
     expect(Object.keys(TRANSFER_START).sort()).toEqual([...TRANSFER_KINDS].sort())
   })
 
@@ -98,9 +101,37 @@ describe('moving a hold on', () => {
         'export:exporting->exported',
         'export:exporting->deleting',
         'export:exported->deleting',
+        'import:settling->importing',
         'import:importing->cleanup',
       ].sort(),
     )
+  })
+
+  it('leads an import through its phases in one direction and no other', () => {
+    const moves = Object.values(TRANSFER_STEPS).filter((step) => step.kind === 'import')
+    // Two moves, in a line: nothing rejoins `settling`, and nothing skips it.
+    expect(moves.map((step) => `${step.from}->${step.to}`)).toEqual([
+      'settling->importing',
+      'importing->cleanup',
+    ])
+    // Nothing rejoins `settling` and nothing skips it: the two assertions that
+    // would say so are ones the compiler already refuses to let anyone write,
+    // because the literal types of the table have no such member.
+    //
+    // And neither is a taking-over move, so neither waits a lease out: both are
+    // made by the invocation that did the work they conclude.
+    expect(moves.every((step) => !step.takesOver)).toBe(true)
+  })
+
+  it('leaves an export\'s phases exactly as they were', () => {
+    const moves = Object.values(TRANSFER_STEPS)
+      .filter((step) => step.kind === 'export')
+      .map((step) => `${step.from}->${step.to}:${String(step.takesOver)}`)
+    expect(moves.sort()).toEqual(
+      ['exporting->exported:false', 'exporting->deleting:true', 'exported->deleting:true'].sort(),
+    )
+    expect(TRANSFER_START.export).toBe('exporting')
+    expect(TRANSFER_RELEASE.export).toBe('deleting')
   })
 
   it('conditions on the id and on the phase it leaves', () => {
@@ -185,9 +216,10 @@ describe('letting a hold go', () => {
     expect(releasable).not.toContain('exporting')
     expect(releasable).not.toContain('exported')
     expect(releasable).not.toContain('importing')
+    expect(releasable).not.toContain('settling')
   })
 
-  it('gives an import back from importing, named apart from the ordinary release', () => {
+  it('gives an import back from settling, named apart from the ordinary release', () => {
     const command = releaseUnstartedImport({ transferId: 'i1' })
     // The lease goes with the rest of the hold. Left behind, it would be a
     // stale claim on a workspace nobody holds, and the next transfer's move
@@ -202,10 +234,12 @@ describe('letting a hold go', () => {
     expect(command.ConditionExpression).toBe(
       'transferId = :id AND transferKind = :import AND transferPhase = :expected',
     )
+    // `settling` is the one phase in which an import has written nothing, so it
+    // is the one phase this may answer for.
     expect(command.ExpressionAttributeValues).toEqual({
       ':id': 'i1',
       ':import': 'import',
-      ':expected': 'importing',
+      ':expected': 'settling',
     })
   })
 
@@ -215,7 +249,7 @@ describe('letting a hold go', () => {
     // that wrote nothing.
     const command = releaseUnstartedImport({ transferId: 'x1' })
     expect(command.ExpressionAttributeValues?.[':import']).toBe('import')
-    expect(command.ExpressionAttributeValues?.[':expected']).toBe('importing')
+    expect(command.ExpressionAttributeValues?.[':expected']).toBe('settling')
   })
 })
 
@@ -234,7 +268,18 @@ describe("an invocation's lease on the hold", () => {
       ':owner': 'inv-1',
       ':now': 'N',
     })
-    expect(lease({ kind: 'import', transferId: 'i1' }).ExpressionAttributeValues?.[':phase']).toBe('importing')
+    expect(lease({ kind: 'import', transferId: 'i1' }).ExpressionAttributeValues?.[':phase']).toBe('settling')
+    // And an import may be leased in every phase it has, `settling` included:
+    // two invocations waiting out one window would both then decide the
+    // deployment is empty.
+    for (const phase of ['settling', 'importing', 'cleanup'] as const) {
+      expect(
+        lease({ kind: 'import', transferId: 'i1', phase }).ExpressionAttributeValues?.[':phase'],
+      ).toBe(phase)
+    }
+    expect(() => lease({ kind: 'export', transferId: 'x1', phase: 'deleting' })).toThrow(
+      /does not write in phase deleting/,
+    )
     expect(() => lease({ transferId: '' })).toThrow(/transferId/)
     expect(() => lease({ owner: '' })).toThrow(/owner/)
   })

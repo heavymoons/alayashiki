@@ -784,12 +784,33 @@ export type TransferKind = (typeof TRANSFER_KINDS)[number]
  * The archive is what a transfer's last step deletes, so it cannot also be what
  * a restart reads to learn whether that step had begun. An export is
  * `exporting`, then `exported` once its manifest is written, then `deleting`
- * while the archive is taken out of the bucket; an import is `importing`, then
- * `cleanup` once every step is confirmed and its archive is being taken out.
+ * while the archive is taken out of the bucket.
+ *
+ * An import is `settling` first, then `importing`, then `cleanup` once every
+ * step is confirmed and its archive is being taken out. `settling` is the phase
+ * an import's hold is *taken* in, and while it lasts the import does exactly
+ * two things: wait out the writers that were already inside the door, and then
+ * ask whether the deployment is empty. Only passing that question moves it on.
+ *
+ * That the waiting has its own phase is the whole of it. An invocation can run
+ * out of budget inside the wait, or be killed in it, and the next one has to be
+ * able to tell "the question has not been asked yet" from "the restore began
+ * and its place was lost" — those need opposite answers, and only something
+ * persistent can tell them apart. The place in the bucket cannot: it is absent
+ * in both. The phase is written by the same conditional update as the hold, so
+ * it is never half-moved.
+ *
  * Which moves between them are allowed is `amplify/functions/shared/transfer.ts`,
  * and nothing else may write this attribute.
  */
-export const TRANSFER_PHASES = ['exporting', 'exported', 'deleting', 'importing', 'cleanup'] as const
+export const TRANSFER_PHASES = [
+  'exporting',
+  'exported',
+  'deleting',
+  'settling',
+  'importing',
+  'cleanup',
+] as const
 export type TransferPhase = (typeof TRANSFER_PHASES)[number]
 
 /**
