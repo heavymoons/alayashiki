@@ -485,6 +485,236 @@ two are only ever its own:
 date in this workspace is a day. Read the log, decide what each one meant, edit those tasks, then
 delete the `BackfillState` rows and run it again.
 
+## Taking a workspace out, and bringing it back
+
+A personal workspace can be written out into its own bucket, carried away as ordinary files, and read
+back into a deployment that has nothing in it. `export-workspace` and `import-workspace` are the two
+halves, and neither carries a schedule, for the reason `backfill-blobs` has none: each one puts a
+**transfer hold** on the `Workspace` row for as long as its archive is in the bucket, and a hold is a
+decision somebody makes at a moment they can name.
+
+Both are invoked by hand, and both are invoked **until they answer `complete: true`**. A run works to
+a budget under Lambda's fifteen minutes, stops at the next object when it is spent, and answers
+`complete: false` with the step it stopped in; invoking it again carries on from there. A suspended
+run is not an error and leaves nothing to clean up.
+
+**Which function to invoke.** Amplify gives each function a physical name of its own, so the names in
+this repository are what to look *for* rather than what to type — the same `<the function Amplify
+deployed for …>` the backfill above is invoked by:
+
+```sh
+aws lambda list-functions --query 'Functions[].FunctionName' --output text \
+  | tr '\t' '\n' | grep -iE 'export|import'
+```
+
+Every invocation below passes `--cli-binary-format raw-in-base64-out`, because AWS CLI v2 reads
+`--payload` as base64 without it.
+
+### Writing a workspace out
+
+```sh
+aws lambda invoke --function-name <the function Amplify deployed for export-workspace> \
+  --cli-binary-format raw-in-base64-out --payload '{"mode":"export"}' /dev/stdout
+```
+
+That takes the hold and mints an `exportId`, which is in the reply. **Every invocation after the
+first carries that id**, because a payload without one means *begin a new export* and would be
+refused by the hold the first one is still holding:
+
+```sh
+aws lambda invoke --function-name <the function Amplify deployed for export-workspace> \
+  --cli-binary-format raw-in-base64-out \
+  --payload '{"mode":"export","exportId":"<exportId>"}' /dev/stdout
+```
+
+until the reply reads `"complete": true` with `"phase": "exported"`. The manifest is written last of
+all, and its presence is what says the archive is whole. Then take it home and check it:
+
+```sh
+aws s3 sync s3://<bucket>/exports/<exportId>/ ./backup/
+pnpm export:verify ./backup
+```
+
+**`export:verify` needs no AWS credentials and makes no network call.** It is `verifyArchive` in
+[amplify/shared/export-format.ts](amplify/shared/export-format.ts) run over files on a disk — the
+same function the import runs before it writes a single row, which is the whole point of it: a copy
+that passes here is a copy an import will accept. It reads every file the manifest lists and checks
+its size and its SHA-256, insists that every stretch of bytes a revision names is present and that
+nothing under `bytes/` is named by nobody, walks each object's revision chain and the tree the live
+objects make, and compares the manifest's counts against what it actually found. The `progress.json`
+that a sync brings along is the export's own place-keeping, is listed in no manifest, and is read by
+neither side.
+
+**Three things are refused, each before anything has been taken or written.**
+
+- **The purpose has to be `personal`.** An archive is one person's copy of a workspace, taken home,
+  and a shared workspace's content is not one member's to carry out.
+- **`complete-due-dates` has to be up.** The archive carries `dueAt` exactly as the row holds it and
+  the import writes it back exactly as the archive carries it, so an instant the migration above
+  could not decide would arrive in the new deployment unchanged — where its own backfill would count
+  it as unconvertible and never raise the flag, and the export after that would be refused for the
+  same reason, with nobody left who remembers what the date meant. Run `backfill-blobs` until it
+  answers `complete: true`, then export.
+- **No purge may be open.** The hold is taken *before* the open cleanup jobs are read, and a purge's
+  own transaction is conditioned on that hold being absent, so whichever commits first the other sees
+  it: a purge that got in first is an open job this read finds, and one that comes after is refused.
+  An archive of an object a purge is halfway through destroying would be the one copy that purge
+  never reaches.
+
+### Taking the archive out of the bucket
+
+The hold stays up after `exported`, and while it is up no purge can run. Releasing it is a mode of
+its own, invoked the same way until it answers `complete: true`:
+
+```sh
+aws lambda invoke --function-name <the function Amplify deployed for export-workspace> \
+  --cli-binary-format raw-in-base64-out \
+  --payload '{"mode":"delete","exportId":"<exportId>"}' /dev/stdout
+```
+
+**`aws s3 rm` does not do this.** The bucket has versioning on — a presigned PUT can be replayed
+while its window is open, so a key alone does not identify bytes — and a plain delete leaves every
+byte of the archive as a noncurrent version under a delete marker. A purge afterwards would destroy
+every copy of a file's content except the one sitting in that archive, and would report success.
+`delete` lists versions *and* delete markers and removes each by its version id, and only a listing
+that comes back empty releases the hold. It is restartable at every point, because the phase on the
+hold is what says where it had got to and not the archive.
+
+**That an archive in the bucket keeps purge out is the price of the design, not an oversight.** There
+is no way to write a copy of the workspace into the bucket and still promise that a purge destroys
+every copy, so the promise is the one that is kept: while `exports/` or `imports/` holds an archive,
+`purgeObject` refuses with `transfer-held` and says which transfer and which phase. The operating
+rule that falls out of it is short — **once the archive is on your disk and verifies, delete it from
+the bucket.** An archive left there is a workspace that cannot destroy anything.
+
+### Reading an archive back in
+
+An import restores the ids the archive carries, so it can only run into a deployment that has nothing
+of its own. Make a new one the way [SETUP.md](SETUP.md) says, sign up as its first person — which is
+what makes you its owner and its only member — and put nothing in it. Then:
+
+```sh
+aws s3 sync ./backup/ s3://<bucket>/imports/<importId>/
+aws lambda invoke --function-name <the function Amplify deployed for import-workspace> \
+  --cli-binary-format raw-in-base64-out --payload '{"importId":"<importId>"}' /dev/stdout
+```
+
+The `importId` is yours to choose: it is the name of the prefix you copied the archive to, made of
+letters, digits and hyphens, because it is spliced into the prefix this reads from and later empties.
+Invoke it until it answers `complete: true`, at which point the archive has been taken out of the
+bucket and the workspace is no longer held.
+
+**Then run the backfill, until it too answers `complete: true`:**
+
+```sh
+aws lambda invoke --function-name <the function Amplify deployed for backfill-blobs> /dev/stdout
+```
+
+`TagStat` and `TagPair` are tallies rather than facts, so no archive carries them and the import
+writes none: the vocabulary is empty until this has run. The same invocation raises the three
+completion flags, which a new deployment does not inherit either — they are `BackfillState` rows and
+no archive carries those — and until they are up **purge is gated and a further export is refused**.
+The wait in step 2 of [Rolling out the blob relations](#rolling-out-the-blob-relations) does not apply
+here: it is about writers running under code that predates `ObjectBlob`, and a deployment created
+from this repository has never had any — while the import wrote a row for every stretch of bytes it
+copied.
+
+**Two refusals, both asked twice.** An import needs **exactly one active member** — every actor in
+the archive is rewritten to it, so there has to be one to be — and **nothing but the root
+directory**, because the ids come from the archive. Both are asked before the hold is taken, so that
+a refusal leaves nothing behind, and both are asked again after it, because between the first asking
+and the hold somebody could have signed up or written a note. A refusal on the second asking hands
+the hold back and **leaves the archive where it is**: refusing to start is not a reason to delete
+somebody's backup.
+
+Before any of that, the archive itself is verified — by the same `verifyArchive` that
+`pnpm export:verify` runs — and its `formatVersion` has to be one this deployment reads. Both of
+those are asked before the hold is taken, so a refusal for either leaves the deployment untouched.
+
+**There is no abort.** An export is abandoned with `delete`; an import has no equivalent, because
+releasing a hold is not what would make a half-restored deployment safe. If one cannot be finished,
+the way out is to delete the deployment and make another. Nothing touches the archive until the last
+step, so it can be imported again into the new one.
+
+### While an import is running
+
+Ordinary writes are refused for as long as an import holds the workspace, with a message naming the
+import and what to invoke. That is not caution, it is the completion condition: a note written while
+the import ran is in no archive, and the import would then delete the archive, release the hold and
+report a workspace restored that holds something nobody exported.
+
+**So the first thing an import does after taking the hold is wait.** The refusal is a condition inside
+each writing transaction, so a write that reaches its transaction after the hold is up loses — but
+four of those transactions are sized to fill DynamoDB's hundred actions exactly and cannot afford the
+extra one, so they ask at the door instead, and a request that passed *that* question a moment before
+the hold existed is still on its way. Nothing the import checks afterwards, however late, can see a
+write that has not landed. What bounds it is the writer's own life: every function that writes objects
+is given `WRITE_REQUEST_TIMEOUT_SECONDS` and no more, so `IMPORT_SETTLE_MS` — twice that, for clock
+skew and for a request already on the wire when its Lambda was killed — is how long "no writer can
+still be running" takes to become a fact rather than a hope. Only then is the deployment asked whether
+it is empty, and never the other way round. The wait runs from the moment the hold was taken, so an
+invocation that ran out of budget inside it does not begin it again; the reply says the minute to come
+back at.
+
+Waited or not, **the last question is asked of the deployment rather than inferred from it**: before
+the archive is deleted, the import scans for objects the archive does not carry, names what it finds,
+and stops with its hold and its archive intact.
+
+### What moves, and what does not
+
+| | |
+| --- | --- |
+| **Carried** | Objects and their whole revision history; tags; tasks; the file tree and the bytes under it; tombstones and the redacted revisions a purge left; the audit record of every purge; what the workspace calls itself — label, purpose, project scope |
+| **Rebuilt** | Every index key; `ObjectTag`; `FindingCurrent`; `ObjectBlob`; `Artifact`; a directory's `childCount` — all by the import itself, and `TagStat` and `TagPair` by the backfill afterwards |
+| **Not carried** | Members and the record of who belonged; API keys; the bootstrap; the workspace's `ref`, `treeVersion` and admin count; open cleanup jobs, backfill flags and every other piece of operating state |
+
+**The archive is a logical form rather than the rows as DynamoDB holds them**, which is the whole of
+the second line. No index key is written into it: `statusDueSk`, `parentNameSk`, `tagSk` and the rest
+are built again from the same key builders the writers use, so a storage migration is absorbed by the
+exporter rather than by every archive ever made. A directory's `childCount` is counted up by its
+children as they commit rather than copied — the archive's number is what the source believed, and
+this one is what the children are.
+
+**And the third line is what keeps a restored deployment honest.** It has its own user pool and its
+one member, so there is nobody for the archive's members to be. Its `ref`, its `treeVersion` and its
+admin count are its own and are not touched: this is not the deployment the archive came from and
+must not claim to be.
+
+**API keys do not come across either.** Issue them again after the import.
+
+**Known properties of a restored workspace.** None of these is a bug to be fixed later; each is what
+the archive can honestly say.
+
+- **Every actor becomes the owner.** `createdByActorId`, `lastEditedByActorId`, whoever redacted a
+  revision and whoever an audit event names all become this deployment's one member — and so do the
+  tags that are a member id by another name: `userId:`, which every object carries because every
+  write signs itself, `user:`, which is how a task says who is holding it, and `finishedBy:`.
+  Rewriting the fields and leaving those alone would restore a workspace where every task is held by
+  somebody who does not exist. Two members' tags on one task become one tag. The original ids stay in
+  the manifest, with whatever the export could say about each — role, status, display name, email —
+  and that is where they stay: there is nowhere in a new user pool for them to resolve to.
+- **Tasks captured together lose their order among themselves.** `statusDueSk` carries a `seq`, the
+  item's position within the write that created it, and only `capture` ever writes more than one. A
+  sort key is an index key and index keys are rebuilt, so tasks sharing a `dueAt` and a `createdAt` —
+  which is what having been captured in one transaction means — come back ordered by object id.
+  Everything else about them is exact.
+- **Ephemeral bytes past their deadline arrive as a record with no bytes.** DynamoDB's TTL had already
+  taken the `Artifact` row where the archive came from, which is the same reason the export had
+  nothing to copy; the revision says `expired`, the import writes no row for it, and the count is in
+  the manifest.
+- **A file still waiting for its first upload is not carried at all.** It names no bytes and appears
+  in no listing, and the hourly sweep buries it if its upload never comes. The manifest counts those
+  too.
+
+**What makes a restart safe is not the place either side keeps.** The export's `progress.json` is
+saved against its own ETag, so two invocations of one export cannot both carry on writing, but what
+says an archive is whole is the manifest, written last. The import keeps its place under a name of its
+own, `import-progress.json`, for the plainest of reasons: a sync brings the export's `progress.json`
+along, and under the same name the import would read the export's place as its own. Losing it costs a
+walk from the start rather than the import — every step is judged by reading what is actually in the
+deployment, strongly, and going on only when it is identical to what this import would have written.
+Anything else stops the run rather than writing over it.
+
 ## Where the design lives
 
 The [Wiki](https://github.com/heavymoons/alayashiki/wiki) is authoritative, and
