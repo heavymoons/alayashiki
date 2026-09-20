@@ -296,7 +296,7 @@ is what makes the next one safe.
    place, so invoke it again until it answers `complete: true`:
 
    ```sh
-   aws lambda invoke --function-name <the function Amplify deployed for backfill-blobs> /dev/stdout
+   aws lambda invoke --function-name <the function Amplify deployed for backfill-blobs> --cli-read-timeout 0 /dev/stdout
    ```
 
    If it ever answers with `missing` above zero, the flag will never go up: something the writing
@@ -510,10 +510,19 @@ aws lambda list-functions --query 'Functions[].FunctionName' --output text \
 Every invocation below passes `--cli-binary-format raw-in-base64-out`, because AWS CLI v2 reads
 `--payload` as base64 without it.
 
+**And `--cli-read-timeout 0`, because these are invoked synchronously and the CLI stops reading
+after sixty seconds by default.** Both of these run to a thirteen-minute budget, and an import's
+first invocation spends the first minute of it waiting on its own, so the default gives up while
+the function is still working. What it gives up on is the answer, not the work: the function runs
+to its own end whatever the client does. That matters most on the first export, whose answer
+carries the `exportId` every later invocation needs — if it is lost, invoking `{"mode":"export"}`
+again refuses and names the export now holding the workspace, and that name is the id.
+
 ### Writing a workspace out
 
 ```sh
 aws lambda invoke --function-name <the function Amplify deployed for export-workspace> \
+  --cli-read-timeout 0 \
   --cli-binary-format raw-in-base64-out --payload '{"mode":"export"}' /dev/stdout
 ```
 
@@ -523,6 +532,7 @@ refused by the hold the first one is still holding:
 
 ```sh
 aws lambda invoke --function-name <the function Amplify deployed for export-workspace> \
+  --cli-read-timeout 0 \
   --cli-binary-format raw-in-base64-out \
   --payload '{"mode":"export","exportId":"<exportId>"}' /dev/stdout
 ```
@@ -568,6 +578,7 @@ its own, invoked the same way until it answers `complete: true`:
 
 ```sh
 aws lambda invoke --function-name <the function Amplify deployed for export-workspace> \
+  --cli-read-timeout 0 \
   --cli-binary-format raw-in-base64-out \
   --payload '{"mode":"delete","exportId":"<exportId>"}' /dev/stdout
 ```
@@ -596,6 +607,7 @@ what makes you its owner and its only member — and put nothing in it. Then:
 ```sh
 aws s3 sync ./backup/ s3://<bucket>/imports/<importId>/
 aws lambda invoke --function-name <the function Amplify deployed for import-workspace> \
+  --cli-read-timeout 0 \
   --cli-binary-format raw-in-base64-out --payload '{"importId":"<importId>"}' /dev/stdout
 ```
 
@@ -607,7 +619,7 @@ bucket and the workspace is no longer held.
 **Then run the backfill, until it too answers `complete: true`:**
 
 ```sh
-aws lambda invoke --function-name <the function Amplify deployed for backfill-blobs> /dev/stdout
+aws lambda invoke --function-name <the function Amplify deployed for backfill-blobs> --cli-read-timeout 0 /dev/stdout
 ```
 
 `TagStat` and `TagPair` are tallies rather than facts, so no archive carries them and the import

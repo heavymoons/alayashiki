@@ -279,7 +279,7 @@ pnpm install
    `complete: true` と答えるまで何度でも起動してください。
 
    ```sh
-   aws lambda invoke --function-name <Amplify が backfill-blobs に付けた関数名> /dev/stdout
+   aws lambda invoke --function-name <Amplify が backfill-blobs に付けた関数名> --cli-read-timeout 0 /dev/stdout
    ```
 
    `missing` が0より大きいと答えた場合、印は永久に立ちません。書き込みの pass が拾うはずだった
@@ -478,10 +478,18 @@ aws lambda list-functions --query 'Functions[].FunctionName' --output text \
 以下の起動はすべて `--cli-binary-format raw-in-base64-out` を付けます。付けないと AWS CLI v2 は
 `--payload` を base64 として読むからです。
 
+**`--cli-read-timeout 0` も付けます。これらは同期呼び出しで、CLI は既定で60秒しか応答を待たない
+からです。** どちらも13分の予算で走り、import の初回はそのうち最初の1分を待機だけに使うので、
+既定のままでは関数がまだ働いている最中に CLI が諦めます。諦めるのは応答であって処理ではありません。
+関数はクライアントが何をしようと自分の終わりまで走ります。とくに効くのは初回の export で、その応答が
+以後の起動に必要な `exportId` を運んでいます。取り逃したときは `{"mode":"export"}` をもう一度起動
+すれば、いま workspace を握っている export を名指して拒否されるので、その名前が id です。
+
 ### 書き出す
 
 ```sh
 aws lambda invoke --function-name <Amplify が export-workspace に付けた関数名> \
+  --cli-read-timeout 0 \
   --cli-binary-format raw-in-base64-out --payload '{"mode":"export"}' /dev/stdout
 ```
 
@@ -491,6 +499,7 @@ hold に拒まれるからです。
 
 ```sh
 aws lambda invoke --function-name <Amplify が export-workspace に付けた関数名> \
+  --cli-read-timeout 0 \
   --cli-binary-format raw-in-base64-out \
   --payload '{"mode":"export","exportId":"<exportId>"}' /dev/stdout
 ```
@@ -535,6 +544,7 @@ manifest の count を実際に見つけたものと突き合わせます。sync
 
 ```sh
 aws lambda invoke --function-name <Amplify が export-workspace に付けた関数名> \
+  --cli-read-timeout 0 \
   --cli-binary-format raw-in-base64-out \
   --payload '{"mode":"delete","exportId":"<exportId>"}' /dev/stdout
 ```
@@ -562,6 +572,7 @@ sign-up し——それが owner であり唯一のメンバーである状態�
 ```sh
 aws s3 sync ./backup/ s3://<bucket>/imports/<importId>/
 aws lambda invoke --function-name <Amplify が import-workspace に付けた関数名> \
+  --cli-read-timeout 0 \
   --cli-binary-format raw-in-base64-out --payload '{"importId":"<importId>"}' /dev/stdout
 ```
 
@@ -572,7 +583,7 @@ aws lambda invoke --function-name <Amplify が import-workspace に付けた関�
 **そのあと backfill を、これも `complete: true` と答えるまで走らせます。**
 
 ```sh
-aws lambda invoke --function-name <Amplify が backfill-blobs に付けた関数名> /dev/stdout
+aws lambda invoke --function-name <Amplify が backfill-blobs に付けた関数名> --cli-read-timeout 0 /dev/stdout
 ```
 
 `TagStat` と `TagPair` は事実ではなく集計なので、どの archive も運ばず、import も書きません。これを
