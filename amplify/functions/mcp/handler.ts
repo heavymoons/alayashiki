@@ -7,6 +7,7 @@ import {
   MCP_REPLY_RESERVE_MS,
   WORKSPACE_ID,
 } from '../../shared/constants'
+import { utf8ByteLength } from '../../shared/content'
 import { renderInstructions } from '../../shared/guidance'
 import type { ContextSection, OwedSection, WorkspaceIdentity } from '../../shared/guidance'
 import {
@@ -502,10 +503,20 @@ export const dispatch = async (
       const tool = params.name ? toolByName.get(params.name) : undefined
       if (!tool) return failure(id, -32601, `unknown tool ${params.name}`)
 
+      const args = params.arguments ?? {}
+      // How many bytes of each text argument arrived, so a body that came in
+      // short can be told apart from one lost on the way. Only the sizes: the
+      // values stay out, or the log would become a second copy of workspace
+      // content.
+      const argumentBytes: Record<string, number> = {}
+      for (const [name, value] of Object.entries(args)) {
+        if (typeof value === 'string') argumentBytes[name] = utf8ByteLength(value)
+      }
+
       const started = Date.now()
       try {
         const value = await tool.handler(
-          params.arguments ?? {},
+          args,
           { actorId: caller.actorId, agent: caller.agent },
           budgetRemaining,
           askForLately,
@@ -519,6 +530,7 @@ export const dispatch = async (
             credentialId: caller.keyId,
             requestId,
             durationMs: Date.now() - started,
+            argumentBytes,
             status: 'ok',
           }),
         )
@@ -540,6 +552,7 @@ export const dispatch = async (
             credentialId: caller.keyId,
             requestId,
             durationMs: Date.now() - started,
+            argumentBytes,
             status: 'error',
             message,
           }),
