@@ -325,8 +325,19 @@ so an upgrade cannot produce a second admin.
 ## Removing it
 
 Delete the app in the Amplify console. That takes the backend stack with it, and everything in it —
-the workspace, its history, the accounts. **There is no undo and no export**, so if any of it is
-worth keeping, read it out through the API first.
+the workspace, its history, the accounts. **There is no undo**, so take out whatever is worth keeping
+before you do it.
+
+**A personal workspace can be written out whole.** `export-workspace` copies it into the bucket —
+every object, its whole revision history, its tags, its tasks, the file tree and the bytes under it —
+`aws s3 sync` brings that archive to your own disk, and `pnpm export:verify` checks it there without
+AWS credentials or a network call. The same archive reads back into a new deployment with
+`import-workspace`, which is how a workspace changes account rather than ends. The steps, and what
+does not come along with it — the members, the API keys — are in
+[DEVELOPMENT.md](DEVELOPMENT.md#taking-a-workspace-out-and-bringing-it-back).
+
+**Do it before you delete the app.** The archive is written into the bucket this app owns, so once
+the stack is gone there is nothing left to export from.
 
 The S3 bucket may survive, depending on how it was configured; check for a leftover bucket and empty
 it if you want the storage costs to stop.

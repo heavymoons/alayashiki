@@ -279,7 +279,7 @@ pnpm install
    `complete: true` と答えるまで何度でも起動してください。
 
    ```sh
-   aws lambda invoke --function-name <Amplify が backfill-blobs に付けた関数名> /dev/stdout
+   aws lambda invoke --function-name <Amplify が backfill-blobs に付けた関数名> --cli-read-timeout 0 /dev/stdout
    ```
 
    `missing` が0より大きいと答えた場合、印は永久に立ちません。書き込みの pass が拾うはずだった
@@ -454,6 +454,233 @@ written."* 以後書き直されていない行は、いまも2要素です。�
 **1件でも残っていれば印は立ちません。** 意図的です——この印は「このワークスペースの期日はすべて日で
 ある」と言うものだからです。ログを読み、それぞれが何を意味していたかを決め、そのタスクを直し、
 `BackfillState` の行を消してもう一度走らせてください。
+
+## workspace を持ち出して持ち帰る
+
+個人用の workspace は、自分のバケットへ書き出し、ただのファイルとして持ち出し、**何も入っていない**
+deployment へ読み戻せます。その両半分が `export-workspace` と `import-workspace` です。どちらにも
+スケジュールを与えていないのは `backfill-blobs` と同じ理由です——どちらも archive がバケットにある
+あいだ `Workspace` 行に **transfer hold** を置き、hold は誰かが指させる時点で行う判断だからです。
+
+どちらも手で起動し、どちらも **`complete: true` と答えるまで**起動します。1回の run は Lambda の15分
+より短い budget で働き、尽きたら次のオブジェクトの手前で止まり、止まった step を添えて
+`complete: false` と答えます。もう一度起動すればそこから続きます。途中で止まった run はエラーでは
+ありませんし、後始末も要りません。
+
+**どの関数を起動するか。** 物理的な関数名は Amplify が付けるので、このリポジトリにある名前は
+**打ち込むもの**ではなく**探す手掛かり**です——上の backfill と同じ `<Amplify が … に付けた関数名>` です。
+
+```sh
+aws lambda list-functions --query 'Functions[].FunctionName' --output text \
+  | tr '\t' '\n' | grep -iE 'export|import'
+```
+
+以下の起動はすべて `--cli-binary-format raw-in-base64-out` を付けます。付けないと AWS CLI v2 は
+`--payload` を base64 として読むからです。
+
+**`--cli-read-timeout 0` も付けます。これらは同期呼び出しで、CLI は既定で60秒しか応答を待たない
+からです。** どちらも13分の予算で走り、import の初回はそのうち最初の1分を待機だけに使うので、
+既定のままでは関数がまだ働いている最中に CLI が諦めます。諦めるのは応答であって処理ではありません。
+関数はクライアントが何をしようと自分の終わりまで走ります。とくに効くのは初回の export で、その応答が
+以後の起動に必要な `exportId` を運んでいます。取り逃したときは `{"mode":"export"}` をもう一度起動
+すれば、いま workspace を握っている export を名指して拒否されるので、その名前が id です。
+
+### 書き出す
+
+```sh
+aws lambda invoke --function-name <Amplify が export-workspace に付けた関数名> \
+  --cli-read-timeout 0 \
+  --cli-binary-format raw-in-base64-out --payload '{"mode":"export"}' /dev/stdout
+```
+
+これが hold を取り、`exportId` を発行します。id は返り値の中にあります。**2回目以降は必ずその id を
+渡します。** id の無い payload は「新しい export を始める」という意味で、最初の起動がまだ握っている
+hold に拒まれるからです。
+
+```sh
+aws lambda invoke --function-name <Amplify が export-workspace に付けた関数名> \
+  --cli-read-timeout 0 \
+  --cli-binary-format raw-in-base64-out \
+  --payload '{"mode":"export","exportId":"<exportId>"}' /dev/stdout
+```
+
+返り値が `"complete": true` と `"phase": "exported"` になるまで繰り返します。manifest は最後に書かれ、
+**その存在こそが「この archive は完全である」と言うもの**です。そのうえで持ち帰り、検証します。
+
+```sh
+aws s3 sync s3://<bucket>/exports/<exportId>/ ./backup/
+pnpm export:verify ./backup
+```
+
+**`export:verify` に AWS 認証情報は要りません。ネットワークにも出ません。**
+[amplify/shared/export-format.ts](amplify/shared/export-format.ts) の `verifyArchive` を、ディスク上の
+ファイルに対して走らせるだけです——**import が1行でも書く前に走らせるのと同じ関数**で、そこに意味が
+あります。ここを通る複製は、import が受け取る複製です。manifest が挙げる全ファイルを読んでサイズと
+SHA-256 を照合し、リビジョンが名指すバイト列がすべて存在すること・`bytes/` の下に誰も名指していない
+ものが無いことを確かめ、各オブジェクトのリビジョン鎖と、生きているオブジェクトが作る木を歩き、
+manifest の count を実際に見つけたものと突き合わせます。sync でついてくる `progress.json` は export
+自身の栞であり、どの manifest にも載っておらず、どちらの側も読みません。
+
+**拒否は3つあり、どれも何かを取る前・書く前に起きます。**
+
+- **purpose が `personal` であること。** archive は「1人が自分の workspace を持ち帰った複製」です。
+  共有 workspace の中身は、1人のメンバーが持ち出せるものではありません
+- **`complete-due-dates` が立っていること。** archive は `dueAt` を行が持つままに運び、import は
+  archive が運ぶままに書き戻します。つまり上の移行が決められなかった instant は、そのまま新しい
+  deployment に着きます——そこでは新しい deployment 自身の backfill がそれを変換不能として数え、
+  印は永久に立たず、その次の export も同じ理由で拒まれます。しかもその頃には、その日付が何を意味して
+  いたか覚えている人はいません。`backfill-blobs` を `complete: true` と答えるまで走らせてから export
+  してください
+- **開いている purge が無いこと。** hold は開いている cleanup job を読む**前**に取られ、purge 自身の
+  トランザクションは「その hold が無いこと」を条件にします。どちらが先に commit しても、もう一方が
+  それを見ます——先に入った purge はこの read が見つける開いた job であり、後から来た purge は拒まれ
+  ます。purge が壊している途中のオブジェクトの archive は、**その purge が決して届かない唯一の複製**に
+  なってしまいます
+
+### archive をバケットから取り除く
+
+`exported` になっても hold は残り、立っているあいだは purge が動けません。外すのは専用の mode で、
+同じように `complete: true` と答えるまで起動します。
+
+```sh
+aws lambda invoke --function-name <Amplify が export-workspace に付けた関数名> \
+  --cli-read-timeout 0 \
+  --cli-binary-format raw-in-base64-out \
+  --payload '{"mode":"delete","exportId":"<exportId>"}' /dev/stdout
+```
+
+**`aws s3 rm` では消えません。** このバケットは versioning が有効で——署名付き PUT は窓が開いている
+あいだ再送できるので、キーだけではバイト列を特定できません——素の delete は archive のバイト列を
+delete marker の下の noncurrent version として残します。そのあとの purge は、そのファイルの中身の
+複製を**archive に残った1つを除いて**全部壊し、成功したと答えます。`delete` は version と delete
+marker の両方を列挙して version id ごとに消し、列挙が空で返ったときにだけ hold を外します。どの時点
+からでも再開できます。どこまで進んだかを言うのは archive ではなく hold の phase だからです。
+
+**「archive がバケットにあるあいだ purge ができない」のは設計上の代償であって、見落としではありません。**
+workspace の複製をバケットに書きながら「purge はあらゆる複製を壊す」と約束する方法はないので、守る方は
+約束のほうです。`exports/` や `imports/` に archive があるあいだ、`purgeObject` は `transfer-held` で
+拒み、どの transfer のどの phase かを言います。そこから出てくる運用則は短いものです——**archive が
+手元のディスクに来て検証も通ったら、バケットから消す。** 置きっぱなしの archive は、何も壊せない
+workspace です。
+
+### archive を読み戻す
+
+import は archive が運ぶ id をそのまま復元するので、**自分のものを何も持っていない** deployment にしか
+入れられません。[SETUP.ja.md](SETUP.ja.md) のとおりに新しい deployment を作り、最初の1人として
+sign-up し——それが owner であり唯一のメンバーである状態です——何も置かずにおきます。そのうえで:
+
+```sh
+aws s3 sync ./backup/ s3://<bucket>/imports/<importId>/
+aws lambda invoke --function-name <Amplify が import-workspace に付けた関数名> \
+  --cli-read-timeout 0 \
+  --cli-binary-format raw-in-base64-out --payload '{"importId":"<importId>"}' /dev/stdout
+```
+
+`importId` は自分で決めます。archive を置いた prefix の名前そのもので、英数字とハイフンだけで作ります。
+この id は「読む prefix」と「最後に空にする prefix」に埋め込まれるからです。`complete: true` と答える
+まで起動します。そこまで来れば archive はバケットから取り除かれ、workspace の hold も外れています。
+
+**そのあと backfill を、これも `complete: true` と答えるまで走らせます。**
+
+```sh
+aws lambda invoke --function-name <Amplify が backfill-blobs に付けた関数名> --cli-read-timeout 0 /dev/stdout
+```
+
+`TagStat` と `TagPair` は事実ではなく集計なので、どの archive も運ばず、import も書きません。これを
+走らせるまで**語彙は空**です。同じ起動が3つの完了印も立てます。新しい deployment はそれを引き継ぎません
+——印は `BackfillState` の行で、archive はそれも運ばないからです——**印が立つまで purge は門で止まり、
+次の export も拒まれます。**[バイト列の関係を入れる順序](#バイト列の関係を入れる順序)の手順2の待ちは、
+ここでは要りません。あれは `ObjectBlob` より前のコードで動いている writer の話で、このリポジトリから
+作った deployment にそれは一度も存在せず、import はコピーしたバイト列すべてに行を書いたからです。
+
+**拒否は2つ、どちらも2回訊かれます。** import には **active なメンバーがちょうど1人**であることが
+要ります——archive の全 actor をその1人に書き換えるので、「その1人」が要るのです——そして
+**root ディレクトリ以外に何も無い**ことが要ります。id が archive から来るからです。どちらも hold を
+取る**前**に訊きます。拒否が何も残さないためです。そしてどちらも hold の**あと**にもう一度訊きます。
+最初に訊いてから hold までのあいだに、誰かが sign-up したりノートを書いたりできるからです。2回目で
+拒否したときは hold を返し、**archive には手を触れません**——始められないことは、誰かのバックアップを
+消す理由になりません。
+
+それより前に、archive 自体が検証されます——`pnpm export:verify` が走らせるのと同じ `verifyArchive`
+です——`formatVersion` もこの deployment が読める版である必要があります。どちらも hold を取る前に訊くので、
+どちらで拒まれても deployment には何も起きません。
+
+**abort はありません。** export は `delete` で捨てられますが、import に相当するものはありません。
+中途半端に復元された deployment を安全にするのは「hold を外すこと」ではないからです。途中で続けられなく
+なったら、**deployment を作り直します。** 最後の step まで archive には何も起きないので、新しい
+deployment へもう一度 import できます。
+
+### import が走っているあいだ
+
+import が workspace を握っているあいだ、**通常の書き込みも拒まれます。** メッセージはその import と、
+何を起動すればよいかを言います。これは用心ではなく完了条件そのものです——import 中に書かれたノートは
+どの archive にも無く、そのまま進めば import は archive を消し、hold を外し、「誰も export していない
+ものが入った workspace を復元した」と報告することになります。
+
+**だから import が hold を取って最初にすることは待つことです。** 拒否は書き込み側の**トランザクション
+内部の条件**なので、hold が立ったあとにトランザクションへ到達した書き込みは負けます。ところが、その
+トランザクションのうち4つは DynamoDB の100操作をちょうど埋める大きさで、**もう1操作を払えません。**
+そこでこの4つは入口で訊きます。そして、**hold が存在する直前にその問いを通過した request は、まだ
+途中にいます。** 着地していない書き込みは、import がどれだけ遅く確かめても見えません。これを縛るのは
+writer 自身の寿命です。オブジェクトを書く関数にはどれも `WRITE_REQUEST_TIMEOUT_SECONDS` しか与えて
+いないので、`IMPORT_SETTLE_MS`——その2倍で、時計のずれと、Lambda が殺された時点で既に線上にあった
+request のぶんの余裕です——だけ待てば「もう走っている writer はいない」が希望ではなく事実になります。
+**その後で初めて**「この deployment は空か」を訊きます。逆順にはしません。待ちは hold を取った時刻から
+数えるので、budget が尽きて途中で返った起動が待ちを最初からやり直すことはありません。返り値が、いつ
+戻ってくればよいかを言います。
+
+待ったかどうかによらず、**最後の問いは deployment 自身に訊きます。** archive を消す前に、import は
+「archive が運んでいないオブジェクト」を走査し、見つけたらそれを名指して、hold も archive も持ったまま
+止まります。
+
+### 移るもの、移らないもの
+
+| | |
+| --- | --- |
+| **移る** | オブジェクトとそのリビジョン履歴の全部／タグ／タスク／ファイルの木とその下のバイト列／tombstone と purge が残した redaction 済みリビジョン／purge の監査記録／workspace が自分を何と呼んでいるか（label・purpose・扱うプロジェクト） |
+| **作り直す** | すべての index キー／`ObjectTag`／`FindingCurrent`／`ObjectBlob`／`Artifact`／ディレクトリの `childCount`——ここまでは import 自身が、`TagStat` と `TagPair` はそのあとの backfill が |
+| **移らない** | メンバーと、誰が属していたかの記録／API key／bootstrap／workspace の `ref`・`treeVersion`・admin 数／開いている cleanup job・backfill の印・その他すべての運用状態 |
+
+**archive は、DynamoDB が持つ行そのものではなく論理形です。** 2行目はまるごとそのことです。index キーは
+archive に書きません。`statusDueSk`・`parentNameSk`・`tagSk` などは、writer が使うのと同じキー生成関数から
+作り直します。そうすることで、ストレージの移行を「これまでに作られたすべての archive」ではなく
+**exporter が吸収**します。ディレクトリの `childCount` は複製せず、子が commit するたびに数え上げます——
+archive の数字は「元が信じていた数」で、こちらは「子が実際にそうである数」だからです。
+
+**3行目は、復元された deployment を正直に保つためのものです。** 新しい deployment は自分の user pool と
+1人のメンバーを持つので、archive のメンバーが収まる先はありません。`ref`・`treeVersion`・admin 数は
+移る先自身のもので、触りません。ここは archive の出てきた deployment ではなく、それを名乗ってはいけない
+からです。
+
+**API key は移りません。** import のあとに発行し直してください。
+
+**復元された workspace の既知の性質。** どれも「あとで直すバグ」ではなく、archive が正直に言えること
+そのものです。
+
+- **actor は全員 owner になります。** `createdByActorId`・`lastEditedByActorId`・リビジョンを redact
+  した人・監査イベントが名指す人は、すべてこの deployment の唯一のメンバーになります。**メンバー id の
+  別名であるタグも同じです**——どのオブジェクトも持つ `userId:`（どの書き込みも自分で署名するからです）、
+  タスクを誰が持っているかを言う `user:`、そして `finishedBy:`。フィールドだけ書き換えてこれらを放置
+  すれば、**すべてのタスクが存在しない誰かに持たれた** workspace が復元されます。1つのタスクに載って
+  いた2人ぶんのタグは1つになります。元の id は manifest に残り——export が言えた範囲の role・status・
+  表示名・メールを添えて——そこに留まります。新しい user pool には、それが解決する先がありません
+- **同時に capture したタスクは、その中での並び順を失います。** `statusDueSk` は `seq`——タスクを作った
+  1回の書き込みの中での位置——を持ち、複数を書くのは `capture` だけです。ソートキーは index キーであり、
+  index キーは作り直されるので、`dueAt` と `createdAt` が同じタスク同士——それが「1つのトランザクション
+  で capture された」という意味です——は objectId 順で戻ってきます。それ以外はすべて正確です
+- **期限切れの ephemeral なバイト列は、bytes の無い記録として着きます。** archive の元の deployment では
+  DynamoDB の TTL が既に `Artifact` 行を持っていっており、export にコピーするものが無かったのも同じ
+  理由です。リビジョンは `expired` と言い、import はその行を書かず、件数は manifest にあります
+- **最初のアップロードを待っているファイルは、そもそも運ばれません。** バイト列を名指しておらず、
+  どの一覧にも出ず、アップロードが来なければ1時間ごとの掃除が埋めます。manifest はその件数も数えます
+
+**再開を安全にしているのは、どちらの側の栞でもありません。** export の `progress.json` は自分の ETag に
+対して保存されるので、1つの export の2つの起動が両方とも書き続けることはありません。しかし archive が
+完全だと言うのは、最後に書かれる manifest です。import は栞を `import-progress.json` という自分の名前で
+持ちますが、理由は単純です——sync は export の `progress.json` も連れてくるので、同じ名前なら import は
+export の栞を自分のものとして読んでしまいます。栞を失っても失うのは import ではなく最初からの歩き直し
+だけです。**どの step も、deployment に実際に何があるかを強整合で読んで判定し、この import が書いたで
+あろうものと完全に一致したときにだけ先へ進みます。** 一致しなければ、上書きせずに run を止めます。
 
 ## 設計の場所
 
