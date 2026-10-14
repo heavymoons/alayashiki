@@ -30,7 +30,14 @@ const db = DynamoDBDocumentClient.from(client)
 const env = tableEnvironment(suffix)
 
 type Handler = (event: unknown) => Promise<Record<string, unknown>>
+/** The sweep that settles reservations nothing ever went live with. */
+type ReservationSweep = (
+  bucket: string,
+  cutoff: string,
+  deadline: number,
+) => Promise<{ settled: number; versionsDeleted: number; drained: boolean }>
 let handler: Handler
+let collectLapsedReservations: ReservationSweep
 let fake: FakeS3
 
 const member = 'member-1'
@@ -38,6 +45,16 @@ const identity = { sub: member }
 
 /** Bigger than the inline limit, so the body has to go to the bucket. */
 const large = 'あ'.repeat(INLINE_CONTENT_LIMIT_BYTES)
+
+/**
+ * Bigger than a DynamoDB item, which is the half of this that is not a
+ * preference.
+ *
+ * A body between the inline limit and 400KB stored inline twice is waste; one
+ * past 400KB cannot be stored inline at all, so a tombstone that tried made an
+ * object that could be written and never deleted.
+ */
+const huge = 'B'.repeat(420 * 1024)
 
 const call = (fieldName: string, args: Record<string, unknown>) =>
   handler({ typeName: 'Mutation', fieldName, arguments: args, identity })
@@ -86,6 +103,7 @@ beforeAll(async () => {
   useLocalEnvironment({ ...env, ARTIFACT_BUCKET: bucket })
   process.env.AWS_ENDPOINT_URL_S3 = fake.endpoint
   ;({ handler } = (await import('./handler')) as never)
+  ;({ collectLapsedReservations } = (await import('../reconcile/handler')) as never)
 
   await db.send(
     new PutCommand({
@@ -342,5 +360,130 @@ describe.skipIf(!available)('how long a dropped file\'s bytes are kept', () => {
     expect(await blobRow(String(dropped.objectId), seen[0]!.s3Key!)).toMatchObject({
       state: 'live',
     })
+  })
+})
+
+/**
+ * Deleting something whose body is in the bucket.
+ *
+ * A tombstone is a revision like any other, and every other writer puts a body
+ * over the inline limit in the bucket and keeps a key. The delete paths read
+ * the text and wrote it straight back into the item, which stored the same
+ * bytes twice for anything over 64KB and could not store them at all past
+ * DynamoDB's own item limit — an object that could be written and never
+ * deleted. So what is checked here is the key, the row behind it and the
+ * absence of the text, rather than that the call returned.
+ */
+describe.skipIf(!available)('a delete whose body cannot ride in the item', () => {
+  const revisionOf = async (objectId: string, revisionId: string) => {
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: tableName('ObjectRevision', suffix),
+        Key: { workspaceObjectId: workspaceObjectId(WORKSPACE_ID, objectId), revisionId },
+        ConsistentRead: true,
+      }),
+    )
+    return Item
+  }
+
+  const contentKey = (objectId: string, revisionId: string) => `content/${objectId}/${revisionId}`
+
+  it('spills the tombstone to a key of its own and goes live with it', async () => {
+    const created = await call('createObject', { kind: 'note', title: 'long then gone', content: large })
+    const deleted = await call('deleteObject', {
+      objectId: created.objectId,
+      expectedRevisionId: created.revisionId,
+    })
+
+    const tombstone = await revisionOf(String(created.objectId), String(deleted.revisionId))
+    // The text is not in the item. Reading it back into `content` is what the
+    // bug was, and it looks like success from every angle but this one.
+    expect(tombstone?.content).toBeUndefined()
+    const key = contentKey(String(created.objectId), String(deleted.revisionId))
+    expect(tombstone?.contentS3Key).toBe(key)
+    // Its own key, not the one the previous revision named. A purge deletes
+    // keys, and a revision's body is fixed once written; sharing one key
+    // between two revisions breaks both of those at once.
+    expect(key).not.toBe(contentKey(String(created.objectId), String(created.revisionId)))
+    expect(Buffer.from(fake.versions(key)[0]!.body).toString('utf-8')).toBe(large)
+    // Live, not reserved: the bytes and the revision that names them committed
+    // together, so no sweep is entitled to the key.
+    expect(await blobRow(String(created.objectId), key)).toMatchObject({ state: 'live' })
+  })
+
+  it('deletes a body too large to have ever fitted in a transaction', async () => {
+    const created = await call('createObject', { kind: 'note', title: 'enormous', content: huge })
+
+    // The one case where the old behaviour was not waste but a wall: the
+    // tombstone's item came to more than 400KB and the transaction was
+    // refused, leaving an object that could be created and not deleted.
+    const deleted = await call('deleteObject', {
+      objectId: created.objectId,
+      expectedRevisionId: created.revisionId,
+    })
+
+    const tombstone = await revisionOf(String(created.objectId), String(deleted.revisionId))
+    expect(tombstone?.content).toBeUndefined()
+    expect(tombstone?.contentS3Key).toBe(
+      contentKey(String(created.objectId), String(deleted.revisionId)),
+    )
+  })
+
+  it('leaves a small body inline, and names no key for it', async () => {
+    const created = await call('createObject', { kind: 'note', title: 'short then gone', content: 'small' })
+    const deleted = await call('deleteObject', {
+      objectId: created.objectId,
+      expectedRevisionId: created.revisionId,
+    })
+
+    const tombstone = await revisionOf(String(created.objectId), String(deleted.revisionId))
+    expect(tombstone?.content).toBe('small')
+    expect(tombstone?.contentS3Key).toBeUndefined()
+    // A row per key, and this delete made no key.
+    const rows = (await allBlobRows()).filter((row) => row.objectId === String(created.objectId))
+    expect(rows).toEqual([])
+  })
+
+  it('does the same for a file, which is the other path that takes content', async () => {
+    const created = await call('createNode', {
+      kind: 'file',
+      parentObjectId: 'root',
+      title: 'described-then-gone.txt',
+      content: large,
+    })
+    const deleted = await call('deleteNode', {
+      objectId: created.objectId,
+      expectedRevisionId: created.revisionId,
+    })
+
+    const tombstone = await revisionOf(String(created.objectId), String(deleted.revisionId))
+    expect(tombstone?.content).toBeUndefined()
+    const key = contentKey(String(created.objectId), String(deleted.revisionId))
+    expect(tombstone?.contentS3Key).toBe(key)
+    expect(await blobRow(String(created.objectId), key)).toMatchObject({ state: 'live' })
+  })
+
+  it('keeps the tombstone bytes through the sweep that settles reservations', async () => {
+    const created = await call('createObject', { kind: 'note', title: 'swept past', content: large })
+    const deleted = await call('deleteObject', {
+      objectId: created.objectId,
+      expectedRevisionId: created.revisionId,
+    })
+    const key = contentKey(String(created.objectId), String(deleted.revisionId))
+
+    /*
+     * A cutoff past every reservation there is, which is what makes this a
+     * claim about the row rather than about a clock.
+     *
+     * The sweep's work list is the `reserved` index, and a row that went live
+     * carries no key in it. A tombstone whose bytes were put and never
+     * confirmed would therefore be in that list, and this pass would delete
+     * the only copy of the text its own revision names.
+     */
+    const swept = await collectLapsedReservations(bucket, '2999-01-01T00:00:00.000Z', Date.now() + 60_000)
+    expect(swept.drained).toBe(true)
+
+    expect(fake.versions(key)).toHaveLength(1)
+    expect(await blobRow(String(created.objectId), key)).toMatchObject({ state: 'live' })
   })
 })

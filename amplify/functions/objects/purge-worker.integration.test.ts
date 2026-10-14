@@ -641,6 +641,49 @@ describe.skipIf(!available)('what a finished purge leaves', () => {
      */
     expect((await fetch(url)).status).toBe(404)
   })
+
+  /**
+   * The key the deletion itself made.
+   *
+   * A tombstone is a revision, and a revision whose body is over the inline
+   * limit is spilled to `content/` like any other — under a key of its own,
+   * because a purge destroys the keys an object named and a revision's body is
+   * fixed once written. So the relation the worker walks has to name that key
+   * too: the one stretch of bytes written by the very act that made the object
+   * purgeable is otherwise the one stretch left in the bucket for ever.
+   */
+  it('takes the key a tombstone wrote on its way out', async () => {
+    const target = await file({ parent: 'root', title: 'deleted-then-purged.txt' })
+    const described = await describe_(target, 'T'.repeat(70_000))
+    const spilled = `content/${target.objectId}/${described.revisionId}`
+    expect(fake.versions(spilled)).toHaveLength(1)
+
+    const deleted = (await call('Mutation', 'deleteNode', {
+      objectId: target.objectId,
+      expectedRevisionId: described.revisionId,
+    })) as unknown as Written
+    const tombstone = `content/${target.objectId}/${deleted.revisionId}`
+    expect(tombstone).not.toBe(spilled)
+    expect(fake.versions(tombstone)).toHaveLength(1)
+
+    const everyKey = (await blobRows(target.objectId)).map((row) => String(row.s3Key))
+    // Stated before the purge, so the assertions after it cannot pass by the
+    // key never having been named.
+    expect(everyKey).toContain(tombstone)
+    expect(everyKey).toContain(spilled)
+
+    // The delete's own job is still open and still leased, and the purge takes
+    // it over rather than starting beside it.
+    const [stranded] = await openJobs(target.objectId)
+    if (stranded) await expireLease(String(stranded.jobId))
+
+    await purgeAndHandOver(target.objectId)
+    expect(await workOn(target.objectId)).toBe('finished')
+
+    for (const key of everyKey) expect(fake.versions(key)).toEqual([])
+    expect(await blobRows(target.objectId)).toEqual([])
+    expect(await openJobs(target.objectId)).toEqual([])
+  }, 120_000)
 })
 
 describe.skipIf(!available)('stopping, and carrying on', () => {

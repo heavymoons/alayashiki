@@ -483,7 +483,8 @@ const findingIndexActions = (
  * deletes for an object's old keys go into the same transaction with no limit
  * of their own. A note the old rules allowed — twenty anchors and four durable
  * types — carries eighty index rows, and its delete then needs a hundred and
- * ten actions against a hard hundred.
+ * ten actions against a hard hundred, or a hundred and eleven when the
+ * tombstone's body goes to the bucket.
  *
  * Counting the assembled list is the only count that cannot be out of step with
  * what is sent. Refusing with a sentence naming the tags and the rows is the
@@ -508,7 +509,8 @@ const withinBudget = (
  * because four of these transactions cannot afford the action the fence costs.
  * `createObject`, `writeRevision`, `deleteObject` and `capture` are each
  * bounded by `MAX_TRANSACT_ACTIONS` **exactly**: `findingIndexFits` allows a
- * note whose delete is a hundred actions and refuses one row more, and
+ * note whose retirement is a hundred actions and whose delete — carrying one
+ * action for a body spilled to the bucket — comes to within one of it, and
  * `captureMaxItems` allows the number of lines that fills the hundred. Taking
  * an action for the fence would mean the largest object the rules allow could
  * no longer be written — or, worse, no longer deleted, since the way out of
@@ -555,7 +557,7 @@ const sendFenced = async (
    * And the one case where the fence has to be left out.
    *
    * Four of these transactions are sized to fill `MAX_TRANSACT_ACTIONS`
-   * exactly — `findingIndexFits` allows a note whose delete is a hundred
+   * exactly — `findingIndexFits` allows a note whose retirement is a hundred
    * actions, `captureMaxItems` allows the lines that fill it — so at the
    * ceiling there is no hundred-and-first action to spend. Every object under
    * it, which is all but the largest the rules allow, is fenced atomically; the
@@ -1291,13 +1293,27 @@ const deleteObject = async (event: ResolverEvent<DeleteArgs>) => {
   const before = await loadTags(objectId)
   const cleanup = cleanupAfterDelete(objectId, before, now)
   const previous = await loadRevision(objectId, current.currentRevisionId)
+  /*
+   * The tombstone's body is placed the same way every other revision's is.
+   *
+   * `readBody` hands back the text wherever it was kept, so writing that
+   * straight into the item put a body that had been spilled to the bucket back
+   * inline — the same bytes stored twice for anything over 64KB, and for
+   * anything over DynamoDB's own item limit a transaction that could not
+   * commit at all. A note that could be written could not be deleted.
+   *
+   * A key of its own, never the previous revision's. A purge deletes the keys
+   * one object named and a revision's body is fixed once written; sharing one
+   * key between two revisions would break both of those at once.
+   */
+  const body = await storeBody(objectId, revisionId, await readBody(previous))
 
   const items: NonNullable<TransactWriteCommandInput['TransactItems']> = [
     revisionItem({
       objectId,
       revisionId,
       parentRevisionId: current.currentRevisionId,
-      content: await readBody(previous),
+      ...body,
       contentBytes: Number(previous?.contentBytes ?? 0),
       actorId: member.memberId,
       agent: agentOf(event),
@@ -1334,6 +1350,12 @@ const deleteObject = async (event: ResolverEvent<DeleteArgs>) => {
           },
         ]
       : []),
+    // One action when the tombstone's body went to the bucket, none when it
+    // rode inline — the same action every other `storeBody` caller spreads in,
+    // for the same reason: the bytes go live with the revision that names them
+    // or not at all. It sits inside the overhead `FINDING_WRITE_OVERHEAD`
+    // already allows for, so the budget below is unchanged.
+    ...bodyLiveActions(objectId, body, now),
     ...tagActions(objectId, now, before, []),
     // A tombstone is not current about anything. Its rows go with its tags.
     ...findingIndexActions(objectId, now, current.kind, before, []),
@@ -5656,12 +5678,16 @@ const deleteNode = async (event: ResolverEvent<DeleteNodeArgs>) => {
   const cleanup = cleanupAfterDelete(objectId, before, now)
 
   const deleteRevisionId = newId()
+  // The same placement `deleteObject` explains: a file's description can be
+  // spilled to the bucket exactly as a note's body can, and `createNode` takes
+  // content, so the deleting half needs the storing half.
+  const body = await storeBody(objectId, deleteRevisionId, await readBody(previous))
   const items: NonNullable<TransactWriteCommandInput['TransactItems']> = [
     revisionItem({
       objectId,
       revisionId: deleteRevisionId,
       parentRevisionId: current.currentRevisionId,
-      content: await readBody(previous),
+      ...body,
       contentBytes: Number(previous?.contentBytes ?? 0),
       actorId: member.memberId,
       agent: agentOf(event),
@@ -5717,6 +5743,11 @@ const deleteNode = async (event: ResolverEvent<DeleteNodeArgs>) => {
     // may be deleted.
     ...(facet.parentNamePk ? [childCountDelta(parentObjectId, -1)] : []),
     treeVersionCas(Number(workspace.treeVersion ?? 0)),
+    // After `treeVersionCas`, where `createNode` puts it too. The fence reads
+    // this transaction by position — `treeVersionCas` already names the
+    // `Workspace` row, so that is the index `refusedByImport` is given — and
+    // an action added ahead of it would move it.
+    ...bodyLiveActions(objectId, body, now),
     ...tagActions(objectId, now, before, []),
     cleanup.action,
   ]
