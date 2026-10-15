@@ -1696,12 +1696,46 @@ const schema = a
       cursor: a.string(),
     }),
 
-    /** One object with its current body. */
+    /** One object with a body: its current one, or the one a named revision wrote. */
     ObjectDetail: a.customType({
       objectId: a.string().required(),
       kind: a.string().required(),
       title: a.string().required(),
+      /**
+       * The body of the revision `revisionId` names.
+       *
+       * Empty when `redactedAt` is set, because then there is nothing to
+       * return — not because the revision said nothing. The two are told apart
+       * by that field and nowhere else.
+       */
       content: a.string().required(),
+      /**
+       * Which revision the body came from: the current one unless an older one
+       * was asked for.
+       *
+       * `title` and `tags` are the object's as it stands either way — a
+       * revision stores a body and no title — so a read of an older revision
+       * is its text beside the object's present name, not a snapshot of what
+       * the object looked like then.
+       */
+      revisionId: a.string(),
+      /**
+       * That this revision's content was destroyed by a purge, and when.
+       *
+       * Absent on every revision that still has its body. A reader handed an
+       * empty `content` with nothing beside it would have to guess whether the
+       * revision was empty or has been emptied.
+       */
+      redactedAt: a.string(),
+      /**
+       * That the object itself is a tombstone, and when it was deleted.
+       *
+       * Only a read that names a revision ever sees this: reading an object's
+       * current body stops at `object not found`, which is what keeps a deleted
+       * object out of every ordinary path. Its history stays readable, which is
+       * what `delete_object` has always promised.
+       */
+      deletedAt: a.string(),
       currentRevisionId: a.string().required(),
       createdAt: a.string().required(),
       updatedAt: a.string().required(),
@@ -2746,7 +2780,20 @@ const schema = a
 
     readObject: a
       .query()
-      .arguments({ objectId: a.string().required(), actorId: a.string() })
+      .arguments({
+        objectId: a.string().required(),
+        /**
+         * An older revision to read instead of the current one, from
+         * `listRevisions`.
+         *
+         * It is looked up inside this object's history, so a revision of
+         * another object is refused rather than read. Naming one is also the
+         * only way to read a deleted object — the history of a tombstone stays
+         * readable, and this is the path to it.
+         */
+        revisionId: a.string(),
+        actorId: a.string(),
+      })
       .returns(a.ref('ObjectDetail'))
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),

@@ -561,3 +561,66 @@ describe('both identity selections ask for the member count', () => {
     expect(query).toContain('members { count complete }')
   })
 })
+
+/**
+ * The route an agent has into the history.
+ *
+ * Two tools and one argument: `list_revisions` says which versions exist, and
+ * `get_object` with one of those ids reads what it said. Neither does anything
+ * itself — each hands a document to AppSync — so the only evidence that the
+ * revision travels is the variables the call was made with, which is where this
+ * looks. `delete_object` and `delete_node` have promised readable revisions
+ * since before there was a way to read one, so what they name is held here too:
+ * a description that points at a tool is worth more than one that points at
+ * nothing, and worth nothing if the tool is renamed out from under it.
+ */
+describe('reading a revision back', () => {
+  const callWith = async (name: string, args: Record<string, unknown>) => {
+    callAppSync.mockClear()
+    callAppSync.mockResolvedValue({})
+    await toolByName.get(name)!.handler(args, ctx, 0)
+    return callAppSync.mock.calls[0] as [string, Record<string, unknown>]
+  }
+
+  it('offers both tools, and neither of them writes', () => {
+    for (const name of ['list_revisions', 'get_object']) {
+      expect(toolByName.get(name)?.readOnly).toBe(true)
+    }
+  })
+
+  it('carries the revision an agent names through to the resolver', async () => {
+    const [document, variables] = await callWith('get_object', {
+      objectId: 'o-1',
+      revisionId: 'r-7',
+    })
+    expect(document).toContain('$revisionId: String')
+    expect(document).toContain('revisionId: $revisionId')
+    expect(variables.revisionId).toBe('r-7')
+  })
+
+  it('asks for what says the body is gone rather than empty', async () => {
+    const [document] = await callWith('get_object', { objectId: 'o-1' })
+    // Without these in the selection the answer arrives valid and silent: an
+    // empty body, and nothing saying it was destroyed or that the object it
+    // belongs to has been deleted.
+    expect(document).toContain('redactedAt')
+    expect(document).toContain('deletedAt')
+  })
+
+  it('lists the history without the bodies, which is what get_object is for', async () => {
+    const [document] = await callWith('list_revisions', { objectId: 'o-1' })
+    expect(document).toContain('listRevisions(')
+    expect(document).toContain('revisionId')
+    // `contentBytes` is in the listing; a body is not.
+    expect(document).not.toMatch(/\bcontent\b/)
+  })
+
+  it('names those tools where deletion promises the revisions stay readable', () => {
+    for (const name of ['delete_object', 'delete_node']) {
+      const description = toolByName.get(name)?.description ?? ''
+      expect(description).toContain('revisions remain readable')
+      expect(description).toContain('list_revisions')
+      expect(description).toContain('revisionId')
+    }
+  })
+})

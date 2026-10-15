@@ -31,6 +31,17 @@ type Revision = {
 }
 
 /**
+ * An older revision, read on request and shown beside the history.
+ *
+ * Read rather than carried in the listing: the history is twenty rows, and
+ * twenty bodies fetched so that one of them might be looked at is the reason
+ * the listing has no bodies in it. `redactedAt` is set when a purge destroyed
+ * this revision's content, and then there is nothing to show — which is not
+ * the same as a revision that was empty.
+ */
+type Viewing = { revisionId: string; content: string; redactedAt?: string | null } | null
+
+/**
  * Tags are edited as text, one per space or comma. The server normalises what
  * arrives — case, width, spacing — so what is typed here need not be exact.
  */
@@ -55,6 +66,7 @@ export default function Notes() {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [history, setHistory] = useState<Revision[]>([])
+  const [viewing, setViewing] = useState<Viewing>(null)
   const [preview, setPreview] = useState('')
   /** A reload is in flight, whichever path began it: the viewer effect, a save, a delete or a retry. */
   const [reloading, setReloading] = useState(false)
@@ -155,6 +167,7 @@ await load()
     setContent('')
     setTags('')
     setHistory([])
+    setViewing(null)
     setPreview('')
   }
 
@@ -208,6 +221,8 @@ await load()
     // point of an unerasable trail is that it is in front of whoever is editing.
     const revisions = await client.queries.listRevisions({ objectId: data.objectId, limit: 20 })
     setHistory((revisions.data?.items ?? []) as Revision[])
+    // Another note's version, left on screen, would read as this one's.
+    setViewing(null)
     setTitle(data.title)
     setContent(data.content)
     setTags(
@@ -215,6 +230,29 @@ await load()
         .filter((tag): tag is string => Boolean(tag) && !MACHINE_TAG.test(tag as string))
         .join(' '),
     )
+  }
+
+  /**
+   * The body one revision wrote, shown without touching the editor.
+   *
+   * Nothing here restores it: the form keeps editing from the revision it
+   * opened on, so reading an old version cannot turn into saving one by
+   * accident. Restoring is a separate thing, and a separate decision.
+   */
+  const openRevision = async (revisionId: string) => {
+    if (!editing) return
+    setError(null)
+    const { data, errors } = await client.queries.readObject({
+      objectId: editing.objectId,
+      revisionId,
+    })
+    // AppSync reports failures in `errors` rather than throwing.
+    if (errors?.length || !data) {
+      console.error('reading a revision failed', errors)
+      setError(errors?.[0]?.message ?? 'readObject failed')
+      return
+    }
+    setViewing({ revisionId, content: data.content, redactedAt: data.redactedAt })
   }
 
   const remove = async (note: Summary) => {
@@ -287,15 +325,38 @@ await load()
           <ul className="rows">
             {history.map((entry) => (
               <li key={entry.revisionId}>
-                <span className="hint">{formatMoment(entry.createdAt, locale)}</span>
+                <button
+                  type="button"
+                  className="link"
+                  onClick={() => void openRevision(entry.revisionId)}
+                >
+                  {formatMoment(entry.createdAt, locale)}
+                </button>
                 <span>{entry.createdByAgent || 'web'}</span>
                 <span className="hint">{entry.contentBytes ?? 0} bytes</span>
               </li>
             ))}
           </ul>
           <p className="hint">
-            Every save is a revision, and none of them can be edited or removed.
+            Every save is a revision, and none of them can be edited or removed. Open one to read
+            what it said.
           </p>
+          {viewing ? (
+            <section>
+              <h3>This version</h3>
+              {viewing.redactedAt ? (
+                <p className="hint">
+                  The content of this revision was destroyed by a purge on{' '}
+                  {formatMoment(viewing.redactedAt, locale)}. The revision stays; its bytes do not.
+                </p>
+              ) : (
+                <Markdown text={viewing.content} />
+              )}
+              <button type="button" onClick={() => setViewing(null)}>
+                Close
+              </button>
+            </section>
+          ) : null}
         </section>
       ) : null}
 

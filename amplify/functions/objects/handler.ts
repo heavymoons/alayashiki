@@ -279,6 +279,26 @@ const loadObject = async (objectId: string): Promise<ObjectRow> => {
   return Item as ObjectRow
 }
 
+/**
+ * The object row as a reader of its history sees it: tombstone included.
+ *
+ * Separate from `loadObject` rather than a flag on it, so that the refusal
+ * every write path depends on cannot be relaxed by a caller passing something:
+ * a reader of history asks for this one by name, and nothing that writes can
+ * reach it.
+ */
+const loadDeletedOrLive = async (objectId: string): Promise<ObjectRow> => {
+  const { Item } = await client.send(
+    new GetCommand({
+      TableName: table('OBJECT_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, objectId },
+      ConsistentRead: true,
+    }),
+  )
+  if (!Item) throw new Error('object not found')
+  return Item as ObjectRow
+}
+
 const loadTags = async (objectId: string): Promise<string[]> => {
   const { Items } = await client.send(
     new QueryCommand({
@@ -4571,12 +4591,34 @@ const listChanges = async (event: ResolverEvent<ChangesArgs>) => {
   }
 }
 
-type GetArgs = { objectId: string; actorId?: string | null }
+type GetArgs = { objectId: string; actorId?: string | null; revisionId?: string | null }
 
+/**
+ * One object, at its current revision or at an older one.
+ *
+ * Reading an older revision is the only route into a tombstone, and it is a
+ * route `delete_object` has always described: deletion leaves the revisions
+ * readable, and until there was a way to name one that was a promise with
+ * nothing behind it. So the object row is read without `loadObject`'s refusal
+ * *only* when a revision is named — a read of "the object as it is now" still
+ * stops at `object not found`, and nothing about the write paths changes, since
+ * every one of them goes through `loadObject`.
+ *
+ * The revision is fetched by its full key, inside this object's partition, so a
+ * revision id belonging to another object misses rather than crossing over.
+ */
 const getObject = async (event: ResolverEvent<GetArgs>) => {
   await requireMember(event)
-  const object = await loadObject(event.arguments.objectId)
-  const revision = await loadRevision(object.objectId, object.currentRevisionId)
+  const asked = event.arguments.revisionId ?? undefined
+  const object = asked
+    ? await loadDeletedOrLive(event.arguments.objectId)
+    : await loadObject(event.arguments.objectId)
+  const revisionId = asked ?? object.currentRevisionId
+  const revision = await loadRevision(object.objectId, revisionId)
+  // Named and not there: either no such revision, or one of another object's.
+  // The caller cannot tell those apart and does not need to — both mean this
+  // object never had it.
+  if (asked && !revision) throw new Error('this object has no such revision')
   const tags = await loadTags(object.objectId)
   // A task's state lives on its facet, and a caller that has just read the task
   // in full should not have to make a second call to learn whether it is done.
@@ -4592,11 +4634,20 @@ const getObject = async (event: ResolverEvent<GetArgs>) => {
         ).Item
       : undefined
 
+  // A purged revision has no body to read and says so on the row. Asking
+  // `readBody` would answer with an empty string that reads exactly like a
+  // revision whose body was empty, and "the content is gone" and "there never
+  // was any" are the two things a history must not confuse.
+  const redactedAt = revision?.redactedAt ? String(revision.redactedAt) : undefined
+
   return {
     objectId: object.objectId,
     kind: object.kind,
     title: object.title,
-    content: await readBody(revision),
+    content: redactedAt ? '' : await readBody(revision),
+    revisionId,
+    redactedAt,
+    deletedAt: object.deletedAt ? String(object.deletedAt) : undefined,
     currentRevisionId: object.currentRevisionId,
     updatedAt: object.updatedAt,
     createdAt: object.createdAt,
