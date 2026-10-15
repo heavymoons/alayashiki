@@ -245,6 +245,16 @@ pnpm install
 処理できる index 変更は1つで、大きな backfill には時間がかかります。第一slice の実装中は sandbox の
 データを使い捨てと考え、キーの形を変えたら作り直してください。
 
+**テーブルには削除保護を付けず、バケットはアプリより長く残します。** 両者をあえて違う設定にしています。
+`defineStorage` に `keepOnDelete` を渡しているので、アプリを削除してもファイルのバイト列と `exports/` の
+archive は残ります。archive は、新しい deployment へ読み戻せる唯一のものです。テーブル側に削除保護を
+付ければ、上のテーブル置換を「行の喪失」ではなく「デプロイの失敗」に変えられます。その価値はあります。
+一方で、このリポジトリが文書化している撤去手順——コンソールでアプリを削除する——が途中で止まり、誰も
+消せないスタックが残ります。さらに、ここには branch にだけ付けて sandbox には付けない確実な方法が
+ありません。sandbox では `pnpm sandbox:delete` がテーブルを消せる必要があります。そのため付けておらず、
+この判断は point-in-time recovery（[#67](https://github.com/heavymoons/alayashiki/issues/67)）と
+一緒に見直すものです。保護されたテーブルを「消せない」だけでなく「戻せる」ようにするのは PITR です。
+
 [amplify/data/resource.ts](amplify/data/resource.ts) を触るときは、次の2つを忘れないでください。
 
 - **全 model が全生成 operation を無効化する。** 生成ミューテーションは行を直接書き、facet・tag・履歴の

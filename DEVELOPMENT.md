@@ -259,6 +259,17 @@ place, but one index change is processed at a time and a large backfill takes a 
 first slice is still being built, treat sandbox data as disposable and recreate it after any change
 to a key's shape.
 
+**The tables carry no deletion protection, and the bucket outlives the app.** The two are set
+differently on purpose. `defineStorage` is given `keepOnDelete`, so deleting the app leaves the file
+bytes and any archive under `exports/` behind — the archive being the one thing that reads back into
+a new deployment. Protection on the tables would turn the replacement above into a failed deploy
+rather than lost rows, which is worth something; it would also make the teardown this repository
+documents — delete the app in the console — stop half way with a stack nobody can remove, and there
+is no reliable way here to apply it to a branch and not to a sandbox, where `pnpm sandbox:delete`
+needs the tables to go. So it is left off, and belongs with point-in-time recovery
+([#67](https://github.com/heavymoons/alayashiki/issues/67)), which is what would make a protected
+table restorable rather than merely undeletable.
+
 Two rules are worth keeping in mind while editing
 [amplify/data/resource.ts](amplify/data/resource.ts):
 
