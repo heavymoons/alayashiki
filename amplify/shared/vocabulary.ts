@@ -10,6 +10,7 @@
  * The same functions run on the write path, so an agent that never calls
  * `suggest_tags` still lands on the standard form.
  */
+import { MAX_ANCHOR_SOURCE_CHARS } from './constants'
 import { normalizeName } from './keys'
 
 /**
@@ -79,13 +80,34 @@ const value = normalizeTagValue
  * `git@github.com:owner/name.git` and `https://github.com/owner/name` are the
  * same repository, and an agent has whichever one the remote happens to hold.
  */
+const SLASH = '/'.charCodeAt(0)
+
+/**
+ * A path without the slashes at its edges, walked once from each end.
+ *
+ * `/\/+$/` reads as one pass and is not one: against a run of slashes followed
+ * by anything else, the engine starts the trailing match at each position in
+ * turn and fails at the end of each, so the cost grows with the square of the
+ * run. A hundred thousand slashes took four seconds of a thirty-second Lambda,
+ * and the ten reserved for MCP could be held by ten strings. Counting in from
+ * the ends cannot do that.
+ */
+const withoutEdgeSlashes = (value: string, both: boolean): string => {
+  let end = value.length
+  while (end > 0 && value.charCodeAt(end - 1) === SLASH) end -= 1
+  let start = 0
+  if (both) while (start < end && value.charCodeAt(start) === SLASH) start += 1
+  return value.slice(start, end)
+}
+
 export const repoTag = (remote: string): string | null => {
+  if (remote.length > MAX_ANCHOR_SOURCE_CHARS) return null
   const trimmed = remote.trim().replace(/\.git$/, '')
   const ssh = /^[\w.-]+@([\w.-]+):(.+)$/.exec(trimmed)
   if (ssh?.[1] && ssh[2]) return `repo:${ssh[1].toLowerCase()}/${ssh[2].toLowerCase()}`
   try {
     const url = new URL(trimmed)
-    const path = url.pathname.replace(/^\/+|\/+$/g, '')
+    const path = withoutEdgeSlashes(url.pathname, true)
     return path ? `repo:${url.hostname.toLowerCase()}/${path.toLowerCase()}` : null
   } catch {
     return null
@@ -100,11 +122,12 @@ export const repoTag = (remote: string): string | null => {
  * stops anchoring.
  */
 export const urlTag = (raw: string): string | null => {
+  if (raw.length > MAX_ANCHOR_SOURCE_CHARS) return null
   try {
     const url = new URL(raw.trim())
     if (!/^https?:$/.test(url.protocol)) return null
     const host = url.hostname.toLowerCase().replace(/^www\./, '')
-    const path = url.pathname.replace(/\/+$/, '')
+    const path = withoutEdgeSlashes(url.pathname, false)
     return `url:${host}${path}`.toLowerCase()
   } catch {
     return null

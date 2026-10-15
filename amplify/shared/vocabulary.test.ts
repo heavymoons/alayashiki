@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
+import { MAX_ANCHOR_SOURCE_CHARS } from './constants'
+
 import {
   captureRoutingTags,
   isOverBroad,
@@ -47,6 +49,45 @@ describe('urlTag', () => {
 
   it('refuses anything that is not http(s)', () => {
     expect(urlTag('file:///Users/me/secret.txt')).toBeNull()
+  })
+})
+
+describe('a path that is mostly slashes', () => {
+  /*
+   * The shape that made the trailing-slash trim quadratic: a run of slashes
+   * with something after it, so a backtracking engine restarts the match at
+   * every position and fails at the end of each. These assert the answer, and
+   * the time they take is the point — a hundred thousand slashes used to cost
+   * four seconds, and the cap and the single walk together make that the same
+   * work as any other refusal.
+   */
+  const runOf = (slashes: number) => 'https://example.com/a' + '/'.repeat(slashes) + 'x'
+
+  it('is trimmed from the end once, whatever lies in front of it', () => {
+    expect(urlTag('https://example.com/a' + '/'.repeat(300))).toBe('url:example.com/a')
+    expect(urlTag(runOf(300))).toBe('url:example.com/a' + '/'.repeat(300) + 'x')
+  })
+
+  it('answers a run that would once have taken seconds, in the time a refusal takes', () => {
+    const started = Date.now()
+    expect(urlTag(runOf(100_000))).toBeNull()
+    expect(repoTag(runOf(100_000))).toBeNull()
+    // Generous enough not to fail on a loaded machine, and far under the four
+    // seconds one of these cost before: this can only pass if neither the trim
+    // nor anything before it walks the string more than a few times.
+    expect(Date.now() - started).toBeLessThan(1_000)
+  })
+
+  it('refuses a source longer than an anchor may be, before normalising it', () => {
+    const under = 'https://example.com/' + 'a'.repeat(MAX_ANCHOR_SOURCE_CHARS - 21)
+    expect(under.length).toBeLessThanOrEqual(MAX_ANCHOR_SOURCE_CHARS)
+    expect(urlTag(under)).not.toBeNull()
+    expect(urlTag('https://example.com/' + 'a'.repeat(MAX_ANCHOR_SOURCE_CHARS))).toBeNull()
+    expect(repoTag('git@github.com:owner/' + 'a'.repeat(MAX_ANCHOR_SOURCE_CHARS))).toBeNull()
+  })
+
+  it('still trims both ends of a repository path', () => {
+    expect(repoTag('https://github.com//owner/name//')).toBe('repo:github.com/owner/name')
   })
 })
 
