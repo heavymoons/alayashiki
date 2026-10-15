@@ -723,6 +723,35 @@ describe.skipIf(!available)('stopping, and carrying on', () => {
     }
   }, 180_000)
 
+  it('hands a reader of that revision the record and not the content', async () => {
+    const target = await file({ parent: 'root', title: 'readable-until-purged.txt' })
+    const described = await describe_(target, 'what an agent wrote about these bytes')
+
+    // Readable beforehand, so what the purge changes is observed rather than
+    // assumed from a read that would have failed either way.
+    const before = (await call('Query', 'readObject', {
+      objectId: target.objectId,
+      revisionId: described.revisionId,
+    })) as unknown as { content: string; redactedAt?: string }
+    expect(before.content).toBe('what an agent wrote about these bytes')
+    expect(before.redactedAt).toBeUndefined()
+
+    await purgeAndHandOver(target.objectId)
+    expect(await workOn(target.objectId)).toBe('finished')
+
+    const after = (await call('Query', 'readObject', {
+      objectId: target.objectId,
+      revisionId: described.revisionId,
+    })) as unknown as { content: string; redactedAt?: string }
+
+    // Not a refusal and not an empty body on its own: the revision is still
+    // there, and what it says now is that its content was destroyed, when.
+    // An empty string with nothing beside it reads exactly like a revision
+    // that said nothing, and those are the two states this must not confuse.
+    expect(after.content).toBe('')
+    expect(after.redactedAt).toBeTruthy()
+  }, 180_000)
+
   it('walks past a page of revisions and past DynamoDB’s megabyte', async () => {
     const target = await file({ parent: 'root', title: 'much-history.txt' })
     let head: Written = target

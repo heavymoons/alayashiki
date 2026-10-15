@@ -347,10 +347,19 @@ const listObjects = `query List($kind: String!, $limit: Int, $cursor: String, $a
   }
 }`
 
-const getObject = `query Get($objectId: String!, $actorId: String) {
-  readObject(objectId: $objectId, actorId: $actorId) {
-    objectId kind title content currentRevisionId createdAt updatedAt
+const getObject = `query Get($objectId: String!, $revisionId: String, $actorId: String) {
+  readObject(objectId: $objectId, revisionId: $revisionId, actorId: $actorId) {
+    objectId kind title content revisionId redactedAt deletedAt
+    currentRevisionId createdAt updatedAt
     createdByActorId lastEditedByActorId tags status dueAt priority
+  }
+}`
+
+const listRevisions = `query History($objectId: String!, $limit: Int, $cursor: String,
+  $actorId: String) {
+  listRevisions(objectId: $objectId, limit: $limit, cursor: $cursor, actorId: $actorId) {
+    items { revisionId parentRevisionId createdAt createdByActorId createdByAgent contentBytes }
+    cursor
   }
 }`
 
@@ -409,6 +418,7 @@ export const MCP_DOCUMENTS: Record<string, string> = {
   listChanges,
   listDirectory,
   listObjectsByKind: listObjects,
+  listRevisions,
   listTags,
   listTasks: listTasksByStatus,
   listTasksByTag,
@@ -965,7 +975,8 @@ export const tools: Tool[] = [
     name: 'delete_node',
     description:
       'Delete a file, or an empty directory. A directory with anything in it is refused — empty it ' +
-      `first. Deletion leaves a tombstone: the revisions remain readable. ${STORAGE_RULES}`,
+      'first. Deletion leaves a tombstone: the revisions remain readable, through list_revisions ' +
+      `and get_object with a revisionId. ${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -1371,13 +1382,46 @@ export const tools: Tool[] = [
     handler: async (args, ctx) => callAppSync(listObjects, { ...args, actorId: ctx.actorId }),
   },
   {
+    name: 'list_revisions',
+    // Metadata only, bodies through get_object: a history is read as a list,
+    // and twenty bodies arriving because twenty versions exist is the context
+    // of the one that was wanted spent on the nineteen that were not.
+    description:
+      'The history of one object, newest first: who wrote each revision, when, and how many bytes ' +
+      'it carried. Pass a revisionId back to get_object to read that version of the body — which ' +
+      'is how an overwritten guide, or a work-log entry trimmed out of the current snapshot, is ' +
+      'read back. Pass the returned cursor to continue; only a missing cursor means there is no more.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        objectId: { type: 'string' },
+        limit: { type: 'integer', description: 'Up to 100. Defaults to 50.' },
+        cursor: { type: 'string', description: 'Cursor from a previous call.' },
+      },
+      required: ['objectId'],
+    },
+    readOnly: true,
+    handler: async (args, ctx) => callAppSync(listRevisions, { ...args, actorId: ctx.actorId }),
+  },
+  {
     name: 'get_object',
     description:
       'Read one note or task in full, with its tags and its current revision id. ' +
-      'The revision id is what an update must pass back as expected_revision_id.',
+      'The revision id is what an update must pass back as expected_revision_id. ' +
+      'With revisionId, reads that older version of the body instead — the one place a deleted ' +
+      "object is still readable, since deletion leaves its revisions intact. The answer's title " +
+      "and tags are the object's as it stands now either way: a revision stores a body and no " +
+      'title. A revision whose content has been destroyed comes back with redactedAt saying when, ' +
+      'and no content — which is a different thing from a revision that said nothing.',
     inputSchema: {
       type: 'object',
-      properties: { objectId: { type: 'string' } },
+      properties: {
+        objectId: { type: 'string' },
+        revisionId: {
+          type: 'string',
+          description: 'A revision from list_revisions. Omit for the current body.',
+        },
+      },
       required: ['objectId'],
     },
     readOnly: true,
@@ -1466,7 +1510,8 @@ export const tools: Tool[] = [
     name: 'delete_object',
     description:
       'Mark a note or task deleted. It leaves the listings but its revisions remain readable — ' +
-      `nothing here erases history. ${STORAGE_RULES}`,
+      'list_revisions still answers for it, and get_object with a revisionId reads any of those ' +
+      `bodies back. Nothing here erases history. ${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {
