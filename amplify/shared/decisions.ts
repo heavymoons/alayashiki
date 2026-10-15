@@ -415,8 +415,9 @@ export const findingKeysOf = (kind: string, tags: readonly string[]): FindingKey
  * rewriting every surviving tag row, it adds `status:superseded` and the
  * backlink and deletes `status:current`. Three plus two.
  *
- * A delete is smaller by two, and a create smaller again, so bounding by this
- * one bounds all three.
+ * A delete is smaller by one — the tombstone's revision, the object, the one
+ * action a body spilled to the bucket needs, and the vocabulary job it opens —
+ * and a create smaller again, so bounding by this one bounds all three.
  */
 export const FINDING_WRITE_OVERHEAD = 5
 
@@ -439,8 +440,9 @@ export const findingIndexCost = (tagCount: number, rowCount: number): number =>
  * The question the migration turns on, and the one the first version of it did
  * not ask. The old rules allowed a note carrying twenty anchors and four
  * durable types, which is eighty index rows; indexing it makes its own delete
- * cost a hundred and ten actions and its retirement a hundred and eleven,
- * against a hard limit of a hundred. Both then fail with a `ValidationException`
+ * cost a hundred and ten actions — one more again when its body is in the
+ * bucket — and its retirement a hundred and eleven, against a hard limit of a
+ * hundred. Both then fail with a `ValidationException`
  * that says nothing about tags, and the ordinary way out — editing it down to
  * five anchors — is a write of the same size and fails too. The rows can only
  * be removed by a write that cannot be made.
