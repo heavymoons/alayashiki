@@ -948,7 +948,9 @@ export const tools: Tool[] = [
     description:
       'Move a file or directory into another directory. A directory cannot be moved inside itself ' +
       'or its own descendants, and the check holds even if another agent is moving something at ' +
-      `the same time. The root cannot be moved. ${STORAGE_RULES}`,
+      'the same time. The root cannot be moved. A file still waiting for its upload is in no ' +
+      'directory yet and cannot be moved either: finish the upload, or delete it. ' +
+      `${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {

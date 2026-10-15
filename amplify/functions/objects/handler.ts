@@ -5565,6 +5565,41 @@ const moveNode = async (event: ResolverEvent<MoveNodeArgs>) => {
     // rejects. Refusing here says what happened; the transaction would not.
     throw new Error('this object is already in that directory')
   }
+  /*
+   * A file whose bytes have not arrived is not in a directory yet, and is not
+   * moved out of one.
+   *
+   * The listing keys are the whole of what being in one means — `createNode`
+   * withholds them, and the counter counts what carries them — so a move that
+   * took one off the old parent's `childCount` discounted a child that was
+   * never in it. That counter is what decides whether a directory may be
+   * deleted, so the directory holding the ordinary file beside it became
+   * deletable, and the ordinary file was left under a tombstone, reachable by
+   * nothing that walks the tree. Setting `parentNamePk` on the way would also
+   * have listed a file nobody could open, with `pendingUntil` still on the row.
+   *
+   * Refused rather than carried: the two parents' counters and the listing keys
+   * would otherwise have to be left alone until `completeUpload`, and that call
+   * publishes into whichever parent its own read found — so the move would have
+   * to be a thing `completeUpload` could see, when it cannot see one and the
+   * node it would move is in no listing any screen could offer. Nothing
+   * reaches this with an unlisted node today; the refusal is what keeps that
+   * true, and `complete the upload first` is an instruction the caller can act
+   * on.
+   *
+   * `attribute_exists(parentNamePk)` on the facet update below is the same
+   * decision made again inside the transaction, because `completeUpload` can
+   * land between this read and that write. It only ever *adds* that key, so
+   * the direction this read can be wrong in is the harmless one — a refusal
+   * the caller clears by reading again — while the key going away under a
+   * concurrent delete or purge is what the condition catches.
+   */
+  if (!facet.parentNamePk) {
+    throw new Error(
+      'this file is still waiting for its upload and is not in a directory yet; complete the' +
+        ' upload, or delete it, before moving it',
+    )
+  }
 
   const workspace = await loadWorkspace()
   // Read the version, walk, then commit against that version: between the walk
@@ -5587,6 +5622,11 @@ const moveNode = async (event: ResolverEvent<MoveNodeArgs>) => {
         TableName: table('FILE_FACET_TABLE'),
         Key: { workspaceId: WORKSPACE_ID, objectId },
         UpdateExpression: 'SET parentObjectId = :parent, parentNamePk = :pk, parentNameSk = :sk',
+        // Listed when this commits, and not merely when it was read. The two
+        // counters beside it are only right for a node the old parent counted;
+        // the refusal above is the same question asked of a read, and this is
+        // the one that decides.
+        ConditionExpression: 'attribute_exists(parentNamePk)',
         ExpressionAttributeValues: {
           ':parent': newParentObjectId,
           ':pk': parentNamePk(WORKSPACE_ID, newParentObjectId),
@@ -5674,7 +5714,18 @@ const deleteNode = async (event: ResolverEvent<DeleteNodeArgs>) => {
         UpdateExpression:
           'SET deletedAt = :now, updatedAt = :now, currentRevisionId = :rev,' +
           ' lastEditedByActorId = :actor, wsUpdatedSk = :wsSk, tags = :tags' +
-          ' REMOVE kindUpdatedPk, kindUpdatedSk, kindTitlePk',
+          // `pendingUntil` and its partition among them, and `REMOVE` on what is
+          // not there is a no-op, so an ordinary file pays nothing for it. A
+          // file deleted while it was still being waited for is settled: the
+          // deadline has stopped meaning anything. Left on the row it stayed in
+          // `byPending`, where the sweep reads oldest-deadline-first and its
+          // burial is conditioned on `attribute_not_exists(deletedAt)` — so such
+          // a row fails every run, for ever, and the failure is read as "settled
+          // elsewhere". Two hundred of them fill the page the sweep takes, and no
+          // genuinely abandoned upload behind them is ever buried. `completeUpload`
+          // and that sweep were the only two that took these off; now every exit
+          // from the pending state does.
+          ' REMOVE kindUpdatedPk, kindUpdatedSk, kindTitlePk, pendingUntil, pendingPk',
         // The fence too: a purge already tombstones, so a delete arriving after
         // one would write a second tombstone revision — content the purge's
         // worker has no reason to look for again.
@@ -6074,7 +6125,13 @@ const purgeObject = async (event: ResolverEvent<PurgeArgs>) => {
     'SET title = :purged, purgeState = :state, updatedAt = :now, lastEditedByActorId = :actor,' +
     ' wsUpdatedSk = :wsSk, tags = :tags' +
     (deleted ? '' : ', deletedAt = :now, currentRevisionId = :rev') +
-    ' REMOVE normalizedTitle, snippet, kindTitlePk, kindUpdatedPk, kindUpdatedSk'
+    // `pendingUntil` and `pendingPk` too, on either branch: a purge is the last
+    // thing that will ever happen to this row, so a deadline it still carried
+    // would sit in `byPending` failing the burial sweep's condition for ever —
+    // the same thing `deleteNode` was leaving behind, and the delete that comes
+    // before a tombstone purge is the path that put it there.
+    ' REMOVE normalizedTitle, snippet, kindTitlePk, kindUpdatedPk, kindUpdatedSk,' +
+    ' pendingUntil, pendingPk'
 
   const purgeRevisionId = newId()
   const workspace = deleted ? undefined : await loadWorkspace()
