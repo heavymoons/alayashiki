@@ -32,6 +32,7 @@ import {
   wsUpdatedPk,
   wsUpdatedSk,
 } from '../../shared/keys'
+import { workLogTag } from '../../shared/decisions'
 import { artifactKey } from '../../shared/retention'
 import { startDdbProxy } from '../../testing/ddb'
 import type { DdbProxy } from '../../testing/ddb'
@@ -748,6 +749,25 @@ const raced: Seed[] = [
   },
 ]
 
+// --- Fixture: what an anchor answers with when no type was named -------------
+
+/**
+ * Three notes under one anchor, and only one of them was reachable before.
+ *
+ * The untyped one is the case the whole widening is about: nothing could ask
+ * for it, because the way to ask was to name a type, and it has none. The
+ * `runbook` is a type `suggest_tags` recommends and `find_context` could not
+ * filter on, so writing one and then looking for it found nothing. The `plan`
+ * is the control — a type that always worked — so that an answer containing all
+ * three is evidence about the filter rather than about the anchor.
+ */
+const UNTYPED = 'repo:untyped'
+const untypedNotes: Seed[] = [
+  { objectId: 'un-none', kind: 'note', title: 'filed under no type at all', updatedAt: at(82), tags: [UNTYPED, 'status:current', ...machine] },
+  { objectId: 'un-runbook', kind: 'note', title: 'how the deploy goes', updatedAt: at(81), tags: [UNTYPED, 'type:runbook', 'status:current', ...machine] },
+  { objectId: 'un-plan', kind: 'note', title: 'what we are going to do', updatedAt: at(80), tags: [UNTYPED, 'type:plan', 'status:current', ...machine] },
+]
+
 beforeAll(async () => {
   if (!available) return
   await createTables(client, suffix)
@@ -844,6 +864,7 @@ beforeAll(async () => {
     ...files,
     ...crowded,
     ...raced,
+    ...untypedNotes,
   ])
 }, 180_000)
 
@@ -1613,5 +1634,142 @@ describe.skipIf(!available)('the status row a task answer depends on', () => {
     // never reads a facet, so nothing here is its problem.
     const found = await find({ anchors: [FACETLESS], kinds: ['note'], limit: 50 })
     expect(found.items.map((item) => item.title)).toEqual(['a finding beside it'])
+  })
+})
+
+/**
+ * Which types an anchor is answered about, and what naming none of them means.
+ *
+ * The rule every instruction to call this first rests on: an empty answer has
+ * to mean the anchor is empty. It did not. A caller naming no `types` had the
+ * four durable ones substituted for it, and a note carrying no `type:` tag
+ * matched none of those — so it was recorded, and then nothing could ask for
+ * it. "Not finding it" and "there is nothing there" were the same answer.
+ */
+describe.skipIf(!available)('what find_context filters by type', () => {
+  const byId = (result: ContextResult) => result.items.map((item) => item.objectId).sort()
+
+  it('answers with every note under the anchor when no type was named', async () => {
+    const found = await find({ anchors: [UNTYPED], limit: 50 })
+
+    // Including the one with no type, which is what makes an empty answer
+    // readable as an empty anchor.
+    expect(byId(found)).toEqual(['un-none', 'un-plan', 'un-runbook'])
+  })
+
+  it('narrows to the type a caller did name, and leaves the untyped note out', async () => {
+    const found = await find({ anchors: [UNTYPED], types: ['plan'], limit: 50 })
+
+    // Naming a type is still a filter, and a note with no type is outside every
+    // one of them: a caller asking for plans is asking for plans.
+    expect(byId(found)).toEqual(['un-plan'])
+  })
+
+  it('filters on a type suggest_tags recommends and this could not ask for', async () => {
+    const found = await find({ anchors: [UNTYPED], types: ['runbook'], limit: 50 })
+
+    // The mismatch the widening closes. Before, this came back empty while the
+    // runbook sat under the anchor, because `runbook` was not among the four.
+    expect(byId(found)).toEqual(['un-runbook'])
+  })
+
+  it('refuses a type it cannot filter on rather than answering with nothing', async () => {
+    // An unrecognised type silently matching nothing is an empty page that
+    // reads exactly like an empty anchor — the same fault one argument over.
+    await expect(find({ anchors: [UNTYPED], types: ['postmortem'], limit: 50 })).rejects.toThrow(
+      /types must be drawn from/,
+    )
+  })
+})
+
+/**
+ * The work log, from the other side: what `record_progress` wrote, read back
+ * through the call an agent makes when it picks the work up again.
+ *
+ * Every log is written to one object per project, under the `project:` tag that
+ * names it — so it was always under an anchor and never in an answer, because
+ * it carried no type among the four. Asking a person "where did we get to?" was
+ * the only route to it, which is what `type:progress` and the empty filter end.
+ */
+describe.skipIf(!available)('find_context answers with the work log', () => {
+  const PROJECT = 'context-log'
+  const ANCHOR = workLogTag(PROJECT)
+  const logId = `log-${normalizeName(PROJECT)}`
+
+  const append = (summary: string) =>
+    handler({
+      typeName: 'Mutation',
+      fieldName: 'recordProgress',
+      arguments: { project: PROJECT, summary, agent: 'an-agent' },
+      identity,
+    })
+
+  it('types the log, so a caller can both reach it and narrow to it', async () => {
+    await append('got this far')
+
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: tableName('Object', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: logId },
+        ConsistentRead: true,
+      }),
+    )
+    const tags = (Item?.tags ?? []) as string[]
+    expect(tags).toContain('type:progress')
+    // And not this, which is what keeps a log an event: `findingKeysOf` gates
+    // on the status before it looks at the type, so the log claims no
+    // `FindingCurrent` row and no later entry retires the one before it.
+    expect(tags).not.toContain('status:current')
+
+    const found = await find({ anchors: [ANCHOR], limit: 50 })
+    expect(found.items.map((item) => item.objectId)).toContain(logId)
+
+    const narrowed = await find({ anchors: [ANCHOR], types: ['progress'], limit: 50 })
+    expect(narrowed.items.map((item) => item.objectId)).toEqual([logId])
+  })
+
+  it('types a log that was written before it was typed, on its next entry', async () => {
+    // What every existing log looks like, produced by taking the tag off one
+    // rather than by hand-building an object: the migration is the next write,
+    // and this is the state it has to work from.
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: tableName('Object', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: logId },
+        ConsistentRead: true,
+      }),
+    )
+    const before = ((Item?.tags ?? []) as string[]).filter((tag) => tag !== 'type:progress')
+    await db.send(
+      new TransactWriteCommand({
+        TransactItems: [
+          {
+            Update: {
+              TableName: tableName('Object', suffix),
+              Key: { workspaceId: WORKSPACE_ID, objectId: logId },
+              UpdateExpression: 'SET tags = :tags',
+              ExpressionAttributeValues: { ':tags': before },
+            },
+          },
+          {
+            Delete: {
+              TableName: tableName('ObjectTag', suffix),
+              Key: { workspaceObjectId: workspaceObjectId(WORKSPACE_ID, logId), tag: 'type:progress' },
+            },
+          },
+        ],
+      }),
+    )
+    expect(
+      (await find({ anchors: [ANCHOR], types: ['progress'], limit: 50 })).items,
+    ).toHaveLength(0)
+    // Reachable all the same, which is why no migration job is needed: the
+    // anchor alone finds it, and the type arrives with the next entry.
+    expect((await find({ anchors: [ANCHOR], limit: 50 })).items.map((item) => item.objectId)).toContain(logId)
+
+    await append('and further')
+
+    const narrowed = await find({ anchors: [ANCHOR], types: ['progress'], limit: 50 })
+    expect(narrowed.items.map((item) => item.objectId)).toEqual([logId])
   })
 })

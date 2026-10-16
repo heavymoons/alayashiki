@@ -460,8 +460,73 @@ export type MembershipAction = (typeof MEMBERSHIP_ACTIONS)[number]
 export const BOOTSTRAP_STATES = ['reserved', 'completed'] as const
 export type BootstrapState = (typeof BOOTSTRAP_STATES)[number]
 
-/** The kinds of finding worth carrying into the next piece of work. */
-export const DURABLE_TYPES = ['research', 'plan', 'decision', 'review'] as const
+/**
+ * What kind of act an object records.
+ *
+ * The canonical list, and it lives here rather than in `vocabulary.ts` — which
+ * re-exports it, so every reader keeps the import it had — because the two
+ * constants below have to be *derived* from it. `constants.ts` imports nothing,
+ * and that is load-bearing: `vocabulary.ts` reaches `keys.ts`, which reaches
+ * back here, so a `constants.ts` that imported the list would be a cycle whose
+ * failure depends on which module a given entry point happens to load first.
+ * The list written out twice is the other way, and it is the way this
+ * repository has twice found a vocabulary drifting apart from itself.
+ *
+ * A recommendation to a writer rather than a constraint on one: `suggest_tags`
+ * normalises towards these, and anything outside is kept as a plain tag rather
+ * than rejected, because a vocabulary that refuses unfamiliar work is one
+ * people route around.
+ */
+export const TYPES = [
+  'decision',
+  'research',
+  'meeting',
+  'runbook',
+  'incident',
+  'plan',
+  'draft',
+  'review',
+  'summary',
+  'progress',
+  'note',
+] as const
+export type ObjectType = (typeof TYPES)[number]
+
+/**
+ * The one type that records an event rather than a state.
+ *
+ * Named so that the rule it is the exception to can say why. A work log is
+ * appended to and never revised — "what happened?" — while every other type
+ * answers "what is true now?", and only the second is a thing a later record
+ * can supersede.
+ */
+export const EVENT_TYPE: ObjectType = 'progress'
+
+/**
+ * The types `find_context` will filter on when a caller names any.
+ *
+ * The whole vocabulary rather than the durable part of it, and that is the
+ * point: `suggest_tags` recommends all eleven, so a narrower list here is a
+ * `type:runbook` an agent was told to write and then cannot ask for. Naming
+ * none of them filters on none of them — see `matchesContext` — so this is what
+ * a caller may *narrow* to, never what it is narrowed to by default.
+ */
+export const CONTEXT_TYPES: readonly ObjectType[] = TYPES
+
+/**
+ * The kinds of finding worth carrying into the next piece of work: everything
+ * except the one event type.
+ *
+ * This is the retirement vocabulary. `findingKeysOf` turns these into
+ * `FindingCurrent` rows, and a row is a claim that this is *the* current record
+ * about an anchor, type and subject — so the next record about the same three
+ * retires it. Every type here answers "what is true now?", where exactly one
+ * record being current is the thing worth saying. `progress` is excluded
+ * because a work log is a sequence of events: a log that retired the log before
+ * it would erase the thread it exists to keep, and `record_progress` appends to
+ * one object rather than writing a second.
+ */
+export const DURABLE_TYPES: readonly ObjectType[] = TYPES.filter((type) => type !== EVENT_TYPE)
 
 /**
  * What `find_context` will answer about an anchor.

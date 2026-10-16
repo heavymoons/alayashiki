@@ -3,6 +3,9 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   CONTEXT_DEFAULT_INCLUDES_TASKS,
   CONTEXT_KINDS,
+  CONTEXT_TYPES,
+  DURABLE_TYPES,
+  EVENT_TYPE,
   MIXED_ANSWER_FILE_LIMIT,
 } from '../../shared/constants'
 
@@ -74,6 +77,21 @@ describe('find_context describes the answer it actually gives', () => {
     // handed three would take the answer for the whole of what is there.
     expect(findContext?.description).toContain(`at most ${MIXED_ANSWER_FILE_LIMIT} of them`)
     expect(findContext?.description).toContain('drops the rest')
+  })
+
+  it('says that naming no types filters on none of them', () => {
+    const schema = findContext?.inputSchema as {
+      properties?: { types?: { description?: string; items?: { enum?: string[] } } }
+    }
+    // The one thing an agent cannot find out any other way, and the thing the
+    // whole "a call that finds nothing costs one call" rule rests on: an empty
+    // answer means an empty anchor only if an untyped note would have come back.
+    expect(findContext?.description).toContain('Omit types and nothing is filtered out by type')
+    expect(schema.properties?.types?.description).toContain('nothing is filtered by type')
+    // Generated from the constant, so a type the vocabulary gains is one this
+    // can be narrowed to without anybody widening a list written out by hand —
+    // which is how `suggest_tags` came to recommend types nothing could ask for.
+    expect(schema.properties?.types?.items?.enum).toEqual([...CONTEXT_TYPES])
   })
 
   it('offers every kind the resolver can answer about', () => {
@@ -203,6 +221,22 @@ describe('the writes that end a phase say what to do with what came back', () =>
     for (const name of enders) {
       expect(toolByName.get(name)?.description).not.toContain('claim_task')
     }
+  })
+
+  it('offers record_finding every type it accepts, and sends the event type next door', () => {
+    const schema = toolByName.get('record_finding')?.inputSchema as {
+      properties?: { type?: { enum?: string[] } }
+    }
+    // Generated from the constant, so the schema and the resolver's own
+    // `validateFinding` cannot come to disagree about what a finding may be.
+    expect(schema.properties?.type?.enum).toEqual([...DURABLE_TYPES])
+    expect(schema.properties?.type?.enum).not.toContain(EVENT_TYPE)
+    // And said in words as well, because `suggest_tags` recommends `progress`:
+    // an agent that followed the recommendation needs to be told where it goes
+    // rather than left to read a refusal off an enum.
+    const description = toolByName.get('record_finding')?.description ?? ''
+    expect(description).toContain(`type:${EVENT_TYPE}`)
+    expect(description).toContain('record_progress')
   })
 
   it('lets record_progress be told what the step was about', () => {

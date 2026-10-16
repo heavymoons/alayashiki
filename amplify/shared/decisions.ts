@@ -10,8 +10,10 @@ import {
   ANCHOR_NAMESPACES,
   CONTEXT_DEFAULT_KINDS,
   CONTEXT_KINDS,
+  CONTEXT_TYPES,
   DEFAULT_TASK_STATUS,
   DURABLE_TYPES,
+  EVENT_TYPE,
   LATELY_KINDS,
   MAX_CONTEXT_ANCHORS,
   MAX_TAGS_PER_OBJECT,
@@ -301,8 +303,16 @@ export const uploadMatchesDeclaration = (
  * caller passing the same anchor twice is one anchor, not two, and would
  * otherwise be refused for a repetition that costs nothing.
  *
- * Three things are checked, and the last two are new because the index makes
- * them load-bearing.
+ * Four things are checked, and only the first is about what this door is for
+ * rather than about what the index needs.
+ *
+ * The **type** — every type that says what is true now, and `progress` is the
+ * one that does not. `suggest_tags` recommends it, so an agent that followed
+ * the recommendation arrives here with it, and being told "type must be one of"
+ * a list of ten would read as the vocabulary disagreeing with itself. It is not
+ * a disagreement but a fork in the road: a finding is one living document per
+ * subject, revised, and a log is a sequence appended to and never revised, so
+ * there are two doors and this is the wrong one. The refusal names the other.
  *
  * The **namespace** — this function's own error message has promised `repo:`,
  * `url:` or `project:` since it was written and has never checked it. It has to
@@ -320,6 +330,15 @@ export const validateFinding = (
   type: string,
   anchors: readonly string[],
 ): { ok: true } | { ok: false; reason: string } => {
+  if (type === EVENT_TYPE) {
+    return {
+      ok: false,
+      reason:
+        `${EVENT_TYPE} is what happened rather than what is true now, so it belongs to ` +
+        'record_progress: that appends to the one work log for a project, where this would ' +
+        'write a document claiming to retire the step before it',
+    }
+  }
   if (!(DURABLE_TYPES as readonly string[]).includes(type)) {
     return { ok: false, reason: `type must be one of: ${DURABLE_TYPES.join(', ')}` }
   }
@@ -359,8 +378,13 @@ export const validateFinding = (
  * A **note** — findings are notes, and a task tagged `type:decision` is somebody
  * filing a task, not a finding to be retired. **`status:current`** — the tags
  * and the index have to say the same thing, and this is the tag that says it.
- * A **durable type** — the four kinds `record_finding` writes; `type:progress`
- * is a log. And at least one **anchor**, because a finding nothing is filed
+ * A **durable type** — every kind `record_finding` writes, which is every type
+ * in the vocabulary except `progress`: a log is appended to and never revised,
+ * so a row claiming one is the current record about a project would have the
+ * next entry retire the thread it belongs to. The status above already keeps a
+ * log out, since `appendToLog` writes no `status:current`; this is the second
+ * lock on the same door, and it is the one that holds if somebody ever tags a
+ * log by hand. And at least one **anchor**, because a finding nothing is filed
  * under cannot be found again whatever else is true of it.
  *
  * The subject is the one that may be missing. Findings written before the field
@@ -990,12 +1014,45 @@ export const contextKinds = (
 }
 
 /**
+ * Which types a `find_context` call is narrowing to, and empty for none.
+ *
+ * **Naming none is not a default to be substituted.** It used to be: the
+ * resolver put the four durable types in place of an absent argument, and a
+ * note carrying no `type:` tag at all was then structurally unreachable — no
+ * caller could ask for it, because the way to ask was to name a type it did not
+ * have. So an answer of nothing meant either "nothing is recorded here" or
+ * "something is, untagged", and no call could tell those apart. Everything that
+ * tells an agent to call this first rests on the first reading being the only
+ * one, so the absence has to mean *every* type, and that is an empty filter
+ * rather than a wide one.
+ *
+ * What a named type is checked against is the whole vocabulary, not the durable
+ * part of it, and unknown values are refused rather than ignored, for the same
+ * reason `contextKinds` refuses an unknown kind: a filter nothing can match
+ * answers with an empty page, which reads exactly like an empty workspace.
+ */
+export const contextTypes = (types: readonly string[] | null | undefined): string[] => {
+  if (!types?.length) return []
+  const unknown = types.filter((type) => !(CONTEXT_TYPES as readonly string[]).includes(type))
+  if (unknown.length > 0) {
+    throw new Error(`types must be drawn from ${CONTEXT_TYPES.join(', ')}: ${unknown.join(', ')}`)
+  }
+  return CONTEXT_TYPES.filter((type) => types.includes(type))
+}
+
+/**
  * Whether a hydrated row belongs in a `find_context` answer.
  *
  * `types` applies to notes and to nothing else. Neither a task nor a file
  * carries a `type:` tag, so the filter that selects findings excludes every one
  * of them by construction — which is why they are separate branches rather than
  * one conjunction with `kinds` bolted on.
+ *
+ * An empty `types` filters on nothing, and the note branch is where that has to
+ * be said: a caller that named no type is asking about the anchor, and a note
+ * filed under it with no `type:` tag is as much of an answer to that as one
+ * carrying `type:plan`. `contextTypes` is what decides that an empty list
+ * arrives here rather than a substituted default.
  */
 export const matchesContext = (
   row: { kind: string; tags: readonly string[] },
@@ -1004,7 +1061,9 @@ export const matchesContext = (
 ): boolean =>
   (kinds.includes('task') && row.kind === 'task') ||
   (kinds.includes('file') && row.kind === 'file') ||
-  (kinds.includes('note') && row.kind === 'note' && types.some((type) => row.tags.includes(`type:${type}`)))
+  (kinds.includes('note') &&
+    row.kind === 'note' &&
+    (types.length === 0 || types.some((type) => row.tags.includes(`type:${type}`))))
 
 /**
  * How many of each a page of a `find_context` answer may carry, and which of

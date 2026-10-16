@@ -65,9 +65,10 @@ export default function Search() {
   const find = (list: string[], cursor?: string) =>
     client.queries.findContext({
       anchors: list,
-      // Everything, rather than only the durable kinds: this screen is for
-      // finding things, not for deciding what to trust.
-      types: ['research', 'plan', 'decision', 'review'],
+      // No types at all, which is how find_context says "every one of them":
+      // this screen is for finding things, not for deciding what to trust, and
+      // naming the four durable types left out the work logs and every note
+      // somebody filed without a type.
       // Said rather than left to the default, which is notes and tasks
       // together. Whether this screen should show tasks is a question about
       // the screen — it has a task screen beside it — and not something to
