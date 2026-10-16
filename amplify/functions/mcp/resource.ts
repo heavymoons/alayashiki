@@ -1,5 +1,7 @@
 import { defineFunction } from '@aws-amplify/backend'
 
+import { LOG_RETENTION } from '../../shared/logging'
+
 import { WRITE_REQUEST_TIMEOUT_SECONDS } from '../../shared/constants'
 
 /**
@@ -19,4 +21,5 @@ export const mcp = defineFunction({
   // import's settling window is a multiple of it. See `IMPORT_SETTLE_MS`.
   timeoutSeconds: WRITE_REQUEST_TIMEOUT_SECONDS,
   resourceGroupName: 'data',
+  logging: { retention: LOG_RETENTION },
 })

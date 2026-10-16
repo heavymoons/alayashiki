@@ -140,6 +140,26 @@ pnpm sandbox:delete
 
 スタックと、その中のすべて（workspace のデータを含む）を削除します。
 
+## デプロイせずに CloudFormation を見る
+
+デプロイ時にしか読まれないインフラ — lifecycle ルール、ログ保持期間、アラーム — は、アカウントを
+使わずに確認できます。テンプレートをローカルで synth して中身を見ます。
+
+```sh
+CDK_OUTDIR=/tmp/synth \
+CDK_CONTEXT_JSON='{"amplify-backend-namespace":"alayashiki","amplify-backend-name":"main","amplify-backend-type":"branch"}' \
+npx tsx amplify/backend.ts
+```
+
+`CDK_OUTDIR` が設定されていると CDK は終了時に synth し、テンプレートがそのディレクトリに出ます。
+
+**何を見ているかを決めるのは `amplify-backend-type` で、意味があるのは `branch` です。** `sandbox`
+の synth は実デプロイには無い removal policy や auto-delete ハンドラを描くので、「スタック削除後に
+何が残るか」を sandbox のテンプレートで確認すると、違うテンプレートを確認したことになります。
+
+これは render であってデプロイではありません。CloudFormation に何を要求するかは分かりますが、
+アカウントがそれを許すかは分かりません。
+
 ## sandbox スタックが詰まったとき
 
 **初回の**作成に失敗したスタックは `CREATE_FAILED` のまま残り、更新できません。次の実行は

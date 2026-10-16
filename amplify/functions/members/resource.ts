@@ -1,5 +1,7 @@
 import { defineFunction } from '@aws-amplify/backend'
 
+import { LOG_RETENTION } from '../../shared/logging'
+
 /**
  * Membership administration: approving, promoting, demoting, banning.
  *
@@ -13,4 +15,5 @@ export const members = defineFunction({
   runtime: 22,
   timeoutSeconds: 30,
   resourceGroupName: 'data',
+  logging: { retention: LOG_RETENTION },
 })

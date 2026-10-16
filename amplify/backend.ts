@@ -1,9 +1,17 @@
 import { defineBackend } from '@aws-amplify/backend'
+import { Duration, Stack } from 'aws-cdk-lib'
+import { Alarm, ComparisonOperator, TreatMissingData } from 'aws-cdk-lib/aws-cloudwatch'
+import { SnsAction } from 'aws-cdk-lib/aws-cloudwatch-actions'
 import { PolicyStatement } from 'aws-cdk-lib/aws-iam'
 import { FunctionUrlAuthType } from 'aws-cdk-lib/aws-lambda'
+import type { IFunction } from 'aws-cdk-lib/aws-lambda'
+import { FilterPattern, MetricFilter } from 'aws-cdk-lib/aws-logs'
+import type { ILogGroup } from 'aws-cdk-lib/aws-logs'
+import { Topic } from 'aws-cdk-lib/aws-sns'
+import { EmailSubscription } from 'aws-cdk-lib/aws-sns-subscriptions'
 
 import { auth } from './auth/resource'
-import { relyingPartyId } from './shared/deployment'
+import { alarmEmail, relyingPartyId } from './shared/deployment'
 import { lifecycleRules } from './shared/lifecycle'
 import { artifacts } from './functions/artifacts/resource'
 import { backfill } from './functions/backfill/resource'
@@ -791,5 +799,173 @@ backend.preferences.resources.lambda.addToRolePolicy(
   new PolicyStatement({
     actions: ['dynamodb:UpdateItem'],
     resources: [tables['Member']!.tableArn],
+  }),
+)
+
+/**
+ * Telling somebody the sweep has stopped.
+ *
+ * Every pass of `reconcile` now keeps its failure to itself, which is what the
+ * five passes behind it needed and what this has to pay for: a pass that throws
+ * is caught inside the handler, so the invocation succeeds and the Lambda
+ * `Errors` metric stays at zero. Isolating the passes and alarming only on that
+ * metric would leave the sweep quieter about failing than it was before, which
+ * is why the second alarm below is the load-bearing one rather than an extra.
+ *
+ * Three alarms, for three ways this can be broken, and no two of them are
+ * visible in the same place:
+ *
+ * - **the function itself failed** — a bad deploy, a missing environment
+ *   variable, an initialisation error. Nothing inside the handler can report
+ *   this, because the handler did not run;
+ * - **a pass failed** — caught, logged, and invisible to every Lambda metric;
+ * - **nothing finished** — no `reconcile.finished` line in three hours. The
+ *   schedule rule disabled, the function throttled to nothing, the trigger
+ *   dropped by a deploy. This is the one failure that produces no signal of its
+ *   own at all, and `treatMissingData: BREACHING` is the whole of how it is
+ *   detected: a metric filter that never matches publishes no datapoints, so an
+ *   alarm that treated missing data as anything else would sit in
+ *   `INSUFFICIENT_DATA` for ever and never say so.
+ *
+ * They go in the function's own stack rather than a new one. The metric filters
+ * have to name its log group and the alarms its metrics, and a stack of its own
+ * would buy a cross-stack reference for each and nothing else.
+ */
+const reconcileLambda = backend.reconcile.resources.lambda
+const alarmStack = Stack.of(reconcileLambda)
+
+/**
+ * The destination, if the owner named one.
+ *
+ * **No address means no topic and no subscription**, not a topic nobody is
+ * subscribed to: an unsubscribed topic is a thing that costs nothing and
+ * delivers nothing while looking like a notification path that works. The
+ * alarms are created either way and go red in the console either way; what an
+ * address adds is being told without looking.
+ *
+ * And a subscription is not a delivery either. SNS mails a confirmation link to
+ * the address and the subscription stays `PendingConfirmation` until somebody
+ * opens it, so a deploy on its own never finishes this — which is why SETUP
+ * says so rather than leaving an owner to find out when the first alarm is not
+ * delivered.
+ */
+const alarmTopic = (() => {
+  const address = alarmEmail(process.env)
+  if (!address) return undefined
+  const topic = new Topic(alarmStack, 'ReconcileAlarms', { displayName: 'alayashiki alarms' })
+  topic.addSubscription(new EmailSubscription(address))
+  return topic
+})()
+
+/** One place that knows where an alarm goes, so that none of them forgets. */
+const notify = (alarm: Alarm): Alarm => {
+  if (alarmTopic) alarm.addAlarmAction(new SnsAction(alarmTopic))
+  return alarm
+}
+
+/**
+ * The handler itself, outside everything the handler can catch.
+ *
+ * One error is the threshold because a sweep that runs once an hour has no
+ * tolerable error rate: there is no traffic for a failure to be a small
+ * fraction of.
+ */
+notify(
+  new Alarm(alarmStack, 'ReconcileInvocationFailed', {
+    alarmDescription:
+      'The reconcile function failed outside its own error handling — an initialisation error, a missing permission, a bad deploy.',
+    metric: reconcileLambda.metricErrors({ period: Duration.hours(1), statistic: 'Sum' }),
+    threshold: 0,
+    comparisonOperator: ComparisonOperator.GREATER_THAN_THRESHOLD,
+    evaluationPeriods: 1,
+    // An hour with no invocation is not an hour with no errors, and the third
+    // alarm is the one whose business that is.
+    treatMissingData: TreatMissingData.NOT_BREACHING,
+  }),
+)
+
+/**
+ * The metrics the handler's own log lines become.
+ *
+ * A filter and not a `putMetricData` call from inside the function, because the
+ * cases worth alarming on are the ones where the function is in no position to
+ * report anything: a pass that threw has already stopped running, and a run
+ * that never happened cannot publish a zero. A log line is written before
+ * either of those, and CloudWatch does the counting.
+ */
+/*
+ * The log group the function writes to, reached by a cast.
+ *
+ * Amplify types `resources.lambda` as `IFunction`, which does not carry a log
+ * group, while the construct behind it is a `NodejsFunction` built with the one
+ * `logging: { retention }` created — so the group exists and the type does not
+ * admit it. Naming it instead (`LogGroup.fromLogGroupName`) would be worse than
+ * a cast rather than safer: an imported group is a string, so CloudFormation
+ * would be free to create these filters before the group they attach to and
+ * fail the deploy on a race that is invisible in the source.
+ */
+const reconcileLogs = (reconcileLambda as IFunction & { logGroup: ILogGroup }).logGroup
+const namespace = 'alayashiki/reconcile'
+
+const passFailed = new MetricFilter(alarmStack, 'ReconcilePassFailedFilter', {
+  logGroup: reconcileLogs,
+  metricNamespace: namespace,
+  metricName: 'PassFailed',
+  filterPattern: FilterPattern.literal('{ $.event = "reconcile.pass_failed" }'),
+  metricValue: '1',
+})
+
+const finished = new MetricFilter(alarmStack, 'ReconcileFinishedFilter', {
+  logGroup: reconcileLogs,
+  metricNamespace: namespace,
+  metricName: 'Finished',
+  filterPattern: FilterPattern.literal('{ $.event = "reconcile.finished" }'),
+  metricValue: '1',
+})
+
+/**
+ * A pass that failed, which no Lambda metric can see.
+ *
+ * `metric()` rather than the filter's own `metric()` default, so the statistic
+ * and the period are stated: a `Sum` over the hour the schedule runs on, which
+ * is one invocation's worth of passes.
+ */
+notify(
+  new Alarm(alarmStack, 'ReconcilePassFailed', {
+    alarmDescription:
+      'A pass of the reconcile sweep failed and was isolated. The invocation succeeded, so no Lambda metric reports this. The pass name and the error are in the reconcile.pass_failed log line.',
+    metric: passFailed.metric({ period: Duration.hours(1), statistic: 'Sum' }),
+    threshold: 0,
+    comparisonOperator: ComparisonOperator.GREATER_THAN_THRESHOLD,
+    evaluationPeriods: 1,
+    // No line is the ordinary hour, and no line is also no datapoint.
+    treatMissingData: TreatMissingData.NOT_BREACHING,
+  }),
+)
+
+/**
+ * Nothing finished, for three hours running.
+ *
+ * Three hours rather than one, on a function that runs hourly, because one
+ * missed hour is a retry and a cold start away from normal and this alarm is
+ * about the sweep having stopped. One datapoint over a three-hour period is
+ * what says "three hours with no run at all" and not "an average that came out
+ * low".
+ *
+ * `BREACHING` is the whole mechanism, and it is the opposite of the default. A
+ * metric filter publishes nothing when it matches nothing, so the absence this
+ * alarm is about arrives as missing data rather than as a zero — on
+ * `NOT_BREACHING` or `MISSING` the alarm would stay in `INSUFFICIENT_DATA` for
+ * ever and the failure it exists for would be the one failure it cannot see.
+ */
+notify(
+  new Alarm(alarmStack, 'ReconcileNotRunning', {
+    alarmDescription:
+      'The reconcile sweep has logged no reconcile.finished line in three hours, though it is scheduled hourly. The schedule, the function or the permission to invoke it is gone.',
+    metric: finished.metric({ period: Duration.hours(3), statistic: 'Sum' }),
+    threshold: 1,
+    comparisonOperator: ComparisonOperator.LESS_THAN_THRESHOLD,
+    evaluationPeriods: 1,
+    treatMissingData: TreatMissingData.BREACHING,
   }),
 )

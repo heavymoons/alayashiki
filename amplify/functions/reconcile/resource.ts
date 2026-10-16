@@ -1,5 +1,7 @@
 import { defineFunction } from '@aws-amplify/backend'
 
+import { LOG_RETENTION } from '../../shared/logging'
+
 /**
  * Sweeps artifact versions nothing points at, and the ones whose time is up.
  *
@@ -22,4 +24,5 @@ export const reconcile = defineFunction({
   memoryMB: 512,
   resourceGroupName: 'data',
   schedule: 'every 1h',
+  logging: { retention: LOG_RETENTION },
 })

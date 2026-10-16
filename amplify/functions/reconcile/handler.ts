@@ -88,6 +88,38 @@ const VOCABULARY_BUDGET_MS = 20 * 1000
 /** One query's worth of work list. Not a cap on the run — the run is capped by the clock. */
 const WORK_PAGE = 200
 
+/**
+ * One row's failure, written down and counted instead of ending its pass.
+ *
+ * Every pass here drains a work list, and a list is not a transaction: a row
+ * that cannot be settled — a key whose bucket answers `AccessDenied`, a
+ * transaction cancelled by something no condition here anticipates — used to
+ * end the invocation and take every row behind it with it. On an hourly
+ * schedule that is not a delay but a stop: the same row comes back first next
+ * hour and fails again, and the rest of the list is never reached.
+ *
+ * **There is deliberately no persisted attempt counter on a row.** One would
+ * need a new attribute or a new table, and nothing here would read it: every
+ * list is finite, a row this skips is skipped in key or deadline order rather
+ * than ahead of the others, and the rows behind it are reached in the same
+ * invocation. What the original complaint actually asked for is that later rows
+ * and later passes make progress, and that is what this gives. A row failing
+ * for ever is visible — this line and the alarm on it are what make it so —
+ * which is the half that was missing. A counter is what to add if "visible for
+ * ever" turns out not to be enough, not before.
+ */
+const rowFailed = (pass: string, row: Record<string, string>, error: unknown): void => {
+  console.error(
+    JSON.stringify({
+      event: 'reconcile.row_failed',
+      pass,
+      ...row,
+      error: error instanceof Error ? error.name : 'Error',
+      message: error instanceof Error ? error.message : String(error),
+    }),
+  )
+}
+
 /** The one sweep with a place to save. */
 const COMMITTED_SWEEP = 'committed'
 
@@ -300,6 +332,7 @@ export const collectUnnamedCommitted = async (
   examined: number
   deleted: number
   ownerless: number
+  rowsFailed: number
   resumed: boolean
   suspended: boolean
   skipped: boolean
@@ -313,7 +346,15 @@ export const collectUnnamedCommitted = async (
   // is not a lost pass either — the two before this one have already moved, and
   // this one is the only one that keeps a cursor.
   if (Date.now() >= deadline) {
-    return { examined: 0, deleted: 0, ownerless: 0, resumed, suspended: resumed, skipped: true }
+    return {
+      examined: 0,
+      deleted: 0,
+      ownerless: 0,
+      rowsFailed: 0,
+      resumed,
+      suspended: resumed,
+      skipped: true,
+    }
   }
 
   /*
@@ -338,6 +379,7 @@ export const collectUnnamedCommitted = async (
   let examined = 0
   let deleted = 0
   let ownerless = 0
+  let rowsFailed = 0
   let suspended = false
   let more = true
 
@@ -415,16 +457,30 @@ export const collectUnnamedCommitted = async (
       for (const version of versions) {
         if (version.Key !== key) continue
         examined += 1
-        const outcome = await settleCommittedVersion(bucket, cutoff, backfillSettled, {
-          Key: key,
-          VersionId: String(version.VersionId),
-          LastModified: version.LastModified,
-        })
-        if (outcome.deleted) {
-          deleted += 1
-          removed.add(`${key}\u0000${String(version.VersionId)}`)
+        /*
+         * One version, settled or not, and its failure is its own.
+         *
+         * A version that throws is left where it is and the walk carries on
+         * past it. That is safe here in a way it is not everywhere: the place
+         * saved below is a key rather than a judgement about the key, and this
+         * pass is a full walk of the prefix every time, so a version skipped
+         * this hour is examined again next hour. Nothing is marked as done.
+         */
+        try {
+          const outcome = await settleCommittedVersion(bucket, cutoff, backfillSettled, {
+            Key: key,
+            VersionId: String(version.VersionId),
+            LastModified: version.LastModified,
+          })
+          if (outcome.deleted) {
+            deleted += 1
+            removed.add(`${key}\u0000${String(version.VersionId)}`)
+          }
+          if (outcome.ownerless) ownerless += 1
+        } catch (error) {
+          rowsFailed += 1
+          rowFailed('committed', { key, versionId: String(version.VersionId) }, error)
         }
-        if (outcome.ownerless) ownerless += 1
       }
 
       /*
@@ -485,7 +541,7 @@ export const collectUnnamedCommitted = async (
   // next run has to be able to tell them apart.
   else if (resumed || suspended) await clearSweepCursor()
 
-  return { examined, deleted, ownerless, resumed, suspended, skipped: false }
+  return { examined, deleted, ownerless, rowsFailed, resumed, suspended, skipped: false }
 }
 
 /**
@@ -615,9 +671,10 @@ export const collectLapsedReservations = async (
   bucket: string,
   cutoff: string,
   deadline: number,
-): Promise<{ settled: number; versionsDeleted: number; drained: boolean }> => {
+): Promise<{ settled: number; versionsDeleted: number; rowsFailed: number; drained: boolean }> => {
   let settled = 0
   let versionsDeleted = 0
+  let rowsFailed = 0
 
   // `reaping` first: those are claims an earlier run took and did not finish,
   // and they cannot be claimed again — the claim is what made the writer lose,
@@ -630,70 +687,86 @@ export const collectLapsedReservations = async (
       let taken = 0
 
       for (const row of page) {
-        if (state === 'reserved' && !(await claim(row.workspaceObjectId, row.s3Key))) {
-          // Somebody went live, or another run took it. Either way it is not
-          // this run's to delete.
-          continue
-        }
-
-        versionsDeleted += await deleteEveryVersion(bucket, row.s3Key)
-
-        // The row goes last, and only on the claim it still holds. Between the
-        // two, a crash leaves a `reaping` row whose bytes may or may not be
-        // gone, and the next run finishes the job — deleting a version that is
-        // already deleted costs nothing, while a row deleted first would take
-        // its own bytes out of reach for good.
+        /*
+         * One row, and whatever it goes wrong at is its own.
+         *
+         * The `continue`s below stay inside this block on purpose: each of them
+         * means "not this run's row", and each has always skipped the clock
+         * check at the bottom, which is the behaviour the pages above are
+         * written against.
+         */
         try {
-          await db.send(
-            new DeleteCommand({
-              TableName: table('OBJECT_BLOB_TABLE'),
-              Key: { workspaceObjectId: row.workspaceObjectId, s3Key: row.s3Key },
-              ConditionExpression: '#state = :reaping',
-              ExpressionAttributeNames: { '#state': 'state' },
-              ExpressionAttributeValues: { ':reaping': 'reaping' },
-            }),
-          )
-        } catch (error) {
-          if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
-            // Somebody else finished this row. The index that found it is a GSI
-            // and lags behind the table, so a claim another invocation has
-            // already settled and deleted still comes back from it — and a
-            // retry of this function overlapping the schedule is enough to see
-            // it twice.
-            //
-            // Both runs deleted the same versions, which costs nothing, and
-            // this one has no row left to remove. Letting the exception out
-            // would end the invocation and take every row after this one with
-            // it, which is the opposite of what a sweeper is for.
-            console.log(
-              JSON.stringify({ event: 'reconcile.reservation_already_settled', s3Key: row.s3Key }),
-            )
+          if (state === 'reserved' && !(await claim(row.workspaceObjectId, row.s3Key))) {
+            // Somebody went live, or another run took it. Either way it is not
+            // this run's to delete.
             continue
           }
-          throw error
-        }
 
-        settled += 1
-        taken += 1
-        console.log(
-          JSON.stringify({ event: 'reconcile.reservation_settled', s3Key: row.s3Key, from: state }),
-        )
+          versionsDeleted += await deleteEveryVersion(bucket, row.s3Key)
+
+          // The row goes last, and only on the claim it still holds. Between the
+          // two, a crash leaves a `reaping` row whose bytes may or may not be
+          // gone, and the next run finishes the job — deleting a version that is
+          // already deleted costs nothing, while a row deleted first would take
+          // its own bytes out of reach for good.
+          try {
+            await db.send(
+              new DeleteCommand({
+                TableName: table('OBJECT_BLOB_TABLE'),
+                Key: { workspaceObjectId: row.workspaceObjectId, s3Key: row.s3Key },
+                ConditionExpression: '#state = :reaping',
+                ExpressionAttributeNames: { '#state': 'state' },
+                ExpressionAttributeValues: { ':reaping': 'reaping' },
+              }),
+            )
+          } catch (error) {
+            if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
+              // Somebody else finished this row. The index that found it is a GSI
+              // and lags behind the table, so a claim another invocation has
+              // already settled and deleted still comes back from it — and a
+              // retry of this function overlapping the schedule is enough to see
+              // it twice.
+              //
+              // Both runs deleted the same versions, which costs nothing, and
+              // this one has no row left to remove. Letting the exception out
+              // would end the invocation and take every row after this one with
+              // it, which is the opposite of what a sweeper is for.
+              console.log(
+                JSON.stringify({ event: 'reconcile.reservation_already_settled', s3Key: row.s3Key }),
+              )
+              continue
+            }
+            throw error
+          }
+
+          settled += 1
+          taken += 1
+          console.log(
+            JSON.stringify({ event: 'reconcile.reservation_settled', s3Key: row.s3Key, from: state }),
+          )
+        } catch (error) {
+          rowsFailed += 1
+          rowFailed('reservations', { s3Key: row.s3Key }, error)
+        }
 
         // Between rows, and after the row rather than before it, so a run with
         // almost no time left still moves. A settled row is a deleted row, so
         // stopping here leaves the rest exactly where the next run will look
         // for it — the work list needs no cursor because it shortens.
-        if (Date.now() >= deadline) return { settled, versionsDeleted, drained: false }
+        if (Date.now() >= deadline) return { settled, versionsDeleted, rowsFailed, drained: false }
       }
 
       // A page nothing could be taken from would come back identical for ever.
       // Every row in it belongs to somebody else or is already gone, which is
-      // not this run's problem and not a reason to spin.
+      // not this run's problem and not a reason to spin. A row that *failed* is
+      // one of those too: it was not taken, so a page of nothing but failures
+      // ends the pass here rather than being read again for the rest of the
+      // run.
       if (taken === 0) break
     }
   }
 
-  return { settled, versionsDeleted, drained: true }
+  return { settled, versionsDeleted, rowsFailed, drained: true }
 }
 
 /**
@@ -783,9 +856,15 @@ export const collectExpiredEphemeral = async (
   bucket: string,
   now: string,
   deadline: number,
-): Promise<{ collected: number; versionsDeleted: number; drained: boolean }> => {
+): Promise<{
+  collected: number
+  versionsDeleted: number
+  rowsFailed: number
+  drained: boolean
+}> => {
   let collected = 0
   let versionsDeleted = 0
+  let rowsFailed = 0
 
   for (;;) {
     const page = await expired(now)
@@ -793,49 +872,59 @@ export const collectExpiredEphemeral = async (
     let taken = 0
 
     for (const row of page) {
-      if (!(await claimExpired(row.workspaceObjectId, row.s3Key))) continue
-
-      versionsDeleted += await deleteEveryVersion(bucket, row.s3Key)
-
+      // One key's bytes, and whatever goes wrong with them is that key's. The
+      // `continue`s inside mean "not this run's row" and have always bypassed
+      // the clock check below, which is why they stay in here.
       try {
-        await db.send(
-          new DeleteCommand({
-            TableName: table('OBJECT_BLOB_TABLE'),
-            Key: { workspaceObjectId: row.workspaceObjectId, s3Key: row.s3Key },
-            ConditionExpression: '#state = :reaping',
-            ExpressionAttributeNames: { '#state': 'state' },
-            ExpressionAttributeValues: { ':reaping': 'reaping' },
-          }),
-        )
-      } catch (error) {
-        if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
-          // Another run finished it. The index that found this row lags the
-          // table, so a row already collected still comes back from it, and
-          // letting the exception out would end the invocation with every row
-          // after this one unprocessed.
-          console.log(
-            JSON.stringify({ event: 'reconcile.expiry_already_collected', s3Key: row.s3Key }),
-          )
-          continue
-        }
-        throw error
-      }
+        if (!(await claimExpired(row.workspaceObjectId, row.s3Key))) continue
 
-      collected += 1
-      taken += 1
-      console.log(JSON.stringify({ event: 'reconcile.expired_collected', s3Key: row.s3Key }))
+        versionsDeleted += await deleteEveryVersion(bucket, row.s3Key)
+
+        try {
+          await db.send(
+            new DeleteCommand({
+              TableName: table('OBJECT_BLOB_TABLE'),
+              Key: { workspaceObjectId: row.workspaceObjectId, s3Key: row.s3Key },
+              ConditionExpression: '#state = :reaping',
+              ExpressionAttributeNames: { '#state': 'state' },
+              ExpressionAttributeValues: { ':reaping': 'reaping' },
+            }),
+          )
+        } catch (error) {
+          if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
+            // Another run finished it. The index that found this row lags the
+            // table, so a row already collected still comes back from it, and
+            // letting the exception out would end the invocation with every row
+            // after this one unprocessed.
+            console.log(
+              JSON.stringify({ event: 'reconcile.expiry_already_collected', s3Key: row.s3Key }),
+            )
+            continue
+          }
+          throw error
+        }
+
+        collected += 1
+        taken += 1
+        console.log(JSON.stringify({ event: 'reconcile.expired_collected', s3Key: row.s3Key }))
+      } catch (error) {
+        rowsFailed += 1
+        rowFailed('ephemeral', { s3Key: row.s3Key }, error)
+      }
 
       // The clock, between rows. A collected row is a deleted row, so what is
       // left is what the next query returns — still oldest first, which is the
       // order a backlog has to shrink in.
-      if (Date.now() >= deadline) return { collected, versionsDeleted, drained: false }
+      if (Date.now() >= deadline) return { collected, versionsDeleted, rowsFailed, drained: false }
     }
 
-    // A page nothing could be taken from would come back identical for ever.
+    // A page nothing could be taken from would come back identical for ever,
+    // and a row that failed was not taken — so a page of nothing but failures
+    // ends the pass rather than being read for the rest of the run.
     if (taken === 0) break
   }
 
-  return { collected, versionsDeleted, drained: true }
+  return { collected, versionsDeleted, rowsFailed, drained: true }
 }
 
 /** Files made for an upload that never arrived, oldest deadline first. */
@@ -964,8 +1053,9 @@ const collectAbandonedUploads = async (
   cutoff: string,
   now: string,
   deadline: number,
-): Promise<{ buried: number; drained: boolean }> => {
+): Promise<{ buried: number; rowsFailed: number; drained: boolean }> => {
   let buried = 0
+  let rowsFailed = 0
 
   for (;;) {
     const page = await abandoned(cutoff)
@@ -973,22 +1063,32 @@ const collectAbandonedUploads = async (
     let taken = 0
 
     for (const row of page) {
-      if (await buryAbandoned(row.objectId, now)) {
-        buried += 1
-        taken += 1
-        console.log(JSON.stringify({ event: 'reconcile.pending_buried', objectId: row.objectId }))
+      // One file, and whatever its burial runs into is its own. The tag listing
+      // and the transaction are both per row, so there is nothing in here that
+      // another row depends on having happened.
+      try {
+        if (await buryAbandoned(row.objectId, now)) {
+          buried += 1
+          taken += 1
+          console.log(JSON.stringify({ event: 'reconcile.pending_buried', objectId: row.objectId }))
+        }
+      } catch (error) {
+        rowsFailed += 1
+        rowFailed('pending', { objectId: row.objectId }, error)
       }
       // Between rows, and after the row: a run with any budget at all moves.
       // A buried row leaves the index, so what is left is what the next query
       // returns.
-      if (Date.now() >= deadline) return { buried, drained: false }
+      if (Date.now() >= deadline) return { buried, rowsFailed, drained: false }
     }
 
-    // A page nothing could be taken from would come back identical for ever.
+    // A page nothing could be taken from would come back identical for ever,
+    // and a row that failed was not taken — so a page of nothing but failures
+    // ends the pass rather than being read again until the budget is gone.
     if (taken === 0) break
   }
 
-  return { buried, drained: true }
+  return { buried, rowsFailed, drained: true }
 }
 
 /**
@@ -1054,9 +1154,10 @@ const clearVocabularyCursor = async (sweep: string): Promise<void> => {
 export const collectDeadVocabulary = async (
   cutoff: string,
   deadline: number,
-): Promise<{ examined: number; removed: number; drained: boolean }> => {
+): Promise<{ examined: number; removed: number; rowsFailed: number; drained: boolean }> => {
   let examined = 0
   let removed = 0
+  let rowsFailed = 0
   let drained = true
 
   for (const spec of VOCABULARY_SWEEPS) {
@@ -1082,42 +1183,50 @@ export const collectDeadVocabulary = async (
         const key = String(row[spec.key])
         const stamp = row[spec.stamp] ? String(row[spec.stamp]) : ''
 
-        if (Number(row.count ?? 0) <= 0 && stamp <= cutoff) {
-          try {
-            await db.send(
-              new DeleteCommand({
-                TableName: table(spec.table),
-                Key: { workspaceId: WORKSPACE_ID, [spec.key]: key },
-                /*
-                 * Everything the walk decided, asked again of the row itself.
-                 *
-                 * Between the read and this, an ordinary write can put the tag
-                 * back — a plain `ADD` from any create or edit, outside every
-                 * transaction — and a cleanup job can lower it further while
-                 * stamping it now. The first leaves a count above zero; the
-                 * second leaves the count where it was and moves only the
-                 * stamp, which is a row that has just been touched and whose
-                 * grace window starts again. Conditioning on the count alone
-                 * would take that one, and the window derived from the writing
-                 * function's timeout would not be enforced at the moment it
-                 * decides anything.
-                 *
-                 * The same `cutoff` the walk filtered on, so the two cannot
-                 * come to different conclusions about the same row.
-                 */
-                ConditionExpression:
-                  '#count <= :zero AND (attribute_not_exists(#stamp) OR #stamp <= :cutoff)',
-                ExpressionAttributeNames: { '#count': 'count', '#stamp': spec.stamp },
-                ExpressionAttributeValues: { ':zero': 0, ':cutoff': cutoff },
-              }),
-            )
-            removed += 1
-          } catch (error) {
-            if (!(error instanceof Error && error.name === 'ConditionalCheckFailedException')) {
-              throw error
+        // One tally row's delete, isolated from the walk that found it. The
+        // place is a key and is saved below whatever happened here, so a row
+        // that cannot be removed is passed rather than returned to.
+        try {
+          if (Number(row.count ?? 0) <= 0 && stamp <= cutoff) {
+            try {
+              await db.send(
+                new DeleteCommand({
+                  TableName: table(spec.table),
+                  Key: { workspaceId: WORKSPACE_ID, [spec.key]: key },
+                  /*
+                   * Everything the walk decided, asked again of the row itself.
+                   *
+                   * Between the read and this, an ordinary write can put the
+                   * tag back — a plain `ADD` from any create or edit, outside
+                   * every transaction — and a cleanup job can lower it further
+                   * while stamping it now. The first leaves a count above zero;
+                   * the second leaves the count where it was and moves only the
+                   * stamp, which is a row that has just been touched and whose
+                   * grace window starts again. Conditioning on the count alone
+                   * would take that one, and the window derived from the writing
+                   * function's timeout would not be enforced at the moment it
+                   * decides anything.
+                   *
+                   * The same `cutoff` the walk filtered on, so the two cannot
+                   * come to different conclusions about the same row.
+                   */
+                  ConditionExpression:
+                    '#count <= :zero AND (attribute_not_exists(#stamp) OR #stamp <= :cutoff)',
+                  ExpressionAttributeNames: { '#count': 'count', '#stamp': spec.stamp },
+                  ExpressionAttributeValues: { ':zero': 0, ':cutoff': cutoff },
+                }),
+              )
+              removed += 1
+            } catch (error) {
+              if (!(error instanceof Error && error.name === 'ConditionalCheckFailedException')) {
+                throw error
+              }
+              console.log(JSON.stringify({ event: 'reconcile.vocabulary_spared', key }))
             }
-            console.log(JSON.stringify({ event: 'reconcile.vocabulary_spared', key }))
           }
+        } catch (error) {
+          rowsFailed += 1
+          rowFailed('vocabulary', { sweep: spec.sweep, key }, error)
         }
 
         // After the row, so a run with any budget at all advances by one, and
@@ -1140,7 +1249,7 @@ export const collectDeadVocabulary = async (
     }
   }
 
-  return { examined, removed, drained }
+  return { examined, removed, rowsFailed, drained }
 }
 
 /**
@@ -1170,6 +1279,22 @@ export const collectDeadVocabulary = async (
  * later than them by a window, because a create's tally lands after its own
  * transaction: the row has to stay to absorb an add that is still on its way,
  * and only time can say that none is.
+ *
+ * **No pass may end the invocation.** They were awaited in series with nothing
+ * around them, so whichever threw first took every pass behind it with it — and
+ * on an hourly schedule a cause that does not go away is not a delay but a
+ * stop: the same pass throws at the same point every hour, and the five behind
+ * it never run again. Each one is now wrapped, and a pass that fails gives back
+ * a zero-valued result and its name, so the shape of what this logs and returns
+ * is the same whether or not something went wrong.
+ *
+ * **What that costs is visibility, and it is bought back in the alarms.** A
+ * pass that throws no longer reaches the Lambda runtime, so it no longer counts
+ * as an invocation error — the metric most monitoring starts from. Isolating
+ * the passes without alarming on `reconcile.pass_failed` would therefore make
+ * these failures *less* visible than leaving them to end the invocation, which
+ * is why `backend.ts` puts a metric filter on that event and why it is not an
+ * optional extra.
  */
 export const handler = async () => {
   const bucket = table('ARTIFACT_BUCKET')
@@ -1189,46 +1314,87 @@ export const handler = async () => {
    */
   const share = (ms: number) => Math.min(Date.now() + ms, runDeadline)
 
+  /*
+   * One pass, and whatever it fails at belongs to it alone.
+   *
+   * The fallback is the pass's own result shape with nothing in it, so a failed
+   * pass is reported as having done nothing rather than as having not been
+   * asked. `drained` is false in every one of them for the same reason: a pass
+   * that threw did not empty its work list, and a run that claimed it had would
+   * be a worse answer than the failure.
+   *
+   * The names collected here are what says which pass it was. The counts cannot
+   * — zero is also what an ordinary quiet hour looks like, which is most hours.
+   */
+  const failedPasses: string[] = []
+  const runPass = async <T>(name: string, fallback: T, pass: () => Promise<T>): Promise<T> => {
+    try {
+      return await pass()
+    } catch (error) {
+      failedPasses.push(name)
+      console.error(
+        JSON.stringify({
+          event: 'reconcile.pass_failed',
+          pass: name,
+          error: error instanceof Error ? error.name : 'Error',
+          message: error instanceof Error ? error.message : String(error),
+        }),
+      )
+      return fallback
+    }
+  }
+
   // Bytes nobody names, from writes that died before their transaction.
-  const reservations = await collectLapsedReservations(
-    bucket,
-    cutoff,
-    share(RESERVATION_BUDGET_MS),
+  const reservations = await runPass(
+    'reservations',
+    { settled: 0, versionsDeleted: 0, rowsFailed: 0, drained: false },
+    () => collectLapsedReservations(bucket, cutoff, share(RESERVATION_BUDGET_MS)),
   )
 
   // No grace period on this one, and none is wanted: the deadline is what every
   // read path already refuses at, and a link issued before it was capped at the
   // seconds it had left. There is no window for these bytes to still be owed to
   // anybody.
-  const ephemeral = await collectExpiredEphemeral(
-    bucket,
-    new Date().toISOString(),
-    share(EPHEMERAL_BUDGET_MS),
+  const ephemeral = await runPass(
+    'ephemeral',
+    { collected: 0, versionsDeleted: 0, rowsFailed: 0, drained: false },
+    () => collectExpiredEphemeral(bucket, new Date().toISOString(), share(EPHEMERAL_BUDGET_MS)),
   )
 
   // Files made for an upload that never came. Nothing outside DynamoDB, which
   // is why it is the cheapest share of the four.
-  const pending = await collectAbandonedUploads(
-    cutoff,
-    new Date().toISOString(),
-    share(PENDING_BUDGET_MS),
+  const pending = await runPass(
+    'pending',
+    { buried: 0, rowsFailed: 0, drained: false },
+    () => collectAbandonedUploads(cutoff, new Date().toISOString(), share(PENDING_BUDGET_MS)),
   )
 
   // Cleanup jobs whose worker never finished. The lease is what keeps this from
   // walking into one still going: it reads the job, cannot take it, and moves
   // on rather than correcting the same counts a second time.
-  const cleanup = await resumeCleanupJobs(db, {
-    now: new Date(),
-    deadline: share(CLEANUP_BUDGET_MS),
-  })
+  //
+  // One job's failure was already one job's — `resumeCleanupJobs` counts it in
+  // `failed` and carries on, because the collisions it sees are ordinary. The
+  // wrapper is for the read that finds the jobs, which is outside that and
+  // whose failure is the whole pass.
+  const cleanup = await runPass(
+    'cleanup',
+    { finished: 0, suspended: 0, held: 0, waiting: 0, later: 0, failed: 0, complete: false },
+    () => resumeCleanupJobs(db, { now: new Date(), deadline: share(CLEANUP_BUDGET_MS) }),
+  )
 
   // The tallies a cleanup job emptied and left, once nothing can still be on its
   // way to them. It runs after the pass that empties them so that a row settled
   // this hour is judged by this hour's clock, and its own grace window is what
   // keeps it from taking one too early.
-  const vocabulary = await collectDeadVocabulary(
-    new Date(Date.now() - VOCABULARY_GRACE_MS).toISOString(),
-    share(VOCABULARY_BUDGET_MS),
+  const vocabulary = await runPass(
+    'vocabulary',
+    { examined: 0, removed: 0, rowsFailed: 0, drained: false },
+    () =>
+      collectDeadVocabulary(
+        new Date(Date.now() - VOCABULARY_GRACE_MS).toISOString(),
+        share(VOCABULARY_BUDGET_MS),
+      ),
   )
 
   // The same cutoff the versions are judged by. The rows the backfill wrote have
@@ -1242,14 +1408,28 @@ export const handler = async () => {
   // time lost. If the two before it overran their shares there may be nothing
   // left, and then it does not begin: an opened page with no time to spend is
   // read and never recorded.
-  const committed = await collectUnnamedCommitted(bucket, cutoff, runDeadline, backfillSettled)
+  const committed = await runPass(
+    'committed',
+    {
+      examined: 0,
+      deleted: 0,
+      ownerless: 0,
+      rowsFailed: 0,
+      resumed: false,
+      suspended: false,
+      skipped: false,
+    },
+    () => collectUnnamedCommitted(bucket, cutoff, runDeadline, backfillSettled),
+  )
 
   console.log(
     JSON.stringify({
       event: 'reconcile.finished',
+      failedPasses,
       examined: committed.examined,
       deleted: committed.deleted,
       ownerless: committed.ownerless,
+      committedRowsFailed: committed.rowsFailed,
       backfillSettled,
       resumed: committed.resumed,
       suspended: committed.suspended,
@@ -1257,11 +1437,14 @@ export const handler = async () => {
       reservationsSettled: reservations.settled,
       reservationVersionsDeleted: reservations.versionsDeleted,
       reservationsDrained: reservations.drained,
+      reservationRowsFailed: reservations.rowsFailed,
       expiredCollected: ephemeral.collected,
       expiredVersionsDeleted: ephemeral.versionsDeleted,
       expiredDrained: ephemeral.drained,
+      expiredRowsFailed: ephemeral.rowsFailed,
       pendingBuried: pending.buried,
       pendingDrained: pending.drained,
+      pendingRowsFailed: pending.rowsFailed,
       cleanupFinished: cleanup.finished,
       cleanupSuspended: cleanup.suspended,
       cleanupHeld: cleanup.held,
@@ -1269,12 +1452,15 @@ export const handler = async () => {
       vocabularyExamined: vocabulary.examined,
       vocabularyRemoved: vocabulary.removed,
       vocabularyDrained: vocabulary.drained,
+      vocabularyRowsFailed: vocabulary.rowsFailed,
     }),
   )
   return {
+    failedPasses,
     examined: committed.examined,
     deleted: committed.deleted,
     ownerless: committed.ownerless,
+    committedRowsFailed: committed.rowsFailed,
     backfillSettled,
     resumed: committed.resumed,
     suspended: committed.suspended,
@@ -1282,11 +1468,14 @@ export const handler = async () => {
     reservationsSettled: reservations.settled,
     reservationVersionsDeleted: reservations.versionsDeleted,
     reservationsDrained: reservations.drained,
+    reservationRowsFailed: reservations.rowsFailed,
     expiredCollected: ephemeral.collected,
     expiredVersionsDeleted: ephemeral.versionsDeleted,
     expiredDrained: ephemeral.drained,
+    expiredRowsFailed: ephemeral.rowsFailed,
     pendingBuried: pending.buried,
     pendingDrained: pending.drained,
+    pendingRowsFailed: pending.rowsFailed,
     cleanupFinished: cleanup.finished,
     cleanupSuspended: cleanup.suspended,
     cleanupHeld: cleanup.held,
@@ -1294,5 +1483,6 @@ export const handler = async () => {
     vocabularyExamined: vocabulary.examined,
     vocabularyRemoved: vocabulary.removed,
     vocabularyDrained: vocabulary.drained,
+    vocabularyRowsFailed: vocabulary.rowsFailed,
   }
 }

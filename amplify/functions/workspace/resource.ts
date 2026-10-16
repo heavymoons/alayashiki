@@ -1,5 +1,7 @@
 import { defineFunction } from '@aws-amplify/backend'
 
+import { LOG_RETENTION } from '../../shared/logging'
+
 /**
  * What this deployment says it is.
  *
@@ -14,4 +16,5 @@ export const workspace = defineFunction({
   memoryMB: 256,
   timeoutSeconds: 15,
   resourceGroupName: 'data',
+  logging: { retention: LOG_RETENTION },
 })

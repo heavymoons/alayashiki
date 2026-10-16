@@ -1,5 +1,7 @@
 import { defineFunction } from '@aws-amplify/backend'
 
+import { LOG_RETENTION } from '../../shared/logging'
+
 /**
  * Takes an archive back into a deployment that has nothing in it.
  *
@@ -23,4 +25,5 @@ export const importWorkspace = defineFunction({
   timeoutSeconds: 900,
   memoryMB: 1024,
   resourceGroupName: 'data',
+  logging: { retention: LOG_RETENTION },
 })

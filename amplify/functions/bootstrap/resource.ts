@@ -1,5 +1,7 @@
 import { defineFunction } from '@aws-amplify/backend'
 
+import { LOG_RETENTION } from '../../shared/logging'
+
 /**
  * The only function that touches the model tables directly.
  *
@@ -15,4 +17,5 @@ export const bootstrap = defineFunction({
   runtime: 22,
   timeoutSeconds: 20,
   resourceGroupName: 'data',
+  logging: { retention: LOG_RETENTION },
 })

@@ -1,5 +1,7 @@
 import { defineFunction } from '@aws-amplify/backend'
 
+import { LOG_RETENTION } from '../../shared/logging'
+
 /**
  * Writes a personal workspace out into its own bucket, and takes the copy away again.
  *
@@ -22,4 +24,5 @@ export const exportWorkspace = defineFunction({
   timeoutSeconds: 900,
   memoryMB: 1024,
   resourceGroupName: 'data',
+  logging: { retention: LOG_RETENTION },
 })
