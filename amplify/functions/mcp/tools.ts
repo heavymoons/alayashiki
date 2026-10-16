@@ -5,6 +5,9 @@ import { CLARIFIABLE_STATUSES } from '../../shared/decisions'
 import {
   CONTEXT_DEFAULT_INCLUDES_TASKS,
   CONTEXT_KINDS,
+  CONTEXT_TYPES,
+  DURABLE_TYPES,
+  EVENT_TYPE,
   FINDING_HOLDS,
   MAX_CONTEXT_ANCHORS,
   MAX_SUGGEST_CANDIDATES,
@@ -1199,11 +1202,16 @@ export const tools: Tool[] = [
     description:
       'What this workspace already knows about something, and what is still owed on it, before ' +
       'you plan work on it again. Pass anchors — repo:, url: or project: tags, the ones ' +
-      'suggest_tags returns — and kinds: ["note","task"], and it comes back with the research, ' +
-      'plans, decisions and reviews recorded against them, each marked current or superseded, and ' +
+      'suggest_tags returns — and kinds: ["note","task"], and it comes back with everything ' +
+      'recorded against them, each marked current or superseded, and ' +
       'with the open tasks carrying the same anchors, newest first. Call it when you pick up a ' +
       'non-trivial task, before investigating or planning: the work may already have been done, ' +
       'or already be somebody\'s. ' +
+      'Omit types and nothing is filtered out by type: a note carrying no type at all comes back ' +
+      'too, so an empty answer means nothing is recorded under that anchor rather than nothing ' +
+      'of the types you happened to name. Name types to narrow it — the work log a project\'s ' +
+      `record_progress entries go into carries type:${EVENT_TYPE}, so naming the types you want ` +
+      'is how you read the findings without the log in the way. ' +
       'A task row says what you may do with it in availability — claim_task only what says ' +
       'available; needsClarification is in the inbox and wants a person, notOffered was never ' +
       'offered to agents, notNow is not actionable yet, heldByOther is somebody else\'s. ' +
@@ -1226,9 +1234,13 @@ export const tools: Tool[] = [
         },
         types: {
           type: 'array',
-          items: { type: 'string', enum: ['research', 'plan', 'decision', 'review'] },
+          // Generated from the constant, the same way `kinds` is: a type the
+          // vocabulary gains and this list does not is one suggest_tags
+          // recommends and nothing can then ask for.
+          items: { type: 'string', enum: [...CONTEXT_TYPES] },
           description:
-            'Which findings. Defaults to all four, and applies to notes only — a task has no type.',
+            'Which types to narrow to. Leave it out and nothing is filtered by type, including ' +
+            'the notes that carry none. Applies to notes only — a task has no type.',
         },
         kinds: {
           type: 'array',
@@ -1262,8 +1274,11 @@ export const tools: Tool[] = [
     description:
       'Record what an investigation or a plan concluded, so the next piece of work on the same ' +
       'thing starts from it rather than repeating it. Call it when a phase ends — the research is ' +
-      'done, the plan is settled, the decision is made, the review is written — not while still ' +
-      'working; use record_progress for that. Anything previously recorded as current for the same ' +
+      'done, the plan is settled, the decision is made, the review is written, the incident is ' +
+      'over — not while still ' +
+      `working; use record_progress for that. There is no type:${EVENT_TYPE} here and this tool ` +
+      `refuses it: a ${EVENT_TYPE} entry is what happened, record_progress appends it to the ` +
+      'project\'s one work log, and nothing retires it. Anything previously recorded as current for the same ' +
       'anchors, type and subject is marked superseded automatically, and the new entry links back ' +
       'to it, so nobody has to remember to retire the old one. ' +
       'Keep one living document per subject and record a new version when it changes, rather than ' +
@@ -1289,7 +1304,15 @@ export const tools: Tool[] = [
             `can find this again — and at most ${MAX_CONTEXT_ANCHORS}, the same cap find_context ` +
             'reads under: retiring what this replaces costs one exact read per anchor.',
         },
-        type: { type: 'string', enum: ['research', 'plan', 'decision', 'review'] },
+        type: {
+          type: 'string',
+          // Every type the vocabulary has except the one event type, generated
+          // so that the schema and what the resolver accepts cannot drift.
+          enum: [...DURABLE_TYPES],
+          description:
+            'What kind of record this is. Each of these says what is true now about its ' +
+            'subject, which is what makes a later one of the same type retire it.',
+        },
         title: { type: 'string' },
         content: {
           type: 'string',

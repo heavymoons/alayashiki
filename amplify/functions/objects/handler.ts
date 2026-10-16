@@ -20,7 +20,7 @@ import {
   CONTEXT_DEFAULT_INCLUDES_TASKS,
   DEFAULT_TASK_STATUS,
   DRIVE_PAGE_SIZE,
-  DURABLE_TYPES,
+  EVENT_TYPE,
   FINDING_CANDIDATE_LIMIT,
   FINDING_HOLDS,
   FINDING_INDEX_COMPLETE_PHASE,
@@ -149,6 +149,7 @@ import {
   contentKeepsCriteria,
   contextKinds,
   contextQuota,
+  contextTypes,
   descriptionOversize,
   finishedTags,
   holdersOf,
@@ -4208,7 +4209,10 @@ const findContext = async (event: ResolverEvent<ContextArgs>) => {
     throw new Error(`at most ${MAX_CONTEXT_ANCHORS} anchors: ${anchors.length} were given`)
   }
 
-  const types = event.arguments.types?.length ? event.arguments.types : [...DURABLE_TYPES]
+  // Empty when the caller named none, and empty means no filter at all rather
+  // than every type: a note with no `type:` tag has to be reachable, or an
+  // empty answer cannot be read as "nothing is recorded here".
+  const types = contextTypes(event.arguments.types)
   const kinds = contextKinds(
     event.arguments.kinds,
     event.arguments.types,
@@ -4740,7 +4744,7 @@ const appendToLog = async (event: ResolverEvent<ProgressArgs>): Promise<{ object
             kind: 'note',
             title: `Work log: ${project}`,
             content: entry,
-            tags: [workLogTag(project), `agent:${agent}`],
+            tags: [workLogTag(project), `type:${EVENT_TYPE}`, `agent:${agent}`],
             actorId: event.arguments.actorId,
             agent,
           },
@@ -4766,9 +4770,28 @@ const appendToLog = async (event: ResolverEvent<ProgressArgs>): Promise<{ object
       if (!content.startsWith('## ')) content = `## ${content}`
     }
 
+    /*
+     * The tags the log carries after this entry, and `type:progress` is here
+     * rather than only on the creation path above so that the logs written
+     * before it existed acquire it on their next entry, with no migration job
+     * to run and nothing to go wrong halfway through one. A log nobody writes
+     * to again stays untyped and is still reachable, because naming no `types`
+     * now filters on none.
+     *
+     * No `status:current`, and that is the whole of why a log is safe to type.
+     * `findingKeysOf` gates on that tag before it looks at the type, so a log
+     * claims no `FindingCurrent` row and is neither retired by the next entry
+     * nor able to retire a finding beside it — which is the difference between
+     * an event and a state, kept by the tags rather than by a special case.
+     */
     const tags = mergeMachineTags(
       Array.from(
-        new Set([...((Item.tags ?? []) as string[]), `project:${normalizeName(project)}`, `agent:${agent}`]),
+        new Set([
+          ...((Item.tags ?? []) as string[]),
+          `project:${normalizeName(project)}`,
+          `type:${EVENT_TYPE}`,
+          `agent:${agent}`,
+        ]),
       ).filter((tag) => !tag.startsWith('userId:')),
       member.memberId,
     )

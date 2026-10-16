@@ -192,6 +192,27 @@ describe('validateFinding', () => {
     expect(validateFinding('plan', ['repo:x']).ok).toBe(true)
   })
 
+  it('takes every type that says what is true now', async () => {
+    const { DURABLE_TYPES } = await import('./constants')
+    // Read from the constant rather than listed here: a type the vocabulary
+    // gains is one `suggest_tags` starts recommending, and a door that refused
+    // it would be the mismatch this list exists to close.
+    for (const type of DURABLE_TYPES) {
+      expect(validateFinding(type, ['repo:x']), type).toEqual({ ok: true })
+    }
+  })
+
+  it('sends the one event type to the door that appends rather than retires', async () => {
+    const { EVENT_TYPE } = await import('./constants')
+    const refusal = validateFinding(EVENT_TYPE, ['repo:x'])
+    expect(refusal.ok).toBe(false)
+    // Naming the other door is the whole of it. `suggest_tags` recommends
+    // `progress`, so an agent arrives here having been told to use it, and a
+    // refusal that only listed ten other types would read as the vocabulary
+    // disagreeing with itself instead of as a fork in the road.
+    expect(refusal.ok ? '' : refusal.reason).toContain('record_progress')
+  })
+
   it('requires an anchor, because nothing could find it otherwise', () => {
     expect(validateFinding('plan', []).ok).toBe(false)
   })
@@ -209,6 +230,33 @@ describe('validateFinding', () => {
     const many = Array.from({ length: MAX_CONTEXT_ANCHORS + 1 }, (_, i) => `repo:${i}`)
     expect(validateFinding('plan', many).ok).toBe(false)
     expect(validateFinding('plan', many.slice(0, MAX_CONTEXT_ANCHORS)).ok).toBe(true)
+  })
+})
+
+describe('the type vocabularies and how they differ', () => {
+  it('filters on the whole vocabulary and retires on all of it but the event', async () => {
+    const { CONTEXT_TYPES, DURABLE_TYPES, EVENT_TYPE, TYPES } = await import('./constants')
+
+    // Asking is not the same as retiring, and the difference is exactly one
+    // type. Derived rather than written out, so neither can drift from the
+    // vocabulary `suggest_tags` recommends from.
+    expect([...CONTEXT_TYPES]).toEqual([...TYPES])
+    expect([...DURABLE_TYPES]).toEqual(TYPES.filter((type) => type !== EVENT_TYPE))
+    expect([...DURABLE_TYPES]).not.toContain(EVENT_TYPE)
+    expect([...CONTEXT_TYPES]).toContain(EVENT_TYPE)
+  })
+
+  it('leaves a work log out of the index whatever else its tags say', async () => {
+    const { findingKeysOf } = await import('./decisions')
+    // What `appendToLog` writes, plus the one tag it does not: a log carrying
+    // `status:current` as well would be a record claiming to be the current
+    // one about its project, and the next entry would retire the thread it is
+    // part of. The gate is the status, and the type being undurable is the
+    // second lock on the same door.
+    expect(findingKeysOf('note', ['project:alayashiki', 'type:progress', 'agent:a'])).toEqual([])
+    expect(
+      findingKeysOf('note', ['project:alayashiki', 'type:progress', 'status:current']),
+    ).toEqual([])
   })
 })
 
@@ -521,6 +569,39 @@ describe('what find_context is being asked for', () => {
     expect(() => contextKinds(['directory'], undefined, true)).toThrow(/note, task, file/)
   })
 
+  it('narrows to nothing when no type was named', async () => {
+    const { contextTypes } = await import('./decisions')
+    // Not the durable four, which is what used to be substituted here: a note
+    // carrying no `type:` tag matched none of them, so nothing could ask for
+    // one and an empty answer could not be read as an empty anchor.
+    expect(contextTypes(undefined)).toEqual([])
+    expect(contextTypes(null)).toEqual([])
+    expect(contextTypes([])).toEqual([])
+  })
+
+  it('narrows to the types a caller did name, from the whole vocabulary', async () => {
+    const { contextTypes } = await import('./decisions')
+    const { TYPES } = await import('./constants')
+    expect(contextTypes(['plan'])).toEqual(['plan'])
+    // The types `suggest_tags` recommends and `find_context` could not filter
+    // on until now, which is the mismatch this widening closes.
+    // In the vocabulary's order rather than the caller's, as `contextKinds`
+    // does with kinds: the filter is a set, and a caller's order says nothing.
+    expect(contextTypes(['incident', 'runbook'])).toEqual(['runbook', 'incident'])
+    // Every one of them, read from the constant: a type the vocabulary gains
+    // must be askable here without anybody widening a list written by hand.
+    expect(contextTypes([...TYPES]).sort()).toEqual([...TYPES].sort())
+  })
+
+  it('refuses a type it cannot filter on', async () => {
+    const { contextTypes } = await import('./decisions')
+    // Ignoring it would answer with the types it recognised and look like a
+    // complete answer; dropping all of them would answer with nothing and look
+    // like an empty workspace. Neither is something a caller can tell.
+    expect(() => contextTypes(['postmortem'])).toThrow(/postmortem/)
+    expect(() => contextTypes(['plan', 'nonsense'])).toThrow(/types must be drawn from/)
+  })
+
   it('is the default that decides this, not the whole of what is answerable', async () => {
     const { CONTEXT_DEFAULT_KINDS, CONTEXT_KINDS } = await import('./constants')
     // The two are separate constants precisely because a kind becoming
@@ -541,6 +622,21 @@ describe('what belongs in a find_context answer', () => {
     expect(matchesContext(finding, ['note'], ['plan'])).toBe(true)
     expect(matchesContext(finding, ['note'], ['research'])).toBe(false)
     expect(matchesContext(untyped, ['note'], ['plan'])).toBe(false)
+  })
+
+  it('filters on nothing when no type was narrowed to', async () => {
+    const { matchesContext } = await import('./decisions')
+    // Including the note that carries no type at all, which is the one an
+    // anchor could not reach before: there was no type to name that would
+    // match it, so it was recorded and then invisible.
+    expect(matchesContext(untyped, ['note'], [])).toBe(true)
+    expect(matchesContext(finding, ['note'], [])).toBe(true)
+    // A work log is reached the same way — and by naming its type, which is
+    // how an agent reads the findings without the log among them.
+    const log = { kind: 'note', tags: ['project:alayashiki', 'type:progress'] }
+    expect(matchesContext(log, ['note'], [])).toBe(true)
+    expect(matchesContext(log, ['note'], ['progress'])).toBe(true)
+    expect(matchesContext(log, ['note'], ['plan'])).toBe(false)
   })
 
   it('returns tasks whether or not types were narrowed', async () => {

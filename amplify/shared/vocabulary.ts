@@ -10,27 +10,18 @@
  * The same functions run on the write path, so an agent that never calls
  * `suggest_tags` still lands on the standard form.
  */
-import { MAX_ANCHOR_SOURCE_CHARS, MAX_SUGGEST_CANDIDATES } from './constants'
+import { MAX_ANCHOR_SOURCE_CHARS, MAX_SUGGEST_CANDIDATES, TYPES } from './constants'
 import { normalizeName } from './keys'
 
 /**
- * What kind of act an object records. A recommendation, not a constraint:
- * anything outside it is kept as a plain tag rather than rejected, because a
- * vocabulary that refuses unfamiliar work is one people route around.
+ * What kind of act an object records.
+ *
+ * Defined in `constants.ts` and re-exported here, where the rest of the
+ * vocabulary is, so that `find_context`'s and `record_finding`'s type
+ * vocabularies can be derived from it without a module cycle. The comment on it
+ * there says why that matters.
  */
-export const TYPES = [
-  'decision',
-  'research',
-  'meeting',
-  'runbook',
-  'incident',
-  'plan',
-  'draft',
-  'review',
-  'summary',
-  'progress',
-  'note',
-] as const
+export { TYPES }
 
 /** Whether what an object says is still meant to be believed. */
 export const STATUSES = ['current', 'draft', 'superseded'] as const

@@ -10,6 +10,7 @@ import {
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 
 import {
+  DURABLE_TYPES,
   FINDING_INDEX_COMPLETE_PHASE,
   MAX_CONTEXT_ANCHORS,
   MAX_FINDING_INDEX_ROWS,
@@ -872,6 +873,78 @@ describe.skipIf(!available)('the state the subject was chosen from', () => {
     const later = await finding(['repo:labelled'], 'rollout')
     expect(later.mayReplace).toEqual([])
   })
+})
+
+describe.skipIf(!available)('the types a finding may be, now that it is every type but one', () => {
+  it('retires a predecessor under each of them, not only the four it used to be', async () => {
+    // One anchor and one subject per type, so that each retirement is evidence
+    // about that type rather than about the three tags they would share.
+    for (const type of DURABLE_TYPES) {
+      const anchor = `repo:durable-${type}`
+      const first = await finding([anchor], type, { type })
+      expect(await indexOf(first.objectId), type).toEqual([`${anchor}|${type}|${type}`])
+
+      const second = await finding([anchor], type, { type })
+      // The widening is only worth having if retirement came with it: a
+      // `type:runbook` that could be written and never superseded would leave
+      // two of them current with nothing saying which to believe.
+      expect(second.supersededObjectIds, type).toEqual([first.objectId])
+      expect(await isCurrent(first.objectId), type).toBe(false)
+    }
+    expect(await disagreements()).toEqual([])
+  }, 120_000)
+
+  it('sends a progress entry to the door that appends rather than retires', async () => {
+    const refused = call('recordFinding', {
+      anchors: ['repo:progress-door'],
+      type: 'progress',
+      title: 'got this far',
+      content: 'what happened',
+      holds: 'here',
+      subject: 'rollout',
+    })
+
+    // `suggest_tags` recommends `progress`, so an agent arrives here having
+    // been told to use it. The refusal has to name where it goes, or the only
+    // thing it tells that agent is that the vocabulary contradicts itself.
+    await expect(refused).rejects.toThrow(/record_progress/)
+  })
+
+  it('counts the pairs as anchors times types, and lets an over-cap edit shrink', async () => {
+    // Three anchors and one type is three rows. The product is what the cap is
+    // on, and before every type but four was refused at the door, one `type:`
+    // tag was all a finding could carry — so the type side could only ever
+    // multiply by one, and this boundary had nothing to bite.
+    const written = await finding(['repo:cap-a', 'repo:cap-b', 'repo:cap-c'], 'rollout')
+    expect(await indexOf(written.objectId)).toHaveLength(3)
+
+    const current = await read(written.objectId)
+    await expect(
+      call('updateObject', {
+        objectId: written.objectId,
+        expectedRevisionId: current.currentRevisionId,
+        tags: [...current.tags, 'type:summary'],
+      }),
+    ).rejects.toThrow(/would be current under 6/)
+
+    // The way out, and it is an ordinary edit: the second type is affordable
+    // against two anchors. The cap bounds growth, so the refusal above is not
+    // the start of a state nothing can be edited out of.
+    const shrunk = [...current.tags.filter((tag) => tag !== 'repo:cap-c'), 'type:summary']
+    await call('updateObject', {
+      objectId: written.objectId,
+      expectedRevisionId: current.currentRevisionId,
+      tags: shrunk,
+    })
+
+    expect(await indexOf(written.objectId)).toEqual([
+      'repo:cap-a|research|rollout',
+      'repo:cap-a|summary|rollout',
+      'repo:cap-b|research|rollout',
+      'repo:cap-b|summary|rollout',
+    ])
+    expect(await disagreements()).toEqual([])
+  }, 120_000)
 })
 
 describe.skipIf(!available)('a legacy finding too large to index', () => {
