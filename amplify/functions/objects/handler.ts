@@ -5494,6 +5494,7 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
    * the same millisecond".
    */
   const retired: string[] = []
+  const notSuperseded: NotCompleted[] = []
   for (const item of superseded) {
     try {
       const current = await loadObject(item.objectId)
@@ -5519,25 +5520,41 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
       retired.push(item.objectId)
     } catch (error) {
       /*
-       * Logged and carried on from, and the index is what makes that the right
-       * way to fail rather than merely the least bad one.
+       * Carried on from, and named in the reply — which it was not.
        *
-       * The retirement's index row is deleted by the very transaction that
-       * marks it superseded, so a retirement that fails leaves the tags and the
-       * index **agreeing**: both still say that finding is current. There is no
-       * state here in which one contradicts the other, which was the thing to
-       * be afraid of when the index became the authority.
+       * Three things are true about a retirement that fails, and the first two
+       * are why carrying on is right rather than merely least bad.
        *
-       * What is left is two current findings about one subject — and that
-       * repairs itself, because the next finding recorded about it intersects
-       * the same partitions and retires **both**. The reply names exactly which
-       * ones were retired, so the shortfall is visible to the caller in the same
-       * breath rather than only in a log.
+       * **Nothing contradicts anything.** The retirement's index row is deleted
+       * by the very transaction that marks it superseded, so a failure leaves
+       * the tags and the index **agreeing**: both still say that finding is
+       * current. There is no state here in which one says otherwise, which was
+       * the thing to be afraid of when the index became the authority.
+       *
+       * **It repairs itself.** The next finding recorded about that subject
+       * intersects the same partitions and retires **both** — the same
+       * mechanism two findings written in the same instant rely on, and pinned
+       * by the same test.
+       *
+       * **And until then there are two findings claiming to be current about
+       * one subject**, which is the thing findings exist to prevent: the next
+       * reader has no way to choose. So it has to be said, and this used to
+       * claim it already was — "the reply names exactly which ones were
+       * retired, so the shortfall is visible to the caller". It was not. A
+       * caller never saw the candidates, so three names in
+       * `supersededObjectIds` say nothing at all about a fourth that failed.
+       * `notSuperseded` is what makes that sentence true, and the reason
+       * travels with the id because "could not" and "could not, because the
+       * object is gone" ask for different things next.
        *
        * Failing the whole call instead would be worse in the way that matters:
        * the new finding is already written by this point, and a caller told the
        * call failed writes it again.
        */
+      notSuperseded.push({
+        objectId: item.objectId,
+        reason: error instanceof Error ? error.message : String(error),
+      })
       console.error(
         JSON.stringify({
           event: 'finding.supersede_failed',
@@ -5567,6 +5584,9 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
     supersededTitles: superseded
       .filter((item) => retired.includes(item.objectId))
       .map((item) => String(item.title)),
+    // Absent when every retirement went through, which is the ordinary case and
+    // the convention every other optional field on this reply follows.
+    ...(notSuperseded.length > 0 ? { notSuperseded } : {}),
     // Same anchors, no subject of their own. Possibly the same thing, and not
     // something to decide on somebody's behalf.
     mayReplace: unclaimed.map((item) => `${item.objectId}: ${item.title}`),

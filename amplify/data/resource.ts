@@ -1166,6 +1166,19 @@ const schema = a
     }),
 
     /**
+     * A finding this one should have retired and did not.
+     *
+     * The same two fields as `NotCompleted` and a type of its own, because
+     * GraphQL has no aliases and the one name would then be wrong at one of the
+     * two sites: a finding left current is not a task left open, and a schema
+     * that said so would mislead every reader of it to save a declaration.
+     */
+    NotSuperseded: a.customType({
+      objectId: a.string().required(),
+      reason: a.string().required(),
+    }),
+
+    /**
      * A captured line the caller already knows what to do with.
      *
      * Its own type, and an input one — Amplify generates
@@ -1701,6 +1714,25 @@ const schema = a
       supersededObjectIds: a.string().array(),
       /** What was retired, by name. A count cannot be checked. */
       supersededTitles: a.string().array(),
+      /**
+       * Findings this one was about to retire and could not, each with the
+       * reason.
+       *
+       * Absent when every retirement went through, which is the ordinary case.
+       * It has to be said here because a caller cannot work it out: it never
+       * saw the candidates, so `supersededObjectIds` naming three tells it
+       * nothing about a fourth that failed. What is left behind is two findings
+       * both claiming to be current about one subject, and the next reader of
+       * that subject has no way to choose between them.
+       *
+       * Nothing is inconsistent while it lasts — the index row is removed by
+       * the same transaction that marks the finding superseded, so a failure
+       * leaves the tags and the index agreeing — and the next finding about the
+       * subject retires both. This is how a caller learns it does not have to
+       * wait for that: `update_object`, with `status:current` taken off, does it
+       * now.
+       */
+      notSuperseded: a.ref('NotSuperseded').array(),
       /**
        * Findings under the same anchors that carry no subject, so nothing could
        * tell whether they were about this. Yours to retire or leave.

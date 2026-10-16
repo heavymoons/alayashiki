@@ -240,6 +240,26 @@ describe('the writes that end a phase say what to do with what came back', () =>
     }
   })
 
+  /*
+   * A retirement that failed, which is not the same shape of problem as a task
+   * that would not close.
+   *
+   * Two findings both claiming to be current about one subject is the thing
+   * findings exist to prevent, and a caller cannot deduce it: it never saw the
+   * candidates, so the names in `supersededObjectIds` say nothing about one
+   * that is missing. It also has a repair the caller can perform now rather
+   * than waiting for the next finding, and an agent that is not told that waits.
+   */
+  it('says what it could not retire, and how to retire it by hand', () => {
+    const description = toolByName.get('record_finding')?.description ?? ''
+    expect(description).toContain('notSuperseded')
+    expect(description).toContain('update_object')
+    expect(description).toContain('status:current')
+    // Asserted on the selection as well: a field nobody asked for comes back
+    // absent, which reads exactly like a retirement that went through.
+    expect(MCP_DOCUMENTS['recordFinding'] ?? '').toContain('notSuperseded { objectId reason }')
+  })
+
   it('asks for what each closing did, on both documents', () => {
     // Asserted on the query: a field left out of the selection comes back
     // absent rather than as an error, so the agent would be told nothing about
