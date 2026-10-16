@@ -339,8 +339,15 @@ does not come along with it — the members, the API keys — are in
 **Do it before you delete the app.** The archive is written into the bucket this app owns, so once
 the stack is gone there is nothing left to export from.
 
-The S3 bucket may survive, depending on how it was configured; check for a leftover bucket and empty
-it if you want the storage costs to stop.
+**The bucket stays.** It is configured to outlive the app, so deleting the app does not take the
+file bytes, the bodies too large to have stayed in their items, or an archive left under `exports/`
+with it. The rows go, so this is not an undo: a workspace comes back because somebody exported it,
+not because the bucket is still there. What it prevents is deleting the app and finding the archive
+deleted too.
+
+Two things follow. The bucket keeps costing storage until you empty and remove it yourself. And
+deploying the same app and branch again may ask for a bucket name that is now taken — rename or
+remove the one left behind first.
 
 There is no teardown command and none is planned, for the same reason there is no deploy script:
 deleting the app is one action in the console and it takes the backend with it.
