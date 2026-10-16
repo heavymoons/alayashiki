@@ -226,6 +226,17 @@ export const INLINE_CONTENT_LIMIT_BYTES = 64 * 1024
  */
 export const MAX_TAGS_PER_OBJECT = 40
 
+/**
+ * The longest URL or git remote a tag may be derived from.
+ *
+ * Normalising one is linear, so this is not what stops a long string costing
+ * time — it is what stops the work being unbounded at all, on a path a caller
+ * reaches with any valid key and where nothing else says how long an anchor may
+ * be. Browsers stop caring somewhere between two and eight thousand
+ * characters; a URL past this is not a document anybody is anchoring work to.
+ */
+export const MAX_ANCHOR_SOURCE_CHARS = 4096
+
 /** Single PUT only in the first slice. The cap is what makes deferring multipart safe. */
 export const MAX_ARTIFACT_BYTES = 100 * 1024 * 1024
 
