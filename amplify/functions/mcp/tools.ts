@@ -10,6 +10,8 @@ import {
   EVENT_TYPE,
   FINDING_HOLDS,
   MAX_CONTEXT_ANCHORS,
+  MAX_SUGGEST_CANDIDATES,
+  MAX_SUGGEST_LOOKUPS_IN_FLIGHT,
   MAX_VIEWABLE_IMAGE_BYTES,
   MIXED_ANSWER_FILE_LIMIT,
   TASK_STATUSES,
@@ -94,6 +96,40 @@ const carrying = <T>(
   askForLately: boolean | undefined,
 ): Promise<T> =>
   callAppSync<T>(document, askForLately === false ? { ...variables, withLately: false } : variables)
+
+/**
+ * Runs the same work over every item, with a fixed number of them in flight.
+ *
+ * `Promise.all` over a mapped array starts all of it at once, which is the
+ * right shape when the array is a handful and the wrong one when its length
+ * comes from a caller: one request then becomes as many simultaneous requests
+ * downstream as whoever sent it chose. The count the caller may ask for is
+ * capped where it arrives; this is what keeps even that many from landing on a
+ * shared resolver together.
+ *
+ * Order is kept, because results are placed by index rather than appended as
+ * they finish. Workers pull from one shared cursor, so a slow item holds up
+ * nothing but itself.
+ */
+const withAtMostInFlight = async <Item, Result>(
+  items: readonly Item[],
+  inFlight: number,
+  run: (item: Item) => Promise<Result>,
+): Promise<Result[]> => {
+  const results = new Array<Result>(items.length)
+  let next = 0
+  const worker = async () => {
+    for (;;) {
+      const index = next++
+      if (index >= items.length) return
+      results[index] = await run(items[index]!)
+    }
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(inFlight, items.length) }, () => worker()),
+  )
+  return results
+}
 
 const LATELY = `lately {
       readWith
@@ -566,7 +602,8 @@ export const tools: Tool[] = [
       'workspace already uses it and, when it does not, the established names closest to it, so ' +
       'the same work does not end up under two names. For the vocabulary in use, call orient — ' +
       'this answers only about the tags you asked about. Tags passed to create_object or ' +
-      'record_progress are normalised the same way regardless.',
+      `record_progress are normalised the same way regardless. Name at most ${MAX_SUGGEST_CANDIDATES} ` +
+      'things in one call, which is as many tags as an object will hold.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -601,16 +638,14 @@ export const tools: Tool[] = [
       // already exists before minting a second one for the same thing.
       const namespaces = Array.from(new Set(suggestion.tags.map(namespaceOf)))
       const known: KnownTag[] = (
-        await Promise.all(
-          namespaces.map(async (namespace) => {
-            const data = await callAppSync<{ listTags: { items: KnownTag[] } }>(listTags, {
-              prefix: `${namespace}:`,
-              limit: 200,
-              actorId: ctx.actorId,
-            })
-            return data.listTags.items
-          }),
-        )
+        await withAtMostInFlight(namespaces, MAX_SUGGEST_LOOKUPS_IN_FLIGHT, async (namespace) => {
+          const data = await callAppSync<{ listTags: { items: KnownTag[] } }>(listTags, {
+            prefix: `${namespace}:`,
+            limit: 200,
+            actorId: ctx.actorId,
+          })
+          return data.listTags.items
+        })
       ).flat()
 
       const byTag = new Map(known.map((entry) => [entry.tag, entry]))

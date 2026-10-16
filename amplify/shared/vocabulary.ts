@@ -10,7 +10,7 @@
  * The same functions run on the write path, so an agent that never calls
  * `suggest_tags` still lands on the standard form.
  */
-import { TYPES } from './constants'
+import { MAX_ANCHOR_SOURCE_CHARS, MAX_SUGGEST_CANDIDATES, TYPES } from './constants'
 import { normalizeName } from './keys'
 
 /**
@@ -71,13 +71,34 @@ const value = normalizeTagValue
  * `git@github.com:owner/name.git` and `https://github.com/owner/name` are the
  * same repository, and an agent has whichever one the remote happens to hold.
  */
+const SLASH = '/'.charCodeAt(0)
+
+/**
+ * A path without the slashes at its edges, walked once from each end.
+ *
+ * `/\/+$/` reads as one pass and is not one: against a run of slashes followed
+ * by anything else, the engine starts the trailing match at each position in
+ * turn and fails at the end of each, so the cost grows with the square of the
+ * run. A hundred thousand slashes took four seconds of a thirty-second Lambda,
+ * and the ten reserved for MCP could be held by ten strings. Counting in from
+ * the ends cannot do that.
+ */
+const withoutEdgeSlashes = (value: string, both: boolean): string => {
+  let end = value.length
+  while (end > 0 && value.charCodeAt(end - 1) === SLASH) end -= 1
+  let start = 0
+  if (both) while (start < end && value.charCodeAt(start) === SLASH) start += 1
+  return value.slice(start, end)
+}
+
 export const repoTag = (remote: string): string | null => {
+  if (remote.length > MAX_ANCHOR_SOURCE_CHARS) return null
   const trimmed = remote.trim().replace(/\.git$/, '')
   const ssh = /^[\w.-]+@([\w.-]+):(.+)$/.exec(trimmed)
   if (ssh?.[1] && ssh[2]) return `repo:${ssh[1].toLowerCase()}/${ssh[2].toLowerCase()}`
   try {
     const url = new URL(trimmed)
-    const path = url.pathname.replace(/^\/+|\/+$/g, '')
+    const path = withoutEdgeSlashes(url.pathname, true)
     return path ? `repo:${url.hostname.toLowerCase()}/${path.toLowerCase()}` : null
   } catch {
     return null
@@ -92,11 +113,12 @@ export const repoTag = (remote: string): string | null => {
  * stops anchoring.
  */
 export const urlTag = (raw: string): string | null => {
+  if (raw.length > MAX_ANCHOR_SOURCE_CHARS) return null
   try {
     const url = new URL(raw.trim())
     if (!/^https?:$/.test(url.protocol)) return null
     const host = url.hostname.toLowerCase().replace(/^www\./, '')
-    const path = url.pathname.replace(/\/+$/, '')
+    const path = withoutEdgeSlashes(url.pathname, false)
     return `url:${host}${path}`.toLowerCase()
   } catch {
     return null
@@ -169,13 +191,52 @@ export const suggestTags = (candidates: Candidates): Suggestion => {
   const tags: string[] = []
   const dropped: { candidate: string; reason: string }[] = []
 
-  if (candidates.gitRemote) {
+  /**
+   * Counted before anything is normalised, because the count is the cost.
+   *
+   * Everything below this is work per candidate, and the caller's own
+   * namespace lookups are one query per candidate after that — so a number
+   * nobody checked here is a number that arrives at a shared resolver. It
+   * refuses rather than taking the first forty: an answer about a subset the
+   * caller did not choose reads as an answer about what was asked.
+   */
+  const asked =
+    (candidates.gitRemote ? 1 : 0) +
+    (candidates.urls?.length ?? 0) +
+    (candidates.project ? 1 : 0) +
+    (candidates.type ? 1 : 0) +
+    (candidates.status ? 1 : 0) +
+    (candidates.extra?.length ?? 0)
+  if (asked > MAX_SUGGEST_CANDIDATES) {
+    throw new Error(`at most ${MAX_SUGGEST_CANDIDATES} things to suggest tags for: ${asked} were given`)
+  }
+
+  /**
+   * Too long to be anything a tag is derived from, said with that reason.
+   *
+   * `dropped` rather than a refusal: one unusable candidate beside nine good
+   * ones is what this channel is for, and the tool promises that anything it
+   * could not use comes back with the reason. The reason has to be this one —
+   * the URL path would otherwise report "not an http(s) URL", which is a
+   * different fault and sends the caller to fix the wrong thing.
+   */
+  const tooLong = (candidate: string): boolean => {
+    if (candidate.length <= MAX_ANCHOR_SOURCE_CHARS) return false
+    dropped.push({
+      candidate: candidate.slice(0, 120),
+      reason: `longer than ${MAX_ANCHOR_SOURCE_CHARS} characters`,
+    })
+    return true
+  }
+
+  if (candidates.gitRemote && !tooLong(candidates.gitRemote)) {
     const tag = repoTag(candidates.gitRemote)
     if (tag) tags.push(tag)
     else dropped.push({ candidate: candidates.gitRemote, reason: 'not a git remote this understands' })
   }
 
   for (const raw of candidates.urls ?? []) {
+    if (tooLong(raw)) continue
     const tag = urlTag(raw)
     if (!tag) {
       dropped.push({ candidate: raw, reason: 'not an http(s) URL' })
@@ -186,16 +247,18 @@ export const suggestTags = (candidates: Candidates): Suggestion => {
     if (repo) tags.push(`repo:github.com/${repo[1]}/${repo[2]}`)
   }
 
-  if (candidates.project) tags.push(`project:${value(candidates.project)}`)
+  if (candidates.project && !tooLong(candidates.project)) {
+    tags.push(`project:${value(candidates.project)}`)
+  }
 
-  if (candidates.type) {
+  if (candidates.type && !tooLong(candidates.type)) {
     const raw = value(candidates.type)
     const mapped = TYPE_SYNONYMS[raw] ?? (TYPES as readonly string[]).find((t) => t === raw)
     if (mapped) tags.push(`type:${mapped}`)
     else dropped.push({ candidate: candidates.type, reason: `not one of: ${TYPES.join(', ')}` })
   }
 
-  if (candidates.status) {
+  if (candidates.status && !tooLong(candidates.status)) {
     const raw = value(candidates.status)
     const mapped = STATUS_SYNONYMS[raw] ?? (STATUSES as readonly string[]).find((s) => s === raw)
     if (mapped) tags.push(`status:${mapped}`)
@@ -203,6 +266,7 @@ export const suggestTags = (candidates: Candidates): Suggestion => {
   }
 
   for (const raw of candidates.extra ?? []) {
+    if (tooLong(raw)) continue
     const trimmed = raw.trim()
     if (!trimmed) continue
     const [namespace, ...rest] = trimmed.split(':')

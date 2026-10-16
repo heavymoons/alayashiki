@@ -226,6 +226,54 @@ export const INLINE_CONTENT_LIMIT_BYTES = 64 * 1024
  */
 export const MAX_TAGS_PER_OBJECT = 40
 
+/**
+ * The longest string a tag may be derived from — a URL, a git remote, or anything
+ * else handed to `suggest_tags`.
+ *
+ * Normalising one is linear, so this is not what stops a long string costing
+ * time — it is what stops the work being unbounded at all, on a path a caller
+ * reaches with any valid key and where nothing else says how long an anchor may
+ * be. Browsers stop caring somewhere between two and eight thousand
+ * characters; a URL past this is not a document anybody is anchoring work to.
+ *
+ * Linear is still unbounded, and the comparison against established names is
+ * where that shows: one candidate is scored against every tag in its namespace,
+ * up to two hundred of them, and each score builds the bigrams of both strings.
+ * A single candidate of a hundred thousand characters took a second against a
+ * namespace that size, and one of a million took **fourteen** — half the
+ * invocation, spent on one argument.
+ */
+export const MAX_ANCHOR_SOURCE_CHARS = 4096
+
+/**
+ * How many things one `suggest_tags` may ask about.
+ *
+ * The limits in front of this endpoint count requests — so many per key per
+ * minute, so many per batch — and none of them counts the queries a request
+ * turns into. This tool looks up every namespace its candidates touch, one query
+ * each, so the number of candidates *is* the fan-out: ten thousand of them,
+ * ninety-nine kilobytes on the wire, became ten thousand simultaneous AppSync
+ * requests against a resolver with twenty reserved. One valid key — a leaked
+ * one, or an agent in a loop — is all that takes.
+ *
+ * Forty because the point of the call is tags somebody then writes, and
+ * `MAX_TAGS_PER_OBJECT` is how many of those an object will hold. Asking about
+ * more than can be written is not a use this needs to serve.
+ */
+export const MAX_SUGGEST_CANDIDATES = MAX_TAGS_PER_OBJECT
+
+/**
+ * How many of those namespace lookups are in flight at once.
+ *
+ * The count above bounds the total; this bounds the burst. The resolver these
+ * land on is shared and has twenty reserved invocations, so one `suggest_tags`
+ * firing forty at once is one member's single call taking the whole of it —
+ * everybody else's writes queue behind a tag lookup. Four keeps the fan-out a
+ * fraction of what is there rather than the whole of it, and forty lookups at
+ * four deep is ten round trips, which is well inside the budget.
+ */
+export const MAX_SUGGEST_LOOKUPS_IN_FLIGHT = 4
+
 /** Single PUT only in the first slice. The cap is what makes deferring multipart safe. */
 export const MAX_ARTIFACT_BYTES = 100 * 1024 * 1024
 
