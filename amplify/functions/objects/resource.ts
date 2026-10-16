@@ -1,5 +1,7 @@
 import { defineFunction } from '@aws-amplify/backend'
 
+import { LOG_RETENTION } from '../../shared/logging'
+
 import { WRITE_REQUEST_TIMEOUT_SECONDS } from '../../shared/constants'
 
 /**
@@ -20,4 +22,5 @@ export const objects = defineFunction({
   // number, so there is one of it.
   timeoutSeconds: WRITE_REQUEST_TIMEOUT_SECONDS,
   resourceGroupName: 'data',
+  logging: { retention: LOG_RETENTION },
 })

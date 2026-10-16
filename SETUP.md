@@ -71,8 +71,8 @@ here that is not reversible. "Serving from your own domain" below is the whole o
 
    The console also shows the framework it detected. There is nothing to change there.
 
-   **b. Set the environment variable, under Advanced settings**, if you will serve this from your own
-   domain:
+   **b. Set the environment variables, under Advanced settings.** The first, if you will serve this
+   from your own domain:
 
    ```text
    ALAYASHIKI_WEBAUTHN_RP_ID    alayashiki.example.com
@@ -85,6 +85,17 @@ here that is not reversible. "Serving from your own domain" below is the whole o
    **It goes in this wizard.** Finishing it starts a build, that build creates the Cognito user
    pool, and the relying party is fixed from then on.
 
+   The second is where this deployment tells you something has stopped:
+
+   ```text
+   ALAYASHIKI_ALARM_EMAIL       you@example.com
+   ```
+
+   Leave it unset and the alarms are still created — they go red in the CloudWatch console and
+   nothing is mailed. See "Knowing when something has stopped". **This one is not a one-way
+   decision** and can be set or changed at any later deploy; it is here because the wizard is where
+   you are already typing a variable.
+
 4. **Finish the wizard.** The first build starts, and takes longer than later ones: it bootstraps CDK
    in this account and region.
 
@@ -96,13 +107,18 @@ here that is not reversible. "Serving from your own domain" below is the whole o
 7. **Say what the workspace is for** at `/admin/settings`, and check what it reports about passkeys
    before adding one.
 
-8. **Issue an API key** at `/account/keys`, point an MCP client at the Function URL shown there,
+8. **Confirm the alarm subscription**, if you set `ALAYASHIKI_ALARM_EMAIL`. AWS mails that address
+   a confirmation link once the first deploy creates the topic, and **until somebody opens it the
+   subscription is `PendingConfirmation` and no alarm is ever delivered.** The deploy cannot do this
+   for you — see "Knowing when something has stopped".
+
+9. **Issue an API key** at `/account/keys`, point an MCP client at the Function URL shown there,
    **and call `orient`.** Connecting is not the test — `initialize` and `tools/list` answer without
    reading a single table, so a client that connects tells you the key was accepted and nothing
    more. `orient` comes back with the workspace's own name and what is owed in it, and that answer
    can only have come through the resolvers and the tables.
 
-**Steps 5 and 8 are how you know it worked**, and there is nothing else to check. Registering
+**Steps 5 and 9 are how you know it worked**, and there is nothing else to check. Registering
 exercises Cognito, the sign-up triggers and the first write to DynamoDB; `orient` answering
 exercises the Function URL, the resolvers and the tables behind them. If both happened, the
 deployment is good. If the site does not come up at all, the Amplify console's build log says why,
@@ -280,6 +296,49 @@ POOL_ID=$(aws cognito-idp list-user-pools --max-results 60 \
 aws cognito-idp admin-set-user-password \
   --user-pool-id "$POOL_ID" --username teammate@example.com --password 'An0therPassw0rd!' --permanent
 ```
+
+## Knowing when something has stopped
+
+Three CloudWatch alarms watch the hourly sweep — `reconcile`, the function that collects bytes
+nothing points at any more, settles reservations writers abandoned, deletes ephemeral uploads whose
+week is up and buries files whose upload never arrived. It is the only thing in this deployment that
+runs on its own, and the only one whose failure nobody is sitting in front of.
+
+- **`ReconcileInvocationFailed`** — the function itself failed: a bad deploy, a missing permission,
+  an error before the handler ran. Nothing inside the function can report this, because the function
+  did not get that far.
+- **`ReconcilePassFailed`** — one of the sweep's six passes failed and was contained. The other five
+  ran, and the failure is in the `reconcile.pass_failed` log line with the pass's name and the
+  error. **This is the alarm that matters most**, and it exists because of the thing that makes the
+  sweep resilient: a pass that fails no longer ends the invocation, so Lambda reports no error and
+  nothing else would ever say so.
+- **`ReconcileNotRunning`** — no `reconcile.finished` line in three hours, on a function scheduled
+  hourly. The schedule rule disabled, the function throttled to nothing, the trigger lost in a
+  deploy. It is the one failure that produces no signal of its own, so it is detected by the absence
+  of one.
+
+**Set `ALAYASHIKI_ALARM_EMAIL` and the alarms are mailed to that address.** Without it the alarms
+are still created and still go red; there is simply no destination, so nobody is told without
+looking. It is one address, and an SNS topic — point it at a group or a forwarding address if more
+than one person should see it.
+
+**A deploy does not finish this.** SNS mails a confirmation link to the address and the subscription
+stays `PendingConfirmation` until somebody opens it, so a deployment can sit for months with an
+alarm it believes it can deliver and cannot. Check it:
+
+```sh
+aws sns list-subscriptions --query \
+  'Subscriptions[?Protocol==`email`].{Endpoint:Endpoint,Arn:SubscriptionArn}'
+```
+
+A `SubscriptionArn` reading `PendingConfirmation` is the link nobody clicked. Changing the address
+later is the same thing again: a new variable, a deploy, and a new confirmation to open.
+
+**Logs are kept for a month.** Every function in this deployment, not only the sweep — a log group
+with no retention keeps everything for ever, and what that costs grows for as long as the deployment
+exists while being nobody's problem on the day it starts. A month is well past the point at which
+anybody is still asking about one invocation. It is one constant in
+`amplify/shared/logging.ts`, so it is one decision rather than fifteen.
 
 ## Upgrading
 

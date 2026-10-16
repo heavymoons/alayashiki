@@ -1,5 +1,7 @@
 import { defineFunction } from '@aws-amplify/backend'
 
+import { LOG_RETENTION } from '../../shared/logging'
+
 /**
  * Gives every key laid down before `ObjectBlob` existed a row that names it.
  *
@@ -20,4 +22,5 @@ export const backfill = defineFunction({
   timeoutSeconds: 900,
   memoryMB: 512,
   resourceGroupName: 'data',
+  logging: { retention: LOG_RETENTION },
 })

@@ -149,6 +149,27 @@ pnpm sandbox:delete
 
 That deletes the stack and everything in it, including the workspace's data.
 
+## Seeing the CloudFormation without deploying it
+
+Infrastructure that is only read at deploy time — a lifecycle rule, a retention period, an alarm —
+can be checked without an account, by synthesising the template locally and looking at it:
+
+```sh
+CDK_OUTDIR=/tmp/synth \
+CDK_CONTEXT_JSON='{"amplify-backend-namespace":"alayashiki","amplify-backend-name":"main","amplify-backend-type":"branch"}' \
+npx tsx amplify/backend.ts
+```
+
+CDK synthesises on exit because `CDK_OUTDIR` is set, and the templates land in that directory.
+
+**`amplify-backend-type` decides what you are looking at, and `branch` is the one that matters.** A
+`sandbox` synth renders removal policies and auto-delete handlers that a real deployment does not,
+so a rule about what survives a stack deletion checked against a sandbox template is checked
+against the wrong template.
+
+It is a render, not a deploy: it says what CloudFormation would be asked for, and nothing about
+whether the account would grant it.
+
 ## When a sandbox stack is stuck
 
 A stack whose **first** create failed sits in `CREATE_FAILED` and cannot be updated — the next run

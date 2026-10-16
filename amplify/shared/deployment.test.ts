@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { amplifyBranchDomain, relyingPartyId } from './deployment'
+import { alarmEmail, amplifyBranchDomain, relyingPartyId } from './deployment'
 
 describe('amplifyBranchDomain', () => {
   it('composes the domain Amplify serves a branch from', () => {
@@ -53,5 +53,28 @@ describe('relyingPartyId', () => {
     expect(relyingPartyId({ ALAYASHIKI_WEBAUTHN_RP_ID: '   ', AWS_APP_ID: 'd', AWS_BRANCH: 'main' })).toBe(
       'main.d.amplifyapp.com',
     )
+  })
+})
+
+describe('alarmEmail', () => {
+  it('reads the address an owner set', () => {
+    expect(alarmEmail({ ALAYASHIKI_ALARM_EMAIL: 'owner@example.com' })).toBe('owner@example.com')
+  })
+
+  it('is absent when nobody set one', () => {
+    // Which is a supported deployment and not a misconfiguration: the alarms
+    // are still created, and `backend.ts` creates no topic for them to notify.
+    expect(alarmEmail({})).toBeUndefined()
+  })
+
+  it('treats whitespace as nothing', () => {
+    // An empty Amplify variable is easy to create by accident, and a
+    // subscription to "   " is an endpoint that can never be confirmed —
+    // a notification path that looks configured and never delivers.
+    expect(alarmEmail({ ALAYASHIKI_ALARM_EMAIL: '   ' })).toBeUndefined()
+  })
+
+  it('trims an address somebody pasted with a space on it', () => {
+    expect(alarmEmail({ ALAYASHIKI_ALARM_EMAIL: ' owner@example.com ' })).toBe('owner@example.com')
   })
 })

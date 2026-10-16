@@ -52,3 +52,26 @@ export const amplifyBranchDomain = (env: DeploymentEnv): string | undefined => {
  * all, which is why the override exists and why SETUP puts it first.
  */
 export const relyingPartyId = (env: DeploymentEnv): string => env.ALAYASHIKI_WEBAUTHN_RP_ID?.trim() || amplifyBranchDomain(env) || 'localhost'
+
+/**
+ * Where an alarm about this deployment is sent, if anywhere.
+ *
+ * Read from the environment for the reason the relying party is: an address is
+ * one owner's, and a tracked one would mail every deployment made from a copy
+ * of this repository to whoever wrote it down. It is the only way this value
+ * can be set, and it is set in the Amplify console beside the other one.
+ *
+ * **Absent is a supported answer, not a misconfiguration.** The alarms are
+ * created either way; without this there is no topic for them to notify, so
+ * they go red in the CloudWatch console and nothing is mailed. An owner who
+ * would rather look than be told is making a choice, and the alarms are still
+ * worth having for them — a deployment that only alarms when somebody has
+ * filled in an address is one that usually does not alarm.
+ *
+ * Whitespace is nothing. An empty Amplify variable is easy to create by
+ * accident, and `"   "` reaches SNS as a subscription that can never be
+ * confirmed — a topic with an endpoint that looks configured and never
+ * delivers, which is worse than no topic at all.
+ */
+export const alarmEmail = (env: DeploymentEnv): string | undefined =>
+  env.ALAYASHIKI_ALARM_EMAIL?.trim() || undefined

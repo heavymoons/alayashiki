@@ -12,7 +12,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { BACKFILL_COMPLETE_PHASE, WORKSPACE_ID } from '../../shared/constants'
 import { blobExpiryPk, blobStatePk, cleanupOpenPk, pendingPk, workspaceObjectId } from '../../shared/keys'
 import { startDdbProxy } from '../../testing/ddb'
-import type { DdbProxy } from '../../testing/ddb'
+import type { DdbEvent, DdbProxy } from '../../testing/ddb'
 import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { startFakeS3 } from '../../testing/s3'
 import type { FakeS3 } from '../../testing/s3'
@@ -1332,4 +1332,504 @@ describe.skipIf(!available)('vocabulary rows nothing carries any more', () => {
       expect(await statRow(tag)).toBeUndefined()
     }
   })
+})
+
+/**
+ * What one pass failing costs the other five, and what one row costs its pass.
+ *
+ * The sweep awaited its passes in series with nothing around them, so whichever
+ * threw first took every pass behind it with it — and on an hourly schedule a
+ * cause that does not go away is not a delay but a stop: the same pass throws
+ * at the same point every hour and the rest never run again. These are the
+ * tests that say it does not any more, and they are written as injections
+ * because the failures worth surviving are the ones no condition here
+ * anticipates. A fixture that produced them by being malformed would be a
+ * fixture for the cases somebody already thought of.
+ */
+const REFUSED = {
+  status: 400,
+  type: 'com.amazon.coral.validate#ValidationException',
+  message: 'injected: this request will never succeed',
+} as const
+
+/** Refuses every request a predicate picks out, for as long as it is installed. */
+const refuse = (match: (event: DdbEvent) => boolean) => {
+  proxy.onRequest = (event) => (match(event) ? REFUSED : undefined)
+}
+
+/** One attribute of a request's `Key`, as the wire carries it. */
+const keyAttribute = (event: DdbEvent, name: string): string | undefined => {
+  const key = (event.body as { Key?: Record<string, { S?: string }> } | undefined)?.Key
+  return key?.[name]?.S
+}
+
+describe.skipIf(!available)('a pass that cannot run at all', () => {
+  /** The counter that says a pass did something, for each of the six. */
+  const did = {
+    reservations: 'reservationsSettled',
+    ephemeral: 'expiredCollected',
+    pending: 'pendingBuried',
+    cleanup: 'cleanupFinished',
+    vocabulary: 'vocabularyRemoved',
+    committed: 'deleted',
+  } as const
+
+  beforeAll(async () => {
+    if (!available) return
+    // The bucket, emptied: the describes above leave a few hundred versions
+    // under `committed/` that the last pass would read on every one of the runs
+    // below, and none of them is what these tests are about.
+    fake.reset()
+    // The flag the committed pass needs before an absence can mean anything,
+    // finished long enough ago to have settled.
+    await db.send(
+      new PutCommand({
+        TableName: tableName('BackfillState', suffix),
+        Item: { phase: BACKFILL_COMPLETE_PHASE, finishedAt: longAgo, updatedAt: longAgo },
+      }),
+    )
+  })
+
+  afterEach(() => {
+    fake.onRequest = undefined
+  })
+
+  afterAll(async () => {
+    if (!available) return
+    await db.send(
+      new DeleteCommand({
+        TableName: tableName('BackfillState', suffix),
+        Key: { phase: BACKFILL_COMPLETE_PHASE },
+      }),
+    )
+  })
+
+  /**
+   * One piece of work for every pass, so that "the others still ran" is
+   * something the run's own counters say rather than something inferred from
+   * nothing having thrown.
+   *
+   * Fresh per test, because a pass that succeeds consumes its work: the second
+   * run would report zero for a pass that did everything asked of it.
+   */
+  const seedWork = async (tag: string) => {
+    const reserved = `content/pass-${tag}/rev-1`
+    const expiring = `ephemeral/pass-${tag}`
+    const orphan = `committed/pass-${tag}`
+
+    await write(reserved)
+    await reserve({ objectId: `obj-pass-${tag}`, s3Key: reserved, state: 'reserved' })
+
+    await write(expiring)
+    await db.send(
+      new PutCommand({
+        TableName: tableName('ObjectBlob', suffix),
+        Item: {
+          workspaceObjectId: workspaceObjectId(WORKSPACE_ID, `obj-pass-${tag}`),
+          s3Key: expiring,
+          workspaceId: WORKSPACE_ID,
+          objectId: `obj-pass-${tag}`,
+          state: 'live',
+          createdAt: longAgo,
+          expiresAt: longAgo,
+          blobExpiryPk: blobExpiryPk(WORKSPACE_ID),
+        },
+      }),
+    )
+
+    // A file made for an upload that never came, with no tag rows: the burial
+    // is then the one transaction, which is all this needs it to be.
+    await db.send(
+      new PutCommand({
+        TableName: tableName('Object', suffix),
+        Item: {
+          workspaceId: WORKSPACE_ID,
+          objectId: `obj-pending-${tag}`,
+          kind: 'file',
+          title: `${tag}.bin`,
+          currentRevisionId: `${tag}-initial`,
+          createdAt: longAgo,
+          updatedAt: longAgo,
+          pendingUntil: longAgo,
+          pendingPk: pendingPk(WORKSPACE_ID),
+          tags: [],
+        },
+      }),
+    )
+
+    // A cleanup job of its own rather than the one the burial writes, so that
+    // the fifth pass has work even in the test where the fourth never runs.
+    const job = cleanupJobItem({
+      jobId: `job-pass-${tag}`,
+      objectId: `obj-cleanup-${tag}`,
+      kind: 'vocabulary',
+      tags: [`topic:cleanup-${tag}`],
+      now: longAgo,
+    })
+    await db.send(new PutCommand({ TableName: tableName('CleanupJob', suffix), Item: job.Put!.Item }))
+    await db.send(
+      new PutCommand({
+        TableName: tableName('TagStat', suffix),
+        Item: { workspaceId: WORKSPACE_ID, tag: `topic:cleanup-${tag}`, count: 1 },
+      }),
+    )
+
+    // A tally nothing carries and nothing can still be on its way to, which is
+    // what the sixth pass takes. Separate from the row above on purpose: the
+    // cleanup job stamps the row it lowers with *now*, so its own grace window
+    // has only just started.
+    await db.send(
+      new PutCommand({
+        TableName: tableName('TagStat', suffix),
+        Item: {
+          workspaceId: WORKSPACE_ID,
+          tag: `topic:dead-${tag}`,
+          count: 0,
+          lastUsedAt: longAgo,
+          namespace: 'topic',
+        },
+      }),
+    )
+
+    // A version under `committed/` no object can reach, old enough for the
+    // index's silence about it to mean something.
+    await write(orphan)
+    fake.backdate(orphan, longAgo)
+  }
+
+  /** Every pass but the named one did its work, and the named one is reported. */
+  const expectOnlyThatPassFailed = (
+    result: Record<string, unknown>,
+    failed: keyof typeof did,
+  ) => {
+    expect(result.failedPasses).toEqual([failed])
+    expect(Number(result[did[failed]])).toBe(0)
+    // Compared as one object rather than asserted one pass at a time, so that a
+    // regression says which pass stopped running instead of only that a number
+    // was not above zero.
+    const others = Object.entries(did).filter(([pass]) => pass !== failed)
+    expect(
+      Object.fromEntries(others.map(([pass, counter]) => [pass, Number(result[counter]) > 0])),
+    ).toEqual(Object.fromEntries(others.map(([pass]) => [pass, true])))
+  }
+
+  it('settling reservations fails without stopping the five behind it', async () => {
+    await seedWork('res')
+    // The work list itself, which is where this pass begins and therefore the
+    // one failure it cannot get past.
+    refuse(
+      (event) =>
+        event.operation === 'Query' &&
+        event.table === tableName('ObjectBlob', suffix) &&
+        event.index === 'byStateReserved',
+    )
+
+    expectOnlyThatPassFailed(await handler(), 'reservations')
+  }, 120_000)
+
+  it('the ephemeral sweep fails without stopping the rest', async () => {
+    await seedWork('eph')
+    refuse(
+      (event) =>
+        event.operation === 'Query' &&
+        event.table === tableName('ObjectBlob', suffix) &&
+        event.index === 'byExpiry',
+    )
+
+    expectOnlyThatPassFailed(await handler(), 'ephemeral')
+  }, 120_000)
+
+  it('burying abandoned uploads fails without stopping the rest', async () => {
+    await seedWork('pen')
+    refuse(
+      (event) =>
+        event.operation === 'Query' &&
+        event.table === tableName('Object', suffix) &&
+        event.index === 'byPending',
+    )
+
+    expectOnlyThatPassFailed(await handler(), 'pending')
+  }, 120_000)
+
+  it('resuming cleanup jobs fails without stopping the rest', async () => {
+    await seedWork('cln')
+    // The strongly consistent read that finds the open jobs. It is outside the
+    // per-job isolation `resumeCleanupJobs` already has, which is the whole
+    // reason that pass needs wrapping too.
+    refuse(
+      (event) => event.operation === 'Query' && event.table === tableName('CleanupJob', suffix),
+    )
+
+    expectOnlyThatPassFailed(await handler(), 'cleanup')
+  }, 120_000)
+
+  it('the vocabulary sweep fails without stopping the rest', async () => {
+    await seedWork('voc')
+    refuse(
+      (event) => event.operation === 'Query' && event.table === tableName('TagStat', suffix),
+    )
+
+    expectOnlyThatPassFailed(await handler(), 'vocabulary')
+  }, 120_000)
+
+  it('the walk over committed/ fails without taking the five before it', async () => {
+    await seedWork('com')
+    // The listing this pass opens with. Its own `catch` recovers from a stale
+    // saved marker and re-raises everything else, and this is everything else:
+    // there is no cursor, so the first listing is the one that throws.
+    fake.onRequest = (event) => {
+      if (event.operation === 'list' && event.prefix === 'committed/') {
+        throw new Error('injected: this listing will never succeed')
+      }
+    }
+
+    expectOnlyThatPassFailed(await handler(), 'committed')
+  }, 120_000)
+})
+
+describe.skipIf(!available)('a row that can never be settled', () => {
+  beforeAll(async () => {
+    if (!available) return
+    fake.reset()
+    await db.send(
+      new PutCommand({
+        TableName: tableName('BackfillState', suffix),
+        Item: { phase: BACKFILL_COMPLETE_PHASE, finishedAt: longAgo, updatedAt: longAgo },
+      }),
+    )
+  })
+
+  afterEach(() => {
+    fake.onRequest = undefined
+  })
+
+  afterAll(async () => {
+    if (!available) return
+    await db.send(
+      new DeleteCommand({
+        TableName: tableName('BackfillState', suffix),
+        Key: { phase: BACKFILL_COMPLETE_PHASE },
+      }),
+    )
+  })
+
+  it('leaves a reservation it cannot empty and settles the ones behind it', async () => {
+    const poison = 'content/obj-row-poison/rev-1'
+    const after = 'content/obj-row-after/rev-1'
+    await write(poison)
+    await write(after)
+    await reserve({ objectId: 'obj-row-poison', s3Key: poison, state: 'reserved' })
+    await reserve({ objectId: 'obj-row-after', s3Key: after, state: 'reserved' })
+
+    // The listing that finds one key's versions, refused for one key only. A
+    // bucket that answers `AccessDenied` for a single prefix is the shape of
+    // this in production; what matters is that it is always the same row.
+    fake.onRequest = (event) => {
+      if (event.operation === 'list' && event.prefix === poison) {
+        throw new Error('injected: this key can never be emptied')
+      }
+    }
+
+    const result = await handler()
+
+    // The row and its bytes are still there, which is the honest outcome: the
+    // row is deleted last and only after its bytes, so a key that cannot be
+    // emptied keeps the row that is the only way back to it.
+    expect(fake.versions(poison)).toHaveLength(1)
+    expect(await rowExists('obj-row-poison', poison)).toBe(true)
+    // And the row behind it was settled in the same run rather than next hour.
+    expect(fake.versions(after)).toEqual([])
+    expect(await rowExists('obj-row-after', after)).toBe(false)
+    expect(Number(result.reservationRowsFailed)).toBeGreaterThanOrEqual(1)
+    expect(result.failedPasses).toEqual([])
+  }, 120_000)
+
+  it('leaves an expired key it cannot empty and collects the ones behind it', async () => {
+    const poison = 'ephemeral/row-poison'
+    const after = 'ephemeral/row-after'
+    const living = (objectId: string, s3Key: string, expiresAt: string) =>
+      db.send(
+        new PutCommand({
+          TableName: tableName('ObjectBlob', suffix),
+          Item: {
+            workspaceObjectId: workspaceObjectId(WORKSPACE_ID, objectId),
+            s3Key,
+            workspaceId: WORKSPACE_ID,
+            objectId,
+            state: 'live',
+            createdAt: longAgo,
+            expiresAt,
+            blobExpiryPk: blobExpiryPk(WORKSPACE_ID),
+          },
+        }),
+      )
+
+    await write(poison)
+    await write(after)
+    // Staggered, so the poisoned one is reached first and the question is
+    // really whether anything behind it is reached at all.
+    await living('obj-row-poison-x', poison, longAgo)
+    await living('obj-row-after-x', after, new Date(Date.parse(longAgo) + 1_000).toISOString())
+
+    fake.onRequest = (event) => {
+      if (event.operation === 'list' && event.prefix === poison) {
+        throw new Error('injected: this key can never be emptied')
+      }
+    }
+
+    const result = await handler()
+
+    expect(fake.versions(poison)).toHaveLength(1)
+    expect(await rowExists('obj-row-poison-x', poison)).toBe(true)
+    expect(fake.versions(after)).toEqual([])
+    expect(await rowExists('obj-row-after-x', after)).toBe(false)
+    // At least one, and possibly two: a claimed row keeps its place in the
+    // expiry index, so the page is read again once the row behind it is gone
+    // and the same failure is counted a second time. What is being pinned is
+    // that the pass carried on, not how many times it tried.
+    expect(Number(result.expiredRowsFailed)).toBeGreaterThanOrEqual(1)
+    expect(result.failedPasses).toEqual([])
+  }, 120_000)
+
+  it('leaves a file it cannot bury and buries the ones behind it', async () => {
+    const pendingFile = (objectId: string, pendingUntil: string) =>
+      db.send(
+        new PutCommand({
+          TableName: tableName('Object', suffix),
+          Item: {
+            workspaceId: WORKSPACE_ID,
+            objectId,
+            kind: 'file',
+            title: `${objectId}.bin`,
+            currentRevisionId: `${objectId}-initial`,
+            createdAt: longAgo,
+            updatedAt: longAgo,
+            pendingUntil,
+            pendingPk: pendingPk(WORKSPACE_ID),
+            tags: [],
+          },
+        }),
+      )
+
+    await pendingFile('obj-bury-poison', longAgo)
+    await pendingFile('obj-bury-after', new Date(Date.parse(longAgo) + 1_000).toISOString())
+
+    // The tag listing one burial begins with, refused for one file only — by
+    // the partition it asks for, which is the only thing in the request that
+    // says which file it is about.
+    refuse(
+      (event) =>
+        event.operation === 'Query' &&
+        event.table === tableName('ObjectTag', suffix) &&
+        JSON.stringify(event.body ?? {}).includes(
+          workspaceObjectId(WORKSPACE_ID, 'obj-bury-poison'),
+        ),
+    )
+
+    const result = await handler()
+
+    const row = async (objectId: string) => {
+      const { Item } = await db.send(
+        new GetCommand({
+          TableName: tableName('Object', suffix),
+          Key: { workspaceId: WORKSPACE_ID, objectId },
+          ConsistentRead: true,
+        }),
+      )
+      return Item
+    }
+
+    // Still pending, still in the work list, and still nobody's: the next hour
+    // tries it again, which is what a finite list makes safe.
+    expect((await row('obj-bury-poison'))?.deletedAt).toBeUndefined()
+    expect((await row('obj-bury-poison'))?.pendingUntil).toBe(longAgo)
+    expect((await row('obj-bury-after'))?.deletedAt).toBeTruthy()
+    expect(Number(result.pendingRowsFailed)).toBeGreaterThanOrEqual(1)
+    expect(result.failedPasses).toEqual([])
+  }, 120_000)
+
+  it('leaves a tally row it cannot remove and removes the ones after it', async () => {
+    const stat = (tag: string) =>
+      db.send(
+        new PutCommand({
+          TableName: tableName('TagStat', suffix),
+          Item: {
+            workspaceId: WORKSPACE_ID,
+            tag,
+            count: 0,
+            lastUsedAt: longAgo,
+            namespace: 'topic',
+          },
+        }),
+      )
+
+    // The walk is in key order, so the poisoned row is met before the other.
+    await stat('topic:zz-row-poison')
+    await stat('topic:zz-row-after')
+
+    refuse(
+      (event) =>
+        event.operation === 'DeleteItem' &&
+        event.table === tableName('TagStat', suffix) &&
+        keyAttribute(event, 'tag') === 'topic:zz-row-poison',
+    )
+
+    const result = await handler()
+
+    const statRow = async (tag: string) => {
+      const { Item } = await db.send(
+        new GetCommand({
+          TableName: tableName('TagStat', suffix),
+          Key: { workspaceId: WORKSPACE_ID, tag },
+          ConsistentRead: true,
+        }),
+      )
+      return Item
+    }
+
+    expect(await statRow('topic:zz-row-poison')).toBeDefined()
+    // The row after it in the same walk, which is the point: the place the walk
+    // keeps is a key, so a row it could not take is passed rather than
+    // returned to.
+    expect(await statRow('topic:zz-row-after')).toBeUndefined()
+    expect(Number(result.vocabularyRowsFailed)).toBeGreaterThanOrEqual(1)
+    expect(result.failedPasses).toEqual([])
+
+    await db.send(
+      new DeleteCommand({
+        TableName: tableName('TagStat', suffix),
+        Key: { workspaceId: WORKSPACE_ID, tag: 'topic:zz-row-poison' },
+      }),
+    )
+  }, 120_000)
+
+  it('leaves a version it cannot settle and settles the ones after it', async () => {
+    const poison = 'committed/row-poison'
+    const after = 'committed/row-after'
+    await write(poison)
+    await write(after)
+    fake.backdate(poison, longAgo)
+    fake.backdate(after, longAgo)
+
+    // The artifact row every version is judged against, refused for one
+    // version's key only. The id is the key without its prefix, which is the
+    // only thing in that request that says which version it is about.
+    refuse(
+      (event) =>
+        event.operation === 'GetItem' &&
+        event.table === tableName('Artifact', suffix) &&
+        keyAttribute(event, 'artifactId') === 'row-poison',
+    )
+
+    const result = await handler()
+
+    // Left where it is, and examined again next hour: the place this pass saves
+    // is a key rather than a verdict about one, and the walk is a full pass
+    // over the prefix every time.
+    expect(fake.versions(poison)).toHaveLength(1)
+    expect(fake.versions(after)).toEqual([])
+    expect(Number(result.committedRowsFailed)).toBeGreaterThanOrEqual(1)
+    expect(Number(result.ownerless)).toBeGreaterThan(0)
+    expect(result.failedPasses).toEqual([])
+  }, 120_000)
 })

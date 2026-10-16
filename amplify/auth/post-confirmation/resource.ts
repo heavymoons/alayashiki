@@ -1,5 +1,7 @@
 import { defineFunction } from '@aws-amplify/backend'
 
+import { LOG_RETENTION } from '../../shared/logging'
+
 export const postConfirmation = defineFunction({
   name: 'post-confirmation',
   entry: './handler.ts',
@@ -11,4 +13,5 @@ export const postConfirmation = defineFunction({
    * with the endpoint resolved from SSM at runtime.
    */
   resourceGroupName: 'auth',
+  logging: { retention: LOG_RETENTION },
 })

@@ -63,6 +63,20 @@ export type DdbEvent = {
    * one transaction from two that both succeeded.
    */
   transactTables?: string[]
+  /**
+   * The request as it arrived, parsed.
+   *
+   * Everything above it is a field a hook can match on without reading the
+   * body, and for ordering and injection at the level of a table or an index
+   * that is enough. It is not enough to fail **one row**: which row a request
+   * is about is inside the request and nowhere else, and a hook matching on the
+   * table instead would fail every row of the pass — which is the opposite of
+   * what a test about one poisoned row among several is asking.
+   *
+   * It is the same object `rewriteRequest` receives, and it is handed over
+   * rather than copied: a hook that changes it changes what is forwarded.
+   */
+  body?: Record<string, unknown>
 }
 
 /**
@@ -170,6 +184,7 @@ export const startDdbProxy = async (upstream: string): Promise<DdbProxy> => {
       index,
       select,
       transactTables,
+      body: parsed,
     }
 
     const injected = await hooks.onRequest?.(event)

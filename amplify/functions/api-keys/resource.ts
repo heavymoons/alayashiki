@@ -1,5 +1,7 @@
 import { defineFunction } from '@aws-amplify/backend'
 
+import { LOG_RETENTION } from '../../shared/logging'
+
 /**
  * Issuing, listing and revoking a member's own API keys.
  *
@@ -12,4 +14,5 @@ export const apiKeys = defineFunction({
   runtime: 22,
   timeoutSeconds: 15,
   resourceGroupName: 'data',
+  logging: { retention: LOG_RETENTION },
 })
