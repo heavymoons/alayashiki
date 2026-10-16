@@ -26,8 +26,11 @@ import {
   addressedTo,
   attributedActor,
   attributedAgent,
+  captureDecided,
   captureLines,
   captureProjectTag,
+  CRITERIA_CLOSE,
+  CRITERIA_OPEN,
   FINDING_WRITE_OVERHEAD,
   findingIndexCost,
   isCalendarDay,
@@ -50,6 +53,7 @@ import {
   validateFinding,
   validateLocale,
   taskStatusEditable,
+  validateCompletes,
   validateWorkspaceDescription,
   vocabularySignals,
   workLogTag,
@@ -497,6 +501,7 @@ describe('a task offered to agents without saying what would finish it', () => {
     // The enumeration, so that a route added without an exit is a failure here
     // rather than a refusal naming something the caller cannot do.
     expect(Object.keys(OFFER_EXITS).sort()).toEqual([
+      'capturing',
       'creating',
       'editing',
       'renaming',
@@ -506,9 +511,19 @@ describe('a task offered to agents without saying what would finish it', () => {
       const answer = offerNeedsCriteria({ status: 'next', tags: ['context:agent'], body: '' }, exit)
       const reason = answer.ok ? '' : answer.reason
       expect(reason, route).toContain(exit)
-      // Every one of them names the call that writes the criteria, because
-      // that is the only thing that satisfies the rule from any direction.
-      expect(exit, route).toContain('clarify_task')
+      /*
+       * Every one of them names something the caller can do about it instead,
+       * and for four of the five that is `clarify_task`: the call that writes
+       * the criteria without disturbing anything else.
+       *
+       * `capture` is the fifth and the exception, because it is the one route
+       * that carries the criteria and the offer as arguments of the same call.
+       * Telling it to go away and clarify would be naming a second call where
+       * the first one could have answered — which is the whole fault this
+       * route was added to fix — so its way out is inside the call it is
+       * already making.
+       */
+      expect(exit, route).toContain(route === 'capturing' ? 'forAgent' : 'clarify_task')
     }
   })
 })
@@ -872,6 +887,129 @@ describe('captureLines', () => {
     // Astral characters are one each here, though UTF-16 stores them as two.
     expect(captureLines(['🙂'.repeat(200)], limits)).toHaveLength(1)
     expect(() => captureLines(['🙂'.repeat(201)], limits)).toThrow(/at most 200 characters/)
+  })
+
+  it('does not write a line the decided half of the batch already claimed', () => {
+    // One line, one task. A caller that sent the same line both ways gets the
+    // decided one, because somebody said what would finish it — and two tasks
+    // for one line is a thing a caller cannot see and cannot undo in one call.
+    expect(captureLines(['a', 'b'], { ...limits, beside: ['a'] })).toEqual(['b'])
+  })
+
+  it('counts the whole batch against the limit, not its own half', () => {
+    const decided = Array.from({ length: 11 }, (_, i) => `d${i}`)
+    expect(() =>
+      captureLines(Array.from({ length: 10 }, (_, i) => `t${i}`), { ...limits, beside: decided }),
+    ).toThrow(/at most 20 lines can be captured at once; this is 21/)
+  })
+
+  it('does not say there is nothing to capture when the other half has something', () => {
+    expect(captureLines([], { ...limits, beside: ['decided'] })).toEqual([])
+    expect(() => captureLines([], { ...limits, beside: [] })).toThrow(/nothing to capture/)
+  })
+})
+
+describe('captureDecided', () => {
+  const limits = { maxTitleLength: 200, maxCriteriaLength: 1000 }
+
+  it('writes the criteria where clarify_task writes them, and lands in next', () => {
+    expect(
+      captureDecided([{ line: ' ship it ', criteria: ' the suite is green ' }], limits),
+    ).toEqual([
+      {
+        title: 'ship it',
+        body: `${CRITERIA_OPEN}\nthe suite is green\n${CRITERIA_CLOSE}`,
+        status: 'next',
+        offered: false,
+      },
+    ])
+  })
+
+  it('offers it to agents only when asked, and never by omission', () => {
+    const offered = (forAgent?: boolean) =>
+      captureDecided([{ line: 'a', criteria: 'done', forAgent }], limits)[0]!.offered
+    expect(offered(true)).toBe(true)
+    expect(offered(false)).toBe(false)
+    expect(offered(undefined)).toBe(false)
+  })
+
+  it('refuses criteria that say nothing', () => {
+    // The same refusal clarify_task gives, from the same function: a task
+    // offered with an empty condition is one only its author can judge.
+    expect(() => captureDecided([{ line: 'a', criteria: '   ' }], limits)).toThrow(
+      /criteria is required/,
+    )
+    expect(() => captureDecided([{ line: 'a' }], limits)).toThrow(/criteria is required/)
+  })
+
+  it('refuses criteria carrying the markers that say where criteria go', () => {
+    expect(() =>
+      captureDecided([{ line: 'a', criteria: `x ${CRITERIA_OPEN} y` }], limits),
+    ).toThrow(/those mark where it goes/)
+    expect(() =>
+      captureDecided([{ line: 'a', criteria: `x ${CRITERIA_CLOSE} y` }], limits),
+    ).toThrow(/those mark where it goes/)
+  })
+
+  it('refuses a line with no line in it, rather than skipping it', () => {
+    // Unlike a blank line in `items`: an entry carrying criteria meant to say
+    // something, and dropping it would report a batch written without it.
+    expect(() => captureDecided([{ line: '  ', criteria: 'done' }], limits)).toThrow(
+      /needs a line/,
+    )
+  })
+
+  it('refuses a line containing a newline, because one criteria cannot finish two tasks', () => {
+    expect(() => captureDecided([{ line: 'a\nb', criteria: 'done' }], limits)).toThrow(
+      /one task/,
+    )
+  })
+
+  it('holds a decided line to the same length rule as a captured one', () => {
+    expect(captureDecided([{ line: 'あ'.repeat(200), criteria: 'done' }], limits)).toHaveLength(1)
+    expect(() =>
+      captureDecided([{ line: 'あ'.repeat(201), criteria: 'done' }], limits),
+    ).toThrow(/at most 200 characters/)
+  })
+
+  it('refuses criteria long enough to be the body rather than the condition', () => {
+    expect(() =>
+      captureDecided([{ line: 'a', criteria: 'x'.repeat(1001) }], limits),
+    ).toThrow(/criteria may be at most 1000 characters/)
+    expect(captureDecided([{ line: 'a', criteria: 'x'.repeat(1000) }], limits)).toHaveLength(1)
+  })
+
+  it('keeps the first of a repeated line', () => {
+    const lines = captureDecided(
+      [
+        { line: 'a', criteria: 'first' },
+        { line: 'a', criteria: 'second' },
+      ],
+      limits,
+    )
+    expect(lines).toHaveLength(1)
+    expect(lines[0]!.body).toContain('first')
+  })
+})
+
+describe('validateCompletes', () => {
+  it('takes nothing as nothing to close', () => {
+    expect(validateCompletes(undefined, 3)).toEqual({ ok: true, objectIds: [] })
+    expect(validateCompletes(null, 3)).toEqual({ ok: true, objectIds: [] })
+  })
+
+  it('counts distinct ids, so a repetition is not what refuses a call', () => {
+    expect(validateCompletes(['a', 'a', ' a ', 'b', ''], 2)).toEqual({
+      ok: true,
+      objectIds: ['a', 'b'],
+    })
+  })
+
+  it('refuses more than the cap, saying what the rest of them are', () => {
+    const refused = validateCompletes(['a', 'b', 'c', 'd'], 3)
+    expect(refused.ok).toBe(false)
+    expect(refused.ok ? '' : refused.reason).toContain('at most 3 tasks')
+    expect(refused.ok ? '' : refused.reason).toContain('complete_task')
   })
 })
 

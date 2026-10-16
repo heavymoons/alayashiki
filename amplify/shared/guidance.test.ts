@@ -165,6 +165,36 @@ describe('guidance', () => {
     }
   })
 
+  it('says a line can be decided as it is captured, in both deliveries', () => {
+    /*
+     * The measured failure, and why this belongs in the instructions rather
+     * than only in a tool description.
+     *
+     * Every task in the workspace sat at `needsClarification` — `clarify_task`
+     * had been called on none of them — so `claim_task` refused all of them and
+     * the inbox was write-only. `capture` can now decide a line as it writes
+     * it, and an agent reading an instruction block that says deciding happens
+     * afterwards will keep doing the thing that was measured not to happen.
+     */
+    for (const text of [instructionsText(), agentsBlockText()]) {
+      expect(text).toContain('capture takes decided lines')
+      expect(text).toContain('those land in next')
+    }
+  })
+
+  it('says a task is closed by the write that finished it, in both deliveries', () => {
+    /*
+     * The other half of the same failure. The instruction to close a task was
+     * already in `record_progress`'s own description and went unfollowed for six
+     * weeks, with tasks whose work had merged left open; what was missing was
+     * that closing could happen in the call the agent was already making. An
+     * argument nobody is told about is an argument nobody passes.
+     */
+    for (const text of [instructionsText(), agentsBlockText()]) {
+      expect(text).toContain('completes closes what that write finished')
+    }
+  })
+
   it('states the premise that decides where this may be connected', () => {
     // The judgement is made once per environment by a person, and both
     // deliveries have to say so — it is the thing that makes the rest safe.

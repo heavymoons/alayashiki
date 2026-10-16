@@ -14,9 +14,11 @@ import type { TransactWriteCommandInput } from '@aws-sdk/lib-dynamodb'
 import { createHash } from 'node:crypto'
 
 import {
+  CAPTURE_MAX_CRITERIA_LENGTH,
   CAPTURE_MAX_ROUTING_TAGS,
   CAPTURE_MAX_TITLE_LENGTH,
   CLEANUP_REQUEST_BUDGET_MS,
+  COMPLETES_PER_WRITE,
   CONTEXT_DEFAULT_INCLUDES_TASKS,
   DEFAULT_TASK_STATUS,
   DRIVE_PAGE_SIZE,
@@ -136,6 +138,7 @@ import {
 import type { FindingKey, Lately, LatelyNamespace, LatelyRow } from '../../shared/decisions'
 import {
   addressedTo,
+  captureDecided,
   captureLines,
   workLogTag,
   placementAdvice,
@@ -159,9 +162,11 @@ import {
   taskAvailability,
   taskStatusEditable,
   validateClarification,
+  validateCompletes,
   validateDueAt,
   vocabularySignals,
 } from '../../shared/decisions'
+import type { CapturedLine, DecidedCapture } from '../../shared/decisions'
 import { diffTags, mergeMachineTags } from '../../shared/tags'
 import {
   RECENT_WEEKS,
@@ -1900,7 +1905,17 @@ const listTasks = async (event: ResolverEvent<TasksArgs>) => {
 }
 
 type CaptureArgs = {
-  items: string[]
+  items?: string[] | null
+  /**
+   * The lines the caller already knows what to do with.
+   *
+   * A second argument rather than a richer `items`, because that is what the
+   * difference is: `items` are the lines nobody has decided anything about, and
+   * these are the ones somebody has. Mixing the two into one list of strings
+   * and structures would make the GraphQL input a union for the sake of hiding
+   * a distinction `capture` has always had.
+   */
+  decided?: DecidedCapture[] | null
   anchors?: string[] | null
   project?: string | null
   actorId?: string | null
@@ -1915,7 +1930,7 @@ type CaptureArgs = {
  * a new machine tag; this does, because it is the same code production runs.
  */
 export const captureTransactItems = (args: {
-  lines: readonly string[]
+  lines: readonly CapturedLine[]
   objectIds: readonly string[]
   routingTags?: readonly string[]
   memberId: string
@@ -1925,20 +1940,49 @@ export const captureTransactItems = (args: {
   const { lines, objectIds, memberId, now } = args
   const routing = args.routingTags ?? []
 
-  return lines.flatMap((title, index) => {
+  return lines.flatMap((line, index) => {
+    const { title, body } = line
     const objectId = objectIds[index]!
     const revisionId = `${objectId}-initial`
-    // `userId:` is machine-maintained and always present; what capture leaves
-    // out is routing — no context:, no user:. Deciding who does it is triage,
-    // and triage is not capture.
-    const tags = mergeMachineTags(routing, memberId)
+    /*
+     * `userId:` is machine-maintained and always present. Beyond it a captured
+     * line still carries nothing but routing — no context:, no user: — because
+     * deciding who does it is triage and triage is not capture.
+     *
+     * A decided line is the one exception, and it is not a relaxation of that:
+     * `context:agent` goes on only where the caller said `forAgent` *and* said
+     * what would finish it, which is the pair `clarify_task` has always written
+     * together. Still no `user:` — offering work to agents is not handing it to
+     * one, and `claim_task` is what takes it.
+     */
+    const tags = mergeMachineTags(
+      [...routing, ...(line.offered ? ['context:agent'] : [])],
+      memberId,
+    )
+
+    /*
+     * The rule every write path that can leave a task offered is held to, asked
+     * here for the same reason it is asked of a transition: what is checked is
+     * the state this leaves behind, not which tool asked for it.
+     *
+     * `captureDecided` has already refused blank criteria and criteria carrying
+     * the markers, so nothing reachable trips this — which is exactly the
+     * claim worth having a guard for rather than a comment about. It is asked
+     * inside the builder rather than in the resolver so that a test building
+     * the real transaction cannot build one the rule would have refused.
+     */
+    const offer = offerNeedsCriteria(
+      { status: line.status, tags, body },
+      OFFER_EXITS.capturing,
+    )
+    if (!offer.ok) throw new Error(offer.reason)
 
     return [
       revisionItem({
         objectId,
         revisionId,
-        content: '',
-        contentBytes: 0,
+        content: body,
+        contentBytes: utf8ByteLength(body),
         actorId: memberId,
         agent: args.agent,
         createdAt: now,
@@ -1953,7 +1997,7 @@ export const captureTransactItems = (args: {
             title,
             normalizedTitle: normalizeName(title),
             currentRevisionId: revisionId,
-            snippet: '',
+            snippet: snippetOf(body),
             createdByActorId: memberId,
             lastEditedByActorId: memberId,
             tags,
@@ -1971,25 +2015,38 @@ export const captureTransactItems = (args: {
       },
       // One capture is one transaction and therefore one `createdAt`, so the
       // position is what keeps the batch in the order it was written in.
-      taskFacetItem(objectId, 'inbox', undefined, undefined, now, index),
+      taskFacetItem(objectId, line.status, undefined, undefined, now, index),
       ...tagActions(objectId, now, [], tags),
     ]
   })
 }
 
 /**
- * Write down several things at once, deciding nothing about any of them.
+ * Write down several things at once, deciding nothing about most of them.
  *
  * The cost of capture is what determines whether it happens at all: an agent
  * that must choose a kind, a status and a set of tags for each line will end a
  * turn having named its remaining work only in a sentence to the user, where
- * the next session cannot find it. So this asks for lines and for where they
+ * the next session cannot find it. So `items` asks for lines and for where they
  * are filed, and nothing else; everything it writes lands in `inbox` —
  * captured, not yet decided on.
  *
+ * `decided` is the other half, and it exists because deciding nothing turned
+ * out to mean deciding never. A line captured into `inbox` needs a second call
+ * before anybody can take it, and the second call was not made: every task in
+ * the real workspace sat at `needsClarification`, so the inbox filled and
+ * nothing left it. A caller that can say what would finish a line can say it
+ * here, in the call it is already making, and that line lands in `next`.
+ *
+ * Only `next`. A date, or a decision that something is not for now, is
+ * `clarify_task`'s — this is the one judgement capture is widened to take, not
+ * a route into every status.
+ *
  * How many lines fit depends on how many tags they carry, because both are
- * spent out of the one transaction. The count is worked out before the lines
- * are counted, so the refusal can name the limit that actually applied.
+ * spent out of the one transaction, and an offered line carries one tag more
+ * than a captured one. The count is worked out from the mix the caller actually
+ * sent, before the lines are counted, so the refusal can name the limit that
+ * really applied.
  *
  * All or nothing. With a return value that says only what was written, a
  * partial success would leave the caller unable to tell what to retry, and a
@@ -2009,11 +2066,40 @@ const capture = async (event: ResolverEvent<CaptureArgs>) => {
         `${routingTags.length}. Use create_object for something that needs more.`,
     )
   }
-  const lines = captureLines(event.arguments.items ?? [], {
-    maxItems: captureMaxItems(routingTags.length),
+  /*
+   * The decided half first, because the rest of the call is measured against
+   * it: its lines are what an `items` line may not duplicate, and how many of
+   * them asked for `context:agent` is what the transaction's budget comes out
+   * of. Its own refusals — a blank criteria, criteria carrying the markers, a
+   * line with a newline in it — land before anything is counted, which is where
+   * a caller can still act on them.
+   */
+  const decided = captureDecided(event.arguments.decided ?? [], {
     maxTitleLength: CAPTURE_MAX_TITLE_LENGTH,
-    maxItemsBecause: `with ${routingTags.length} routing tag${routingTags.length === 1 ? '' : 's'}`,
+    maxCriteriaLength: CAPTURE_MAX_CRITERIA_LENGTH,
   })
+  const offeredCount = decided.filter((line) => line.offered).length
+  // Said in the terms the caller chose, and only about what it chose: a batch
+  // that offered nothing reads the same sentence it always did.
+  const because =
+    `with ${routingTags.length} routing tag${routingTags.length === 1 ? '' : 's'}` +
+    (offeredCount > 0 ? ` and ${offeredCount} offered to agents` : '')
+  const captured = captureLines(event.arguments.items ?? [], {
+    maxItems: captureMaxItems(routingTags.length, offeredCount),
+    maxTitleLength: CAPTURE_MAX_TITLE_LENGTH,
+    maxItemsBecause: because,
+    beside: decided.map((line) => line.title),
+  })
+  /*
+   * Captured lines first, decided ones after, which is the order the arguments
+   * are read in rather than an ordering of the tasks. The two land in different
+   * statuses, so their positions never sort against each other: `seq` orders a
+   * batch inside one status partition, and these are two.
+   */
+  const lines: CapturedLine[] = [
+    ...captured.map((title) => ({ title, body: '', status: 'inbox' as const, offered: false })),
+    ...decided,
+  ]
   const now = new Date().toISOString()
   const objectIds = lines.map(() => newId())
 
@@ -2036,19 +2122,30 @@ const capture = async (event: ResolverEvent<CaptureArgs>) => {
   // object in it is a task written a moment ago — while purge refuses anything
   // that is not a file. There is no purged object whose tag string this could
   // put back.
-  await updateTagStats(client, mergeMachineTags(routingTags, member.memberId), [], now, {
-    unfenced: 'a batch of tasks, and purge is for files',
-  })
+  await updateTagStats(
+    client,
+    mergeMachineTags(
+      [...routingTags, ...(offeredCount > 0 ? ['context:agent'] : [])],
+      member.memberId,
+    ),
+    [],
+    now,
+    { unfenced: 'a batch of tasks, and purge is for files' },
+  )
   console.log(
     JSON.stringify({
       event: 'objects.captured',
       count: lines.length,
+      decided: decided.length,
+      offered: offeredCount,
       anchors: routingTags,
       actorId: member.memberId,
     }),
   )
 
-  return { items: lines.map((title, index) => ({ objectId: objectIds[index]!, title })) }
+  return {
+    items: lines.map((line, index) => ({ objectId: objectIds[index]!, title: line.title })),
+  }
 }
 
 type TaskActionArgs = {
@@ -2322,6 +2419,156 @@ const transitionTask = async (
   }
 
   throw new Error('this task is being changed faster than this can retry')
+}
+
+/**
+ * Finishing a task: one intent, dispatched from two places.
+ *
+ * `complete_task` is one of them. The other is a write that ends a phase —
+ * `record_progress`, `record_finding` — closing the tasks its own reply just
+ * named. Extracted rather than written twice because every line of it is a
+ * decision about what finishing *means*: that nobody holds a finished task,
+ * that the member closing it signs it, that it takes an outcome to point at,
+ * and that it is refused on a task already closed. A second copy would be a
+ * second answer to all four, and the one that drifted would be the one nobody
+ * was reading.
+ *
+ * Nothing here asks the caller to be holding the task. That is not an omission
+ * and not a loosening for this change: `transitionTask` consults
+ * `claimableByAgent` only under `requireClaimable`, which `claim_task` alone
+ * sets, so anybody has always been able to close anybody's task and
+ * `finishedBy:` has always meant "who closed it".
+ */
+const COMPLETE_TASK: Parameters<typeof transitionTask>[1] = {
+  status: 'done',
+  // Nobody holds a finished task, and leaving the address on would keep
+  // it in the holder's own queries forever — but releasing it alone threw
+  // away the only tag saying who did the work, which is why this writes
+  // `finishedBy:` in the same move.
+  finished: true,
+  // The one transition with an outcome to point at. Taking a task and
+  // getting stuck on one produce nothing to name.
+  acceptsEvidence: true,
+  // Which is also why finishing twice is refused: the second call would
+  // add a second `objectId:` tag beside the first.
+  refuseFrom: ['done'],
+  line: (actor) => `Finished by ${actor}`,
+}
+
+/** A task a write was asked to close and did not, and what stopped it. */
+type NotCompleted = { objectId: string; reason: string }
+
+/**
+ * Closing the tasks a write just finished, with what it wrote as the evidence.
+ *
+ * This is the whole point of the argument it serves. The reply to a phase-ending
+ * write names the tasks still open under the same anchors, and for six weeks it
+ * also told the caller to close one of them with `complete_task` — an
+ * instruction that was never followed once, because by the time it is read the
+ * agent has finished and moved on. So finishing happens here, in the call that
+ * is already being made.
+ *
+ * **Nothing in here may fail the write.** The log entry or the finding has
+ * already committed by the time this runs, and a caller told the call failed
+ * writes it again: a second finding, a second log entry. So every way a
+ * completion can go wrong comes back named in `notCompleted` rather than
+ * thrown, and each in its own words — "already done", "deleted", "not a task"
+ * and "not there" are four different things to do about it, and one vague
+ * sentence covering all four tells the caller nothing it can act on.
+ *
+ * The kind and the tombstone are read here rather than left to
+ * `transitionTask`, which answers both of them with `object not found`. That
+ * read is not a guard — a task deleted between it and the transaction simply
+ * comes back with whatever the transaction said instead — it is only how the
+ * reason gets to be specific.
+ *
+ * One transaction each, sequentially. They touch different objects, so there is
+ * nothing to batch them into, and `COMPLETES_PER_WRITE` is what keeps the tail
+ * of them short enough to run after a write that has already answered.
+ */
+const closeTasksNamedBy = async (args: {
+  event: ResolverEvent<{ actorId?: string | null; agent?: string | null }>
+  objectIds: readonly string[]
+  /** What came of them: the object this very call wrote. */
+  evidence: string
+  where: string
+}): Promise<{ completed?: string[]; notCompleted?: NotCompleted[] }> => {
+  const completed: string[] = []
+  const notCompleted: NotCompleted[] = []
+
+  for (const objectId of args.objectIds) {
+    try {
+      if (objectId === args.evidence) {
+        // "What came of this task is this task" states nothing, and it is also
+        // two actions on one key, which a transaction refuses in words about
+        // DynamoDB. A caller passing back the objectId it was just handed is
+        // the likely way to arrive here, so the reason says which id it was.
+        notCompleted.push({
+          objectId,
+          reason:
+            'this is the object this call just wrote, so it cannot be both the task and what ' +
+            'came of it',
+        })
+        continue
+      }
+      const { Item } = await client.send(
+        new GetCommand({
+          TableName: table('OBJECT_TABLE'),
+          Key: { workspaceId: WORKSPACE_ID, objectId },
+          ConsistentRead: true,
+        }),
+      )
+      if (!Item) {
+        notCompleted.push({ objectId, reason: 'there is no object with this id' })
+        continue
+      }
+      if (Item.deletedAt) {
+        notCompleted.push({ objectId, reason: 'this task has been deleted' })
+        continue
+      }
+      if (Item.kind !== 'task') {
+        notCompleted.push({ objectId, reason: `this is a ${String(Item.kind)}, not a task` })
+        continue
+      }
+      await transitionTask(
+        {
+          fieldName: 'completeTask',
+          identity: args.event.identity,
+          arguments: {
+            objectId,
+            evidence: args.evidence,
+            actorId: args.event.arguments.actorId,
+            agent: args.event.arguments.agent,
+          },
+        },
+        COMPLETE_TASK,
+      )
+      completed.push(objectId)
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      // Logged as well as reported. The reply reaches one agent at the end of
+      // its turn; a workspace where these are failing for a reason nobody
+      // passed in has nowhere else to say so.
+      console.error(
+        JSON.stringify({
+          event: 'task.complete_after_write_failed',
+          where: args.where,
+          objectId,
+          evidence: args.evidence,
+          message: reason,
+        }),
+      )
+      notCompleted.push({ objectId, reason })
+    }
+  }
+
+  return {
+    // Absent rather than empty, both of them, which is the convention every
+    // other field on these replies follows: an empty list is a heading to read
+    // past, and a call that named nothing to close should not get either.
+    ...(completed.length > 0 ? { completed } : {}),
+    ...(notCompleted.length > 0 ? { notCompleted } : {}),
+  }
 }
 
 type ClarifyArgs = TaskActionArgs & { status: string; criteria: string }
@@ -4691,6 +4938,11 @@ type ProgressArgs = {
   summary: string
   detail?: string | null
   anchors?: string[] | null
+  /**
+   * The tasks this entry finished, which the previous call's `openTasks` is
+   * where the caller got the ids from.
+   */
+  completes?: string[] | null
   actorId?: string | null
   agent?: string | null
 }
@@ -4834,11 +5086,30 @@ const appendToLog = async (event: ResolverEvent<ProgressArgs>): Promise<{ object
  * here is a line `capture` wrote, so it is built the way `capture` built it.
  */
 const recordProgress = async (event: ResolverEvent<ProgressArgs>) => {
+  // Before the entry is appended, because this is the only moment a refusal is
+  // honest: afterwards the write has happened, and a caller told it failed
+  // writes the entry again.
+  const closing = validateCompletes(event.arguments.completes, COMPLETES_PER_WRITE)
+  if (!closing.ok) throw new Error(closing.reason)
+
   const written = await appendToLog(event)
   const asked = event.arguments.anchors ?? []
   const fallback = captureProjectTag(event.arguments.project)
   const anchors = asked.length > 0 ? asked : fallback ? [fallback] : []
-  return { ...written, ...(await openTasksAfterWrite(anchors, 'recordProgress')) }
+  return {
+    ...written,
+    ...(await openTasksAfterWrite(anchors, 'recordProgress')),
+    // The entry itself is what came of the task. That is the whole reason this
+    // takes no evidence argument: the object this call just wrote is the answer
+    // to "what came of it", and asking for it again would be asking the caller
+    // to copy back the id in the same reply.
+    ...(await closeTasksNamedBy({
+      event,
+      objectIds: closing.objectIds,
+      evidence: written.objectId,
+      where: 'recordProgress',
+    })),
+  }
 }
 
 type FindingArgs = {
@@ -4850,6 +5121,11 @@ type FindingArgs = {
   subject: string
   originRef?: string | null
   originObjectId?: string | null
+  /**
+   * The tasks this finding finished, which the previous call's `openTasks` is
+   * where the caller got the ids from.
+   */
+  completes?: string[] | null
   actorId?: string | null
   agent?: string | null
 }
@@ -4980,6 +5256,10 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
   const { type, title, content, holds } = event.arguments
   const subject = event.arguments.subject?.trim()
   if (!subject) throw new Error('a subject is required: what this finding is about, in a word or two')
+  // Judged here, with the rest of the arguments, because once the finding is
+  // written a refusal is a lie: the caller writes it a second time.
+  const closing = validateCompletes(event.arguments.completes, COMPLETES_PER_WRITE)
+  if (!closing.ok) throw new Error(closing.reason)
   /*
    * Normalised and deduplicated at the door, before anything is decided on them.
    *
@@ -5223,6 +5503,15 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
     // the same anchors is finished, and nothing else would put it in front of
     // whoever could finish it.
     ...(await openTasksAfterWrite(anchors, 'recordFinding')),
+    // And the finding is what came of them. A caller that knew which task this
+    // closed when it sat down to write the finding no longer has to make a
+    // second call to say so — which is the call that was never made.
+    ...(await closeTasksNamedBy({
+      event,
+      objectIds: closing.objectIds,
+      evidence: created.objectId,
+      where: 'recordFinding',
+    })),
   }
 }
 
@@ -6596,21 +6885,7 @@ const route = async (event: ResolverEvent<never>): Promise<unknown> => {
         line: (actor) => `Taken by ${actor}`,
       })
     case 'completeTask':
-      return transitionTask(event as unknown as ResolverEvent<TaskActionArgs>, {
-        status: 'done',
-        // Nobody holds a finished task, and leaving the address on would keep
-        // it in the holder's own queries forever — but releasing it alone threw
-        // away the only tag saying who did the work, which is why this writes
-        // `finishedBy:` in the same move.
-        finished: true,
-        // The one transition with an outcome to point at. Taking a task and
-        // getting stuck on one produce nothing to name.
-        acceptsEvidence: true,
-        // Which is also why finishing twice is refused: the second call would
-        // add a second `objectId:` tag beside the first.
-        refuseFrom: ['done'],
-        line: (actor) => `Finished by ${actor}`,
-      })
+      return transitionTask(event as unknown as ResolverEvent<TaskActionArgs>, COMPLETE_TASK)
     case 'clarifyTask':
       return clarifyTask(event as unknown as ResolverEvent<ClarifyArgs>)
     case 'blockTask':

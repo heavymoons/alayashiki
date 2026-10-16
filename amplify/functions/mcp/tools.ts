@@ -3,6 +3,9 @@ import { STATUSES, TYPES } from '../../shared/vocabulary'
 import type { KnownTag } from '../../shared/vocabulary'
 import { CLARIFIABLE_STATUSES } from '../../shared/decisions'
 import {
+  CAPTURE_MAX_CRITERIA_LENGTH,
+  CAPTURE_MAX_ITEMS,
+  COMPLETES_PER_WRITE,
   CONTEXT_DEFAULT_INCLUDES_TASKS,
   CONTEXT_KINDS,
   CONTEXT_TYPES,
@@ -62,6 +65,47 @@ const STORAGE_RULES =
   'History is immutable: a revision cannot be withdrawn or edited, and deletion leaves a tombstone ' +
   'with the revisions intact. Never store credentials, tokens or keys — use a secret manager. ' +
   'This holds for a workspace with a single member too: whatever an agent reads is sent to its model provider.'
+
+/**
+ * What the two phase-ending writes say about the tasks they hand back.
+ *
+ * One sentence in one place, because both tools say it and the wording is the
+ * mechanism: this used to read "close it with complete_task", and in six weeks
+ * of use that second call was made zero times. It was not ignored out of
+ * carelessness — by the time the sentence is read the agent has finished and is
+ * composing its answer, and a tool call it has to decide to make separately
+ * does not get made. So the instruction is now one it can follow in the call it
+ * is already making, and `complete_task` is left out of it rather than offered
+ * as an alternative: naming two ways is how the harder one gets chosen.
+ */
+const CLOSING_WHAT_IT_FINISHED =
+  'The reply names the tasks still open under the same anchors. If this is what finished one of ' +
+  'them, name it in completes in this very call and it is closed, with what you just wrote as ' +
+  'the evidence of what came of it — nothing else will bring it back up. Anything it could not ' +
+  'close comes back in notCompleted with the reason, and this write still succeeded. ' +
+  'When moreOpenTasks is true, others were left out: call find_context with the same anchors to ' +
+  'see them all. '
+
+/**
+ * The `completes` argument, described once for both tools that take it.
+ *
+ * The description is the only place an agent learns that the evidence is filled
+ * in for it. Told to name "what came of it" and given no field for it, an agent
+ * reasonably concludes it cannot answer and reaches for `complete_task`
+ * instead, which is the call this exists to replace.
+ */
+const COMPLETES_ARGUMENT = {
+  type: 'array' as const,
+  items: { type: 'string' as const },
+  maxItems: COMPLETES_PER_WRITE,
+  description:
+    'objectIds of the tasks this write finished — the ones openTasks just named, copied back. ' +
+    'What came of each is filled in for you: the entry or the finding this call wrote is the ' +
+    'evidence, so there is nothing else to pass. Closing a task does not need you to be holding ' +
+    `it. At most ${COMPLETES_PER_WRITE}, which is as many as a reply names; more than that is ` +
+    'refused and nothing is written. A task already finished, deleted, missing, or not a task ' +
+    'at all comes back in notCompleted — the write itself still happened.',
+}
 
 /**
  * What has happened here lately, asked for on every answer that carries it.
@@ -224,10 +268,10 @@ const listTasksByStatus = `query StatusTasks($status: String!, $limit: Int, $cur
   }
 }`
 
-const captureMutation = `mutation Capture($items: [String]!, $anchors: [String], $project: String,
-  $actorId: String, $agent: String, $withLately: Boolean) {
-  capture(items: $items, anchors: $anchors, project: $project, actorId: $actorId, agent: $agent,
-    withLately: $withLately) {
+const captureMutation = `mutation Capture($items: [String], $decided: [CapturedDecisionInput],
+  $anchors: [String], $project: String, $actorId: String, $agent: String, $withLately: Boolean) {
+  capture(items: $items, decided: $decided, anchors: $anchors, project: $project,
+    actorId: $actorId, agent: $agent, withLately: $withLately) {
     items { objectId title }
     ${LATELY}
   }
@@ -281,14 +325,17 @@ const findContext = `query Context($anchors: [String]!, $types: [String], $kinds
 
 const recordFinding = `mutation Finding($anchors: [String]!, $type: String!, $title: String!,
   $content: String!, $holds: String!, $subject: String!, $originRef: String,
-  $originObjectId: String, $actorId: String, $agent: String, $withLately: Boolean) {
+  $originObjectId: String, $completes: [String], $actorId: String, $agent: String,
+  $withLately: Boolean) {
   recordFinding(anchors: $anchors, type: $type, title: $title, content: $content,
     holds: $holds, subject: $subject, originRef: $originRef, originObjectId: $originObjectId,
-    actorId: $actorId, agent: $agent, withLately: $withLately) {
+    completes: $completes, actorId: $actorId, agent: $agent, withLately: $withLately) {
     objectId revisionId updatedAt supersededObjectIds supersededTitles mayReplace
     placement { advice canonicalIn copyTo determined }
     openTasks { objectId title status }
     moreOpenTasks
+    completed
+    notCompleted { objectId reason }
     ${LATELY}
   }
 }`
@@ -369,12 +416,15 @@ const listChanges = `query Changes($since: String, $limit: Int, $actorId: String
 }`
 
 const recordProgress = `mutation Progress($project: String!, $summary: String!, $detail: String,
-  $anchors: [String], $actorId: String, $agent: String, $withLately: Boolean) {
+  $anchors: [String], $completes: [String], $actorId: String, $agent: String,
+  $withLately: Boolean) {
   recordProgress(project: $project, summary: $summary, detail: $detail, anchors: $anchors,
-    actorId: $actorId, agent: $agent, withLately: $withLately) {
+    completes: $completes, actorId: $actorId, agent: $agent, withLately: $withLately) {
     objectId revisionId updatedAt
     openTasks { objectId title status }
     moreOpenTasks
+    completed
+    notCompleted { objectId reason }
     ${LATELY}
   }
 }`
@@ -834,21 +884,57 @@ export const tools: Tool[] = [
   {
     name: 'capture',
     description:
-      'Write several things down at once, deciding nothing about any of them. One line per task, ' +
-      'and an item containing newlines becomes several. Everything lands in inbox with an empty ' +
-      'body: capture is not the moment to decide who does it or what finished means — that is ' +
-      'clarify, and it happens when the task leaves inbox. Reach for this when you are about to ' +
+      'Write several things down at once. Pass items for the ones you have decided nothing ' +
+      'about: one line per task, an item containing newlines becomes several, and they land in ' +
+      'inbox with an empty body, waiting for somebody to say what they are. Pass decided for the ' +
+      'ones you can already say what would finish — those land in next, ready to be worked on, ' +
+      'and with forAgent another agent can take one straight away. Prefer decided whenever you ' +
+      'can state the condition: a line left in inbox needs a second call before anybody can ' +
+      'touch it, and that call is the one nobody makes. Reach for this when you are about to ' +
       'tell someone what is left: that list is the list that belongs here, and it belongs here ' +
-      'before the message, not after. All or nothing, and at most 20 lines — fewer the more ' +
-      'anchors you pass, since every anchor costs a row on every line; the refusal names the ' +
-      `number that applied. ${STORAGE_RULES}`,
+      'before the message, not after. A date, or "not now", is clarify_task\'s job, not this ' +
+      `one. All or nothing, at least one line between the two, and at most ${CAPTURE_MAX_ITEMS} ` +
+      'lines in all — fewer the more anchors you pass, and fewer again for every line offered to ' +
+      'agents, since each of those costs a row on every line; the refusal names the number that ' +
+      `applied. ${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {
         items: {
           type: 'array',
           items: { type: 'string' },
-          description: 'One line per task. A short phrase is enough; this is not the write-up.',
+          description:
+            'One line per task, for what you have decided nothing about. A short phrase is ' +
+            'enough; this is not the write-up.',
+        },
+        decided: {
+          type: 'array',
+          description:
+            'The lines you can already say what would finish. A line sent here and in items is ' +
+            'written once, as the decided one.',
+          items: {
+            type: 'object',
+            properties: {
+              line: {
+                type: 'string',
+                description: 'What the task is. One line: one criteria cannot finish two tasks.',
+              },
+              criteria: {
+                type: 'string',
+                description:
+                  'What would make it finished, concretely enough that somebody else could tell ' +
+                  `— at most ${CAPTURE_MAX_CRITERIA_LENGTH} characters. It goes at the top of ` +
+                  'the task body, where clarify_task would have put it.',
+              },
+              forAgent: {
+                type: 'boolean',
+                description:
+                  'True to offer it to agents, which is what lets one claim it. Leave it off and ' +
+                  'the task is yours to do and yours to judge finished.',
+              },
+            },
+            required: ['line', 'criteria'],
+          },
         },
         anchors: {
           type: 'array',
@@ -860,7 +946,10 @@ export const tools: Tool[] = [
             'without one never reaches whoever picks up that repo or project next.',
         },
       },
-      required: ['items'],
+      // Neither on its own: a call carrying only decided lines is as complete a
+      // call as one carrying only items, and the refusal when both are empty
+      // belongs to the resolver, which is where "there is nothing to capture"
+      // has always been said.
     },
     readOnly: false,
     handler: async (args, ctx, _budget, askForLately) =>
@@ -1287,10 +1376,7 @@ export const tools: Tool[] = [
       'is what find_context shows, and what another agent judges before spending a read on the ' +
       'rest. If it grows past one sitting, split it by a narrower anchor rather than letting it ' +
       'sprawl. ' +
-      'The reply names the tasks still open under the same anchors. If this is what finished one of ' +
-      'them, close it with complete_task and say what came of it — nothing else will bring it back up. ' +
-      'When moreOpenTasks is true, others were left out: call find_context with the same anchors to ' +
-      'see them all. ' +
+      CLOSING_WHAT_IT_FINISHED +
       `${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
@@ -1344,6 +1430,7 @@ export const tools: Tool[] = [
             'record is filed; two decisions about one project are not one subject, and treating ' +
             'them as one retires the wrong document.',
         },
+        completes: COMPLETES_ARGUMENT,
       },
       required: ['anchors', 'type', 'title', 'content', 'holds', 'subject'],
     },
@@ -1394,10 +1481,7 @@ export const tools: Tool[] = [
       'turn: a summary another agent could act on, rather than a transcript. Entries are events: ' +
       'keep them short and never revise them. What is true rather than what happened belongs in ' +
       'record_finding instead. ' +
-      'The reply names the tasks still open under the same anchors. If this is what finished one of ' +
-      'them, close it with complete_task and say what came of it — nothing else will bring it back up. ' +
-      'When moreOpenTasks is true, others were left out: call find_context with the same anchors to ' +
-      'see them all. ' +
+      CLOSING_WHAT_IT_FINISHED +
       `${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
@@ -1405,6 +1489,7 @@ export const tools: Tool[] = [
         project: { type: 'string', description: 'Which project this belongs to. Reused across sessions and agents.' },
         summary: { type: 'string', description: 'One or two sentences another agent could act on.' },
         detail: { type: 'string', description: 'Optional specifics: decisions made, what is left, what to avoid.' },
+        completes: COMPLETES_ARGUMENT,
         anchors: {
           type: 'array',
           items: { type: 'string' },

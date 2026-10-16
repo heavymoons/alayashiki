@@ -910,8 +910,13 @@ export const contentKeepsCriteria = (
  *   transition leaves, so `block_task` (to `waiting`) and `complete_task` (to
  *   `done`) pass through it without it ever firing, and `clarify_task`
  *   satisfies it with the criteria it just wrote.
- * - `capture` writes tasks into `inbox` and refuses `context:agent` outright,
- *   so it cannot reach the rule from either side.
+ * - `capture` writes both, and now reaches `next`. Its `items` still land in
+ *   `inbox` carrying no `context:agent`, so that half cannot reach the rule
+ *   from either side; a `decided` entry can, and satisfies it the way
+ *   `clarify_task` does — with the criteria it was given, written into the
+ *   body by the same `bodyWithCriteria` before the transaction is built. An
+ *   entry whose criteria are blank or carry the markers is refused there, so
+ *   nothing reaches this with an offer and an empty block.
  * - `deleteObject` leaves no tags at all.
  * - `renameNode` rewrites only the machine tag: neither status nor offer.
  * - `moveNode` and `deleteNode` read a facet a task does not have;
@@ -953,7 +958,10 @@ export const offerNeedsCriteria = (
  * others, and so that adding a route means adding an entry here rather than
  * inventing a sentence at the call site.
  */
-export const OFFER_EXITS: Record<'creating' | 'editing' | 'renaming' | 'transitioning', string> = {
+export const OFFER_EXITS: Record<
+  'creating' | 'editing' | 'renaming' | 'transitioning' | 'capturing',
+  string
+> = {
   // The tags are the caller's to choose here, and the criteria are not: a body
   // arriving with the block already in it is refused a few lines earlier, so
   // there is no argument this call could have carried them in.
@@ -973,6 +981,12 @@ export const OFFER_EXITS: Record<'creating' | 'editing' | 'renaming' | 'transiti
   // is a call before this one.
   transitioning:
     'clarify_task says what would finish it without disturbing anything else, and takes one call.',
+  // The one route where both are arguments of the same call, so the way out is
+  // to change what this call said rather than to make another one.
+  capturing:
+    'Every decided entry carries its own criteria: say what would finish this one, or leave ' +
+    'forAgent off and keep it yours to judge. A line you cannot say that about belongs in ' +
+    'items, where it lands in inbox and waits for somebody to decide.',
 }
 
 /**
@@ -1173,6 +1187,26 @@ export const taskStatusEditable = (
     : { ok: true }
 
 /**
+ * The trimming-and-length rule a captured line obeys, wherever it arrived from.
+ *
+ * One statement of it, because `capture` now takes lines in two shapes and a
+ * second copy of the rule is a second answer waiting to disagree: a title the
+ * undecided half refuses and the decided half accepts is a title that reaches
+ * storage through whichever door the caller happened to use.
+ */
+const capturedTitle = (line: string, maxTitleLength: number): string => {
+  const trimmed = line.trim()
+  // Counted in code points: UTF-16 units would count an emoji as two, and
+  // bytes would make the limit depend on the language.
+  if ([...trimmed].length > maxTitleLength) {
+    throw new Error(
+      `a captured line may be at most ${maxTitleLength} characters; one is ${[...trimmed].length}`,
+    )
+  }
+  return trimmed
+}
+
+/**
  * The lines a `capture` request actually becomes.
  *
  * Capture has to be cheap or it does not happen, so this forgives what a person
@@ -1188,23 +1222,34 @@ export const taskStatusEditable = (
  */
 export const captureLines = (
   items: readonly string[],
-  limits: { maxItems: number; maxTitleLength: number; maxItemsBecause?: string },
+  limits: {
+    maxItems: number
+    maxTitleLength: number
+    maxItemsBecause?: string
+    /**
+     * The lines the other half of this batch already claimed — what `decided`
+     * became, when a call carried both.
+     *
+     * Two things rest on it. A line sent as an item *and* as a decided one is
+     * dropped here rather than written twice, because two tasks for one line is
+     * the failure that a caller cannot see and cannot undo in one call; the
+     * decided one wins, since somebody said what would finish it and that is
+     * strictly more than the same line captured raw. And the count below is a
+     * count of the whole batch, because both halves are spent out of the one
+     * transaction.
+     */
+    beside?: readonly string[]
+  },
 ): string[] => {
   const lines: string[] = []
-  const seen = new Set<string>()
+  const beside = limits.beside ?? []
+  const seen = new Set<string>(beside)
 
   for (const item of items) {
     for (const line of item.split('\n')) {
-      const trimmed = line.trim()
+      const trimmed = capturedTitle(line, limits.maxTitleLength)
       // A blank line is not a mistake worth refusing a whole batch over.
       if (trimmed === '') continue
-      // Counted in code points: UTF-16 units would count an emoji as two, and
-      // bytes would make the limit depend on the language.
-      if ([...trimmed].length > limits.maxTitleLength) {
-        throw new Error(
-          `a captured line may be at most ${limits.maxTitleLength} characters; one is ${[...trimmed].length}`,
-        )
-      }
       // First occurrence wins. Pasting the same list twice is likelier than
       // wanting two identical entries in an inbox.
       if (seen.has(trimmed)) continue
@@ -1213,17 +1258,128 @@ export const captureLines = (
     }
   }
 
-  if (lines.length === 0) throw new Error('there is nothing to capture')
-  if (lines.length > limits.maxItems) {
+  const total = lines.length + beside.length
+  if (total === 0) throw new Error('there is nothing to capture')
+  if (total > limits.maxItems) {
     // The limit moves with the tags the batch carries, so it says what it is
     // and why: a caller told "at most 14" by a tool documented as taking 20 has
     // no way to see that dropping an anchor is the other way out.
     const because = limits.maxItemsBecause ? ` ${limits.maxItemsBecause}` : ''
     throw new Error(
-      `at most ${limits.maxItems} lines can be captured at once${because}; this is ${lines.length}`,
+      `at most ${limits.maxItems} lines can be captured at once${because}; this is ${total}`,
     )
   }
   return lines
+}
+
+
+/** A line `capture` is about to write, and everything that decides how. */
+export type CapturedLine = {
+  title: string
+  /** Its body: the criteria block for a decided line, empty for a captured one. */
+  body: string
+  status: 'inbox' | 'next'
+  /** Whether `context:agent` goes on it. */
+  offered: boolean
+}
+
+/** One entry of `capture`'s `decided` argument, as it arrives. */
+export type DecidedCapture = {
+  line?: string | null
+  criteria?: string | null
+  forAgent?: boolean | null
+}
+
+/**
+ * The lines a caller already knows what to do with.
+ *
+ * `capture` was built to decide nothing, and that is still what `items` does.
+ * What it could not do was *finish* deciding: a line whose completion condition
+ * the caller could state in the same breath still had to land in `inbox` and
+ * wait for a second call, and the second call is the one that was never made —
+ * every task in the workspace sat at `needsClarification`. So a caller that can
+ * say what would finish a line says it here, and the line lands in `next`.
+ *
+ * It goes through `bodyWithCriteria`, the function `clarify_task` writes
+ * criteria with, so there is one answer to where the block goes and what may be
+ * in it. The body it is given is empty — this is the object's first revision —
+ * which is why the only two refusals that can come back are blank criteria and
+ * criteria carrying the markers themselves.
+ *
+ * One entry is one task. An `items` string containing newlines becomes several
+ * lines, and that forgiveness cannot be extended here: one criteria cannot
+ * describe two tasks, so the only honest readings of an embedded newline are
+ * "the same condition finishes both", which is a claim the caller did not make,
+ * and a refusal.
+ */
+export const captureDecided = (
+  entries: readonly DecidedCapture[],
+  limits: { maxTitleLength: number; maxCriteriaLength: number },
+): CapturedLine[] => {
+  const lines: CapturedLine[] = []
+  const seen = new Set<string>()
+
+  for (const entry of entries) {
+    const raw = entry.line ?? ''
+    if (raw.includes('\n')) {
+      throw new Error(
+        'a decided line is one task: it carries one criteria, which cannot say what would ' +
+          'finish two. Send them as separate entries.',
+      )
+    }
+    const title = capturedTitle(raw, limits.maxTitleLength)
+    // Unlike a blank line in `items`, this one is not forgiven. An entry
+    // carrying criteria and no line is a caller that meant to say something,
+    // and skipping it would report a batch written with that something missing.
+    if (title === '') throw new Error('a decided entry needs a line: what the task is')
+    const criteria = (entry.criteria ?? '').trim()
+    if ([...criteria].length > limits.maxCriteriaLength) {
+      throw new Error(
+        `criteria may be at most ${limits.maxCriteriaLength} characters; one is ` +
+          `${[...criteria].length}. That much is the task's body — capture it, clarify it, ` +
+          'and write the body separately.',
+      )
+    }
+    const written = bodyWithCriteria('', criteria)
+    if (!written.ok) throw new Error(written.reason)
+    // First occurrence wins, as it does for `items`, and for the same reason.
+    if (seen.has(title)) continue
+    seen.add(title)
+    lines.push({
+      title,
+      body: written.content,
+      status: 'next',
+      offered: entry.forAgent === true,
+    })
+  }
+
+  return lines
+}
+
+/**
+ * The tasks a write was asked to close on its way out, or why it will not try.
+ *
+ * Counted on distinct ids, so a caller that named one twice is not refused for
+ * a repetition — the same reason `recordFinding` deduplicates its anchors
+ * before it counts them. Refused here, before the write, because this is the
+ * last moment refusing is honest: once the log entry or the finding has
+ * committed, a thrown error is a caller writing it a second time.
+ */
+export const validateCompletes = (
+  objectIds: readonly string[] | null | undefined,
+  max: number,
+): { ok: true; objectIds: string[] } | { ok: false; reason: string } => {
+  const named = Array.from(new Set((objectIds ?? []).map((id) => id.trim()).filter(Boolean)))
+  if (named.length > max) {
+    return {
+      ok: false,
+      reason:
+        `at most ${max} tasks can be closed by one write; this names ${named.length}. Each is ` +
+        'its own transaction after this write has already committed, so the rest are ' +
+        'complete_task calls of their own.',
+    }
+  }
+  return { ok: true, objectIds: named }
 }
 
 /**

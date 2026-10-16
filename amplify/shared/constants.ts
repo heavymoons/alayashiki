@@ -157,7 +157,7 @@ export const MAX_INSTRUCTIONS_BYTES = 16_384
  *
  * `identity` and `rules` are never cut: which workspace this is, and what is
  * unsafe to store in it. They fit because the description above is bounded and
- * the rules are fixed text — 2,560 + 5,120 + 4,835 is 12,515, comfortably
+ * the rules are fixed text — 2,560 + 5,120 + 5,120 is 12,800, comfortably
  * inside the ceiling, so `context` gets what is left and gives it back first.
  *
  * The rules' floor moves when a rule is added to them, and only then: it is
@@ -165,12 +165,19 @@ export const MAX_INSTRUCTIONS_BYTES = 16_384
  * makes the test that measures it worth failing. Read it as a budget somebody
  * has to spend deliberately rather than as room to grow into.
  *
+ * It was 4,835 until two rules were added to the task section: that deciding
+ * what a task is belongs to the moment it is written, and that closing one is
+ * part of the report rather than a call after it. Both had to be said there,
+ * because the mechanisms they describe exist to be reached without a second
+ * call and an instruction block that does not mention them is an argument
+ * nobody passes — which is the failure the whole change is about.
+ *
  * A continuation line is exempt from the row cap and has its own. It carries a
  * sealed cursor, which is four hundred bytes or so and is worth nothing cut in
  * half — and it is the only way back to the rows that were not printed.
  */
 export const MAX_IDENTITY_BYTES = 2560
-export const MAX_RULES_BYTES = 4835
+export const MAX_RULES_BYTES = 5120
 export const MAX_OWED_BYTES = 5120
 export const MAX_OWED_LINE_BYTES = 200
 export const MAX_OWED_CONTINUATION_BYTES = 600
@@ -366,6 +373,27 @@ export const MAX_DRIVE_PAGES = 10
  * same reply, so a short list is never mistaken for a complete one.
  */
 export const OPEN_TASKS_SHOWN = 3
+
+/**
+ * How many tasks one write may close on its way out.
+ *
+ * The same number as `OPEN_TASKS_SHOWN`, and tied to it rather than chosen
+ * beside it, because this exists to close what that reply named: a caller
+ * reading three open tasks and allowed to close two would have to make a second
+ * call for the third, which is the second call this whole argument exists to
+ * remove.
+ *
+ * It is a cap rather than a page because of where the work happens. Each
+ * completion is its own transaction — a revision, the object, its status row
+ * and its tag rows — behind about half a dozen reads, and all of it runs
+ * *after* the log entry or the finding has already committed. So failing is no
+ * longer available: a caller told the call failed writes the finding again.
+ * What is left is to bound the tail, and three transactions is a tail the
+ * objects Lambda can finish inside the seconds it has left and still answer.
+ * A caller naming more than this is refused before anything is written, which
+ * is the one moment refusing is still honest.
+ */
+export const COMPLETES_PER_WRITE = OPEN_TASKS_SHOWN
 
 /**
  * What has happened here lately, carried on the answers agents already read.
@@ -1109,17 +1137,49 @@ export const CAPTURE_MAX_ITEMS = 20
 export const CAPTURE_MAX_ROUTING_TAGS = 3
 
 /**
- * How many lines fit alongside the tags each of them will carry.
+ * What one captured line costs, given what it arrives carrying.
+ *
+ * The three rows above, a row for every routing tag, and a row for the
+ * `userId:` tag nobody passes. A line that arrives already decided and offered
+ * to agents costs one more, for `context:agent` — which is why the budget below
+ * cannot be a single price per line any more.
+ */
+export const captureActionsPerItem = (args: {
+  routingTagCount: number
+  offered: boolean
+}): number =>
+  CAPTURE_ACTIONS_PER_ITEM + args.routingTagCount + 1 + (args.offered ? 1 : 0)
+
+/**
+ * How many lines fit alongside the tags this particular batch will carry.
  *
  * Every tag is a row per item, so the answer falls as a caller adds anchors:
  * twenty lines with none or one, sixteen with two, fourteen with three. The
  * `userId:` tag is on every captured object and is counted here; a caller never
  * passes it and should not have to know it exists.
+ *
+ * `offeredCount` is what the mix costs. The lines offered to agents each carry
+ * one tag the others do not, and that is a row rather than a rounding error —
+ * so it comes off the transaction's budget before the budget is divided, which
+ * is exact for any mix instead of true only for a batch that is all one kind.
+ * Taken from the request rather than from the answer, so there is nothing
+ * circular about it: how many of the lines said `forAgent` is known before a
+ * single one of them is written.
+ *
+ * Floored at zero, because a caller may ask for more offers than the
+ * transaction has room for at all, and "at most -3 lines" is not a thing to
+ * say to anybody. The count is refused either way; only the sentence differs.
  */
-export const captureMaxItems = (routingTagCount: number): number =>
-  Math.min(
-    CAPTURE_MAX_ITEMS,
-    Math.floor(MAX_TRANSACT_ACTIONS / (CAPTURE_ACTIONS_PER_ITEM + routingTagCount + 1)),
+export const captureMaxItems = (routingTagCount: number, offeredCount = 0): number =>
+  Math.max(
+    0,
+    Math.min(
+      CAPTURE_MAX_ITEMS,
+      Math.floor(
+        (MAX_TRANSACT_ACTIONS - offeredCount) /
+          captureActionsPerItem({ routingTagCount, offered: false }),
+      ),
+    ),
   )
 
 /**
@@ -1134,6 +1194,24 @@ export const captureMaxItems = (routingTagCount: number): number =>
  * not to make anyone count.
  */
 export const CAPTURE_MAX_TITLE_LENGTH = 200
+
+/**
+ * The longest criteria a `capture` will take with a decided line, in code
+ * points.
+ *
+ * Longer than a title because it is a sentence rather than a name, and far
+ * shorter than a body because of where it is written. Every decided line's
+ * criteria rides inline in the one transaction that writes the whole batch —
+ * `capture` has no asynchronous step in which a body could be put in S3 the way
+ * `writeRevision` does — so twenty of these share one `TransactWriteItems`,
+ * which AWS caps at four megabytes. A thousand code points is at most three
+ * kilobytes each and nowhere near that, while still being more room than
+ * "what would make this finished" has ever needed.
+ *
+ * A caller with more to say than this is writing the task's body, not its
+ * criteria: capture it, clarify it, and edit the body.
+ */
+export const CAPTURE_MAX_CRITERIA_LENGTH = 1000
 
 /**
  * Who a workspace is shared with - its readers, not its subject matter.
