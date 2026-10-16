@@ -464,11 +464,23 @@ backend.reconcile.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
 tables['Artifact']!.grantReadWriteData(backend.reconcile.resources.lambda)
 
 /**
- * And the revisions, which only the purge phases touch — two actions, named.
+ * And the revisions, which the purge phases and the inbox pass touch — four
+ * actions, named.
  *
  * A redaction is a `Query` over the object's own partition and an `UpdateItem`
  * per revision: the body and the artifact snapshot come off, and `redactedAt`,
- * `redactedByActorId` and `purgeJobId` go on. That is the whole of it.
+ * `redactedByActorId` and `purgeJobId` go on.
+ *
+ * `GetItem` and `PutItem` are the inbox pass, which moves a task nobody has
+ * touched for a month out of `inbox` and records the move as a revision like
+ * any other change — it reads the body the object currently names and writes
+ * the next revision in the same transaction as the move. **`PutItem` used to be
+ * absent and the comment here said why: a purge writes no revision, and the
+ * tombstone one belongs to the request.** What changed is that there is now a
+ * write in this function that is a change to an object rather than a repair of
+ * one, and a change to an object that left no revision would be the first
+ * mutation in this system with no history — which is a worse thing to grant
+ * than the action is.
  *
  * **`grantReadWriteData` would include `DeleteItem`, and the canon says no path
  * deletes a revision.** A capability nothing calls is still a capability, and
@@ -478,16 +490,42 @@ tables['Artifact']!.grantReadWriteData(backend.reconcile.resources.lambda)
  * does above, for the same reason: the helper grants the shape it is named
  * after, not the shape that is wanted.
  *
- * No index, because none is read: the walk is over the base table's own
+ * No index, because none is read: the purge walk is over the base table's own
  * partition, which is the only read that can say it has seen every revision
- * there is. `PutItem` is absent too — a purge writes no revision; the tombstone
- * one belongs to the request, and the request is a different function.
+ * there is, and the inbox pass reads one revision by its own key.
  */
 backend.reconcile.addEnvironment('REVISION_TABLE', tables['ObjectRevision']!.tableName)
 backend.reconcile.resources.lambda.addToRolePolicy(
   new PolicyStatement({
-    actions: ['dynamodb:Query', 'dynamodb:UpdateItem'],
+    actions: ['dynamodb:Query', 'dynamodb:UpdateItem', 'dynamodb:GetItem', 'dynamodb:PutItem'],
     resources: [tables['ObjectRevision']!.tableArn],
+  }),
+)
+
+/**
+ * The task facets, and the workspace row the write is fenced against.
+ *
+ * `TaskFacet` is what the inbox pass drives on and what it writes: `byStatusDue`
+ * is the work list, read strongly again per row because the index is a GSI and
+ * a task decided a moment ago is still in the `inbox` partition as far as it
+ * knows.
+ *
+ * `Workspace` is `ConditionCheckItem` and nothing else. It is the import fence —
+ * the same condition every write in the objects function carries — and a
+ * revision written while an import is restoring this workspace would be in no
+ * archive and would still be here when the import reported a restored
+ * workspace. Read-nothing, write-nothing: the condition is evaluated inside the
+ * transaction, which is the only place it can be, since a check beforehand is a
+ * window rather than a guarantee.
+ */
+backend.reconcile.addEnvironment('TASK_FACET_TABLE', tables['TaskFacet']!.tableName)
+tables['TaskFacet']!.grantReadWriteData(backend.reconcile.resources.lambda)
+grantIndexQuery(backend.reconcile.resources.lambda, 'TaskFacet')
+backend.reconcile.addEnvironment('WORKSPACE_TABLE', tables['Workspace']!.tableName)
+backend.reconcile.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:ConditionCheckItem'],
+    resources: [tables['Workspace']!.tableArn],
   }),
 )
 

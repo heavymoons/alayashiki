@@ -15,17 +15,29 @@ import {
 } from '@aws-sdk/lib-dynamodb'
 
 import {
+  INBOX_ABANDONED_MS,
+  INLINE_CONTENT_LIMIT_BYTES,
+  SWEEP_ACTOR_ID,
   SWEEP_GRACE_MS,
   VOCABULARY_GRACE_MS,
   WORKSPACE_ID,
 } from '../../shared/constants'
+import { utf8ByteLength } from '../../shared/content'
 import { backfillFinishedAt, backfillHasSettled } from '../shared/backfill'
 import { cleanupJobItem, resumeCleanupJobs } from '../shared/cleanup'
-import { newId } from '../../shared/ids'
+import { fenceForImport, refusedByImport, importInProgressMessage } from '../shared/transfer'
+import { newId, snippetOf } from '../../shared/ids'
 import {
   blobExpiryPk,
   blobStatePk,
+  kindUpdatedSk,
   pendingPk,
+  statusDuePk,
+  statusDueSk,
+  tagPk,
+  tagSk,
+  workspaceObjectId,
+  wsUpdatedSk,
 } from '../../shared/keys'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
@@ -67,7 +79,20 @@ const GRACE_MS = SWEEP_GRACE_MS
  */
 const RUN_BUDGET_MS = 260 * 1000
 const RESERVATION_BUDGET_MS = 80 * 1000
-const EPHEMERAL_BUDGET_MS = 80 * 1000
+/**
+ * Twenty seconds smaller than the reservations beside it, and the twenty went
+ * to the inbox pass below.
+ *
+ * The two byte sweeps were given eighty each before anything had measured
+ * either, and this is the one of the two whose own documentation says a backlog
+ * is survivable: it decides when expired bytes stop taking up *room*, while
+ * when they stop being *readable* is decided by `readWindow` at every read
+ * path, at the deadline, whatever this pass has got through. So a run that
+ * leaves some for the next hour has broken no promise — which is not true of
+ * the reservations above it, where the row left behind is the only route to
+ * bytes a failed write abandoned.
+ */
+const EPHEMERAL_BUDGET_MS = 60 * 1000
 /** Cheapest of the three: a query and a transaction each, and no bucket at all. */
 const PENDING_BUDGET_MS = 30 * 1000
 /**
@@ -84,6 +109,19 @@ const CLEANUP_BUDGET_MS = 30 * 1000
  * that is also older than the grace window.
  */
 const VOCABULARY_BUDGET_MS = 20 * 1000
+/**
+ * One partition read in index order, one strongly consistent read of each row
+ * it holds, and a transaction only for the rows that move.
+ *
+ * Twenty seconds because the ordinary hour moves nothing: a task crosses the
+ * thirty-day line once in its life, so the work is the walk and the walk is one
+ * partition of a table with one row per task. The share is taken from
+ * `EPHEMERAL_BUDGET_MS` rather than added to the total, so the sum the comment
+ * above depends on is unchanged and the last pass inherits exactly what it did
+ * before — see that constant for why the ephemeral sweep is the one that could
+ * give it up.
+ */
+const INBOX_BUDGET_MS = 20 * 1000
 
 /** One query's worth of work list. Not a cap on the run — the run is capped by the clock. */
 const WORK_PAGE = 200
@@ -1252,10 +1290,398 @@ export const collectDeadVocabulary = async (
   return { examined, removed, rowsFailed, drained }
 }
 
+
+/** The place the inbox walk keeps between runs. */
+const INBOX_SWEEP = 'inbox'
+
+/**
+ * Where the inbox walk carries on from.
+ *
+ * Two attributes rather than one, because this walk drives on a secondary index
+ * and an `ExclusiveStartKey` on one has to name the table's key as well as the
+ * index's — a partial key is refused outright. `statusDuePk` is the same for
+ * every row in the partition and is rebuilt rather than stored.
+ */
+const readInboxCursor = async (): Promise<{ statusDueSk: string; objectId: string } | undefined> => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: table('SWEEP_CURSOR_TABLE'),
+      Key: { sweep: INBOX_SWEEP },
+      ConsistentRead: true,
+    }),
+  )
+  if (!Item?.keyMarker || !Item?.objectId) return undefined
+  return { statusDueSk: String(Item.keyMarker), objectId: String(Item.objectId) }
+}
+
+const saveInboxCursor = async (statusDueSk: string, objectId: string): Promise<void> => {
+  await db.send(
+    new PutCommand({
+      TableName: table('SWEEP_CURSOR_TABLE'),
+      Item: {
+        sweep: INBOX_SWEEP,
+        keyMarker: statusDueSk,
+        objectId,
+        updatedAt: new Date().toISOString(),
+        __typename: 'SweepCursor',
+      },
+    }),
+  )
+}
+
+/** Reaching the end is said by having no row, as it is for every other cursor here. */
+const clearInboxCursor = async (): Promise<void> => {
+  await db.send(
+    new DeleteCommand({ TableName: table('SWEEP_CURSOR_TABLE'), Key: { sweep: INBOX_SWEEP } }),
+  )
+}
+
+/** What the move writes into the task, so that its own history says what happened to it. */
+const movedLine = (updatedAt: string, now: string): string =>
+  `Moved to someday by the hourly sweep: nothing had written to this since ${updatedAt}, which is` +
+  ` more than ${INBOX_ABANDONED_MS / (24 * 60 * 60 * 1000)} days. Nothing was deleted —` +
+  ` list_tasks({status: "someday"}) finds it, and clarify_task brings it back. (${now})`
+
+/**
+ * One task out of the inbox, in a transaction of its own.
+ *
+ * **The reconcile Lambda cannot call `transitionTask`, and this is a second
+ * writer on purpose.** That function is in the objects function, is not
+ * exported, and begins with `requireMember`, which resolves an active `Member`
+ * row from the caller's identity — a schedule has none, and there is no system
+ * member. Reaching it would also mean either bundling the whole objects handler
+ * into the sweeper or invoking it with a fabricated resolver event in some
+ * member's name, and attributing this decision to the person whose task it is
+ * would put a judgement in their history that they never made. So the sweeper
+ * signs its own name, `SWEEP_ACTOR_ID`, and writes the transaction here — in
+ * the same shape the import function already writes one, out of the same key
+ * builders, which is the existing answer in this repository to "a second
+ * function has to write an object".
+ *
+ * What it therefore has to keep, which `writeRevision` keeps for everybody
+ * else:
+ *
+ * - **The compare-and-swap.** The read above says the task was untouched a
+ *   moment ago; the condition says it is untouched as this is written. Without
+ *   it a task edited between the two would be filed away as abandoned by a run
+ *   that had already seen it was not.
+ * - **Every tag row, rewritten.** `tagSk` is `updatedAt#objectId`, and
+ *   `queryTasksByTag` and `find_context` *refuse* a row whose sort key
+ *   disagrees with the object — deliberately, because passing it by puts it out
+ *   of a continuation's reach for good. A move that bumped `updatedAt` and left
+ *   the tag rows would make every tag-driven listing holding this task throw,
+ *   for ever. Nothing about the tags themselves changes, so there is no tally
+ *   to correct and no `FindingCurrent` row to move.
+ * - **The import fence.** A revision written while an import is restoring this
+ *   workspace would be in no archive and would still be here when the import
+ *   reported a restored workspace. (`buryAbandoned` beside this one carries no
+ *   fence; that is a gap of its own rather than a licence for a new writer.)
+ *
+ * It declines rather than refuses in three cases, each logged: the facet read
+ * consistently is no longer `inbox` (the index that found it is a GSI and lags
+ * the table), the row is a tombstone or a file waiting for its bytes, and the
+ * body is one the sweeper cannot rewrite in place — stored in S3, or long
+ * enough that appending a line would push it over the inline limit. That last
+ * one is the only case where a task stays in the inbox for good, and it stays
+ * exactly as it was, said out loud in the log rather than being guessed at with
+ * a second storage path nothing else in this function has.
+ */
+const moveToSomeday = async (
+  objectId: string,
+  cutoff: string,
+  now: string,
+): Promise<boolean> => {
+  const { Item: object } = await db.send(
+    new GetCommand({
+      TableName: table('OBJECT_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, objectId },
+      ConsistentRead: true,
+    }),
+  )
+  // Hydrate, then judge: the index that found this row knows nothing about
+  // tombstones, nothing about a file still waiting for its bytes, and nothing
+  // about a purge having walked past.
+  if (!object || object.deletedAt || object.pendingUntil || object.purgeState) return false
+  if (object.kind !== 'task') return false
+
+  const updatedAt = String(object.updatedAt ?? '')
+  // The whole of the decision, and it is read from the object rather than from
+  // the index, which carries `createdAt` and could not answer it.
+  if (!updatedAt || updatedAt > cutoff) return false
+
+  // Strongly consistent, because the status is what this pass filtered on and
+  // `byStatusDue` is a secondary index: a task clarified a moment ago is still
+  // in the `inbox` partition as far as the index is concerned.
+  const { Item: facet } = await db.send(
+    new GetCommand({
+      TableName: table('TASK_FACET_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, objectId },
+      ConsistentRead: true,
+    }),
+  )
+  if (!facet || facet.status !== 'inbox') {
+    console.log(JSON.stringify({ event: 'reconcile.inbox_already_decided', objectId }))
+    return false
+  }
+
+  const currentRevisionId = String(object.currentRevisionId)
+  const { Item: revision } = await db.send(
+    new GetCommand({
+      TableName: table('REVISION_TABLE'),
+      Key: { workspaceObjectId: workspaceObjectId(WORKSPACE_ID, objectId), revisionId: currentRevisionId },
+      ConsistentRead: true,
+    }),
+  )
+  // A missing revision is not an empty body. Every rewrite path reads the body
+  // and writes it back, so reading absence as emptiness is the difference
+  // between a failure and a write that empties the task.
+  if (!revision) throw new Error(`the revision ${objectId} names could not be read`)
+
+  const content = [String(revision.content ?? ''), movedLine(updatedAt, now)]
+    .filter(Boolean)
+    .join('\n\n')
+  if (revision.contentS3Key || utf8ByteLength(content) > INLINE_CONTENT_LIMIT_BYTES) {
+    console.log(JSON.stringify({ event: 'reconcile.inbox_body_not_inline', objectId }))
+    return false
+  }
+
+  const { Items: tagRows } = await db.send(
+    new QueryCommand({
+      TableName: table('OBJECT_TAG_TABLE'),
+      KeyConditionExpression: 'workspaceObjectId = :k',
+      ExpressionAttributeValues: { ':k': workspaceObjectId(WORKSPACE_ID, objectId) },
+      ConsistentRead: true,
+    }),
+  )
+
+  const revisionId = newId()
+  const createdAt = String(object.createdAt)
+  const dueAt = facet.dueAt ? String(facet.dueAt) : undefined
+  const fenced = fenceForImport([
+    {
+      Put: {
+        TableName: table('REVISION_TABLE'),
+        Item: {
+          workspaceObjectId: workspaceObjectId(WORKSPACE_ID, objectId),
+          revisionId,
+          workspaceId: WORKSPACE_ID,
+          objectId,
+          parentRevisionId: currentRevisionId,
+          content,
+          contentBytes: utf8ByteLength(content),
+          createdByActorId: SWEEP_ACTOR_ID,
+          createdAt: now,
+          // Kept out of `byActor`, which is "what have I worked on recently"
+          // asked of a member. The sweeper is not one, so a partition of its own
+          // there would answer a question nobody can ask.
+          __typename: 'ObjectRevision',
+        },
+        ConditionExpression: 'attribute_not_exists(revisionId)',
+      },
+    },
+    {
+      Update: {
+        TableName: table('OBJECT_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, objectId },
+        UpdateExpression:
+          'SET currentRevisionId = :rev, snippet = :snip, updatedAt = :now,' +
+          ' lastEditedByActorId = :actor, wsUpdatedSk = :wsSk, kindUpdatedSk = :kindSk',
+        ConditionExpression:
+          'currentRevisionId = :expected AND attribute_not_exists(deletedAt)' +
+          ' AND attribute_not_exists(purgeState)',
+        ExpressionAttributeValues: {
+          ':rev': revisionId,
+          ':snip': snippetOf(content),
+          ':now': now,
+          ':actor': SWEEP_ACTOR_ID,
+          ':wsSk': wsUpdatedSk(now, objectId),
+          ':kindSk': kindUpdatedSk(now, objectId),
+          ':expected': currentRevisionId,
+        },
+      },
+    },
+    {
+      Put: {
+        TableName: table('TASK_FACET_TABLE'),
+        Item: {
+          workspaceId: WORKSPACE_ID,
+          objectId,
+          status: 'someday',
+          dueAt,
+          priority: facet.priority !== undefined ? Number(facet.priority) : undefined,
+          statusDuePk: statusDuePk(WORKSPACE_ID, 'someday'),
+          // `seq` 0, as every transition writes it: the position within a write
+          // belongs to the write that created the task, and this is not that
+          // write. No `completedAt`, because a task in `inbox` has never been
+          // done and this is not the transition that finishes one.
+          statusDueSk: statusDueSk(dueAt, createdAt, 0, objectId),
+          __typename: 'TaskFacet',
+        },
+      },
+    },
+    ...(tagRows ?? []).map((row) => ({
+      Put: {
+        TableName: table('OBJECT_TAG_TABLE'),
+        Item: {
+          workspaceObjectId: String(row.workspaceObjectId),
+          tag: String(row.tag),
+          workspaceId: WORKSPACE_ID,
+          objectId,
+          tagPk: tagPk(WORKSPACE_ID, String(row.tag)),
+          tagSk: tagSk(now, objectId),
+          updatedAt: now,
+          __typename: 'ObjectTag',
+        },
+      },
+    })),
+  ])
+
+  try {
+    await db.send(new TransactWriteCommand({ TransactItems: fenced.items }))
+  } catch (error) {
+    const held = refusedByImport(error, fenced.at)
+    if (held) {
+      // Not this row's failure and not this row's to retry: the workspace is
+      // being replaced, and every row after this one will be refused the same
+      // way. Logged per row rather than checked once at the door, because the
+      // import can begin in the middle of the walk and the condition is what
+      // actually decides.
+      console.log(
+        JSON.stringify({
+          event: 'reconcile.inbox_import_held',
+          objectId,
+          message: importInProgressMessage(held),
+        }),
+      )
+      return false
+    }
+    if (
+      error instanceof Error &&
+      (error.name === 'ConditionalCheckFailedException' ||
+        error.name === 'TransactionCanceledException')
+    ) {
+      // Somebody wrote to the task between the read and this, which is the one
+      // thing that makes "untouched" untrue. Left where it is, and judged again
+      // next hour against its new stamp.
+      console.log(JSON.stringify({ event: 'reconcile.inbox_touched_meanwhile', objectId }))
+      return false
+    }
+    throw error
+  }
+
+  console.log(
+    JSON.stringify({ event: 'reconcile.inbox_put_away', objectId, revisionId, untouchedSince: updatedAt }),
+  )
+  return true
+}
+
+/**
+ * The inbox pass: a task nobody has touched in thirty days goes to `someday`.
+ *
+ * What this is for is a promise the shipped rules make and the data had stopped
+ * keeping. "Every member reads the whole inbox" is what makes a captured line
+ * not private to whoever wrote it — and an inbox of a hundred items, which is
+ * what the workspace this repository deploys had, is not read by anybody. The
+ * line is then worse than absent, because the items behind it are counted as
+ * read.
+ *
+ * **Untouched means `Object.updatedAt`, not `createdAt`.** A task somebody has
+ * been editing is a task somebody is looking after, however long ago it was
+ * written down, and the age of the writing says nothing about whether anyone is
+ * still minding it. This is also why the index alone cannot answer the
+ * question: `statusDueSk` carries `createdAt`, every transition rewrites the
+ * facet with `seq` 0, and nothing anywhere records when a task entered a
+ * status. So the partition gives the order and each row has to be read.
+ *
+ * Walking it oldest-first is both what the index gives and what is wanted: the
+ * tasks most likely to be past the line are the ones written longest ago, so
+ * the walk meets them before it meets anything it will decline.
+ *
+ * **It keeps a cursor, and that is not an optimisation.** Most rows in this
+ * partition are rows this declines to move, and they stay in the partition
+ * afterwards — so the shape the other DynamoDB passes use, where a page nothing
+ * could be taken from ends the pass, would stop at the first recently-edited
+ * task and never once reach the genuinely abandoned ones behind it. That is not
+ * a slow sweep; it is a sweep that cannot work. The cursor is what carries the
+ * walk past a row it left alone.
+ *
+ * A stale cursor is harmless, as everywhere else here: the key saved is a
+ * value, `statusDueSk`, and not a claim that a row still exists. A moved task
+ * leaves this partition, and the next run simply begins after the key it used
+ * to have.
+ *
+ * Exported so a test can hand it a deadline that has already run out, and a
+ * cutoff of its own; the resumption is otherwise only reachable on an inbox too
+ * large to build in a test, and resuming past a declined row is the single
+ * property that tells this pass from the cursorless ones.
+ */
+export const collectStaleInbox = async (
+  cutoff: string,
+  deadline: number,
+): Promise<{ examined: number; moved: number; rowsFailed: number; drained: boolean }> => {
+  const from = await readInboxCursor()
+  let startKey: Record<string, unknown> | undefined = from
+    ? {
+        workspaceId: WORKSPACE_ID,
+        objectId: from.objectId,
+        statusDuePk: statusDuePk(WORKSPACE_ID, 'inbox'),
+        statusDueSk: from.statusDueSk,
+      }
+    : undefined
+  let examined = 0
+  let moved = 0
+  let rowsFailed = 0
+  let suspended = false
+
+  do {
+    const page = await db.send(
+      new QueryCommand({
+        TableName: table('TASK_FACET_TABLE'),
+        IndexName: 'byStatusDue',
+        KeyConditionExpression: 'statusDuePk = :pk',
+        ExpressionAttributeValues: { ':pk': statusDuePk(WORKSPACE_ID, 'inbox') },
+        ExclusiveStartKey: startKey,
+        Limit: WORK_PAGE,
+      }),
+    )
+
+    for (const row of page.Items ?? []) {
+      examined += 1
+      const objectId = String(row.objectId)
+
+      // One task, and whatever its move runs into is its own. Everything in
+      // here is per row — the reads, the transaction — so nothing after this
+      // row depends on it having happened.
+      try {
+        if (await moveToSomeday(objectId, cutoff, new Date().toISOString())) moved += 1
+      } catch (error) {
+        rowsFailed += 1
+        rowFailed('inbox', { objectId }, error)
+      }
+
+      // After the row, so a run with any budget at all advances by one, and the
+      // place saved is the key the row had rather than a verdict about it. A row
+      // that failed is passed, not returned to: the next run resumes behind it,
+      // and the walk starts from the beginning again once it has drained.
+      if (Date.now() >= deadline) {
+        await saveInboxCursor(String(row.statusDueSk), objectId)
+        suspended = true
+        break
+      }
+    }
+
+    startKey = suspended ? undefined : (page.LastEvaluatedKey as Record<string, unknown> | undefined)
+  } while (startKey)
+
+  // Reaching the end is said by having no row, as everywhere else here.
+  if (!suspended && from) await clearInboxCursor()
+  return { examined, moved, rowsFailed, drained: !suspended }
+}
+
 /**
  * The daily sweep: bytes nothing names, from both directions.
  *
- * Six passes, because things stop being wanted in six different ways. A
+ * Seven passes, because things stop being wanted in seven different ways. A
  * reservation left behind is the writer's own record that it meant to write
  * something and did not, and settling it deletes the key it named. An expired
  * ephemeral upload was wanted and its week is up — that one is a promise being
@@ -1279,6 +1705,14 @@ export const collectDeadVocabulary = async (
  * later than them by a window, because a create's tally lands after its own
  * transaction: the row has to stay to absorb an add that is still on its way,
  * and only time can say that none is.
+ *
+ * The seventh is about no storage at all, and it is the only one that moves
+ * something rather than removing it. A task nobody has touched for a month goes
+ * from `inbox` to `someday`, because an inbox a hundred items long is one the
+ * rules say every member reads and nobody does. It goes next to last, behind
+ * everything that protects bytes: like the pass after it, it keeps a cursor, so
+ * a share it does not spend is a share it gets back next hour — which is not
+ * true of the byte sweeps it would otherwise have delayed.
  *
  * **No pass may end the invocation.** They were awaited in series with nothing
  * around them, so whichever threw first took every pass behind it with it — and
@@ -1383,6 +1817,20 @@ export const handler = async () => {
     () => resumeCleanupJobs(db, { now: new Date(), deadline: share(CLEANUP_BUDGET_MS) }),
   )
 
+  // Tasks nobody has touched for a month, out of the inbox and into `someday`.
+  // Nothing is deleted and nothing about bytes is decided here, which is why it
+  // comes after every pass that owns some — and it keeps a cursor, so the share
+  // it gives the passes above it costs it nothing but an hour.
+  const inbox = await runPass(
+    'inbox',
+    { examined: 0, moved: 0, rowsFailed: 0, drained: false },
+    () =>
+      collectStaleInbox(
+        new Date(Date.now() - INBOX_ABANDONED_MS).toISOString(),
+        share(INBOX_BUDGET_MS),
+      ),
+  )
+
   // The tallies a cleanup job emptied and left, once nothing can still be on its
   // way to them. It runs after the pass that empties them so that a row settled
   // this hour is judged by this hour's clock, and its own grace window is what
@@ -1453,6 +1901,10 @@ export const handler = async () => {
       vocabularyRemoved: vocabulary.removed,
       vocabularyDrained: vocabulary.drained,
       vocabularyRowsFailed: vocabulary.rowsFailed,
+      inboxExamined: inbox.examined,
+      inboxMoved: inbox.moved,
+      inboxDrained: inbox.drained,
+      inboxRowsFailed: inbox.rowsFailed,
     }),
   )
   return {
@@ -1484,5 +1936,9 @@ export const handler = async () => {
     vocabularyRemoved: vocabulary.removed,
     vocabularyDrained: vocabulary.drained,
     vocabularyRowsFailed: vocabulary.rowsFailed,
+    inboxExamined: inbox.examined,
+    inboxMoved: inbox.moved,
+    inboxDrained: inbox.drained,
+    inboxRowsFailed: inbox.rowsFailed,
   }
 }

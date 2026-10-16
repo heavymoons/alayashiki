@@ -9,8 +9,21 @@ import {
 } from '@aws-sdk/lib-dynamodb'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 
-import { BACKFILL_COMPLETE_PHASE, WORKSPACE_ID } from '../../shared/constants'
-import { blobExpiryPk, blobStatePk, cleanupOpenPk, pendingPk, workspaceObjectId } from '../../shared/keys'
+import { BACKFILL_COMPLETE_PHASE, SWEEP_ACTOR_ID, WORKSPACE_ID } from '../../shared/constants'
+import type { TaskStatus } from '../../shared/constants'
+import {
+  blobExpiryPk,
+  blobStatePk,
+  cleanupOpenPk,
+  pendingPk,
+  statusDuePk,
+  statusDueSk,
+  tagPk,
+  tagSk,
+  workspaceObjectId,
+  wsUpdatedPk,
+  wsUpdatedSk,
+} from '../../shared/keys'
 import { startDdbProxy } from '../../testing/ddb'
 import type { DdbEvent, DdbProxy } from '../../testing/ddb'
 import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
@@ -79,6 +92,11 @@ type VocabularySweep = (
   deadline: number,
 ) => Promise<{ examined: number; removed: number; drained: boolean }>
 let collectDeadVocabulary: VocabularySweep
+type InboxPass = (
+  cutoff: string,
+  deadline: number,
+) => Promise<{ examined: number; moved: number; rowsFailed: number; drained: boolean }>
+let collectStaleInbox: InboxPass
 
 const longAgo = '2020-01-01T00:00:00.000Z'
 const wellAhead = '2999-01-01T00:00:00.000Z'
@@ -176,6 +194,7 @@ beforeAll(async () => {
     collectExpiredEphemeral,
     collectLapsedReservations,
     collectDeadVocabulary,
+    collectStaleInbox,
   } = (await import('./handler')) as never)
   ;({ cleanupJobItem } = (await import('../shared/cleanup')) as never)
   s3 = new S3Client({})
@@ -1335,7 +1354,402 @@ describe.skipIf(!available)('vocabulary rows nothing carries any more', () => {
 })
 
 /**
- * What one pass failing costs the other five, and what one row costs its pass.
+ * Putting away an inbox nobody can read.
+ *
+ * The rules this workspace ships say every member reads the whole inbox, and
+ * that is what makes a captured line not private to whoever wrote it. The
+ * deployed workspace's inbox read past a hundred items with the cursor still
+ * going, which makes the promise one nobody keeps — and the lines behind it are
+ * counted as read regardless.
+ *
+ * Every assertion here is about what the pass declines and how far it gets past
+ * what it declines, which is why none of it is provable against a fixture: the
+ * rows it leaves alone stay in the partition it is walking, and whether it ever
+ * reaches what is behind them is a property of the cursor and of nothing else.
+ */
+const taskRevisions = async (objectId: string) => {
+  const { Items } = await db.send(
+    new QueryCommand({
+      TableName: tableName('ObjectRevision', suffix),
+      KeyConditionExpression: 'workspaceObjectId = :k',
+      ExpressionAttributeValues: { ':k': workspaceObjectId(WORKSPACE_ID, objectId) },
+      ConsistentRead: true,
+    }),
+  )
+  return Items ?? []
+}
+
+const facetOf = async (objectId: string) => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: tableName('TaskFacet', suffix),
+      Key: { workspaceId: WORKSPACE_ID, objectId },
+      ConsistentRead: true,
+    }),
+  )
+  return Item
+}
+
+const objectOf = async (objectId: string) => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: tableName('Object', suffix),
+      Key: { workspaceId: WORKSPACE_ID, objectId },
+      ConsistentRead: true,
+    }),
+  )
+  return Item
+}
+
+/**
+ * A task as the writers leave one, built here rather than through the resolver.
+ *
+ * The objects function is a different Lambda with a different environment, and
+ * importing it into this file would mean two handlers' module-level clients
+ * against one proxy. What the pass actually reads is four rows — the object, its
+ * current revision, its facet and its tag rows — and those are what this
+ * writes, with the same key builders production uses so that a key shape
+ * drifting is a compile error rather than a test that agrees with itself.
+ */
+const aTask = async (args: {
+  objectId: string
+  updatedAt: string
+  createdAt: string
+  status?: TaskStatus
+  tags?: readonly string[]
+  content?: string
+}) => {
+  const status = args.status ?? 'inbox'
+  const revisionId = `${args.objectId}-initial`
+  const tags = args.tags ?? []
+  await db.send(
+    new PutCommand({
+      TableName: tableName('Object', suffix),
+      Item: {
+        workspaceId: WORKSPACE_ID,
+        objectId: args.objectId,
+        kind: 'task',
+        title: args.objectId,
+        normalizedTitle: args.objectId,
+        currentRevisionId: revisionId,
+        createdByActorId: 'member-1',
+        createdAt: args.createdAt,
+        updatedAt: args.updatedAt,
+        tags: [...tags],
+        wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
+        wsUpdatedSk: wsUpdatedSk(args.updatedAt, args.objectId),
+      },
+    }),
+  )
+  await db.send(
+    new PutCommand({
+      TableName: tableName('ObjectRevision', suffix),
+      Item: {
+        workspaceObjectId: workspaceObjectId(WORKSPACE_ID, args.objectId),
+        revisionId,
+        workspaceId: WORKSPACE_ID,
+        objectId: args.objectId,
+        content: args.content ?? '',
+        contentBytes: (args.content ?? '').length,
+        createdByActorId: 'member-1',
+        createdAt: args.createdAt,
+      },
+    }),
+  )
+  await db.send(
+    new PutCommand({
+      TableName: tableName('TaskFacet', suffix),
+      Item: {
+        workspaceId: WORKSPACE_ID,
+        objectId: args.objectId,
+        status,
+        statusDuePk: statusDuePk(WORKSPACE_ID, status),
+        statusDueSk: statusDueSk(undefined, args.createdAt, 0, args.objectId),
+      },
+    }),
+  )
+  for (const tag of tags) {
+    await db.send(
+      new PutCommand({
+        TableName: tableName('ObjectTag', suffix),
+        Item: {
+          workspaceObjectId: workspaceObjectId(WORKSPACE_ID, args.objectId),
+          tag,
+          workspaceId: WORKSPACE_ID,
+          objectId: args.objectId,
+          tagPk: tagPk(WORKSPACE_ID, tag),
+          tagSk: tagSk(args.updatedAt, args.objectId),
+          updatedAt: args.updatedAt,
+        },
+      }),
+    )
+  }
+}
+
+/** The inbox walk's saved place, removed so a suite starts where it means to. */
+const forgetInboxPlace = () =>
+  db.send(new DeleteCommand({ TableName: tableName('SweepCursor', suffix), Key: { sweep: 'inbox' } }))
+
+describe.skipIf(!available)('putting an untouched inbox task away', () => {
+  beforeAll(async () => {
+    if (!available) return
+    await forgetInboxPlace()
+  })
+
+  afterAll(async () => {
+    if (!available) return
+    // The runs below stop on spent deadlines, so one of them leaves a place
+    // behind. A later suite starting from it would walk past rows it seeded.
+    await forgetInboxPlace()
+  })
+
+  it('moves what nothing has written to, and leaves the other two alone', async () => {
+    await aTask({ objectId: 'inbox-stale', createdAt: longAgo, updatedAt: longAgo })
+    // Written to a moment ago by this suite's reckoning: a task somebody is
+    // editing is a task somebody is looking after, whatever its age.
+    await aTask({ objectId: 'inbox-minded', createdAt: longAgo, updatedAt: wellAhead })
+    // And a status this pass has no business in. `someday` is where the move
+    // goes, so a task already there must not be moved again and again.
+    await aTask({
+      objectId: 'inbox-elsewhere',
+      createdAt: longAgo,
+      updatedAt: longAgo,
+      status: 'someday',
+    })
+
+    const result = await collectStaleInbox(new Date().toISOString(), Date.now() + 30_000)
+    expect(result.drained).toBe(true)
+    expect(result.moved).toBe(1)
+    expect(result.rowsFailed).toBe(0)
+
+    expect((await facetOf('inbox-stale'))?.status).toBe('someday')
+    expect((await facetOf('inbox-minded'))?.status).toBe('inbox')
+    // Examined at all? No: it is in another partition of the index, which is
+    // the structural half of the guarantee rather than a condition anybody has
+    // to remember to write.
+    expect((await facetOf('inbox-elsewhere'))?.status).toBe('someday')
+  })
+
+  it('leaves the moved task where list_tasks finds it, and nothing deleted', async () => {
+    await aTask({ objectId: 'inbox-recoverable', createdAt: longAgo, updatedAt: longAgo })
+
+    await collectStaleInbox(new Date().toISOString(), Date.now() + 30_000)
+
+    // The recovery route, asked of the index `list_tasks({status: "someday"})`
+    // drives on rather than of the row the move wrote. A move nothing can find
+    // again is a deletion with a nicer name.
+    const { Items } = await db.send(
+      new QueryCommand({
+        TableName: tableName('TaskFacet', suffix),
+        IndexName: 'byStatusDue',
+        KeyConditionExpression: 'statusDuePk = :pk',
+        ExpressionAttributeValues: { ':pk': statusDuePk(WORKSPACE_ID, 'someday') },
+      }),
+    )
+    expect((Items ?? []).map((row) => String(row.objectId))).toContain('inbox-recoverable')
+
+    const object = await objectOf('inbox-recoverable')
+    expect(object?.deletedAt).toBeUndefined()
+  })
+
+  it('writes the move into the task’s own history, signed by the sweep', async () => {
+    await aTask({
+      objectId: 'inbox-history',
+      createdAt: longAgo,
+      updatedAt: longAgo,
+      content: 'what the person wrote down',
+      tags: ['topic:inbox-history'],
+    })
+
+    await collectStaleInbox(new Date().toISOString(), Date.now() + 30_000)
+
+    const revisions = await taskRevisions('inbox-history')
+    expect(revisions).toHaveLength(2)
+    const object = await objectOf('inbox-history')
+    const written = revisions.find((row) => row.revisionId === object?.currentRevisionId)!
+    // A change with no revision would be the first mutation in this system with
+    // no history, which is the reason this writes a transaction at all rather
+    // than updating the facet on its own.
+    expect(written.parentRevisionId).toBe('inbox-history-initial')
+    expect(String(written.content)).toContain('what the person wrote down')
+    expect(String(written.content)).toContain('Moved to someday')
+    // And the way back, in the body, because the body is what somebody reading
+    // the task later actually sees.
+    expect(String(written.content)).toContain('list_tasks({status: "someday"})')
+    // Signed by the schedule rather than by the person whose task it is: a
+    // judgement they never made has no business in their history.
+    expect(written.createdByActorId).toBe(SWEEP_ACTOR_ID)
+    expect(written.actorPk).toBeUndefined()
+
+    /*
+     * And every tag row, rewritten to the new stamp.
+     *
+     * `tagSk` is `updatedAt#objectId`, and `queryTasksByTag` and `find_context`
+     * *refuse* a row whose sort key disagrees with its object — deliberately,
+     * since passing it by puts it out of a continuation's reach for good. A
+     * move that bumped `updatedAt` and left the tag rows would make every
+     * tag-driven listing holding this task throw, for ever.
+     */
+    const { Items: tagRows } = await db.send(
+      new QueryCommand({
+        TableName: tableName('ObjectTag', suffix),
+        KeyConditionExpression: 'workspaceObjectId = :k',
+        ExpressionAttributeValues: { ':k': workspaceObjectId(WORKSPACE_ID, 'inbox-history') },
+        ConsistentRead: true,
+      }),
+    )
+    expect(tagRows).toHaveLength(1)
+    expect(String(tagRows![0]!.tagSk)).toBe(
+      tagSk(String(object?.updatedAt), 'inbox-history'),
+    )
+  })
+
+  it('carries on past a row it declined rather than stopping in front of it', async () => {
+    await forgetInboxPlace()
+    // Emptied first: the assertion is about which row each run with no budget
+    // reaches, and anything else in the partition is noise in front of it.
+    const { Items: standing } = await db.send(
+      new QueryCommand({
+        TableName: tableName('TaskFacet', suffix),
+        IndexName: 'byStatusDue',
+        KeyConditionExpression: 'statusDuePk = :pk',
+        ExpressionAttributeValues: { ':pk': statusDuePk(WORKSPACE_ID, 'inbox') },
+      }),
+    )
+    for (const row of standing ?? []) {
+      await db.send(
+        new DeleteCommand({
+          TableName: tableName('TaskFacet', suffix),
+          Key: { workspaceId: WORKSPACE_ID, objectId: String(row.objectId) },
+        }),
+      )
+    }
+
+    // In walk order, which for undated tasks is oldest captured first.
+    await aTask({ objectId: 'walk-a', createdAt: '2020-01-01T00:00:00.000Z', updatedAt: longAgo })
+    await aTask({ objectId: 'walk-b', createdAt: '2020-01-02T00:00:00.000Z', updatedAt: wellAhead })
+    await aTask({ objectId: 'walk-c', createdAt: '2020-01-03T00:00:00.000Z', updatedAt: longAgo })
+
+    const now = () => new Date().toISOString()
+    // A budget already spent, so each run advances by exactly one row — which
+    // is the other half of what makes every invocation move.
+    const first = await collectStaleInbox(now(), Date.now())
+    expect([first.examined, first.moved, first.drained]).toEqual([1, 1, false])
+
+    const second = await collectStaleInbox(now(), Date.now())
+    // `walk-b` is minded, so it is declined — and it stays in the partition,
+    // which is exactly the row a cursorless pass would meet for ever.
+    expect([second.examined, second.moved, second.drained]).toEqual([1, 0, false])
+
+    const third = await collectStaleInbox(now(), Date.now())
+    // The row *behind* the declined one. Without the cursor this run would have
+    // read `walk-b` again and moved nothing, this hour and every hour after.
+    expect([third.examined, third.moved]).toEqual([1, 1])
+    expect((await facetOf('walk-c'))?.status).toBe('someday')
+
+    // And the place is given up on reaching the end, so the next run starts at
+    // the beginning: reaching the end and starting from it are not the same
+    // thing, and the next run has to be able to tell them apart.
+    const fourth = await collectStaleInbox(now(), Date.now() + 30_000)
+    expect(fourth.drained).toBe(true)
+    const { Item: place } = await db.send(
+      new GetCommand({
+        TableName: tableName('SweepCursor', suffix),
+        Key: { sweep: 'inbox' },
+        ConsistentRead: true,
+      }),
+    )
+    expect(place).toBeUndefined()
+  })
+
+  it('leaves a task written to between the read and the write where it is', async () => {
+    await forgetInboxPlace()
+    await aTask({ objectId: 'inbox-raced', createdAt: longAgo, updatedAt: longAgo })
+
+    // The window the compare-and-swap exists for: the read says the task was
+    // untouched a moment ago, and somebody writes to it before the transaction
+    // lands. Only the condition can say it is untouched *as* this is written.
+    const edited = new Date().toISOString()
+    proxy.onRequest = (event) => {
+      if (event.operation !== 'TransactWriteItems') return undefined
+      proxy.onRequest = undefined
+      // A whole edit rather than only the field the condition reads: a revision
+      // and the object pointing at it. Moving the pointer alone would leave a
+      // row naming a revision that does not exist, which is a different fault
+      // and one the next run would report as a failure rather than a race.
+      return db
+        .send(
+          new PutCommand({
+            TableName: tableName('ObjectRevision', suffix),
+            Item: {
+              workspaceObjectId: workspaceObjectId(WORKSPACE_ID, 'inbox-raced'),
+              revisionId: 'inbox-raced-edited',
+              workspaceId: WORKSPACE_ID,
+              objectId: 'inbox-raced',
+              content: 'somebody came back to it',
+              contentBytes: 24,
+              parentRevisionId: 'inbox-raced-initial',
+              createdByActorId: 'member-1',
+              createdAt: edited,
+            },
+          }),
+        )
+        .then(() =>
+          db.send(
+            new UpdateCommand({
+              TableName: tableName('Object', suffix),
+              Key: { workspaceId: WORKSPACE_ID, objectId: 'inbox-raced' },
+              UpdateExpression: 'SET currentRevisionId = :rev, updatedAt = :at, wsUpdatedSk = :sk',
+              ExpressionAttributeValues: {
+                ':rev': 'inbox-raced-edited',
+                ':at': edited,
+                ':sk': wsUpdatedSk(edited, 'inbox-raced'),
+              },
+            }),
+          ),
+        )
+        .then(() => undefined)
+    }
+
+    const result = await collectStaleInbox(new Date().toISOString(), Date.now() + 30_000)
+
+    // Not a failure and not a move: the task is minded after all, and next hour
+    // judges it against the stamp whoever wrote to it left.
+    expect(result.moved).toBe(0)
+    expect(result.rowsFailed).toBe(0)
+    expect((await facetOf('inbox-raced'))?.status).toBe('inbox')
+  })
+
+  it('leaves a body it cannot rewrite in place, and says so', async () => {
+    await forgetInboxPlace()
+    // A body in the bucket rather than on the row. Appending to it would mean a
+    // second S3 key and the `ObjectBlob` row that keeps it alive — a storage
+    // path this function does not have — so the task is left exactly as it is
+    // and the log is where it is said out loud.
+    await aTask({ objectId: 'inbox-big-body', createdAt: longAgo, updatedAt: longAgo })
+    await db.send(
+      new UpdateCommand({
+        TableName: tableName('ObjectRevision', suffix),
+        Key: {
+          workspaceObjectId: workspaceObjectId(WORKSPACE_ID, 'inbox-big-body'),
+          revisionId: 'inbox-big-body-initial',
+        },
+        UpdateExpression: 'SET contentS3Key = :key REMOVE content',
+        ExpressionAttributeValues: { ':key': 'content/inbox-big-body/initial' },
+      }),
+    )
+
+    const result = await collectStaleInbox(new Date().toISOString(), Date.now() + 30_000)
+
+    expect(result.rowsFailed).toBe(0)
+    expect((await facetOf('inbox-big-body'))?.status).toBe('inbox')
+    // Untouched in every sense: the revision it named is still the one it names.
+    expect((await objectOf('inbox-big-body'))?.currentRevisionId).toBe('inbox-big-body-initial')
+  })
+})
+
+/**
+ * What one pass failing costs the other six, and what one row costs its pass.
  *
  * The sweep awaited its passes in series with nothing around them, so whichever
  * threw first took every pass behind it with it — and on an hourly schedule a
@@ -1364,18 +1778,23 @@ const keyAttribute = (event: DdbEvent, name: string): string | undefined => {
 }
 
 describe.skipIf(!available)('a pass that cannot run at all', () => {
-  /** The counter that says a pass did something, for each of the six. */
+  /** The counter that says a pass did something, for each of the seven. */
   const did = {
     reservations: 'reservationsSettled',
     ephemeral: 'expiredCollected',
     pending: 'pendingBuried',
     cleanup: 'cleanupFinished',
     vocabulary: 'vocabularyRemoved',
+    inbox: 'inboxMoved',
     committed: 'deleted',
   } as const
 
   beforeAll(async () => {
     if (!available) return
+    // The inbox walk's place, so that the rows seeded below are in front of it
+    // rather than behind it. A suite that inherited a place would seed work for
+    // a pass that then walked straight past it.
+    await forgetInboxPlace()
     // The bucket, emptied: the describes above leave a few hundred versions
     // under `committed/` that the last pass would read on every one of the runs
     // below, and none of them is what these tests are about.
@@ -1495,6 +1914,15 @@ describe.skipIf(!available)('a pass that cannot run at all', () => {
     // index's silence about it to mean something.
     await write(orphan)
     fake.backdate(orphan, longAgo)
+
+    // And a task nobody has written to since 2020, which is what the seventh
+    // pass takes. Its `createdAt` puts it at the front of the walk, so a place
+    // left behind by an earlier run of this same suite cannot hide it.
+    await aTask({
+      objectId: `obj-inbox-${tag}`,
+      createdAt: '2019-01-01T00:00:00.000Z',
+      updatedAt: longAgo,
+    })
   }
 
   /** Every pass but the named one did its work, and the named one is reported. */
@@ -1572,7 +2000,21 @@ describe.skipIf(!available)('a pass that cannot run at all', () => {
     expectOnlyThatPassFailed(await handler(), 'vocabulary')
   }, 120_000)
 
-  it('the walk over committed/ fails without taking the five before it', async () => {
+  it('putting the inbox away fails without stopping the rest', async () => {
+    await seedWork('inb')
+    // The work list this pass drives on, which is where it begins and therefore
+    // the one failure it cannot get past.
+    refuse(
+      (event) =>
+        event.operation === 'Query' &&
+        event.table === tableName('TaskFacet', suffix) &&
+        event.index === 'byStatusDue',
+    )
+
+    expectOnlyThatPassFailed(await handler(), 'inbox')
+  }, 120_000)
+
+  it('the walk over committed/ fails without taking the six before it', async () => {
     await seedWork('com')
     // The listing this pass opens with. Its own `catch` recovers from a stale
     // saved marker and re-raises everything else, and this is everything else:
@@ -1591,6 +2033,7 @@ describe.skipIf(!available)('a row that can never be settled', () => {
   beforeAll(async () => {
     if (!available) return
     fake.reset()
+    await forgetInboxPlace()
     await db.send(
       new PutCommand({
         TableName: tableName('BackfillState', suffix),
@@ -1830,6 +2273,52 @@ describe.skipIf(!available)('a row that can never be settled', () => {
     expect(fake.versions(after)).toEqual([])
     expect(Number(result.committedRowsFailed)).toBeGreaterThanOrEqual(1)
     expect(Number(result.ownerless)).toBeGreaterThan(0)
+    expect(result.failedPasses).toEqual([])
+  }, 120_000)
+
+  it('leaves an inbox task it cannot read and puts away the one behind it', async () => {
+    await forgetInboxPlace()
+    // In walk order, so the poisoned one is met before the other and the
+    // question is really whether anything behind it is reached at all.
+    await aTask({
+      objectId: 'inbox-row-poison',
+      createdAt: '2018-01-01T00:00:00.000Z',
+      updatedAt: longAgo,
+    })
+    await aTask({
+      objectId: 'inbox-row-after',
+      createdAt: '2018-01-02T00:00:00.000Z',
+      updatedAt: longAgo,
+    })
+
+    // The object read every row is judged by, refused for one task only — by
+    // the key, which is the only thing in that request that says which task it
+    // is about.
+    refuse(
+      (event) =>
+        event.operation === 'GetItem' &&
+        event.table === tableName('Object', suffix) &&
+        keyAttribute(event, 'objectId') === 'inbox-row-poison',
+    )
+
+    const result = await handler()
+
+    const status = async (objectId: string) => {
+      const { Item } = await db.send(
+        new GetCommand({
+          TableName: tableName('TaskFacet', suffix),
+          Key: { workspaceId: WORKSPACE_ID, objectId },
+          ConsistentRead: true,
+        }),
+      )
+      return Item?.status
+    }
+
+    // Still in the inbox, still in the work list, and examined again next hour:
+    // the place this walk keeps is a key rather than a verdict about one.
+    expect(await status('inbox-row-poison')).toBe('inbox')
+    expect(await status('inbox-row-after')).toBe('someday')
+    expect(Number(result.inboxRowsFailed)).toBeGreaterThanOrEqual(1)
     expect(result.failedPasses).toEqual([])
   }, 120_000)
 })

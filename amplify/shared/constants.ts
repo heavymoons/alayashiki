@@ -157,7 +157,7 @@ export const MAX_INSTRUCTIONS_BYTES = 16_384
  *
  * `identity` and `rules` are never cut: which workspace this is, and what is
  * unsafe to store in it. They fit because the description above is bounded and
- * the rules are fixed text — 2,560 + 5,120 + 5,120 is 12,800, comfortably
+ * the rules are fixed text — 2,560 + 5,514 + 5,120 is 13,194, comfortably
  * inside the ceiling, so `context` gets what is left and gives it back first.
  *
  * The rules' floor moves when a rule is added to them, and only then: it is
@@ -172,12 +172,22 @@ export const MAX_INSTRUCTIONS_BYTES = 16_384
  * call and an instruction block that does not mention them is an argument
  * nobody passes — which is the failure the whole change is about.
  *
+ * It moved again, from 5,120 to 5,514, for the other half of that change: that
+ * a task left in the inbox for thirty days is put away by itself, and that a
+ * waiting task can name the event it waits for rather than inventing a member
+ * to hold it. The first is a thing that happens to an agent's work whether or
+ * not it is told, which makes not telling it the worse option; the second is an
+ * argument that exists and, unmentioned here, would go the way `completes`
+ * went. The largest purpose now renders at 5,310, so this is that plus one
+ * line's headroom and not two — the slack is what decides whether the test
+ * that measures this is worth failing.
+ *
  * A continuation line is exempt from the row cap and has its own. It carries a
  * sealed cursor, which is four hundred bytes or so and is worth nothing cut in
  * half — and it is the only way back to the rows that were not printed.
  */
 export const MAX_IDENTITY_BYTES = 2560
-export const MAX_RULES_BYTES = 5120
+export const MAX_RULES_BYTES = 5514
 export const MAX_OWED_BYTES = 5120
 export const MAX_OWED_LINE_BYTES = 200
 export const MAX_OWED_CONTINUATION_BYTES = 600
@@ -1075,6 +1085,48 @@ export const PURGE_SETTLE_MS = RESERVATION_MS + VOCABULARY_GRACE_MS
  * milliseconds.
  */
 export const SWEEP_GRACE_MS = 24 * 60 * 60 * 1000
+
+/**
+ * How long a task may sit in `inbox` untouched before the sweep puts it away.
+ *
+ * What this buys is the promise two lines of the shipped rules make: that every
+ * member reads the whole inbox, and that a captured line is therefore not
+ * private to whoever wrote it. On 2026-10-16 the inbox of the workspace this
+ * repository deploys read past a hundred items with the cursor still
+ * continuing. Nobody reads a hundred items at the start of a session, so what
+ * the rules described had quietly stopped being something an agent could do —
+ * and a rule nobody can follow is worse than no rule, because the lines behind
+ * it are counted as read.
+ *
+ * Thirty days is measured against `Object.updatedAt` and not `createdAt`, which
+ * is the whole of the judgement: a task somebody has been editing is a task
+ * somebody is looking after, however long ago it was written down. What the
+ * window therefore says is "nobody has touched this in a month", and that is a
+ * statement about attention rather than about age.
+ *
+ * It is a move and not a deletion. `someday` is a state the six were chosen to
+ * include — "not now, and not forgotten" — and `list_tasks({status:
+ * "someday"})` is how it comes back. Nothing is destroyed, and the revision the
+ * move writes says so in the task's own body.
+ */
+export const INBOX_ABANDONED_MS = 30 * 24 * 60 * 60 * 1000
+
+/**
+ * Who the hourly sweep is, when it writes a revision.
+ *
+ * Every revision records an actor, and until now every revision in this system
+ * was written by a request somebody authenticated: `requireMember` resolves a
+ * member row, and there is no member for a schedule. So the sweep signs its own
+ * name rather than borrowing one — attributing a move to the person whose task
+ * it is would put a decision in their history that they did not take, and
+ * leaving the field empty would make it the one revision whose author cannot be
+ * asked about.
+ *
+ * It carries a `:` on purpose. A member id is a Cognito subject, a v4 uuid, so
+ * no member can ever be called this and no `user:` or `finishedBy:` tag can
+ * ever be built out of it by accident.
+ */
+export const SWEEP_ACTOR_ID = 'sweep:reconcile'
 
 /**
  * Whether this deployment will carry out a purge at all.

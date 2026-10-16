@@ -30,6 +30,8 @@ MCP endpoint: `https://<your deployment>.lambda-url.<region>.on.aws/` with `Auth
 - Finishing one is part of the report: record_progress and record_finding name what is still open under the same anchors, and completes closes what that write finished.
 - Where whoever starts that work will certainly read it — the finding on the same subject — write it there. A task is for what has no such place.
 - Work nobody has written down: capture it rather than doing it silently or dropping it. Every member reads the whole inbox; what an anchor adds is the route back to the repo or project it came out of.
+- Nothing stays in the inbox for ever: a task nothing has written to for thirty days is moved to someday, which list_tasks finds and clarify_task brings back into play.
+- A waiting task says what it waits for: block_task takes until for the event — a sentence or a URL — and waitingOn for the person who can answer. An event in waitingOn invents a member and hands them the task.
 
 ### What holds for everything stored here
 

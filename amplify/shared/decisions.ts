@@ -870,6 +870,138 @@ export const contentKeepsCriteria = (
 }
 
 /**
+ * What a waiting task is waiting *for*, and where it is kept.
+ *
+ * `waitingOn` was never this. It takes a free string and turns it into a
+ * `user:` tag with no check that anybody of that name exists — which makes it
+ * an **address**, the member who can answer — and `user:` is read by
+ * `holdersOf`, by what `orient` says is addressed to you, by `taskAvailability`
+ * and by `clarifiableBy`. Putting "when the video is published" there does not
+ * record a condition; it invents a member and gives them the task. So the
+ * condition needs somewhere of its own, and it must be somewhere no index reads
+ * as a person.
+ *
+ * It is kept in the body, between markers, for the reason the criteria are: the
+ * body is where a transition already records what happened, so the condition
+ * travels with the task through `export`, `import` and every revision of its
+ * history without a schema change, a migration or a second place to keep it in
+ * step. **The price is that reading it back is a parse, and the price is paid
+ * once, here** — one pair of markers, read by one function, refusing an
+ * arrangement it cannot read rather than guessing at it. A sentence appended to
+ * the prose would have cost the same write and been readable only by a human.
+ *
+ * What the body cannot buy is a query: nothing can ask "what is waiting on the
+ * release". That is not what the condition is for — a waiting task is brought
+ * back into view by how long it has gone untouched, not by what it names — and
+ * an index over free text is not a thing to add before anybody has asked a
+ * question it would answer.
+ *
+ * At the end rather than the top, which is where the criteria block lives. Two
+ * blocks competing for "the first thing in the body" would make
+ * `bodyWithCriteria`'s rule — exactly one pair, at the very start — false for
+ * every task that had ever been blocked.
+ */
+export const UNTIL_OPEN = '<!-- until -->'
+export const UNTIL_CLOSE = '<!-- /until -->'
+
+export type UntilBlock =
+  | { ok: true; until: string | null; rest: string }
+  | { ok: false; reason: string }
+
+/**
+ * What a body says it is waiting for, and what is left of it without that.
+ *
+ * `until: null` is a body with no markers, which is every task nobody has
+ * blocked with a condition. Anything other than exactly one complete pair is
+ * unreadable rather than repairable, on `criteriaIn`'s reasoning: one marker
+ * alone or two pairs is a hand-edited body or a half-landed rewrite, and
+ * picking which pair is "the" condition would move or delete text nobody asked
+ * to touch.
+ *
+ * Unlike the criteria this does not care *where* in the body the pair is. It
+ * does not have to: the block is replaced whole, and nothing else in the system
+ * claims a position in a task's body except the criteria, which claim the
+ * start.
+ */
+export const untilIn = (body: string): UntilBlock => {
+  const opens = occurrences(body, UNTIL_OPEN)
+  const closes = occurrences(body, UNTIL_CLOSE)
+  if (opens === 0 && closes === 0) return { ok: true, until: null, rest: body }
+
+  const open = body.indexOf(UNTIL_OPEN)
+  const close = body.indexOf(UNTIL_CLOSE)
+  if (opens !== 1 || closes !== 1 || close < open) {
+    return { ok: false, reason: 'this body does not carry exactly one until block' }
+  }
+
+  return {
+    ok: true,
+    until: body.slice(open + UNTIL_OPEN.length, close).trim(),
+    rest: `${body.slice(0, open)}${body.slice(close + UNTIL_CLOSE.length)}`,
+  }
+}
+
+/**
+ * A body carrying this condition, or a refusal that changes nothing.
+ *
+ * Replaced rather than appended, because blocking happens more than once: a
+ * task that waited for one thing and now waits for another would otherwise
+ * carry both with nothing saying which is current — the fault
+ * `bodyWithCriteria` was written to avoid, in the same shape.
+ */
+export const bodyWithUntil = (
+  body: string,
+  until: string,
+): { ok: true; content: string } | { ok: false; reason: string } => {
+  const text = until.trim()
+  if (text === '') {
+    return { ok: false, reason: 'until is blank: say what has to happen before this can go on' }
+  }
+  // Otherwise the next rewrite reads its own markers back and finds several.
+  if (text.includes(UNTIL_OPEN) || text.includes(UNTIL_CLOSE)) {
+    return {
+      ok: false,
+      reason: `until may not contain ${UNTIL_OPEN} or ${UNTIL_CLOSE}: those mark where it goes`,
+    }
+  }
+
+  const found = untilIn(body)
+  if (!found.ok) {
+    return {
+      ok: false,
+      reason:
+        'this task does not carry exactly one until block, so rewriting it would move or drop ' +
+        'text nobody asked to touch; read it, fix the markers, and block it again',
+    }
+  }
+
+  const block = `${UNTIL_OPEN}\n${text}\n${UNTIL_CLOSE}`
+  const rest = found.rest.trim()
+  return { ok: true, content: rest === '' ? block : `${rest}\n\n${block}` }
+}
+
+/**
+ * How many whole days ago something was last written to.
+ *
+ * Named for what it measures and not for what a reader would like it to mean.
+ * `Object.updatedAt` is the last write of any kind, so for a task blocked a
+ * moment ago it *is* when the waiting started, and it moves again the next time
+ * anybody edits the body. Nothing anywhere records when a task entered its
+ * current status — a transition rewrites the facet with `seq` 0 and the index
+ * sort key carries `createdAt` — so "waiting for N days" is a number this
+ * system cannot answer, and printing this one under that heading would be a
+ * measurement of one thing wearing the name of another.
+ *
+ * Whole days, floored, because that is the resolution the question has: an
+ * agent deciding whether to go and ask again is not helped by hours.
+ */
+export const untouchedForDays = (updatedAt: string, now: Date = new Date()): number => {
+  const then = Date.parse(updatedAt)
+  if (Number.isNaN(then)) return 0
+  return Math.max(0, Math.floor((now.getTime() - then) / (24 * 60 * 60 * 1000)))
+}
+
+/**
  * The one rule: a task somebody else may take has to say what would finish it.
  *
  * A task whose completion only its author can judge is a task only its author
