@@ -195,6 +195,36 @@ describe('guidance', () => {
     }
   })
 
+  it('says the inbox is not a place to leave something for ever, in both deliveries', () => {
+    /*
+     * A mechanism that happens to an agent's work whether or not it is told.
+     *
+     * The sweep moves a task out of `inbox` after thirty days untouched, and an
+     * agent that was never told will read its own captured line as lost rather
+     * than as filed — and will capture it again. The way back has to be in the
+     * same sentence as the fact, which is why the status is named.
+     */
+    for (const text of [instructionsText(), agentsBlockText()]) {
+      expect(text).toContain('thirty days is moved to someday')
+      expect(text).toContain('clarify_task brings back')
+    }
+  })
+
+  it('says a waiting task can name the event rather than a person, in both deliveries', () => {
+    /*
+     * The other half, and the reason it belongs here rather than only in the
+     * tool description: `waitingOn` has always taken free text and turned it
+     * into a `user:` tag with nothing checking that such a member exists, so an
+     * agent reaching for the only argument it knows about creates a phantom
+     * holder. `until` is the argument that exists instead, and part A measured
+     * what happens to an argument the instructions do not mention.
+     */
+    for (const text of [instructionsText(), agentsBlockText()]) {
+      expect(text).toContain('block_task takes until for the event')
+      expect(text).toContain('invents a member')
+    }
+  })
+
   it('states the premise that decides where this may be connected', () => {
     // The judgement is made once per environment by a person, and both
     // deliveries have to say so — it is the thing that makes the rest safe.

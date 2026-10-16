@@ -31,6 +31,13 @@ import {
   captureProjectTag,
   CRITERIA_CLOSE,
   CRITERIA_OPEN,
+  UNTIL_CLOSE,
+  UNTIL_OPEN,
+  bodyWithCriteria,
+  bodyWithUntil,
+  criteriaIn,
+  untilIn,
+  untouchedForDays,
   FINDING_WRITE_OVERHEAD,
   findingIndexCost,
   isCalendarDay,
@@ -2503,5 +2510,81 @@ describe('whether the membership contradicts what the workspace says it is for',
     ['a workspace nobody has described', undefined, { count: 9, complete: true }, false],
   ])('%s', (_name, purpose, members, expected) => {
     expect(membersContradictPurpose(purpose, members)).toBe(expected)
+  })
+})
+
+/**
+ * What a waiting task is waiting for, kept apart from who can answer.
+ *
+ * `waitingOn` becomes a `user:` tag and is therefore an address; an event put
+ * there invents a member and gives them the task. These hold the block that
+ * exists so it does not have to.
+ */
+describe('what a waiting task says it is waiting for', () => {
+  it('reads nothing out of a body that carries no block', () => {
+    expect(untilIn('just prose')).toEqual({ ok: true, until: null, rest: 'just prose' })
+  })
+
+  it('writes the condition into an empty body and reads it back', () => {
+    const written = bodyWithUntil('', 'the video is published')
+    expect(written).toEqual({ ok: true, content: `${UNTIL_OPEN}\nthe video is published\n${UNTIL_CLOSE}` })
+    expect(untilIn((written as { content: string }).content)).toMatchObject({
+      ok: true,
+      until: 'the video is published',
+    })
+  })
+
+  it('replaces the condition rather than leaving two of them', () => {
+    // Blocking happens more than once, and a task carrying both with nothing
+    // saying which is current is the fault `bodyWithCriteria` was written to
+    // avoid, in the same shape.
+    const first = bodyWithUntil('the note', 'the video is published') as { content: string }
+    const second = bodyWithUntil(first.content, 'https://example.test/pr/1') as { content: string }
+    expect(second.content.split(UNTIL_OPEN)).toHaveLength(2)
+    expect(untilIn(second.content)).toMatchObject({ ok: true, until: 'https://example.test/pr/1' })
+    // And the task is still there: what is replaced is the condition.
+    expect(second.content).toContain('the note')
+  })
+
+  it('leaves the criteria block where the criteria rules require it', () => {
+    // The criteria must be the first thing in the body or `criteriaIn` refuses
+    // the whole body. An until block that landed above them would make that
+    // false for every task that had ever been blocked.
+    const clarified = bodyWithCriteria('', 'the page answers') as { content: string }
+    const blocked = bodyWithUntil(clarified.content, 'the API key arrives') as { content: string }
+    expect(criteriaIn(blocked.content)).toMatchObject({ ok: true, criteria: 'the page answers' })
+    expect(blocked.content.indexOf(CRITERIA_OPEN)).toBe(0)
+  })
+
+  it('refuses a blank condition and one carrying the markers', () => {
+    expect(bodyWithUntil('x', '   ')).toMatchObject({ ok: false })
+    expect(bodyWithUntil('x', `a ${UNTIL_OPEN} b`)).toMatchObject({ ok: false })
+  })
+
+  it('refuses a body whose markers it cannot read, rather than repairing it', () => {
+    // A refusal costs a call; a guess costs the body, and the body is the only
+    // place the task says anything.
+    expect(untilIn(`${UNTIL_OPEN} half`)).toMatchObject({ ok: false })
+    expect(bodyWithUntil(`${UNTIL_OPEN} half`, 'something')).toMatchObject({ ok: false })
+  })
+})
+
+describe('how long since anything was written to a task', () => {
+  const now = new Date('2026-10-16T12:00:00.000Z')
+
+  it('counts whole days and floors them', () => {
+    expect(untouchedForDays('2026-10-16T00:00:00.000Z', now)).toBe(0)
+    expect(untouchedForDays('2026-10-15T00:00:00.000Z', now)).toBe(1)
+    expect(untouchedForDays('2026-09-16T12:00:00.000Z', now)).toBe(30)
+  })
+
+  it('never answers with a negative number', () => {
+    // A stamp in the future is a clock that disagreed, not a task touched
+    // tomorrow, and "-1 days untouched" is not a thing to print at anybody.
+    expect(untouchedForDays('2027-01-01T00:00:00.000Z', now)).toBe(0)
+  })
+
+  it('answers zero for a stamp it cannot read', () => {
+    expect(untouchedForDays('not a date', now)).toBe(0)
   })
 })

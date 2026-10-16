@@ -390,12 +390,17 @@ describe('every listing that returns tasks asks who holds them', () => {
   for (const [name, query] of Object.entries(TASK_ROW_QUERIES)) {
     it(`selects holders and availability in every row ${name} returns`, () => {
       const rows = selections(query)
-      // orient answers with three lists of them, and all three are read by a
+      // orient answers with four lists of them, and all four are read by a
       // session deciding what to take.
       expect(rows.length).toBeGreaterThan(0)
       for (const row of rows) {
         expect(row).toContain('holders')
         expect(row).toContain('availability')
+        // The same reading a missing field would get, for the same reason: an
+        // absent `untouchedForDays` is read as "touched today", which is the
+        // opposite of what a stale task is. Whichever list it is dropped from
+        // is the one where a month-old row looks fresh.
+        expect(row).toContain('untouchedForDays')
       }
     })
   }

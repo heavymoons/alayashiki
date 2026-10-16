@@ -1532,6 +1532,17 @@ const schema = a
       agentQueue: a.ref('TaskList'),
       /** Captured and not yet decided on, longest-waiting first. */
       inbox: a.ref('TaskList'),
+      /**
+       * Blocked and still blocked, with how long since each was touched.
+       *
+       * Separate from `myTasks` for the reason `agentQueue` is: that list
+       * drives on the caller's own address, so a task waiting on somebody else
+       * — or on an event rather than a person — appeared in no session at all.
+       * Waiting is the one state that ends because of something outside this
+       * workspace, and nothing here goes and looks, so being shown it again is
+       * what moves it along.
+       */
+      waiting: a.ref('TaskList'),
       myRecent: a.ref('ObjectSummary').array().required(),
       recentElsewhere: a.ref('ObjectSummary').array().required(),
       vocabulary: a.ref('VocabularyNamespace').array().required(),
@@ -1572,6 +1583,23 @@ const schema = a
       availability: a.string(),
       currentRevisionId: a.string().required(),
       updatedAt: a.string().required(),
+      /**
+       * Whole days since the last write of any kind to this task.
+       *
+       * Named for what it measures. It is `updatedAt` — the last write — and
+       * **not** how long the task has been in its current state: nothing in
+       * this system records when a task entered one, because a transition
+       * rewrites the facet with `seq` 0 and `byStatusDue` sorts on `createdAt`.
+       * For a task blocked a moment ago the two agree, and they part company
+       * the next time anybody edits the body. A number measuring one thing
+       * under the name of another is worse than no number, so this carries the
+       * name of the thing it measures.
+       *
+       * Filled by every listing that returns a `TaskRow`, like `holders` and
+       * `availability` beside it, so a zero means "written to today" rather
+       * than "this query did not look".
+       */
+      untouchedForDays: a.integer(),
     }),
 
     TaskPage: a.customType({
@@ -2768,6 +2796,18 @@ const schema = a
         objectId: a.string().required(),
         /** The member who can answer. Left out, the task simply waits. */
         waitingOn: a.string(),
+        /**
+         * What has to happen before this can go on: a sentence, or a URL.
+         *
+         * The condition, where `waitingOn` is the address, and the two are
+         * genuinely different things. `waitingOn` becomes a `user:` tag, which
+         * is what `holders`, `availability` and `clarifiableBy` all read — so a
+         * release, a reply from outside or a date put *there* invents a member
+         * and hands them the task. This takes no tag and touches neither
+         * holders nor availability; it is kept in the task's own body, between
+         * markers, which is where `bodyWithUntil` explains why.
+         */
+        until: a.string(),
         note: a.string(),
         actorId: a.string(),
         agent: a.string(),

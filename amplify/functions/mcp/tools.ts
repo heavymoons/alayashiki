@@ -222,18 +222,26 @@ const describeFile = `mutation Describe($objectId: String!, $artifactId: String!
   }
 }`
 
-/** The three transitions differ by one optional argument each, and by nothing else. */
-const taskTransition = (field: string, extra?: 'waitingOn' | 'evidence') =>
-  `mutation Transition($objectId: String!, $note: String, ${extra ? `$${extra}: String, ` : ''}$actorId: String, $agent: String, $withLately: Boolean) {
-  ${field}(objectId: $objectId, note: $note, ${extra ? `${extra}: $${extra}, ` : ''}actorId: $actorId, agent: $agent, withLately: $withLately) {
+/**
+ * The three transitions differ by their optional arguments and by nothing else.
+ *
+ * A list rather than one name, because blocking takes two: the person who can
+ * answer and the event being waited for. A document missing one of them drops
+ * that argument silently — GraphQL does not complain about a variable nobody
+ * declared being absent from the call — which is the quietest way for a tool to
+ * accept a value and throw it away.
+ */
+const taskTransition = (field: string, extras: readonly string[] = []) =>
+  `mutation Transition($objectId: String!, $note: String, ${extras.map((extra) => `$${extra}: String, `).join('')}$actorId: String, $agent: String, $withLately: Boolean) {
+  ${field}(objectId: $objectId, note: $note, ${extras.map((extra) => `${extra}: $${extra}, `).join('')}actorId: $actorId, agent: $agent, withLately: $withLately) {
     objectId revisionId updatedAt status
     ${LATELY}
   }
 }`
 
 const claimTask = taskTransition('claimTask')
-const completeTask = taskTransition('completeTask', 'evidence')
-const blockTask = taskTransition('blockTask', 'waitingOn')
+const completeTask = taskTransition('completeTask', ['evidence'])
+const blockTask = taskTransition('blockTask', ['waitingOn', 'until'])
 
 /** The fourth is not a transition: it decides what the task is, so it carries its own state. */
 const clarifyTask = `mutation Clarify($objectId: String!, $status: String!, $criteria: String!,
@@ -251,7 +259,7 @@ const listTasksByTag = `query TaggedTasks($tags: [String], $mine: Boolean, $fini
     limit: $limit, cursor: $cursor, actorId: $actorId) {
     items {
       objectId title snippet tags status dueAt priority holders availability
-      currentRevisionId updatedAt
+      currentRevisionId updatedAt untouchedForDays
     }
     cursor
   }
@@ -262,7 +270,7 @@ const listTasksByStatus = `query StatusTasks($status: String!, $limit: Int, $cur
   listTasks(status: $status, limit: $limit, cursor: $cursor, actorId: $actorId) {
     items {
       objectId title snippet tags status dueAt priority holders availability
-      currentRevisionId updatedAt
+      currentRevisionId updatedAt untouchedForDays
     }
     cursor
   }
@@ -362,9 +370,10 @@ export const orientQuery = `query Orient($limit: Int, $actorId: String, $withIde
     identity { workspaceRef label purpose projectScope describedAt members { count complete } }
     workspaceGuide { objectId title content truncated updatedAt }
     personalGuide { objectId title content truncated updatedAt }
-    myTasks { hasMore items { objectId title status dueAt tags holders availability } }
-    agentQueue { hasMore cursor items { objectId title status dueAt tags holders availability } }
-    inbox { hasMore items { objectId title status dueAt tags holders availability } }
+    myTasks { hasMore items { objectId title status dueAt tags holders availability untouchedForDays } }
+    agentQueue { hasMore cursor items { objectId title status dueAt tags holders availability untouchedForDays } }
+    inbox { hasMore items { objectId title status dueAt tags holders availability untouchedForDays } }
+    waiting { hasMore items { objectId title status dueAt tags holders availability untouchedForDays } }
     myRecent { objectId kind title snippet tags updatedAt lastEditedByActorId }
     recentElsewhere { objectId kind title snippet tags updatedAt lastEditedByActorId }
     vocabulary { namespace tags { tag count } }
@@ -863,16 +872,27 @@ export const tools: Tool[] = [
   {
     name: 'block_task',
     description:
-      'Stop, and hand the task to whoever can unblock it. It moves to waiting and is addressed to ' +
-      'them. This is how you escalate: ask the question here rather than guessing, and rather than ' +
-      'leaving the task looking as though it is still moving. Without waitingOn it simply waits. A ' +
-      'task that is already done is refused: what it closed with is already on record, and a question ' +
-      `about it belongs in a new task. ${STORAGE_RULES}`,
+      'Stop, and say what the task is waiting for. It moves to waiting. Two different things can ' +
+      'be named, and they are not interchangeable: waitingOn is the person who can answer, and the ' +
+      'task is addressed to them — this is how you escalate, by asking the question here rather ' +
+      'than guessing. until is the event that has to happen, as a sentence or a URL, for a task ' +
+      'waiting on a release, a reply from outside or a date, where there is nobody to address it ' +
+      'to. Pass either, both or neither; putting an event in waitingOn invents a member and hands ' +
+      'them your task. Nothing here goes and checks whether the event happened — orient shows you ' +
+      'what is waiting and how many days since anybody touched it, and you decide. A task that is ' +
+      'already done is refused: what it closed with is already on record, and a question about it ' +
+      `belongs in a new task. ${STORAGE_RULES}`,
     inputSchema: {
       type: 'object',
       properties: {
         objectId: { type: 'string' },
         waitingOn: { type: 'string', description: 'The memberId who can answer.' },
+        until: {
+          type: 'string',
+          description:
+            'What has to happen before this can go on. A sentence or a URL, not a member: it ' +
+            'becomes no tag and gives the task to nobody.',
+        },
         note: { type: 'string', description: 'The question, stated so it can be answered.' },
       },
       required: ['objectId'],

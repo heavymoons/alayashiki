@@ -146,6 +146,7 @@ import {
   sealCursor,
   captureProjectTag,
   bodyWithCriteria,
+  bodyWithUntil,
   claimableByAgent,
   clarifiableBy,
   clarifiedTags,
@@ -161,6 +162,7 @@ import {
   offerNeedsCriteria,
   taskAvailability,
   taskStatusEditable,
+  untouchedForDays,
   validateClarification,
   validateCompletes,
   validateDueAt,
@@ -1898,6 +1900,7 @@ const listTasks = async (event: ResolverEvent<TasksArgs>) => {
           availability: taskAvailability({ status, tags, memberId: member.memberId }),
           currentRevisionId: String(object!.currentRevisionId),
           updatedAt: String(object!.updatedAt),
+          untouchedForDays: untouchedForDays(String(object!.updatedAt)),
         }
       }),
     cursor: LastEvaluatedKey ? sealCursor(ref, LastEvaluatedKey) : undefined,
@@ -2152,6 +2155,11 @@ type TaskActionArgs = {
   objectId: string
   note?: string | null
   waitingOn?: string | null
+  /**
+   * Blocking only; see `bodyWithUntil`, which is what keeps it. The condition,
+   * as against `waitingOn`, which is the address.
+   */
+  until?: string | null
   evidence?: string | null
   /** Clarifying only; see `clarifyTask`, which is what fills these in. */
   status?: string | null
@@ -2209,6 +2217,15 @@ const transitionTask = async (
      * address, so it is the one intent that carries arguments of its own.
      */
     clarify?: { criteria: string; forAgent?: boolean | null; dueAt?: string | null }
+    /**
+     * Whether this transition may record what the task is waiting *for*.
+     *
+     * Only `block_task` sets it, and the flag is here rather than the argument
+     * being read unconditionally for the reason `acceptsEvidence` is: an
+     * argument a transition has no use for is an argument a caller can send to
+     * `claim_task` and have silently ignored.
+     */
+    acceptsUntil?: boolean
     line?: (actor: string) => string
   },
 ) => {
@@ -2288,6 +2305,26 @@ const transitionTask = async (
       const rewritten = bodyWithCriteria(body, intent.clarify.criteria)
       // Refused rather than repaired, and refused before anything is written:
       // the body is the only place the task says what it is.
+      if (!rewritten.ok) throw new Error(rewritten.reason)
+      content = rewritten.content
+    }
+
+    /*
+     * What the task is waiting for, written where the transition already
+     * writes.
+     *
+     * After the note line rather than instead of it: the note is the question
+     * as it was asked at this moment and belongs to the history, while the
+     * condition is the one fact about the task that is still true tomorrow — so
+     * blocking a task twice leaves two notes and one condition.
+     *
+     * Refused rather than repaired, as the criteria are. A body whose markers
+     * cannot be read is a body this must not rewrite, and the alternative to
+     * refusing is moving text nobody asked to touch.
+     */
+    const until = intent.acceptsUntil ? event.arguments.until?.trim() || undefined : undefined
+    if (until) {
+      const rewritten = bodyWithUntil(content, until)
       if (!rewritten.ok) throw new Error(rewritten.reason)
       content = rewritten.content
     }
@@ -3271,6 +3308,7 @@ const queryTasksByTag = async (args: {
             availability: taskAvailability({ status, tags, memberId: args.memberId }),
             currentRevisionId: String(object.currentRevisionId),
             updatedAt: String(object.updatedAt),
+            untouchedForDays: untouchedForDays(String(object.updatedAt)),
           },
         })
         if (rows.length > limit) break
@@ -3700,43 +3738,85 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
   const held = new Set(mineTasks.items.map((task) => String(task.objectId)))
   const agentQueueItems = offered.items.filter((task) => !held.has(String(task.objectId)))
 
-  // `byStatusDue` holds the inbox in due order, and undated tasks — which is
-  // every captured one — by when they were captured, oldest first. Oldest is
-  // what an inbox should show: the point of an inbox is to empty it, and newest
-  // first hides exactly what has been going stale.
-  const { Items: inboxFacets } = await client.send(
-    new QueryCommand({
-      TableName: table('TASK_FACET_TABLE'),
-      IndexName: 'byStatusDue',
-      KeyConditionExpression: 'statusDuePk = :pk',
-      ExpressionAttributeValues: { ':pk': statusDuePk(WORKSPACE_ID, 'inbox') },
-      Limit: ORIENT_TASK_LIMIT + 1,
-    }),
+  /*
+   * One status's partition of `byStatusDue`, hydrated, in the order the index
+   * holds it.
+   *
+   * Undated tasks — which is every captured one — sort by when they were
+   * captured, oldest first, and oldest is what both callers want. The point of
+   * an inbox is to empty it, and newest first hides exactly what has been going
+   * stale; the same is true of what is waiting.
+   *
+   * **The page is not re-sorted, and `untouchedForDays` is not what it is
+   * ordered by.** Sorting one truncated page by the number would produce a list
+   * that reads as "longest untouched" and is only the longest untouched of an
+   * arbitrary five — the rule `queryTasksByTag` keeps, for the same reason. The
+   * number is here to say how stale each row is, which is the thing a session
+   * cannot work out for itself; the ordering it would take a full walk to
+   * promise is not promised.
+   */
+  const facetRows = async (status: TaskStatus) => {
+    const { Items } = await client.send(
+      new QueryCommand({
+        TableName: table('TASK_FACET_TABLE'),
+        IndexName: 'byStatusDue',
+        KeyConditionExpression: 'statusDuePk = :pk',
+        ExpressionAttributeValues: { ':pk': statusDuePk(WORKSPACE_ID, status) },
+        Limit: ORIENT_TASK_LIMIT + 1,
+      }),
+    )
+    const ids = (Items ?? []).map((facet) => String(facet.objectId))
+    const objects = ids.length > 0 ? await batchGetObjects(ids) : []
+    const byId = new Map(objects.map((object) => [String(object.objectId), object]))
+    return (Items ?? [])
+      .map((facet) => ({ facet, object: byId.get(String(facet.objectId)) }))
+      // Hydrate, then filter: the index knows nothing about tombstones.
+      .filter((row) => row.object && !row.object.deletedAt)
+      .map(({ facet, object }) => {
+        const tags = (object!.tags ?? []) as string[]
+        const read = String(facet.status)
+        return {
+          objectId: String(facet.objectId),
+          title: String(object!.title),
+          snippet: object!.snippet ? String(object!.snippet) : undefined,
+          tags,
+          status: read,
+          dueAt: facet.dueAt ? String(facet.dueAt) : undefined,
+          priority: facet.priority !== undefined ? Number(facet.priority) : undefined,
+          holders: holdersOf(tags),
+          availability: taskAvailability({ status: read, tags, memberId: member.memberId }),
+          currentRevisionId: String(object!.currentRevisionId),
+          updatedAt: String(object!.updatedAt),
+          untouchedForDays: untouchedForDays(String(object!.updatedAt)),
+        }
+      })
+  }
+
+  const inboxRows = await facetRows('inbox')
+
+  /*
+   * What is waiting, and how long since anybody touched it.
+   *
+   * A blocked task left no trace in orientation unless it happened to be
+   * addressed to the caller: `myTasks` drives on the caller's own `user:` tag,
+   * so a task waiting on somebody else — or, now, on an event rather than a
+   * person — was written and then gone, exactly as an unclaimed offer was
+   * before `agentQueue`. Waiting is the one state that resolves because of
+   * something *outside* this workspace, and nothing here looks outside: there
+   * is no credential to look with, and the rules forbid storing one. Being
+   * shown it again, with the number of days, is what replaces looking.
+   *
+   * Driven by the status partition rather than by a tag, because that is the
+   * whole of the set. Every waiting task is in it, including the ones nobody is
+   * holding, which a tag drive cannot reach.
+   */
+  const waitingRows = (await facetRows('waiting')).filter(
+    // Disjoint from `myTasks` on the same reasoning that keeps `agentQueue`
+    // disjoint from it: the same task under "addressed to you" and under
+    // "waiting" is two headings claiming one row, and a reader cannot tell
+    // which heading was the true one.
+    (row) => !held.has(row.objectId),
   )
-  const inboxIds = (inboxFacets ?? []).map((facet) => String(facet.objectId))
-  const inboxObjects = inboxIds.length > 0 ? await batchGetObjects(inboxIds) : []
-  const inboxById = new Map(inboxObjects.map((object) => [String(object.objectId), object]))
-  const inboxRows = (inboxFacets ?? [])
-    .map((facet) => ({ facet, object: inboxById.get(String(facet.objectId)) }))
-    // Hydrate, then filter: the index knows nothing about tombstones.
-    .filter((row) => row.object && !row.object.deletedAt)
-    .map(({ facet, object }) => {
-      const tags = (object!.tags ?? []) as string[]
-      const status = String(facet.status)
-      return {
-        objectId: String(facet.objectId),
-        title: String(object!.title),
-        snippet: object!.snippet ? String(object!.snippet) : undefined,
-        tags,
-        status,
-        dueAt: facet.dueAt ? String(facet.dueAt) : undefined,
-        priority: facet.priority !== undefined ? Number(facet.priority) : undefined,
-        holders: holdersOf(tags),
-        availability: taskAvailability({ status, tags, memberId: member.memberId }),
-        currentRevisionId: String(object!.currentRevisionId),
-        updatedAt: String(object!.updatedAt),
-      }
-    })
 
   // Mine leads: a member reads mostly what they themselves changed.
   const { Items: mine } = await client.send(
@@ -3818,6 +3898,10 @@ const orient = async (event: ResolverEvent<OrientArgs>) => {
     inbox: {
       items: inboxRows.slice(0, ORIENT_TASK_LIMIT),
       hasMore: inboxRows.length > ORIENT_TASK_LIMIT,
+    },
+    waiting: {
+      items: waitingRows.slice(0, ORIENT_TASK_LIMIT),
+      hasMore: waitingRows.length > ORIENT_TASK_LIMIT,
     },
     myRecent: mineIds
       .map((objectId) => mineObjects.find((object) => String(object.objectId) === objectId))
@@ -6894,6 +6978,12 @@ const route = async (event: ResolverEvent<never>): Promise<unknown> => {
         // Handing it to whoever can unblock it — an agent escalating to a person
         // is exactly this call.
         address: 'argument',
+        // And the other half of what "waiting" means, which this call could not
+        // say until now: `address` takes the person, and this takes the event.
+        // A task waiting on something no member can be asked about — a release,
+        // a reply from outside, a date — used to have to put that in `waitingOn`
+        // and invent a member to hold it.
+        acceptsUntil: true,
         // And not out of `done`, for the reason the other two refuse it: a
         // finished task has already recorded what came of it, and this would
         // quietly make it unfinished again — while addressing it to somebody

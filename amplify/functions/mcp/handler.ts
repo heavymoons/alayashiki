@@ -125,7 +125,14 @@ const authenticate = async (authorization: string | undefined): Promise<Caller |
   }
 }
 
-type OwedRow = { objectId: string; title: string; status: string; dueAt?: string | null }
+type OwedRow = {
+  objectId: string
+  title: string
+  status: string
+  dueAt?: string | null
+  /** Days since the last write. See `untouchedForDays`; it is not days in this status. */
+  untouchedForDays?: number | null
+}
 type OwedList = { items: OwedRow[]; hasMore: boolean; cursor?: string | null }
 
 type OrientationPayload = {
@@ -136,6 +143,7 @@ type OrientationPayload = {
     myTasks?: OwedList | null
     agentQueue?: OwedList | null
     inbox?: OwedList | null
+    waiting?: OwedList | null
     myRecent: { title: string; tags: string[]; updatedAt: string }[]
     recentElsewhere: { title: string; tags: string[]; updatedAt: string }[]
     vocabulary: { namespace: string; tags: { tag: string; count: number }[] }[]
@@ -175,7 +183,15 @@ const owedSection = (
  * something the reader cannot open, claim or finish.
  */
 const owedLine = (row: OwedRow): string =>
-  `- [${row.status}] ${row.objectId} — ${row.title}${row.dueAt ? ` (due ${row.dueAt})` : ''}`
+  `- [${row.status}] ${row.objectId} — ${row.title}${row.dueAt ? ` (due ${row.dueAt})` : ''}` +
+  // Only where it says something. On a row touched today it is noise, and on
+  // every row it would cost the budget a dozen characters a line to repeat
+  // "untouched 0d" — the rows that are cut when the budget runs out are the
+  // ones at the end of the longest list, so a number printed where it means
+  // nothing is paid for by a row nobody sees.
+  (row.untouchedForDays && row.untouchedForDays > 0
+    ? ` (untouched ${row.untouchedForDays}d)`
+    : '')
 
 /**
  * What is owed, and what is going on, as two sets of sections.
@@ -227,6 +243,16 @@ const orientationParts = async (
         'Waiting to be sorted — longest first',
         orient.inbox,
         () => '- … more: list_tasks({status: "inbox"})',
+      ),
+      owedSection(
+        // Said as what it is: a count of days since anybody wrote to the task,
+        // which is the only such number this system can answer. Nothing checks
+        // whether what each one waits for has happened — there is no credential
+        // to check with and the rules forbid keeping one — so the number is the
+        // whole of the prompt, and whoever reads it decides.
+        'Waiting on something — days since each was last touched',
+        orient.waiting,
+        () => '- … more: list_tasks({status: "waiting"})',
       ),
     ].filter((section): section is OwedSection => section !== undefined)
 
