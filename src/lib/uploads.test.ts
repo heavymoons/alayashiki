@@ -171,9 +171,17 @@ describe('which version is the file as it stands', () => {
 describe('whether a failure means the screen is out of date', () => {
   it('recognises a compare-and-swap that lost', () => {
     expect(isStaleWrite('conflict: this object changed since you loaded it')).toBe(true)
-    expect(isStaleWrite('the parent changed while this was being created; re-read and retry')).toBe(
+    // Every sentence `create_node` can refuse with, since it now names the
+    // condition that refused it rather than blaming the parent for all three.
+    expect(isStaleWrite('the parent is gone or is no longer a directory; re-read and retry')).toBe(
       true,
     )
+    expect(
+      isStaleWrite('another change to the tree landed first; nothing was written — re-read and retry'),
+    ).toBe(true)
+    expect(
+      isStaleWrite('this write lost a race with another; nothing was written — re-read and retry'),
+    ).toBe(true)
   })
 
   it('leaves everything else alone', () => {

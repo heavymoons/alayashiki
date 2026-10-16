@@ -1,17 +1,34 @@
 /**
- * Whether a write lost a race, as opposed to failing.
+ * The two ways a transaction says a write lost a race.
  *
- * A single conditional write says so directly; a transaction says it inside
- * `CancellationReasons`, one entry per action, and the SDK does not lift it
- * out. Both have to be recognised in the same place, or a caller would report a
- * conflict as an internal error depending on which shape its write happened to
- * take.
+ * `ConditionalCheckFailed` is the condition this write named being false — the
+ * revision it expected, the tree version it read. `TransactionConflict` is
+ * DynamoDB refusing the transaction because another one was operating on the
+ * same item at the same time, which is not about any condition at all: nothing
+ * was wrong with the write, and the same write sent again is likely to succeed.
+ *
+ * Both mean read again and retry, which is why both belong here. The second was
+ * missing, and the import fence is what made that matter: it appends a
+ * `ConditionCheck` on the `Workspace` row to every transaction that does not
+ * already name it, while every tree write `Update`s that same row for
+ * `treeVersion` — so contention on one item stopped being an edge case and
+ * became the shape of the system. An unrecognised `TransactionConflict` reaches
+ * the caller as an internal error rather than as "try again".
+ *
+ * **This is not based on a local reproduction, and cannot be.** DynamoDB Local
+ * serialises transactions: 320 of them sent 16 at a time against one row all
+ * succeeded, with no conflict of any kind, so the suites here cannot produce
+ * this response and a test asserting the frequency would be asserting a
+ * property of the emulator. What it is based on is what the response means
+ * where it does occur.
  */
+const RACE = /"(ConditionalCheckFailed|TransactionConflict)"/
+
 export const isConflict = (error: unknown): boolean =>
   error instanceof Error &&
   (error.name === 'ConditionalCheckFailedException' ||
     (error.name === 'TransactionCanceledException' &&
-      /ConditionalCheckFailed/.test(
+      RACE.test(
         JSON.stringify((error as { CancellationReasons?: unknown }).CancellationReasons ?? []),
       )))
 
