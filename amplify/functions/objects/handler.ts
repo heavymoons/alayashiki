@@ -5429,6 +5429,16 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
   const tags = mergeMachineTags(event.arguments.tags ?? [], member.memberId)
   const normalizedName = normalizeName(title)
 
+  /*
+   * Held in variables rather than built inline, so the refusal below can find
+   * them by identity. `CancellationReasons` is positional and these two are the
+   * conditions worth telling apart; `indexOf` answers where each one ended up
+   * without anybody counting the actions around them, which is the kind of
+   * count that goes stale the next time one is added.
+   */
+  const parent = parentCheck(parentObjectId)
+  const tree = treeVersionCas(Number(workspace.treeVersion ?? 0))
+
   const items: NonNullable<TransactWriteCommandInput['TransactItems']> = [
     revisionItem({
       objectId,
@@ -5525,12 +5535,12 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
         ConditionExpression: 'attribute_not_exists(objectId)',
       },
     },
-    parentCheck(parentObjectId),
+    parent,
     // The counter counts what is shown, which is what it guards: a directory
     // has to be empty before it can be deleted, and a node nobody can see is
     // not something a person is being stopped from tidying away.
     ...(unlisted ? [] : [childCountDelta(parentObjectId, 1)]),
-    treeVersionCas(Number(workspace.treeVersion ?? 0)),
+    tree,
     ...bodyLiveActions(objectId, body, now),
     ...tagActions(objectId, now, [], tags),
   ]
@@ -5539,9 +5549,43 @@ const createNode = async (event: ResolverEvent<CreateNodeArgs>) => {
     await sendFenced(items)
   } catch (error) {
     if (isConflict(error)) {
-      // Either the parent is gone, is not a directory, or the tree moved while
-      // this was being built. All of them mean: look again.
-      throw new Error('the parent changed while this was being created; re-read and retry')
+      /*
+       * Which of them refused it, because they are not the same thing to know.
+       *
+       * One sentence used to cover three causes and said "the parent changed",
+       * which is false for the common one. `treeVersion` is a single counter on
+       * the `Workspace` row and every structural write commits against it, so
+       * two `create_node` calls under *different* parents refuse each other —
+       * measured: eight at once, one through and seven refused, every one of
+       * them told its parent had changed when nothing about its parent had.
+       * Somebody reading that goes to look at a directory that is exactly as
+       * they left it, and the thing to do — send it again — is what the
+       * sentence talks them out of.
+       *
+       * Read by position, like every other reading of `CancellationReasons`.
+       * The parent is asked about first: a parent that is gone is a reason
+       * retrying will not help, and it is the only one of the three that is
+       * about what the caller asked for. An import hold shares the tree's
+       * action and is already answered by `sendFenced`, so it cannot be what
+       * reaches here.
+       */
+      const reasons =
+        (error as { CancellationReasons?: { Code?: string }[] }).CancellationReasons ?? []
+      const refused = (action: unknown) =>
+        reasons[items.indexOf(action as never)]?.Code === 'ConditionalCheckFailed'
+
+      if (refused(parent)) {
+        throw new Error('the parent is gone or is no longer a directory; re-read and retry')
+      }
+      if (refused(tree)) {
+        throw new Error(
+          'another change to the tree landed first; nothing was written — re-read and retry',
+        )
+      }
+      // Neither condition was false, so this is DynamoDB refusing a
+      // transaction that collided with another one: nothing was wrong with the
+      // write, and sending it again is the whole of what it asks for.
+      throw new Error('this write lost a race with another; nothing was written — re-read and retry')
     }
     throw error
   }
