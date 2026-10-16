@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import {
+  CAPTURE_MAX_ITEMS,
+  COMPLETES_PER_WRITE,
   CONTEXT_DEFAULT_INCLUDES_TASKS,
   CONTEXT_KINDS,
   CONTEXT_TYPES,
@@ -196,9 +198,57 @@ describe('list_tasks refuses what a drive cannot answer', () => {
 describe('the writes that end a phase say what to do with what came back', () => {
   const enders = ['record_finding', 'record_progress'] as const
 
-  it('names the call that closes one of them', () => {
+  it('says the closing happens in this very call', () => {
     for (const name of enders) {
-      expect(toolByName.get(name)?.description).toContain('close it with complete_task')
+      const description = toolByName.get(name)?.description ?? ''
+      expect(description).toContain('name it in completes in this very call')
+    }
+  })
+
+  /*
+   * The point of the whole argument, as a property of the words.
+   *
+   * These descriptions used to say "close it with complete_task", and in six
+   * weeks nothing ever did: by the time the sentence is read the work is over
+   * and a separate call does not get made. Offering both calls would put that
+   * choice back, and the one that loses is the one that needs another turn — so
+   * `complete_task` is deliberately absent from these two, the same way
+   * `claim_task` is.
+   */
+  it('does not send a finished phase off to make a second call', () => {
+    for (const name of enders) {
+      expect(toolByName.get(name)?.description).not.toContain('complete_task')
+    }
+  })
+
+  it('offers completes, capped at what a reply can name', () => {
+    for (const name of enders) {
+      const schema = toolByName.get(name)?.inputSchema as {
+        properties?: { completes?: { maxItems?: number; description?: string } }
+      }
+      // From the constant, so the cap an agent is told and the cap the resolver
+      // enforces cannot come apart — a caller that batches to the number it
+      // read gets the whole batch refused.
+      expect(schema.properties?.completes?.maxItems).toBe(COMPLETES_PER_WRITE)
+      // The one thing an agent cannot work out for itself: there is no evidence
+      // field, and told to say what came of the task it would conclude it
+      // cannot and reach for complete_task instead.
+      expect(schema.properties?.completes?.description).toContain('filled in for you')
+      // And what it means when one comes back unclosed, since the write did
+      // happen and a caller that reads this as a failure writes it again.
+      expect(schema.properties?.completes?.description).toContain('notCompleted')
+    }
+  })
+
+  it('asks for what each closing did, on both documents', () => {
+    // Asserted on the query: a field left out of the selection comes back
+    // absent rather than as an error, so the agent would be told nothing about
+    // a task it asked to have closed and could not tell that from success.
+    for (const field of ['recordProgress', 'recordFinding']) {
+      const document = MCP_DOCUMENTS[field] ?? ''
+      expect(document, field).toContain('$completes: [String]')
+      expect(document, field).toContain('completed')
+      expect(document, field).toContain('notCompleted { objectId reason }')
     }
   })
 
@@ -656,5 +706,83 @@ describe('reading a revision back', () => {
       expect(description).toContain('list_revisions')
       expect(description).toContain('revisionId')
     }
+  })
+})
+
+/**
+ * What `capture` promises about the two shapes a line can arrive in.
+ *
+ * The description is the whole of what decides whether `decided` is ever used:
+ * an agent that reads "capture decides nothing" will keep putting lines in
+ * inbox, which is the state every task in the real workspace was stuck in.
+ */
+describe('capture says it can reach next', () => {
+  const capture = toolByName.get('capture')
+  const schema = () =>
+    capture?.inputSchema as {
+      properties?: {
+        items?: unknown
+        decided?: { items?: { properties?: Record<string, unknown>; required?: string[] } }
+      }
+      required?: string[]
+    }
+
+  it('offers both halves, and requires neither on its own', () => {
+    expect(schema().properties?.items).toBeDefined()
+    expect(schema().properties?.decided).toBeDefined()
+    // A call carrying only decided lines is as complete as one carrying only
+    // items, so requiring `items` would make the new half reachable only by
+    // sending an empty list beside it.
+    expect(schema().required).toBeUndefined()
+  })
+
+  it('asks a decided entry for the line and the criteria together', () => {
+    const entry = schema().properties?.decided?.items
+    expect(Object.keys(entry?.properties ?? {}).sort()).toEqual(['criteria', 'forAgent', 'line'])
+    // `forAgent` is the one that is optional: an offer without criteria is
+    // exactly what the rule about offered tasks refuses, so the pair that must
+    // travel together is required together.
+    expect(entry?.required).toEqual(['line', 'criteria'])
+  })
+
+  it('says where a decided line lands, and that taking it is what next means', () => {
+    expect(capture?.description).toContain('land in next')
+    expect(capture?.description).toContain('forAgent')
+  })
+
+  it('sends a date or a "not now" to the tool that takes them', () => {
+    // `decided` is next and only next. An agent that reads this as the place to
+    // schedule something gets a refusal from a resolver that never saw a date.
+    expect(capture?.description).toContain("clarify_task's job")
+  })
+
+  it('states the line cap from the constant, and that the mix lowers it', () => {
+    // "At most 20 lines" was true of a batch that offered nothing and is a
+    // promise the resolver now breaks for one that does, so the sentence has
+    // to say what moves it.
+    expect(capture?.description).toContain(`at most ${CAPTURE_MAX_ITEMS} lines in all`)
+    expect(capture?.description).toContain('fewer again for every line offered to agents')
+  })
+
+  it('tells an agent what happens to a line it sent both ways', () => {
+    const decided = schema().properties?.decided as { description?: string }
+    expect(decided.description).toContain('written once, as the decided one')
+  })
+
+  it('carries both halves through to the resolver', async () => {
+    callAppSync.mockClear()
+    callAppSync.mockResolvedValue({ items: [] })
+    await capture!.handler(
+      { items: ['undecided'], decided: [{ line: 'decided', criteria: 'green', forAgent: true }] },
+      ctx,
+      0,
+    )
+    const document = String(callAppSync.mock.calls[0]?.[0])
+    expect(document).toContain('$decided: [CapturedDecisionInput]')
+    expect(document).toContain('decided: $decided')
+    expect(callAppSync.mock.calls[0]?.[1]).toMatchObject({
+      items: ['undecided'],
+      decided: [{ line: 'decided', criteria: 'green', forAgent: true }],
+    })
   })
 })

@@ -37,7 +37,12 @@ const MOVED: { rule: string; phrase: string }[] = [
   { rule: 'ask suggest_tags rather than inventing a name', phrase: 'raw material' },
   { rule: 'what you wrote yourself is a note', phrase: 'is a note, not a file' },
   { rule: 'claim only what a row says is available', phrase: 'claim_task only what says available' },
-  { rule: 'capture decides nothing', phrase: 'capture is not the moment to decide' },
+  // What this rule says changed with `decided`: capture is no longer the wrong
+  // place to say what would finish a line, it is the first place. What is still
+  // true — and still only said here — is what happens to a line that arrives
+  // without that: it lands in inbox and waits for somebody.
+  { rule: 'an undecided line decides nothing', phrase: 'decided nothing about' },
+  { rule: 'prefer deciding to leaving it in inbox', phrase: 'that call is the one nobody makes' },
 ]
 
 describe('rules dropped from the instructions are carried by a tool', () => {

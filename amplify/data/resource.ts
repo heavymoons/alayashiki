@@ -1117,6 +1117,18 @@ const schema = a
       openTasks: a.ref('OpenTask').array(),
       moreOpenTasks: a.boolean(),
       /**
+       * The tasks this write closed, and the ones it was asked to close and
+       * could not, each with the reason.
+       *
+       * Both absent when the call named none. A completion runs after this
+       * write has already committed, so it cannot be allowed to fail the write
+       * — which means the only place a caller can learn that one did not happen
+       * is here. A count would not do: "one of three" leaves the caller unable
+       * to tell which two are still open.
+       */
+      completed: a.string().array(),
+      notCompleted: a.ref('NotCompleted').array(),
+      /**
        * What has happened here lately, and the words in use.
        *
        * Absent whenever it could not be assembled inside its deadline, and
@@ -1138,6 +1150,38 @@ const schema = a
       objectId: a.string().required(),
       title: a.string().required(),
       status: a.string().required(),
+    }),
+
+    /**
+     * A task a write was asked to close and did not, with what stopped it.
+     *
+     * Named rather than counted, and the reason is the task's own rather than
+     * one sentence covering every way this can go: already finished, deleted,
+     * not a task and not there at all are four different things for the caller
+     * to do next.
+     */
+    NotCompleted: a.customType({
+      objectId: a.string().required(),
+      reason: a.string().required(),
+    }),
+
+    /**
+     * A captured line the caller already knows what to do with.
+     *
+     * Its own type, and an input one — Amplify generates
+     * `CapturedDecisionInput` from this for `capture`'s argument — because the
+     * three fields belong together: a line offered to agents without criteria
+     * is exactly what the one rule about offered tasks refuses, so the pair
+     * travels in one structure rather than as parallel arrays a caller could
+     * send at different lengths.
+     */
+    CapturedDecision: a.customType({
+      /** One line, one task. What the task is. */
+      line: a.string().required(),
+      /** What would make it finished, stated so somebody else could tell. */
+      criteria: a.string().required(),
+      /** Whether agents may take it: `context:agent`, and nothing else. */
+      forAgent: a.boolean(),
     }),
 
     /**
@@ -1635,6 +1679,18 @@ const schema = a
        */
       mayReplace: a.string().array(),
       placement: a.ref('PlacementAdvice'),
+      /**
+       * The tasks this write closed, and the ones it was asked to close and
+       * could not, each with the reason.
+       *
+       * Both absent when the call named none. A completion runs after this
+       * write has already committed, so it cannot be allowed to fail the write
+       * — which means the only place a caller can learn that one did not happen
+       * is here. A count would not do: "one of three" leaves the caller unable
+       * to tell which two are still open.
+       */
+      completed: a.string().array(),
+      notCompleted: a.ref('NotCompleted').array(),
       /**
        * Tasks still open under these anchors, newest first, and whether any
        * were left out.
@@ -2336,6 +2392,17 @@ const schema = a
         /** Where this was *first* recorded, when writing a copy of it. */
         originRef: a.string(),
         originObjectId: a.string(),
+        /**
+         * The tasks this finished, by objectId — the ones the previous reply's
+         * `openTasks` named. Each is closed with what this call wrote as the
+         * evidence of what came of it.
+         *
+         * At most `COMPLETES_PER_WRITE`, refused before anything is written. A
+         * task that cannot be closed comes back in `notCompleted` instead: the
+         * write has committed by then, and failing it would have the caller
+         * write it again.
+         */
+        completes: a.string().array(),
         actorId: a.string(),
         agent: a.string(),
         /** False when the caller has no time for the `lately` block. Absent means it does. */
@@ -2567,8 +2634,27 @@ const schema = a
     capture: a
       .mutation()
       .arguments({
-        /** One line per task. An item containing newlines becomes several. */
-        items: a.string().array().required(),
+        /**
+         * One line per task, for the lines nobody has decided anything about.
+         * An item containing newlines becomes several.
+         *
+         * No longer required, and that is the whole of what `decided` changed
+         * about it: a call carrying only decided lines would otherwise have to
+         * send an empty list to say so. Both empty is still refused — by the
+         * resolver, which is where "there is nothing to capture" has always
+         * been said.
+         */
+        items: a.string().array(),
+        /**
+         * The lines the caller can already say what would finish. These land in
+         * `next` rather than `inbox`, carrying their criteria at the top of the
+         * body, and `context:agent` where `forAgent` says so.
+         *
+         * `next` only. A date, or a decision that something is not for now, is
+         * `clarifyTask`'s — this is one judgement capture will take, not a
+         * route into every status.
+         */
+        decided: a.ref('CapturedDecision').array(),
         /**
          * Where these are filed: `repo:`, `url:` or `project:` tags, the same
          * ones `findContext` takes and kept as they are given. How many lines
@@ -2769,6 +2855,17 @@ const schema = a
          * project, and a tag per call would reach the forty-tag cap.
          */
         anchors: a.string().array(),
+        /**
+         * The tasks this finished, by objectId — the ones the previous reply's
+         * `openTasks` named. Each is closed with what this call wrote as the
+         * evidence of what came of it.
+         *
+         * At most `COMPLETES_PER_WRITE`, refused before anything is written. A
+         * task that cannot be closed comes back in `notCompleted` instead: the
+         * write has committed by then, and failing it would have the caller
+         * write it again.
+         */
+        completes: a.string().array(),
         actorId: a.string(),
         agent: a.string(),
         /** False when the caller has no time for the `lately` block. Absent means it does. */
