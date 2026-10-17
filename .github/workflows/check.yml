@@ -1,6 +1,6 @@
 # What every push and every pull request has to pass.
 #
-# Four jobs, and their names are a contract: branch protection names the checks
+# Five jobs, and their names are a contract: branch protection names the checks
 # it requires, so renaming one here silently removes it from what a merge waits
 # for. Add a job rather than rename one.
 #
@@ -19,6 +19,15 @@
 # starts before the container is listening reports every integration test
 # skipped and goes green having checked nothing. So the job waits for an answer
 # before it runs anything, and gives up rather than waiting forever.
+#
+# **`audit` fails on a critical advisory and on nothing else**, which is what
+# makes it worth having rather than worth muting. The dependency graph of an
+# Amplify project carries a standing count of high and moderate findings in the
+# CLI's own codegen chain, with no published fix for some of them; a job that
+# went red for those would be red on every run from the day it was added, and a
+# check that is always red is a check nobody reads. Critical is the level this
+# repository can actually keep at zero — `DEVELOPMENT.md` carries the list of
+# what is held below it and why — so a failure here means something new.
 #
 # **`lint` and `build` need an `amplify_outputs.json`, and no checkout has one.**
 # It is deployment output, never tracked, and the app imports it: `tsc` cannot
@@ -76,6 +85,23 @@ jobs:
       - name: Stand in for the deployment's outputs
         run: cp .github/ci/outputs.json amplify_outputs.json
       - run: pnpm build
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm audit
+      # Printed whatever the gate decided, because the number below critical is
+      # the thing somebody reviewing a dependency change wants to see and it is
+      # not in the exit code.
+      - name: the whole count, for the record
+        if: always()
+        run: pnpm audit || true
 
   integration:
     runs-on: ubuntu-latest

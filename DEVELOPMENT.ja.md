@@ -93,15 +93,16 @@ worker を増やしてもデータベースが速く答えるようにはなら�
 ## CI
 
 [.github/workflows/check.yml](.github/workflows/check.yml) は `main` への push と
-すべての pull request で、4つの job として動きます。
+すべての pull request で、5つの job として動きます。
 
 - `unit` — `pnpm test`
 - `lint` — `pnpm lint`
 - `build` — `pnpm build`
+- `audit` — `pnpm audit --audit-level critical`、および結果にかかわらず件数の出力
 - `integration` — `pnpm ddb:start`、DynamoDB Local が応答するまでの待機、
   `pnpm test:integration`、そして何があっても `pnpm ddb:stop`
 
-**この4つの名前が required check です。** branch protection は名前で参照するので、
+**これらの名前が required check です。** branch protection は名前で参照するので、
 job の名前を変えると、何も失敗しないまま merge が待つ対象から外れます。どの job も
 Node のバージョンを [.nvmrc](.nvmrc) から取り、`--frozen-lockfile` でインストールします。
 
@@ -118,6 +119,47 @@ Node のバージョンを [.nvmrc](.nvmrc) から取り、`--frozen-lockfile` �
 checkout には存在しないからです。値はプレースホルダです。コードが名前で読んでいる
 プロパティだけを持たせてあるので、変更が別のプロパティを読み始めると `lint` が
 `Property '…' does not exist` で落ちます。そのプロパティをそこへ足してください。
+
+## `pnpm audit` が言うことと、それにどう対応するか
+
+このリポジトリの `pnpm audit` は一定数の警告を常に報告しますが、その数は「侵入経路の数」
+ではありません。ほぼすべてが `@aws-amplify/backend-cli` の依存グラフ — コード生成器、
+スキーマ取り込み、CDK ツールキット — の中にあり、それらは開発機か Amplify のビルドで動く
+だけで、デプロイされた Lambda やブラウザが読むものの中では動きません。
+
+**ゲートは `critical` で、そこはゼロに保ちます。** high と moderate で落とす job は、
+足した日から赤のままになります（修正版が公開されていないものがあるため）。常に赤い check は
+誰も読みません。なので CI の `pnpm audit` は critical で落ち、残りは出力するだけです。
+新しい critical が出たら、それは何かが起きたということです。
+
+### 保留しているものと、その理由
+
+下のすべては `@aws-amplify/backend-cli` か `@aws-amplify/backend`（`ampx` とその
+コード生成）経由でしか到達せず、入力はこのリポジトリが書いたもの — 自前の GraphQL
+スキーマ、自前の設定 — だけです。メンバーや訪問者が渡せるものを解析する経路はありません。
+
+| package | 入っている版 | advisory が要求する版 | 保留の理由 |
+| --- | --- | --- | --- |
+| `braces` | 3.0.3 | — | **修正版が存在しない。** 3.0.3 が最新で、advisory はそれを含む。CDK ツールキット配下の `micromatch` → `fast-glob` 経由 |
+| `immutable` | 3.7.6 | 3.8.4 | Amplify の model generator 内、`@ardatan/relay-compiler` の transitive 依存へのマイナー更新。デプロイなしでは検証できず、生成器が読むのは自前のスキーマ |
+| `lodash` | 4.17.23 | 4.18.0 | 同じ経路、`@graphql-codegen/plugin-helpers` 経由。4.18 は 4.17 が数年続いた後の最初のマイナーで、advisory は `_.template` が悪意ある文字列をコンパイルする話 |
+| `mysql2` | 3.9.9 | 3.22.0 | データソースが MySQL/Postgres のプロジェクト向けの Amplify SQL スキーマ取り込み。このプロジェクトにそれは無く、コードが動かない。advisory は MySQL サーバーがクライアントに何をできるかの話 |
+| `csv-parse` | 5.6.0 | 7.0.2 | 同じ取り込み系。修正版はメジャー2つ先 |
+| `@graphql-tools/utils` | 1つが 12.0.0 | 12.0.1 | 4つのメジャー系列に6コピー入っており、脆弱なものは `appsync-modelgen-plugin` 経由 |
+
+どの行も判断は同じです。デプロイのツールチェーンへの版上げは、**ここでは何もテストしない**
+変更（CI は `ampx` を実行せず、どのテストも実行しない）であり、相手は到達しない advisory
+です。取ることは、存在しないリスクのために検証できないデプロイを賭けることになります。
+
+`handlebars` だけは例外で、[package.json](package.json) の override で固定しています。
+修正が同じマイナー内のパッチで、critical 2件がこれで消えたためです。
+
+### 次に見直すとき
+
+`pnpm audit` を実行して上の表と比べます。表に**無い**ものが新しいもので、新しいものへの
+最初の問いは「2つの世界のどちらにあるか」です — デプロイされた関数とブラウザの bundle か、
+`ampx` とテストランナーか。`pnpm why <package>` が答え、その答えが、緊急なのか表に
+加えるものなのかを決めます。
 
 ## sandbox
 
