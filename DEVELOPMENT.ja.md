@@ -98,7 +98,9 @@ worker を増やしてもデータベースが速く答えるようにはなら�
 - `unit` — `pnpm test`
 - `lint` — `pnpm lint`
 - `build` — `pnpm build`
-- `audit` — `pnpm audit --audit-level critical`、および結果にかかわらず件数の出力
+- `audit` — `pnpm audit:critical`、および結果にかかわらず件数の出力。スクリプト名が
+  `audit` ではなく `audit:critical` なのは、`pnpm audit` が組み込みコマンドで、同名の
+  スクリプトを隠してしまうためです
 - `integration` — `pnpm ddb:start`、DynamoDB Local が応答するまでの待機、
   `pnpm test:integration`、そして何があっても `pnpm ddb:stop`
 

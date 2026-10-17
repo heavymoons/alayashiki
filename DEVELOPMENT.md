@@ -105,8 +105,9 @@ wait longer for it.
 - `unit` — `pnpm test`
 - `lint` — `pnpm lint`
 - `build` — `pnpm build`
-- `audit` — `pnpm audit --audit-level critical`, and the full count printed
-  whatever that decided
+- `audit` — `pnpm audit:critical`, and the full count printed whatever that
+  decided. The script is named `audit:critical` rather than `audit` because
+  `pnpm audit` is a built-in command and would shadow a script of that name
 - `integration` — `pnpm ddb:start`, a wait until DynamoDB Local answers, then
   `pnpm test:integration`, and `pnpm ddb:stop` whatever happened
 
@@ -141,8 +142,8 @@ in a deployed Lambda or in anything the browser loads.
 **The gate is `critical`, and the repository keeps that at zero.** A job that
 failed on high and moderate would have been red from the day it was added and
 stayed red, because some of those have no published fix at all; a check that is
-always red is a check nobody reads. So `pnpm audit` in CI fails on critical and
-prints the rest. A new critical means something happened.
+always red is a check nobody reads. So the CI job fails on critical and prints
+the rest. A new critical means something happened.
 
 ### What is held, and why
 

@@ -95,10 +95,14 @@ jobs:
           node-version-file: .nvmrc
       - run: corepack enable
       - run: pnpm install --frozen-lockfile
-      - run: pnpm audit
-      # Printed whatever the gate decided, because the number below critical is
-      # the thing somebody reviewing a dependency change wants to see and it is
-      # not in the exit code.
+      # `audit:critical`, and the name matters: `pnpm audit` is a built-in
+      # command, so a script called `audit` is shadowed by it and never runs.
+      # This job failed the first time it ran for exactly that reason — the
+      # built-in takes no level and fails on any advisory at all.
+      - run: pnpm audit:critical
+      # Printed whatever the gate decided, because the count below critical is
+      # what somebody reviewing a dependency change wants to see and it is not
+      # in the exit code. This one is the built-in, deliberately.
       - name: the whole count, for the record
         if: always()
         run: pnpm audit || true

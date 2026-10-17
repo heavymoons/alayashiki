@@ -22,7 +22,7 @@
     "test": "vitest run --exclude \"**/*.integration.test.ts\"",
     "test:integration": "vitest run -c vitest.integration.config.ts",
     "test:watch": "vitest",
-    "audit": "pnpm audit --audit-level critical",
+    "audit:critical": "pnpm audit --audit-level critical",
     "hook:install": "node scripts/install-hook.mjs"
   },
   "dependencies": {
