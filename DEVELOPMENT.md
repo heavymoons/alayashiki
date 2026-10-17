@@ -100,15 +100,18 @@ wait longer for it.
 ## CI
 
 [.github/workflows/check.yml](.github/workflows/check.yml) runs on every push to
-`main` and on every pull request, as four jobs:
+`main` and on every pull request, as five jobs:
 
 - `unit` — `pnpm test`
 - `lint` — `pnpm lint`
 - `build` — `pnpm build`
+- `audit` — `pnpm audit:critical`, and the full count printed whatever that
+  decided. The script is named `audit:critical` rather than `audit` because
+  `pnpm audit` is a built-in command and would shadow a script of that name
 - `integration` — `pnpm ddb:start`, a wait until DynamoDB Local answers, then
   `pnpm test:integration`, and `pnpm ddb:stop` whatever happened
 
-**Those four names are the required checks.** Branch protection refers to them
+**Those names are the required checks.** Branch protection refers to them
 by name, so renaming a job removes it from what a merge waits for, without
 anything failing to say so. Every job takes its Node version from
 [.nvmrc](.nvmrc) and installs with `--frozen-lockfile`.
@@ -127,6 +130,53 @@ green having checked nothing. The wait gives up after sixty seconds.
 has one. Its values are placeholders. It carries only the properties the code
 reads by name, so if a change starts reading another, `lint` fails with
 `Property '…' does not exist` — add that property there.
+
+## What `pnpm audit` says, and what is done about it
+
+`pnpm audit` on this repository reports a standing count, and the count is not a
+count of ways in. Nearly every finding is in the dependency graph of
+`@aws-amplify/backend-cli` — the code generators, the schema importer, the CDK
+toolkit — which runs on a developer's machine or in an Amplify build, and never
+in a deployed Lambda or in anything the browser loads.
+
+**The gate is `critical`, and the repository keeps that at zero.** A job that
+failed on high and moderate would have been red from the day it was added and
+stayed red, because some of those have no published fix at all; a check that is
+always red is a check nobody reads. So the CI job fails on critical and prints
+the rest. A new critical means something happened.
+
+### What is held, and why
+
+Everything below is reached only through `@aws-amplify/backend-cli` or
+`@aws-amplify/backend` — `ampx` and its code generation — and every one of them
+is fed input this repository authors: our own GraphQL schema, our own
+configuration. None of it parses anything a member or a visitor can supply.
+
+| package | installed | advisory needs | why it is held |
+| --- | --- | --- | --- |
+| `braces` | 3.0.3 | — | **No fix exists.** 3.0.3 is the latest release and the advisory covers it. Reached through `micromatch` → `fast-glob` under the CDK toolkit. |
+| `immutable` | 3.7.6 | 3.8.4 | A minor bump to a transitive dependency of `@ardatan/relay-compiler`, inside Amplify's model generator. The jump is not verifiable without a deploy, and the generator reads our schema. |
+| `lodash` | 4.17.23 | 4.18.0 | Same chain, through `@graphql-codegen/plugin-helpers`. 4.18 is the first minor after years of 4.17, and the advisory is about `_.template` compiling a hostile string. |
+| `mysql2` | 3.9.9 | 3.22.0 | Amplify's SQL schema importer, for projects whose data source is a MySQL or Postgres database. This one has none, so the code never runs — and the advisory is about what a MySQL server can do to its client. |
+| `csv-parse` | 5.6.0 | 7.0.2 | The same importer. The fix is two major versions away. |
+| `@graphql-tools/utils` | one copy at 12.0.0 | 12.0.1 | Six copies are installed across four major lines; the vulnerable one is reached through `appsync-modelgen-plugin`. |
+
+The judgement in each row is the same: a version bump on the deploy toolchain is
+a change **nothing here tests** — CI does not run `ampx`, and neither does any
+test — against an advisory that is not reachable. Taking it would be trading a
+deploy nobody can verify for a risk that is not present.
+
+`handlebars` was the exception and is pinned by an override in
+[package.json](package.json): the fix was a patch inside the same minor, and it
+cleared both of the criticals.
+
+### When this needs looking at again
+
+Run `pnpm audit` and compare against the table. A finding **not** in it is new,
+and the first question about a new one is which of the two worlds it is in: the
+deployed functions and the browser bundle, or `ampx` and the test runner. `pnpm
+why <package>` answers that, and the answer decides whether it is urgent or
+whether it belongs in the table.
 
 ## A sandbox
 
