@@ -209,11 +209,10 @@ for (const [variable, model] of Object.entries(bootstrapTables)) {
 }
 
 /**
- * The object writer needs the tables its transaction spans, and the `Member`
- * table it resolves the caller against on every request.
+ * The object writer needs the tables its transaction spans — and `Member` is
+ * not one of them, which is why it is granted on its own below.
  */
 const objectTables = {
-  MEMBER_TABLE: 'Member',
   // The tree serialises structural change on `Workspace.treeVersion`.
   WORKSPACE_TABLE: 'Workspace',
   OBJECT_TABLE: 'Object',
@@ -246,6 +245,38 @@ for (const [variable, model] of Object.entries(objectTables)) {
   table.grantReadWriteData(backend.objects.resources.lambda)
   grantIndexQuery(backend.objects.resources.lambda, model)
 }
+
+/**
+ * Who the caller is, read and never written.
+ *
+ * `Member` is the authority on role and status — it is what says a key belongs
+ * to somebody active rather than banned, and what says who may ask for a purge.
+ * This function resolves the caller against it on every single request and
+ * changes it never: membership is granted, promoted and revoked through the
+ * `members` function, which is a different function with a different surface.
+ *
+ * It was granted here through the same loop as the tables a write spans, so
+ * `grantReadWriteData` gave the content writer the ability to add a member,
+ * promote one to administrator and lift a ban. Nothing reachable through this
+ * API does any of that; what the grant decided is what a *compromise* of this
+ * function, or of its execution credentials, would be able to reach — and the
+ * answer was the authorisation table.
+ *
+ * Two actions, named, because the helper grants the shape it is named after
+ * rather than the shape that is wanted. `GetItem` is the caller's own row, by
+ * key, twice over — once for every request and once more where a purge asks
+ * whether a person is active. `Query` is the count of active members, which
+ * reads the one partition the table has with a filter on `status`: a base-table
+ * query, with no index, because membership is not indexed by status. No
+ * `grantIndexQuery` either, for the same reason.
+ */
+backend.objects.addEnvironment('MEMBER_TABLE', tables['Member']!.tableName)
+backend.objects.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:GetItem', 'dynamodb:Query'],
+    resources: [tables['Member']!.tableArn],
+  }),
+)
 
 /*
  * Read-only, and the one table in this function's reach that it never writes.
@@ -409,7 +440,6 @@ backend.data.resources.cfnResources.amplifyDynamoDbTables['Artifact']!.timeToLiv
 }
 
 const artifactTables = {
-  MEMBER_TABLE: 'Member',
   OBJECT_TABLE: 'Object',
   REVISION_TABLE: 'ObjectRevision',
   FILE_FACET_TABLE: 'FileFacet',
@@ -423,6 +453,22 @@ for (const [variable, model] of Object.entries(artifactTables)) {
   backend.artifacts.addEnvironment(variable, table.tableName)
   table.grantReadWriteData(backend.artifacts.resources.lambda)
 }
+
+/**
+ * Who the caller is, and one action to find out.
+ *
+ * The same rule as the object writer's `Member` grant above, and narrower: this
+ * function reads the caller's own row by key to check that they are an active
+ * member, and asks the table nothing else. It counts no members, so it does not
+ * even need `Query`.
+ */
+backend.artifacts.addEnvironment('MEMBER_TABLE', tables['Member']!.tableName)
+backend.artifacts.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:GetItem'],
+    resources: [tables['Member']!.tableArn],
+  }),
+)
 
 /**
  * The `Workspace` row, to condition on and never to write.
