@@ -339,6 +339,7 @@ const recordFinding = `mutation Finding($anchors: [String]!, $type: String!, $ti
     holds: $holds, subject: $subject, originRef: $originRef, originObjectId: $originObjectId,
     completes: $completes, actorId: $actorId, agent: $agent, withLately: $withLately) {
     objectId revisionId updatedAt supersededObjectIds supersededTitles mayReplace
+    notSuperseded { objectId reason }
     placement { advice canonicalIn copyTo determined }
     openTasks { objectId title status }
     moreOpenTasks
@@ -1389,7 +1390,11 @@ export const tools: Tool[] = [
       `refuses it: a ${EVENT_TYPE} entry is what happened, record_progress appends it to the ` +
       'project\'s one work log, and nothing retires it. Anything previously recorded as current for the same ' +
       'anchors, type and subject is marked superseded automatically, and the new entry links back ' +
-      'to it, so nobody has to remember to retire the old one. ' +
+      'to it, so nobody has to remember to retire the old one. Anything it could not retire comes ' +
+      'back in notSuperseded with the reason, and that one matters: two findings both saying they ' +
+      'are current about one subject leave the next reader unable to choose. The next finding ' +
+      'about that subject retires both, or you can do it now with update_object, taking ' +
+      'status:current off the one that is out of date. ' +
       'Keep one living document per subject and record a new version when it changes, rather than ' +
       'adding a second document beside it — every earlier version stays readable in the revision ' +
       'history, so consolidating loses nothing. Open with a paragraph that stands on its own: that ' +

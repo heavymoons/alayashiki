@@ -496,6 +496,107 @@ describe.skipIf(!available)('two findings born at the same instant', () => {
   })
 })
 
+describe.skipIf(!available)('a retirement that did not happen', () => {
+  /**
+   * Failing the retirement and nothing else.
+   *
+   * Both the new finding's creation and the retirement are transactions on the
+   * `Object` table, so counting them would break whichever came first. The
+   * retirement is the one that *updates* a row that already exists, and the row
+   * it updates is named — so the request itself says which transaction this is,
+   * rather than the test guessing from its position.
+   */
+  const failTheRetirementOf = (objectId: string) => {
+    proxy.onRequest = (event) => {
+      if (event.operation !== 'TransactWriteItems') return
+      const items = (event.body?.TransactItems ?? []) as {
+        Update?: { TableName?: string; Key?: { objectId?: { S?: string } } }
+      }[]
+      const retiring = items.some(
+        (item) =>
+          item.Update?.TableName === tableName('Object', suffix) &&
+          item.Update?.Key?.objectId?.S === objectId,
+      )
+      if (retiring) throw new Error('the retirement could not be written')
+    }
+  }
+
+  it('says which one it could not retire, and leaves nothing disagreeing', async () => {
+    const ANCHOR = 'repo:retirement-failed'
+    const first = await finding([ANCHOR], 'rollout')
+
+    failTheRetirementOf(first.objectId)
+    const second = (await finding([ANCHOR], 'rollout')) as Recorded & {
+      notSuperseded?: { objectId: string; reason: string }[]
+    }
+    proxy.onRequest = undefined
+
+    /*
+     * The gap this closes. The reply used to name only what was retired, and a
+     * caller never saw the candidates — so three names said nothing about a
+     * fourth that failed, while a comment at the throw claimed the shortfall
+     * was "visible to the caller in the same breath".
+     */
+    expect(second.supersededObjectIds ?? []).toEqual([])
+    expect((second.notSuperseded ?? []).map((row) => row.objectId)).toEqual([first.objectId])
+    expect(second.notSuperseded?.[0]?.reason).toContain('could not be written')
+
+    // Two current findings about one subject, which is the thing worth being
+    // told about — and nothing inconsistent, which is why being told is enough.
+    // The index row comes off in the same transaction that marks the tags, so a
+    // failure leaves both saying the same thing.
+    expect(await isCurrent(first.objectId)).toBe(true)
+    expect(await isCurrent(second.objectId)).toBe(true)
+    expect(await indexOf(first.objectId)).toEqual([`${ANCHOR}|research|rollout`])
+    expect(await disagreements()).toEqual([])
+
+    // The new finding links back to it regardless: the backlink is written with
+    // the finding, from the candidates, not from what the retirements managed.
+    expect(await tagsOf(second.objectId)).toContain(`objectId:${first.objectId}`)
+  })
+
+  it('is repaired by the next finding about that subject', async () => {
+    const ANCHOR = 'repo:retirement-heals'
+    const first = await finding([ANCHOR], 'rollout')
+
+    failTheRetirementOf(first.objectId)
+    const second = await finding([ANCHOR], 'rollout')
+    proxy.onRequest = undefined
+
+    // The same mechanism two findings written in the same instant rely on,
+    // pinned here for the path where a write failed rather than where two races
+    // crossed: an exact partition holds both, so the intersection names both.
+    const third = await finding([ANCHOR], 'rollout')
+    expect((third.supersededObjectIds ?? []).sort()).toEqual(
+      [first.objectId, second.objectId].sort(),
+    )
+    expect(await disagreements()).toEqual([])
+  })
+
+  it('is repaired now by update_object, which is what the tool says to do', async () => {
+    const ANCHOR = 'repo:retirement-by-hand'
+    const first = await finding([ANCHOR], 'rollout')
+
+    failTheRetirementOf(first.objectId)
+    await finding([ANCHOR], 'rollout')
+    proxy.onRequest = undefined
+
+    // Named in `record_finding`'s own description, because waiting for the next
+    // finding is not always an option — the duplicate is read in the meantime,
+    // and a reader cannot choose between two things both claiming to be current.
+    const stale = await read(first.objectId)
+    await call('updateObject', {
+      objectId: first.objectId,
+      expectedRevisionId: stale.currentRevisionId,
+      tags: stale.tags.filter((tag) => tag !== 'status:current'),
+    })
+
+    expect(await isCurrent(first.objectId)).toBe(false)
+    expect(await indexOf(first.objectId)).toEqual([])
+    expect(await disagreements()).toEqual([])
+  })
+})
+
 describe.skipIf(!available)('the other doors onto a finding’s tags', () => {
   it('follows an ordinary edit that changes nothing the index keys on', async () => {
     const written = await finding(['repo:doors-edit'], 'rollout')
