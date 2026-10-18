@@ -506,6 +506,16 @@ export const OBJECT_KINDS = ['note', 'task', 'file', 'directory'] as const
 export type ObjectKind = (typeof OBJECT_KINDS)[number]
 
 /**
+ * What a title search reads when the caller does not say.
+ *
+ * `byKindTitle` holds all four kinds, so any of them can be asked for. These
+ * two are what somebody looking for something they wrote means: a file is found
+ * in the tree it was put in, and a directory is part of that tree rather than a
+ * thing with a body to read.
+ */
+export const TITLE_SEARCH_DEFAULT_KINDS: readonly ObjectKind[] = ['note', 'task']
+
+/**
  * What a task is waiting on, in GTD's terms.
  *
  * `byStatusDue` partitions on this, so each value is a list someone actually

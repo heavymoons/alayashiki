@@ -17,7 +17,9 @@ import {
   MAX_SUGGEST_LOOKUPS_IN_FLIGHT,
   MAX_VIEWABLE_IMAGE_BYTES,
   MIXED_ANSWER_FILE_LIMIT,
+  OBJECT_KINDS,
   TASK_STATUSES,
+  TITLE_SEARCH_DEFAULT_KINDS,
 } from '../../shared/constants'
 import { carryableBytes, inspectImage } from '../../shared/images'
 import { callAppSync } from './appsync'
@@ -446,6 +448,14 @@ const listObjects = `query List($kind: String!, $limit: Int, $cursor: String, $a
   }
 }`
 
+const searchTitles = `query SearchTitles($prefix: String!, $kinds: [String], $limit: Int,
+  $cursor: String, $actorId: String) {
+  searchTitles(prefix: $prefix, kinds: $kinds, limit: $limit, cursor: $cursor, actorId: $actorId) {
+    items { objectId kind title snippet tags currentRevisionId updatedAt lastEditedByActorId }
+    cursor
+  }
+}`
+
 const getObject = `query Get($objectId: String!, $revisionId: String, $actorId: String) {
   readObject(objectId: $objectId, revisionId: $revisionId, actorId: $actorId) {
     objectId kind title content revisionId redactedAt deletedAt
@@ -531,6 +541,7 @@ export const MCP_DOCUMENTS: Record<string, string> = {
   renameNode,
   retag: retagMutation,
   reviewVocabulary,
+  searchTitles,
   updateObject,
 }
 
@@ -1550,6 +1561,50 @@ export const tools: Tool[] = [
     },
     readOnly: true,
     handler: async (args, ctx) => callAppSync(listObjects, { ...args, actorId: ctx.actorId }),
+  },
+  {
+    // `search_titles`, not `search`: the name is the first thing read and the
+    // only part that is read every time, so it says what is searched. A tool
+    // called `search` promises the thing this cannot do, and the correction
+    // would be in a description nobody re-reads.
+    name: 'search_titles',
+    description:
+      'Find a note or task by the beginning of its title, for when you know roughly what it was ' +
+      'called. Pass prefix — the first characters, capitalised however you like — and the matches ' +
+      'come back in title order, titles and snippets only; call get_object for a body. ' +
+      '**It matches the start of a title and nothing else.** "design" finds "Design notes" and ' +
+      'does not find "The design notes": the middle of a title is not matched, and no body text ' +
+      'is searched at all — nothing here indexes bodies, so a word that appears only inside a ' +
+      'note cannot be found by this or by any other call. An empty answer therefore means ' +
+      'nothing starts with those characters, not that nothing here is about them. ' +
+      'Three tools answer three different questions: find_context says what is already recorded ' +
+      'about a repo, a URL or a project and is the one to call before planning work; list_objects ' +
+      'says what is here, newest first; this one says where the thing you half-remember the name ' +
+      'of went. If you are looking for work on a subject rather than for one object, use ' +
+      'find_context. ' +
+      'kinds defaults to ["note","task"] — name file or directory to search those titles instead, ' +
+      'though a file is more easily found with list_directory. A prefix that is blank, or only ' +
+      'whitespace, is refused rather than read as everything. Pass the returned cursor to ' +
+      'continue; a short page is normal, and only a missing cursor means there is no more.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prefix: {
+          type: 'string',
+          description: 'The first characters of the title. Case and width do not matter.',
+        },
+        kinds: {
+          type: 'array',
+          items: { type: 'string', enum: [...OBJECT_KINDS] },
+          description: `Which kinds to search. Defaults to ${TITLE_SEARCH_DEFAULT_KINDS.join(' and ')}.`,
+        },
+        limit: { type: 'integer', description: 'Up to 100. Defaults to 25.' },
+        cursor: { type: 'string', description: 'Cursor from a previous call.' },
+      },
+      required: ['prefix'],
+    },
+    readOnly: true,
+    handler: async (args, ctx) => callAppSync(searchTitles, { ...args, actorId: ctx.actorId }),
   },
   {
     name: 'list_revisions',
