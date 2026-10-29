@@ -2081,6 +2081,129 @@ export const withoutLately = (value: unknown): Record<string, unknown> | undefin
 }
 
 /**
+ * The page fields that carry the news (#123 §2), apart from the object ones.
+ *
+ * A list of its own rather than more names in `FIELDS_CARRYING_LATELY`,
+ * because the block is a different block: its rows are pages, read back with
+ * `read_page` by `pageId`, and its vocabulary is keywords, where the other's
+ * rows are objects read with `get_object` and its vocabulary is tags. Every
+ * gate in front of it is the same — who the caller is, `withLately`, the
+ * deadline, the byte cap, and the MCP layer dropping it when a payload cannot
+ * carry it — and only what is packed differs. When the tools move onto these
+ * fields (stage 2b), the object list goes, and this one is what is left.
+ *
+ * The writes an agent makes while working, and `pagesLinking`, which is the
+ * search an agent makes before working, as `findContext` was. Deleting is out,
+ * as `deleteObject` is: nobody reads on from the answer to a delete. Reads of
+ * one page, the listings and the feed are out for the reasons the object ones
+ * are, and seeding is not a call anybody makes to hear anything.
+ */
+export const PAGE_FIELDS_CARRYING_LATELY = [
+  'commentOnPage',
+  'pagesLinking',
+  'setCommentStatus',
+  'setPageStatus',
+  'writePage',
+] as const
+
+export const carriesPageLately = (fieldName: string): boolean =>
+  (PAGE_FIELDS_CARRYING_LATELY as readonly string[]).includes(fieldName)
+
+/** One page in the news: what changed, and the id that opens it. */
+export type PageLatelyRow = {
+  pageId: string
+  type: string
+  title: string
+  /** An issue's number, so it can be named as `#n`. Absent on a document. */
+  issueNumber?: number
+  status: string
+  snippet?: string
+  updatedAt: string
+}
+
+/** A keyword in use, and how many pages link it. */
+export type KeywordUse = { keyword: string; count: number }
+
+export type PageLately = {
+  readWith: string
+  recent: PageLatelyRow[]
+  /** Whether `recent` is short for a reason other than a quiet workspace, as in `Lately`. */
+  cutShort: boolean
+  /** Most recently linked first. Absent when it could not be read or did not fit; empty when none are in use. */
+  vocabulary?: KeywordUse[]
+}
+
+export const PAGE_LATELY_READ_WITH =
+  'what others changed here, not what you asked for: open one with read_page and the pageId on ' +
+  'its row, and get_updates for the rest'
+
+/**
+ * Whether a row of `Page.byWorkspaceUpdated` belongs in the block.
+ *
+ * Every page is news except a deleted one: a tombstone is a page that is no
+ * longer there to open. The feed keeps tombstones, because a reader keeping up
+ * has to hear of removals; a glance at what is happening does not.
+ */
+export const pageBelongsInLately = (page: { deletedAt?: unknown }): boolean => !page.deletedAt
+
+/**
+ * The page block, packed to a byte cap: rows first, then as many keywords as fit.
+ *
+ * The same order and the same rules as `packLately`, for the same reasons —
+ * rows are the part that changes and a row dropped has no second chance; a row
+ * that does not fit ends the list rather than being skipped; nothing at all
+ * comes back as nothing. The vocabulary is one flat list rather than grouped by
+ * namespace, because `KeywordStat.byRecentUse` already orders it by when each
+ * keyword was last linked, which is the order a writer choosing a word wants.
+ */
+export const packPageLately = (input: {
+  rows: readonly PageLatelyRow[]
+  vocabulary?: readonly KeywordUse[]
+  cutShort?: boolean
+  shown: number
+  snippetBytes: number
+  cap: number
+}): PageLately | undefined => {
+  const block: PageLately = { readWith: PAGE_LATELY_READ_WITH, recent: [], cutShort: Boolean(input.cutShort) }
+  const overCap = () => utf8ByteLength(JSON.stringify(block)) > input.cap
+  if (overCap()) return undefined
+
+  for (const row of input.rows.slice(0, input.shown)) {
+    block.recent.push({
+      ...row,
+      ...(row.snippet === undefined ? {} : { snippet: clampBytes(row.snippet, input.snippetBytes) }),
+    })
+    if (overCap()) {
+      block.recent.pop()
+      block.cutShort = true
+      break
+    }
+  }
+
+  if (input.vocabulary) {
+    const keywords: KeywordUse[] = []
+    block.vocabulary = keywords
+    if (overCap()) {
+      delete block.vocabulary
+    } else {
+      for (const use of input.vocabulary) {
+        keywords.push(use)
+        if (overCap()) {
+          keywords.pop()
+          break
+        }
+      }
+      // Answered and empty is a fact; cut to nothing by the cap is not, and
+      // says so by being absent.
+      if (keywords.length === 0 && input.vocabulary.length > 0) delete block.vocabulary
+    }
+  }
+
+  if (block.recent.length === 0 && block.vocabulary === undefined) return undefined
+  return block
+}
+
+/**
  * Whether there is time to ask for the block, given what the rest of the
  * request still has to do.
  *

@@ -457,6 +457,15 @@ export const LATELY_MAX_PAGES = 4
 /** How many tags of one namespace the block names before it stops naming them. */
 export const LATELY_TAGS_PER_NAMESPACE = 8
 
+/**
+ * How many keywords the page block names, most recently linked first.
+ *
+ * One flat list where the object block groups tags by namespace: keywords are
+ * read from an index already in the order a writer wants them, so there is
+ * nothing to group, and this is the whole of the vocabulary's share.
+ */
+export const LATELY_KEYWORDS_SHOWN = 20
+
 /** How much of one row's snippet is carried. A glance, not the note. */
 export const LATELY_SNIPPET_BYTES = 160
 
@@ -1434,3 +1443,15 @@ export const KEYWORD_RECOUNT_GRACE_MS = VOCABULARY_GRACE_MS
 
 /** The `Sequence` row issue numbers are drawn from. */
 export const ISSUE_SEQUENCE = 'issue'
+
+/**
+ * The `Sequence` row that says the seed pages have been put in place (#123 §4).
+ *
+ * Its presence is the whole of "seeding is finished", and not whether `Home`
+ * exists: a seeding that stopped after `Home` would otherwise never come back
+ * for the other four, and a `Home` a person wrote first would be read as the
+ * seeding having run. Not on the `Workspace` row, for the reason the issue
+ * counter is not: every page write reads that row first, and a row every write
+ * reads is not one to add to.
+ */
+export const SEED_SEQUENCE = 'seeds'

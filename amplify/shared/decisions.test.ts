@@ -18,6 +18,10 @@ import {
   belongsInLately,
   carriesLately,
   packLately,
+  packPageLately,
+  pageBelongsInLately,
+  PAGE_FIELDS_CARRYING_LATELY,
+  carriesPageLately,
   withoutLately,
   descriptionBytes,
   descriptionOversize,
@@ -2650,5 +2654,85 @@ describe('the key a row of the title index is merged on', () => {
     // So that the merge of two kinds is in title order, not in id order within
     // a title's neighbourhood.
     expect(titleMergeKey('design notes', 'o-1').startsWith('design notes')).toBe(true)
+  })
+})
+
+/**
+ * The page fields that carry the news, and the block they carry.
+ *
+ * A list of its own beside `FIELDS_CARRYING_LATELY`, because the block is a
+ * different one — rows that are pages and a vocabulary of keywords — behind
+ * the same gates. The two lists must not overlap: a field in both would be
+ * handed whichever block the router asked first.
+ */
+describe('the page fields that carry what has happened lately', () => {
+  it('names them', () => {
+    expect([...PAGE_FIELDS_CARRYING_LATELY]).toEqual([
+      'commentOnPage',
+      'pagesLinking',
+      'setCommentStatus',
+      'setPageStatus',
+      'writePage',
+    ])
+  })
+
+  it('shares no field with the object list', () => {
+    for (const field of PAGE_FIELDS_CARRYING_LATELY) expect(carriesLately(field)).toBe(false)
+  })
+
+  it.each([['readPage'], ['pageHistory'], ['listDerivedPages'], ['listKeywords'], ['listPageChanges'], ['deletePage'], ['seedPages']])(
+    '%s does not',
+    (field) => {
+      expect(carriesPageLately(field)).toBe(false)
+    },
+  )
+
+  it('leaves a deleted page out: it is not there to open', () => {
+    expect(pageBelongsInLately({ deletedAt: '2026-10-29T00:00:00.000Z' })).toBe(false)
+    expect(pageBelongsInLately({})).toBe(true)
+  })
+})
+
+describe('packing the page block', () => {
+  const row = (n: number) => ({
+    pageId: `page-${n}`,
+    type: 'document',
+    title: `title ${n}`,
+    status: 'active',
+    snippet: 'x'.repeat(400),
+    updatedAt: `2026-10-29T00:00:0${n}.000Z`,
+  })
+  const vocabulary = [
+    { keyword: 'repo:github.com/o/r', count: 3 },
+    { keyword: 'topic:pages', count: 1 },
+  ]
+
+  it('carries rows newest first, snippets clamped, then the keywords, with the line that says how to read one', () => {
+    const block = packPageLately({ rows: [row(1), row(2)], vocabulary, shown: 5, snippetBytes: 40, cap: 100_000 })
+    expect(block?.readWith).toContain('read_page')
+    expect(block?.recent.map((r) => r.pageId)).toEqual(['page-1', 'page-2'])
+    expect(block?.recent[0]!.snippet!.length).toBeLessThanOrEqual(40)
+    expect(block?.vocabulary).toEqual(vocabulary)
+    expect(block?.cutShort).toBe(false)
+  })
+
+  it('stops at the row that does not fit, and says the list was cut short', () => {
+    const one = packPageLately({ rows: [row(1)], shown: 5, snippetBytes: 40, cap: 100_000 })!
+    const cap = Buffer.byteLength(JSON.stringify(one)) + 10
+    const block = packPageLately({ rows: [row(1), row(2), row(3)], shown: 5, snippetBytes: 40, cap })
+    expect(block?.recent).toHaveLength(1)
+    expect(block?.cutShort).toBe(true)
+  })
+
+  it('keeps an empty vocabulary as a fact, and leaves out one the cap had no room for', () => {
+    expect(packPageLately({ rows: [row(1)], vocabulary: [], shown: 5, snippetBytes: 40, cap: 100_000 })?.vocabulary).toEqual([])
+    const rowsOnly = packPageLately({ rows: [row(1)], shown: 5, snippetBytes: 40, cap: 100_000 })!
+    const cap = Buffer.byteLength(JSON.stringify(rowsOnly)) + 16
+    expect(packPageLately({ rows: [row(1)], vocabulary, shown: 5, snippetBytes: 40, cap })?.vocabulary).toBeUndefined()
+  })
+
+  it('answers nothing rather than an empty block', () => {
+    expect(packPageLately({ rows: [], shown: 5, snippetBytes: 40, cap: 100_000 })).toBeUndefined()
+    expect(packPageLately({ rows: [row(1)], shown: 5, snippetBytes: 40, cap: 10 })).toBeUndefined()
   })
 })
