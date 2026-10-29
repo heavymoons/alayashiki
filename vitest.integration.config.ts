@@ -11,7 +11,7 @@ import { defineConfig } from 'vitest/config'
  * than that says so for itself.
  *
  * The hook budget is larger again because each file's `beforeAll` creates every
- * table in `amplify/testing/tables.ts` — twenty of them, one at a time — before
+ * table in `amplify/testing/tables.ts` — twenty-seven of them, one at a time — before
  * the first test in that file runs, against the same instance every other file
  * is busy with.
  */

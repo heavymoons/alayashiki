@@ -1,0 +1,1656 @@
+/**
+ * Writing pages: the transactions, the keyword catch-up after them, and the
+ * tallies after that.
+ *
+ * The key design is #118 and this is that design, written down once. Each
+ * write is one `TransactWriteItems` of three to six actions — the page, its
+ * revision or comment, the names it takes or gives up, and the import fence —
+ * and then, in the same request, the keyword rows are brought up to the
+ * revision that committed (§3.2). They are not in the transaction because a
+ * hundred of them do not fit beside the page, and they do not need to be:
+ * the posting list answers "what might be relevant" and never "may I".
+ *
+ * **Nothing here is reachable through a tool yet.** The old surface and this
+ * one may not be exposed side by side (Requirements R1), so stage 1 is the
+ * library and its tests; stage 2 swaps the surface.
+ *
+ * Every function takes its client, as `tagstats.ts` does, so the reconcile
+ * sweep can drive the catch-up with its own.
+ */
+import { GetCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
+import type { DynamoDBDocumentClient, TransactWriteCommandInput } from '@aws-sdk/lib-dynamodb'
+
+import {
+  ISSUE_SEQUENCE,
+  KEYWORD_BATCH_ACTIONS,
+  MAX_COMMENT_BYTES,
+  MAX_NAME_BYTES,
+  MAX_PAGE_CONTENT_BYTES,
+  MAX_TRANSACT_ACTIONS,
+  TALLY_CHUNK_ITEMS,
+  WORKSPACE_ID,
+} from '../../shared/constants'
+import type { PageStatus, PageType } from '../../shared/constants'
+import { utf8ByteLength } from '../../shared/content'
+import { newId, snippetOf } from '../../shared/ids'
+import {
+  ISSUE_KEYWORD,
+  actorPk,
+  actorSk,
+  activeCommentPk,
+  commentSk,
+  documentName,
+  indexPendingPk,
+  indexPendingSk,
+  issueName,
+  keywordPk,
+  keywordStatSk,
+  linkedSk,
+  normalizeName,
+  pageSizePk,
+  pageSizeSk,
+  pageTitlePk,
+  pageTypeStatusPk,
+  pageTypeStatusSk,
+  vocabularyPk,
+  wantedPk,
+  workspacePageId,
+  wsUpdatedPk,
+  wsUpdatedSk,
+} from '../../shared/keys'
+import { extractKeywords, keywordRefusal } from '../../shared/wikitext'
+import { fenceForImport, importInProgressMessage, refusedByImport } from './transfer'
+
+const table = (variable: string): string => {
+  const name = process.env[variable]
+  if (!name) throw new Error(`${variable} is not set`)
+  return name
+}
+
+export type Action = NonNullable<TransactWriteCommandInput['TransactItems']>[number]
+
+// ---------------------------------------------------------------------------
+// Refusals
+// ---------------------------------------------------------------------------
+
+/**
+ * Why a page write did not happen, in a form a caller can branch on.
+ *
+ * `conflict` is the compare-and-swap losing: somebody wrote first, so read
+ * again and decide again. `nameTaken` is a document title some other page
+ * already answers to, which reading again will not change. `gone` is a page
+ * that was deleted, `notFound` one that never was, and `importing` an import
+ * restoring the workspace.
+ */
+export type PageRefusalCode = 'invalid' | 'conflict' | 'nameTaken' | 'notFound' | 'gone' | 'importing'
+
+export class PageRefusal extends Error {
+  constructor(
+    readonly code: PageRefusalCode,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'PageRefusal'
+  }
+}
+
+/**
+ * Which action of a transaction it is, so a cancellation can be read.
+ *
+ * `CancellationReasons` is positional. Rather than counting positions at each
+ * call site, every action carries its role, and the first one whose condition
+ * failed says what happened.
+ */
+export type Role = 'revision' | 'page' | 'newName' | 'oldName' | 'event' | 'comment'
+export type Step = { role: Role; action: Action }
+
+/**
+ * The transaction, checked against the limit it is actually held to, with the
+ * fence on.
+ *
+ * The page writes are three to six actions and could not reach the limit; the
+ * catch-up batches are sized to meet it exactly. Counting the assembled list is
+ * the count that cannot be out of step with what is sent, and refusing in
+ * words beats DynamoDB's `Member must have length less than or equal to 100`.
+ */
+export const pageBudgetRefusal = (actions: number, doing: string): string | null =>
+  actions <= MAX_TRANSACT_ACTIONS
+    ? null
+    : `${doing} needs ${actions} actions in one transaction, and one transaction takes at most` +
+      ` ${MAX_TRANSACT_ACTIONS}`
+
+const fenced = (items: readonly Action[], doing: string): { items: Action[]; at: number } => {
+  const withFence = fenceForImport(items)
+  const refusal = pageBudgetRefusal(withFence.items.length, doing)
+  if (refusal) {
+    console.error(
+      JSON.stringify({ event: 'page.over_budget', doing, actions: withFence.items.length }),
+    )
+    throw new Error(refusal)
+  }
+  return withFence
+}
+
+type Reason = { Code?: string; Item?: Record<string, unknown> }
+
+const reasonsOf = (error: unknown): Reason[] | undefined =>
+  error instanceof Error && error.name === 'TransactionCanceledException'
+    ? ((error as { CancellationReasons?: Reason[] }).CancellationReasons ?? [])
+    : undefined
+
+/**
+ * Sends one page transaction and turns a cancellation into a `PageRefusal`.
+ *
+ * `explain` is asked about the first action whose condition failed. A
+ * `TransactionConflict` with no failed condition is another transaction on the
+ * same item at the same moment, which is a conflict too: the same write sent
+ * again will probably go through.
+ */
+const sendSteps = async (
+  client: DynamoDBDocumentClient,
+  steps: readonly Step[],
+  doing: string,
+  explain: (role: Role, item: Record<string, unknown> | undefined) => PageRefusal,
+): Promise<void> => {
+  const sent = fenced(
+    steps.map((step) => step.action),
+    doing,
+  )
+  try {
+    await client.send(new TransactWriteCommand({ TransactItems: sent.items }))
+  } catch (error) {
+    const held = refusedByImport(error, sent.at)
+    if (held) {
+      console.log(JSON.stringify({ event: 'page.import_held', doing, importId: held.transferId }))
+      throw new PageRefusal('importing', importInProgressMessage(held))
+    }
+    const reasons = reasonsOf(error)
+    if (!reasons) throw error
+    const failed = reasons.findIndex((reason) => reason.Code === 'ConditionalCheckFailed')
+    if (failed >= 0 && failed < steps.length) {
+      throw explain(steps[failed]!.role, reasons[failed]!.Item)
+    }
+    if (reasons.some((reason) => reason.Code === 'TransactionConflict')) {
+      throw new PageRefusal('conflict', `another write reached this page at the same moment; ${doing} again`)
+    }
+    throw error
+  }
+}
+
+/**
+ * One attribute of the row a failed condition saw.
+ *
+ * The Document Client does not unmarshall an error's contents, so
+ * `CancellationReasons[i].Item` arrives as `{ kind: { S: 'comment' } }`; both
+ * shapes are read, as `heldTransfer` reads them, rather than betting on one.
+ */
+const textOf = (item: Record<string, unknown> | undefined, name: string): string | undefined => {
+  const value = item?.[name]
+  if (typeof value === 'string') return value
+  if (value && typeof value === 'object' && typeof (value as { S?: unknown }).S === 'string') {
+    return (value as { S: string }).S
+  }
+  return undefined
+}
+
+const stale = (item: Record<string, unknown> | undefined): PageRefusal =>
+  textOf(item, 'deletedAt') !== undefined
+    ? new PageRefusal('gone', 'this page has been deleted')
+    : new PageRefusal(
+        'conflict',
+        'this page changed since you read it: somebody wrote first. Read it again, and write' +
+          ' against the revision it has now',
+      )
+
+// ---------------------------------------------------------------------------
+// What a write may be
+// ---------------------------------------------------------------------------
+
+/** A title, normalised and checked. A document's is its identity; an issue's may repeat. */
+export const validateTitle = (type: PageType, title: string): string => {
+  const normalized = normalizeName(title)
+  if (normalized === '') throw new PageRefusal('invalid', 'a page needs a title')
+  if (utf8ByteLength(normalized) > MAX_NAME_BYTES) {
+    throw new PageRefusal(
+      'invalid',
+      `a title may be at most ${MAX_NAME_BYTES} bytes once normalised; this one is` +
+        ` ${utf8ByteLength(normalized)}`,
+    )
+  }
+  if (type === 'document' && ISSUE_KEYWORD.test(normalized)) {
+    throw new PageRefusal(
+      'invalid',
+      `"${title}" is how an issue is referred to, so no document may be called it`,
+    )
+  }
+  return normalized
+}
+
+/** A body, measured and read for its keywords. */
+export const validateContent = (content: string): { keywords: string[]; contentBytes: number } => {
+  const contentBytes = utf8ByteLength(content)
+  if (contentBytes > MAX_PAGE_CONTENT_BYTES) {
+    throw new PageRefusal(
+      'invalid',
+      `a page body may be at most ${MAX_PAGE_CONTENT_BYTES} bytes; this one is ${contentBytes}.` +
+        ' Split it into pages that link each other',
+    )
+  }
+  const keywords = extractKeywords(content)
+  const refusal = keywordRefusal(keywords)
+  if (refusal) throw new PageRefusal('invalid', refusal)
+  return { keywords, contentBytes }
+}
+
+// ---------------------------------------------------------------------------
+// The actions
+// ---------------------------------------------------------------------------
+
+type Who = { actorId: string; agent?: string | null }
+
+const attribution = (who: Who, createdAt: string, id: string) => ({
+  createdByActorId: who.actorId,
+  ...(who.agent ? { createdByAgent: who.agent } : {}),
+  createdAt,
+  actorPk: actorPk(WORKSPACE_ID, who.actorId),
+  actorSk: actorSk(createdAt, id),
+})
+
+export const revisionStep = (args: {
+  pageId: string
+  revisionId: string
+  parentRevisionId?: string
+  content: string
+  contentBytes: number
+  title: string
+  type: PageType
+  who: Who
+  now: string
+}): Step => ({
+  role: 'revision',
+  action: {
+    Put: {
+      TableName: table('PAGE_REVISION_TABLE'),
+      Item: {
+        workspacePageId: workspacePageId(WORKSPACE_ID, args.pageId),
+        revisionId: args.revisionId,
+        workspaceId: WORKSPACE_ID,
+        pageId: args.pageId,
+        ...(args.parentRevisionId ? { parentRevisionId: args.parentRevisionId } : {}),
+        content: args.content,
+        contentBytes: args.contentBytes,
+        title: args.title,
+        type: args.type,
+        ...attribution(args.who, args.now, args.revisionId),
+        __typename: 'PageRevision',
+      },
+      ConditionExpression: 'attribute_not_exists(revisionId)',
+    },
+  },
+})
+
+/** A status change, as the timeline records it. Never active: it is not a discussion. */
+export const eventStep = (args: {
+  pageId: string
+  from: PageStatus
+  to: PageStatus
+  who: Who
+  now: string
+}): Step => {
+  const commentId = newId()
+  return {
+    role: 'event',
+    action: {
+      Put: {
+        TableName: table('COMMENT_TABLE'),
+        Item: {
+          workspacePageId: workspacePageId(WORKSPACE_ID, args.pageId),
+          commentSk: commentSk(args.now, commentId),
+          commentId,
+          workspaceId: WORKSPACE_ID,
+          pageId: args.pageId,
+          kind: 'event',
+          body: `status: ${args.from} → ${args.to}`,
+          fromStatus: args.from,
+          toStatus: args.to,
+          ...attribution(args.who, args.now, commentId),
+          __typename: 'Comment',
+        },
+        ConditionExpression: 'attribute_not_exists(commentSk)',
+      },
+    },
+  }
+}
+
+const nameKey = (name: string) => ({ workspaceId: WORKSPACE_ID, name })
+
+const takeName = (name: string, pageId: string, now: string): Step => ({
+  role: 'newName',
+  action: {
+    Put: {
+      TableName: table('PAGE_NAME_TABLE'),
+      Item: { ...nameKey(name), pageId, createdAt: now, __typename: 'PageName' },
+      // The whole of uniqueness. A second document with this title, or a rename
+      // onto it, fails here, in the transaction, whoever read what first.
+      ConditionExpression: 'attribute_not_exists(#name)',
+      ExpressionAttributeNames: { '#name': 'name' },
+    },
+  },
+})
+
+const giveUpName = (name: string, pageId: string): Step => ({
+  role: 'oldName',
+  action: {
+    Delete: {
+      TableName: table('PAGE_NAME_TABLE'),
+      Key: nameKey(name),
+      // Only this page's own row. A name that has meanwhile come to mean another
+      // page is not this write's to take away.
+      ConditionExpression: 'pageId = :me',
+      ExpressionAttributeValues: { ':me': pageId },
+    },
+  },
+})
+
+const pageKey = (pageId: string) => ({ workspaceId: WORKSPACE_ID, pageId })
+
+/** Every write that moves a revision leaves the page owing a catch-up, until one finishes. */
+const PENDING_SET =
+  'pendingSince = if_not_exists(pendingSince, :now), indexPendingPk = :ipPk,' +
+  ' indexPendingSk = if_not_exists(indexPendingSk, :ipSk)'
+const pendingValues = (pageId: string, now: string) => ({
+  ':now': now,
+  ':ipPk': indexPendingPk(WORKSPACE_ID),
+  ':ipSk': indexPendingSk(now, pageId),
+})
+
+/** Writable: not deleted, and not on its way to being purged. */
+const LIVE = 'attribute_not_exists(deletedAt) AND attribute_not_exists(purgeState)'
+
+export const createSteps = (args: {
+  pageId: string
+  revisionId: string
+  type: PageType
+  title: string
+  normalizedTitle: string
+  issueNumber?: number
+  content: string
+  contentBytes: number
+  keywords: readonly string[]
+  who: Who
+  now: string
+}): Step[] => {
+  const { pageId, now } = args
+  const name =
+    args.type === 'document' ? documentName(args.normalizedTitle) : issueName(args.issueNumber!)
+  return [
+    {
+      role: 'page',
+      action: {
+        Put: {
+          TableName: table('PAGE_TABLE'),
+          Item: {
+            ...pageKey(pageId),
+            type: args.type,
+            status: 'active',
+            title: args.title,
+            normalizedTitle: args.normalizedTitle,
+            ...(args.issueNumber !== undefined ? { issueNumber: args.issueNumber } : {}),
+            currentRevisionId: args.revisionId,
+            snippet: snippetOf(args.content),
+            contentBytes: args.contentBytes,
+            keywords: [...args.keywords],
+            commentCount: 0,
+            activeCommentCount: 0,
+            createdByActorId: args.who.actorId,
+            lastEditedByActorId: args.who.actorId,
+            createdAt: now,
+            updatedAt: now,
+            wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
+            wsUpdatedSk: wsUpdatedSk(now, pageId),
+            typeStatusPk: pageTypeStatusPk(WORKSPACE_ID, args.type, 'active'),
+            typeStatusSk: pageTypeStatusSk(now, pageId),
+            titlePk: pageTitlePk(WORKSPACE_ID, args.type),
+            sizePk: pageSizePk(WORKSPACE_ID),
+            sizeSk: pageSizeSk(args.contentBytes, pageId),
+            pendingSince: now,
+            indexPendingPk: indexPendingPk(WORKSPACE_ID),
+            indexPendingSk: indexPendingSk(now, pageId),
+            __typename: 'Page',
+          },
+          ConditionExpression: 'attribute_not_exists(pageId)',
+        },
+      },
+    },
+    takeName(name, pageId, now),
+    revisionStep({
+      pageId,
+      revisionId: args.revisionId,
+      content: args.content,
+      contentBytes: args.contentBytes,
+      title: args.title,
+      type: args.type,
+      who: args.who,
+      now,
+    }),
+  ]
+}
+
+/** What an edit reads before it writes: the page as it stands. */
+export type PageRow = {
+  pageId: string
+  type: PageType
+  status: PageStatus
+  title: string
+  normalizedTitle: string
+  issueNumber?: number
+  currentRevisionId: string
+  indexedRevisionId?: string
+  keywords: string[]
+  deletedAt?: string
+  indexPendingPk?: string
+}
+
+export const editSteps = (args: {
+  page: PageRow
+  expectedRevisionId: string
+  revisionId: string
+  type: PageType
+  title: string
+  normalizedTitle: string
+  status: PageStatus
+  /** Set when this edit is what gives the page a number. */
+  newIssueNumber?: number
+  content: string
+  contentBytes: number
+  keywords: readonly string[]
+  who: Who
+  now: string
+}): Step[] => {
+  const { page, now } = args
+  const pageId = page.pageId
+  const typeChanged = args.type !== page.type
+  const statusChanged = args.status !== page.status
+
+  const set = [
+    'currentRevisionId = :rev',
+    'title = :title',
+    'normalizedTitle = :norm',
+    '#type = :type',
+    'snippet = :snip',
+    'contentBytes = :bytes',
+    'keywords = :keywords',
+    'updatedAt = :now',
+    'lastEditedByActorId = :actor',
+    'wsUpdatedSk = :wsSk',
+    'typeStatusSk = :tsSk',
+    'sizeSk = :sizeSk',
+    PENDING_SET,
+  ]
+  const values: Record<string, unknown> = {
+    ':rev': args.revisionId,
+    ':title': args.title,
+    ':norm': args.normalizedTitle,
+    ':type': args.type,
+    ':snip': snippetOf(args.content),
+    ':bytes': args.contentBytes,
+    ':keywords': [...args.keywords],
+    ':actor': args.who.actorId,
+    ':wsSk': wsUpdatedSk(now, pageId),
+    ':tsSk': pageTypeStatusSk(now, pageId),
+    ':sizeSk': pageSizeSk(args.contentBytes, pageId),
+    ':expected': args.expectedRevisionId,
+    ...pendingValues(pageId, now),
+  }
+  const names: Record<string, string> = { '#type': 'type' }
+  let condition = `currentRevisionId = :expected AND ${LIVE}`
+
+  if (typeChanged || statusChanged) {
+    set.push('typeStatusPk = :tsPk')
+    values[':tsPk'] = pageTypeStatusPk(WORKSPACE_ID, args.type, args.status)
+    /*
+     * The partition key is built from the status this edit read, and status is
+     * changed without the compare-and-swap — so the edit holds the status it
+     * read, or a close landing between the read and this write would be put
+     * back in the open list's partition under a closed page.
+     */
+    names['#status'] = 'status'
+    values[':readStatus'] = page.status
+    condition += ' AND #status = :readStatus'
+  }
+  if (statusChanged) {
+    set.push('#status = :status')
+    values[':status'] = args.status
+  }
+  if (typeChanged) {
+    set.push('titlePk = :titlePk')
+    values[':titlePk'] = pageTitlePk(WORKSPACE_ID, args.type)
+  }
+  if (args.newIssueNumber !== undefined) {
+    set.push('issueNumber = :issue')
+    values[':issue'] = args.newIssueNumber
+  }
+
+  const oldDocument = page.type === 'document' ? page.normalizedTitle : undefined
+  const newDocument = args.type === 'document' ? args.normalizedTitle : undefined
+
+  return [
+    revisionStep({
+      pageId,
+      revisionId: args.revisionId,
+      parentRevisionId: args.expectedRevisionId,
+      content: args.content,
+      contentBytes: args.contentBytes,
+      title: args.title,
+      type: args.type,
+      who: args.who,
+      now,
+    }),
+    {
+      role: 'page',
+      action: {
+        Update: {
+          TableName: table('PAGE_TABLE'),
+          Key: pageKey(pageId),
+          UpdateExpression: `SET ${set.join(', ')}`,
+          ConditionExpression: condition,
+          ExpressionAttributeNames: names,
+          ExpressionAttributeValues: values,
+          ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
+        },
+      },
+    },
+    // A rename moves the name in the same transaction as the page: a title
+    // never answers to nothing, and never to two pages.
+    ...(oldDocument !== undefined && oldDocument !== newDocument
+      ? [giveUpName(documentName(oldDocument), pageId)]
+      : []),
+    ...(newDocument !== undefined && newDocument !== oldDocument
+      ? [takeName(documentName(newDocument), pageId, now)]
+      : []),
+    ...(args.newIssueNumber !== undefined
+      ? [takeName(issueName(args.newIssueNumber), pageId, now)]
+      : []),
+    ...(statusChanged
+      ? [eventStep({ pageId, from: page.status, to: args.status, who: args.who, now })]
+      : []),
+  ]
+}
+
+/**
+ * The status change on the page, as one `Update`.
+ *
+ * Shared by the status change on its own and by a comment that closes, because
+ * one transaction may name the page once. It holds the type it read for the
+ * same reason an edit holds the status: the partition key is made of both.
+ */
+const statusUpdate = (args: {
+  page: PageRow
+  to: PageStatus
+  now: string
+}): { set: string[]; condition: string; names: Record<string, string>; values: Record<string, unknown> } => ({
+  set: ['#status = :to', 'typeStatusPk = :tsPk'],
+  condition: '#type = :readType AND #status = :readStatus',
+  names: { '#status': 'status', '#type': 'type' },
+  values: {
+    ':to': args.to,
+    ':tsPk': pageTypeStatusPk(WORKSPACE_ID, args.page.type, args.to),
+    ':readType': args.page.type,
+    ':readStatus': args.page.status,
+  },
+})
+
+/** What every change that is not a revision does to the page: it moves it up the feeds. */
+const touched = (pageId: string, now: string) => ({
+  set: ['updatedAt = :now', 'wsUpdatedSk = :wsSk', 'typeStatusSk = :tsSk'],
+  values: {
+    ':now': now,
+    ':wsSk': wsUpdatedSk(now, pageId),
+    ':tsSk': pageTypeStatusSk(now, pageId),
+  },
+})
+
+export const statusSteps = (args: { page: PageRow; to: PageStatus; who: Who; now: string }): Step[] => {
+  const { page, now } = args
+  const status = statusUpdate(args)
+  const touch = touched(page.pageId, now)
+  return [
+    {
+      role: 'page',
+      action: {
+        Update: {
+          TableName: table('PAGE_TABLE'),
+          Key: pageKey(page.pageId),
+          UpdateExpression: `SET ${[...status.set, ...touch.set].join(', ')}`,
+          // Not `currentRevisionId`: closing an issue does not conflict with
+          // somebody editing its body, any more than it does on GitHub.
+          ConditionExpression: `attribute_exists(pageId) AND ${LIVE} AND ${status.condition}`,
+          ExpressionAttributeNames: status.names,
+          ExpressionAttributeValues: { ...status.values, ...touch.values },
+          ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
+        },
+      },
+    },
+    eventStep({ pageId: page.pageId, from: page.status, to: args.to, who: args.who, now }),
+  ]
+}
+
+export const commentSteps = (args: {
+  page: PageRow
+  commentId: string
+  body: string
+  /** A comment that also closes, or reopens, the page. */
+  to?: PageStatus
+  who: Who
+  now: string
+}): Step[] => {
+  const { page, now } = args
+  const touch = touched(page.pageId, now)
+  const status = args.to !== undefined && args.to !== page.status ? statusUpdate({ ...args, to: args.to }) : undefined
+  const sk = commentSk(now, args.commentId)
+  return [
+    {
+      role: 'comment',
+      action: {
+        Put: {
+          TableName: table('COMMENT_TABLE'),
+          Item: {
+            workspacePageId: workspacePageId(WORKSPACE_ID, page.pageId),
+            commentSk: sk,
+            commentId: args.commentId,
+            workspaceId: WORKSPACE_ID,
+            pageId: page.pageId,
+            kind: 'comment',
+            body: args.body,
+            status: 'active',
+            activeCommentPk: activeCommentPk(WORKSPACE_ID, page.pageId),
+            ...attribution(args.who, now, args.commentId),
+            __typename: 'Comment',
+          },
+          ConditionExpression: 'attribute_not_exists(commentSk)',
+        },
+      },
+    },
+    {
+      role: 'page',
+      action: {
+        Update: {
+          TableName: table('PAGE_TABLE'),
+          Key: pageKey(page.pageId),
+          UpdateExpression:
+            `SET ${[...(status?.set ?? []), ...touch.set].join(', ')}` +
+            ' ADD commentCount :one, activeCommentCount :one',
+          ConditionExpression:
+            `attribute_exists(pageId) AND ${LIVE}` + (status ? ` AND ${status.condition}` : ''),
+          ...(status ? { ExpressionAttributeNames: status.names } : {}),
+          ExpressionAttributeValues: { ...(status?.values ?? {}), ...touch.values, ':one': 1 },
+          ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
+        },
+      },
+    },
+    ...(status
+      ? [eventStep({ pageId: page.pageId, from: page.status, to: args.to!, who: args.who, now })]
+      : []),
+  ]
+}
+
+export const hideSteps = (args: {
+  pageId: string
+  commentSk: string
+  resolvedRevisionId?: string
+  who: Who
+  now: string
+}): Step[] => [
+  {
+    role: 'comment',
+    action: {
+      Update: {
+        TableName: table('COMMENT_TABLE'),
+        Key: { workspacePageId: workspacePageId(WORKSPACE_ID, args.pageId), commentSk: args.commentSk },
+        UpdateExpression:
+          'SET #status = :inactive, hiddenByActorId = :actor, hiddenAt = :now' +
+          (args.resolvedRevisionId ? ', resolvedRevisionId = :resolved' : '') +
+          ' REMOVE activeCommentPk',
+        // Active, and a comment. The first is what makes hiding twice count
+        // once; an event was never active and is not a discussion to settle.
+        ConditionExpression: 'attribute_exists(commentSk) AND kind = :comment AND #status = :active',
+        ExpressionAttributeNames: { '#status': 'status' },
+        ExpressionAttributeValues: {
+          ':inactive': 'inactive',
+          ':active': 'active',
+          ':comment': 'comment',
+          ':actor': args.who.actorId,
+          ':now': args.now,
+          ...(args.resolvedRevisionId ? { ':resolved': args.resolvedRevisionId } : {}),
+        },
+        ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
+      },
+    },
+  },
+  {
+    role: 'page',
+    action: {
+      Update: {
+        TableName: table('PAGE_TABLE'),
+        Key: pageKey(args.pageId),
+        UpdateExpression: 'ADD activeCommentCount :minus',
+        ConditionExpression: 'attribute_exists(pageId) AND attribute_not_exists(purgeState)',
+        ExpressionAttributeValues: { ':minus': -1 },
+      },
+    },
+  },
+]
+
+export const deleteSteps = (args: {
+  page: PageRow
+  expectedRevisionId: string
+  revisionId: string
+  who: Who
+  now: string
+}): Step[] => {
+  const { page, now } = args
+  const pageId = page.pageId
+  return [
+    // The tombstone: the deletion is in the history, as every change is.
+    revisionStep({
+      pageId,
+      revisionId: args.revisionId,
+      parentRevisionId: args.expectedRevisionId,
+      content: '',
+      contentBytes: 0,
+      title: page.title,
+      type: page.type,
+      who: args.who,
+      now,
+    }),
+    {
+      role: 'page',
+      action: {
+        Update: {
+          TableName: table('PAGE_TABLE'),
+          Key: pageKey(pageId),
+          UpdateExpression:
+            'SET deletedAt = :now, updatedAt = :now, wsUpdatedSk = :wsSk, currentRevisionId = :rev,' +
+            ' keywords = :none, snippet = :empty, contentBytes = :zero, lastEditedByActorId = :actor, ' +
+            PENDING_SET +
+            // Out of every listing, and still in the feed: a feed that omits
+            // removals makes every reader reconcile against a full listing.
+            ' REMOVE typeStatusPk, typeStatusSk, titlePk, sizePk, sizeSk',
+          ConditionExpression: `currentRevisionId = :expected AND ${LIVE}`,
+          ExpressionAttributeValues: {
+            ':wsSk': wsUpdatedSk(now, pageId),
+            ':rev': args.revisionId,
+            ':none': [],
+            ':empty': '',
+            ':zero': 0,
+            ':actor': args.who.actorId,
+            ':expected': args.expectedRevisionId,
+            ...pendingValues(pageId, now),
+          },
+          ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
+        },
+      },
+    },
+    // A document's title is free again. An issue's number is not: numbers are
+    // never reused, so `#12` keeps answering with the page it always meant.
+    ...(page.type === 'document' ? [giveUpName(documentName(page.normalizedTitle), pageId)] : []),
+  ]
+}
+
+// ---------------------------------------------------------------------------
+// The keyword catch-up
+// ---------------------------------------------------------------------------
+
+/**
+ * The batches that take the posting list from what is there to what revision
+ * `revisionId` declares.
+ *
+ * **The starting point is the rows actually there, never the previous
+ * revision's keywords.** That is what makes a catch-up that stopped halfway
+ * harmless: whoever comes next compares against the rows, so a batch that
+ * landed before the stop is simply not repeated, and one that did not is.
+ *
+ * Every batch carries the check that the page is still at this revision, and
+ * the last one turns that check into the update that records it as indexed.
+ * A batch sent after a newer revision committed is refused whole — none of its
+ * rows land — and the newer revision's writer does the work instead.
+ *
+ * A new row is written only where none is (`attribute_not_exists`), so a
+ * keyword the page goes on declaring keeps the `linkedAt` it was first given.
+ */
+export const convergenceBatches = (args: {
+  pageId: string
+  revisionId: string
+  target: readonly string[]
+  actual: readonly string[]
+  linkedAt: string
+}): { actions: Action[]; added: string[]; removed: string[] }[] => {
+  const { pageId, revisionId } = args
+  const key = workspacePageId(WORKSPACE_ID, pageId)
+  const actual = new Set(args.actual)
+  const target = new Set(args.target)
+
+  const writes: { action: Action; added?: string; removed?: string }[] = [
+    ...[...target]
+      .filter((keyword) => !actual.has(keyword))
+      .map((keyword) => ({
+        added: keyword,
+        action: {
+          Put: {
+            TableName: table('PAGE_KEYWORD_TABLE'),
+            Item: {
+              workspacePageId: key,
+              keyword,
+              workspaceId: WORKSPACE_ID,
+              pageId,
+              keywordPk: keywordPk(WORKSPACE_ID, keyword),
+              linkedSk: linkedSk(args.linkedAt, pageId),
+              linkedAt: args.linkedAt,
+              __typename: 'PageKeyword',
+            },
+            ConditionExpression: 'attribute_not_exists(keyword)',
+          },
+        } satisfies Action,
+      })),
+    ...[...actual]
+      .filter((keyword) => !target.has(keyword))
+      .map((keyword) => ({
+        removed: keyword,
+        action: {
+          Delete: { TableName: table('PAGE_KEYWORD_TABLE'), Key: { workspacePageId: key, keyword } },
+        } satisfies Action,
+      })),
+  ]
+
+  const chunks: (typeof writes)[] = []
+  for (let from = 0; from < writes.length; from += KEYWORD_BATCH_ACTIONS) {
+    chunks.push(writes.slice(from, from + KEYWORD_BATCH_ACTIONS))
+  }
+  // Nothing to write is still a batch: the page has to be marked indexed.
+  if (chunks.length === 0) chunks.push([])
+
+  return chunks.map((chunk, index) => {
+    const last = index === chunks.length - 1
+    const page: Action = last
+      ? {
+          Update: {
+            TableName: table('PAGE_TABLE'),
+            Key: pageKey(pageId),
+            UpdateExpression:
+              'SET indexedRevisionId = :rev REMOVE pendingSince, indexPendingPk, indexPendingSk',
+            ConditionExpression: 'currentRevisionId = :rev',
+            ExpressionAttributeValues: { ':rev': revisionId },
+          },
+        }
+      : {
+          ConditionCheck: {
+            TableName: table('PAGE_TABLE'),
+            Key: pageKey(pageId),
+            ConditionExpression: 'currentRevisionId = :rev',
+            ExpressionAttributeValues: { ':rev': revisionId },
+          },
+        }
+    return {
+      // The page last, so its reason is the last before the fence's.
+      actions: [...chunk.map((write) => write.action), page],
+      added: chunk.flatMap((write) => (write.added ? [write.added] : [])),
+      removed: chunk.flatMap((write) => (write.removed ? [write.removed] : [])),
+    }
+  })
+}
+
+const readPageRow = async (
+  client: DynamoDBDocumentClient,
+  pageId: string,
+): Promise<PageRow | undefined> => {
+  const { Item } = await client.send(
+    new GetCommand({ TableName: table('PAGE_TABLE'), Key: pageKey(pageId), ConsistentRead: true }),
+  )
+  if (!Item) return undefined
+  return {
+    pageId: String(Item.pageId),
+    type: Item.type as PageType,
+    status: Item.status as PageStatus,
+    title: String(Item.title),
+    normalizedTitle: String(Item.normalizedTitle),
+    ...(typeof Item.issueNumber === 'number' ? { issueNumber: Item.issueNumber } : {}),
+    currentRevisionId: String(Item.currentRevisionId),
+    ...(typeof Item.indexedRevisionId === 'string' ? { indexedRevisionId: Item.indexedRevisionId } : {}),
+    keywords: Array.isArray(Item.keywords) ? Item.keywords.map(String) : [],
+    ...(typeof Item.deletedAt === 'string' ? { deletedAt: Item.deletedAt } : {}),
+    ...(typeof Item.indexPendingPk === 'string' ? { indexPendingPk: Item.indexPendingPk } : {}),
+  }
+}
+
+/** Every keyword row the page has, read strongly from the base table. */
+const keywordRows = async (client: DynamoDBDocumentClient, pageId: string): Promise<string[]> => {
+  const keywords: string[] = []
+  let start: Record<string, unknown> | undefined
+  do {
+    const page = await client.send(
+      new QueryCommand({
+        TableName: table('PAGE_KEYWORD_TABLE'),
+        KeyConditionExpression: 'workspacePageId = :k',
+        ExpressionAttributeValues: { ':k': workspacePageId(WORKSPACE_ID, pageId) },
+        ProjectionExpression: 'keyword',
+        ConsistentRead: true,
+        ...(start ? { ExclusiveStartKey: start } : {}),
+      }),
+    )
+    for (const item of page.Items ?? []) keywords.push(String(item.keyword))
+    start = page.LastEvaluatedKey
+  } while (start)
+  return keywords
+}
+
+/** When the revision being indexed was written, which is when its page declared what it declares. */
+const revisionTime = async (
+  client: DynamoDBDocumentClient,
+  pageId: string,
+  revisionId: string,
+  fallback: string,
+): Promise<string> => {
+  const { Item } = await client.send(
+    new GetCommand({
+      TableName: table('PAGE_REVISION_TABLE'),
+      Key: { workspacePageId: workspacePageId(WORKSPACE_ID, pageId), revisionId },
+      ProjectionExpression: 'createdAt',
+    }),
+  )
+  return typeof Item?.createdAt === 'string' ? Item.createdAt : fallback
+}
+
+/**
+ * How a catch-up ended.
+ *
+ * `indexed` — the rows match the current revision and the page left
+ * `byIndexPending`. `superseded` — a newer revision committed while this was
+ * working, and its writer owns the rest. `held` — an import has the workspace.
+ * `missing` — no such page.
+ */
+export type ConvergenceOutcome = 'indexed' | 'superseded' | 'held' | 'missing'
+
+export type Convergence = {
+  outcome: ConvergenceOutcome
+  added: string[]
+  removed: string[]
+  batches: number
+}
+
+/**
+ * Brings the page's keyword rows up to its current revision.
+ *
+ * Run by every write straight after its transaction, and by the reconcile
+ * sweep for a page whose writer did not get that far.
+ *
+ * Two different things can refuse a batch, and they are answered differently.
+ * The page check failing means a newer revision committed: the writer stops,
+ * because the newer one's writer will catch up from the rows as they are —
+ * unless `followNewer` says to start over against the newer revision, which is
+ * what the sweep wants, since nobody else may be coming. A row's own condition
+ * failing means a second catch-up of the *same* revision wrote that row first;
+ * reading the rows again and carrying on is right in either case. `attempts`
+ * bounds both.
+ *
+ * Whatever batches did land are counted into `KeywordStat` before returning,
+ * best-effort, whichever way it ended.
+ */
+export const convergeKeywords = async (
+  client: DynamoDBDocumentClient,
+  pageId: string,
+  options: { attempts?: number; followNewer?: boolean; now?: string } = {},
+): Promise<Convergence> => {
+  const attempts = options.attempts ?? 2
+  const now = options.now ?? new Date().toISOString()
+  const added: string[] = []
+  const removed: string[] = []
+  let batches = 0
+  let outcome: ConvergenceOutcome = 'superseded'
+
+  try {
+    attempt: for (let attempt = 0; attempt < attempts; attempt += 1) {
+      const page = await readPageRow(client, pageId)
+      if (!page) {
+        outcome = 'missing'
+        break
+      }
+      const revisionId = page.currentRevisionId
+      if (page.indexedRevisionId === revisionId && page.indexPendingPk === undefined) {
+        outcome = 'indexed'
+        break
+      }
+      const [actual, linkedAt] = await Promise.all([
+        keywordRows(client, pageId),
+        revisionTime(client, pageId, revisionId, now),
+      ])
+      const target = page.deletedAt ? [] : page.keywords
+
+      for (const batch of convergenceBatches({ pageId, revisionId, target, actual, linkedAt })) {
+        const sent = fenced(batch.actions, 'bringing the keyword index up to date')
+        try {
+          await client.send(new TransactWriteCommand({ TransactItems: sent.items }))
+        } catch (error) {
+          const held = refusedByImport(error, sent.at)
+          if (held) {
+            console.log(
+              JSON.stringify({ event: 'page.index_held', pageId, importId: held.transferId }),
+            )
+            outcome = 'held'
+            break attempt
+          }
+          const reasons = reasonsOf(error)
+          if (!reasons) throw error
+          const pageAt = batch.actions.length - 1
+          if (reasons[pageAt]?.Code === 'ConditionalCheckFailed') {
+            console.log(JSON.stringify({ event: 'page.index_superseded', pageId, revisionId }))
+            outcome = 'superseded'
+            if (options.followNewer) continue attempt
+            break attempt
+          }
+          // A row a concurrent catch-up of this revision wrote, or a collision
+          // with one: read the rows again.
+          console.log(
+            JSON.stringify({
+              event: 'page.index_raced',
+              pageId,
+              revisionId,
+              codes: reasons.map((reason) => reason.Code ?? 'None'),
+            }),
+          )
+          outcome = 'superseded'
+          continue attempt
+        }
+        batches += 1
+        added.push(...batch.added)
+        removed.push(...batch.removed)
+      }
+      outcome = 'indexed'
+      break
+    }
+  } finally {
+    const deltas = new Map<string, number>()
+    for (const keyword of added) deltas.set(keyword, (deltas.get(keyword) ?? 0) + 1)
+    for (const keyword of removed) deltas.set(keyword, (deltas.get(keyword) ?? 0) - 1)
+    await bumpKeywordStats(client, deltas, now)
+  }
+
+  return { outcome, added, removed, batches }
+}
+
+// ---------------------------------------------------------------------------
+// KeywordStat
+// ---------------------------------------------------------------------------
+
+/**
+ * Writes the row's index keys from the row as one writer saw it whole.
+ *
+ * The count moves by `ADD` and `hasDocument` by `SET`, and neither can decide
+ * in the same expression whether the result belongs in `byWanted`. So the first
+ * update returns the row, and this second one writes the keys that row calls
+ * for — conditioned on `version` not having moved. If it has, another writer
+ * changed the row after this one and is about to do the same for what it saw,
+ * so standing aside is correct rather than lossy.
+ */
+const settleKeywordStat = async (
+  client: DynamoDBDocumentClient,
+  row: Record<string, unknown>,
+): Promise<void> => {
+  const keyword = String(row.keyword)
+  const count = Number(row.count ?? 0)
+  const lastLinkedAt = typeof row.lastLinkedAt === 'string' ? row.lastLinkedAt : undefined
+  const listed = count > 0 && lastLinkedAt !== undefined
+  const wanted = listed && row.hasDocument !== true
+
+  const set: string[] = []
+  const remove: string[] = []
+  const values: Record<string, unknown> = { ':version': row.version }
+  if (listed) {
+    set.push('vocabularyPk = :vPk', 'vocabularySk = :sk')
+    values[':vPk'] = vocabularyPk(WORKSPACE_ID)
+    values[':sk'] = keywordStatSk(lastLinkedAt!, keyword)
+  } else {
+    remove.push('vocabularyPk', 'vocabularySk')
+  }
+  if (wanted) {
+    set.push('wantedPk = :wPk', 'wantedSk = :sk')
+    values[':wPk'] = wantedPk(WORKSPACE_ID)
+    values[':sk'] = keywordStatSk(lastLinkedAt!, keyword)
+  } else {
+    remove.push('wantedPk', 'wantedSk')
+  }
+
+  try {
+    await client.send(
+      new UpdateCommand({
+        TableName: table('KEYWORD_STAT_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, keyword },
+        UpdateExpression:
+          (set.length ? `SET ${set.join(', ')} ` : '') + (remove.length ? `REMOVE ${remove.join(', ')}` : ''),
+        ConditionExpression: '#version = :version',
+        ExpressionAttributeNames: { '#version': 'version' },
+        ExpressionAttributeValues: values,
+      }),
+    )
+  } catch (error) {
+    if (error instanceof Error && error.name === 'ConditionalCheckFailedException') return
+    throw error
+  }
+}
+
+/** Runs best-effort tally work in small parallel chunks, and says what failed. */
+const eachKeyword = async (
+  keywords: readonly string[],
+  work: (keyword: string) => Promise<void>,
+  failed: (count: number, reasons: string[]) => void,
+): Promise<void> => {
+  const reasons: string[] = []
+  let count = 0
+  for (let from = 0; from < keywords.length; from += TALLY_CHUNK_ITEMS) {
+    const results = await Promise.allSettled(keywords.slice(from, from + TALLY_CHUNK_ITEMS).map(work))
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        count += 1
+        const error = result.reason
+        if (reasons.length < 3) {
+          reasons.push(error instanceof Error ? `${error.name}: ${error.message}` : String(error))
+        }
+      }
+    }
+  }
+  if (count > 0) failed(count, reasons)
+}
+
+/**
+ * Moves the counts of the keywords whose rows a catch-up wrote or removed.
+ *
+ * Counted from the rows that actually landed rather than from a diff of two
+ * revisions, so a catch-up that stopped halfway, or two that raced, count what
+ * happened. Best-effort, like `TagStat`: a failure is logged with its reason
+ * and the write it followed stands.
+ *
+ * `#12` is left out. It is in the posting list so that an issue's references
+ * can be listed, but it is not vocabulary, and a number nobody can create a
+ * page for is not a page anybody should be asked to write.
+ */
+export const bumpKeywordStats = async (
+  client: DynamoDBDocumentClient,
+  deltas: ReadonlyMap<string, number>,
+  now: string,
+): Promise<void> => {
+  const moved = [...deltas].filter(([keyword, delta]) => delta !== 0 && !ISSUE_KEYWORD.test(keyword))
+  const delta = new Map(moved)
+  await eachKeyword(
+    moved.map(([keyword]) => keyword),
+    async (keyword) => {
+      const by = delta.get(keyword)!
+      const { Attributes } = await client.send(
+        new UpdateCommand({
+          TableName: table('KEYWORD_STAT_TABLE'),
+          Key: { workspaceId: WORKSPACE_ID, keyword },
+          UpdateExpression:
+            'ADD #count :delta, #version :one SET #typename = :type' +
+            (by > 0 ? ', lastLinkedAt = :now' : ''),
+          ExpressionAttributeNames: { '#count': 'count', '#version': 'version', '#typename': '__typename' },
+          ExpressionAttributeValues: {
+            ':delta': by,
+            ':one': 1,
+            ':type': 'KeywordStat',
+            ...(by > 0 ? { ':now': now } : {}),
+          },
+          ReturnValues: 'ALL_NEW',
+        }),
+      )
+      if (Attributes) await settleKeywordStat(client, Attributes)
+    },
+    (failed, reasons) => {
+      console.error(
+        JSON.stringify({ event: 'keywordstats.partial', failed, keywords: moved.length, reasons }),
+      )
+    },
+  )
+}
+
+/**
+ * Says whether a document now has this keyword as its title.
+ *
+ * Raised by a document's creation and by a rename onto the title, lowered by a
+ * rename away and by deletion. It is what keeps a written-up keyword out of
+ * `byWanted`. Best-effort, for the same reason the counts are.
+ */
+export const setKeywordDocument = async (
+  client: DynamoDBDocumentClient,
+  changes: readonly { keyword: string; hasDocument: boolean }[],
+): Promise<void> => {
+  const has = new Map(changes.map((change) => [change.keyword, change.hasDocument]))
+  await eachKeyword(
+    [...has.keys()],
+    async (keyword) => {
+      const { Attributes } = await client.send(
+        new UpdateCommand({
+          TableName: table('KEYWORD_STAT_TABLE'),
+          Key: { workspaceId: WORKSPACE_ID, keyword },
+          UpdateExpression: 'SET hasDocument = :has, #typename = :type ADD #version :one',
+          ExpressionAttributeNames: { '#version': 'version', '#typename': '__typename' },
+          ExpressionAttributeValues: { ':has': has.get(keyword)!, ':one': 1, ':type': 'KeywordStat' },
+          ReturnValues: 'ALL_NEW',
+        }),
+      )
+      if (Attributes) await settleKeywordStat(client, Attributes)
+    },
+    (failed, reasons) => {
+      console.error(JSON.stringify({ event: 'keywordstats.document_partial', failed, reasons }))
+    },
+  )
+}
+
+// ---------------------------------------------------------------------------
+// The writes
+// ---------------------------------------------------------------------------
+
+/**
+ * Draws the next issue number.
+ *
+ * Before the page's transaction and outside it, so a transaction that fails
+ * leaves the number unused — a gap, which is allowed. Never reused: the counter
+ * only goes up, and a deleted issue keeps its `n:` row.
+ */
+export const nextIssueNumber = async (client: DynamoDBDocumentClient): Promise<number> => {
+  const { Attributes } = await client.send(
+    new UpdateCommand({
+      TableName: table('SEQUENCE_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, name: ISSUE_SEQUENCE },
+      UpdateExpression: 'ADD #value :one SET #typename = :type',
+      ExpressionAttributeNames: { '#value': 'value', '#typename': '__typename' },
+      ExpressionAttributeValues: { ':one': 1, ':type': 'Sequence' },
+      ReturnValues: 'UPDATED_NEW',
+    }),
+  )
+  const value = Attributes?.value
+  if (typeof value !== 'number') throw new Error('the issue sequence returned no number')
+  return value
+}
+
+/** Whether the request's own catch-up finished, so the caller can say so. */
+export type WriteResult = {
+  pageId: string
+  revisionId: string
+  updatedAt: string
+  /** False when the keyword rows were left for the sweep. The page is written either way. */
+  indexed: boolean
+}
+
+/**
+ * What a write does after its transaction: the catch-up, then the titles.
+ *
+ * Neither may undo the write, which has committed. A catch-up that throws is
+ * logged and left to the sweep — the page is in `byIndexPending` until it is
+ * done, which is exactly the state that sweep looks for.
+ */
+const afterWrite = async (
+  client: DynamoDBDocumentClient,
+  pageId: string,
+  now: string,
+  documents: { gained?: string; lost?: string },
+): Promise<boolean> => {
+  let indexed = false
+  try {
+    indexed = (await convergeKeywords(client, pageId, { now })).outcome === 'indexed'
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        event: 'page.index_failed',
+        pageId,
+        error: error instanceof Error ? error.name : 'Error',
+        message: error instanceof Error ? error.message : String(error),
+      }),
+    )
+  }
+  const changes = [
+    ...(documents.lost !== undefined ? [{ keyword: documents.lost, hasDocument: false }] : []),
+    ...(documents.gained !== undefined ? [{ keyword: documents.gained, hasDocument: true }] : []),
+  ]
+  if (changes.length > 0) await setKeywordDocument(client, changes)
+  return indexed
+}
+
+/** The page as it stands, or a refusal saying why it cannot be written. */
+const writablePage = async (client: DynamoDBDocumentClient, pageId: string): Promise<PageRow> => {
+  const page = await readPageRow(client, pageId)
+  if (!page) throw new PageRefusal('notFound', `no page has the id ${pageId}`)
+  if (page.deletedAt) throw new PageRefusal('gone', 'this page has been deleted')
+  return page
+}
+
+export const createPage = async (
+  client: DynamoDBDocumentClient,
+  args: { type: PageType; title: string; content: string } & Who & { now?: string },
+): Promise<WriteResult & { issueNumber?: number }> => {
+  const now = args.now ?? new Date().toISOString()
+  const normalizedTitle = validateTitle(args.type, args.title)
+  const { keywords, contentBytes } = validateContent(args.content)
+  const issueNumber = args.type === 'issue' ? await nextIssueNumber(client) : undefined
+  const pageId = newId()
+  const revisionId = newId()
+
+  await sendSteps(
+    client,
+    createSteps({
+      pageId,
+      revisionId,
+      type: args.type,
+      title: args.title,
+      normalizedTitle,
+      ...(issueNumber !== undefined ? { issueNumber } : {}),
+      content: args.content,
+      contentBytes,
+      keywords,
+      who: args,
+      now,
+    }),
+    'create the page',
+    (role) =>
+      role === 'newName' && args.type === 'document'
+        ? new PageRefusal(
+            'nameTaken',
+            `a document titled "${args.title}" already exists; edit that one, or choose another title`,
+          )
+        : new PageRefusal('conflict', 'the page could not be created; create it again'),
+  )
+
+  const indexed = await afterWrite(client, pageId, now, {
+    ...(args.type === 'document' ? { gained: normalizedTitle } : {}),
+  })
+  return {
+    pageId,
+    revisionId,
+    updatedAt: now,
+    indexed,
+    ...(issueNumber !== undefined ? { issueNumber } : {}),
+  }
+}
+
+const loadContent = async (
+  client: DynamoDBDocumentClient,
+  pageId: string,
+  revisionId: string,
+): Promise<string> => {
+  const { Item } = await client.send(
+    new GetCommand({
+      TableName: table('PAGE_REVISION_TABLE'),
+      Key: { workspacePageId: workspacePageId(WORKSPACE_ID, pageId), revisionId },
+      ConsistentRead: true,
+    }),
+  )
+  if (!Item) throw new PageRefusal('notFound', `the page has no revision ${revisionId}`)
+  return String(Item.content ?? '')
+}
+
+/**
+ * An edit: the body, and with it — optionally — the title, the type and the
+ * status.
+ *
+ * One compare-and-swap on the revision the caller read. A rename and a change
+ * of type are edits rather than operations of their own, because both are part
+ * of what the next revision records; what they add is the `PageName` rows that
+ * move in the same transaction. Closing in the same call adds the timeline
+ * event, and holds the status it read (see `editSteps`).
+ *
+ * A body left out is the current one, so a rename need not resend it.
+ */
+export const editPage = async (
+  client: DynamoDBDocumentClient,
+  args: {
+    pageId: string
+    expectedRevisionId: string
+    content?: string
+    title?: string
+    type?: PageType
+    status?: PageStatus
+    now?: string
+  } & Who,
+): Promise<WriteResult & { issueNumber?: number }> => {
+  const now = args.now ?? new Date().toISOString()
+  const page = await writablePage(client, args.pageId)
+  // Caught here as well as by the condition, so a stale caller is told before
+  // an issue number is drawn for nothing.
+  if (page.currentRevisionId !== args.expectedRevisionId) throw stale(undefined)
+
+  const type = args.type ?? page.type
+  const title = args.title ?? page.title
+  const status = args.status ?? page.status
+  const content = args.content ?? (await loadContent(client, page.pageId, args.expectedRevisionId))
+  const normalizedTitle = validateTitle(type, title)
+  const { keywords, contentBytes } = validateContent(content)
+  // An issue keeps its number for good, through any number of conversions; a
+  // page becomes an issue for the first time with a new one.
+  const newIssueNumber =
+    type === 'issue' && page.issueNumber === undefined ? await nextIssueNumber(client) : undefined
+  const revisionId = newId()
+
+  await sendSteps(
+    client,
+    editSteps({
+      page,
+      expectedRevisionId: args.expectedRevisionId,
+      revisionId,
+      type,
+      title,
+      normalizedTitle,
+      status,
+      ...(newIssueNumber !== undefined ? { newIssueNumber } : {}),
+      content,
+      contentBytes,
+      keywords,
+      who: args,
+      now,
+    }),
+    'edit the page',
+    (role, item) => {
+      if (role === 'newName') {
+        return new PageRefusal(
+          'nameTaken',
+          `a document titled "${title}" already exists; choose another title`,
+        )
+      }
+      if (role === 'oldName') {
+        // The page's own title row is not its own: only a write that left the
+        // name table and the page disagreeing could do that.
+        console.error(JSON.stringify({ event: 'page.name_mismatch', pageId: page.pageId }))
+      }
+      return stale(item)
+    },
+  )
+
+  const oldDocument = page.type === 'document' ? page.normalizedTitle : undefined
+  const newDocument = type === 'document' ? normalizedTitle : undefined
+  const indexed = await afterWrite(
+    client,
+    page.pageId,
+    now,
+    oldDocument === newDocument
+      ? {}
+      : {
+          ...(oldDocument !== undefined ? { lost: oldDocument } : {}),
+          ...(newDocument !== undefined ? { gained: newDocument } : {}),
+        },
+  )
+  return {
+    pageId: page.pageId,
+    revisionId,
+    updatedAt: now,
+    indexed,
+    ...(newIssueNumber !== undefined ? { issueNumber: newIssueNumber } : {}),
+  }
+}
+
+/**
+ * Closes or reopens a page without touching its body.
+ *
+ * Not a compare-and-swap on the revision, so it never conflicts with somebody
+ * editing; it records an event in the thread instead of a revision. Asking for
+ * the status the page already has changes nothing and says so.
+ */
+export const setPageStatus = async (
+  client: DynamoDBDocumentClient,
+  args: { pageId: string; status: PageStatus; now?: string } & Who,
+): Promise<{ changed: boolean; updatedAt?: string }> => {
+  const now = args.now ?? new Date().toISOString()
+  const page = await writablePage(client, args.pageId)
+  if (page.status === args.status) return { changed: false }
+
+  await sendSteps(
+    client,
+    statusSteps({ page, to: args.status, who: args, now }),
+    'change the status',
+    (_role, item) =>
+      textOf(item, 'deletedAt') !== undefined
+        ? new PageRefusal('gone', 'this page has been deleted')
+        : new PageRefusal(
+            'conflict',
+            "the page's status or type changed since it was read; read it again",
+          ),
+  )
+  return { changed: true, updatedAt: now }
+}
+
+/**
+ * Adds a comment, and closes or reopens the page with it if asked.
+ *
+ * Append-only and never a compare-and-swap: two people commenting at once are
+ * two comments, which is what a thread is for. That is also why claiming work
+ * belongs in the body — a claim that cannot conflict is one two people can both
+ * make.
+ */
+export const addComment = async (
+  client: DynamoDBDocumentClient,
+  args: { pageId: string; body: string; status?: PageStatus; now?: string } & Who,
+): Promise<{ commentId: string; commentSk: string; updatedAt: string }> => {
+  const now = args.now ?? new Date().toISOString()
+  if (args.body.trim() === '') throw new PageRefusal('invalid', 'a comment needs a body')
+  const bytes = utf8ByteLength(args.body)
+  if (bytes > MAX_COMMENT_BYTES) {
+    throw new PageRefusal(
+      'invalid',
+      `a comment may be at most ${MAX_COMMENT_BYTES} bytes; this one is ${bytes}`,
+    )
+  }
+  const page = await writablePage(client, args.pageId)
+  const commentId = newId()
+
+  await sendSteps(
+    client,
+    commentSteps({
+      page,
+      commentId,
+      body: args.body,
+      ...(args.status !== undefined ? { to: args.status } : {}),
+      who: args,
+      now,
+    }),
+    'comment',
+    (_role, item) =>
+      !item || textOf(item, 'deletedAt') !== undefined
+        ? new PageRefusal('gone', 'this page has been deleted')
+        : new PageRefusal(
+            'conflict',
+            "the page's status or type changed since it was read; read it again",
+          ),
+  )
+  return { commentId, commentSk: commentSk(now, commentId), updatedAt: now }
+}
+
+/** How a hide that found the comment already hidden is told apart from a real conflict. */
+const ALREADY_HIDDEN = 'this comment is already hidden'
+
+/**
+ * Hides comments the body has taken in.
+ *
+ * One small transaction per comment and none of them the body's: hiding only
+ * decides what a page opens with, so it may lag the edit it follows, and a
+ * failure leaves the comment showing, to be hidden again. Hiding one already
+ * hidden is not an error — it is reported as already hidden — so a caller may
+ * simply say again everything it meant.
+ *
+ * `resolvedRevisionId` is the revision that took the discussion in, recorded on
+ * each comment so a settled thread leads to what it produced.
+ */
+export const hideComments = async (
+  client: DynamoDBDocumentClient,
+  args: {
+    pageId: string
+    commentSks: readonly string[]
+    resolvedRevisionId?: string
+    now?: string
+  } & Who,
+): Promise<{ hidden: string[]; alreadyHidden: string[] }> => {
+  const now = args.now ?? new Date().toISOString()
+  const hidden: string[] = []
+  const alreadyHidden: string[] = []
+
+  for (const sk of new Set(args.commentSks)) {
+    try {
+      await sendSteps(
+        client,
+        hideSteps({
+          pageId: args.pageId,
+          commentSk: sk,
+          ...(args.resolvedRevisionId ? { resolvedRevisionId: args.resolvedRevisionId } : {}),
+          who: args,
+          now,
+        }),
+        'hide the comment',
+        (role, item) => {
+          if (role !== 'comment') return new PageRefusal('gone', 'this page does not exist or is being purged')
+          if (!item) return new PageRefusal('notFound', `this page has no comment ${sk}`)
+          if (textOf(item, 'kind') !== 'comment') {
+            return new PageRefusal('invalid', `${sk} is an event, not a comment, and is never shown`)
+          }
+          return new PageRefusal('conflict', ALREADY_HIDDEN)
+        },
+      )
+      hidden.push(sk)
+    } catch (error) {
+      if (error instanceof PageRefusal && error.message === ALREADY_HIDDEN) {
+        alreadyHidden.push(sk)
+        continue
+      }
+      throw error
+    }
+  }
+  return { hidden, alreadyHidden }
+}
+
+/**
+ * Deletes a page: a tombstone revision, out of every listing, and its keyword
+ * rows caught up to nothing.
+ *
+ * The catch-up is the same one every write runs, with an empty target — which
+ * is why deletion needs no cleanup job of its own. A document's title is free
+ * again afterwards; an issue's number is not.
+ */
+export const deletePage = async (
+  client: DynamoDBDocumentClient,
+  args: { pageId: string; expectedRevisionId: string; now?: string } & Who,
+): Promise<WriteResult> => {
+  const now = args.now ?? new Date().toISOString()
+  const page = await writablePage(client, args.pageId)
+  if (page.currentRevisionId !== args.expectedRevisionId) throw stale(undefined)
+  const revisionId = newId()
+
+  await sendSteps(
+    client,
+    deleteSteps({ page, expectedRevisionId: args.expectedRevisionId, revisionId, who: args, now }),
+    'delete the page',
+    (role, item) => {
+      if (role === 'oldName') {
+        console.error(JSON.stringify({ event: 'page.name_mismatch', pageId: page.pageId }))
+      }
+      return stale(item)
+    },
+  )
+
+  const indexed = await afterWrite(client, page.pageId, now, {
+    ...(page.type === 'document' ? { lost: page.normalizedTitle } : {}),
+  })
+  return { pageId: page.pageId, revisionId, updatedAt: now, indexed }
+}

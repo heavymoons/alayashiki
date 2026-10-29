@@ -1288,3 +1288,74 @@ export type WorkspacePurpose = (typeof WORKSPACE_PURPOSES)[number]
  */
 export const FINDING_HOLDS = ['here', 'organization', 'anywhere'] as const
 export type FindingHolds = (typeof FINDING_HOLDS)[number]
+
+/**
+ * What a page is, and so what names it.
+ *
+ * A document is named by its normalised title, which is unique; an issue by a
+ * number the server hands out, and its title may repeat. Nothing finer is a
+ * type — `[[type:spec]]` is a keyword, by convention (Requirements R1).
+ */
+export const PAGE_TYPES = ['document', 'issue'] as const
+export type PageType = (typeof PAGE_TYPES)[number]
+
+/**
+ * Which listings a page is in: still to be read or done, or not.
+ *
+ * Two values and no more. Why something was closed is said in the body or a
+ * comment; growing reasons into states is how the six task states came about,
+ * and they were measured not to work.
+ */
+export const PAGE_STATUSES = ['active', 'inactive'] as const
+export type PageStatus = (typeof PAGE_STATUSES)[number]
+
+/**
+ * What a row in a page's thread is.
+ *
+ * A `comment` is something somebody said, and may be hidden once the body has
+ * taken it in. An `event` is something that happened to the page — a status
+ * change — recorded beside the comments rather than as a revision, so that
+ * closing an issue never conflicts with somebody editing its body.
+ */
+export const COMMENT_KINDS = ['comment', 'event'] as const
+export type CommentKind = (typeof COMMENT_KINDS)[number]
+
+/**
+ * How many distinct keywords one page may declare, `[[...]]` and `#n` together.
+ *
+ * Not what one transaction can hold — the keyword rows are brought up to date
+ * after the page commits, in batches — but what keeps a page light and the
+ * catch-up short: a hundred added and a hundred removed is three batches.
+ */
+export const MAX_KEYWORDS_PER_PAGE = 100
+
+/**
+ * The largest body a page may have, in UTF-8 bytes.
+ *
+ * A body lives inside its `PageRevision` item, and DynamoDB's item limit is
+ * 400 KB; this leaves the rest of the item room for what describes the body.
+ */
+export const MAX_PAGE_CONTENT_BYTES = 384 * 1024
+
+/** The largest comment, in UTF-8 bytes. The same number as the old inline limit. */
+export const MAX_COMMENT_BYTES = 64 * 1024
+
+/**
+ * The longest a normalised title or keyword may be, in UTF-8 bytes.
+ *
+ * Both end up in index keys — a keyword in `byKeyword`'s partition key, a title
+ * in `byTitle`'s sort key — whose limits are 2,048 and 1,024 bytes. Measured
+ * after normalising, because NFKC can make a string longer.
+ */
+export const MAX_NAME_BYTES = 512
+
+/**
+ * How many keyword row writes go in one catch-up batch.
+ *
+ * Two short of the transaction limit: one action is the check that the page is
+ * still at the revision being indexed, and one is the import fence.
+ */
+export const KEYWORD_BATCH_ACTIONS = MAX_TRANSACT_ACTIONS - 2
+
+/** The `Sequence` row issue numbers are drawn from. */
+export const ISSUE_SEQUENCE = 'issue'

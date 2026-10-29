@@ -21,15 +21,18 @@ import {
   SWEEP_GRACE_MS,
   VOCABULARY_GRACE_MS,
   WORKSPACE_ID,
+  WRITE_REQUEST_TIMEOUT_SECONDS,
 } from '../../shared/constants'
 import { utf8ByteLength } from '../../shared/content'
 import { backfillFinishedAt, backfillHasSettled } from '../shared/backfill'
 import { cleanupJobItem, resumeCleanupJobs } from '../shared/cleanup'
+import { convergeKeywords } from '../shared/pages'
 import { fenceForImport, refusedByImport, importInProgressMessage } from '../shared/transfer'
 import { newId, snippetOf } from '../../shared/ids'
 import {
   blobExpiryPk,
   blobStatePk,
+  indexPendingPk,
   kindUpdatedSk,
   pendingPk,
   statusDuePk,
@@ -122,6 +125,23 @@ const VOCABULARY_BUDGET_MS = 20 * 1000
  * give it up.
  */
 const INBOX_BUDGET_MS = 20 * 1000
+/**
+ * Pages whose keyword rows were left behind by a writer that did not finish
+ * catching them up. Usually none: every write catches up in its own request,
+ * and only one that died, or ran into an import, leaves a page here. Each is a
+ * query and a transaction or three, so ten seconds is a great many of them —
+ * and the sum above stays under the run's.
+ */
+const PAGE_INDEX_BUDGET_MS = 10 * 1000
+/**
+ * How long a page has to have been waiting before the sweep takes its catch-up
+ * over: the longest the request that wrote it can still be doing it itself.
+ * Not a correctness bound — two catch-ups of one page are safe, since both
+ * work from the rows that are there and each batch is refused whole once the
+ * page has moved on — but there is no point racing a writer that is about to
+ * finish.
+ */
+const PAGE_INDEX_GRACE_MS = WRITE_REQUEST_TIMEOUT_SECONDS * 1000
 
 /** One query's worth of work list. Not a cap on the run — the run is capped by the clock. */
 const WORK_PAGE = 200
@@ -1679,9 +1699,81 @@ export const collectStaleInbox = async (
 }
 
 /**
+ * Pages whose keyword index never caught up with their current revision.
+ *
+ * A write brings its page's `PageKeyword` rows up to date straight after its
+ * transaction, in the same request. If that request died, or an import held
+ * the workspace, the page stays in `byIndexPending` — the transaction that
+ * committed the revision put it there — and this is where it is found.
+ *
+ * The catch-up is the same one the writer runs, told to follow a newer
+ * revision rather than stop at one: here nobody else may be coming. A page it
+ * could not finish stays in the index and is counted, and a page of nothing
+ * but those ends the pass rather than being read again until the budget is
+ * gone.
+ */
+export const collectPendingIndexes = async (
+  cutoff: string,
+  deadline: number,
+): Promise<{ indexed: number; rowsFailed: number; drained: boolean }> => {
+  let indexed = 0
+  let rowsFailed = 0
+
+  for (;;) {
+    const { Items } = await db.send(
+      new QueryCommand({
+        TableName: table('PAGE_TABLE'),
+        IndexName: 'byIndexPending',
+        // `~` sorts after `#`, so every page that began waiting at or before
+        // the cutoff, whatever its id.
+        KeyConditionExpression: 'indexPendingPk = :pk AND indexPendingSk <= :cutoff',
+        ExpressionAttributeValues: {
+          ':pk': indexPendingPk(WORKSPACE_ID),
+          ':cutoff': `${cutoff}~`,
+        },
+        Limit: WORK_PAGE,
+      }),
+    )
+    const page = (Items ?? []).map((item) => String(item.pageId))
+    if (page.length === 0) break
+    let taken = 0
+
+    for (const pageId of page) {
+      try {
+        const result = await convergeKeywords(db, pageId, { attempts: 3, followNewer: true })
+        if (result.outcome === 'indexed' || result.outcome === 'missing') {
+          indexed += 1
+          taken += 1
+          console.log(
+            JSON.stringify({
+              event: 'reconcile.page_indexed',
+              pageId,
+              added: result.added.length,
+              removed: result.removed.length,
+            }),
+          )
+        } else {
+          rowsFailed += 1
+          rowFailed('pages', { pageId }, new Error(`the catch-up ended ${result.outcome}`))
+        }
+      } catch (error) {
+        rowsFailed += 1
+        rowFailed('pages', { pageId }, error)
+      }
+      if (Date.now() >= deadline) return { indexed, rowsFailed, drained: false }
+    }
+
+    if (taken === 0) break
+  }
+
+  return { indexed, rowsFailed, drained: true }
+}
+
+/**
  * The daily sweep: bytes nothing names, from both directions.
  *
- * Seven passes, because things stop being wanted in seven different ways. A
+ * Seven passes, because things stop being wanted in seven different ways — and
+ * an eighth, below, that is not about anything being unwanted. A
  * reservation left behind is the writer's own record that it meant to write
  * something and did not, and settling it deletes the key it named. An expired
  * ephemeral upload was wanted and its week is up — that one is a promise being
@@ -1713,6 +1805,12 @@ export const collectStaleInbox = async (
  * everything that protects bytes: like the pass after it, it keeps a cursor, so
  * a share it does not spend is a share it gets back next hour — which is not
  * true of the byte sweeps it would otherwise have delayed.
+ *
+ * The eighth finishes work rather than undoing it. A page's keyword rows are
+ * caught up by the request that wrote the page, after its transaction; a
+ * request that died first leaves the page in `byIndexPending`, and this is the
+ * one place that looks there. It runs before the walk over `committed/`, which
+ * takes whatever is left of the run.
  *
  * **No pass may end the invocation.** They were awaited in series with nothing
  * around them, so whichever threw first took every pass behind it with it — and
@@ -1845,6 +1943,19 @@ export const handler = async () => {
       ),
   )
 
+  // Keyword indexes a writer left behind. No bytes and no tallies of the old
+  // kind, so it sits with the other DynamoDB-only passes, ahead of the one
+  // that takes the rest of the run.
+  const pages = await runPass(
+    'pages',
+    { indexed: 0, rowsFailed: 0, drained: false },
+    () =>
+      collectPendingIndexes(
+        new Date(Date.now() - PAGE_INDEX_GRACE_MS).toISOString(),
+        share(PAGE_INDEX_BUDGET_MS),
+      ),
+  )
+
   // The same cutoff the versions are judged by. The rows the backfill wrote have
   // to have had as long to reach the index as the bytes have had to sit there.
   const finishedAt = await backfillFinishedAt(db, table('BACKFILL_STATE_TABLE'))
@@ -1905,6 +2016,9 @@ export const handler = async () => {
       inboxMoved: inbox.moved,
       inboxDrained: inbox.drained,
       inboxRowsFailed: inbox.rowsFailed,
+      pagesIndexed: pages.indexed,
+      pagesDrained: pages.drained,
+      pagesRowsFailed: pages.rowsFailed,
     }),
   )
   return {
@@ -1940,5 +2054,8 @@ export const handler = async () => {
     inboxMoved: inbox.moved,
     inboxDrained: inbox.drained,
     inboxRowsFailed: inbox.rowsFailed,
+    pagesIndexed: pages.indexed,
+    pagesDrained: pages.drained,
+    pagesRowsFailed: pages.rowsFailed,
   }
 }
