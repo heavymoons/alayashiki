@@ -1,8 +1,25 @@
-import { DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb'
+import {
+  DeleteCommand,
+  DynamoDBDocumentClient,
+  GetCommand,
+  PutCommand,
+  QueryCommand,
+  UpdateCommand,
+} from '@aws-sdk/lib-dynamodb'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 
-import { WORKSPACE_ID } from '../../shared/constants'
-import { documentName, indexPendingPk, issueName, workspacePageId } from '../../shared/keys'
+import { KEYWORD_BATCH_ACTIONS, WORKSPACE_ID } from '../../shared/constants'
+import {
+  documentName,
+  indexPendingPk,
+  issueName,
+  keywordPk,
+  keywordStatSk,
+  linkedSk,
+  vocabularyPk,
+  wantedPk,
+  workspacePageId,
+} from '../../shared/keys'
 import { startDdbProxy } from '../../testing/ddb'
 import type { DdbEvent, DdbProxy } from '../../testing/ddb'
 import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
@@ -36,6 +53,11 @@ let collectPendingIndexes: (
   cutoff: string,
   deadline: number,
 ) => Promise<{ indexed: number; rowsFailed: number; drained: boolean }>
+let recountKeywordStats: (
+  now: string,
+  cutoff: string,
+  deadline: number,
+) => Promise<{ examined: number; observed: number; corrected: number; rowsFailed: number; drained: boolean }>
 let proxy: DdbProxy
 let slow: DynamoDBDocumentClient
 
@@ -45,7 +67,7 @@ beforeAll(async () => {
   useLocalEnvironment(env)
   pages = await import('./pages')
   reads = await import('./page-reads')
-  ;({ collectPendingIndexes } = (await import('../reconcile/handler')) as never)
+  ;({ collectPendingIndexes, recountKeywordStats } = (await import('../reconcile/handler')) as never)
   proxy = await startDdbProxy(LOCAL_ENDPOINT)
   slow = DynamoDBDocumentClient.from(localClient(proxy.endpoint))
 })
@@ -282,7 +304,8 @@ describe.skipIf(!available)('creating and editing', () => {
     expect(await reads.resolveDocument(direct, title)).toBeUndefined()
   })
 
-  it('refuses every write while an import holds the workspace', async () => {
+  it('refuses every write while an import holds the workspace, before sending anything', async () => {
+    const before = await pages.createPage(direct, { type: 'document', title: unique('Before'), content: 'x', ...who })
     await direct.send(
       new PutCommand({
         TableName: tableName('Workspace', suffix),
@@ -294,12 +317,35 @@ describe.skipIf(!available)('creating and editing', () => {
         },
       }),
     )
+    // Every request the writes make, as they reach the database.
+    const seen: DdbEvent[] = []
+    proxy.onRequest = (event) => {
+      seen.push(event)
+    }
     try {
-      const held = await refusal(
-        pages.createPage(direct, { type: 'document', title: unique('Held'), content: 'x', ...who }),
-      )
-      expect((held as InstanceType<Pages['PageRefusal']>).code).toBe('importing')
+      for (const write of [
+        () => pages.createPage(slow, { type: 'document', title: unique('Held'), content: 'x', ...who }),
+        () =>
+          pages.editPage(slow, {
+            pageId: before.pageId,
+            expectedRevisionId: before.revisionId,
+            content: 'y',
+            ...who,
+          }),
+        () => pages.addComment(slow, { pageId: before.pageId, body: 'held', ...who }),
+        () => pages.setPageStatus(slow, { pageId: before.pageId, status: 'inactive', ...who }),
+        () => pages.deletePage(slow, { pageId: before.pageId, expectedRevisionId: before.revisionId, ...who }),
+      ]) {
+        const held = await refusal(write())
+        expect((held as InstanceType<Pages['PageRefusal']>).code).toBe('importing')
+      }
+      // Asked of the Workspace row strongly, and refused before any transaction
+      // was sent: the fence is no longer inside one (#121).
+      expect(seen.some((event) => event.table === tableName('Workspace', suffix) && event.consistentRead)).toBe(true)
+      expect(seen.filter((event) => event.operation === 'TransactWriteItems')).toEqual([])
+      expect((await pageRow(before.pageId)).currentRevisionId).toBe(before.revisionId)
     } finally {
+      proxy.onRequest = undefined
       await direct.send(
         new DeleteCommand({ TableName: tableName('Workspace', suffix), Key: { workspaceId: WORKSPACE_ID } }),
       )
@@ -393,7 +439,7 @@ describe.skipIf(!available)('bringing the keyword index up to date', () => {
     })
     proxy.onRequest = undefined
     expect(written.indexed).toBe(false)
-    expect(await keywordRows(created.pageId)).toHaveLength(98)
+    expect(await keywordRows(created.pageId)).toHaveLength(KEYWORD_BATCH_ACTIONS)
 
     const pending = await direct.send(
       new QueryCommand({
@@ -417,6 +463,48 @@ describe.skipIf(!available)('bringing the keyword index up to date', () => {
     expect(page.indexPendingPk).toBeUndefined()
     expect(await keywordRows(created.pageId)).toEqual(target.map((k) => k.toLowerCase()).sort())
     expect((await stat(target[99]!.toLowerCase()))?.count).toBe(1)
+  })
+
+  it('has the sweep ask about an import before a catch-up batch, and send none while one holds', async () => {
+    const created = await pages.createPage(direct, {
+      type: 'document',
+      title: unique('Swept'),
+      content: 'nothing yet',
+      ...who,
+    })
+    // A write whose request died after its transaction: the page owes a catch-up.
+    proxy.onRequest = (event) =>
+      isCatchUp(event)
+        ? { status: 400, type: 'com.amazon.coral.validate#ValidationException', message: 'injected' }
+        : undefined
+    const written = await pages.editPage(slow, {
+      pageId: created.pageId,
+      expectedRevisionId: created.revisionId,
+      content: `[[${unique('swept')}]]`,
+      ...who,
+    })
+    proxy.onRequest = undefined
+    expect(written.indexed).toBe(false)
+
+    await direct.send(
+      new PutCommand({
+        TableName: tableName('Workspace', suffix),
+        Item: { workspaceId: WORKSPACE_ID, transferKind: 'import', transferId: 'import-2', transferPhase: 'importing' },
+      }),
+    )
+    try {
+      const swept = await collectPendingIndexes(new Date(Date.now() + 60_000).toISOString(), Date.now() + 30_000)
+      expect(swept.rowsFailed).toBeGreaterThanOrEqual(1)
+      expect((await pageRow(created.pageId)).indexPendingPk).toBeDefined()
+      expect(await keywordRows(created.pageId)).toEqual([])
+    } finally {
+      await direct.send(
+        new DeleteCommand({ TableName: tableName('Workspace', suffix), Key: { workspaceId: WORKSPACE_ID } }),
+      )
+    }
+    const swept = await collectPendingIndexes(new Date(Date.now() + 60_000).toISOString(), Date.now() + 30_000)
+    expect(swept.drained).toBe(true)
+    expect((await pageRow(created.pageId)).indexedRevisionId).toBe(written.revisionId)
   })
 
   it('keeps the linkedAt of a keyword the page goes on declaring', async () => {
@@ -887,5 +975,150 @@ describe.skipIf(!available)('the listings', () => {
     await expect(
       reads.listPages(direct, { workspaceRef: 'another', listing: { by: 'updated' }, cursor: first.cursor }),
     ).rejects.toThrow(/different alayashiki/)
+  })
+})
+
+describe.skipIf(!available)('recounting the keyword tallies', () => {
+  /** A count that lost an add or a subtract: moved without its version, as a lost tally leaves it. */
+  const drift = async (keyword: string, count: number) =>
+    direct.send(
+      new UpdateCommand({
+        TableName: tableName('KeywordStat', suffix),
+        Key: { workspaceId: WORKSPACE_ID, keyword },
+        UpdateExpression: 'SET #count = :count',
+        ExpressionAttributeNames: { '#count': 'count' },
+        ExpressionAttributeValues: { ':count': count },
+      }),
+    )
+  const at = (offsetMs: number) => new Date(Date.now() + offsetMs).toISOString()
+  const long = () => Date.now() + 60_000
+  /** A run, with its clock at `now` and anything observed before `cutoff` old enough to act on. */
+  const run = (now: string, cutoff: string) => recountKeywordStats(now, cutoff, long())
+
+  it('corrects a drifted count over two looks a grace window apart, and settles its index keys', async () => {
+    const word = unique('drifted')
+    await pages.createPage(direct, { type: 'document', title: unique('One'), content: `[[${word}]]`, ...who })
+    await pages.createPage(direct, { type: 'document', title: unique('Two'), content: `[[${word}]]`, ...who })
+    const settled = await stat(word)
+    expect(settled?.count).toBe(2)
+    await drift(word, 5)
+
+    // First look: written down, nothing corrected, version unmoved.
+    const first = await run(at(0), at(-600_000))
+    expect(first.drained).toBe(true)
+    const looked = await stat(word)
+    expect(looked).toMatchObject({ count: 5, observedCount: 2, observedVersion: settled?.version, version: settled?.version })
+
+    // A second look inside the window leaves it alone.
+    await run(at(1_000), at(-600_000))
+    expect((await stat(word))?.count).toBe(5)
+
+    // Once the window has passed, with the version and the rows as they were: corrected.
+    await run(at(700_000), at(100_000))
+    const fixed = await stat(word)
+    expect(fixed?.count).toBe(2)
+    expect(fixed?.version).toBe(Number(settled?.version) + 1)
+    expect(fixed?.observedCount).toBeUndefined()
+    expect(fixed?.observedAt).toBeUndefined()
+    expect(fixed?.vocabularyPk).toBeDefined()
+    expect(fixed?.wantedPk).toBeDefined()
+  })
+
+  it('takes a keyword nothing links any more out of WantedPages', async () => {
+    const word = unique('ghost')
+    const linker = await pages.createPage(direct, { type: 'document', title: unique('Ghost'), content: `[[${word}]]`, ...who })
+    await pages.editPage(direct, { pageId: linker.pageId, expectedRevisionId: linker.revisionId, content: 'none', ...who })
+    // The subtract was lost: the count still says one page links it, and the
+    // index keys are still the ones the last tally that landed settled.
+    const lastLinkedAt = String((await stat(word))?.lastLinkedAt)
+    await direct.send(
+      new UpdateCommand({
+        TableName: tableName('KeywordStat', suffix),
+        Key: { workspaceId: WORKSPACE_ID, keyword: word },
+        UpdateExpression: 'SET #count = :one, vocabularyPk = :v, vocabularySk = :sk, wantedPk = :w, wantedSk = :sk',
+        ExpressionAttributeNames: { '#count': 'count' },
+        ExpressionAttributeValues: {
+          ':one': 1,
+          ':v': vocabularyPk(WORKSPACE_ID),
+          ':w': wantedPk(WORKSPACE_ID),
+          ':sk': keywordStatSk(lastLinkedAt, word),
+        },
+      }),
+    )
+    const listed = await reads.listKeywords(direct, { workspaceRef: ref, which: 'wanted' })
+    expect(listed.keywords.map((row) => row.keyword)).toContain(word)
+    await run(at(0), at(-600_000))
+    await run(at(700_000), at(100_000))
+    const fixed = await stat(word)
+    expect(fixed?.count).toBe(0)
+    expect(fixed?.wantedPk).toBeUndefined()
+    expect(fixed?.vocabularyPk).toBeUndefined()
+    const wanted = await reads.listKeywords(direct, { workspaceRef: ref, which: 'wanted' })
+    expect(wanted.keywords.map((row) => row.keyword)).not.toContain(word)
+  })
+
+  it('does not correct when a tally landed between the two looks', async () => {
+    const word = unique('moving')
+    await pages.createPage(direct, { type: 'document', title: unique('Mover'), content: `[[${word}]]`, ...who })
+    await drift(word, 4)
+    await run(at(0), at(-600_000))
+    const looked = await stat(word)
+    expect(looked?.observedCount).toBe(1)
+
+    // An add that was on its way at the first look lands now.
+    await pages.bumpKeywordStats(direct, new Map([[word, 1]]), at(0))
+    const bumped = await stat(word)
+    expect(bumped?.count).toBe(5)
+
+    await run(at(700_000), at(100_000))
+    const after = await stat(word)
+    // Not corrected: the version moved, so this run only looked again.
+    expect(after?.count).toBe(5)
+    expect(after?.version).toBe(bumped?.version)
+    expect(after?.observedVersion).toBe(bumped?.version)
+  })
+
+  it('does not correct when the rows changed between the two looks', async () => {
+    const word = unique('rowed')
+    const linker = await pages.createPage(direct, { type: 'document', title: unique('Rows'), content: `[[${word}]]`, ...who })
+    await drift(word, 3)
+    await run(at(0), at(-600_000))
+    expect((await stat(word))?.observedCount).toBe(1)
+
+    // A row arrives whose tally has not: the count is not touched, the rows are.
+    await direct.send(
+      new PutCommand({
+        TableName: tableName('PageKeyword', suffix),
+        Item: {
+          workspacePageId: workspacePageId(WORKSPACE_ID, `${linker.pageId}-other`),
+          keyword: word,
+          workspaceId: WORKSPACE_ID,
+          pageId: `${linker.pageId}-other`,
+          keywordPk: keywordPk(WORKSPACE_ID, word),
+          linkedSk: linkedSk(at(0), `${linker.pageId}-other`),
+          linkedAt: at(0),
+        },
+      }),
+    )
+    await run(at(700_000), at(100_000))
+    const after = await stat(word)
+    expect(after?.count).toBe(3)
+    expect(after?.observedCount).toBe(2)
+  })
+
+  it('leaves a count that agrees, and gives an issue reference no tally', async () => {
+    const issue = await pages.createPage(direct, { type: 'issue', title: 'Counted', content: 'x', ...who })
+    const word = unique('agreed')
+    await pages.createPage(direct, {
+      type: 'document',
+      title: unique('Refers'),
+      content: `[[${word}]] and #${issue.issueNumber}`,
+      ...who,
+    })
+    const before = await stat(word)
+    await run(at(0), at(-600_000))
+    await run(at(700_000), at(100_000))
+    expect(await stat(word)).toEqual(before)
+    expect(await stat(`#${issue.issueNumber}`)).toBeUndefined()
   })
 })

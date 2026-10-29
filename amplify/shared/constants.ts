@@ -918,6 +918,50 @@ export const VOCABULARY_GRACE_MS = 20 * WRITE_REQUEST_TIMEOUT_SECONDS * 1000
 export const IMPORT_SETTLE_MS = 2 * WRITE_REQUEST_TIMEOUT_SECONDS * 1000
 
 /**
+ * How long a page write may go on trusting one look at the `Workspace` row
+ * that saw no import hold.
+ *
+ * Page writes do not carry the fence inside their transactions (#121): every
+ * one of them naming the same row made DynamoDB refuse unrelated writes to
+ * each other with `TransactionConflict`. They ask before sending instead, and
+ * what makes asking before sound is `IMPORT_SETTLE_MS` above — an import takes
+ * its hold and then waits twice a writer's life before it reads or writes
+ * anything, so a transaction sent soon enough after a look that saw no hold
+ * has landed, or died, before the import begins.
+ *
+ * "Soon enough" is this. A request that writes pages lives at most
+ * `WRITE_REQUEST_TIMEOUT_SECONDS`, so inside one the function's own timeout
+ * already keeps every send within that bound of the look it began with; the
+ * number matters for the sweep, whose run is ten times as long. Half the
+ * timeout, so the other half is room for the send itself — its retries after a
+ * collision included — and the settling window's second half is still spare.
+ */
+export const IMPORT_CHECK_FRESH_MS = (WRITE_REQUEST_TIMEOUT_SECONDS * 1000) / 2
+
+/**
+ * How many times a transaction that only collided is sent, in all.
+ *
+ * `TransactionConflict` with no failed condition is DynamoDB refusing two
+ * transactions that touched one item at the same moment. Nothing was wrong with
+ * either, and the same transaction sent again a little later goes through —
+ * which is what DynamoDB's own guidance says to do with it. A comment and the
+ * catch-up of an edit both update one page, and a rename and a tally both
+ * update one `KeywordStat` row, so on a busy page this is ordinary.
+ */
+export const COLLISION_ATTEMPTS = 8
+
+/**
+ * The first wait after a collision, and the longest any one wait may be.
+ *
+ * Each wait is drawn at random below a ceiling that doubles from the first,
+ * so writers that collided once do not collide again in step. With these
+ * numbers the waits of one write add up to under three seconds at the very
+ * most — a tenth of the request it is in.
+ */
+export const COLLISION_BASE_DELAY_MS = 25
+export const COLLISION_MAX_DELAY_MS = 1000
+
+/**
  * What an audit row records. One value, and it is the one act that destroys.
  *
  * Deletion is not here and does not belong here: a tombstone adds a revision
@@ -1362,10 +1406,31 @@ export const MAX_NAME_BYTES = 512
 /**
  * How many keyword row writes go in one catch-up batch.
  *
- * Two short of the transaction limit: one action is the check that the page is
- * still at the revision being indexed, and one is the import fence.
+ * One short of the transaction limit: that action is the check that the page
+ * is still at the revision being indexed. The import fence is asked before the
+ * batch is sent rather than inside it (#121), so it costs no action.
  */
-export const KEYWORD_BATCH_ACTIONS = MAX_TRANSACT_ACTIONS - 2
+export const KEYWORD_BATCH_ACTIONS = MAX_TRANSACT_ACTIONS - 1
+
+/**
+ * How long a `KeywordStat` count that disagrees with its rows is watched
+ * before it is corrected.
+ *
+ * The count moves after the rows it counts, best-effort, so a count that
+ * differs from the rows at one look may only be waiting for an add or a
+ * subtract still on its way. The recount therefore writes down what it saw —
+ * the rows, and the row's `version` — and corrects only at a later look, once
+ * this has passed, if the version has not moved and the rows still number the
+ * same. A version that has not moved over this long means nothing that was on
+ * its way at the first look is still coming.
+ *
+ * So it has to outlast the longest-lived thing that adds to a count, and that
+ * is not a request: the reconcile sweep catches pages up too, and it runs for
+ * up to 300 seconds. `VOCABULARY_GRACE_MS` is twenty requests' lives — twice
+ * the sweep's — and is already this codebase's answer to "nothing can still be
+ * on its way to a tally row", so it is the same number for the same reason.
+ */
+export const KEYWORD_RECOUNT_GRACE_MS = VOCABULARY_GRACE_MS
 
 /** The `Sequence` row issue numbers are drawn from. */
 export const ISSUE_SEQUENCE = 'issue'

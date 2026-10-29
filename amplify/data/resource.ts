@@ -1320,6 +1320,12 @@ const schema = a
      * second update conditioned on it, so they always describe the row as one
      * writer last saw it whole: `byWanted` holds a keyword exactly while its
      * count is above zero and no document has it.
+     *
+     * `observedCount`, `observedVersion` and `observedAt` are the reconcile
+     * sweep's first look at a count that disagreed with its rows (#121): the
+     * rows it counted, the `version` it saw, and when. They are written
+     * without moving `version`, and a later run corrects the count only if
+     * the version and the rows are both still what that look saw.
      */
     KeywordStat: a
       .model({
@@ -1329,6 +1335,9 @@ const schema = a
         lastLinkedAt: a.string(),
         hasDocument: a.boolean(),
         version: a.integer(),
+        observedCount: a.integer(),
+        observedVersion: a.integer(),
+        observedAt: a.string(),
         vocabularyPk: a.string(),
         vocabularySk: a.string(),
         wantedPk: a.string(),

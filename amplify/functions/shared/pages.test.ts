@@ -1,6 +1,9 @@
-import { beforeAll, describe, expect, it } from 'vitest'
+import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb'
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import {
+  COLLISION_ATTEMPTS,
+  IMPORT_CHECK_FRESH_MS,
   KEYWORD_BATCH_ACTIONS,
   MAX_KEYWORDS_PER_PAGE,
   MAX_PAGE_CONTENT_BYTES,
@@ -8,7 +11,11 @@ import {
 } from '../../shared/constants'
 import {
   PageRefusal,
+  bumpKeywordStats,
   commentSteps,
+  convergeKeywords,
+  createPage,
+  importGate,
   convergenceBatches,
   createSteps,
   deleteSteps,
@@ -20,17 +27,17 @@ import {
   validateTitle,
 } from './pages'
 import type { Action, PageRow, Step } from './pages'
-import { fenceForImport } from './transfer'
 
 /**
  * Every page write, counted at the limits it is held to.
  *
- * The arithmetic is #118 §3: a write's own transaction is three to eight
- * actions whatever the page declares, and the keyword rows go in batches sized to meet
- * the hundred exactly. These count what the builders actually assemble, with
- * the fence on, at a hundred keywords and a body of 384 KiB — the level the
- * claim lives at, since DynamoDB Local does not enforce the limit the way the
- * service does.
+ * The arithmetic is #118 §3, less the fence, which is asked before sending
+ * rather than inside the transaction since #121: a write's own transaction is
+ * two to seven actions whatever the page declares, and the keyword rows go in
+ * batches sized to meet the hundred exactly. These count what the builders
+ * actually assemble, at a hundred keywords and a body of 384 KiB — the level
+ * the claim lives at, since DynamoDB Local does not enforce the limit the way
+ * the service does.
  */
 beforeAll(() => {
   for (const variable of [
@@ -56,8 +63,8 @@ const largest = (() => {
   return links + '字'.repeat(Math.floor(room / 3)) + 'a'.repeat(room % 3)
 })()
 
-const withFence = (steps: readonly Step[] | readonly Action[]) =>
-  fenceForImport(steps.map((step) => ('role' in step ? step.action : step))).items.length
+/** How many actions the transaction sent for these steps has. */
+const actionsOf = (steps: readonly Step[] | readonly Action[]) => steps.length
 
 const page = (over: Partial<PageRow> = {}): PageRow => ({
   pageId: 'page-1',
@@ -114,11 +121,11 @@ describe('the largest page the rules allow', () => {
   })
 })
 
-describe('what one write costs, with the fence', () => {
-  it('creating a document is five and an issue four, at a hundred keywords', () => {
+describe('what one write costs', () => {
+  it('creating a document is four and an issue three, at a hundred keywords', () => {
     for (const [type, actions] of [
-      ['document', 5],
-      ['issue', 4],
+      ['document', 4],
+      ['issue', 3],
     ] as const) {
       const steps = createSteps({
         pageId: 'page-1',
@@ -133,7 +140,7 @@ describe('what one write costs, with the fence', () => {
         who,
         now,
       })
-      expect(withFence(steps)).toBe(actions)
+      expect(actionsOf(steps)).toBe(actions)
     }
   })
 
@@ -154,51 +161,51 @@ describe('what one write costs, with the fence', () => {
       ...over,
     })
 
-  it('an edit is three, a rename seven, and the most an edit can be is eight', () => {
-    expect(withFence(edit())).toBe(3)
+  it('an edit is two, a rename six, and the most an edit can be is seven', () => {
+    expect(actionsOf(edit())).toBe(2)
     // Each title's name row, and each title's KeywordStat beside it (#118 §8-12).
-    expect(withFence(edit({ title: 'New', normalizedTitle: 'new' }))).toBe(7)
+    expect(actionsOf(edit({ title: 'New', normalizedTitle: 'new' }))).toBe(6)
     // A rename that also closes: both titles, both tallies, and the event.
-    expect(withFence(edit({ title: 'New', normalizedTitle: 'new', status: 'inactive' }))).toBe(8)
+    expect(actionsOf(edit({ title: 'New', normalizedTitle: 'new', status: 'inactive' }))).toBe(7)
     // A document becoming an issue for the first time: its title goes, its
     // number arrives, and it closes in the same write.
     expect(
-      withFence(edit({ type: 'issue', newIssueNumber: 3, status: 'inactive' })),
-    ).toBe(7)
+      actionsOf(edit({ type: 'issue', newIssueNumber: 3, status: 'inactive' })),
+    ).toBe(6)
     // An issue that already had a number becoming a document again.
     expect(
-      withFence(
+      actionsOf(
         edit({
           page: page({ type: 'issue', issueNumber: 3 }),
           title: 'Doc',
           normalizedTitle: 'doc',
         }),
       ),
-    ).toBe(5)
+    ).toBe(4)
   })
 
-  it('a status change is three, a comment three, and a comment that closes four', () => {
-    expect(withFence(statusSteps({ page: page(), to: 'inactive', who, now }))).toBe(3)
-    expect(withFence(commentSteps({ page: page(), commentId: 'c', body: 'x', who, now }))).toBe(3)
+  it('a status change is two, a comment two, and a comment that closes three', () => {
+    expect(actionsOf(statusSteps({ page: page(), to: 'inactive', who, now }))).toBe(2)
+    expect(actionsOf(commentSteps({ page: page(), commentId: 'c', body: 'x', who, now }))).toBe(2)
     expect(
-      withFence(commentSteps({ page: page(), commentId: 'c', body: 'x', to: 'inactive', who, now })),
-    ).toBe(4)
+      actionsOf(commentSteps({ page: page(), commentId: 'c', body: 'x', to: 'inactive', who, now })),
+    ).toBe(3)
     // Asking for the status it already has is just a comment.
     expect(
-      withFence(commentSteps({ page: page(), commentId: 'c', body: 'x', to: 'active', who, now })),
-    ).toBe(3)
+      actionsOf(commentSteps({ page: page(), commentId: 'c', body: 'x', to: 'active', who, now })),
+    ).toBe(2)
   })
 
-  it('hiding a comment is three, per comment', () => {
-    expect(withFence(hideSteps({ pageId: 'page-1', commentSk: 'sk', who, now }))).toBe(3)
+  it('hiding a comment is two, per comment', () => {
+    expect(actionsOf(hideSteps({ pageId: 'page-1', commentSk: 'sk', who, now }))).toBe(2)
   })
 
-  it('deleting a document is five and an issue three', () => {
+  it('deleting a document is four and an issue two', () => {
     expect(
-      withFence(deleteSteps({ page: page(), expectedRevisionId: 'rev-1', revisionId: 'rev-2', who, now })),
-    ).toBe(5)
+      actionsOf(deleteSteps({ page: page(), expectedRevisionId: 'rev-1', revisionId: 'rev-2', who, now })),
+    ).toBe(4)
     expect(
-      withFence(
+      actionsOf(
         deleteSteps({
           page: page({ type: 'issue', issueNumber: 4 }),
           expectedRevisionId: 'rev-1',
@@ -207,7 +214,7 @@ describe('what one write costs, with the fence', () => {
           now,
         }),
       ),
-    ).toBe(3)
+    ).toBe(2)
   })
 })
 
@@ -217,17 +224,17 @@ describe('the keyword catch-up, in batches', () => {
     convergenceBatches({ pageId: 'page-1', revisionId: 'rev-2', target, actual, linkedAt: now })
 
   it('a whole rewrite — a hundred out, a hundred in — is three batches, each at most the limit', () => {
-    const sent = batches(other, keywords)
-    expect(sent).toHaveLength(3)
-    for (const batch of sent) expect(withFence(batch.actions)).toBeLessThanOrEqual(MAX_TRANSACT_ACTIONS)
-    expect(withFence(sent[0]!.actions)).toBe(MAX_TRANSACT_ACTIONS)
-    expect(sent.flatMap((batch) => batch.added).sort()).toEqual([...other].sort())
-    expect(sent.flatMap((batch) => batch.removed).sort()).toEqual([...keywords].sort())
+    const all = batches(other, keywords)
+    expect(all).toHaveLength(3)
+    for (const batch of all) expect(actionsOf(batch.actions)).toBeLessThanOrEqual(MAX_TRANSACT_ACTIONS)
+    expect(actionsOf(all[0]!.actions)).toBe(MAX_TRANSACT_ACTIONS)
+    expect(all.flatMap((batch) => batch.added).sort()).toEqual([...other].sort())
+    expect(all.flatMap((batch) => batch.removed).sort()).toEqual([...keywords].sort())
   })
 
   it('creating with a hundred keywords is two batches', () => {
     const sent = batches(keywords, [])
-    expect(sent.map((batch) => batch.actions.length)).toEqual([KEYWORD_BATCH_ACTIONS + 1, 3])
+    expect(sent.map((batch) => batch.actions.length)).toEqual([KEYWORD_BATCH_ACTIONS + 1, 2])
   })
 
   it('checks the revision on every batch and marks it indexed on the last', () => {
@@ -342,5 +349,277 @@ describe('the budget refusal', () => {
   it('says nothing at the limit and names the count past it', () => {
     expect(pageBudgetRefusal(MAX_TRANSACT_ACTIONS, 'x')).toBeNull()
     expect(pageBudgetRefusal(MAX_TRANSACT_ACTIONS + 1, 'x')).toMatch(/101 actions/)
+  })
+})
+
+describe('no page transaction names the Workspace row', () => {
+  it('in any write the builders assemble, or any catch-up batch', () => {
+    const all: (readonly Step[] | readonly Action[])[] = [
+      createSteps({
+        pageId: 'page-1',
+        revisionId: 'rev-1',
+        type: 'document',
+        title: 'A',
+        normalizedTitle: 'a',
+        content: 'x',
+        contentBytes: 1,
+        keywords: [],
+        who,
+        now,
+      }),
+      editSteps({
+        page: page(),
+        expectedRevisionId: 'rev-1',
+        revisionId: 'rev-2',
+        type: 'issue',
+        title: 'New',
+        normalizedTitle: 'new',
+        newIssueNumber: 4,
+        status: 'inactive',
+        content: 'x',
+        contentBytes: 1,
+        keywords: [],
+        who,
+        now,
+      }),
+      statusSteps({ page: page(), to: 'inactive', who, now }),
+      commentSteps({ page: page(), commentId: 'c', body: 'x', to: 'inactive', who, now }),
+      hideSteps({ pageId: 'page-1', commentSk: 'sk', who, now }),
+      deleteSteps({ page: page(), expectedRevisionId: 'rev-1', revisionId: 'rev-2', who, now }),
+      ...convergenceBatches({ pageId: 'page-1', revisionId: 'rev-2', target: ['a'], actual: ['b'], linkedAt: now }).map(
+        (batch) => batch.actions,
+      ),
+    ]
+    for (const steps of all) {
+      for (const step of steps) {
+        const action = 'role' in step ? step.action : step
+        const target = Object.values(action)[0] as { TableName?: string }
+        expect(target.TableName).not.toBe('WORKSPACE_TABLE-unit')
+      }
+    }
+  })
+})
+
+/**
+ * What a page write sends, against a client that answers as told.
+ *
+ * DynamoDB Local serialises transactions and so never answers
+ * `TransactionConflict` (see `conflict.ts`); the only place a collision can be
+ * made to happen is a client that says it did. `Math.random` is held at zero
+ * so the waits between attempts are zero too.
+ */
+describe('sending a page write', () => {
+  type Sent = { name: string; input: Record<string, unknown> }
+  const fake = (answer: (sent: Sent) => unknown) => {
+    const sent: Sent[] = []
+    const client = {
+      send: async (command: { constructor: { name: string }; input: Record<string, unknown> }) => {
+        const entry = { name: command.constructor.name, input: command.input }
+        sent.push(entry)
+        const result = answer(entry)
+        if (result instanceof Error) throw result
+        return result
+      },
+    } as unknown as DynamoDBDocumentClient
+    return { client, sent }
+  }
+  const cancelled = (...codes: string[]) =>
+    Object.assign(new Error('Transaction cancelled'), {
+      name: 'TransactionCanceledException',
+      CancellationReasons: codes.map((Code) => ({ Code })),
+    })
+  const itemCollision = () =>
+    Object.assign(new Error('Transaction is ongoing for the item'), { name: 'TransactionConflictException' })
+  const indexedPage = {
+    pageId: 'page-1',
+    type: 'document',
+    status: 'active',
+    title: 'A',
+    normalizedTitle: 'a',
+    currentRevisionId: 'rev-1',
+    indexedRevisionId: 'rev-1',
+    keywords: [],
+  }
+  /** Everything a document's create reads and writes, with the transaction answered by `transact`. */
+  const creating = (transact: (attempt: number) => unknown, workspace: unknown = {}) => {
+    let attempts = 0
+    return fake(({ name, input }) => {
+      if (name === 'TransactWriteCommand') return transact(++attempts)
+      if (name === 'GetCommand' && input.TableName === 'WORKSPACE_TABLE-unit') return workspace
+      if (name === 'GetCommand' && input.TableName === 'PAGE_TABLE-unit') return { Item: indexedPage }
+      return {}
+    })
+  }
+  const transacts = (sent: Sent[]) => sent.filter((entry) => entry.name === 'TransactWriteCommand')
+  const create = (client: DynamoDBDocumentClient) =>
+    createPage(client, { type: 'document', title: 'A', content: 'x', ...who })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+  const quiet = () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    return vi.spyOn(console, 'error').mockImplementation(() => {})
+  }
+
+  it('asks the Workspace row strongly before the transaction, and the transaction does not name it', async () => {
+    quiet()
+    const { client, sent } = creating(() => ({}))
+    await create(client)
+    const workspace = sent.findIndex(
+      (entry) => entry.name === 'GetCommand' && entry.input.TableName === 'WORKSPACE_TABLE-unit',
+    )
+    const transaction = sent.findIndex((entry) => entry.name === 'TransactWriteCommand')
+    expect(workspace).toBeGreaterThanOrEqual(0)
+    expect(workspace).toBeLessThan(transaction)
+    expect(sent[workspace]!.input.ConsistentRead).toBe(true)
+    expect(JSON.stringify(transacts(sent))).not.toContain('WORKSPACE_TABLE-unit')
+  })
+
+  it('refuses while an import holds the workspace, and sends nothing', async () => {
+    quiet()
+    const { client, sent } = creating(() => ({}), {
+      Item: { workspaceId: 'ws', transferId: 'import-1', transferKind: 'import', transferPhase: 'importing' },
+    })
+    const error = await create(client).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(PageRefusal)
+    expect((error as PageRefusal).code).toBe('importing')
+    expect(transacts(sent)).toHaveLength(0)
+  })
+
+  it('does not refuse for an export, which never stopped writes', async () => {
+    quiet()
+    const { client, sent } = creating(() => ({}), {
+      Item: { workspaceId: 'ws', transferId: 'export-1', transferKind: 'export' },
+    })
+    await create(client)
+    expect(transacts(sent)).toHaveLength(1)
+  })
+
+  it('sends a transaction that only collided again, and it goes through', async () => {
+    quiet()
+    const { client, sent } = creating((attempt) =>
+      attempt <= 2 ? cancelled('None', 'None', 'None', 'TransactionConflict') : {},
+    )
+    const written = await create(client)
+    expect(written.pageId).toEqual(expect.any(String))
+    expect(transacts(sent)).toHaveLength(3)
+    // The same transaction each time: a cancelled one wrote nothing.
+    expect(new Set(transacts(sent).map((entry) => JSON.stringify(entry.input))).size).toBe(1)
+    // One look at the hold vouched for every attempt in the request.
+    expect(
+      sent.filter((entry) => entry.name === 'GetCommand' && entry.input.TableName === 'WORKSPACE_TABLE-unit'),
+    ).toHaveLength(1)
+  })
+
+  it('says it met simultaneous writes when every attempt collided, not that the page changed', async () => {
+    const logged = quiet()
+    const { client, sent } = creating(() => cancelled('TransactionConflict', 'None', 'None', 'None'))
+    const error = await create(client).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(PageRefusal)
+    expect((error as PageRefusal).code).toBe('conflict')
+    expect((error as PageRefusal).message).toMatch(/met other writes to the same rows at the same moment/)
+    expect((error as PageRefusal).message).not.toMatch(/changed/)
+    expect(transacts(sent)).toHaveLength(COLLISION_ATTEMPTS)
+    expect(JSON.stringify(logged.mock.calls)).toContain('page.collided_out')
+  })
+
+  it('never sends again a transaction whose condition failed, collided or not', async () => {
+    quiet()
+    for (const codes of [
+      ['None', 'ConditionalCheckFailed', 'None', 'None'],
+      ['None', 'ConditionalCheckFailed', 'TransactionConflict', 'None'],
+    ]) {
+      const { client, sent } = creating(() => cancelled(...codes))
+      const error = await create(client).catch((caught: unknown) => caught)
+      expect((error as PageRefusal).code).toBe('nameTaken')
+      expect(transacts(sent)).toHaveLength(1)
+    }
+  })
+
+  it('sends a catch-up batch that only collided again', async () => {
+    quiet()
+    let attempts = 0
+    const { client, sent } = fake(({ name, input }) => {
+      if (name === 'TransactWriteCommand') {
+        attempts += 1
+        return attempts <= 2 ? cancelled('None', 'TransactionConflict') : {}
+      }
+      if (name === 'GetCommand' && input.TableName === 'PAGE_TABLE-unit') {
+        return { Item: { ...indexedPage, indexedRevisionId: undefined, keywords: ['k'] } }
+      }
+      if (name === 'GetCommand' && input.TableName === 'PAGE_REVISION_TABLE-unit') return { Item: { createdAt: now } }
+      if (name === 'QueryCommand') return { Items: [] }
+      if (name === 'UpdateCommand') return { Attributes: { keyword: 'k', count: 1, version: 1, lastLinkedAt: now } }
+      return {}
+    })
+    // One attempt, so only sending the batch again — not reading the rows
+    // again — can bring it through.
+    const result = await convergeKeywords(client, 'page-1', { now, attempts: 1 })
+    expect(result.outcome).toBe('indexed')
+    expect(result.added).toEqual(['k'])
+    expect(transacts(sent)).toHaveLength(3)
+  })
+
+  it('counts a keyword whose tally row was inside a rename at that moment', async () => {
+    const logged = quiet()
+    let adds = 0
+    const { client, sent } = fake(({ name, input }) => {
+      if (name !== 'UpdateCommand') return {}
+      if (String(input.UpdateExpression).startsWith('ADD #count')) {
+        adds += 1
+        return adds <= 2 ? itemCollision() : { Attributes: { keyword: 'k', count: 1, version: 5, lastLinkedAt: now } }
+      }
+      return {}
+    })
+    await bumpKeywordStats(client, new Map([['k', 1]]), now)
+    expect(adds).toBe(3)
+    // And the index keys were settled from the row the third attempt returned.
+    expect(sent.filter((entry) => entry.name === 'UpdateCommand')).toHaveLength(4)
+    expect(JSON.stringify(logged.mock.calls)).not.toContain('keywordstats.partial')
+  })
+})
+
+describe('the import gate', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('reads again once its last look is older than IMPORT_CHECK_FRESH_MS', async () => {
+    let reads = 0
+    const client = {
+      send: async () => {
+        reads += 1
+        return {}
+      },
+    } as unknown as DynamoDBDocumentClient
+    let clock = 1_000_000
+    const gate = importGate(client, () => clock)
+    await gate()
+    clock += IMPORT_CHECK_FRESH_MS - 1
+    await gate()
+    expect(reads).toBe(1)
+    clock += 1
+    await gate()
+    expect(reads).toBe(2)
+  })
+
+  it('never trusts a look that saw a hold', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    let held = true
+    let reads = 0
+    const client = {
+      send: async () => {
+        reads += 1
+        return held ? { Item: { transferId: 'import-1', transferKind: 'import' } } : {}
+      },
+    } as unknown as DynamoDBDocumentClient
+    const gate = importGate(client, () => 0)
+    await expect(gate()).rejects.toThrow(PageRefusal)
+    held = false
+    await gate()
+    await gate()
+    expect(reads).toBe(2)
   })
 })

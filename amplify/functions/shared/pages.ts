@@ -3,10 +3,10 @@
  * tallies after that.
  *
  * The key design is #118 and this is that design, written down once. Each
- * write is one `TransactWriteItems` of three to eight actions — the page, its
- * revision or comment, the names it takes or gives up, whether those titles now
- * have a document, and the import fence —
- * and then, in the same request, the keyword rows are brought up to the
+ * write is one `TransactWriteItems` of two to seven actions — the page, its
+ * revision or comment, the names it takes or gives up, and whether those titles
+ * now have a document — sent only after asking whether an import holds the
+ * workspace, and then, in the same request, the keyword rows are brought up to the
  * revision that committed (§3.2). They are not in the transaction because a
  * hundred of them do not fit beside the page, and they do not need to be:
  * the posting list answers "what might be relevant" and never "may I".
@@ -22,6 +22,8 @@ import { GetCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from '@
 import type { DynamoDBDocumentClient, TransactWriteCommandInput } from '@aws-sdk/lib-dynamodb'
 
 import {
+  COLLISION_ATTEMPTS,
+  IMPORT_CHECK_FRESH_MS,
   ISSUE_SEQUENCE,
   KEYWORD_BATCH_ACTIONS,
   MAX_COMMENT_BYTES,
@@ -60,7 +62,8 @@ import {
   wsUpdatedSk,
 } from '../../shared/keys'
 import { extractKeywords, keywordRefusal } from '../../shared/wikitext'
-import { fenceForImport, importInProgressMessage, refusedByImport } from './transfer'
+import { isCollision, isItemCollision, retryingCollisions } from './conflict'
+import { heldTransfer, importInProgressMessage } from './transfer'
 
 const table = (variable: string): string => {
   const name = process.env[variable]
@@ -106,10 +109,9 @@ export type Role = 'revision' | 'page' | 'newName' | 'oldName' | 'event' | 'comm
 export type Step = { role: Role; action: Action }
 
 /**
- * The transaction, checked against the limit it is actually held to, with the
- * fence on.
+ * The transaction, checked against the limit it is actually held to.
  *
- * The page writes are three to eight actions and could not reach the limit; the
+ * The page writes are two to seven actions and could not reach the limit; the
  * catch-up batches are sized to meet it exactly. Counting the assembled list is
  * the count that cannot be out of step with what is sent, and refusing in
  * words beats DynamoDB's `Member must have length less than or equal to 100`.
@@ -120,16 +122,73 @@ export const pageBudgetRefusal = (actions: number, doing: string): string | null
     : `${doing} needs ${actions} actions in one transaction, and one transaction takes at most` +
       ` ${MAX_TRANSACT_ACTIONS}`
 
-const fenced = (items: readonly Action[], doing: string): { items: Action[]; at: number } => {
-  const withFence = fenceForImport(items)
-  const refusal = pageBudgetRefusal(withFence.items.length, doing)
+const withinBudget = (items: readonly Action[], doing: string): Action[] => {
+  const refusal = pageBudgetRefusal(items.length, doing)
   if (refusal) {
-    console.error(
-      JSON.stringify({ event: 'page.over_budget', doing, actions: withFence.items.length }),
-    )
+    console.error(JSON.stringify({ event: 'page.over_budget', doing, actions: items.length }))
     throw new Error(refusal)
   }
-  return withFence
+  return [...items]
+}
+
+// ---------------------------------------------------------------------------
+// The import fence, asked before sending
+// ---------------------------------------------------------------------------
+
+/**
+ * Refuses, with `PageRefusal('importing')`, while an import holds the
+ * workspace. Called before every page transaction is sent.
+ */
+export type ImportGate = () => Promise<void>
+
+/**
+ * The import fence for page writes: a strongly consistent read of the
+ * `Workspace` row before sending, never a `ConditionCheck` inside the
+ * transaction (#118 §8, #121).
+ *
+ * Inside the transaction it made every page write name the same row, and
+ * DynamoDB refuses transactions that touch one item at the same moment with
+ * `TransactionConflict` — so writes to unrelated pages refused each other, a
+ * third of them at four writers. Asked before, the question touches nothing a
+ * write could collide on. It is the shape `assertNotImporting` in
+ * `objects/handler.ts` already takes, and it is sound for the same reason:
+ * an import takes its hold and then waits `IMPORT_SETTLE_MS`, twice a writer's
+ * life, before it reads or writes anything, so a transaction sent within
+ * `WRITE_REQUEST_TIMEOUT_SECONDS` of a look that saw no hold cannot overlap it.
+ *
+ * In a request, that bound holds by itself: the function is killed at the
+ * timeout, so every send is within it of the look the request began with. The
+ * sweep lives ten times as long, so a look is trusted for
+ * `IMPORT_CHECK_FRESH_MS` and then asked again — which is why this is a gate a
+ * whole request or pass shares rather than one read: inside a request it costs
+ * one `GetItem`, however many transactions follow.
+ *
+ * A look is dated from before its read was sent, so the time the read took is
+ * counted against it rather than given to it.
+ */
+export const importGate = (
+  client: DynamoDBDocumentClient,
+  clock: () => number = Date.now,
+): ImportGate => {
+  let clearedAt: number | undefined
+  return async () => {
+    const at = clock()
+    if (clearedAt !== undefined && at - clearedAt < IMPORT_CHECK_FRESH_MS) return
+    const { Item } = await client.send(
+      new GetCommand({
+        TableName: table('WORKSPACE_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID },
+        ConsistentRead: true,
+      }),
+    )
+    const held = heldTransfer(Item)
+    if (held?.transferKind === 'import') {
+      clearedAt = undefined
+      console.log(JSON.stringify({ event: 'page.import_held', importId: held.transferId }))
+      throw new PageRefusal('importing', importInProgressMessage(held))
+    }
+    clearedAt = at
+  }
 }
 
 type Reason = { Code?: string; Item?: Record<string, unknown> }
@@ -140,39 +199,53 @@ const reasonsOf = (error: unknown): Reason[] | undefined =>
     : undefined
 
 /**
+ * What a write is told when every attempt collided with somebody else's.
+ *
+ * Not "this page changed": nothing it read was wrong, and reading again would
+ * find the same. It met other writes to the same rows at the same moment, as
+ * many times as it was allowed to try, and wrote nothing.
+ */
+const collidedMessage = (doing: string): string =>
+  `could not ${doing}: it met other writes to the same rows at the same moment` +
+  ` ${COLLISION_ATTEMPTS} times running, and nothing was written. Send it again`
+
+/**
  * Sends one page transaction and turns a cancellation into a `PageRefusal`.
  *
- * `explain` is asked about the first action whose condition failed. A
- * `TransactionConflict` with no failed condition is another transaction on the
- * same item at the same moment, which is a conflict too: the same write sent
- * again will probably go through.
+ * The gate is asked before every attempt, so no attempt goes out on a look at
+ * the import hold older than the gate allows. `explain` is asked about the
+ * first action whose condition failed — that is an answer, and is never sent
+ * again. A `TransactionConflict` with no failed condition is only a collision,
+ * and is sent again after a wait (`retryingCollisions`); a write that collided
+ * every time says so.
  */
 const sendSteps = async (
   client: DynamoDBDocumentClient,
+  gate: ImportGate,
   steps: readonly Step[],
   doing: string,
   explain: (role: Role, item: Record<string, unknown> | undefined) => PageRefusal,
 ): Promise<void> => {
-  const sent = fenced(
+  const items = withinBudget(
     steps.map((step) => step.action),
     doing,
   )
   try {
-    await client.send(new TransactWriteCommand({ TransactItems: sent.items }))
+    await retryingCollisions(doing, isCollision, async () => {
+      await gate()
+      await client.send(new TransactWriteCommand({ TransactItems: items }))
+    })
   } catch (error) {
-    const held = refusedByImport(error, sent.at)
-    if (held) {
-      console.log(JSON.stringify({ event: 'page.import_held', doing, importId: held.transferId }))
-      throw new PageRefusal('importing', importInProgressMessage(held))
-    }
+    if (error instanceof PageRefusal) throw error
     const reasons = reasonsOf(error)
     if (!reasons) throw error
     const failed = reasons.findIndex((reason) => reason.Code === 'ConditionalCheckFailed')
     if (failed >= 0 && failed < steps.length) {
       throw explain(steps[failed]!.role, reasons[failed]!.Item)
     }
-    if (reasons.some((reason) => reason.Code === 'TransactionConflict')) {
-      throw new PageRefusal('conflict', `another write reached this page at the same moment; ${doing} again`)
+    if (isCollision(error)) {
+      console.error(JSON.stringify({ event: 'page.collided_out', doing, attempts: COLLISION_ATTEMPTS }))
+      throw new PageRefusal('conflict', collidedMessage(doing))
     }
     throw error
   }
@@ -1018,7 +1091,7 @@ export const convergenceBatches = (args: {
           },
         }
     return {
-      // The page last, so its reason is the last before the fence's.
+      // The page last, so its reason is the transaction's last.
       actions: [...chunk.map((write) => write.action), page],
       added: chunk.flatMap((write) => (write.added ? [write.added] : [])),
       removed: chunk.flatMap((write) => (write.removed ? [write.removed] : [])),
@@ -1118,7 +1191,13 @@ export type Convergence = {
  * what the sweep wants, since nobody else may be coming. A row's own condition
  * failing means a second catch-up of the *same* revision wrote or removed that
  * row first; reading the rows again and carrying on is right in either case.
- * `attempts` bounds both.
+ * `attempts` bounds both. A batch that only collided is neither, and is sent
+ * again as it was (`retryingCollisions`); one that collided every time is read
+ * again like a row that raced.
+ *
+ * `gate` is asked before every batch, so a sweep that works through many pages
+ * never sends one on a stale look at the import hold. A writer passes its own,
+ * which it has just asked, so in a request this costs no further read.
  *
  * Whatever batches did land are counted into `KeywordStat` before returning,
  * best-effort, whichever way it ended.
@@ -1126,9 +1205,10 @@ export type Convergence = {
 export const convergeKeywords = async (
   client: DynamoDBDocumentClient,
   pageId: string,
-  options: { attempts?: number; followNewer?: boolean; now?: string } = {},
+  options: { attempts?: number; followNewer?: boolean; now?: string; gate?: ImportGate } = {},
 ): Promise<Convergence> => {
   const attempts = options.attempts ?? 2
+  const gate = options.gate ?? importGate(client)
   const now = options.now ?? new Date().toISOString()
   const added: string[] = []
   const removed: string[] = []
@@ -1154,15 +1234,15 @@ export const convergeKeywords = async (
       const target = page.deletedAt ? [] : page.keywords
 
       for (const batch of convergenceBatches({ pageId, revisionId, target, actual, linkedAt })) {
-        const sent = fenced(batch.actions, 'bringing the keyword index up to date')
+        const items = withinBudget(batch.actions, 'bringing the keyword index up to date')
         try {
-          await client.send(new TransactWriteCommand({ TransactItems: sent.items }))
+          await retryingCollisions('bring the keyword index up to date', isCollision, async () => {
+            await gate()
+            await client.send(new TransactWriteCommand({ TransactItems: items }))
+          })
         } catch (error) {
-          const held = refusedByImport(error, sent.at)
-          if (held) {
-            console.log(
-              JSON.stringify({ event: 'page.index_held', pageId, importId: held.transferId }),
-            )
+          if (error instanceof PageRefusal && error.code === 'importing') {
+            console.log(JSON.stringify({ event: 'page.index_held', pageId }))
             outcome = 'held'
             break attempt
           }
@@ -1175,8 +1255,8 @@ export const convergeKeywords = async (
             if (options.followNewer) continue attempt
             break attempt
           }
-          // A row a concurrent catch-up of this revision wrote or removed, or a collision
-          // with one: read the rows again.
+          // A row a concurrent catch-up of this revision wrote or removed, or a
+          // batch that collided every time it was sent: read the rows again.
           console.log(
             JSON.stringify({
               event: 'page.index_raced',
@@ -1219,7 +1299,7 @@ export const convergeKeywords = async (
  * changed the row after this one and is about to do the same for what it saw,
  * so standing aside is correct rather than lossy.
  */
-const settleKeywordStat = async (
+export const settleKeywordStat = async (
   client: DynamoDBDocumentClient,
   row: Record<string, unknown>,
 ): Promise<void> => {
@@ -1248,16 +1328,18 @@ const settleKeywordStat = async (
   }
 
   try {
-    await client.send(
-      new UpdateCommand({
-        TableName: table('KEYWORD_STAT_TABLE'),
-        Key: { workspaceId: WORKSPACE_ID, keyword },
-        UpdateExpression:
-          (set.length ? `SET ${set.join(', ')} ` : '') + (remove.length ? `REMOVE ${remove.join(', ')}` : ''),
-        ConditionExpression: '#version = :version',
-        ExpressionAttributeNames: { '#version': 'version' },
-        ExpressionAttributeValues: values,
-      }),
+    await retryingCollisions('settle a keyword tally', isItemCollision, () =>
+      client.send(
+        new UpdateCommand({
+          TableName: table('KEYWORD_STAT_TABLE'),
+          Key: { workspaceId: WORKSPACE_ID, keyword },
+          UpdateExpression:
+            (set.length ? `SET ${set.join(', ')} ` : '') + (remove.length ? `REMOVE ${remove.join(', ')}` : ''),
+          ConditionExpression: '#version = :version',
+          ExpressionAttributeNames: { '#version': 'version' },
+          ExpressionAttributeValues: values,
+        }),
+      ),
     )
   } catch (error) {
     if (error instanceof Error && error.name === 'ConditionalCheckFailedException') return
@@ -1296,6 +1378,13 @@ const eachKeyword = async (
  * happened. Best-effort, like `TagStat`: a failure is logged with its reason
  * and the write it followed stands.
  *
+ * A `TransactionConflictException` is not a failure of that kind. It is this
+ * row being inside a rename's transaction (`keywordDocumentStep`) at the same
+ * moment, and an add dropped for it was an add lost for good (#121) — so it is
+ * sent again after a wait, as a transaction that only collided is. What still
+ * gets through is put right by the reconcile sweep's recount
+ * (`recountKeywordStats`).
+ *
  * `#12` is left out. It is in the posting list so that an issue's references
  * can be listed, but it is not vocabulary, and a number nobody can create a
  * page for is not a page anybody should be asked to write.
@@ -1311,22 +1400,24 @@ export const bumpKeywordStats = async (
     moved.map(([keyword]) => keyword),
     async (keyword) => {
       const by = delta.get(keyword)!
-      const { Attributes } = await client.send(
-        new UpdateCommand({
-          TableName: table('KEYWORD_STAT_TABLE'),
-          Key: { workspaceId: WORKSPACE_ID, keyword },
-          UpdateExpression:
-            'ADD #count :delta, #version :one SET #typename = :type' +
-            (by > 0 ? ', lastLinkedAt = :now' : ''),
-          ExpressionAttributeNames: { '#count': 'count', '#version': 'version', '#typename': '__typename' },
-          ExpressionAttributeValues: {
-            ':delta': by,
-            ':one': 1,
-            ':type': 'KeywordStat',
-            ...(by > 0 ? { ':now': now } : {}),
-          },
-          ReturnValues: 'ALL_NEW',
-        }),
+      const { Attributes } = await retryingCollisions('count a keyword', isItemCollision, () =>
+        client.send(
+          new UpdateCommand({
+            TableName: table('KEYWORD_STAT_TABLE'),
+            Key: { workspaceId: WORKSPACE_ID, keyword },
+            UpdateExpression:
+              'ADD #count :delta, #version :one SET #typename = :type' +
+              (by > 0 ? ', lastLinkedAt = :now' : ''),
+            ExpressionAttributeNames: { '#count': 'count', '#version': 'version', '#typename': '__typename' },
+            ExpressionAttributeValues: {
+              ':delta': by,
+              ':one': 1,
+              ':type': 'KeywordStat',
+              ...(by > 0 ? { ':now': now } : {}),
+            },
+            ReturnValues: 'ALL_NEW',
+          }),
+        ),
       )
       if (Attributes) await settleKeywordStat(client, Attributes)
     },
@@ -1417,13 +1508,14 @@ export type WriteResult = {
  */
 const afterWrite = async (
   client: DynamoDBDocumentClient,
+  gate: ImportGate,
   pageId: string,
   now: string,
   titles: readonly string[],
 ): Promise<boolean> => {
   let indexed = false
   try {
-    indexed = (await convergeKeywords(client, pageId, { now })).outcome === 'indexed'
+    indexed = (await convergeKeywords(client, pageId, { now, gate })).outcome === 'indexed'
   } catch (error) {
     console.error(
       JSON.stringify({
@@ -1456,9 +1548,11 @@ export const createPage = async (
   const issueNumber = args.type === 'issue' ? await nextIssueNumber(client) : undefined
   const pageId = newId()
   const revisionId = newId()
+  const gate = importGate(client)
 
   await sendSteps(
     client,
+    gate,
     createSteps({
       pageId,
       revisionId,
@@ -1482,7 +1576,7 @@ export const createPage = async (
         : new PageRefusal('conflict', 'the page could not be created; create it again'),
   )
 
-  const indexed = await afterWrite(client, pageId, now, args.type === 'document' ? [normalizedTitle] : [])
+  const indexed = await afterWrite(client, gate, pageId, now, args.type === 'document' ? [normalizedTitle] : [])
   return {
     pageId,
     revisionId,
@@ -1536,6 +1630,7 @@ export const editPage = async (
   // page becomes an issue for the first time with a new one — drawn once, and
   // kept if the write has to be sent again.
   let drawn: number | undefined
+  const gate = importGate(client)
 
   const written = await retryingBehind('edit the page', async () => {
     const page = await writablePage(client, args.pageId)
@@ -1555,6 +1650,7 @@ export const editPage = async (
 
     await sendSteps(
       client,
+      gate,
       editSteps({
         page,
         expectedRevisionId: args.expectedRevisionId,
@@ -1601,7 +1697,7 @@ export const editPage = async (
     return { page, revisionId, now, newIssueNumber, titles }
   })
 
-  const indexed = await afterWrite(client, written.page.pageId, written.now, written.titles)
+  const indexed = await afterWrite(client, gate, written.page.pageId, written.now, written.titles)
   return {
     pageId: written.page.pageId,
     revisionId: written.revisionId,
@@ -1621,14 +1717,16 @@ export const editPage = async (
 export const setPageStatus = async (
   client: DynamoDBDocumentClient,
   args: { pageId: string; status: PageStatus; now?: string } & Who,
-): Promise<{ changed: boolean; updatedAt?: string }> =>
-  retryingBehind('change the status', async () => {
+): Promise<{ changed: boolean; updatedAt?: string }> => {
+  const gate = importGate(client)
+  return retryingBehind('change the status', async () => {
     const page = await writablePage(client, args.pageId)
     if (page.status === args.status) return { changed: false }
     const now = notBefore(args.now ?? new Date().toISOString(), page.updatedAt)
 
     await sendSteps(
       client,
+      gate,
       statusSteps({ page, to: args.status, who: args, now }),
       'change the status',
       (_role, item) =>
@@ -1643,6 +1741,7 @@ export const setPageStatus = async (
     )
     return { changed: true, updatedAt: now }
   })
+}
 
 /**
  * Adds a comment, and closes or reopens the page with it if asked.
@@ -1665,6 +1764,7 @@ export const addComment = async (
     )
   }
 
+  const gate = importGate(client)
   return retryingBehind('comment', async () => {
     const page = await writablePage(client, args.pageId)
     const now = notBefore(args.now ?? new Date().toISOString(), page.updatedAt)
@@ -1680,6 +1780,7 @@ export const addComment = async (
 
     await sendSteps(
       client,
+      gate,
       commentSteps({
         page,
         commentId,
@@ -1730,11 +1831,13 @@ export const hideComments = async (
   const now = args.now ?? new Date().toISOString()
   const hidden: string[] = []
   const alreadyHidden: string[] = []
+  const gate = importGate(client)
 
   for (const sk of new Set(args.commentSks)) {
     try {
       await sendSteps(
         client,
+        gate,
         hideSteps({
           pageId: args.pageId,
           commentSk: sk,
@@ -1776,6 +1879,7 @@ export const deletePage = async (
   client: DynamoDBDocumentClient,
   args: { pageId: string; expectedRevisionId: string; now?: string } & Who,
 ): Promise<WriteResult> => {
+  const gate = importGate(client)
   const { page, revisionId, now } = await retryingBehind('delete the page', async () => {
     const page = await writablePage(client, args.pageId)
     if (page.currentRevisionId !== args.expectedRevisionId) throw stale(undefined)
@@ -1784,6 +1888,7 @@ export const deletePage = async (
 
     await sendSteps(
       client,
+      gate,
       deleteSteps({ page, expectedRevisionId: args.expectedRevisionId, revisionId, who: args, now }),
       'delete the page',
       (role, item) => {
@@ -1799,6 +1904,7 @@ export const deletePage = async (
 
   const indexed = await afterWrite(
     client,
+    gate,
     page.pageId,
     now,
     page.type === 'document' ? [page.normalizedTitle] : [],
