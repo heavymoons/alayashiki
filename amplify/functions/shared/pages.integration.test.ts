@@ -447,6 +447,40 @@ describe.skipIf(!available)('bringing the keyword index up to date', () => {
     )
     expect(after.Item?.linkedSk).toBe(before.Item?.linkedSk)
   })
+
+  it('counts a removal once when two catch-ups of one revision both read the row', async () => {
+    const shared = unique('shared')
+    await pages.createPage(direct, { type: 'document', title: unique('Keeper'), content: `[[${shared}]]`, ...who })
+    const leaver = await pages.createPage(direct, {
+      type: 'document',
+      title: unique('Leaver'),
+      content: `[[${shared}]]`,
+      ...who,
+    })
+    expect((await stat(shared))?.count).toBe(2)
+
+    // The writer's catch-up has read the row and is about to remove it; a
+    // second catch-up of the same revision — the sweep, say — removes it first.
+    proxy.onRequest = async (event) => {
+      if (!isCatchUp(event)) return
+      proxy.onRequest = undefined
+      const other = await pages.convergeKeywords(direct, leaver.pageId)
+      expect(other.removed).toEqual([shared])
+    }
+    const written = await pages.editPage(slow, {
+      pageId: leaver.pageId,
+      expectedRevisionId: leaver.revisionId,
+      content: 'no links any more',
+      ...who,
+    })
+    expect(written.indexed).toBe(true)
+
+    // One page still links it, so it is counted once and still vocabulary.
+    expect(await keywordRows(leaver.pageId)).toEqual([])
+    expect((await stat(shared))?.count).toBe(1)
+    const vocabulary = await reads.listKeywords(direct, { workspaceRef: ref, which: 'vocabulary' })
+    expect(vocabulary.keywords.map((row) => row.keyword)).toContain(shared)
+  })
 })
 
 describe.skipIf(!available)('deleting', () => {
@@ -594,6 +628,88 @@ describe.skipIf(!available)('status and comments', () => {
     }
   })
 
+  it('refuses a write that named the status it read, if the status moved under it', async () => {
+    for (const write of ['comment', 'edit'] as const) {
+      // A document, so that a write this lets through by mistake, at a time
+      // ahead of the clock, lands nowhere the open-issue listing below reads.
+      const named = await pages.createPage(direct, {
+        type: 'document',
+        title: unique('Stays closed'),
+        content: 'x',
+        ...who,
+      })
+      await pages.setPageStatus(direct, { pageId: named.pageId, status: 'inactive', ...who })
+      // The write has read the page as closed and says closed; a reopen lands
+      // before its transaction does. Its own time is well ahead, so only the
+      // status it holds can refuse it.
+      proxy.onRequest = async (event) => {
+        if (event.operation !== 'TransactWriteItems' || isCatchUp(event)) return
+        proxy.onRequest = undefined
+        await pages.setPageStatus(direct, { pageId: named.pageId, status: 'active', ...who })
+      }
+      const later = new Date(Date.now() + 600_000).toISOString()
+      const refused = await refusal(
+        write === 'comment'
+          ? pages.addComment(slow, { pageId: named.pageId, body: 'closed for good', status: 'inactive', now: later, ...who })
+          : pages.editPage(slow, {
+              pageId: named.pageId,
+              expectedRevisionId: named.revisionId,
+              content: 'closed for good',
+              status: 'inactive',
+              now: later,
+              ...who,
+            }),
+      )
+      expect({ write, code: (refused as InstanceType<Pages['PageRefusal']>).code }).toEqual({
+        write,
+        code: 'conflict',
+      })
+      const page = await pageRow(named.pageId)
+      expect(page.status).toBe('active')
+      expect(page.currentRevisionId).toBe(named.revisionId)
+      expect(page.commentCount).toBe(0)
+    }
+  })
+
+  it('never moves updatedAt back when an edit that read first commits after a comment', async () => {
+    const created = await pages.createPage(direct, {
+      type: 'document',
+      title: unique('Timely'),
+      content: 'x',
+      ...who,
+    })
+    // The edit's time is the page's own, the earliest it could have; the
+    // comment's is the clock's, a moment later. Neither is ahead of the clock,
+    // so nothing here outlives the test in any listing's order.
+    const earlier = created.updatedAt
+    let later = ''
+
+    // The edit fixed its time and read the page; a comment commits a later
+    // time before the edit's transaction arrives. The comment does not move
+    // the revision, so the edit's compare-and-swap still holds.
+    proxy.onRequest = async (event) => {
+      if (event.operation !== 'TransactWriteItems' || isCatchUp(event)) return
+      proxy.onRequest = undefined
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      later = (await pages.addComment(direct, { pageId: created.pageId, body: 'in between', ...who })).updatedAt
+    }
+    const edited = await pages.editPage(slow, {
+      pageId: created.pageId,
+      expectedRevisionId: created.revisionId,
+      content: 'committed last',
+      now: earlier,
+      ...who,
+    })
+    expect(later > earlier).toBe(true)
+
+    const page = await pageRow(created.pageId)
+    expect(page.currentRevisionId).toBe(edited.revisionId)
+    expect(page.commentCount).toBe(1)
+    expect(page.updatedAt).toBe(later)
+    expect(page.wsUpdatedSk).toBe(`${later}#${created.pageId}`)
+    expect(edited.updatedAt).toBe(later)
+  })
+
   it('opens a page with its active comments only, and hides idempotently', async () => {
     const created = await pages.createPage(direct, {
       type: 'document',
@@ -705,6 +821,38 @@ describe.skipIf(!available)('the listings', () => {
 
     await pages.deletePage(direct, { pageId: written.pageId, expectedRevisionId: written.revisionId, ...who })
     expect(await wantedNow()).toContain(wanted)
+  })
+
+  it('keeps a title given up by a rename and taken again out of byWanted, whatever order the tallies land in', async () => {
+    const title = unique('released')
+    const wantedNow = async () =>
+      (await reads.listKeywords(direct, { workspaceRef: ref, which: 'wanted' })).keywords.map(
+        (row) => row.keyword,
+      )
+    await pages.createPage(direct, { type: 'document', title: unique('Linker'), content: `[[${title}]]`, ...who })
+    const renamed = await pages.createPage(direct, { type: 'document', title, content: 'x', ...who })
+
+    // The rename has committed, so the title is free, and its writer has not
+    // yet reached the title's KeywordStat row when a new document takes the
+    // title and finishes, start to end.
+    let created = ''
+    proxy.onRequest = async (event) => {
+      if (event.table !== tableName('KeywordStat', suffix)) return
+      if (!JSON.stringify(event.body ?? {}).includes(title)) return
+      proxy.onRequest = undefined
+      created = (await pages.createPage(direct, { type: 'document', title, content: 'y', ...who })).pageId
+    }
+    await pages.editPage(slow, {
+      pageId: renamed.pageId,
+      expectedRevisionId: renamed.revisionId,
+      title: unique('Elsewhere'),
+      ...who,
+    })
+
+    expect(created).not.toBe('')
+    expect(await reads.resolveDocument(direct, title)).toBe(created)
+    expect((await stat(title))?.hasDocument).toBe(true)
+    expect(await wantedNow()).not.toContain(title)
   })
 
   it('lists a keyword\'s pages — backlinks — with inactive ones dropped on request', async () => {

@@ -25,8 +25,8 @@ import { fenceForImport } from './transfer'
 /**
  * Every page write, counted at the limits it is held to.
  *
- * The arithmetic is #118 §3: a write's own transaction is three to six actions
- * whatever the page declares, and the keyword rows go in batches sized to meet
+ * The arithmetic is #118 §3: a write's own transaction is three to eight
+ * actions whatever the page declares, and the keyword rows go in batches sized to meet
  * the hundred exactly. These count what the builders actually assemble, with
  * the fence on, at a hundred keywords and a body of 384 KiB — the level the
  * claim lives at, since DynamoDB Local does not enforce the limit the way the
@@ -39,6 +39,7 @@ beforeAll(() => {
     'PAGE_REVISION_TABLE',
     'PAGE_KEYWORD_TABLE',
     'COMMENT_TABLE',
+    'KEYWORD_STAT_TABLE',
     'WORKSPACE_TABLE',
   ]) {
     process.env[variable] = `${variable}-unit`
@@ -114,8 +115,11 @@ describe('the largest page the rules allow', () => {
 })
 
 describe('what one write costs, with the fence', () => {
-  it('creating a document or an issue is four, at a hundred keywords', () => {
-    for (const type of ['document', 'issue'] as const) {
+  it('creating a document is five and an issue four, at a hundred keywords', () => {
+    for (const [type, actions] of [
+      ['document', 5],
+      ['issue', 4],
+    ] as const) {
       const steps = createSteps({
         pageId: 'page-1',
         revisionId: 'rev-1',
@@ -129,7 +133,7 @@ describe('what one write costs, with the fence', () => {
         who,
         now,
       })
-      expect(withFence(steps)).toBe(4)
+      expect(withFence(steps)).toBe(actions)
     }
   })
 
@@ -150,14 +154,17 @@ describe('what one write costs, with the fence', () => {
       ...over,
     })
 
-  it('an edit is three, a rename five, and the most an edit can be is six', () => {
+  it('an edit is three, a rename seven, and the most an edit can be is eight', () => {
     expect(withFence(edit())).toBe(3)
-    expect(withFence(edit({ title: 'New', normalizedTitle: 'new' }))).toBe(5)
+    // Each title's name row, and each title's KeywordStat beside it (#118 §8-12).
+    expect(withFence(edit({ title: 'New', normalizedTitle: 'new' }))).toBe(7)
+    // A rename that also closes: both titles, both tallies, and the event.
+    expect(withFence(edit({ title: 'New', normalizedTitle: 'new', status: 'inactive' }))).toBe(8)
     // A document becoming an issue for the first time: its title goes, its
     // number arrives, and it closes in the same write.
     expect(
       withFence(edit({ type: 'issue', newIssueNumber: 3, status: 'inactive' })),
-    ).toBe(6)
+    ).toBe(7)
     // An issue that already had a number becoming a document again.
     expect(
       withFence(
@@ -167,7 +174,7 @@ describe('what one write costs, with the fence', () => {
           normalizedTitle: 'doc',
         }),
       ),
-    ).toBe(4)
+    ).toBe(5)
   })
 
   it('a status change is three, a comment three, and a comment that closes four', () => {
@@ -186,10 +193,10 @@ describe('what one write costs, with the fence', () => {
     expect(withFence(hideSteps({ pageId: 'page-1', commentSk: 'sk', who, now }))).toBe(3)
   })
 
-  it('deleting a document is four and an issue three', () => {
+  it('deleting a document is five and an issue three', () => {
     expect(
       withFence(deleteSteps({ page: page(), expectedRevisionId: 'rev-1', revisionId: 'rev-2', who, now })),
-    ).toBe(4)
+    ).toBe(5)
     expect(
       withFence(
         deleteSteps({
@@ -240,6 +247,13 @@ describe('the keyword catch-up, in batches', () => {
     expect(Object.keys(sent[0]!.actions[0]!)).toEqual(['Update'])
   })
 
+  it('removes a row only where one is, so two catch-ups cannot both count it', () => {
+    const [batch] = batches([], ['gone'])
+    const removal = batch!.actions[0]!.Delete!
+    expect(removal.Key).toEqual({ workspacePageId: expect.any(String), keyword: 'gone' })
+    expect(removal.ConditionExpression).toBe('attribute_exists(keyword)')
+  })
+
   it('never rewrites a row the page keeps declaring', () => {
     const sent = batches(['kept', 'new'], ['kept', 'gone'])
     expect(sent[0]!.added).toEqual(['new'])
@@ -255,9 +269,72 @@ describe('titles', () => {
     expect(() => validateTitle('document', 'a'.repeat(513))).toThrow(/at most 512/)
   })
 
+  it('holds the raw title to the limit too, since the raw title is what is stored', () => {
+    // Normalises to "x", and would still have been a 400 KB title on the page.
+    const padded = `x${' '.repeat(409_600)}`
+    expect(() => validateTitle('document', padded)).toThrow(PageRefusal)
+    expect(() => validateTitle('document', `x${' '.repeat(512)}`)).toThrow(/at most 512 bytes; this one is 513/)
+    expect(validateTitle('document', `x${' '.repeat(511)}`)).toBe('x')
+  })
+
   it('keeps the shape of an issue reference away from documents', () => {
     expect(() => validateTitle('document', '#12')).toThrow(/issue/)
     expect(validateTitle('issue', '#12')).toBe('#12')
+  })
+})
+
+describe('what a page write holds of the row it read', () => {
+  const pageUpdate = (steps: readonly Step[]) =>
+    steps.find((step) => step.role === 'page')!.action.Update!
+  const edit = (status?: 'active' | 'inactive') =>
+    editSteps({
+      page: page(),
+      expectedRevisionId: 'rev-1',
+      revisionId: 'rev-2',
+      type: 'document',
+      title: 'Old',
+      normalizedTitle: 'old',
+      ...(status ? { status } : {}),
+      content: 'x',
+      contentBytes: 1,
+      keywords: [],
+      who,
+      now,
+    })
+
+  it('an edit that names the status it read still holds it, and leaves no event', () => {
+    const steps = edit('active')
+    expect(pageUpdate(steps).ConditionExpression).toContain('#status = :readStatus')
+    expect(pageUpdate(steps).ExpressionAttributeValues![':readStatus']).toBe('active')
+    expect(pageUpdate(steps).UpdateExpression).not.toContain('#status = :status')
+    expect(steps.map((step) => step.role)).not.toContain('event')
+  })
+
+  it('an edit that leaves the status out holds nothing of it', () => {
+    expect(pageUpdate(edit()).ConditionExpression).not.toContain('#status')
+  })
+
+  it('a comment that names the status it read still holds it, and leaves no event', () => {
+    const steps = commentSteps({ page: page(), commentId: 'c', body: 'x', to: 'active', who, now })
+    expect(pageUpdate(steps).ConditionExpression).toContain('#status = :readStatus')
+    expect(pageUpdate(steps).ExpressionAttributeValues![':readStatus']).toBe('active')
+    expect(steps.map((step) => step.role)).not.toContain('event')
+    const plain = commentSteps({ page: page(), commentId: 'c', body: 'x', who, now })
+    expect(pageUpdate(plain).ConditionExpression).not.toContain('#status')
+  })
+
+  it('every write that sets updatedAt holds it at or below its own', () => {
+    for (const steps of [
+      edit(),
+      statusSteps({ page: page(), to: 'inactive', who, now }),
+      commentSteps({ page: page(), commentId: 'c', body: 'x', who, now }),
+      deleteSteps({ page: page(), expectedRevisionId: 'rev-1', revisionId: 'rev-2', who, now }),
+    ]) {
+      const update = pageUpdate(steps)
+      expect(update.UpdateExpression).toContain('updatedAt = :now')
+      expect(update.ConditionExpression).toContain('(attribute_not_exists(updatedAt) OR updatedAt <= :now)')
+      expect(update.ExpressionAttributeValues![':now']).toBe(now)
+    }
   })
 })
 

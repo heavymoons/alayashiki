@@ -98,6 +98,10 @@ export const readPage = async (
           workspacePageId: workspacePageId(WORKSPACE_ID, pageId),
           revisionId: String(page.currentRevisionId),
         },
+        // Strongly, like the page: a revision committed with it is a revision
+        // that must be visible with it, and an eventually consistent read could
+        // answer "no such revision" for the one the page has just named.
+        ConsistentRead: true,
       }),
     ),
     (async () => {
@@ -119,9 +123,22 @@ export const readPage = async (
       return comments
     })(),
   ])
+  if (!revision.Item) {
+    // The page names a revision that is not there. That is never an empty
+    // body: answering one would hand a reader a revision id to edit against
+    // and nothing in it (#118 §8-13).
+    console.error(
+      JSON.stringify({
+        event: 'page.revision_missing',
+        pageId,
+        revisionId: String(page.currentRevisionId),
+      }),
+    )
+    throw new Error(`page ${pageId} names revision ${String(page.currentRevisionId)}, which is not there`)
+  }
   return {
     page,
-    content: String(revision.Item?.content ?? ''),
+    content: String(revision.Item.content ?? ''),
     activeComments,
     inactiveCommentCount: Math.max(
       0,

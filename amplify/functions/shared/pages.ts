@@ -3,8 +3,9 @@
  * tallies after that.
  *
  * The key design is #118 and this is that design, written down once. Each
- * write is one `TransactWriteItems` of three to six actions — the page, its
- * revision or comment, the names it takes or gives up, and the import fence —
+ * write is one `TransactWriteItems` of three to eight actions — the page, its
+ * revision or comment, the names it takes or gives up, whether those titles now
+ * have a document, and the import fence —
  * and then, in the same request, the keyword rows are brought up to the
  * revision that committed (§3.2). They are not in the transaction because a
  * hundred of them do not fit beside the page, and they do not need to be:
@@ -101,14 +102,14 @@ export class PageRefusal extends Error {
  * call site, every action carries its role, and the first one whose condition
  * failed says what happened.
  */
-export type Role = 'revision' | 'page' | 'newName' | 'oldName' | 'event' | 'comment'
+export type Role = 'revision' | 'page' | 'newName' | 'oldName' | 'event' | 'comment' | 'keywordStat'
 export type Step = { role: Role; action: Action }
 
 /**
  * The transaction, checked against the limit it is actually held to, with the
  * fence on.
  *
- * The page writes are three to six actions and could not reach the limit; the
+ * The page writes are three to eight actions and could not reach the limit; the
  * catch-up batches are sized to meet it exactly. Counting the assembled list is
  * the count that cannot be out of step with what is sent, and refusing in
  * words beats DynamoDB's `Member must have length less than or equal to 100`.
@@ -202,12 +203,81 @@ const stale = (item: Record<string, unknown> | undefined): PageRefusal =>
           ' against the revision it has now',
       )
 
+/**
+ * `updatedAt` never goes backwards (#118 §8-15).
+ *
+ * A write fixes its time before it reads, so one that read, stalled, and
+ * committed after somebody else's later write would put the page's time — and
+ * its place in `RecentChanges` and `AncientPages` — back to before that write.
+ * Every write that sets `updatedAt` therefore holds it at or below its own, and
+ * its own is never earlier than the `updatedAt` it read.
+ */
+const NOT_BACKWARDS = '(attribute_not_exists(updatedAt) OR updatedAt <= :now)'
+
+/** The time a write uses: the clock, or the page's own time if that is later. */
+const notBefore = (clock: string, updatedAt: string | undefined): string =>
+  updatedAt !== undefined && updatedAt > clock ? updatedAt : clock
+
+/**
+ * How a write refused by its time alone is told apart from a real conflict.
+ *
+ * Losing on time is not losing on content: the revision, status and type the
+ * write holds are as it read them, and only a later write's time is in the
+ * way. So it is read and sent again, up to `CLOCK_ATTEMPTS` times in all,
+ * rather than handed back to the caller as somebody having written first.
+ */
+const BEHIND =
+  'another write to this page landed at a later time while this one was on its way; write it again'
+const CLOCK_ATTEMPTS = 3
+
+/**
+ * Whether the row that refused a page write differs from what the write read
+ * only in being later — judged from `ALL_OLD`, against the conditions that
+ * write actually held. A row that is gone, deleted, or moved on in anything
+ * held is a conflict as before.
+ */
+const onlyBehind = (
+  item: Record<string, unknown> | undefined,
+  held: { revisionId?: string; status?: PageStatus; type?: PageType },
+  now: string,
+): boolean => {
+  if (!item || textOf(item, 'deletedAt') !== undefined || item.purgeState !== undefined) return false
+  if (held.revisionId !== undefined && textOf(item, 'currentRevisionId') !== held.revisionId) return false
+  if (held.status !== undefined && textOf(item, 'status') !== held.status) return false
+  if (held.type !== undefined && textOf(item, 'type') !== held.type) return false
+  const updatedAt = textOf(item, 'updatedAt')
+  return updatedAt !== undefined && updatedAt > now
+}
+
+const behind = (): PageRefusal => new PageRefusal('conflict', BEHIND)
+
+/** Runs one read-and-write until it is not refused by time alone, or the attempts are spent. */
+const retryingBehind = async <T>(doing: string, write: () => Promise<T>): Promise<T> => {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await write()
+    } catch (error) {
+      const isBehind = error instanceof PageRefusal && error.message === BEHIND
+      if (!isBehind || attempt >= CLOCK_ATTEMPTS) throw error
+      console.log(JSON.stringify({ event: 'page.clock_behind', doing, attempt }))
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // What a write may be
 // ---------------------------------------------------------------------------
 
 /** A title, normalised and checked. A document's is its identity; an issue's may repeat. */
 export const validateTitle = (type: PageType, title: string): string => {
+  // The raw title is what the page and its revision store, so it is held to the
+  // limit too, not only what it normalises to (#118 §8-16).
+  if (utf8ByteLength(title) > MAX_NAME_BYTES) {
+    throw new PageRefusal(
+      'invalid',
+      `a title may be at most ${MAX_NAME_BYTES} bytes; this one is ${utf8ByteLength(title)}`,
+    )
+  }
   const normalized = normalizeName(title)
   if (normalized === '') throw new PageRefusal('invalid', 'a page needs a title')
   if (utf8ByteLength(normalized) > MAX_NAME_BYTES) {
@@ -352,6 +422,29 @@ const giveUpName = (name: string, pageId: string): Step => ({
   },
 })
 
+/**
+ * Whether a document now has this keyword as its title, written in the
+ * transaction that takes or gives up the title's `PageName` row (#118 §8-12).
+ *
+ * Transactions on one item are serialised, so `hasDocument` moves in the same
+ * order the name's owner does: a rename that gave a title up can no longer
+ * land its `false` after a create that took the title again. The index keys
+ * are not written here — they depend on the count as well — but afterwards,
+ * by `settleKeywordDocuments`, conditioned on the `version` this moves.
+ */
+const keywordDocumentStep = (keyword: string, hasDocument: boolean): Step => ({
+  role: 'keywordStat',
+  action: {
+    Update: {
+      TableName: table('KEYWORD_STAT_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, keyword },
+      UpdateExpression: 'SET hasDocument = :has, #typename = :type ADD #version :one',
+      ExpressionAttributeNames: { '#version': 'version', '#typename': '__typename' },
+      ExpressionAttributeValues: { ':has': hasDocument, ':one': 1, ':type': 'KeywordStat' },
+    },
+  },
+})
+
 const pageKey = (pageId: string) => ({ workspaceId: WORKSPACE_ID, pageId })
 
 /** Every write that moves a revision leaves the page owing a catch-up, until one finishes. */
@@ -433,6 +526,7 @@ export const createSteps = (args: {
       who: args.who,
       now,
     }),
+    ...(args.type === 'document' ? [keywordDocumentStep(args.normalizedTitle, true)] : []),
   ]
 }
 
@@ -449,6 +543,7 @@ export type PageRow = {
   keywords: string[]
   deletedAt?: string
   indexPendingPk?: string
+  updatedAt?: string
 }
 
 export const editSteps = (args: {
@@ -458,7 +553,8 @@ export const editSteps = (args: {
   type: PageType
   title: string
   normalizedTitle: string
-  status: PageStatus
+  /** The status the caller asked for, if it asked; left out, the page keeps the one it has. */
+  status?: PageStatus
   /** Set when this edit is what gives the page a number. */
   newIssueNumber?: number
   content: string
@@ -469,8 +565,9 @@ export const editSteps = (args: {
 }): Step[] => {
   const { page, now } = args
   const pageId = page.pageId
+  const status = args.status ?? page.status
   const typeChanged = args.type !== page.type
-  const statusChanged = args.status !== page.status
+  const statusChanged = status !== page.status
 
   const set = [
     'currentRevisionId = :rev',
@@ -503,16 +600,21 @@ export const editSteps = (args: {
     ...pendingValues(pageId, now),
   }
   const names: Record<string, string> = { '#type': 'type' }
-  let condition = `currentRevisionId = :expected AND ${LIVE}`
+  let condition = `currentRevisionId = :expected AND ${LIVE} AND ${NOT_BACKWARDS}`
 
   if (typeChanged || statusChanged) {
     set.push('typeStatusPk = :tsPk')
-    values[':tsPk'] = pageTypeStatusPk(WORKSPACE_ID, args.type, args.status)
+    values[':tsPk'] = pageTypeStatusPk(WORKSPACE_ID, args.type, status)
+  }
+  if (typeChanged || args.status !== undefined) {
     /*
      * The partition key is built from the status this edit read, and status is
      * changed without the compare-and-swap — so the edit holds the status it
      * read, or a close landing between the read and this write would be put
-     * back in the open list's partition under a closed page.
+     * back in the open list's partition under a closed page. A status the
+     * caller named is held even when it is the one read: otherwise a reopen
+     * landing in between would leave the page open under an edit that said
+     * closed, and report success (#118 §8-14).
      */
     names['#status'] = 'status'
     values[':readStatus'] = page.status
@@ -520,7 +622,7 @@ export const editSteps = (args: {
   }
   if (statusChanged) {
     set.push('#status = :status')
-    values[':status'] = args.status
+    values[':status'] = status
   }
   if (typeChanged) {
     set.push('titlePk = :titlePk')
@@ -563,16 +665,16 @@ export const editSteps = (args: {
     // A rename moves the name in the same transaction as the page: a title
     // never answers to nothing, and never to two pages.
     ...(oldDocument !== undefined && oldDocument !== newDocument
-      ? [giveUpName(documentName(oldDocument), pageId)]
+      ? [giveUpName(documentName(oldDocument), pageId), keywordDocumentStep(oldDocument, false)]
       : []),
     ...(newDocument !== undefined && newDocument !== oldDocument
-      ? [takeName(documentName(newDocument), pageId, now)]
+      ? [takeName(documentName(newDocument), pageId, now), keywordDocumentStep(newDocument, true)]
       : []),
     ...(args.newIssueNumber !== undefined
       ? [takeName(issueName(args.newIssueNumber), pageId, now)]
       : []),
     ...(statusChanged
-      ? [eventStep({ pageId, from: page.status, to: args.status, who: args.who, now })]
+      ? [eventStep({ pageId, from: page.status, to: status, who: args.who, now })]
       : []),
   ]
 }
@@ -600,9 +702,10 @@ const statusUpdate = (args: {
   },
 })
 
-/** What every change that is not a revision does to the page: it moves it up the feeds. */
+/** What every change that is not a revision does to the page: it moves it up the feeds, never down. */
 const touched = (pageId: string, now: string) => ({
   set: ['updatedAt = :now', 'wsUpdatedSk = :wsSk', 'typeStatusSk = :tsSk'],
+  condition: NOT_BACKWARDS,
   values: {
     ':now': now,
     ':wsSk': wsUpdatedSk(now, pageId),
@@ -624,7 +727,8 @@ export const statusSteps = (args: { page: PageRow; to: PageStatus; who: Who; now
           UpdateExpression: `SET ${[...status.set, ...touch.set].join(', ')}`,
           // Not `currentRevisionId`: closing an issue does not conflict with
           // somebody editing its body, any more than it does on GitHub.
-          ConditionExpression: `attribute_exists(pageId) AND ${LIVE} AND ${status.condition}`,
+          ConditionExpression:
+            `attribute_exists(pageId) AND ${LIVE} AND ${status.condition} AND ${touch.condition}`,
           ExpressionAttributeNames: status.names,
           ExpressionAttributeValues: { ...status.values, ...touch.values },
           ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
@@ -647,6 +751,11 @@ export const commentSteps = (args: {
   const { page, now } = args
   const touch = touched(page.pageId, now)
   const status = args.to !== undefined && args.to !== page.status ? statusUpdate({ ...args, to: args.to }) : undefined
+  // A status named and already the page's changes nothing and leaves no event,
+  // but is still held: the comment said the page is that, and a change landing
+  // in between would make the comment wrong about it (#118 §8-14).
+  const held = args.to !== undefined && status === undefined
+  const names = status?.names ?? (held ? { '#status': 'status' } : undefined)
   const sk = commentSk(now, args.commentId)
   return [
     {
@@ -681,9 +790,15 @@ export const commentSteps = (args: {
             `SET ${[...(status?.set ?? []), ...touch.set].join(', ')}` +
             ' ADD commentCount :one, activeCommentCount :one',
           ConditionExpression:
-            `attribute_exists(pageId) AND ${LIVE}` + (status ? ` AND ${status.condition}` : ''),
-          ...(status ? { ExpressionAttributeNames: status.names } : {}),
-          ExpressionAttributeValues: { ...(status?.values ?? {}), ...touch.values, ':one': 1 },
+            `attribute_exists(pageId) AND ${LIVE} AND ${touch.condition}` +
+            (status ? ` AND ${status.condition}` : held ? ' AND #status = :readStatus' : ''),
+          ...(names ? { ExpressionAttributeNames: names } : {}),
+          ExpressionAttributeValues: {
+            ...(status?.values ?? {}),
+            ...(held ? { ':readStatus': page.status } : {}),
+            ...touch.values,
+            ':one': 1,
+          },
           ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
         },
       },
@@ -776,7 +891,7 @@ export const deleteSteps = (args: {
             // Out of every listing, and still in the feed: a feed that omits
             // removals makes every reader reconcile against a full listing.
             ' REMOVE typeStatusPk, typeStatusSk, titlePk, sizePk, sizeSk',
-          ConditionExpression: `currentRevisionId = :expected AND ${LIVE}`,
+          ConditionExpression: `currentRevisionId = :expected AND ${LIVE} AND ${NOT_BACKWARDS}`,
           ExpressionAttributeValues: {
             ':wsSk': wsUpdatedSk(now, pageId),
             ':rev': args.revisionId,
@@ -793,7 +908,12 @@ export const deleteSteps = (args: {
     },
     // A document's title is free again. An issue's number is not: numbers are
     // never reused, so `#12` keeps answering with the page it always meant.
-    ...(page.type === 'document' ? [giveUpName(documentName(page.normalizedTitle), pageId)] : []),
+    ...(page.type === 'document'
+      ? [
+          giveUpName(documentName(page.normalizedTitle), pageId),
+          keywordDocumentStep(page.normalizedTitle, false),
+        ]
+      : []),
   ]
 }
 
@@ -817,6 +937,9 @@ export const deleteSteps = (args: {
  *
  * A new row is written only where none is (`attribute_not_exists`), so a
  * keyword the page goes on declaring keeps the `linkedAt` it was first given.
+ * And a row is removed only where one is (`attribute_exists`): two catch-ups
+ * of the same revision that both read the row would otherwise both remove it,
+ * and both count the removal (#118 §8-11).
  */
 export const convergenceBatches = (args: {
   pageId: string
@@ -857,7 +980,11 @@ export const convergenceBatches = (args: {
       .map((keyword) => ({
         removed: keyword,
         action: {
-          Delete: { TableName: table('PAGE_KEYWORD_TABLE'), Key: { workspacePageId: key, keyword } },
+          Delete: {
+            TableName: table('PAGE_KEYWORD_TABLE'),
+            Key: { workspacePageId: key, keyword },
+            ConditionExpression: 'attribute_exists(keyword)',
+          },
         } satisfies Action,
       })),
   ]
@@ -919,6 +1046,7 @@ const readPageRow = async (
     keywords: Array.isArray(Item.keywords) ? Item.keywords.map(String) : [],
     ...(typeof Item.deletedAt === 'string' ? { deletedAt: Item.deletedAt } : {}),
     ...(typeof Item.indexPendingPk === 'string' ? { indexPendingPk: Item.indexPendingPk } : {}),
+    ...(typeof Item.updatedAt === 'string' ? { updatedAt: Item.updatedAt } : {}),
   }
 }
 
@@ -988,9 +1116,9 @@ export type Convergence = {
  * because the newer one's writer will catch up from the rows as they are —
  * unless `followNewer` says to start over against the newer revision, which is
  * what the sweep wants, since nobody else may be coming. A row's own condition
- * failing means a second catch-up of the *same* revision wrote that row first;
- * reading the rows again and carrying on is right in either case. `attempts`
- * bounds both.
+ * failing means a second catch-up of the *same* revision wrote or removed that
+ * row first; reading the rows again and carrying on is right in either case.
+ * `attempts` bounds both.
  *
  * Whatever batches did land are counted into `KeywordStat` before returning,
  * best-effort, whichever way it ended.
@@ -1047,7 +1175,7 @@ export const convergeKeywords = async (
             if (options.followNewer) continue attempt
             break attempt
           }
-          // A row a concurrent catch-up of this revision wrote, or a collision
+          // A row a concurrent catch-up of this revision wrote or removed, or a collision
           // with one: read the rows again.
           console.log(
             JSON.stringify({
@@ -1211,31 +1339,31 @@ export const bumpKeywordStats = async (
 }
 
 /**
- * Says whether a document now has this keyword as its title.
+ * Writes the index keys of the keywords whose `hasDocument` a write's
+ * transaction just moved.
  *
- * Raised by a document's creation and by a rename onto the title, lowered by a
- * rename away and by deletion. It is what keeps a written-up keyword out of
- * `byWanted`. Best-effort, for the same reason the counts are.
+ * `hasDocument` itself is not written here: it moved in the transaction, beside
+ * the title's `PageName` row (`keywordDocumentStep`). What is left is whether
+ * the keyword belongs in `byWanted`, which this reads strongly and settles
+ * conditioned on the `version` it read — so a later writer that moved the row
+ * again settles it instead, and nothing here can put back an older answer.
+ * Best-effort, for the same reason the counts are.
  */
-export const setKeywordDocument = async (
+export const settleKeywordDocuments = async (
   client: DynamoDBDocumentClient,
-  changes: readonly { keyword: string; hasDocument: boolean }[],
+  keywords: readonly string[],
 ): Promise<void> => {
-  const has = new Map(changes.map((change) => [change.keyword, change.hasDocument]))
   await eachKeyword(
-    [...has.keys()],
+    [...new Set(keywords)],
     async (keyword) => {
-      const { Attributes } = await client.send(
-        new UpdateCommand({
+      const { Item } = await client.send(
+        new GetCommand({
           TableName: table('KEYWORD_STAT_TABLE'),
           Key: { workspaceId: WORKSPACE_ID, keyword },
-          UpdateExpression: 'SET hasDocument = :has, #typename = :type ADD #version :one',
-          ExpressionAttributeNames: { '#version': 'version', '#typename': '__typename' },
-          ExpressionAttributeValues: { ':has': has.get(keyword)!, ':one': 1, ':type': 'KeywordStat' },
-          ReturnValues: 'ALL_NEW',
+          ConsistentRead: true,
         }),
       )
-      if (Attributes) await settleKeywordStat(client, Attributes)
+      if (Item) await settleKeywordStat(client, Item)
     },
     (failed, reasons) => {
       console.error(JSON.stringify({ event: 'keywordstats.document_partial', failed, reasons }))
@@ -1280,7 +1408,8 @@ export type WriteResult = {
 }
 
 /**
- * What a write does after its transaction: the catch-up, then the titles.
+ * What a write does after its transaction: the catch-up, then the index keys
+ * of the titles it took or gave up.
  *
  * Neither may undo the write, which has committed. A catch-up that throws is
  * logged and left to the sweep — the page is in `byIndexPending` until it is
@@ -1290,7 +1419,7 @@ const afterWrite = async (
   client: DynamoDBDocumentClient,
   pageId: string,
   now: string,
-  documents: { gained?: string; lost?: string },
+  titles: readonly string[],
 ): Promise<boolean> => {
   let indexed = false
   try {
@@ -1305,11 +1434,7 @@ const afterWrite = async (
       }),
     )
   }
-  const changes = [
-    ...(documents.lost !== undefined ? [{ keyword: documents.lost, hasDocument: false }] : []),
-    ...(documents.gained !== undefined ? [{ keyword: documents.gained, hasDocument: true }] : []),
-  ]
-  if (changes.length > 0) await setKeywordDocument(client, changes)
+  if (titles.length > 0) await settleKeywordDocuments(client, titles)
   return indexed
 }
 
@@ -1357,9 +1482,7 @@ export const createPage = async (
         : new PageRefusal('conflict', 'the page could not be created; create it again'),
   )
 
-  const indexed = await afterWrite(client, pageId, now, {
-    ...(args.type === 'document' ? { gained: normalizedTitle } : {}),
-  })
+  const indexed = await afterWrite(client, pageId, now, args.type === 'document' ? [normalizedTitle] : [])
   return {
     pageId,
     revisionId,
@@ -1409,77 +1532,82 @@ export const editPage = async (
     now?: string
   } & Who,
 ): Promise<WriteResult & { issueNumber?: number }> => {
-  const now = args.now ?? new Date().toISOString()
-  const page = await writablePage(client, args.pageId)
-  // Caught here as well as by the condition, so a stale caller is told before
-  // an issue number is drawn for nothing.
-  if (page.currentRevisionId !== args.expectedRevisionId) throw stale(undefined)
-
-  const type = args.type ?? page.type
-  const title = args.title ?? page.title
-  const status = args.status ?? page.status
-  const content = args.content ?? (await loadContent(client, page.pageId, args.expectedRevisionId))
-  const normalizedTitle = validateTitle(type, title)
-  const { keywords, contentBytes } = validateContent(content)
   // An issue keeps its number for good, through any number of conversions; a
-  // page becomes an issue for the first time with a new one.
-  const newIssueNumber =
-    type === 'issue' && page.issueNumber === undefined ? await nextIssueNumber(client) : undefined
-  const revisionId = newId()
+  // page becomes an issue for the first time with a new one — drawn once, and
+  // kept if the write has to be sent again.
+  let drawn: number | undefined
 
-  await sendSteps(
-    client,
-    editSteps({
-      page,
-      expectedRevisionId: args.expectedRevisionId,
-      revisionId,
-      type,
-      title,
-      normalizedTitle,
-      status,
-      ...(newIssueNumber !== undefined ? { newIssueNumber } : {}),
-      content,
-      contentBytes,
-      keywords,
-      who: args,
-      now,
-    }),
-    'edit the page',
-    (role, item) => {
-      if (role === 'newName') {
-        return new PageRefusal(
-          'nameTaken',
-          `a document titled "${title}" already exists; choose another title`,
-        )
-      }
-      if (role === 'oldName') {
-        // The page's own title row is not its own: only a write that left the
-        // name table and the page disagreeing could do that.
-        console.error(JSON.stringify({ event: 'page.name_mismatch', pageId: page.pageId }))
-      }
-      return stale(item)
-    },
-  )
+  const written = await retryingBehind('edit the page', async () => {
+    const page = await writablePage(client, args.pageId)
+    // Caught here as well as by the condition, so a stale caller is told before
+    // an issue number is drawn for nothing.
+    if (page.currentRevisionId !== args.expectedRevisionId) throw stale(undefined)
+    const now = notBefore(args.now ?? new Date().toISOString(), page.updatedAt)
 
-  const oldDocument = page.type === 'document' ? page.normalizedTitle : undefined
-  const newDocument = type === 'document' ? normalizedTitle : undefined
-  const indexed = await afterWrite(
-    client,
-    page.pageId,
-    now,
-    oldDocument === newDocument
-      ? {}
-      : {
-          ...(oldDocument !== undefined ? { lost: oldDocument } : {}),
-          ...(newDocument !== undefined ? { gained: newDocument } : {}),
-        },
-  )
+    const type = args.type ?? page.type
+    const title = args.title ?? page.title
+    const content = args.content ?? (await loadContent(client, page.pageId, args.expectedRevisionId))
+    const normalizedTitle = validateTitle(type, title)
+    const { keywords, contentBytes } = validateContent(content)
+    if (type === 'issue' && page.issueNumber === undefined) drawn ??= await nextIssueNumber(client)
+    const newIssueNumber = type === 'issue' && page.issueNumber === undefined ? drawn : undefined
+    const revisionId = newId()
+
+    await sendSteps(
+      client,
+      editSteps({
+        page,
+        expectedRevisionId: args.expectedRevisionId,
+        revisionId,
+        type,
+        title,
+        normalizedTitle,
+        ...(args.status !== undefined ? { status: args.status } : {}),
+        ...(newIssueNumber !== undefined ? { newIssueNumber } : {}),
+        content,
+        contentBytes,
+        keywords,
+        who: args,
+        now,
+      }),
+      'edit the page',
+      (role, item) => {
+        if (role === 'newName') {
+          return new PageRefusal(
+            'nameTaken',
+            `a document titled "${title}" already exists; choose another title`,
+          )
+        }
+        if (role === 'oldName') {
+          // The page's own title row is not its own: only a write that left the
+          // name table and the page disagreeing could do that.
+          console.error(JSON.stringify({ event: 'page.name_mismatch', pageId: page.pageId }))
+        }
+        const held = {
+          revisionId: args.expectedRevisionId,
+          ...(type !== page.type || args.status !== undefined ? { status: page.status } : {}),
+        }
+        if (role === 'page' && onlyBehind(item, held, now)) return behind()
+        return stale(item)
+      },
+    )
+
+    const oldDocument = page.type === 'document' ? page.normalizedTitle : undefined
+    const newDocument = type === 'document' ? normalizedTitle : undefined
+    const titles =
+      oldDocument === newDocument
+        ? []
+        : [...(oldDocument !== undefined ? [oldDocument] : []), ...(newDocument !== undefined ? [newDocument] : [])]
+    return { page, revisionId, now, newIssueNumber, titles }
+  })
+
+  const indexed = await afterWrite(client, written.page.pageId, written.now, written.titles)
   return {
-    pageId: page.pageId,
-    revisionId,
-    updatedAt: now,
+    pageId: written.page.pageId,
+    revisionId: written.revisionId,
+    updatedAt: written.now,
     indexed,
-    ...(newIssueNumber !== undefined ? { issueNumber: newIssueNumber } : {}),
+    ...(written.newIssueNumber !== undefined ? { issueNumber: written.newIssueNumber } : {}),
   }
 }
 
@@ -1493,25 +1621,28 @@ export const editPage = async (
 export const setPageStatus = async (
   client: DynamoDBDocumentClient,
   args: { pageId: string; status: PageStatus; now?: string } & Who,
-): Promise<{ changed: boolean; updatedAt?: string }> => {
-  const now = args.now ?? new Date().toISOString()
-  const page = await writablePage(client, args.pageId)
-  if (page.status === args.status) return { changed: false }
+): Promise<{ changed: boolean; updatedAt?: string }> =>
+  retryingBehind('change the status', async () => {
+    const page = await writablePage(client, args.pageId)
+    if (page.status === args.status) return { changed: false }
+    const now = notBefore(args.now ?? new Date().toISOString(), page.updatedAt)
 
-  await sendSteps(
-    client,
-    statusSteps({ page, to: args.status, who: args, now }),
-    'change the status',
-    (_role, item) =>
-      textOf(item, 'deletedAt') !== undefined
-        ? new PageRefusal('gone', 'this page has been deleted')
-        : new PageRefusal(
-            'conflict',
-            "the page's status or type changed since it was read; read it again",
-          ),
-  )
-  return { changed: true, updatedAt: now }
-}
+    await sendSteps(
+      client,
+      statusSteps({ page, to: args.status, who: args, now }),
+      'change the status',
+      (_role, item) =>
+        textOf(item, 'deletedAt') !== undefined
+          ? new PageRefusal('gone', 'this page has been deleted')
+          : onlyBehind(item, { status: page.status, type: page.type }, now)
+            ? behind()
+            : new PageRefusal(
+                'conflict',
+                "the page's status or type changed since it was read; read it again",
+              ),
+    )
+    return { changed: true, updatedAt: now }
+  })
 
 /**
  * Adds a comment, and closes or reopens the page with it if asked.
@@ -1525,7 +1656,6 @@ export const addComment = async (
   client: DynamoDBDocumentClient,
   args: { pageId: string; body: string; status?: PageStatus; now?: string } & Who,
 ): Promise<{ commentId: string; commentSk: string; updatedAt: string }> => {
-  const now = args.now ?? new Date().toISOString()
   if (args.body.trim() === '') throw new PageRefusal('invalid', 'a comment needs a body')
   const bytes = utf8ByteLength(args.body)
   if (bytes > MAX_COMMENT_BYTES) {
@@ -1534,29 +1664,43 @@ export const addComment = async (
       `a comment may be at most ${MAX_COMMENT_BYTES} bytes; this one is ${bytes}`,
     )
   }
-  const page = await writablePage(client, args.pageId)
-  const commentId = newId()
 
-  await sendSteps(
-    client,
-    commentSteps({
-      page,
-      commentId,
-      body: args.body,
-      ...(args.status !== undefined ? { to: args.status } : {}),
-      who: args,
-      now,
-    }),
-    'comment',
-    (_role, item) =>
-      !item || textOf(item, 'deletedAt') !== undefined
-        ? new PageRefusal('gone', 'this page has been deleted')
-        : new PageRefusal(
-            'conflict',
-            "the page's status or type changed since it was read; read it again",
-          ),
-  )
-  return { commentId, commentSk: commentSk(now, commentId), updatedAt: now }
+  return retryingBehind('comment', async () => {
+    const page = await writablePage(client, args.pageId)
+    const now = notBefore(args.now ?? new Date().toISOString(), page.updatedAt)
+    const commentId = newId()
+    // What the page's update holds of the row it read: the status whenever one
+    // was named, and the type too when the status actually changes.
+    const held =
+      args.status === undefined
+        ? {}
+        : args.status === page.status
+          ? { status: page.status }
+          : { status: page.status, type: page.type }
+
+    await sendSteps(
+      client,
+      commentSteps({
+        page,
+        commentId,
+        body: args.body,
+        ...(args.status !== undefined ? { to: args.status } : {}),
+        who: args,
+        now,
+      }),
+      'comment',
+      (role, item) =>
+        !item || textOf(item, 'deletedAt') !== undefined
+          ? new PageRefusal('gone', 'this page has been deleted')
+          : role === 'page' && onlyBehind(item, held, now)
+            ? behind()
+            : new PageRefusal(
+                'conflict',
+                "the page's status or type changed since it was read; read it again",
+              ),
+    )
+    return { commentId, commentSk: commentSk(now, commentId), updatedAt: now }
+  })
 }
 
 /** How a hide that found the comment already hidden is told apart from a real conflict. */
@@ -1632,25 +1776,32 @@ export const deletePage = async (
   client: DynamoDBDocumentClient,
   args: { pageId: string; expectedRevisionId: string; now?: string } & Who,
 ): Promise<WriteResult> => {
-  const now = args.now ?? new Date().toISOString()
-  const page = await writablePage(client, args.pageId)
-  if (page.currentRevisionId !== args.expectedRevisionId) throw stale(undefined)
-  const revisionId = newId()
+  const { page, revisionId, now } = await retryingBehind('delete the page', async () => {
+    const page = await writablePage(client, args.pageId)
+    if (page.currentRevisionId !== args.expectedRevisionId) throw stale(undefined)
+    const now = notBefore(args.now ?? new Date().toISOString(), page.updatedAt)
+    const revisionId = newId()
 
-  await sendSteps(
-    client,
-    deleteSteps({ page, expectedRevisionId: args.expectedRevisionId, revisionId, who: args, now }),
-    'delete the page',
-    (role, item) => {
-      if (role === 'oldName') {
-        console.error(JSON.stringify({ event: 'page.name_mismatch', pageId: page.pageId }))
-      }
-      return stale(item)
-    },
-  )
-
-  const indexed = await afterWrite(client, page.pageId, now, {
-    ...(page.type === 'document' ? { lost: page.normalizedTitle } : {}),
+    await sendSteps(
+      client,
+      deleteSteps({ page, expectedRevisionId: args.expectedRevisionId, revisionId, who: args, now }),
+      'delete the page',
+      (role, item) => {
+        if (role === 'oldName') {
+          console.error(JSON.stringify({ event: 'page.name_mismatch', pageId: page.pageId }))
+        }
+        if (role === 'page' && onlyBehind(item, { revisionId: args.expectedRevisionId }, now)) return behind()
+        return stale(item)
+      },
+    )
+    return { page, revisionId, now }
   })
+
+  const indexed = await afterWrite(
+    client,
+    page.pageId,
+    now,
+    page.type === 'document' ? [page.normalizedTitle] : [],
+  )
   return { pageId: page.pageId, revisionId, updatedAt: now, indexed }
 }
