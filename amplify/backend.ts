@@ -597,9 +597,14 @@ backend.reconcile.addEnvironment('TASK_FACET_TABLE', tables['TaskFacet']!.tableN
 tables['TaskFacet']!.grantReadWriteData(backend.reconcile.resources.lambda)
 grantIndexQuery(backend.reconcile.resources.lambda, 'TaskFacet')
 backend.reconcile.addEnvironment('WORKSPACE_TABLE', tables['Workspace']!.tableName)
+/*
+ * `ConditionCheckItem` for the fence the object sweeps carry inside their
+ * transactions; `GetItem` for the one page catch-ups ask before sending
+ * instead (#121). Neither writes the row.
+ */
 backend.reconcile.resources.lambda.addToRolePolicy(
   new PolicyStatement({
-    actions: ['dynamodb:ConditionCheckItem'],
+    actions: ['dynamodb:ConditionCheckItem', 'dynamodb:GetItem'],
     resources: [tables['Workspace']!.tableArn],
   }),
 )
@@ -676,6 +681,9 @@ tables['CleanupJob']!.grantReadWriteData(backend.reconcile.resources.lambda)
  * posting list, marks the page indexed and moves the keyword tallies. Of
  * `PageRevision` it reads one thing — when the revision it indexes was
  * written — so it is granted that read by name and nothing else.
+ *
+ * And the ninth, which counts each keyword's rows on `PageKeyword.byKeyword`
+ * to check the tally against them (#121), and corrects the tally.
  */
 for (const [variable, model] of Object.entries({
   PAGE_TABLE: 'Page',
@@ -687,6 +695,7 @@ for (const [variable, model] of Object.entries({
   table.grantReadWriteData(backend.reconcile.resources.lambda)
 }
 grantIndexQuery(backend.reconcile.resources.lambda, 'Page')
+grantIndexQuery(backend.reconcile.resources.lambda, 'PageKeyword')
 backend.reconcile.addEnvironment('PAGE_REVISION_TABLE', tables['PageRevision']!.tableName)
 backend.reconcile.resources.lambda.addToRolePolicy(
   new PolicyStatement({

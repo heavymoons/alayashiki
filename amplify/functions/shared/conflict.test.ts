@@ -1,6 +1,14 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { cancelledGuard, isConflict } from './conflict'
+import { COLLISION_ATTEMPTS, COLLISION_MAX_DELAY_MS } from '../../shared/constants'
+import {
+  cancelledGuard,
+  collisionWait,
+  isCollision,
+  isConflict,
+  isItemCollision,
+  retryingCollisions,
+} from './conflict'
 
 /**
  * Telling a refusal from a lost race, when both arrive as the same exception.
@@ -114,5 +122,54 @@ describe('a transaction refused for colliding rather than for a condition', () =
       ],
     })
     expect(isConflict(error)).toBe(false)
+  })
+})
+
+describe('a collision, told apart from a condition', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('is a TransactionConflict with no failed condition beside it', () => {
+    expect(isCollision(cancelled(['None', 'TransactionConflict']))).toBe(true)
+    expect(isCollision(cancelled(['ConditionalCheckFailed', 'TransactionConflict']))).toBe(false)
+    expect(isCollision(cancelled(['None', 'ConditionalCheckFailed']))).toBe(false)
+    expect(isCollision(cancelled(['None', 'None']))).toBe(false)
+    expect(isCollision(new Error('other'))).toBe(false)
+  })
+
+  it('is TransactionConflictException for a single-item write', () => {
+    const error = Object.assign(new Error('ongoing'), { name: 'TransactionConflictException' })
+    expect(isItemCollision(error)).toBe(true)
+    expect(isItemCollision(cancelled(['TransactionConflict']))).toBe(false)
+  })
+
+  it('waits at random below a ceiling that doubles and stops at the most', () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.999999)
+    expect(collisionWait(1)).toBe(24)
+    expect(collisionWait(2)).toBe(49)
+    expect(collisionWait(20)).toBe(COLLISION_MAX_DELAY_MS - 1)
+  })
+
+  it('sends again only what collided, and at most COLLISION_ATTEMPTS times', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    let calls = 0
+    await expect(
+      retryingCollisions('x', isCollision, async () => {
+        calls += 1
+        throw cancelled(['TransactionConflict'])
+      }),
+    ).rejects.toThrow('Transaction cancelled')
+    expect(calls).toBe(COLLISION_ATTEMPTS)
+
+    calls = 0
+    await expect(
+      retryingCollisions('x', isCollision, async () => {
+        calls += 1
+        throw cancelled(['ConditionalCheckFailed'])
+      }),
+    ).rejects.toThrow('Transaction cancelled')
+    expect(calls).toBe(1)
   })
 })

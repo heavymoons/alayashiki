@@ -17,6 +17,7 @@ import {
 import {
   INBOX_ABANDONED_MS,
   INLINE_CONTENT_LIMIT_BYTES,
+  KEYWORD_RECOUNT_GRACE_MS,
   SWEEP_ACTOR_ID,
   SWEEP_GRACE_MS,
   VOCABULARY_GRACE_MS,
@@ -26,13 +27,16 @@ import {
 import { utf8ByteLength } from '../../shared/content'
 import { backfillFinishedAt, backfillHasSettled } from '../shared/backfill'
 import { cleanupJobItem, resumeCleanupJobs } from '../shared/cleanup'
-import { convergeKeywords } from '../shared/pages'
+import { isItemCollision, retryingCollisions } from '../shared/conflict'
+import { convergeKeywords, importGate, settleKeywordStat } from '../shared/pages'
 import { fenceForImport, refusedByImport, importInProgressMessage } from '../shared/transfer'
 import { newId, snippetOf } from '../../shared/ids'
 import {
   blobExpiryPk,
   blobStatePk,
+  ISSUE_KEYWORD,
   indexPendingPk,
+  keywordPk,
   kindUpdatedSk,
   pendingPk,
   statusDuePk,
@@ -83,8 +87,8 @@ const GRACE_MS = SWEEP_GRACE_MS
 const RUN_BUDGET_MS = 260 * 1000
 const RESERVATION_BUDGET_MS = 80 * 1000
 /**
- * Twenty seconds smaller than the reservations beside it, and the twenty went
- * to the inbox pass below.
+ * Thirty seconds smaller than the reservations beside it: twenty went to the
+ * inbox pass below, and ten to the keyword recount.
  *
  * The two byte sweeps were given eighty each before anything had measured
  * either, and this is the one of the two whose own documentation says a backlog
@@ -95,7 +99,7 @@ const RESERVATION_BUDGET_MS = 80 * 1000
  * the reservations above it, where the row left behind is the only route to
  * bytes a failed write abandoned.
  */
-const EPHEMERAL_BUDGET_MS = 60 * 1000
+const EPHEMERAL_BUDGET_MS = 50 * 1000
 /** Cheapest of the three: a query and a transaction each, and no bucket at all. */
 const PENDING_BUDGET_MS = 30 * 1000
 /**
@@ -142,6 +146,14 @@ const PAGE_INDEX_BUDGET_MS = 10 * 1000
  * finish.
  */
 const PAGE_INDEX_GRACE_MS = WRITE_REQUEST_TIMEOUT_SECONDS * 1000
+/**
+ * The keyword tallies counted again against their rows. A partition read in
+ * key order and one count per keyword, with a place kept between runs, so a
+ * run that does not reach the end loses nothing but the hour. The ten seconds
+ * came out of `EPHEMERAL_BUDGET_MS`, for the reason given there, so the sum
+ * the first comment depends on is unchanged.
+ */
+const KEYWORD_RECOUNT_BUDGET_MS = 10 * 1000
 
 /** One query's worth of work list. Not a cap on the run — the run is capped by the clock. */
 const WORK_PAGE = 200
@@ -1718,6 +1730,15 @@ export const collectPendingIndexes = async (
 ): Promise<{ indexed: number; rowsFailed: number; drained: boolean }> => {
   let indexed = 0
   let rowsFailed = 0
+  /*
+   * One look at the import hold, shared by every page of the pass and asked
+   * again whenever it is older than `IMPORT_CHECK_FRESH_MS`. The pass can run
+   * far longer than a request, and the fence is sound only for a transaction
+   * sent within a writer's life of a look that saw no hold (#121) — so the
+   * catch-up asks the gate before every batch, and the gate reads again once
+   * its last look is too old to vouch for one.
+   */
+  const gate = importGate(db)
 
   for (;;) {
     const { Items } = await db.send(
@@ -1740,7 +1761,7 @@ export const collectPendingIndexes = async (
 
     for (const pageId of page) {
       try {
-        const result = await convergeKeywords(db, pageId, { attempts: 3, followNewer: true })
+        const result = await convergeKeywords(db, pageId, { attempts: 3, followNewer: true, gate })
         if (result.outcome === 'indexed' || result.outcome === 'missing') {
           indexed += 1
           taken += 1
@@ -1769,11 +1790,224 @@ export const collectPendingIndexes = async (
   return { indexed, rowsFailed, drained: true }
 }
 
+/** The place the keyword recount keeps between runs. */
+const KEYWORD_RECOUNT_SWEEP = 'keywordstat'
+
+/** How many `PageKeyword` rows name a keyword, counted on `byKeyword`. */
+const keywordRowCount = async (keyword: string): Promise<number> => {
+  let count = 0
+  let start: Record<string, unknown> | undefined
+  do {
+    const page = await db.send(
+      new QueryCommand({
+        TableName: table('PAGE_KEYWORD_TABLE'),
+        IndexName: 'byKeyword',
+        KeyConditionExpression: 'keywordPk = :pk',
+        ExpressionAttributeValues: { ':pk': keywordPk(WORKSPACE_ID, keyword) },
+        Select: 'COUNT',
+        ...(start ? { ExclusiveStartKey: start } : {}),
+      }),
+    )
+    count += page.Count ?? 0
+    start = page.LastEvaluatedKey as Record<string, unknown> | undefined
+  } while (start)
+  return count
+}
+
+/**
+ * The `KeywordStat` counts, counted again against the rows they count (#121).
+ *
+ * A count moves after its rows, best-effort, so it can be lost — an add that
+ * collided with a rename's transaction, a request killed between its catch-up
+ * and its tally — and nothing else would ever notice. A count too high keeps a
+ * keyword in the vocabulary and in `WantedPages` after the last link to it is
+ * gone; one too low can take a keyword out while it is still linked.
+ *
+ * **Never corrected on one look.** A count that differs from its rows may only
+ * be waiting for an add still on its way, and writing the rows' number over it
+ * would then count that add twice when it lands. So a disagreement is first
+ * written down on the row — how many rows, the row's `version`, and when —
+ * conditioned on that `version` and without moving it. A later run corrects
+ * only if all three still hold:
+ *
+ * - the look is older than `cutoff`, which is `KEYWORD_RECOUNT_GRACE_MS` ago:
+ *   longer than anything that adds to a count can live, the sweep included;
+ * - the `version` is the one the look saw, so nothing has moved the count
+ *   since — and after that long, nothing that was on its way then is coming;
+ * - the rows number the same again, so they had settled too.
+ *
+ * The correction sets the count, moves `version` on — conditioned on the one
+ * it read, so a tally landing in between wins and the next run looks again —
+ * and then settles `byWanted` and `byRecentUse` exactly as a tally does.
+ *
+ * `#12` is not vocabulary and has no row here (#118 §8-5); a row of that shape
+ * is passed over rather than counted, so this can never give one a count. And
+ * every write here requires the row to exist, so none of them creates one.
+ *
+ * The rows are counted on `byKeyword`, which is eventually consistent. That
+ * is one more reason for two looks, not a hole in them: an index that lags
+ * shows fewer rows than there are, never a count that moved without
+ * `version` moving.
+ *
+ * Exported so a test can hand it a clock, a cutoff and a deadline of its own,
+ * since the boundaries worth pinning are otherwise only reachable by waiting.
+ */
+export const recountKeywordStats = async (
+  now: string,
+  cutoff: string,
+  deadline: number,
+): Promise<{ examined: number; observed: number; corrected: number; rowsFailed: number; drained: boolean }> => {
+  let examined = 0
+  let observed = 0
+  let corrected = 0
+  let rowsFailed = 0
+
+  const from = await readVocabularyCursor(KEYWORD_RECOUNT_SWEEP)
+  let startKey: Record<string, unknown> | undefined = from
+    ? { workspaceId: WORKSPACE_ID, keyword: from }
+    : undefined
+  let suspended = false
+
+  do {
+    const page = await db.send(
+      new QueryCommand({
+        TableName: table('KEYWORD_STAT_TABLE'),
+        KeyConditionExpression: 'workspaceId = :ws',
+        ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+        ExclusiveStartKey: startKey,
+        Limit: WORK_PAGE,
+      }),
+    )
+
+    for (const row of page.Items ?? []) {
+      const keyword = String(row.keyword)
+      examined += 1
+      try {
+        if (!ISSUE_KEYWORD.test(keyword)) {
+          const outcome = await recountOne(row, now, cutoff)
+          if (outcome === 'observed') observed += 1
+          if (outcome === 'corrected') corrected += 1
+        }
+      } catch (error) {
+        rowsFailed += 1
+        rowFailed('keywords', { keyword }, error)
+      }
+
+      // After the row, so a run with any budget at all advances by one.
+      if (Date.now() >= deadline) {
+        await saveVocabularyCursor(KEYWORD_RECOUNT_SWEEP, keyword)
+        suspended = true
+        break
+      }
+    }
+
+    startKey = suspended ? undefined : (page.LastEvaluatedKey as Record<string, unknown> | undefined)
+  } while (startKey)
+
+  if (!suspended && from) await clearVocabularyCursor(KEYWORD_RECOUNT_SWEEP)
+  return { examined, observed, corrected, rowsFailed, drained: !suspended }
+}
+
+/**
+ * One row of the recount: leave it, write down what was seen, or correct it.
+ *
+ * Every write is conditioned on the `version` the row was read at and on the
+ * row existing, and a write refused by either is passed over — a tally landed
+ * in between, and the next run looks at the row afresh.
+ */
+const recountOne = async (
+  row: Record<string, unknown>,
+  now: string,
+  cutoff: string,
+): Promise<'agreed' | 'observed' | 'waiting' | 'corrected' | 'moved'> => {
+  const keyword = String(row.keyword)
+  const count = Number(row.count ?? 0)
+  const version = typeof row.version === 'number' ? row.version : undefined
+  const rows = await keywordRowCount(keyword)
+
+  const look =
+    typeof row.observedCount === 'number' &&
+    typeof row.observedVersion === 'number' &&
+    typeof row.observedAt === 'string'
+      ? { count: row.observedCount, version: row.observedVersion, at: row.observedAt }
+      : undefined
+
+  const held = {
+    condition:
+      'attribute_exists(keyword) AND ' +
+      (version === undefined ? 'attribute_not_exists(#version)' : '#version = :version'),
+    values: version === undefined ? {} : { ':version': version },
+  }
+  const update = async (input: {
+    UpdateExpression: string
+    ExpressionAttributeValues?: Record<string, unknown>
+    ReturnValues?: 'ALL_NEW'
+  }): Promise<Record<string, unknown> | undefined | 'moved'> => {
+    const values = { ...held.values, ...(input.ExpressionAttributeValues ?? {}) }
+    try {
+      const { Attributes } = await retryingCollisions('recount a keyword', isItemCollision, () =>
+        db.send(
+          new UpdateCommand({
+            TableName: table('KEYWORD_STAT_TABLE'),
+            Key: { workspaceId: WORKSPACE_ID, keyword },
+            UpdateExpression: input.UpdateExpression,
+            ConditionExpression: held.condition,
+            ExpressionAttributeNames: {
+              '#version': 'version',
+              ...(input.UpdateExpression.includes('#count') ? { '#count': 'count' } : {}),
+            },
+            ...(Object.keys(values).length ? { ExpressionAttributeValues: values } : {}),
+            ...(input.ReturnValues ? { ReturnValues: input.ReturnValues } : {}),
+          }),
+        ),
+      )
+      return Attributes
+    } catch (error) {
+      if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
+        console.log(JSON.stringify({ event: 'reconcile.keyword_moved', keyword }))
+        return 'moved'
+      }
+      throw error
+    }
+  }
+
+  if (rows === count) {
+    // Agrees. A look left from an earlier disagreement is stale now.
+    if (look) await update({ UpdateExpression: 'REMOVE observedCount, observedVersion, observedAt' })
+    return 'agreed'
+  }
+
+  if (look && look.version === (version ?? 0) && look.count === rows) {
+    if (look.at > cutoff) return 'waiting'
+    const corrected = await update({
+      UpdateExpression:
+        'SET #count = :rows REMOVE observedCount, observedVersion, observedAt ADD #version :one',
+      ExpressionAttributeValues: { ':rows': rows, ':one': 1 },
+      ReturnValues: 'ALL_NEW',
+    })
+    if (corrected === 'moved') return 'moved'
+    console.log(
+      JSON.stringify({ event: 'reconcile.keyword_recounted', keyword, from: count, to: rows, observedAt: look.at }),
+    )
+    if (corrected) await settleKeywordStat(db, corrected)
+    return 'corrected'
+  }
+
+  // A first look, or one the row has moved on from: write down this one.
+  const written = await update({
+    UpdateExpression: 'SET observedCount = :rows, observedVersion = :seen, observedAt = :now',
+    ExpressionAttributeValues: { ':rows': rows, ':seen': version ?? 0, ':now': now },
+  })
+  if (written === 'moved') return 'moved'
+  console.log(JSON.stringify({ event: 'reconcile.keyword_observed', keyword, count, rows }))
+  return 'observed'
+}
+
 /**
  * The daily sweep: bytes nothing names, from both directions.
  *
  * Seven passes, because things stop being wanted in seven different ways — and
- * an eighth, below, that is not about anything being unwanted. A
+ * an eighth and a ninth, below, that are not about anything being unwanted. A
  * reservation left behind is the writer's own record that it meant to write
  * something and did not, and settling it deletes the key it named. An expired
  * ephemeral upload was wanted and its week is up — that one is a promise being
@@ -1811,6 +2045,10 @@ export const collectPendingIndexes = async (
  * request that died first leaves the page in `byIndexPending`, and this is the
  * one place that looks there. It runs before the walk over `committed/`, which
  * takes whatever is left of the run.
+ *
+ * The ninth checks the keyword tallies those catch-ups move against the rows
+ * they count, and corrects one only when two looks a grace window apart agree
+ * that it is wrong and nothing has moved it in between.
  *
  * **No pass may end the invocation.** They were awaited in series with nothing
  * around them, so whichever threw first took every pass behind it with it — and
@@ -1956,6 +2194,20 @@ export const handler = async () => {
       ),
   )
 
+  // The keyword tallies, against their rows. After the catch-up pass, so the
+  // rows it counts are as caught up as this run can make them; and with a
+  // cursor, so whatever it does not reach this hour it reaches the next.
+  const keywords = await runPass(
+    'keywords',
+    { examined: 0, observed: 0, corrected: 0, rowsFailed: 0, drained: false },
+    () =>
+      recountKeywordStats(
+        new Date().toISOString(),
+        new Date(Date.now() - KEYWORD_RECOUNT_GRACE_MS).toISOString(),
+        share(KEYWORD_RECOUNT_BUDGET_MS),
+      ),
+  )
+
   // The same cutoff the versions are judged by. The rows the backfill wrote have
   // to have had as long to reach the index as the bytes have had to sit there.
   const finishedAt = await backfillFinishedAt(db, table('BACKFILL_STATE_TABLE'))
@@ -2019,6 +2271,11 @@ export const handler = async () => {
       pagesIndexed: pages.indexed,
       pagesDrained: pages.drained,
       pagesRowsFailed: pages.rowsFailed,
+      keywordsExamined: keywords.examined,
+      keywordsObserved: keywords.observed,
+      keywordsCorrected: keywords.corrected,
+      keywordsDrained: keywords.drained,
+      keywordsRowsFailed: keywords.rowsFailed,
     }),
   )
   return {
@@ -2057,5 +2314,10 @@ export const handler = async () => {
     pagesIndexed: pages.indexed,
     pagesDrained: pages.drained,
     pagesRowsFailed: pages.rowsFailed,
+    keywordsExamined: keywords.examined,
+    keywordsObserved: keywords.observed,
+    keywordsCorrected: keywords.corrected,
+    keywordsDrained: keywords.drained,
+    keywordsRowsFailed: keywords.rowsFailed,
   }
 }
