@@ -162,6 +162,9 @@ import {
   offerNeedsCriteria,
   taskAvailability,
   taskStatusEditable,
+  titleMergeKey,
+  titleSearchKinds,
+  titleSearchPrefix,
   untouchedForDays,
   validateClarification,
   validateCompletes,
@@ -1453,6 +1456,130 @@ const listObjects = async (event: ResolverEvent<ListArgs>) => {
       lastEditedByActorId: item.lastEditedByActorId ? String(item.lastEditedByActorId) : undefined,
     })),
     cursor: LastEvaluatedKey ? sealCursor(ref, LastEvaluatedKey) : undefined,
+  }
+}
+
+type SearchTitlesArgs = {
+  prefix: string
+  kinds?: string[] | null
+  limit?: number | null
+  cursor?: string | null
+  actorId?: string | null
+}
+
+/**
+ * One page of the objects whose titles begin with what was typed.
+ *
+ * Driven by `byKindTitle`, whose sort key is the normalised title itself — so
+ * `begins_with` is the only condition it can take. **The middle of a title does
+ * not match, and no body is read at all.** That is not an omission to be fixed
+ * here: a sort key answers prefixes, and anything else over this index would be
+ * a scan dressed up as a search. Whoever repeats that sentence to the caller —
+ * the tool description, the screen — is doing the only thing that keeps the
+ * limit from being discovered as a missing result.
+ *
+ * The index's own keys are gone from a tombstoned object, so deletions leave
+ * this answer without any filter expression, exactly as they leave `listObjects`
+ * — the three delete paths and `reconcile` all `REMOVE kindTitlePk`.
+ *
+ * Two kinds are two partitions, so they are two streams and `anchorMerge` reads
+ * them as one list with one cursor. It runs `ascending` here: titles read A to
+ * Z, where every earlier caller of the merge wanted the newest first.
+ */
+const searchTitles = async (event: ResolverEvent<SearchTitlesArgs>) => {
+  await requireMember(event)
+  const prefix = titleSearchPrefix(event.arguments.prefix)
+  const kinds = titleSearchKinds(event.arguments.kinds)
+  const limit = Math.min(event.arguments.limit ?? 25, DRIVE_PAGE_SIZE)
+
+  const ref = await workspaceRef()
+  const opened = openCursor(ref, event.arguments.cursor)
+  const from = opened.kind === 'ours' ? (opened.k as AnchorPositions) : undefined
+
+  /**
+   * The rows the pager read, kept by id.
+   *
+   * Unlike `byTag`, the driving rows here *are* the objects: every index on
+   * this table projects the whole item — which is what lets `listObjects`
+   * answer with a title and a snippet out of `byKindUpdated` — so hydrating
+   * what the merge names would be a second read of something already in
+   * memory. The merge only ever names a row this pager built, which is why the
+   * lookup below cannot miss.
+   */
+  const read = new Map<string, Record<string, unknown>>()
+
+  /** One page of one kind's titles, forward from the prefix. */
+  const pager: AnchorPager = async (kind, startKey) => {
+    const { Items, LastEvaluatedKey } = await client.send(
+      new QueryCommand({
+        TableName: table('OBJECT_TABLE'),
+        IndexName: 'byKindTitle',
+        KeyConditionExpression: 'kindTitlePk = :pk AND begins_with(normalizedTitle, :prefix)',
+        ExpressionAttributeValues: {
+          ':pk': kindTitlePk(WORKSPACE_ID, kind as ObjectKind),
+          ':prefix': prefix,
+        },
+        ScanIndexForward: true,
+        Limit: DRIVE_PAGE_SIZE,
+        ExclusiveStartKey: startKey,
+      }),
+    )
+    const items = (Items ?? []).map((item): DrivenItem => {
+      const objectId = String(item.objectId)
+      read.set(objectId, item)
+      return {
+        objectId,
+        sortKey: titleMergeKey(String(item.normalizedTitle), objectId),
+        // The whole key, table and index alike: an `ExclusiveStartKey` on a
+        // global secondary index has to name both, and a partial one is refused.
+        key: {
+          workspaceId: item.workspaceId,
+          objectId: item.objectId,
+          kindTitlePk: item.kindTitlePk,
+          normalizedTitle: item.normalizedTitle,
+        },
+      }
+    })
+    return { items, nextStartKey: LastEvaluatedKey as Record<string, unknown> | undefined }
+  }
+
+  const merge = anchorMerge({
+    anchors: kinds,
+    pager,
+    budget: MAX_DRIVE_PAGES,
+    order: 'ascending',
+    from,
+  })
+  // Taken exactly once, because nothing here is filtered after the merge: every
+  // row the index returned is a row that matched, and every row consumed is a
+  // row returned. That is what makes the position after the last one the right
+  // place for the cursor — `find_context` has to carry a position per row
+  // precisely because it keeps only some of them.
+  const taken = await merge.take(limit)
+  const after = taken.length > 0 ? taken[taken.length - 1]!.positions : merge.positions()
+
+  return {
+    items: taken.map((item) => {
+      const object = read.get(item.objectId)!
+      return {
+        objectId: String(object.objectId),
+        kind: String(object.kind),
+        title: String(object.title),
+        snippet: object.snippet ? String(object.snippet) : undefined,
+        tags: (object.tags ?? []) as string[],
+        currentRevisionId: String(object.currentRevisionId),
+        updatedAt: String(object.updatedAt),
+        lastEditedByActorId: object.lastEditedByActorId
+          ? String(object.lastEditedByActorId)
+          : undefined,
+      }
+    }),
+    // Nothing is owed only once every stream has ended. A page that filled up
+    // carries a cursor even if it happened to end on the last row, and the end
+    // arrives as an empty page without one — the convention every listing here
+    // follows. A page cut short by the page budget carries one for the same
+    // reason `find_context` does: the caller has to be able to carry on.
+    cursor: merge.exhausted ? undefined : sealCursor(ref, after),
   }
 }
 
@@ -7031,6 +7158,8 @@ const route = async (event: ResolverEvent<never>): Promise<unknown> => {
       return recordProgress(event as unknown as ResolverEvent<ProgressArgs>)
     case 'listObjectsByKind':
       return listObjects(event as unknown as ResolverEvent<ListArgs>)
+    case 'searchTitles':
+      return searchTitles(event as unknown as ResolverEvent<SearchTitlesArgs>)
     case 'readObject':
       return getObject(event as unknown as ResolverEvent<GetArgs>)
     default:

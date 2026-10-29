@@ -202,3 +202,115 @@ describe('anchorMerge', () => {
     expect(merge.pagesRead).toBe(0)
   })
 })
+
+/**
+ * The same merge, run the other way up.
+ *
+ * `byKindTitle` is ordered by the title itself, so a reader wants A before Z
+ * while every earlier caller wanted the newest first. What is checked here is
+ * not that `<` works: it is that the two properties the merge exists for — the
+ * shared page budget and a resume with no gap and no repeat — hold in the new
+ * direction too, and that asking for nothing still means the old one.
+ */
+describe('anchorMerge, taking the lowest head first', () => {
+  it('reads several anchors as one list, lowest sort key first', async () => {
+    const merge = anchorMerge({
+      anchors: ['a', 'b'],
+      // Each stream ascending, which is what a pager reading its index forward
+      // hands back.
+      pager: pagerOver({ a: ['3', '6', '9'], b: ['2', '5', '8'] }, 10),
+      budget: 10,
+      order: 'ascending',
+    })
+
+    expect(ids(await merge.take(10))).toEqual(['2', '3', '5', '6', '8', '9'])
+    expect(merge.exhausted).toBe(true)
+  })
+
+  it('still takes the highest first when nothing says which way', async () => {
+    // The default is what keeps `find_context` and the open-task list unchanged
+    // by this argument existing. Were it the other way round, both would answer
+    // oldest first and nothing in their own tests would say so in one line.
+    const merge = anchorMerge({
+      anchors: ['a', 'b'],
+      pager: pagerOver({ a: ['9', '6', '3'], b: ['8', '5', '2'] }, 10),
+      budget: 10,
+    })
+
+    expect(ids(await merge.take(10))).toEqual(['9', '8', '6', '5', '3', '2'])
+  })
+
+  it('resumes from its positions with no gap and no repeat, ascending', async () => {
+    const streams = { a: ['a3', 'a6', 'a9'], b: ['b2', 'b5', 'b8'] }
+
+    const first = anchorMerge({
+      anchors: ['a', 'b'],
+      pager: pagerOver(streams, 2),
+      budget: 10,
+      order: 'ascending',
+    })
+    const seen = ids(await first.take(3))
+    expect(seen).toEqual(['a3', 'a6', 'a9'])
+
+    const second = anchorMerge({
+      anchors: ['a', 'b'],
+      pager: pagerOver(streams, 2),
+      budget: 10,
+      order: 'ascending',
+      from: first.positions() as AnchorPositions,
+    })
+    const rest = ids(await second.take(10))
+
+    expect(rest).toEqual(['b2', 'b5', 'b8'])
+    // The two halves are the whole list, each row exactly once.
+    expect([...seen, ...rest].sort()).toEqual(['a3', 'a6', 'a9', 'b2', 'b5', 'b8'])
+  })
+
+  it('spends one page budget across the streams here too', async () => {
+    const log: string[] = []
+    const merge = anchorMerge({
+      anchors: ['a', 'b', 'c', 'd', 'e'],
+      pager: pagerOver(
+        { a: ['a1'], b: ['b1'], c: ['c1'], d: ['d1'], e: ['e1', 'e2', 'e3'] },
+        1,
+        log,
+      ),
+      budget: 6,
+      order: 'ascending',
+    })
+
+    await merge.take(100)
+    expect(log.length).toBeLessThanOrEqual(6)
+    expect(merge.pagesRead).toBeLessThanOrEqual(6)
+  })
+
+  it('stops rather than ordering against a stream it could not read, ascending', async () => {
+    const merge = anchorMerge({
+      anchors: ['a', 'b'],
+      pager: pagerOver({ a: ['m5'], b: ['b1', 'b2'] }, 1),
+      budget: 2,
+      order: 'ascending',
+    })
+
+    // Two pages buy one head each. `b1` is the lowest of them, and going
+    // further would need a third page — which would be guessing that nothing
+    // below `m5` follows.
+    expect(ids(await merge.take(100))).toEqual(['b1'])
+    expect(merge.exhausted).toBe(false)
+  })
+
+  it('moves every stream holding one key past it, whichever way it runs', async () => {
+    // The dedupe is the tie case, and a comparison that is not strict loses it:
+    // `best` would be replaced by the equal head, and the stream the original
+    // came from would be left standing on a row already returned.
+    const merge = anchorMerge({
+      anchors: ['a', 'b'],
+      pager: pagerOver({ a: ['4', '7', '9'], b: ['5', '7'] }, 10),
+      budget: 10,
+      order: 'ascending',
+    })
+
+    expect(ids(await merge.take(10))).toEqual(['4', '5', '7', '9'])
+    expect(merge.positions()).toEqual({ a: { at: '9' }, b: { at: '7' } })
+  })
+})

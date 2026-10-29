@@ -20,12 +20,14 @@ import {
   MAX_TRANSACT_ACTIONS,
   MAX_WORKSPACE_DESCRIPTION_BYTES,
   MIXED_ANSWER_FILE_LIMIT,
+  OBJECT_KINDS,
   TASK_STATUSES,
+  TITLE_SEARCH_DEFAULT_KINDS,
   WORKSPACE_PURPOSES,
 } from './constants'
-import type { ContextKind } from './constants'
+import type { ContextKind, ObjectKind } from './constants'
 import { clampBytes, utf8ByteLength } from './content'
-import { finishedByTag } from './keys'
+import { finishedByTag, normalizeName } from './keys'
 import {
   TOPIC_NAMESPACE,
   isOverBroad,
@@ -1210,6 +1212,88 @@ export const matchesContext = (
   (kinds.includes('note') &&
     row.kind === 'note' &&
     (types.length === 0 || types.some((type) => row.tags.includes(`type:${type}`))))
+
+/**
+ * What a title search is really looking for, from what somebody typed.
+ *
+ * `byKindTitle` is written with `normalizeName`, so a prefix has to arrive in
+ * that form or it matches nothing: `ＤＥＳＩＧＮ` and `Design` are one title in
+ * the index and two strings here. The same function rather than its rules
+ * restated, because a second implementation of NFKC-and-case-fold is a pair of
+ * strings that agree until one of them is edited.
+ *
+ * It trims, and that has a consequence worth knowing rather than discovering: a
+ * trailing space cannot narrow a search. `design ` and `design` ask the same
+ * question, because the index holds no title with a space on either end for the
+ * first to match.
+ *
+ * **Nothing that normalises to nothing is accepted.** An empty sort-key
+ * condition is not a narrow query, it is the whole partition — every note and
+ * every task in the workspace, read a page at a time until the budget stops it,
+ * for a caller who pressed return on an empty box. Refused here rather than
+ * guarded at the query, so the one place that decides it is the one place a test
+ * can reach without DynamoDB.
+ */
+export const titleSearchPrefix = (raw: string | null | undefined): string => {
+  const prefix = normalizeName(raw ?? '')
+  if (prefix === '') {
+    throw new Error(
+      'a title search needs something to match: a prefix of blank space asks for every note and ' +
+        'task there is',
+    )
+  }
+  return prefix
+}
+
+/**
+ * Which kinds a title search drives on, and what naming none means.
+ *
+ * Every kind carries the index's keys — a file and a directory have titles too —
+ * so naming one is allowed rather than refused. The default is notes and tasks
+ * because that is what the search screen and `search_titles` are for: the files
+ * have a tree of their own to be found in, and the directories *are* that tree.
+ *
+ * An unknown kind is refused for the reason `contextKinds` refuses one: it would
+ * drive a partition that cannot exist, and an empty partition ends immediately,
+ * so the answer would be an empty page that reads exactly like a workspace with
+ * nothing in it.
+ */
+export const titleSearchKinds = (kinds: readonly string[] | null | undefined): ObjectKind[] => {
+  if (!kinds?.length) return [...TITLE_SEARCH_DEFAULT_KINDS]
+  const unknown = kinds.filter((kind) => !(OBJECT_KINDS as readonly string[]).includes(kind))
+  if (unknown.length > 0) {
+    throw new Error(`kinds must be drawn from ${OBJECT_KINDS.join(', ')}: ${unknown.join(', ')}`)
+  }
+  return OBJECT_KINDS.filter((kind) => kinds.includes(kind))
+}
+
+/**
+ * Separates a title from the id that makes it unique in the merge.
+ *
+ * Lower than every character a normalised title can hold in practice, which is
+ * what keeps the merged order the same order the index is in. A space would not
+ * be: `a` and `a b` are two titles the index sorts in that order, and joining
+ * with `#` would compare `a#…` against `a b…` and put the longer one first.
+ * The merge would still lose nothing — each stream is consumed in its own order
+ * whatever this says — but the page would come back in an order nobody chose.
+ *
+ * It is never stored. The index's sort key is the title; this string exists for
+ * the length of one request.
+ */
+const TITLE_KEY_SEPARATOR = '\u0000'
+
+/**
+ * The key one row of `byKindTitle` is merged on.
+ *
+ * The index's sort key is the normalised title and nothing else, so two objects
+ * that share a title share a key — and `anchorMerge` reads two heads with one
+ * key as one object under two anchors, consumes both and returns one. Two notes
+ * called `meeting` are not that, and the one in the second stream would
+ * disappear from the answer entirely. The object id is what tells them apart,
+ * and it is unique by construction.
+ */
+export const titleMergeKey = (normalizedTitle: string, objectId: string): string =>
+  `${normalizedTitle}${TITLE_KEY_SEPARATOR}${objectId}`
 
 /**
  * How many of each a page of a `find_context` answer may carry, and which of

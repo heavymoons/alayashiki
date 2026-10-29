@@ -60,6 +60,9 @@ import {
   validateFinding,
   validateLocale,
   taskStatusEditable,
+  titleMergeKey,
+  titleSearchKinds,
+  titleSearchPrefix,
   validateCompletes,
   validateWorkspaceDescription,
   vocabularySignals,
@@ -2586,5 +2589,66 @@ describe('how long since anything was written to a task', () => {
 
   it('answers zero for a stamp it cannot read', () => {
     expect(untouchedForDays('not a date', now)).toBe(0)
+  })
+})
+
+describe('what a title search is looking for', () => {
+  it('normalises a prefix the way the index was written', () => {
+    // `byKindTitle`'s sort key is `normalizeName(title)`, so these three are one
+    // question. A prefix left as typed asks a question the index cannot answer.
+    expect(titleSearchPrefix('Design')).toBe('design')
+    expect(titleSearchPrefix('ＤＥＳＩＧＮ')).toBe('design')
+    expect(titleSearchPrefix('  design ')).toBe('design')
+  })
+
+  it('refuses a prefix that normalises to nothing', () => {
+    // Which is not a wide search. It is `kindTitlePk = :pk` with no sort-key
+    // condition at all: every note and every task, paged until the budget ends
+    // it, because somebody pressed return on an empty box.
+    expect(() => titleSearchPrefix('')).toThrow(/needs something to match/)
+    expect(() => titleSearchPrefix('   ')).toThrow(/needs something to match/)
+    expect(() => titleSearchPrefix('　')).toThrow(/needs something to match/)
+    expect(() => titleSearchPrefix(null)).toThrow(/needs something to match/)
+    expect(() => titleSearchPrefix(undefined)).toThrow(/needs something to match/)
+  })
+
+  it('answers about notes and tasks when the caller names no kinds', () => {
+    expect(titleSearchKinds(undefined)).toEqual(['note', 'task'])
+    expect(titleSearchKinds([])).toEqual(['note', 'task'])
+  })
+
+  it('lets a caller name any kind the index holds, in the index\'s own order', () => {
+    expect(titleSearchKinds(['directory'])).toEqual(['directory'])
+    expect(titleSearchKinds(['file', 'note'])).toEqual(['note', 'file'])
+  })
+
+  it('refuses a kind nothing is partitioned under', () => {
+    // An unknown kind drives a partition that cannot exist, and an empty
+    // partition answers at once — so the page would come back empty and read as
+    // "nothing matches" rather than "nobody asked a real question".
+    expect(() => titleSearchKinds(['notes'])).toThrow(/must be drawn from/)
+  })
+})
+
+describe('the key a row of the title index is merged on', () => {
+  it('tells two objects with the same title apart', () => {
+    // `anchorMerge` reads two heads with one key as one object under two
+    // anchors: it consumes both and returns one. Two notes called `meeting` are
+    // not that, and the second would vanish from the answer.
+    expect(titleMergeKey('meeting', 'o-1')).not.toBe(titleMergeKey('meeting', 'o-2'))
+  })
+
+  it('orders by title first, and in the order the index does', () => {
+    // The index sorts `a` before `a b`. A separator above the space — `#`, the
+    // obvious choice — reverses exactly that pair, and the page comes back in an
+    // order nobody chose.
+    const keys = [titleMergeKey('a b', 'o-2'), titleMergeKey('a', 'o-1')].sort()
+    expect(keys).toEqual([titleMergeKey('a', 'o-1'), titleMergeKey('a b', 'o-2')])
+  })
+
+  it('leaves the title at the front of the key', () => {
+    // So that the merge of two kinds is in title order, not in id order within
+    // a title's neighbourhood.
+    expect(titleMergeKey('design notes', 'o-1').startsWith('design notes')).toBe(true)
   })
 })

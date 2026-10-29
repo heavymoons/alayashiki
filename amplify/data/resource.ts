@@ -2126,6 +2126,37 @@ const schema = a
       .authorization((allow) => [allow.authenticated()]),
 
     /**
+     * The objects whose titles begin with what somebody typed, in title order.
+     *
+     * The one reader of `byKindTitle`, which until now was written on every
+     * create and every rename and queried by nothing. Its sort key is the
+     * normalised title itself, so `begins_with` is the only condition it takes:
+     * **a prefix of a title matches, the middle of a title does not, and no body
+     * is read.** Said here as well as in the tool description and on the screen,
+     * because a search that looks like a full-text search is one that silently
+     * misses things.
+     *
+     * `kinds` defaults to notes and tasks. Every kind carries the index's keys,
+     * so a caller may name a file or a directory; those two have the tree to be
+     * found in.
+     */
+    searchTitles: a
+      .query()
+      .arguments({
+        /** Matched against the normalised title. Blank space is refused, not widened. */
+        prefix: a.string().required(),
+        kinds: a.string().array(),
+        limit: a.integer(),
+        cursor: a.string(),
+        // Reads resolve a member too, for the reason the listing beside this one
+        // does: a banned member's agent must not search through it either.
+        actorId: a.string(),
+      })
+      .returns(a.ref('ObjectPage'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
      * What changed in this workspace, oldest first, from a cursor.
      *
      * Driven by `byWorkspaceUpdated`, whose sort key ends in the object id, so a

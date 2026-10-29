@@ -811,3 +811,56 @@ describe('capture says it can reach next', () => {
     })
   })
 })
+
+/**
+ * The limit, said in the description rather than discovered as a missing row.
+ *
+ * `byKindTitle`'s sort key is the normalised title, so `begins_with` is all the
+ * index can be asked: the middle of a title does not match and no body is read
+ * at all. An agent that reads "search" and infers full text does not get an
+ * error — it gets an empty page, and concludes the workspace holds nothing
+ * about the thing it was looking for. This repository has twice shipped a
+ * description that promised more than the code did; the wording is the whole
+ * safeguard, so it is held here.
+ */
+describe('search_titles says what it cannot find', () => {
+  const searchTitles = toolByName.get('search_titles')
+  const described = () => searchTitles?.description ?? ''
+
+  it('is a tool at all, and a read-only one', () => {
+    expect(searchTitles).toBeDefined()
+    expect(searchTitles?.readOnly).toBe(true)
+  })
+
+  it('is not called search, which would promise full text in the one word always read', () => {
+    expect(searchTitles?.name).toBe('search_titles')
+  })
+
+  it('says the match is from the start of a title', () => {
+    expect(described()).toContain('the start of a title')
+  })
+
+  it('says the middle of a title is not matched', () => {
+    expect(described()).toMatch(/middle of a title is not matched/)
+  })
+
+  it('says no body text is searched, here or anywhere', () => {
+    expect(described()).toMatch(/no body text\s+is searched at all/)
+    // And what that means for an empty answer, which is the inference an agent
+    // actually makes: nothing starts with those characters, not nothing is here.
+    expect(described()).toMatch(/empty answer/)
+  })
+
+  it('sends a caller looking for work on a subject to find_context instead', () => {
+    expect(described()).toContain('find_context')
+  })
+
+  it('offers a prefix and refuses to treat an empty one as everything', () => {
+    const schema = searchTitles?.inputSchema as {
+      required?: string[]
+      properties?: Record<string, unknown>
+    }
+    expect(schema.required).toEqual(['prefix'])
+    expect(described()).toMatch(/blank, or only\s+whitespace, is refused/)
+  })
+})
