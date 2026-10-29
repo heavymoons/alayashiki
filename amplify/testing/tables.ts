@@ -105,6 +105,53 @@ export const DEFINITIONS: Definition[] = [
   { model: 'CleanupJob', pk: 'jobPk', sk: 'jobId' },
   { model: 'SweepCursor', pk: 'sweep' },
   { model: 'BackfillState', pk: 'phase' },
+  {
+    model: 'Page',
+    pk: 'workspaceId',
+    sk: 'pageId',
+    indexes: [
+      { name: 'byWorkspaceUpdated', pk: 'wsUpdatedPk', sk: 'wsUpdatedSk' },
+      { name: 'byTypeStatus', pk: 'typeStatusPk', sk: 'typeStatusSk' },
+      { name: 'byTitle', pk: 'titlePk', sk: 'normalizedTitle' },
+      { name: 'bySize', pk: 'sizePk', sk: 'sizeSk' },
+      { name: 'byIndexPending', pk: 'indexPendingPk', sk: 'indexPendingSk' },
+    ],
+  },
+  { model: 'PageName', pk: 'workspaceId', sk: 'name' },
+  {
+    model: 'PageRevision',
+    pk: 'workspacePageId',
+    sk: 'revisionId',
+    indexes: [
+      { name: 'byActor', pk: 'actorPk', sk: 'actorSk' },
+      { name: 'byPageTime', pk: 'workspacePageId', sk: 'createdAt' },
+    ],
+  },
+  {
+    model: 'PageKeyword',
+    pk: 'workspacePageId',
+    sk: 'keyword',
+    indexes: [{ name: 'byKeyword', pk: 'keywordPk', sk: 'linkedSk' }],
+  },
+  {
+    model: 'Comment',
+    pk: 'workspacePageId',
+    sk: 'commentSk',
+    indexes: [
+      { name: 'byPageActive', pk: 'activeCommentPk', sk: 'commentSk' },
+      { name: 'byActor', pk: 'actorPk', sk: 'actorSk' },
+    ],
+  },
+  {
+    model: 'KeywordStat',
+    pk: 'workspaceId',
+    sk: 'keyword',
+    indexes: [
+      { name: 'byRecentUse', pk: 'vocabularyPk', sk: 'vocabularySk' },
+      { name: 'byWanted', pk: 'wantedPk', sk: 'wantedSk' },
+    ],
+  },
+  { model: 'Sequence', pk: 'workspaceId', sk: 'name' },
 ]
 
 const attributes = (definition: Definition): CreateTableCommandInput['AttributeDefinitions'] => {
@@ -177,4 +224,11 @@ export const tableEnvironment = (suffix: string): Record<string, string> => ({
   BACKFILL_STATE_TABLE: tableName('BackfillState', suffix),
   CLEANUP_JOB_TABLE: tableName('CleanupJob', suffix),
   AUDIT_EVENT_TABLE: tableName('AuditEvent', suffix),
+  PAGE_TABLE: tableName('Page', suffix),
+  PAGE_NAME_TABLE: tableName('PageName', suffix),
+  PAGE_REVISION_TABLE: tableName('PageRevision', suffix),
+  PAGE_KEYWORD_TABLE: tableName('PageKeyword', suffix),
+  COMMENT_TABLE: tableName('Comment', suffix),
+  KEYWORD_STAT_TABLE: tableName('KeywordStat', suffix),
+  SEQUENCE_TABLE: tableName('Sequence', suffix),
 })

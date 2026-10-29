@@ -16,6 +16,9 @@ import {
   AUDIT_ACTIONS,
   CLEANUP_KINDS,
   CLEANUP_PHASES,
+  COMMENT_KINDS,
+  PAGE_STATUSES,
+  PAGE_TYPES,
   TASK_STATUSES,
   TRANSFER_KINDS,
   TRANSFER_PHASES,
@@ -1089,6 +1092,271 @@ const schema = a
         action: a.enum(['approve', 'promote', 'demote', 'ban', 'unban']),
       })
       .identifier(['workspaceId', 'eventSk'])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * One page, one row: what it is, whether it is still to be read or done,
+     * and which revision is current.
+     *
+     * The wiki's record, replacing `Object` and its facets (#117, keys in
+     * #118). Nothing reaches it through a tool yet: the old surface and the new
+     * one may not be exposed side by side (Requirements R1), so these tables are
+     * written and read by `amplify/functions/shared/pages.ts` alone until the
+     * surface is switched over.
+     */
+    Page: a
+      .model({
+        workspaceId: a.id().required(),
+        pageId: a.id().required(),
+        type: a.enum([...PAGE_TYPES]),
+        status: a.enum([...PAGE_STATUSES]),
+        /** Original Unicode, round-tripped unchanged. */
+        title: a.string().required(),
+        /** NFKC, trimmed, case-folded. A document's identity, and `byTitle`'s sort key. */
+        normalizedTitle: a.string(),
+        /** An issue's number. Kept if the page later becomes a document, since numbers are never reused. */
+        issueNumber: a.integer(),
+        currentRevisionId: a.string(),
+        /**
+         * The revision the keyword rows were last brought up to.
+         *
+         * Equal to `currentRevisionId` once the catch-up after a write has
+         * finished. Until then the page is in `byIndexPending`, and a search
+         * may see the keywords of an earlier revision — retrieval may be
+         * approximate; nothing that decides anything reads these rows.
+         */
+        indexedRevisionId: a.string(),
+        snippet: a.string(),
+        contentBytes: a.integer(),
+        /**
+         * The current revision's keywords, a cache like `snippet`.
+         *
+         * Written by the same transaction as `currentRevisionId`, which is what
+         * makes it the target the catch-up works towards. `PageKeyword` is the
+         * index; this is never read to answer which pages carry a keyword.
+         */
+        keywords: a.string().array(),
+        /** Comments, not counting events. */
+        commentCount: a.integer(),
+        /** Of those, the ones not hidden. A page opens with these and the difference as a number. */
+        activeCommentCount: a.integer(),
+        createdByActorId: a.string(),
+        lastEditedByActorId: a.string(),
+        createdAt: a.string().required(),
+        updatedAt: a.string().required(),
+        deletedAt: a.string(),
+        /** Reserved for the purge (#86). Every write is already conditioned on its absence. */
+        purgeState: a.string(),
+        // The change feed. Survives deletion, as the object feed does.
+        wsUpdatedPk: a.string(),
+        wsUpdatedSk: a.string(),
+        // Listing keys, each owned by its index and stripped on delete.
+        typeStatusPk: a.string(),
+        typeStatusSk: a.string(),
+        titlePk: a.string(),
+        sizePk: a.string(),
+        sizeSk: a.string(),
+        /** When the keyword rows first fell behind, and `byIndexPending`'s keys. Removed when they catch up. */
+        pendingSince: a.string(),
+        indexPendingPk: a.string(),
+        indexPendingSk: a.string(),
+      })
+      .identifier(['workspaceId', 'pageId'])
+      .secondaryIndexes((index) => [
+        index('wsUpdatedPk').sortKeys(['wsUpdatedSk']).name('byWorkspaceUpdated').queryField(null),
+        index('typeStatusPk').sortKeys(['typeStatusSk']).name('byTypeStatus').queryField(null),
+        index('titlePk').sortKeys(['normalizedTitle']).name('byTitle').queryField(null),
+        index('sizePk').sortKeys(['sizeSk']).name('bySize').queryField(null),
+        index('indexPendingPk').sortKeys(['indexPendingSk']).name('byIndexPending').queryField(null),
+      ])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * What a name resolves to — the authority on identity.
+     *
+     * `t:{normalizedTitle}` for a document and `n:{issueNumber}` for an issue,
+     * each naming a `pageId`. Uniqueness is a conditional write on this base
+     * table, which no index can give. Kept apart from `Page` so that renaming a
+     * document or turning an issue into one moves a name and keeps the page:
+     * its id, its history and its comments.
+     *
+     * A deleted document's title row goes, so the title can be used again. An
+     * issue's number row stays, because numbers are never reused.
+     */
+    PageName: a
+      .model({
+        workspaceId: a.id().required(),
+        name: a.id().required(),
+        pageId: a.string().required(),
+        createdAt: a.string().required(),
+      })
+      .identifier(['workspaceId', 'name'])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * A page's history. Immutable, like `ObjectRevision`, and for the same
+     * reason: nothing deletes one, and the only edit the design allows is the
+     * purge's redaction, which adds `redactedAt` beside what it removes.
+     *
+     * The body is always in the item — there is no bucket — and is capped at
+     * `MAX_PAGE_CONTENT_BYTES` to fit.
+     */
+    PageRevision: a
+      .model({
+        /** `{workspaceId}#{pageId}`. */
+        workspacePageId: a.id().required(),
+        revisionId: a.id().required(),
+        workspaceId: a.string().required(),
+        pageId: a.string().required(),
+        parentRevisionId: a.string(),
+        content: a.string(),
+        contentBytes: a.integer(),
+        /** The title and type as of this revision, so a rename is in the history. */
+        title: a.string(),
+        type: a.enum([...PAGE_TYPES]),
+        createdByActorId: a.string().required(),
+        createdByAgent: a.string(),
+        createdAt: a.string().required(),
+        actorPk: a.string(),
+        actorSk: a.string(),
+        redactedAt: a.string(),
+        redactedByActorId: a.string(),
+        purgeJobId: a.string(),
+      })
+      .identifier(['workspacePageId', 'revisionId'])
+      .secondaryIndexes((index) => [
+        index('actorPk').sortKeys(['actorSk']).name('byActor').queryField(null),
+        // A history in time order. `createdAt` alone, as `byObjectTime` is and
+        // for its reason: one partition is one page, and its revisions are
+        // serialised by the compare-and-swap on `currentRevisionId`.
+        index('workspacePageId').sortKeys(['createdAt']).name('byPageTime').queryField(null),
+      ])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * The posting list: one row per (page, keyword) the page's current
+     * revision declares.
+     *
+     * Written after the page commits rather than inside its transaction — a
+     * hundred of them do not fit beside the page — and brought up to date from
+     * the rows actually here, so a catch-up that stopped halfway is repaired by
+     * the next one. Dangling is normal: a keyword need not be any page's title.
+     */
+    PageKeyword: a
+      .model({
+        workspacePageId: a.id().required(),
+        keyword: a.id().required(),
+        workspaceId: a.string().required(),
+        pageId: a.string().required(),
+        keywordPk: a.string(),
+        /** `{linkedAt}#{pageId}`. Never rewritten while the page keeps declaring the keyword. */
+        linkedSk: a.string(),
+        linkedAt: a.string(),
+      })
+      .identifier(['workspacePageId', 'keyword'])
+      .secondaryIndexes((index) => [
+        index('keywordPk').sortKeys(['linkedSk']).name('byKeyword').queryField(null),
+      ])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * A page's thread: comments, and the events beside them.
+     *
+     * A comment's body is append-only and its status is not — hiding one is
+     * how a settled discussion stops being read, and it can be shown again.
+     * An event records a status change; it is never active, so it is in the
+     * timeline and not in what a page opens with.
+     */
+    Comment: a
+      .model({
+        workspacePageId: a.id().required(),
+        /** `{createdAt}#{commentId}`, so the thread reads in order. */
+        commentSk: a.id().required(),
+        commentId: a.string().required(),
+        workspaceId: a.string().required(),
+        pageId: a.string().required(),
+        kind: a.enum([...COMMENT_KINDS]),
+        body: a.string(),
+        /** A comment's; an event has none. */
+        status: a.enum([...PAGE_STATUSES]),
+        /** The revision that took the discussion in, when hiding it said so. */
+        resolvedRevisionId: a.string(),
+        hiddenByActorId: a.string(),
+        hiddenAt: a.string(),
+        /** An event's: the status the page moved from and to. */
+        fromStatus: a.enum([...PAGE_STATUSES]),
+        toStatus: a.enum([...PAGE_STATUSES]),
+        createdByActorId: a.string().required(),
+        createdByAgent: a.string(),
+        createdAt: a.string().required(),
+        /** Present only while the comment is active. */
+        activeCommentPk: a.string(),
+        actorPk: a.string(),
+        actorSk: a.string(),
+      })
+      .identifier(['workspacePageId', 'commentSk'])
+      .secondaryIndexes((index) => [
+        index('activeCommentPk').sortKeys(['commentSk']).name('byPageActive').queryField(null),
+        index('actorPk').sortKeys(['actorSk']).name('byActor').queryField(null),
+      ])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * How many pages link each keyword, and whether a document has it as its
+     * title — `TagStat`'s successor.
+     *
+     * The posting list can say which pages carry a keyword and cannot say
+     * which keywords exist, which is what the vocabulary and the keywords
+     * nobody has written up both need. Maintained after the write, best-effort,
+     * as `TagStat` is: it informs, it decides nothing.
+     *
+     * `version` moves with every change, and the index keys are written by a
+     * second update conditioned on it, so they always describe the row as one
+     * writer last saw it whole: `byWanted` holds a keyword exactly while its
+     * count is above zero and no document has it.
+     */
+    KeywordStat: a
+      .model({
+        workspaceId: a.id().required(),
+        keyword: a.id().required(),
+        count: a.integer(),
+        lastLinkedAt: a.string(),
+        hasDocument: a.boolean(),
+        version: a.integer(),
+        vocabularyPk: a.string(),
+        vocabularySk: a.string(),
+        wantedPk: a.string(),
+        wantedSk: a.string(),
+      })
+      .identifier(['workspaceId', 'keyword'])
+      .secondaryIndexes((index) => [
+        index('vocabularyPk').sortKeys(['vocabularySk']).name('byRecentUse').queryField(null),
+        index('wantedPk').sortKeys(['wantedSk']).name('byWanted').queryField(null),
+      ])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Issue numbers.
+     *
+     * Not on the `Workspace` row: every write's import fence checks that row,
+     * and an update to it on every issue created would make unrelated writes
+     * collide with it. Drawn before the page's transaction, so a failed one
+     * leaves a gap — numbers are unique and never reused, not contiguous.
+     */
+    Sequence: a
+      .model({
+        workspaceId: a.id().required(),
+        name: a.id().required(),
+        value: a.integer(),
+      })
+      .identifier(['workspaceId', 'name'])
       .disableOperations(['queries', 'mutations', 'subscriptions'])
       .authorization((allow) => [allow.authenticated()]),
 

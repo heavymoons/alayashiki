@@ -237,6 +237,16 @@ const objectTables = {
   // transaction, because a record of a destruction that can fail to be written
   // is not a record of it.
   AUDIT_EVENT_TABLE: 'AuditEvent',
+  // The wiki's tables (#117, keys in #118). Nothing in this function writes
+  // them until the tool surface is switched over; they are granted here, with
+  // the tables they replace, because this is the function that will.
+  // `PageRevision` is not among them — see below.
+  PAGE_TABLE: 'Page',
+  PAGE_NAME_TABLE: 'PageName',
+  PAGE_KEYWORD_TABLE: 'PageKeyword',
+  COMMENT_TABLE: 'Comment',
+  KEYWORD_STAT_TABLE: 'KeywordStat',
+  SEQUENCE_TABLE: 'Sequence',
 } as const
 
 for (const [variable, model] of Object.entries(objectTables)) {
@@ -245,6 +255,25 @@ for (const [variable, model] of Object.entries(objectTables)) {
   table.grantReadWriteData(backend.objects.resources.lambda)
   grantIndexQuery(backend.objects.resources.lambda, model)
 }
+
+/**
+ * A page's history, granted by name: write a revision, read one, read a page's
+ * history and somebody's recent ones.
+ *
+ * Not through the loop above, because `grantReadWriteData` includes
+ * `DeleteItem` and `UpdateItem`, and the canon says nothing deletes a revision
+ * or edits one. The one edit there will ever be is the purge's redaction (#86),
+ * which brings its own grant when it arrives. The same reasoning, and the same
+ * shape, as `ObjectRevision` in the reconcile function below.
+ */
+backend.objects.addEnvironment('PAGE_REVISION_TABLE', tables['PageRevision']!.tableName)
+backend.objects.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:Query'],
+    resources: [tables['PageRevision']!.tableArn],
+  }),
+)
+grantIndexQuery(backend.objects.resources.lambda, 'PageRevision')
 
 /**
  * Who the caller is, read and never written.
@@ -639,6 +668,32 @@ for (const [variable, model] of Object.entries({
  */
 backend.reconcile.addEnvironment('CLEANUP_JOB_TABLE', tables['CleanupJob']!.tableName)
 tables['CleanupJob']!.grantReadWriteData(backend.reconcile.resources.lambda)
+
+/**
+ * The eighth pass: keyword indexes a page's writer left behind.
+ *
+ * `byIndexPending` is the work list, on `Page`, and the catch-up writes the
+ * posting list, marks the page indexed and moves the keyword tallies. Of
+ * `PageRevision` it reads one thing — when the revision it indexes was
+ * written — so it is granted that read by name and nothing else.
+ */
+for (const [variable, model] of Object.entries({
+  PAGE_TABLE: 'Page',
+  PAGE_KEYWORD_TABLE: 'PageKeyword',
+  KEYWORD_STAT_TABLE: 'KeywordStat',
+} as const)) {
+  const table = tables[model]!
+  backend.reconcile.addEnvironment(variable, table.tableName)
+  table.grantReadWriteData(backend.reconcile.resources.lambda)
+}
+grantIndexQuery(backend.reconcile.resources.lambda, 'Page')
+backend.reconcile.addEnvironment('PAGE_REVISION_TABLE', tables['PageRevision']!.tableName)
+backend.reconcile.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:GetItem'],
+    resources: [tables['PageRevision']!.tableArn],
+  }),
+)
 
 /**
  * The backfill reaches almost everything, because its question is "every row".

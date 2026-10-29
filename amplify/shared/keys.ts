@@ -11,7 +11,7 @@
  * one of them would be silently skipped.
  */
 import { DUE_AT_SENTINEL } from './constants'
-import type { BlobState, ObjectKind, TaskStatus } from './constants'
+import type { BlobState, ObjectKind, PageStatus, PageType, TaskStatus } from './constants'
 
 /**
  * `ObjectRevision` and `ObjectBlob` are keyed by workspace and object together:
@@ -225,3 +225,102 @@ export const linkTag = (objectId: string): string => `objectId:${objectId}`
  * which read `user:`.
  */
 export const finishedByTag = (memberId: string): string => `finishedBy:${memberId}`
+
+// ---------------------------------------------------------------------------
+// Pages
+// ---------------------------------------------------------------------------
+
+/**
+ * `PageRevision`, `PageKeyword` and `Comment` are keyed by workspace and page
+ * together, the same shape as `workspaceObjectId`.
+ */
+export const workspacePageId = (workspaceId: string, pageId: string): string =>
+  `${workspaceId}#${pageId}`
+
+/**
+ * `PageName` — what a name resolves to, exactly.
+ *
+ * A document's name is its normalised title and an issue's is its number. Both
+ * live in one table, under different prefixes, so that "is this name taken" is
+ * one conditional write against the base table, which an index cannot answer.
+ */
+export const documentName = (normalizedTitle: string): string => `t:${normalizedTitle}`
+export const issueName = (issueNumber: number): string => `n:${issueNumber}`
+
+/**
+ * The keyword a `#12` reference is indexed under.
+ *
+ * Reserved: a document may not take a title that normalises to one, or `[[#12]]`
+ * and `#12` would be two names for two different pages.
+ */
+export const issueKeyword = (issueNumber: number): string => `#${issueNumber}`
+export const ISSUE_KEYWORD = /^#[0-9]+$/
+
+/** `byTypeStatus` — open issues newest first, documents nobody has touched oldest first. Stripped on delete. */
+export const pageTypeStatusPk = (workspaceId: string, type: PageType, status: PageStatus): string =>
+  `WS#${workspaceId}#TYPE#${type}#STATUS#${status}`
+export const pageTypeStatusSk = (updatedAt: string, pageId: string): string =>
+  `${updatedAt}#${pageId}`
+
+/** `byTitle` — prefix search within a type. Sort key is `normalizedTitle` itself. Stripped on delete. */
+export const pageTitlePk = (workspaceId: string, type: PageType): string =>
+  `WS#${workspaceId}#TYPE#${type}`
+
+/**
+ * `bySize` — the longest pages. Zero-padded to seven digits, which covers the
+ * 384 KiB a body may have with a digit to spare, so the bytes sort as numbers.
+ * Stripped on delete.
+ */
+export const pageSizePk = (workspaceId: string): string => `WS#${workspaceId}#SIZE`
+export const pageSizeSk = (contentBytes: number, pageId: string): string =>
+  `${String(contentBytes).padStart(7, '0')}#${pageId}`
+
+/**
+ * `byIndexPending` — pages whose keyword rows have not caught up with their
+ * current revision.
+ *
+ * Sparse, like `byPending`: the keys are written by the transaction that
+ * commits a revision and removed by the batch that finishes indexing it, so the
+ * index holds exactly the pages somebody still owes that work.
+ */
+export const indexPendingPk = (workspaceId: string): string => `WS#${workspaceId}#INDEX_PENDING`
+export const indexPendingSk = (pendingSince: string, pageId: string): string =>
+  `${pendingSince}#${pageId}`
+
+/**
+ * `byKeyword` — the posting list.
+ *
+ * Ordered by when the page declared the keyword, which does not change while
+ * the declaration stands. That is what lets an edit write only the keywords it
+ * added and removed, rather than every row the page has.
+ */
+export const keywordPk = (workspaceId: string, keyword: string): string =>
+  `WS#${workspaceId}#KW#${keyword}`
+export const linkedSk = (linkedAt: string, pageId: string): string => `${linkedAt}#${pageId}`
+
+/** A page's thread, in the order it happened. The base table's own sort key. */
+export const commentSk = (createdAt: string, commentId: string): string =>
+  `${createdAt}#${commentId}`
+
+/**
+ * `byPageActive` — the comments still worth reading.
+ *
+ * Present only while a comment is active, and removed when it is hidden, so a
+ * page opens with its live discussion without reading past the settled one.
+ */
+export const activeCommentPk = (workspaceId: string, pageId: string): string =>
+  `WS#${workspaceId}#PAGE#${pageId}`
+
+/** `KeywordStat.byRecentUse` — the vocabulary. Present while anything links the keyword. */
+export const vocabularyPk = (workspaceId: string): string => `WS#${workspaceId}#VOCAB`
+
+/**
+ * `KeywordStat.byWanted` — keywords linked and not written up.
+ *
+ * Present only while the count is above zero and no document has that title.
+ */
+export const wantedPk = (workspaceId: string): string => `WS#${workspaceId}#WANTED`
+
+/** Both `KeywordStat` indexes order by the last time anything linked the keyword. */
+export const keywordStatSk = (lastLinkedAt: string, keyword: string): string =>
+  `${lastLinkedAt}#${keyword}`
