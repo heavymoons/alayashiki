@@ -1,61 +1,48 @@
 import {
-  CopyObjectCommand,
   DeleteObjectCommand,
   GetObjectCommand,
-  HeadObjectCommand,
   ListObjectVersionsCommand,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3'
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
-import {
-  DynamoDBDocumentClient,
-  GetCommand,
-  QueryCommand,
-  ScanCommand,
-  TransactGetCommand,
-  UpdateCommand,
-} from '@aws-sdk/lib-dynamodb'
+import { DynamoDBDocumentClient, GetCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
 import { createHash } from 'node:crypto'
 
-import {
-  BACKFILL_COMPLETE_PHASE,
-  DUE_DATE_COMPLETE_PHASE,
-  FINDING_INDEX_COMPLETE_PHASE,
-  ROOT_OBJECT_ID,
-  WORKSPACE_ID,
-} from '../../shared/constants'
+import { EXPORT_PAGE_READ_ATTEMPTS, WORKSPACE_ID } from '../../shared/constants'
 import {
   AUDIT_PATH,
   FORMAT_VERSION,
   MANIFEST_PATH,
   MARKDOWN_INDEX_PATH,
+  NAMES_PATH,
+  SEQUENCE_PATH,
   WORKSPACE_PATH,
-  bytesPath,
-  hasMarkdown,
   markdownIndex,
-  markdownPath,
-  objectMarkdown,
-  objectPath,
+  nameProblems,
+  pageMarkdown,
+  pageMarkdownPath,
+  pagePath,
+  pageProblems,
+  sequenceProblems,
   serialise,
-  sha256HexOfBase64,
-  treeProblems,
 } from '../../shared/export-format'
 import type {
   ArchiveActor,
-  ArchiveArtifact,
   ArchiveAuditEvent,
+  ArchiveComment,
   ArchiveCounts,
-  ArchiveObject,
+  ArchiveName,
+  ArchivePage,
   ArchiveRevision,
+  ArchiveSequence,
   ArchiveWorkspace,
   Manifest,
-  MarkdownNode,
+  MarkdownEntry,
 } from '../../shared/export-format'
 import { newId } from '../../shared/ids'
-import { cleanupOpenPk, workspaceObjectId } from '../../shared/keys'
-import { artifactSnapshotOf } from '../shared/snapshots'
-import type { ArtifactSnapshot } from '../shared/snapshots'
+import { cleanupOpenPk, workspacePageId } from '../../shared/keys'
+import { extractKeywords } from '../../shared/wikitext'
 import {
   acquireTransferHold,
   advanceTransferHold,
@@ -71,47 +58,54 @@ const s3 = new S3Client({})
 /**
  * Writing a workspace out, and taking the copy away.
  *
- * **Where the snapshot boundary is.** Writes are not stopped. Each object is
- * read whole — `Object`, `TaskFacet` and `FileFacet` in one `TransactGetItems`,
- * because the writers change them in one transaction — and its revisions are
- * the chain that ends at the `currentRevisionId` that read returned. Revisions
- * never change, so one written after the read is simply not on that chain.
- * Bytes are copied by the version a revision recorded, so a Replace landing
- * mid-copy cannot mix into it. What is not consistent is one object against
- * another; the verifier catches a tree that moved underneath (a parent that is
- * not in the archive), and the answer to that is to export again.
+ * **What is written: pages** (#124). Every page, deleted ones included, as one
+ * file holding the page, its whole revision chain with the bodies, its whole
+ * thread — events and hidden comments too — and when it started linking each
+ * keyword; then the name rows and the `Sequence` rows; then what the workspace
+ * calls itself and the audit record. The old model — `Object` and its facets,
+ * their revisions and the bytes under them — is not exported (#124 §6-3).
+ *
+ * **Where the snapshot boundary is.** Writes are not stopped. Each page is read
+ * as one state: the page row, then its revisions, comments and keyword rows,
+ * then the page row again, all strongly. Every transaction that changes any of
+ * those children writes the page row in the same transaction and adds one to
+ * its `writeCount`, so two readings with the same count bracket a moment in
+ * which nothing about the page changed. A count that moved means a write landed
+ * in between and the page is read again, up to `EXPORT_PAGE_READ_ATTEMPTS`
+ * times. What is not consistent is one page against another, and against the
+ * names read at the end: a rename, a delete or a create landing between them is
+ * what `nameProblems` finds, and the answer to it is to export again.
  *
  * **Why purge cannot slip in.** The transfer hold on the `Workspace` row is
  * taken *before* the open cleanup jobs are read, and a purge's own transaction
  * is conditioned on that hold being absent. Whichever commits first, the other
  * sees it: a purge that got in first is an open job this reads, and one that
- * comes after is refused. The hold stays for as long as the archive is in the
- * bucket — through `exported` and until `delete` has emptied the prefix —
- * because a purge is a promise about every copy the deployment keeps.
+ * comes after is refused. Pages have no purge yet (#86); when they do, it comes
+ * in under the same hold and the same refusal. The hold stays for as long as
+ * the archive is in the bucket — through `exported` and until `delete` has
+ * emptied the prefix — because a purge is a promise about every copy the
+ * deployment keeps.
  *
  * **Where a restart learns what it was doing.** The phase on the hold, never
  * the archive. `exporting` continues from `progress.json`, and refuses if it is
  * gone rather than presenting a partial archive as whole; `exported` does
  * nothing; `deleting` carries on emptying even when nothing is left to empty.
  *
- * **Failing out loud.** Bytes a revision names that are not in the bucket, or
- * that do not hash to what the revision says, stop the export where it is: the
- * phase stays `exporting` and the hold stays. An archive that is quietly
- * missing a file is worse than no archive, because it is the one somebody would
- * trust.
+ * **Failing out loud.** A page that does not hold together although nothing
+ * was written while it was read, a page that will not hold still, names that
+ * disagree with the pages: each stops the export where it is, with the phase
+ * left `exporting` and the hold kept. An archive that is quietly wrong is worse
+ * than no archive, because it is the one somebody would trust.
  */
 
 /**
- * How long one invocation works before it stops at the next object.
- *
- * Under Lambda's fifteen minutes by enough for the object in flight to finish:
- * the largest single piece of work here is one copy of a hundred-megabyte file,
- * which S3 does without the bytes passing through this function.
+ * How long one invocation works before it stops at the next unit: a page, or
+ * one read of a page's rows when the page is a long one.
  */
 const BUDGET_MS = 13 * 60 * 1000
 
-/** Objects read per `Scan` page. The place is saved per object, so this is only how often to ask. */
-const SCAN_PAGE = 100
+/** Pages, and a page's rows, read per `Query`. The place is saved per unit, so this is only how often to ask. */
+const READ_PAGE = 100
 
 /** One listing's worth of versions to delete, before asking again from the start. */
 const DELETE_PAGE = 1000
@@ -143,9 +137,9 @@ export type ExportResult = {
   mode: 'export' | 'delete'
   exportId: string
   phase: string
-  /** Where an unfinished export stopped: `objects`, `workspace` or `manifest`. */
+  /** Where an unfinished export stopped: `pages`, `names`, `workspace` or `manifest`. */
   step?: string
-  objectsWritten?: number
+  pagesWritten?: number
   counts?: ArchiveCounts
   versionsDeleted?: number
   released?: boolean
@@ -224,8 +218,8 @@ const holdOf = (workspace: Record<string, unknown> | undefined) =>
  * and releases the hold — and an export that did not look would go on writing
  * into a prefix nothing guards any more. And an invocation whose own lease had
  * run out can find another one carrying the same export on, in which case the
- * one to stop is this one. Looking costs a point read per object, and narrows
- * both to the object in flight.
+ * one to stop is this one. Looking costs a point read per page, and narrows
+ * both to the page in flight.
  */
 const assertStillExporting = async (exportId: string, owner: string): Promise<void> => {
   const hold = holdOf(await readWorkspace())
@@ -339,19 +333,59 @@ const abandonFreshHold = async (exportId: string): Promise<void> => {
 // The archive in the bucket
 // ---------------------------------------------------------------------------
 
+/** The three kinds of row a page is read with, in the order they are read. */
+const STAGES = ['revisions', 'comments', 'keywords'] as const
+type Stage = (typeof STAGES)[number]
+
+/**
+ * Where inside one page this export had got to, when an invocation ran out of
+ * budget in the middle of it.
+ *
+ * A page can have thousands of revisions and comments, and the rows already
+ * read are kept in the bucket rather than in the place — a spool part per
+ * suspension, under `spool/`, which no manifest lists — so that the place
+ * stays small and the next invocation picks up at `startKey`.
+ *
+ * **How this and the re-reading fit together.** The rows read so far are only
+ * worth anything while the page has not been written since the reading began,
+ * and `writeCount` is what says so: it only ever goes up, so a page that shows
+ * the count recorded here has had no transaction commit since. Every invocation
+ * that carries a page on reads the page row first; the same count means the
+ * spooled rows still describe the page, and the reading carries on from where
+ * it stopped. A different count means they may not, and the page is read again
+ * from the beginning — the spool is dropped and `attempt` goes up, exactly as
+ * when the second reading at the end of a page disagrees with the first. So an
+ * interruption is never the reason a page is read twice, and a write is the
+ * only one; `attempt` counts readings across invocations, which is what bounds
+ * a page that never holds still.
+ */
+type Within = {
+  pageId: string
+  /** Which reading of this page this is, from 1. */
+  attempt: number
+  /** The page's `writeCount` when this reading began. */
+  writeCount: number
+  stage: Stage
+  /** Where the `Query` for `stage` carries on from. */
+  startKey?: Record<string, unknown>
+  /** Spool parts written for this reading. */
+  parts: number
+}
+
 type Progress = {
   exportId: string
   startedAt: string
   /** Which invocation saved this, so two saves of the same place are never byte-identical. */
   invocation: string
   savedAt: string
-  step: 'objects' | 'workspace' | 'manifest'
-  /** The key of the last object finished. */
-  cursor?: Record<string, unknown>
+  step: 'pages' | 'names' | 'workspace' | 'manifest'
+  /** The id of the last page finished. */
+  cursor?: string
+  within?: Within
   source: Manifest['source']
-  backfillFlags: Record<string, string>
   files: Record<string, { size: number; sha256: string }>
-  nodes: Record<string, MarkdownNode>
+  /** What the name check and the Markdown index need of every page written. */
+  pages: Record<string, MarkdownEntry>
   actors: string[]
   counts: ArchiveCounts
 }
@@ -359,14 +393,14 @@ type Progress = {
 type Saved = { progress: Progress; etag: string }
 
 const zeroCounts = (): ArchiveCounts => ({
-  objects: 0,
+  pages: 0,
+  deletedPages: 0,
   revisions: 0,
-  tombstones: 0,
-  purged: 0,
-  redactedRevisions: 0,
-  bytes: 0,
-  expiredBytes: 0,
-  pendingUploads: 0,
+  comments: 0,
+  hiddenComments: 0,
+  events: 0,
+  names: 0,
+  sequences: 0,
   auditEvents: 0,
 })
 
@@ -440,438 +474,335 @@ const putArchiveFile = async (progress: Progress, path: string, content: string)
   progress.files[path] = { size: data.length, sha256: digest.digest('hex') }
 }
 
-/**
- * Puts one stretch of bytes under `bytes/{sha256}`, by copying, and proves it.
- *
- * `CopyObject` inside the bucket, naming the source version, so the bytes
- * never pass through this function and a later version of the same key cannot
- * be what arrives. S3 is asked to compute a SHA-256 over what it copied, and
- * that answer — not the revision's claim, and not the checksum the source was
- * uploaded with — is what decides. When it does not match, the copy is deleted
- * again before failing: a file under `bytes/` whose name is not its hash would
- * be a lie in the archive even though the export never finishes.
- *
- * A destination that already hashes right is left alone. The same bytes named
- * by two revisions are one file, and a resumed export does not copy twice.
- */
-const copyInto = async (
-  progress: Progress,
-  args: {
-    sourceKey: string
-    sourceVersionId?: string
-    checksumSha256: string
-    where: Record<string, unknown>
-  },
-): Promise<string> => {
-  const hex = sha256HexOfBase64(args.checksumSha256)
-  const path = bytesPath(hex)
-  const key = `${prefixOf(progress.exportId)}${path}`
+const spoolKey = (exportId: string, pageId: string, part: number): string =>
+  `${prefixOf(exportId)}spool/${pageId}/${part}.json`
 
-  try {
-    const there = await s3.send(
-      new HeadObjectCommand({ Bucket: bucket(), Key: key, ChecksumMode: 'ENABLED' }),
-    )
-    if (there.ChecksumSHA256 === args.checksumSha256) {
-      progress.files[path] = { size: Number(there.ContentLength ?? 0), sha256: hex }
-      return hex
-    }
-  } catch (error) {
-    if (!isNotFound(error)) throw error
-  }
+type SpoolPart = { stage: Stage; rows: Record<string, unknown>[] }
 
-  const source =
-    `${bucket()}/${encodeURIComponent(args.sourceKey)}` +
-    (args.sourceVersionId ? `?versionId=${encodeURIComponent(args.sourceVersionId)}` : '')
-  let copied
-  try {
-    copied = await s3.send(
-      new CopyObjectCommand({
-        Bucket: bucket(),
-        Key: key,
-        CopySource: source,
-        ChecksumAlgorithm: 'SHA256',
-      }),
-    )
-  } catch (error) {
-    if (isNotFound(error)) {
-      throw failure(
-        `bytes missing: ${args.sourceKey}${args.sourceVersionId ? ` version ${args.sourceVersionId}` : ''}` +
-          ' is not in the bucket',
-        { ...args.where, sourceKey: args.sourceKey, sourceVersionId: args.sourceVersionId },
+const readSpool = async (exportId: string, within: Within): Promise<SpoolPart[]> => {
+  const parts: SpoolPart[] = []
+  for (let part = 0; part < within.parts; part += 1) {
+    let got
+    try {
+      got = await s3.send(new GetObjectCommand({ Bucket: bucket(), Key: spoolKey(exportId, within.pageId, part) }))
+    } catch (error) {
+      if (!isNotFound(error)) throw error
+      // The rows already read are gone, so the reading cannot carry on from
+      // where it stopped; it is begun again rather than finished without them.
+      throw conflict(
+        `export ${exportId} was part-way through page ${within.pageId} and its spool part ${part} is gone.` +
+          ` Invoke { mode: "delete", exportId: "${exportId}" } and start a new export`,
+        { exportId, pageId: within.pageId, part },
       )
     }
-    throw error
+    parts.push(JSON.parse((await got.Body?.transformToString('utf-8')) ?? '') as SpoolPart)
   }
-
-  const computed = copied.CopyObjectResult?.ChecksumSHA256
-  if (computed !== args.checksumSha256) {
-    if (copied.VersionId) {
-      await s3.send(new DeleteObjectCommand({ Bucket: bucket(), Key: key, VersionId: copied.VersionId }))
-    }
-    throw failure(
-      `checksum mismatch: ${args.sourceKey}${args.sourceVersionId ? ` version ${args.sourceVersionId}` : ''}` +
-        ` hashes to ${String(computed)}, not ${args.checksumSha256}`,
-      { ...args.where, sourceKey: args.sourceKey, computed, expected: args.checksumSha256 },
-    )
-  }
-
-  const head = await s3.send(new HeadObjectCommand({ Bucket: bucket(), Key: key, VersionId: copied.VersionId }))
-  progress.files[path] = { size: Number(head.ContentLength ?? 0), sha256: hex }
-  return hex
+  return parts
 }
 
 /**
- * The bytes a revision's artifact snapshot names, into the archive.
+ * Takes a reading's spool out of the current listing.
  *
- * `artifactS3Key` is absent on every revision written before there were two
- * prefixes, and every one of those is under `committed/` — the same rule
- * `getDownloadUrl` reads by.
- *
- * Bytes whose deadline has passed are not looked for: they are recorded as
- * `expired` and counted. Bytes whose deadline has not passed, and every
- * permanent byte, must be there.
+ * A plain delete, which in a versioned bucket leaves the bytes under a delete
+ * marker: `aws s3 sync` copies current versions only, so a spool does not end
+ * up beside the archive on anybody's disk, and the `delete` mode takes out
+ * every version under the prefix, these included.
  */
-const exportArtifact = async (
-  progress: Progress,
-  snapshot: ArtifactSnapshot,
-  now: string,
-  where: Record<string, unknown>,
-): Promise<{ artifact: ArchiveArtifact; expired: boolean }> => {
-  const s3Key = snapshot.artifactS3Key ?? `committed/${snapshot.artifactId}`
-  const artifact: ArchiveArtifact = {
-    artifactId: snapshot.artifactId,
-    sha256: snapshot.artifactChecksumSha256 ? sha256HexOfBase64(snapshot.artifactChecksumSha256) : undefined,
-    checksumSha256: snapshot.artifactChecksumSha256,
-    size: snapshot.artifactSize,
-    declaredMimeType: snapshot.artifactDeclaredMimeType,
-    s3Key,
-    versionId: snapshot.artifactVersionId,
-    expiresAt: snapshot.artifactExpiresAt,
+const dropSpool = async (exportId: string, within: Within): Promise<void> => {
+  for (let part = 0; part < within.parts; part += 1) {
+    await s3.send(new DeleteObjectCommand({ Bucket: bucket(), Key: spoolKey(exportId, within.pageId, part) }))
   }
-
-  if (snapshot.artifactExpiresAt && snapshot.artifactExpiresAt <= now) {
-    return { artifact, expired: true }
-  }
-
-  let head
-  try {
-    head = await s3.send(
-      new HeadObjectCommand({
-        Bucket: bucket(),
-        Key: s3Key,
-        VersionId: snapshot.artifactVersionId,
-        ChecksumMode: 'ENABLED',
-      }),
-    )
-  } catch (error) {
-    if (isNotFound(error)) {
-      throw failure(
-        `bytes missing: ${s3Key}${snapshot.artifactVersionId ? ` version ${snapshot.artifactVersionId}` : ''}` +
-          ' is not in the bucket',
-        { ...where, s3Key, versionId: snapshot.artifactVersionId },
-      )
-    }
-    throw error
-  }
-
-  // A revision that recorded no version is read at whatever is current, and
-  // the checksum below is what stops that from being the wrong bytes.
-  const versionId = snapshot.artifactVersionId ?? head.VersionId
-  if (!snapshot.artifactVersionId) {
-    console.log(JSON.stringify({ event: 'export.version_unrecorded', ...where, s3Key, versionId }))
-  }
-
-  const checksum = snapshot.artifactChecksumSha256 ?? head.ChecksumSHA256
-  if (!checksum) {
-    throw failure(`no checksum: ${s3Key} is named with no SHA-256 and S3 holds none for it`, {
-      ...where,
-      s3Key,
-    })
-  }
-  if (!snapshot.artifactChecksumSha256) {
-    console.log(JSON.stringify({ event: 'export.checksum_unrecorded', ...where, s3Key }))
-  }
-  if (head.ChecksumSHA256 && head.ChecksumSHA256 !== checksum) {
-    throw failure(
-      `checksum mismatch: ${s3Key}${versionId ? ` version ${versionId}` : ''} was stored with` +
-        ` ${head.ChecksumSHA256}, but the revision says ${checksum}`,
-      { ...where, s3Key, stored: head.ChecksumSHA256, expected: checksum },
-    )
-  }
-
-  const hex = await copyInto(progress, { sourceKey: s3Key, sourceVersionId: versionId, checksumSha256: checksum, where })
-  return { artifact: { ...artifact, sha256: hex, checksumSha256: checksum, versionId }, expired: false }
-}
-
-/**
- * A body past the inline limit, into the archive, and its text for the Markdown.
- *
- * Read rather than headed: `storeBody` writes these with no SHA-256 of their
- * own, so the name under `bytes/` has to be computed here, and the copy is then
- * checked against it like any other.
- */
-const exportBody = async (
-  progress: Progress,
-  contentS3Key: string,
-  where: Record<string, unknown>,
-): Promise<{ sha256: string; text: string }> => {
-  let got
-  try {
-    got = await s3.send(new GetObjectCommand({ Bucket: bucket(), Key: contentS3Key }))
-  } catch (error) {
-    if (isNotFound(error)) {
-      throw failure(`body missing: ${contentS3Key} is not in the bucket`, { ...where, contentS3Key })
-    }
-    throw error
-  }
-  const data = Buffer.from((await got.Body?.transformToByteArray()) ?? new Uint8Array())
-  const checksum = createHash('sha256').update(data).digest('base64')
-  const hex = await copyInto(progress, {
-    sourceKey: contentS3Key,
-    sourceVersionId: got.VersionId,
-    checksumSha256: checksum,
-    where,
-  })
-  return { sha256: hex, text: data.toString('utf8') }
 }
 
 // ---------------------------------------------------------------------------
-// One object
+// One page
 // ---------------------------------------------------------------------------
-
-/** Every revision of one object, from the base table, strongly. */
-const revisionsOf = async (objectId: string): Promise<Map<string, Record<string, unknown>>> => {
-  const found = new Map<string, Record<string, unknown>>()
-  let startKey: Record<string, unknown> | undefined
-  do {
-    const page = await db.send(
-      new QueryCommand({
-        TableName: table('REVISION_TABLE'),
-        KeyConditionExpression: 'workspaceObjectId = :k',
-        ExpressionAttributeValues: { ':k': workspaceObjectId(WORKSPACE_ID, objectId) },
-        ConsistentRead: true,
-        ExclusiveStartKey: startKey,
-      }),
-    )
-    for (const item of page.Items ?? []) found.set(String(item.revisionId), item as Record<string, unknown>)
-    startKey = page.LastEvaluatedKey as Record<string, unknown> | undefined
-  } while (startKey)
-  return found
-}
 
 const optional = (value: unknown): string | undefined =>
   value === undefined || value === null ? undefined : String(value)
-
-const optionalNumber = (value: unknown): number | undefined =>
-  value === undefined || value === null ? undefined : Number(value)
 
 /** Drops the keys whose value is `undefined`, so an absent field is absent from the file. */
 const compact = <T extends Record<string, unknown>>(value: T): T =>
   Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as T
 
-/**
- * One object, read as one state, and everything it names, into the archive.
- *
- * Returns whether anything was written: the root is the deployment's own and
- * never exported, and a file still waiting for its first upload is counted and
- * left out — it names no bytes, appears in no listing, and the hourly sweep
- * buries it if its upload never comes.
- */
-const exportObject = async (progress: Progress, objectId: string, now: string): Promise<boolean> => {
-  if (objectId === ROOT_OBJECT_ID) return false
-
-  const key = { workspaceId: WORKSPACE_ID, objectId }
-  const { Responses } = await db.send(
-    new TransactGetCommand({
-      TransactItems: [
-        { Get: { TableName: table('OBJECT_TABLE'), Key: key } },
-        { Get: { TableName: table('TASK_FACET_TABLE'), Key: key } },
-        { Get: { TableName: table('FILE_FACET_TABLE'), Key: key } },
-      ],
+const readPageRow = async (pageId: string): Promise<Record<string, unknown> | undefined> => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: table('PAGE_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, pageId },
+      ConsistentRead: true,
     }),
   )
-  const object = Responses?.[0]?.Item as Record<string, unknown> | undefined
-  const task = Responses?.[1]?.Item as Record<string, unknown> | undefined
-  const facet = Responses?.[2]?.Item as Record<string, unknown> | undefined
-  if (!object) return false
+  return Item as Record<string, unknown> | undefined
+}
 
-  if (object.pendingUntil) {
-    progress.counts.pendingUploads += 1
-    console.log(JSON.stringify({ event: 'export.pending_skipped', objectId }))
-    return false
-  }
+/** A row written before `writeCount` existed has none, and that is zero. */
+const writeCountOf = (row: Record<string, unknown>): number =>
+  typeof row.writeCount === 'number' ? row.writeCount : 0
 
-  const where = { exportId: progress.exportId, objectId }
-  const currentRevisionId = String(object.currentRevisionId ?? '')
-  const all = await revisionsOf(objectId)
+const STAGE_TABLE: Record<Stage, string> = {
+  revisions: 'PAGE_REVISION_TABLE',
+  comments: 'COMMENT_TABLE',
+  keywords: 'PAGE_KEYWORD_TABLE',
+}
 
-  // The chain from the current revision back to the first, and only that.
+/**
+ * The page as the archive carries it, from the rows of one reading.
+ *
+ * The revisions are put in chain order, oldest first, and any the chain does
+ * not reach are kept after it rather than dropped, so that `pageProblems` sees
+ * them and says so instead of the export quietly tidying a page it should be
+ * refusing. Only the keywords the current body declares are carried; a row for
+ * one it no longer declares is a catch-up that has not run yet, and an import
+ * rebuilds the posting list from the body.
+ */
+const archivePageOf = (row: Record<string, unknown>, rows: Record<Stage, Record<string, unknown>[]>): ArchivePage => {
+  const byId = new Map(rows.revisions.map((revision) => [String(revision.revisionId), revision]))
   const chain: Record<string, unknown>[] = []
-  const seen = new Set<string>()
-  let cursor: string | undefined = currentRevisionId
-  while (cursor) {
-    if (seen.has(cursor)) throw failure(`revision chain loops: object ${objectId} at ${cursor}`, where)
-    const revision = all.get(cursor)
-    if (!revision) {
-      throw failure(
-        `revision chain broken: object ${objectId} names revision ${cursor}, which does not exist`,
-        { ...where, revisionId: cursor },
-      )
-    }
-    seen.add(cursor)
-    chain.push(revision)
-    cursor = optional(revision.parentRevisionId)
+  const placed = new Set<string>()
+  let cursor = optional(row.currentRevisionId)
+  while (cursor && byId.has(cursor) && !placed.has(cursor)) {
+    placed.add(cursor)
+    chain.push(byId.get(cursor)!)
+    cursor = optional(byId.get(cursor)!.parentRevisionId)
   }
   chain.reverse()
+  for (const revision of rows.revisions) if (!placed.has(String(revision.revisionId))) chain.push(revision)
 
-  const purged = Boolean(object.purgeState)
-  const actors = new Set(progress.actors)
-  const addActor = (id: unknown) => {
-    if (typeof id === 'string' && id) actors.add(id)
-  }
-  addActor(object.createdByActorId)
-  addActor(object.lastEditedByActorId)
-
-  let currentText: string | undefined
-  let currentBytes: { sha256?: string; expired: boolean } | undefined
-  const revisions: ArchiveRevision[] = []
-  let redacted = 0
-
-  for (const revision of chain) {
-    const revisionId = String(revision.revisionId)
-    const at = { ...where, revisionId }
-    addActor(revision.createdByActorId)
-    addActor(revision.redactedByActorId)
-
-    const skeleton = {
-      revisionId,
+  const revisions: ArchiveRevision[] = chain.map((revision) =>
+    compact({
+      revisionId: String(revision.revisionId),
       parentRevisionId: optional(revision.parentRevisionId),
+      title: String(revision.title ?? ''),
+      type: String(revision.type ?? ''),
+      content: String(revision.content ?? ''),
       createdAt: String(revision.createdAt),
       createdByActorId: String(revision.createdByActorId),
       createdByAgent: optional(revision.createdByAgent),
-      unattributed: revision.actorPk ? undefined : true,
+    }),
+  )
+
+  const comments: ArchiveComment[] = rows.comments.map((comment) =>
+    compact({
+      commentId: String(comment.commentId),
+      kind: String(comment.kind),
+      createdAt: String(comment.createdAt),
+      createdByActorId: String(comment.createdByActorId),
+      createdByAgent: optional(comment.createdByAgent),
+      body: optional(comment.body),
+      status: optional(comment.status),
+      resolvedRevisionId: optional(comment.resolvedRevisionId),
+      hiddenAt: optional(comment.hiddenAt),
+      hiddenByActorId: optional(comment.hiddenByActorId),
+      restoredAt: optional(comment.restoredAt),
+      restoredByActorId: optional(comment.restoredByActorId),
+      fromStatus: optional(comment.fromStatus),
+      toStatus: optional(comment.toStatus),
+    }),
+  )
+
+  const linked = new Map(rows.keywords.map((keyword) => [String(keyword.keyword), optional(keyword.linkedAt)]))
+  const current = byId.get(String(row.currentRevisionId))
+  const keywords = current
+    ? extractKeywords(String(current.content ?? '')).map((keyword) => compact({ keyword, linkedAt: linked.get(keyword) }))
+    : []
+
+  return compact({
+    pageId: String(row.pageId),
+    type: String(row.type),
+    status: String(row.status),
+    title: String(row.title),
+    issueNumber: typeof row.issueNumber === 'number' ? row.issueNumber : undefined,
+    currentRevisionId: String(row.currentRevisionId),
+    createdAt: String(row.createdAt),
+    updatedAt: String(row.updatedAt),
+    createdByActorId: optional(row.createdByActorId),
+    lastEditedByActorId: optional(row.lastEditedByActorId),
+    deletedAt: optional(row.deletedAt),
+    commentCount: Number(row.commentCount ?? 0),
+    activeCommentCount: Number(row.activeCommentCount ?? 0),
+    keywords,
+    revisions,
+    comments,
+  })
+}
+
+/**
+ * One page, read as one state, into the archive. Answers whether the page is
+ * finished; when it is not, its place inside the page is saved and the budget
+ * is spent.
+ *
+ * The clock is read after each `Query`, never before, so every invocation reads
+ * at least one stretch of rows — a budget too small for one would otherwise
+ * spin.
+ */
+const exportPage = async (
+  progress: Progress,
+  pageId: string,
+  deadline: number,
+  save: () => Promise<void>,
+): Promise<boolean> => {
+  const where = { exportId: progress.exportId, pageId }
+
+  for (;;) {
+    const first = await readPageRow(pageId)
+    if (!first) {
+      // Pages are never removed from the table — a deletion is a tombstone —
+      // so a page the listing named and this read cannot find is not a state
+      // any writer here leaves behind.
+      throw failure(`page ${pageId} was listed and is not there to read`, where)
+    }
+    const count = writeCountOf(first)
+
+    let within = progress.within?.pageId === pageId ? progress.within : undefined
+    if (within && within.writeCount !== count) {
+      const begun = within.parts > 0 || within.startKey !== undefined || within.stage !== 'revisions'
+      if (begun) {
+        // Rows were kept under the old count, and a write has landed since.
+        console.log(
+          JSON.stringify({ event: 'export.page_reread', ...where, attempt: within.attempt, from: within.writeCount, to: count }),
+        )
+        await dropSpool(progress.exportId, within)
+        within = { pageId, attempt: within.attempt + 1, writeCount: count, stage: 'revisions', parts: 0 }
+      } else {
+        // A reading that has not read anything yet only learns the count it
+        // starts from; that is not another attempt.
+        within = { ...within, writeCount: count }
+      }
+    }
+    within ??= { pageId, attempt: 1, writeCount: count, stage: 'revisions', parts: 0 }
+    if (within.attempt > EXPORT_PAGE_READ_ATTEMPTS) {
+      throw failure(
+        `page ${pageId} was written to during each of ${EXPORT_PAGE_READ_ATTEMPTS} readings in a row, so no` +
+          ' reading of it holds together: writes keep landing on it. Run export again once it is quieter —' +
+          ` invoke { mode: "delete", exportId: "${progress.exportId}" } and export again`,
+        { ...where, attempts: EXPORT_PAGE_READ_ATTEMPTS },
+      )
+    }
+    progress.within = within
+
+    const rows: Record<Stage, Record<string, unknown>[]> = { revisions: [], comments: [], keywords: [] }
+    for (const part of await readSpool(progress.exportId, within)) rows[part.stage].push(...part.rows)
+
+    // The rows this invocation reads, for the spool parts it writes if it stops.
+    const fresh: Record<Stage, Record<string, unknown>[]> = { revisions: [], comments: [], keywords: [] }
+    for (let stage = STAGES.indexOf(within.stage); stage < STAGES.length; stage += 1) {
+      const name = STAGES[stage]!
+      within.stage = name
+      for (;;) {
+        const page = await db.send(
+          new QueryCommand({
+            TableName: table(STAGE_TABLE[name]),
+            KeyConditionExpression: 'workspacePageId = :k',
+            ExpressionAttributeValues: { ':k': workspacePageId(WORKSPACE_ID, pageId) },
+            ConsistentRead: true,
+            ExclusiveStartKey: within.startKey,
+            Limit: READ_PAGE,
+          }),
+        )
+        const items = (page.Items ?? []) as Record<string, unknown>[]
+        rows[name].push(...items)
+        fresh[name].push(...items)
+        within.startKey = page.LastEvaluatedKey as Record<string, unknown> | undefined
+        const stageDone = within.startKey === undefined
+        const pageDone = stageDone && stage === STAGES.length - 1
+        if (stageDone && !pageDone) {
+          within.stage = STAGES[stage + 1]!
+        }
+        if (!pageDone && Date.now() >= deadline) {
+          // One part per kind of row read in this invocation, written only
+          // now: a page finished inside one invocation is never spooled.
+          for (const stage of STAGES) await spool(progress.exportId, within, { stage, rows: fresh[stage] })
+          await save()
+          return false
+        }
+        if (stageDone) break
+      }
     }
 
-    if (revision.redactedAt) {
-      redacted += 1
-      revisions.push(
-        compact({
-          ...skeleton,
-          redactedAt: String(revision.redactedAt),
-          redactedByActorId: optional(revision.redactedByActorId),
-          purgeJobId: optional(revision.purgeJobId),
+    const second = await readPageRow(pageId)
+    if (!second || writeCountOf(second) !== within.writeCount) {
+      console.log(
+        JSON.stringify({
+          event: 'export.page_reread',
+          ...where,
+          attempt: within.attempt,
+          from: within.writeCount,
+          to: second ? writeCountOf(second) : null,
         }),
       )
+      await dropSpool(progress.exportId, within)
+      // The next reading begins from the top of the loop, which reads the page
+      // again for the count it starts from.
+      progress.within = { pageId, attempt: within.attempt + 1, writeCount: -1, stage: 'revisions', parts: 0 }
       continue
     }
 
-    if (purged) {
-      // A purged object with a revision still holding content is a purge that
-      // has not finished, and the open job that would say so is gone. Writing
-      // it out would put the content the purge promised to destroy into an
-      // archive nothing will ever purge.
+    const archived = archivePageOf(second, rows)
+    const problems = pageProblems(archived)
+    if (problems.length > 0) {
+      for (const problem of problems) console.error(JSON.stringify({ event: 'export.page_broken', ...where, problem }))
       throw failure(
-        `purge unfinished: object ${objectId} is purged but revision ${revisionId} is not redacted`,
-        at,
+        `page ${pageId} does not hold together although nothing was written to it while it was read:` +
+          ` ${problems[0]}${problems.length > 1 ? ` (and ${problems.length - 1} more)` : ''}`,
+        { ...where, problems: problems.length },
       )
     }
 
-    const entry: ArchiveRevision = { ...skeleton }
-    if (revision.contentS3Key) {
-      const body = await exportBody(progress, String(revision.contentS3Key), at)
-      entry.contentSha256 = body.sha256
-      if (revisionId === currentRevisionId) currentText = body.text
-    } else if (revision.content !== undefined && revision.content !== null) {
-      entry.content = String(revision.content)
-      if (revisionId === currentRevisionId) currentText = entry.content
+    await putArchiveFile(progress, pagePath(pageId), serialise(archived))
+    if (!archived.deletedAt) {
+      const current = archived.revisions.find((revision) => revision.revisionId === archived.currentRevisionId)
+      await putArchiveFile(progress, pageMarkdownPath(pageId), pageMarkdown(archived, current?.content ?? ''))
     }
-    entry.contentBytes = optionalNumber(revision.contentBytes)
-    if (revision.metadata !== undefined && revision.metadata !== null) entry.metadata = revision.metadata
+    await dropSpool(progress.exportId, within)
+    progress.within = undefined
 
-    const snapshot = artifactSnapshotOf(revision)
-    if (snapshot) {
-      const exported = await exportArtifact(progress, snapshot, now, at)
-      entry.artifact = compact(exported.artifact)
-      if (exported.expired) {
-        entry.bytes = 'expired'
-        progress.counts.expiredBytes += 1
-      }
-      if (revisionId === currentRevisionId) {
-        currentBytes = { sha256: exported.expired ? undefined : exported.artifact.sha256, expired: exported.expired }
-      }
+    progress.pages[pageId] = compact({
+      pageId,
+      type: archived.type,
+      status: archived.status,
+      title: archived.title,
+      issueNumber: archived.issueNumber,
+      deleted: Boolean(archived.deletedAt),
+    })
+    const actors = new Set(progress.actors)
+    for (const id of [archived.createdByActorId, archived.lastEditedByActorId]) if (id) actors.add(id)
+    for (const revision of archived.revisions) actors.add(revision.createdByActorId)
+    for (const comment of archived.comments) {
+      for (const id of [comment.createdByActorId, comment.hiddenByActorId, comment.restoredByActorId]) if (id) actors.add(id)
     }
-    revisions.push(compact(entry))
+    progress.actors = [...actors].sort()
+    progress.counts.pages += 1
+    if (archived.deletedAt) progress.counts.deletedPages += 1
+    progress.counts.revisions += archived.revisions.length
+    for (const comment of archived.comments) {
+      if (comment.kind === 'comment') {
+        progress.counts.comments += 1
+        if (comment.status === 'inactive') progress.counts.hiddenComments += 1
+      }
+      if (comment.kind === 'event') progress.counts.events += 1
+    }
+    return true
   }
+}
 
-  const archived: ArchiveObject = compact({
-    objectId,
-    kind: String(object.kind),
-    title: String(object.title),
-    tags: ((object.tags ?? []) as unknown[]).map(String),
-    currentRevisionId,
-    createdAt: String(object.createdAt),
-    updatedAt: String(object.updatedAt),
-    createdByActorId: optional(object.createdByActorId),
-    lastEditedByActorId: optional(object.lastEditedByActorId),
-    deletedAt: optional(object.deletedAt),
-    purgeState: optional(object.purgeState),
-    task: task
-      ? compact({
-          status: String(task.status),
-          dueAt: optional(task.dueAt),
-          priority: optionalNumber(task.priority),
-          completedAt: optional(task.completedAt),
-        })
-      : undefined,
-    file: facet
-      ? compact({
-          parentObjectId: optional(facet.parentObjectId),
-          normalizedName: optional(facet.normalizedName),
-          childCount: optionalNumber(facet.childCount),
-          currentArtifactId: optional(facet.currentArtifactId),
-          declaredMimeType: optional(facet.declaredMimeType),
-          size: optionalNumber(facet.size),
-        })
-      : undefined,
-    revisions,
-  })
-
-  await putArchiveFile(progress, objectPath(objectId), serialise(archived))
-  if (hasMarkdown(archived)) {
-    await putArchiveFile(progress, markdownPath(archived), objectMarkdown(archived, currentText ?? ''))
-  }
-
-  progress.nodes[objectId] = compact({
-    objectId,
-    kind: archived.kind,
-    title: archived.title,
-    parentObjectId: archived.file?.parentObjectId,
-    deleted: Boolean(archived.deletedAt || archived.purgeState),
-    sha256: currentBytes?.sha256,
-    expired: currentBytes?.expired ? true : undefined,
-  })
-  progress.actors = [...actors].sort()
-  progress.counts.objects += 1
-  progress.counts.revisions += revisions.length
-  progress.counts.redactedRevisions += redacted
-  if (archived.deletedAt) progress.counts.tombstones += 1
-  if (purged) progress.counts.purged += 1
-  return true
+/** One stretch of a page's rows, into the bucket, and counted in the place that names it. */
+const spool = async (exportId: string, within: Within, part: SpoolPart): Promise<void> => {
+  if (part.rows.length === 0) return
+  await s3.send(
+    new PutObjectCommand({
+      Bucket: bucket(),
+      Key: spoolKey(exportId, within.pageId, within.parts),
+      Body: JSON.stringify(part),
+      ContentType: 'application/json',
+    }),
+  )
+  within.parts += 1
 }
 
 // ---------------------------------------------------------------------------
 // The run
 // ---------------------------------------------------------------------------
-
-/** The completion rows an importer will want to know were up. */
-const BACKFILL_FLAGS = [BACKFILL_COMPLETE_PHASE, FINDING_INDEX_COMPLETE_PHASE, DUE_DATE_COMPLETE_PHASE]
-
-const readFlag = async (phase: string): Promise<string | undefined> => {
-  const { Item } = await db.send(
-    new GetCommand({ TableName: table('BACKFILL_STATE_TABLE'), Key: { phase }, ConsistentRead: true }),
-  )
-  return Item?.finishedAt ? String(Item.finishedAt) : undefined
-}
 
 /**
  * Starts a new export, in the only order that keeps purge out.
@@ -888,14 +819,6 @@ const beginExport = async (deadline: number, owner: string): Promise<ExportResul
     throw refuse(
       `only a personal workspace can be exported, and this one's purpose is ${String(workspace.purpose ?? 'unset')}`,
       { reason: 'not-personal', purpose: workspace.purpose },
-    )
-  }
-  const dueDates = await readFlag(DUE_DATE_COMPLETE_PHASE)
-  if (!dueDates) {
-    throw refuse(
-      `the due-date backfill has not finished (${DUE_DATE_COMPLETE_PHASE} is not up); run backfill-blobs until` +
-        ' it answers complete: true, then export',
-      { reason: 'due-dates-unmigrated' },
     )
   }
   const existing = holdOf(workspace)
@@ -968,26 +891,19 @@ const beginHeld = async (
     )
   }
 
-  const backfillFlags: Record<string, string> = {}
-  for (const phase of BACKFILL_FLAGS) {
-    const finishedAt = await readFlag(phase)
-    if (finishedAt) backfillFlags[phase] = finishedAt
-  }
-
   const progress: Progress = {
     exportId,
     startedAt,
     invocation: newId(),
     savedAt: startedAt,
-    step: 'objects',
+    step: 'pages',
     source: compact({
       workspaceRef: optional(workspace.workspaceRef),
       purpose: optional(workspace.purpose),
       label: optional(workspace.label),
     }),
-    backfillFlags,
     files: {},
-    nodes: {},
+    pages: {},
     actors: [],
     counts: zeroCounts(),
   }
@@ -1026,8 +942,8 @@ const continueExport = async (exportId: string, deadline: number, owner: string)
    * go. And another invocation of this same export — a retry beside the
    * original, a person invoking twice — may be inside its own lease, in which
    * case this one must not write at all: the compare-and-swap on
-   * `progress.json` would catch it only after it had written object files and
-   * bytes over the ones the other invocation had already hashed.
+   * `progress.json` would catch it only after it had written page files over
+   * the ones the other invocation had already hashed.
    *
    * Either way the loser has written nothing.
    */
@@ -1095,16 +1011,38 @@ const suspended = (progress: Progress, written: number): ExportResult => {
     exportId: progress.exportId,
     phase: 'exporting',
     step: progress.step,
-    objectsWritten: written,
+    pagesWritten: written,
     counts: progress.counts,
   }
+}
+
+/** Every row of one partition of a base table, strongly. */
+const queryAll = async (variable: string, partition: Record<string, string>): Promise<Record<string, unknown>[]> => {
+  const [name, value] = Object.entries(partition)[0]!
+  const rows: Record<string, unknown>[] = []
+  let startKey: Record<string, unknown> | undefined
+  do {
+    const page = await db.send(
+      new QueryCommand({
+        TableName: table(variable),
+        KeyConditionExpression: '#k = :k',
+        ExpressionAttributeNames: { '#k': name },
+        ExpressionAttributeValues: { ':k': value },
+        ConsistentRead: true,
+        ExclusiveStartKey: startKey,
+      }),
+    )
+    rows.push(...((page.Items ?? []) as Record<string, unknown>[]))
+    startKey = page.LastEvaluatedKey as Record<string, unknown> | undefined
+  } while (startKey)
+  return rows
 }
 
 /**
  * The export from wherever its place says, as far as the budget allows.
  *
- * The clock is read after each object, never before, so every invocation moves
- * by at least one — a budget too small for one object would otherwise spin.
+ * The clock is read after each page, never before, so every invocation moves
+ * by at least one unit.
  */
 const proceed = async (saved: Saved, deadline: number, owner: string): Promise<ExportResult> => {
   const { progress } = saved
@@ -1116,30 +1054,82 @@ const proceed = async (saved: Saved, deadline: number, owner: string): Promise<E
     etag = await saveProgress(progress, etag)
   }
 
-  if (progress.step === 'objects') {
-    let startKey = progress.cursor
+  if (progress.step === 'pages') {
     for (;;) {
-      const page = await db.send(
-        new ScanCommand({
-          TableName: table('OBJECT_TABLE'),
-          ProjectionExpression: 'workspaceId, objectId',
-          ExclusiveStartKey: startKey,
-          Limit: SCAN_PAGE,
+      const listing = await db.send(
+        new QueryCommand({
+          TableName: table('PAGE_TABLE'),
+          KeyConditionExpression: 'workspaceId = :ws',
+          ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+          ProjectionExpression: 'workspaceId, pageId',
+          ConsistentRead: true,
+          ExclusiveStartKey: progress.cursor ? { workspaceId: WORKSPACE_ID, pageId: progress.cursor } : undefined,
+          Limit: READ_PAGE,
         }),
       )
-      for (const item of page.Items ?? []) {
-        if (String(item.workspaceId) !== WORKSPACE_ID) continue
-        const now = new Date().toISOString()
-        if (await exportObject(progress, String(item.objectId), now)) written += 1
-        progress.cursor = { workspaceId: String(item.workspaceId), objectId: String(item.objectId) }
+      const pageIds = (listing.Items ?? []).map((item) => String(item.pageId))
+      for (const pageId of pageIds) {
+        if (!(await exportPage(progress, pageId, deadline, save))) return suspended(progress, written)
+        written += 1
+        progress.cursor = pageId
         await save()
         if (Date.now() >= deadline) return suspended(progress, written)
       }
-      startKey = page.LastEvaluatedKey as Record<string, unknown> | undefined
-      if (!startKey) break
+      if (!listing.LastEvaluatedKey) break
     }
-    progress.step = 'workspace'
+    progress.step = 'names'
     progress.cursor = undefined
+    await save()
+    if (Date.now() >= deadline) return suspended(progress, written)
+  }
+
+  if (progress.step === 'names') {
+    /*
+     * The names and the counters, read after every page, and checked against
+     * them before anything says this archive is whole.
+     *
+     * Pages are read one at a time and the writers are not stopped, so a page
+     * created, renamed or deleted after it was passed leaves names that
+     * disagree with the pages — out of reads that were each correct. Neither
+     * is restorable, so the export stops rather than finishing an archive
+     * whose manifest would say it is sound. From `progress.pages`, which every
+     * page added as it was written, so this costs no re-reading.
+     */
+    const names: ArchiveName[] = (await queryAll('PAGE_NAME_TABLE', { workspaceId: WORKSPACE_ID })).map((row) => ({
+      name: String(row.name),
+      pageId: String(row.pageId),
+      createdAt: String(row.createdAt),
+    }))
+    const sequences: ArchiveSequence[] = (await queryAll('SEQUENCE_TABLE', { workspaceId: WORKSPACE_ID })).map((row) =>
+      compact({
+        name: String(row.name),
+        value: typeof row.value === 'number' ? row.value : undefined,
+        completedAt: optional(row.completedAt),
+      }),
+    )
+    const pages = Object.values(progress.pages)
+    const highestIssue = pages.reduce((at, page) => Math.max(at, page.issueNumber ?? 0), 0)
+    const problems = [
+      ...nameProblems(pages, names).map(({ name, problem }) => `${name}: ${problem}`),
+      ...sequenceProblems(sequences, highestIssue).map((problem) => `sequence: ${problem}`),
+    ]
+    if (problems.length > 0) {
+      for (const problem of problems) {
+        console.error(JSON.stringify({ event: 'export.names_broken', exportId: progress.exportId, problem }))
+      }
+      throw failure(
+        `the names in this archive do not agree with its pages: ${problems[0]}` +
+          `${problems.length > 1 ? ` (and ${problems.length - 1} more)` : ''}. Something was created, renamed or` +
+          ` deleted while the export was reading. Invoke { mode: "delete", exportId: "${progress.exportId}" } and` +
+          ' export again',
+        { exportId: progress.exportId, problems: problems.length },
+      )
+    }
+    await putArchiveFile(progress, NAMES_PATH, serialise(names))
+    await putArchiveFile(progress, SEQUENCE_PATH, serialise(sequences))
+    progress.counts.names = names.length
+    progress.counts.sequences = sequences.length
+    progress.step = 'workspace'
     await save()
     if (Date.now() >= deadline) return suspended(progress, written)
   }
@@ -1157,33 +1147,18 @@ const proceed = async (saved: Saved, deadline: number, owner: string): Promise<E
     })
     await putArchiveFile(progress, WORKSPACE_PATH, serialise(archivedWorkspace))
 
-    const events: ArchiveAuditEvent[] = []
-    let startKey: Record<string, unknown> | undefined
-    do {
-      const page = await db.send(
-        new QueryCommand({
-          TableName: table('AUDIT_EVENT_TABLE'),
-          KeyConditionExpression: 'workspaceId = :ws',
-          ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
-          ConsistentRead: true,
-          ExclusiveStartKey: startKey,
+    const events: ArchiveAuditEvent[] = (await queryAll('AUDIT_EVENT_TABLE', { workspaceId: WORKSPACE_ID })).map(
+      (row) =>
+        compact({
+          eventId: String(row.eventId),
+          occurredAt: String(row.occurredAt),
+          actorId: String(row.actorId),
+          action: String(row.action),
+          objectId: optional(row.objectId),
+          jobId: optional(row.jobId),
+          note: optional(row.note),
         }),
-      )
-      for (const row of page.Items ?? []) {
-        events.push(
-          compact({
-            eventId: String(row.eventId),
-            occurredAt: String(row.occurredAt),
-            actorId: String(row.actorId),
-            action: String(row.action),
-            objectId: optional(row.objectId),
-            jobId: optional(row.jobId),
-            note: optional(row.note),
-          }),
-        )
-      }
-      startKey = page.LastEvaluatedKey as Record<string, unknown> | undefined
-    } while (startKey)
+    )
     await putArchiveFile(progress, AUDIT_PATH, serialise(events))
 
     const actors = new Set(progress.actors)
@@ -1192,58 +1167,16 @@ const proceed = async (saved: Saved, deadline: number, owner: string): Promise<E
     progress.actors = [...actors].sort()
     progress.counts.auditEvents = events.length
 
-    await putArchiveFile(progress, MARKDOWN_INDEX_PATH, markdownIndex(Object.values(progress.nodes)))
+    await putArchiveFile(progress, MARKDOWN_INDEX_PATH, markdownIndex(Object.values(progress.pages)))
     progress.step = 'manifest'
     await save()
     if (Date.now() >= deadline) return suspended(progress, written)
   }
 
-  /*
-   * The tree, before anything says this archive is whole.
-   *
-   * Objects are read one at a time and the writers are not stopped, so the
-   * archive is a set of snapshots taken at different moments: a move that
-   * happens between two of them can leave a cycle or a live file under a
-   * deleted directory, out of reads that were each correct. Neither is
-   * restorable, so the export stops rather than finishing an archive whose
-   * manifest would say it is sound.
-   *
-   * From `progress.nodes`, which every object added as it was written, so this
-   * costs no re-reading and nothing that a suspension would have to redo.
-   */
-  const brokenTree = treeProblems(
-    new Map(Object.values(progress.nodes).map((node) => [node.objectId, node])),
-  )
-  if (brokenTree.length > 0) {
-    for (const problem of brokenTree) {
-      console.error(JSON.stringify({ event: 'export.tree_broken', exportId: progress.exportId, ...problem }))
-    }
-    const first = brokenTree[0]!
-    throw failure(
-      `the tree in this archive is not one: object ${first.objectId} — ${first.problem}` +
-        `${brokenTree.length > 1 ? ` (and ${brokenTree.length - 1} more)` : ''}. Something moved while the` +
-        ` export was reading. Invoke { mode: "delete", exportId: "${progress.exportId}" } and export again`,
-      { exportId: progress.exportId, problems: brokenTree.length },
-    )
-  }
-
   // The manifest is last, and its presence is what says the archive is whole.
-  const members = new Map<string, Record<string, unknown>>()
-  let startKey: Record<string, unknown> | undefined
-  do {
-    const page = await db.send(
-      new QueryCommand({
-        TableName: table('MEMBER_TABLE'),
-        KeyConditionExpression: 'workspaceId = :ws',
-        ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
-        ConsistentRead: true,
-        ExclusiveStartKey: startKey,
-      }),
-    )
-    for (const row of page.Items ?? []) members.set(String(row.memberId), row as Record<string, unknown>)
-    startKey = page.LastEvaluatedKey as Record<string, unknown> | undefined
-  } while (startKey)
-
+  const members = new Map(
+    (await queryAll('MEMBER_TABLE', { workspaceId: WORKSPACE_ID })).map((row) => [String(row.memberId), row]),
+  )
   const actors: ArchiveActor[] = progress.actors.map((actorId) => {
     const member = members.get(actorId)
     return compact({
@@ -1263,9 +1196,8 @@ const proceed = async (saved: Saved, deadline: number, owner: string): Promise<E
     exportedAt: progress.startedAt,
     completedAt: new Date().toISOString(),
     source: progress.source,
-    backfillFlags: progress.backfillFlags,
     actors,
-    counts: { ...progress.counts, bytes: paths.filter((path) => path.startsWith('bytes/')).length },
+    counts: progress.counts,
     files: paths.map((path) => ({ path, size: progress.files[path]!.size, sha256: progress.files[path]!.sha256 })),
   }
 
@@ -1281,7 +1213,7 @@ const proceed = async (saved: Saved, deadline: number, owner: string): Promise<E
     }),
   )
   // Saved once more against the ETag, so an invocation that lost the race on
-  // the last object cannot also be the one that declares the archive done.
+  // the last page cannot also be the one that declares the archive done.
   etag = await saveProgress(progress, etag)
   try {
     await db.send(
@@ -1302,7 +1234,7 @@ const proceed = async (saved: Saved, deadline: number, owner: string): Promise<E
     mode: 'export',
     exportId: progress.exportId,
     phase: 'exported',
-    objectsWritten: written,
+    pagesWritten: written,
     counts: manifest.counts,
   }
 }
@@ -1354,7 +1286,7 @@ const runDelete = async (exportId: string, deadline: number): Promise<ExportResu
      * `Workspace` row, so they are serialised by DynamoDB: if the lease landed
      * first this move fails, and if this move landed first the lease fails
      * before its invocation has written anything. Without it, an invocation
-     * inside a `CopyObject` would land its bytes after the prefix had been
+     * inside a write of its archive would land that file after the prefix had been
      * emptied and the hold let go — a copy of the workspace in the bucket that
      * nothing guards and no purge would ever find.
      */

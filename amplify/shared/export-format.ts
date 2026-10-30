@@ -8,35 +8,65 @@
  * what a sound archive is that lived in any one of them would be a rule the
  * other two could quietly disagree with. So nothing here reaches the network:
  * the caller hands over a function that reads a file by its path in the
- * archive, and gets back everything that is wrong with it.
+ * archive, and gets back everything that is wrong with it. The export runs the
+ * per-page and per-name rules too, on what it has just read, before it writes
+ * a file that would fail them.
+ *
+ * **Version 2 is pages, and only pages** (#124). The wiki replaced `Object` and
+ * its facets (#117), and an archive carries what the deployment is: one file
+ * per page under `pages/`, the name rows in `names.json`, the `Sequence` rows in
+ * `sequence.json`, and as before `workspace.json` and `audit.json`. There are no
+ * bytes: a page body lives in its revision item, and there is no bucket behind
+ * it. Version 1 — the archive of objects, tasks and files — is refused by name,
+ * because #117 §10 builds no way from that model to this one.
  *
  * **The JSON is the archive; the Markdown is a view of it.** An import reads
- * `manifest.json`, `workspace.json`, `audit.json`, `objects/` and `bytes/`, and
- * never `markdown/`. The Markdown is still listed in the manifest and checked
- * like every other file, because a person reading a tampered copy deserves to
- * be told so as much as a machine does.
+ * the JSON and never `markdown/`. The Markdown is still listed in the manifest
+ * and checked like every other file, because a person reading a tampered copy
+ * deserves to be told so as much as a machine does.
  *
  * The archive is a **logical** form rather than the rows as DynamoDB holds
- * them. No index key is written (`statusDueSk`, `actorPk`, `wsUpdatedSk`, …):
- * those are rebuilt by whoever reads the archive, from the same key builders
- * the writers use. That is what lets a storage migration be absorbed by the
- * exporter instead of by every archive ever made.
+ * them. No index key is written (`wsUpdatedSk`, `typeStatusPk`, `keywordPk`,
+ * `actorPk`, …), nor anything derived from what is written — `normalizedTitle`,
+ * `snippet`, `contentBytes`, a page's cached `keywords`, `indexedRevisionId`,
+ * `commentSk`, and the whole of `KeywordStat`. Those are rebuilt by whoever
+ * reads the archive, from the same builders the writers use. That is what lets
+ * a storage migration be absorbed by the exporter instead of by every archive
+ * ever made.
  */
 import { createHash } from 'node:crypto'
 
-import { MAX_ANCESTOR_HOPS } from './constants'
+import {
+  COMMENT_KINDS,
+  ISSUE_SEQUENCE,
+  MAX_PAGE_CONTENT_BYTES,
+  PAGE_STATUSES,
+  PAGE_TYPES,
+  SEED_SEQUENCE,
+} from './constants'
+import { utf8ByteLength } from './content'
+import { documentName, issueName, normalizeName } from './keys'
+import { extractKeywords, keywordRefusal } from './wikitext'
 
 /** Bumped when a reader of version N could misread version N+1. An importer refuses one it does not know. */
-export const FORMAT_VERSION = 1
+export const FORMAT_VERSION = 2
 
-/** The id of the directory every deployment has from the start, which is never itself exported. */
-export const ARCHIVE_ROOT_ID = 'root'
+/** The version every archive of objects, tasks and files was written in, before the wiki. */
+export const PRE_WIKI_FORMAT_VERSION = 1
+
+/** Why a version-1 archive is refused, said the same way by the verifier and the import. */
+export const PRE_WIKI_REFUSAL =
+  'formatVersion 1 is an archive of the model before the wiki (objects, tasks and files), which this' +
+  ' deployment no longer has. It cannot be imported: there is no way from that model to pages (#117 §10)'
+
+/** Every `Sequence` row an archive may carry. Anything else means the format has to be thought about again. */
+export const ARCHIVED_SEQUENCES: readonly string[] = [ISSUE_SEQUENCE, SEED_SEQUENCE]
 
 export type ArchiveFile = {
   /** Relative to the archive's own root, with `/` separators. */
   path: string
   size: number
-  /** Lower-case hex, because it is also the name a `bytes/` file goes by. */
+  /** Lower-case hex. */
   sha256: string
 }
 
@@ -58,17 +88,18 @@ export type ArchiveActor = {
 }
 
 export type ArchiveCounts = {
-  objects: number
+  pages: number
+  /** Of those, the ones deleted: carried with their whole history, and in no listing. */
+  deletedPages: number
   revisions: number
-  tombstones: number
-  purged: number
-  redactedRevisions: number
-  /** Distinct files under `bytes/`. */
-  bytes: number
-  /** Revisions whose ephemeral bytes had passed their deadline, recorded as `bytes: "expired"`. */
-  expiredBytes: number
-  /** Files still waiting for their first upload. Not written: they name no bytes and appear in no listing. */
-  pendingUploads: number
+  /** Comments, not counting events. */
+  comments: number
+  /** Of those, the ones hidden. */
+  hiddenComments: number
+  /** Status changes, as the timeline records them. */
+  events: number
+  names: number
+  sequences: number
   auditEvents: number
 }
 
@@ -78,8 +109,6 @@ export type Manifest = {
   exportedAt: string
   completedAt: string
   source: { workspaceRef?: string; purpose?: string; label?: string }
-  /** Each `BackfillState` completion row that was up, and when it went up. */
-  backfillFlags: Record<string, string>
   actors: ArchiveActor[]
   counts: ArchiveCounts
   /** Every file in the archive except `manifest.json` itself. */
@@ -94,81 +123,86 @@ export type ArchiveWorkspace = {
   describedAt?: string
 }
 
-/**
- * The bytes a revision named, as it named them.
- *
- * `sha256` is the hex of `checksumSha256` and the name of the file under
- * `bytes/`. `versionId` and `s3Key` are where they were in the source bucket;
- * an importer puts them somewhere new and records that instead.
- */
-export type ArchiveArtifact = {
-  artifactId: string
-  /** Absent only when the revision recorded no checksum and the bytes were not there to ask. */
-  sha256?: string
-  checksumSha256?: string
-  size?: number
-  declaredMimeType?: string
-  s3Key: string
-  versionId?: string
-  expiresAt?: string
-}
-
+/** One revision, body and all. `contentBytes` is not carried: it is the body's length. */
 export type ArchiveRevision = {
   revisionId: string
   parentRevisionId?: string
+  /** The title and type as of this revision, so a rename stays in the history. */
+  title: string
+  type: string
+  content: string
   createdAt: string
   createdByActorId: string
   createdByAgent?: string
-  /** Kept out of `byActor` when it was written: the first revision of a file whose bytes had not come yet. */
-  unattributed?: boolean
-  /** The body when it rode inline. */
-  content?: string
-  /** The body when it had spilled to the bucket: the name of its file under `bytes/`. */
-  contentSha256?: string
-  contentBytes?: number
-  metadata?: unknown
-  artifact?: ArchiveArtifact
-  /** Set when the revision names bytes the archive deliberately does not carry. */
-  bytes?: 'expired'
-  redactedAt?: string
-  redactedByActorId?: string
-  purgeJobId?: string
 }
 
-export type ArchiveTask = {
-  status: string
-  dueAt?: string
-  priority?: number
-  completedAt?: string
-}
-
-export type ArchiveFileFacet = {
-  parentObjectId?: string
-  normalizedName?: string
-  childCount?: number
-  currentArtifactId?: string
-  declaredMimeType?: string
-  size?: number
-}
-
-export type ArchiveObject = {
-  objectId: string
+/**
+ * One row of a page's thread: a comment, or an event recording a status
+ * change. Hidden comments are carried like any other — hiding is not deleting.
+ * `commentSk` is not carried: it is `{createdAt}#{commentId}`.
+ */
+export type ArchiveComment = {
+  commentId: string
   kind: string
+  createdAt: string
+  createdByActorId: string
+  createdByAgent?: string
+  body?: string
+  /** A comment's; an event has none. */
+  status?: string
+  resolvedRevisionId?: string
+  hiddenAt?: string
+  hiddenByActorId?: string
+  restoredAt?: string
+  restoredByActorId?: string
+  /** An event's. */
+  fromStatus?: string
+  toStatus?: string
+}
+
+/**
+ * A keyword the current revision declares, and when this page started linking
+ * it, as its posting row said.
+ *
+ * `linkedAt` is absent when the row was not there yet: the page had been
+ * written and its keyword rows had not caught up. An import writes that row
+ * with the current revision's `createdAt`, which is the time the catch-up
+ * itself would have given it (#118 §8-10).
+ */
+export type ArchiveKeyword = { keyword: string; linkedAt?: string }
+
+export type ArchivePage = {
+  pageId: string
+  type: string
+  status: string
   title: string
-  tags: string[]
+  issueNumber?: number
   currentRevisionId: string
   createdAt: string
   updatedAt: string
   createdByActorId?: string
   lastEditedByActorId?: string
-  /** A tombstone. */
   deletedAt?: string
-  purgeState?: string
-  task?: ArchiveTask
-  file?: ArchiveFileFacet
+  /**
+   * What the page row counted, carried so the archive can be checked against
+   * the comments it holds (#124 §1). The import does not copy them; it counts
+   * the comments it writes, which the check has already said agree.
+   */
+  commentCount: number
+  activeCommentCount: number
+  /** In the order the current body declares them. */
+  keywords: ArchiveKeyword[]
   /** The chain from the first revision to `currentRevisionId`, oldest first. */
   revisions: ArchiveRevision[]
+  /** The whole thread, events and hidden comments included, in the order it happened. */
+  comments: ArchiveComment[]
 }
+
+/** A `PageName` row. When the name was taken cannot be derived from anything else, so it is carried. */
+export type ArchiveName = { name: string; pageId: string; createdAt: string }
+
+/** A `Sequence` row: `issue` with its `value`, `seeds` with its `completedAt`. */
+export type ArchiveSequence = { name: string; value?: number; completedAt?: string }
 
 export type ArchiveAuditEvent = {
   eventId: string
@@ -183,108 +217,288 @@ export type ArchiveAuditEvent = {
 export const MANIFEST_PATH = 'manifest.json'
 export const WORKSPACE_PATH = 'workspace.json'
 export const AUDIT_PATH = 'audit.json'
+export const NAMES_PATH = 'names.json'
+export const SEQUENCE_PATH = 'sequence.json'
 export const MARKDOWN_INDEX_PATH = 'markdown/index.md'
-export const objectPath = (objectId: string): string => `objects/${objectId}.json`
-export const bytesPath = (sha256: string): string => `bytes/${sha256}`
+export const pagePath = (pageId: string): string => `pages/${pageId}.json`
+const PAGE_FILE = /^pages\/([^/]+)\.json$/
 
-/** A base64 SHA-256, as S3 and the revisions carry it, as the hex a `bytes/` file is named by. */
-export const sha256HexOfBase64 = (checksum: string): string =>
-  Buffer.from(checksum, 'base64').toString('hex')
+/** The page ids an archive lists, in the order an import walks them. */
+export const pageIdsOf = (files: readonly ArchiveFile[]): string[] =>
+  files
+    .map((file) => PAGE_FILE.exec(file.path)?.[1])
+    .filter((pageId): pageId is string => pageId !== undefined)
+    .sort()
 
 export const sha256Hex = (data: Uint8Array | string): string =>
   createHash('sha256').update(data).digest('hex')
 
-/** The same serialisation everywhere, so an unchanged object is an unchanged file. */
+/** The same serialisation everywhere, so an unchanged page is an unchanged file. */
 export const serialise = (value: unknown): string => `${JSON.stringify(value, null, 2)}\n`
 
 // ---------------------------------------------------------------------------
-// The tree
+// One page, on its own
 // ---------------------------------------------------------------------------
 
-/** All the tree asks of a node: what it is, where it hangs, and whether it is still there. */
-export type TreeNode = {
-  objectId: string
-  kind: string
-  parentObjectId?: string
-  /** Deleted or purged: either way it is out of every listing. */
-  deleted: boolean
-}
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
 
-export type TreeProblem = { objectId: string; problem: string }
+const isPositiveInteger = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 1
 
 /**
- * Every way the tree in an archive can fail to be a tree.
+ * Everything wrong with one page's record, as sentences.
  *
- * An export reads one object at a time and does not stop the writers, so the
- * archive is a set of object-sized snapshots taken at different moments. Across
- * them the tree can say things the deployment never said: write B, move B to
- * the root, move A under B, write A, and the archive holds a cycle although
- * every read was of a correct database. The same interleaving can leave a live
- * file hanging from a directory that was deleted after the file was read.
+ * Run by the verifier on every page file, and by the export on every page it
+ * has just read and before it writes the file, so an export that would produce
+ * a page the verifier refuses fails there instead of finishing an archive.
  *
- * Neither is a state an importer could restore — a cycle has no order to write
- * the parents in, and a live child of a tombstone is a file no listing would
- * ever reach — so both have to be found, and found by reading the archive
- * rather than by trusting the export that produced it.
- *
- * Only what is still there is walked. A tombstone's parent may perfectly well
- * be another tombstone, and a purged file keeps the parent it had; the rule is
- * about what somebody would open.
- *
- * `MAX_ANCESTOR_HOPS` is the depth every ancestor walk in this system stops at,
- * so an archive deeper than that is one the deployment's own reads would refuse
- * to follow.
+ * 1. Its revisions form one chain: from `currentRevisionId`, through
+ *    `parentRevisionId`, to a revision with no parent — every link present, no
+ *    loop, and nothing in the list that is not on it.
+ * 2. The keywords it carries are exactly what its current body declares, in
+ *    the order it declares them, and that body is one a page may have — the
+ *    checks `validateContent` makes when a page is written.
+ * 3. Every comment or event that names a `resolvedRevisionId` names one of its
+ *    revisions. A revision that committed after the page was read would be
+ *    named by a comment read after it, and the archive would point at nothing.
+ * 4. `commentCount` and `activeCommentCount` are the comments it holds, and the
+ *    ones among them still active.
+ * 5. Where it has events, the latest says the page moved to the status it has.
+ *    Every write that changes a status records an event in the same
+ *    transaction — `statusSteps`, an edit naming a new status (`editSteps`) and
+ *    a comment that closes or reopens (`commentSteps`) — and the only status a
+ *    page is ever given without one is `active`, at its creation, before it has
+ *    any. Two events can carry the same time when a second change landed in
+ *    the millisecond of the first, and then their order is their random ids;
+ *    so among the events sharing the latest time, one of them has to say it.
  */
-export const treeProblems = (nodes: ReadonlyMap<string, TreeNode>): TreeProblem[] => {
-  const problems: TreeProblem[] = []
+export const pageProblems = (page: ArchivePage): string[] => {
+  const problems: string[] = []
+  if (!(PAGE_TYPES as readonly string[]).includes(page.type)) problems.push(`type ${String(page.type)} is not a page type`)
+  if (!(PAGE_STATUSES as readonly string[]).includes(page.status)) {
+    problems.push(`status ${String(page.status)} is not a page status`)
+  }
+  if (page.issueNumber !== undefined && !isPositiveInteger(page.issueNumber)) {
+    problems.push(`issueNumber ${String(page.issueNumber)} is not a whole number from 1`)
+  }
+  if (page.type === 'issue' && page.issueNumber === undefined) problems.push('an issue with no issueNumber')
+  if (!Array.isArray(page.revisions) || !Array.isArray(page.comments) || !Array.isArray(page.keywords)) {
+    problems.push('revisions, comments and keywords have to be lists')
+    return problems
+  }
 
-  for (const node of nodes.values()) {
-    if (node.deleted) continue
-    if (node.kind !== 'file' && node.kind !== 'directory') continue
-    if (node.parentObjectId === undefined) {
-      problems.push({ objectId: node.objectId, problem: `a ${node.kind} in the tree with no parent` })
+  // 1. One closed chain.
+  const byId = new Map<string, ArchiveRevision>()
+  for (const revision of page.revisions) {
+    if (!isRecord(revision) || typeof revision.revisionId !== 'string') {
+      problems.push('a revision without a revisionId')
       continue
     }
-
-    const seen = new Set<string>([node.objectId])
-    let cursor: string | undefined = node.parentObjectId
-    for (let hop = 0; ; hop += 1) {
-      if (cursor === undefined || cursor === ARCHIVE_ROOT_ID) break
-      if (seen.has(cursor)) {
-        problems.push({ objectId: node.objectId, problem: `the tree loops: ${[...seen, cursor].join(' → ')}` })
+    if (byId.has(revision.revisionId)) problems.push(`revision ${revision.revisionId} appears twice`)
+    if (typeof revision.content !== 'string') problems.push(`revision ${revision.revisionId} has no body`)
+    byId.set(revision.revisionId, revision)
+  }
+  const current = byId.get(page.currentRevisionId)
+  if (!current) {
+    problems.push(`currentRevisionId ${String(page.currentRevisionId)} is not among its revisions`)
+  } else {
+    const onChain = new Set<string>()
+    let cursor: string | undefined = page.currentRevisionId
+    while (cursor) {
+      if (onChain.has(cursor)) {
+        problems.push(`the chain loops at revision ${cursor}`)
         break
       }
-      if (hop >= MAX_ANCESTOR_HOPS) {
-        problems.push({
-          objectId: node.objectId,
-          problem: `more than ${MAX_ANCESTOR_HOPS} levels below the root, which no ancestor walk here follows`,
-        })
+      const revision = byId.get(cursor)
+      if (!revision) {
+        problems.push(`the chain breaks: revision ${cursor} is named as a parent but is not in the archive`)
         break
       }
-      const parent: TreeNode | undefined = nodes.get(cursor)
-      if (!parent) {
-        // Named as missing here as well as by the archive-wide check, because
-        // this walk is also run by the export, where there is no such check.
-        problems.push({ objectId: node.objectId, problem: `its ancestor ${cursor} is not in the archive` })
-        break
-      }
-      if (parent.kind !== 'directory') {
-        problems.push({ objectId: node.objectId, problem: `its parent ${cursor} is a ${parent.kind}, not a directory` })
-        break
-      }
-      if (parent.deleted) {
-        problems.push({
-          objectId: node.objectId,
-          problem: `its ancestor ${cursor} is gone, so nothing could reach this again`,
-        })
-        break
-      }
-      seen.add(cursor)
-      cursor = parent.parentObjectId
+      onChain.add(cursor)
+      cursor = revision.parentRevisionId
+    }
+    for (const revisionId of byId.keys()) {
+      if (!onChain.has(revisionId)) problems.push(`revision ${revisionId} is not on the chain from currentRevisionId`)
     }
   }
 
-  return problems.sort((a, b) => (a.objectId < b.objectId ? -1 : a.objectId > b.objectId ? 1 : 0))
+  // 2. The keywords the current body declares.
+  if (current && typeof current.content === 'string') {
+    const bytes = utf8ByteLength(current.content)
+    if (bytes > MAX_PAGE_CONTENT_BYTES) {
+      problems.push(`the current body is ${bytes} bytes, past the ${MAX_PAGE_CONTENT_BYTES} a page may have`)
+    }
+    const declared = extractKeywords(current.content)
+    const refusal = keywordRefusal(declared)
+    if (refusal) problems.push(`the current body could not have been written: ${refusal}`)
+    const carried = page.keywords.map((entry) => (isRecord(entry) ? String(entry.keyword) : ''))
+    if (carried.length !== declared.length || carried.some((keyword, at) => keyword !== declared[at])) {
+      problems.push(
+        `its keywords are [${carried.join(', ')}], and its current body declares [${declared.join(', ')}]`,
+      )
+    }
+  }
+
+  // 3, 4 and 5: the thread.
+  const ids = new Set<string>()
+  let comments = 0
+  let active = 0
+  const events: ArchiveComment[] = []
+  for (const comment of page.comments) {
+    if (!isRecord(comment) || typeof comment.commentId !== 'string' || typeof comment.createdAt !== 'string') {
+      problems.push('a comment without a commentId or a createdAt')
+      continue
+    }
+    if (ids.has(comment.commentId)) problems.push(`comment ${comment.commentId} appears twice`)
+    ids.add(comment.commentId)
+    if (!(COMMENT_KINDS as readonly string[]).includes(comment.kind)) {
+      problems.push(`comment ${comment.commentId} is of kind ${String(comment.kind)}, which is neither comment nor event`)
+    }
+    if (comment.resolvedRevisionId !== undefined && !byId.has(comment.resolvedRevisionId)) {
+      problems.push(
+        `comment ${comment.commentId} names resolvedRevisionId ${comment.resolvedRevisionId}, which is not one of` +
+          ' its revisions',
+      )
+    }
+    if (comment.kind === 'comment') {
+      comments += 1
+      if (comment.status === 'active') active += 1
+      else if (comment.status !== 'inactive') problems.push(`comment ${comment.commentId} has no status`)
+    }
+    if (comment.kind === 'event') {
+      if (typeof comment.fromStatus !== 'string' || typeof comment.toStatus !== 'string') {
+        problems.push(`event ${comment.commentId} does not say which status it moved from and to`)
+      } else {
+        events.push(comment)
+      }
+    }
+  }
+  if (page.commentCount !== comments) {
+    problems.push(`commentCount is ${String(page.commentCount)}; it holds ${comments} comments`)
+  }
+  if (page.activeCommentCount !== active) {
+    problems.push(`activeCommentCount is ${String(page.activeCommentCount)}; ${active} of its comments are active`)
+  }
+  if (events.length > 0) {
+    const latest = events.reduce((at, event) => (event.createdAt > at ? event.createdAt : at), '')
+    const last = events.filter((event) => event.createdAt === latest)
+    if (!last.some((event) => event.toStatus === page.status)) {
+      problems.push(
+        `its status is ${page.status}, and its latest status change moved it to ${last.map((event) => event.toStatus).join(' or ')}`,
+      )
+    }
+  }
+  return problems
+}
+
+// ---------------------------------------------------------------------------
+// The names, against the pages
+// ---------------------------------------------------------------------------
+
+/** All the name check asks of a page. */
+export type NameFacts = {
+  pageId: string
+  type: string
+  title: string
+  issueNumber?: number
+  deleted: boolean
+}
+
+export type NameProblem = { name: string; problem: string }
+
+/**
+ * Every way the name rows and the pages disagree.
+ *
+ * Which names a set of pages calls for is fixed by the writers: a document that
+ * is not deleted answers to `t:` and its normalised title, and a page that was
+ * ever given an issue number keeps `n:` and that number for good — deleted or
+ * not, document again or not (#118 §8-7). Nothing else has a row.
+ *
+ * An export reads one page at a time and the names at the end, and does not
+ * stop the writers, so a rename or a delete landing between the two leaves the
+ * archive saying two things. Neither is restorable — a title answering to the
+ * wrong page is a link that goes somewhere else — so it is found here, the way
+ * the old tree check found a cycle no single read had seen, and the answer is to
+ * export again.
+ */
+export const nameProblems = (pages: readonly NameFacts[], names: readonly ArchiveName[]): NameProblem[] => {
+  const problems: NameProblem[] = []
+  const wanted = new Map<string, string>()
+  const claim = (name: string, pageId: string) => {
+    const other = wanted.get(name)
+    if (other !== undefined && other !== pageId) {
+      problems.push({ name, problem: `both page ${other} and page ${pageId} answer to it` })
+      return
+    }
+    wanted.set(name, pageId)
+  }
+  for (const page of pages) {
+    if (page.type === 'document' && !page.deleted) claim(documentName(normalizeName(page.title)), page.pageId)
+    if (page.issueNumber !== undefined) claim(issueName(page.issueNumber), page.pageId)
+  }
+
+  const seen = new Set<string>()
+  for (const row of names) {
+    if (seen.has(row.name)) {
+      problems.push({ name: row.name, problem: 'appears twice in names.json' })
+      continue
+    }
+    seen.add(row.name)
+    const owner = wanted.get(row.name)
+    if (owner === undefined) {
+      problems.push({ name: row.name, problem: `names page ${row.pageId}, and no page in the archive answers to it` })
+    } else if (owner !== row.pageId) {
+      problems.push({ name: row.name, problem: `names page ${row.pageId}, and page ${owner} answers to it` })
+    }
+  }
+  for (const [name, pageId] of wanted) {
+    if (!seen.has(name)) problems.push({ name, problem: `page ${pageId} answers to it, and names.json has no row` })
+  }
+  return problems.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+}
+
+/**
+ * Everything wrong with the `Sequence` rows.
+ *
+ * Only the rows this format knows — `issue` and `seeds` — because a row of a
+ * kind added later would otherwise ride through an archive nobody had decided
+ * how to restore. The issue counter is at least the highest number any page
+ * has, or the next issue created after an import would take a number already
+ * answering to a page; it may be higher, because a draw whose page was never
+ * written leaves a gap. `seeds` is when the seed pages were all in place, and
+ * is what keeps the ones somebody deleted or renamed from coming back (#123 §4).
+ */
+export const sequenceProblems = (rows: readonly ArchiveSequence[], highestIssue: number): string[] => {
+  const problems: string[] = []
+  const seen = new Set<string>()
+  let issue: number | undefined
+  for (const row of rows) {
+    if (!isRecord(row) || typeof row.name !== 'string') {
+      problems.push('a row without a name')
+      continue
+    }
+    if (seen.has(row.name)) problems.push(`${row.name} appears twice`)
+    seen.add(row.name)
+    if (!ARCHIVED_SEQUENCES.includes(row.name)) {
+      problems.push(`${row.name} is not a sequence this format carries (${ARCHIVED_SEQUENCES.join(', ')})`)
+      continue
+    }
+    if (row.name === ISSUE_SEQUENCE) {
+      if (!isPositiveInteger(row.value)) problems.push(`issue has value ${String(row.value)}, not a whole number from 1`)
+      else issue = row.value
+    }
+    if (row.name === SEED_SEQUENCE && typeof row.completedAt !== 'string') {
+      problems.push('seeds has no completedAt')
+    }
+  }
+  if (highestIssue > 0 && (issue === undefined || issue < highestIssue)) {
+    problems.push(
+      `the issue sequence is at ${issue === undefined ? 'nothing' : String(issue)}, below issue #${highestIssue}` +
+        ' in the archive: the next issue would take a number already in use',
+    )
+  }
+  return problems
 }
 
 // ---------------------------------------------------------------------------
@@ -302,8 +516,6 @@ export type VerifyResult = {
   problems: VerifyProblem[]
   manifest?: Manifest
 }
-
-const HEX_SHA256 = /^[0-9a-f]{64}$/
 
 /**
  * A path an archive may contain.
@@ -327,36 +539,36 @@ const parseJson = (data: Uint8Array): { ok: true; value: unknown } | { ok: false
   }
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
+/** The files that are read for their meaning, besides the pages, and kept until the end. */
+const KEPT = new Set([WORKSPACE_PATH, AUDIT_PATH, NAMES_PATH, SEQUENCE_PATH])
 
 /**
  * Everything wrong with an archive, listed rather than stopped at.
  *
  * What a sound archive is, rule by rule:
  *
- * 1. `manifest.json` is there, parses, and is a format this code knows.
+ * 1. `manifest.json` is there, parses, and is version 2. Version 1 is refused
+ *    with the reason (`PRE_WIKI_REFUSAL`) rather than as merely unknown.
  * 2. Every file the manifest lists is there, with the size and SHA-256 it says.
  *    That one rule is what catches a byte changed anywhere; everything below
  *    is about an archive whose files are intact and whose *meaning* is not.
- * 3. `workspace.json` and `audit.json` are listed, and there is a file under
- *    `objects/` for every object counted.
- * 4. Each object's revisions form one chain: from `currentRevisionId`, through
- *    `parentRevisionId`, to a revision with no parent — every link present, no
- *    loop, and nothing in the list that is not on it.
- * 5. Every revision that names bytes has them under `bytes/`, unless it
- *    records them as `expired`. A spilled body likewise.
- * 6. Every `parentObjectId` is `root` or an object in the archive, and the
- *    live objects make a tree: every ancestor of something still there is a
- *    directory that is still there, no loop, no deeper than the walks here go.
- * 7. A redacted revision carries no body and no bytes, and neither does any
- *    revision of a purged object. Nor does any file under `bytes/` exist that
- *    no revision names — which is where purged content would hide.
- * 8. The counts in the manifest are the counts of what is there.
+ * 3. `workspace.json`, `audit.json`, `names.json` and `sequence.json` are
+ *    listed, and each page file holds the page its name says.
+ * 4. Every page passes `pageProblems`: one closed chain, keywords that are its
+ *    body's, every `resolvedRevisionId` one of its revisions, comment counts
+ *    that are its comments, and a status its latest event agrees with.
+ * 5. The names are exactly the ones the pages call for (`nameProblems`).
+ * 6. The sequences are ones this format knows, and the issue counter is not
+ *    below any issue number (`sequenceProblems`).
+ * 7. The counts in the manifest are the counts of what is there.
  *
  * Problems are collected rather than thrown, because the person reading the
  * answer is deciding whether to export again, and "the first thing wrong" does
  * not tell them how much is.
+ *
+ * A page file is checked as soon as it has been read and then let go of, and
+ * only what the name check needs is kept: an archive is mostly page bodies, and
+ * the import runs this inside a Lambda before it writes anything.
  */
 export const verifyArchive = async (read: ArchiveReader): Promise<VerifyResult> => {
   const problems: VerifyProblem[] = []
@@ -373,6 +585,10 @@ export const verifyArchive = async (read: ArchiveReader): Promise<VerifyResult> 
     return { ok: false, problems }
   }
   const manifest = parsedManifest.value as unknown as Manifest
+  if (manifest.formatVersion === PRE_WIKI_FORMAT_VERSION) {
+    report(MANIFEST_PATH, PRE_WIKI_REFUSAL)
+    return { ok: false, problems, manifest }
+  }
   if (manifest.formatVersion !== FORMAT_VERSION) {
     report(
       MANIFEST_PATH,
@@ -385,10 +601,21 @@ export const verifyArchive = async (read: ArchiveReader): Promise<VerifyResult> 
     return { ok: false, problems, manifest }
   }
 
-  // 2. Every listed file, whole.
-  const listed = new Map<string, ArchiveFile>()
-  /** The contents of files that matched, so nothing below reads a file the check above refused. */
-  const intact = new Map<string, Uint8Array>()
+  const readJson = (path: string, data: Uint8Array): unknown => {
+    const parsed = parseJson(data)
+    if (!parsed.ok) {
+      report(path, `not valid JSON: ${parsed.error}`)
+      return undefined
+    }
+    return parsed.value
+  }
+
+  const listed = new Set<string>()
+  const kept = new Map<string, unknown>()
+  const facts: NameFacts[] = []
+  const tally = { pages: 0, deletedPages: 0, revisions: 0, comments: 0, hiddenComments: 0, events: 0 }
+  let highestIssue = 0
+
   for (const entry of manifest.files) {
     if (!isRecord(entry) || !safePath(String(entry.path))) {
       report(MANIFEST_PATH, `not a usable file entry: ${JSON.stringify(entry)}`)
@@ -403,7 +630,9 @@ export const verifyArchive = async (read: ArchiveReader): Promise<VerifyResult> 
       report(path, 'listed more than once in the manifest')
       continue
     }
-    listed.set(path, entry as ArchiveFile)
+    listed.add(path)
+
+    // 2. Every listed file, whole.
     const data = await read(path)
     if (!data) {
       report(path, 'listed in the manifest but not in the archive')
@@ -419,184 +648,85 @@ export const verifyArchive = async (read: ArchiveReader): Promise<VerifyResult> 
       report(path, `sha256 is ${actual}; the manifest says ${String(entry.sha256)}`)
       sound = false
     }
-    if (path.startsWith('bytes/') && path !== bytesPath(actual) && sound) {
-      report(path, 'a file under bytes/ is not named by the hash of its contents')
+    if (!sound) continue
+
+    if (KEPT.has(path)) {
+      const value = readJson(path, data)
+      if (value !== undefined) kept.set(path, value)
+      continue
     }
-    if (sound) intact.set(path, data)
+
+    const pageId = PAGE_FILE.exec(path)?.[1]
+    if (pageId === undefined) continue
+    // 3 and 4. One page, read, checked, and let go of.
+    tally.pages += 1
+    const value = readJson(path, data)
+    if (value === undefined) continue
+    if (!isRecord(value) || typeof value.pageId !== 'string') {
+      report(path, 'not a page record')
+      continue
+    }
+    if (value.pageId !== pageId) {
+      report(path, `names page ${value.pageId}, which belongs at ${pagePath(value.pageId)}`)
+      continue
+    }
+    const page = value as unknown as ArchivePage
+    for (const problem of pageProblems(page)) report(path, problem)
+    if (page.deletedAt) tally.deletedPages += 1
+    if (Array.isArray(page.revisions)) tally.revisions += page.revisions.length
+    for (const comment of Array.isArray(page.comments) ? page.comments : []) {
+      if (comment?.kind === 'comment') {
+        tally.comments += 1
+        if (comment.status === 'inactive') tally.hiddenComments += 1
+      }
+      if (comment?.kind === 'event') tally.events += 1
+    }
+    if (isPositiveInteger(page.issueNumber) && page.issueNumber > highestIssue) highestIssue = page.issueNumber
+    facts.push({
+      pageId,
+      type: String(page.type),
+      title: String(page.title),
+      ...(isPositiveInteger(page.issueNumber) ? { issueNumber: page.issueNumber } : {}),
+      deleted: Boolean(page.deletedAt),
+    })
   }
 
   // 3. The files every archive has.
-  for (const required of [WORKSPACE_PATH, AUDIT_PATH]) {
+  for (const required of [WORKSPACE_PATH, AUDIT_PATH, NAMES_PATH, SEQUENCE_PATH]) {
     if (!listed.has(required)) report(required, 'not listed in the manifest')
   }
+  if (kept.has(WORKSPACE_PATH) && !isRecord(kept.get(WORKSPACE_PATH))) report(WORKSPACE_PATH, 'not a JSON object')
+  const audit = kept.get(AUDIT_PATH)
+  if (kept.has(AUDIT_PATH) && !Array.isArray(audit)) report(AUDIT_PATH, 'not a list')
 
-  const readJson = (path: string): unknown => {
-    const data = intact.get(path)
-    if (!data) return undefined
-    const parsed = parseJson(data)
-    if (!parsed.ok) {
-      report(path, `not valid JSON: ${parsed.error}`)
-      return undefined
-    }
-    return parsed.value
-  }
-
-  const workspace = readJson(WORKSPACE_PATH)
-  if (listed.has(WORKSPACE_PATH) && intact.has(WORKSPACE_PATH) && !isRecord(workspace)) {
-    report(WORKSPACE_PATH, 'not a JSON object')
-  }
-  const audit = readJson(AUDIT_PATH)
-  if (intact.has(AUDIT_PATH) && !Array.isArray(audit)) report(AUDIT_PATH, 'not a list')
-
-  const objectPaths = [...listed.keys()].filter((path) => /^objects\/[^/]+\.json$/.test(path)).sort()
-  const objects = new Map<string, ArchiveObject>()
-  for (const path of objectPaths) {
-    const value = readJson(path)
-    if (value === undefined) continue
-    if (!isRecord(value) || typeof value.objectId !== 'string' || !Array.isArray(value.revisions)) {
-      report(path, 'not an object record')
-      continue
-    }
-    if (path !== objectPath(value.objectId)) {
-      report(path, `names object ${value.objectId}, which belongs at ${objectPath(value.objectId)}`)
-      continue
-    }
-    objects.set(value.objectId, value as unknown as ArchiveObject)
-  }
-
-  const namedBytes = new Set<string>()
-  let revisionCount = 0
-  let redactedCount = 0
-  let expiredCount = 0
-  let tombstones = 0
-  let purged = 0
-
-  const needBytes = (where: string, sha256: string, what: string) => {
-    if (!HEX_SHA256.test(sha256)) {
-      report(where, `${what} names ${sha256}, which is not a SHA-256`)
-      return
-    }
-    namedBytes.add(bytesPath(sha256))
-    if (!listed.has(bytesPath(sha256))) report(where, `${what} needs ${bytesPath(sha256)}, which is not in the archive`)
-  }
-
-  for (const [objectId, object] of objects) {
-    const where = objectPath(objectId)
-    if (object.deletedAt) tombstones += 1
-    if (object.purgeState) purged += 1
-
-    // 4. One closed chain.
-    const byId = new Map<string, ArchiveRevision>()
-    for (const revision of object.revisions) {
-      if (!isRecord(revision) || typeof revision.revisionId !== 'string') {
-        report(where, 'a revision without a revisionId')
-        continue
-      }
-      if (byId.has(revision.revisionId)) report(where, `revision ${revision.revisionId} appears twice`)
-      byId.set(revision.revisionId, revision)
-    }
-    revisionCount += byId.size
-
-    const onChain = new Set<string>()
-    let cursor: string | undefined = object.currentRevisionId
-    if (!cursor || !byId.has(cursor)) {
-      report(where, `currentRevisionId ${String(cursor)} is not among its revisions`)
+  // 5. The names.
+  const names = kept.get(NAMES_PATH)
+  if (kept.has(NAMES_PATH)) {
+    if (!Array.isArray(names) || !names.every((row) => isRecord(row) && typeof row.name === 'string')) {
+      report(NAMES_PATH, 'not a list of name rows')
     } else {
-      while (cursor) {
-        if (onChain.has(cursor)) {
-          report(where, `the chain loops at revision ${cursor}`)
-          break
-        }
-        const revision = byId.get(cursor)
-        if (!revision) {
-          report(where, `the chain breaks: revision ${cursor} is named as a parent but is not in the archive`)
-          break
-        }
-        onChain.add(cursor)
-        cursor = revision.parentRevisionId
-      }
-      for (const revisionId of byId.keys()) {
-        if (!onChain.has(revisionId)) report(where, `revision ${revisionId} is not on the chain from currentRevisionId`)
-      }
-    }
-
-    // 6. A parent that exists.
-    const parent = object.file?.parentObjectId
-    if (parent !== undefined && parent !== ARCHIVE_ROOT_ID && !objects.has(parent)) {
-      report(where, `parentObjectId ${parent} is neither root nor an object in the archive`)
-    }
-
-    for (const revision of byId.values()) {
-      const at = `revision ${revision.revisionId}`
-      const carries =
-        revision.content !== undefined ||
-        revision.contentSha256 !== undefined ||
-        revision.artifact !== undefined
-
-      if (revision.redactedAt) {
-        redactedCount += 1
-        // 7. Redacted means nothing to read.
-        if (carries || revision.contentBytes !== undefined || revision.bytes !== undefined) {
-          report(where, `${at} is redacted but still carries a body or bytes`)
-        }
-        continue
-      }
-      if (object.purgeState && carries) {
-        report(where, `${at} belongs to a purged object but still carries a body or bytes`)
-        continue
-      }
-
-      // 5. Bytes that are there.
-      if (revision.contentSha256 !== undefined) needBytes(where, revision.contentSha256, `${at}'s body`)
-      if (revision.bytes === 'expired') {
-        expiredCount += 1
-        if (!revision.artifact) report(where, `${at} records expired bytes but names none`)
-        continue
-      }
-      if (revision.bytes !== undefined) report(where, `${at} has an unknown bytes marker ${String(revision.bytes)}`)
-      if (revision.artifact) {
-        needBytes(where, String(revision.artifact.sha256), `${at}'s artifact ${revision.artifact.artifactId}`)
+      for (const { name, problem } of nameProblems(facts, names as ArchiveName[])) {
+        report(NAMES_PATH, `${name}: ${problem}`)
       }
     }
   }
 
-  // 6, again: the tree the live objects make, whole.
-  for (const { objectId, problem } of treeProblems(
-    new Map(
-      [...objects.values()].map((entry) => [
-        entry.objectId,
-        {
-          objectId: entry.objectId,
-          kind: entry.kind,
-          parentObjectId: entry.file?.parentObjectId,
-          deleted: Boolean(entry.deletedAt || entry.purgeState),
-        },
-      ]),
-    ),
-  )) {
-    report(objectPath(objectId), problem)
+  // 6. The sequences.
+  const sequences = kept.get(SEQUENCE_PATH)
+  if (kept.has(SEQUENCE_PATH)) {
+    if (!Array.isArray(sequences)) report(SEQUENCE_PATH, 'not a list')
+    else for (const problem of sequenceProblems(sequences as ArchiveSequence[], highestIssue)) report(SEQUENCE_PATH, problem)
   }
 
-  // 7, again: nothing under bytes/ that nobody names.
-  for (const path of listed.keys()) {
-    if (path.startsWith('bytes/') && !namedBytes.has(path)) {
-      report(path, 'no revision in the archive names these bytes')
-    }
-  }
-
-  // 8. Counts that describe what is there.
+  // 7. Counts that describe what is there.
   const counts = isRecord(manifest.counts) ? (manifest.counts as Record<string, unknown>) : undefined
   if (!counts) {
     report(MANIFEST_PATH, 'counts is missing')
   } else {
     const actual: Partial<ArchiveCounts> = {
-      objects: objectPaths.length,
-      revisions: revisionCount,
-      tombstones,
-      purged,
-      redactedRevisions: redactedCount,
-      bytes: [...listed.keys()].filter((path) => path.startsWith('bytes/')).length,
-      expiredBytes: expiredCount,
+      ...tally,
+      names: Array.isArray(names) ? names.length : undefined,
+      sequences: Array.isArray(sequences) ? sequences.length : undefined,
       auditEvents: Array.isArray(audit) ? audit.length : undefined,
     }
     for (const [name, value] of Object.entries(actual)) {
@@ -614,13 +744,8 @@ export const verifyArchive = async (read: ArchiveReader): Promise<VerifyResult> 
 // Markdown
 // ---------------------------------------------------------------------------
 
-/** Where a note's or task's Markdown goes. By id, so a retitled object does not leave its old file behind. */
-export const markdownPath = (object: Pick<ArchiveObject, 'kind' | 'objectId'>): string =>
-  `markdown/${object.kind === 'task' ? 'tasks' : 'notes'}/${object.objectId}.md`
-
-/** Whether an object gets a Markdown file of its own: a note or task that is still there. */
-export const hasMarkdown = (object: Pick<ArchiveObject, 'kind' | 'deletedAt' | 'purgeState'>): boolean =>
-  (object.kind === 'note' || object.kind === 'task') && !object.deletedAt && !object.purgeState
+/** Where a page's Markdown goes. By id, so a renamed page does not leave its old file behind. */
+export const pageMarkdownPath = (pageId: string): string => `markdown/pages/${pageId}.md`
 
 /**
  * A YAML scalar. A JSON string is a valid double-quoted YAML scalar, which
@@ -630,109 +755,69 @@ export const hasMarkdown = (object: Pick<ArchiveObject, 'kind' | 'deletedAt' | '
 const yaml = (value: string): string => JSON.stringify(value)
 
 /**
- * A note or task as a person would want to read it: frontmatter, then the body.
+ * A page as a person would want to read it: frontmatter, then the current body.
  *
- * The frontmatter is what the plan names — title, tags, status, dueAt,
- * createdAt, updatedAt, objectId — and fields that do not apply are left out
- * rather than written empty.
+ * Only for a page that is still there; a deleted one's current body is its
+ * tombstone, and what it was is in its JSON. Fields that do not apply are left
+ * out rather than written empty.
  */
-export const objectMarkdown = (object: ArchiveObject, content: string): string => {
-  const lines = ['---', `title: ${yaml(object.title)}`]
-  if (object.tags.length === 0) lines.push('tags: []')
-  else lines.push('tags:', ...object.tags.map((tag) => `  - ${yaml(tag)}`))
-  if (object.task) {
-    lines.push(`status: ${yaml(object.task.status)}`)
-    if (object.task.dueAt) lines.push(`dueAt: ${yaml(object.task.dueAt)}`)
-  }
+export const pageMarkdown = (page: ArchivePage, content: string): string => {
+  const lines = ['---', `title: ${yaml(page.title)}`, `type: ${yaml(page.type)}`, `status: ${yaml(page.status)}`]
+  if (page.issueNumber !== undefined) lines.push(`issueNumber: ${page.issueNumber}`)
   lines.push(
-    `createdAt: ${yaml(object.createdAt)}`,
-    `updatedAt: ${yaml(object.updatedAt)}`,
-    `objectId: ${yaml(object.objectId)}`,
+    `createdAt: ${yaml(page.createdAt)}`,
+    `updatedAt: ${yaml(page.updatedAt)}`,
+    `pageId: ${yaml(page.pageId)}`,
     '---',
     '',
   )
   return `${lines.join('\n')}\n${content}${content.endsWith('\n') || content === '' ? '' : '\n'}`
 }
 
-/** What the index needs to know about one object, and no more. */
-export type MarkdownNode = {
-  objectId: string
-  kind: string
+/** What the index needs to know about one page, and no more. */
+export type MarkdownEntry = {
+  pageId: string
+  type: string
+  status: string
   title: string
-  parentObjectId?: string
+  issueNumber?: number
   deleted: boolean
-  /** For a file: the bytes its current revision names. */
-  sha256?: string
-  expired?: boolean
-}
-
-/**
- * The path of a node through the tree, from root.
- *
- * A parent that is not known, or a loop, ends the walk where it is rather than
- * throwing: this is a reading aid, and the verifier is what says a tree is
- * broken.
- */
-export const treePath = (objectId: string, nodes: ReadonlyMap<string, MarkdownNode>): string => {
-  const names: string[] = []
-  const seen = new Set<string>()
-  let cursor: string | undefined = objectId
-  while (cursor && cursor !== ARCHIVE_ROOT_ID && !seen.has(cursor)) {
-    seen.add(cursor)
-    const node = nodes.get(cursor)
-    if (!node) {
-      names.push(`(${cursor})`)
-      break
-    }
-    names.push(node.title)
-    cursor = node.parentObjectId
-  }
-  return `/${names.reverse().join('/')}`
 }
 
 const escapeLinkText = (text: string): string => text.replace(/([\\[\]])/g, '\\$1')
 
 /**
- * `markdown/index.md`: every note and task that is still there, and every file
- * by its place in the tree, pointing at its bytes.
+ * `markdown/index.md`: every document that is still there by title, and every
+ * issue that is by number, open ones first.
  *
  * Sorted, so the same workspace exported twice gives the same file.
  */
-export const markdownIndex = (nodes: readonly MarkdownNode[]): string => {
-  const byId = new Map(nodes.map((node) => [node.objectId, node]))
-  const live = nodes.filter((node) => !node.deleted)
+export const markdownIndex = (entries: readonly MarkdownEntry[]): string => {
+  const live = entries.filter((entry) => !entry.deleted)
   const sortBy = <T>(items: T[], key: (item: T) => string) =>
     [...items].sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0))
+  const link = (entry: MarkdownEntry, text: string) => `- [${escapeLinkText(text)}](pages/${entry.pageId}.md)`
 
-  const lines = ['# Workspace export', '']
-  for (const [heading, kind, folder] of [
-    ['Notes', 'note', 'notes'],
-    ['Tasks', 'task', 'tasks'],
+  const lines = ['# Workspace export', '', '## Documents', '']
+  const documents = sortBy(
+    live.filter((entry) => entry.type === 'document'),
+    (entry) => `${entry.title} ${entry.pageId}`,
+  )
+  if (documents.length === 0) lines.push('(none)')
+  for (const entry of documents) lines.push(link(entry, entry.title))
+  lines.push('')
+
+  for (const [heading, status] of [
+    ['Open issues', 'active'],
+    ['Closed issues', 'inactive'],
   ] as const) {
     lines.push(`## ${heading}`, '')
-    const rows = sortBy(
-      live.filter((node) => node.kind === kind),
-      (node) => `${node.title} ${node.objectId}`,
-    )
-    if (rows.length === 0) lines.push('(none)')
-    for (const node of rows) {
-      lines.push(`- [${escapeLinkText(node.title)}](${folder}/${node.objectId}.md)`)
-    }
+    const issues = live
+      .filter((entry) => entry.type === 'issue' && entry.status === status)
+      .sort((a, b) => (a.issueNumber ?? 0) - (b.issueNumber ?? 0))
+    if (issues.length === 0) lines.push('(none)')
+    for (const entry of issues) lines.push(link(entry, `#${entry.issueNumber ?? '?'} ${entry.title}`))
     lines.push('')
   }
-
-  lines.push('## Files', '')
-  const files = sortBy(
-    live
-      .filter((node) => node.kind === 'file')
-      .map((node) => ({ node, path: treePath(node.objectId, byId) })),
-    (row) => `${row.path} ${row.node.objectId}`,
-  )
-  if (files.length === 0) lines.push('(none)')
-  for (const { node, path } of files) {
-    if (node.sha256) lines.push(`- [${escapeLinkText(path)}](../${bytesPath(node.sha256)})`)
-    else lines.push(`- ${escapeLinkText(path)} (${node.expired ? 'bytes expired' : 'no bytes'})`)
-  }
-  lines.push('')
   return lines.join('\n')
 }

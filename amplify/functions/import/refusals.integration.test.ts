@@ -1,33 +1,30 @@
-import { PutObjectCommand } from '@aws-sdk/client-s3'
 import { DeleteCommand, PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 
 import { WORKSPACE_ID } from '../../shared/constants'
-import { MANIFEST_PATH, objectPath } from '../../shared/export-format'
-import type { Manifest } from '../../shared/export-format'
-import { acquireTransferHold, transferLeaseUntil } from '../shared/transfer'
+import { MANIFEST_PATH, PRE_WIKI_REFUSAL, pagePath, serialise, sha256Hex } from '../../shared/export-format'
+import type { ArchiveName, ArchivePage, ArchiveSequence, Manifest } from '../../shared/export-format'
+import { SEED_PAGES } from '../../shared/seeds'
 import { wsUpdatedPk } from '../../shared/keys'
+import { acquireTransferHold, transferLeaseUntil } from '../shared/transfer'
 import type { DdbEvent } from '../../testing/ddb'
 import { localAvailable } from '../../testing/local'
 import {
   archiveOf,
+  createPage,
   describeWorkspaceRow,
-  directory,
-  dropFile,
+  editPage,
   exportToCompletion,
   failureOf,
-  fileNode,
   filesUnder,
   importToCompletion,
   json,
-  note,
   placeArchive,
   scanAll,
   startDeployment,
-  upload,
   workspaceRow,
 } from './fixture'
-import type { Deployment } from './fixture'
+import type { Deployment, Written } from './fixture'
 
 /**
  * What an import will not do, and what it leaves behind when it will not.
@@ -37,52 +34,56 @@ import type { Deployment } from './fixture'
  * row in the deployment, and not a byte of the archive touched, because the
  * archive is the owner's only copy of their workspace and a refusal is not a
  * reason to destroy it. But an import that has *begun* must keep its hold even
- * when it cannot go on, because a part-restored deployment is one a purge must
- * not run in.
- *
- * The two conditions that can only be asked once nobody else can write — one
- * active member, nothing but the root — are asked again after the hold is
- * taken, and the refusal there is the one with a hold to give back. That path
- * is forced by making the deployment non-empty in between.
+ * when it cannot go on, because a part-restored deployment is one nobody may
+ * write into.
  */
 const available = await localAvailable()
 const ID = 'refused'
 
 let source: Deployment
 let archive: Map<string, Buffer>
+let document: Written
 const opened: Deployment[] = []
 
-const freshDestination = async (
-  name: string,
-  options: { backfillSettled?: boolean } = {},
-): Promise<Deployment> => {
-  const d = await startDeployment(name, 'member-destination', options)
+const freshDestination = async (name: string, files: Map<string, Buffer> = archive): Promise<Deployment> => {
+  const d = await startDeployment(name, 'member-destination')
   opened.push(d)
-  await placeArchive(archive, d, ID)
+  await placeArchive(files, d, ID)
   return d
 }
 
+const PAGE_TABLES = ['Page', 'PageName', 'PageRevision', 'PageKeyword', 'Comment', 'KeywordStat', 'Sequence']
+
 /** Nothing taken and nothing written: the hold, the deployment and the archive all as they were. */
-const untouched = async (d: Deployment) => {
+const untouched = async (d: Deployment, files: Map<string, Buffer> = archive) => {
   expect(await workspaceRow(d)).not.toHaveProperty('transferId')
-  expect((await scanAll(d, 'Object')).map((row) => String(row.objectId))).toEqual(['root'])
-  expect(await scanAll(d, 'ObjectRevision')).toEqual([])
-  expect(await scanAll(d, 'ObjectBlob')).toEqual([])
+  for (const model of PAGE_TABLES) expect(await scanAll(d, model), model).toEqual([])
   const there = filesUnder(d, `imports/${ID}/`)
-  expect([...there.keys()].sort()).toEqual([...archive.keys()].sort())
+  expect([...there.keys()].sort()).toEqual([...files.keys()].sort())
+}
+
+/** The archive with one file changed, and the manifest made to describe it, so that only the meaning is wrong. */
+const rewritten = (path: string, change: (value: unknown) => unknown): Map<string, Buffer> => {
+  const files = new Map(archive)
+  const data = Buffer.from(serialise(change(json<unknown>(archive, path))))
+  files.set(path, data)
+  const manifest = json<Manifest>(archive, MANIFEST_PATH)
+  manifest.files = manifest.files.map((file) =>
+    file.path === path ? { path, size: data.length, sha256: sha256Hex(data) } : file,
+  )
+  files.set(MANIFEST_PATH, Buffer.from(serialise(manifest)))
+  return files
 }
 
 beforeAll(async () => {
   if (!available) return
-  source = await startDeployment('fsrc', 'member-source', { backfillSettled: true })
-  await note(source, 'plain', 'hello', ['topic:refusal'])
-  const docs = await directory(source, 'docs')
-  const report = await fileNode(source, 'report.txt', docs.objectId)
-  await upload(source, report, 'version one')
-  await dropFile(source, 'copy.txt', 'more bytes')
-  await source.runBackfill()
+  source = await startDeployment('fsrc', 'member-source')
+  // The five seed titles, written by hand: there is no `seeds` row, so a
+  // seeding run during the import would find them all and write one.
+  for (const seed of SEED_PAGES) await createPage(source, seed.title, seed.content)
+  document = await createPage(source, 'A document', 'about [[Home]]')
+  await createPage(source, 'An issue', 'something to do', 'issue')
   await describeWorkspaceRow(source, { label: 'mine', purpose: 'personal', projectScope: ['alayashiki'] })
-
   const exported = await exportToCompletion(source)
   archive = archiveOf(source, exported.exportId)
 }, 300_000)
@@ -101,78 +102,117 @@ afterAll(async () => {
   await source.close()
 }, 120_000)
 
-describe.skipIf(!available)('an import refused before it takes the hold', () => {
-  it('refuses when there is no archive under the prefix it was given', async () => {
-    const d = await freshDestination('fr1')
-    const said = await failureOf(d.runImport({ importId: 'nothing-here' }, Date.now() + 60_000))
-    expect(said).toMatch(/^import refused: there is no archive at imports\/nothing-here\/manifest\.json/)
-    expect(said).toContain('aws s3 sync')
-    await untouched(d)
-  })
-
-  it('refuses a format version it does not know, without reading the rest', async () => {
-    const d = await freshDestination('fr2')
-    const manifest = { ...json<Manifest>(archive, MANIFEST_PATH), formatVersion: 99 }
-    await d.bytes.send(
-      new PutObjectCommand({
-        Bucket: d.bucket,
-        Key: `imports/${ID}/${MANIFEST_PATH}`,
-        Body: `${JSON.stringify(manifest, null, 2)}\n`,
-      }),
-    )
-    const said = await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))
-    expect(said).toMatch(/^import refused: the archive's formatVersion is 99, which this deployment does not know/)
-    expect(await workspaceRow(d)).not.toHaveProperty('transferId')
-    expect((await scanAll(d, 'Object')).map((row) => String(row.objectId))).toEqual(['root'])
+describe.skipIf(!available)('an archive an import will not read', () => {
+  it('refuses a version-1 archive as the model before the wiki, before reading the rest', async () => {
+    const v1 = new Map(archive)
+    v1.set(MANIFEST_PATH, Buffer.from(serialise({ ...json<Manifest>(archive, MANIFEST_PATH), formatVersion: 1 })))
+    const d = await freshDestination('fv1', v1)
+    expect(await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))).toBe(`import refused: ${PRE_WIKI_REFUSAL}`)
+    await untouched(d, v1)
   })
 
   it('refuses an archive with a byte changed in it, naming the file', async () => {
-    const d = await freshDestination('fr3')
-    const target = objectPath(
-      json<Manifest>(archive, MANIFEST_PATH)
-        .files.map((file) => file.path)
-        .filter((path) => path.startsWith('objects/'))
-        .map((path) => path.slice('objects/'.length, -'.json'.length))[0]!,
-    )
-    const tampered = Buffer.from(archive.get(target)!)
-    tampered[tampered.length - 3] = tampered[tampered.length - 3]! ^ 1
-    await d.bytes.send(
-      new PutObjectCommand({ Bucket: d.bucket, Key: `imports/${ID}/${target}`, Body: tampered }),
-    )
-
+    const files = new Map(archive)
+    const path = pagePath(document.pageId)
+    const changed = Buffer.from(files.get(path)!)
+    changed[20] = changed[20]! ^ 1
+    files.set(path, changed)
+    const d = await freshDestination('fcorrupt', files)
     const said = await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))
-    expect(said).toMatch(/^import refused: the archive at imports\/refused\/ does not verify/)
-    expect(said).toContain(`${target}: sha256 is`)
-    expect(await workspaceRow(d)).not.toHaveProperty('transferId')
-    expect((await scanAll(d, 'Object')).map((row) => String(row.objectId))).toEqual(['root'])
+    expect(said).toMatch(/^import refused: the archive at imports\/refused\/ does not verify, so nothing was written\./)
+    expect(said).toContain(`${path}: sha256 is`)
+    await untouched(d, files)
   })
 
-  it('refuses a deployment that already holds something', async () => {
-    const d = await freshDestination('fr4')
-    await note(d, 'already here', 'written before the import')
+  it('refuses names that do not agree with the pages', async () => {
+    const files = rewritten('names.json', (names) =>
+      (names as ArchiveName[]).map((row) => (row.name === 't:a document' ? { ...row, name: 't:another document' } : row)),
+    )
+    const d = await freshDestination('fnames', files)
     const said = await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))
-    expect(said).toMatch(/^import refused: this deployment is not empty: object .* is already here/)
+    expect(said).toContain('names.json: t:a document: page')
+    expect(said).toContain('names.json: t:another document: names page')
+    await untouched(d, files)
+  })
+
+  it('refuses an issue counter below the issues it carries', async () => {
+    const files = rewritten('sequence.json', () => [{ name: 'issue', value: 0 }] satisfies ArchiveSequence[])
+    const d = await freshDestination('fseq', files)
+    const said = await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))
+    expect(said).toContain('sequence.json: issue has value 0')
+    expect(said).toContain('below issue #1 in the archive')
+    await untouched(d, files)
+  })
+
+  it('refuses a page whose comment is resolved by a revision it does not carry', async () => {
+    const files = rewritten(pagePath(document.pageId), (page) => {
+      const value = page as ArchivePage
+      return {
+        ...value,
+        commentCount: 1,
+        activeCommentCount: 0,
+        comments: [
+          { commentId: 'c1', kind: 'comment', body: 'x', status: 'inactive', resolvedRevisionId: 'r-missing', createdAt: value.createdAt, createdByActorId: 'a' },
+        ],
+      }
+    })
+    const d = await freshDestination('fdangle', files)
+    expect(await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))).toContain(
+      'names resolvedRevisionId r-missing, which is not one of its revisions',
+    )
+    await untouched(d, files)
+  })
+})
+
+describe.skipIf(!available)('a deployment an import will not write into', () => {
+  it('refuses one that already holds a page, and touches neither it nor the archive', async () => {
+    const d = await freshDestination('fpage')
+    await createPage(d, 'Already here', 'written before the import')
+    const said = await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))
+    expect(said).toMatch(/^import refused: this deployment is not empty: a Page row is already here/)
+    expect(said).toContain('before the seed pages are put in place')
     expect(await workspaceRow(d)).not.toHaveProperty('transferId')
-    // Its own object is untouched, and the archive is still whole.
-    expect(await scanAll(d, 'Object')).toHaveLength(2)
+    expect(await scanAll(d, 'Page')).toHaveLength(1)
     expect([...filesUnder(d, `imports/${ID}/`).keys()].sort()).toEqual([...archive.keys()].sort())
   })
 
+  it('refuses one whose only row is a revision, which only a scan of its table can see', async () => {
+    const d = await freshDestination('frevision')
+    await d.db.send(
+      new PutCommand({
+        TableName: d.table('PageRevision'),
+        Item: { workspacePageId: `${WORKSPACE_ID}#stray`, revisionId: 'r1', workspaceId: WORKSPACE_ID, pageId: 'stray', createdAt: 't', createdByActorId: 'a' },
+      }),
+    )
+    expect(await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))).toMatch(
+      /^import refused: this deployment is not empty: a PageRevision row is already here/,
+    )
+    expect(await workspaceRow(d)).not.toHaveProperty('transferId')
+  })
+
+  it('refuses one that holds only an object of the old model', async () => {
+    const d = await freshDestination('fobject')
+    await d.call('createObject', { kind: 'note', title: 'already here', content: 'from before the wiki' })
+    const said = await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))
+    expect(said).toMatch(/^import refused: this deployment is not empty: object .* is already here/)
+    await untouched(d)
+  })
+
+  it('refuses one that has been seeded', async () => {
+    const d = await freshDestination('fseeded')
+    await d.call('seedPages', {})
+    expect(await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))).toMatch(
+      /^import refused: this deployment is not empty: a Page row is already here/,
+    )
+  })
+
   it('refuses a deployment with two people in it, naming both', async () => {
-    const d = await freshDestination('fr5')
+    const d = await freshDestination('ftwo')
     const now = new Date().toISOString()
     await d.db.send(
       new PutCommand({
         TableName: d.table('Member'),
-        Item: {
-          workspaceId: WORKSPACE_ID,
-          memberId: 'member-second',
-          cognitoSub: 'member-second',
-          role: 'member',
-          status: 'active',
-          createdAt: now,
-          updatedAt: now,
-        },
+        Item: { workspaceId: WORKSPACE_ID, memberId: 'member-second', cognitoSub: 'member-second', role: 'member', status: 'active', createdAt: now, updatedAt: now },
       }),
     )
     const said = await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))
@@ -180,124 +220,87 @@ describe.skipIf(!available)('an import refused before it takes the hold', () => 
     expect(said).toContain('member-destination, member-second')
     await untouched(d)
   })
-})
 
-describe.skipIf(!available)('an import refused after it takes the hold', () => {
-  it('gives the hold back without touching the archive', async () => {
-    const d = await freshDestination('fr6')
-    /*
-     * Something written in the window the hold exists to close: between the
-     * first reading of the deployment and the moment nobody else can write.
-     * The hook fires on the update that takes the hold and writes straight to
-     * the database, past the proxy, so it cannot re-enter itself.
-     */
+  it('gives the hold back without touching the archive, when something lands as the hold is taken', async () => {
+    const d = await freshDestination('fslip')
     let taken = false
     d.proxy.onRequest = async (event: DdbEvent) => {
       if (taken || event.operation !== 'UpdateItem' || event.table !== d.table('Workspace')) return
       taken = true
-      const now = new Date().toISOString()
       await d.db.send(
         new PutCommand({
-          TableName: d.table('Object'),
-          Item: {
-            workspaceId: WORKSPACE_ID,
-            objectId: 'slipped-in',
-            kind: 'note',
-            title: 'written while the hold was being taken',
-            currentRevisionId: 'r1',
-            createdAt: now,
-            updatedAt: now,
-            wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
-          },
+          TableName: d.table('Sequence'),
+          Item: { workspaceId: WORKSPACE_ID, name: 'issue', value: 1, __typename: 'Sequence' },
         }),
       )
     }
-
     const said = await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))
     expect(taken).toBe(true)
-    expect(said).toMatch(/^import refused: this deployment is not empty: object slipped-in is already here/)
-    d.proxy.onRequest = undefined
-
-    // The hold is gone, the archive is whole, and nothing of the import was written.
+    expect(said).toMatch(/^import refused: this deployment is not empty: a Sequence row is already here/)
     expect(await workspaceRow(d)).not.toHaveProperty('transferId')
     expect([...filesUnder(d, `imports/${ID}/`).keys()].sort()).toEqual([...archive.keys()].sort())
-    expect((await scanAll(d, 'Object')).map((row) => String(row.objectId)).sort()).toEqual([
-      'root',
-      'slipped-in',
-    ])
-    expect(await scanAll(d, 'ObjectRevision')).toEqual([])
-    expect(await scanAll(d, 'ObjectBlob')).toEqual([])
+    expect(await scanAll(d, 'Page')).toEqual([])
   })
 })
 
-describe.skipIf(!available)('ordinary writes while an import holds the workspace', () => {
-  /** Stopped part-way in, holding the workspace in `importing`. */
-  const writable = async (d: Deployment) =>
-    (await scanAll(d, 'Object')).find((row) => row.kind === 'note' || row.kind === 'task')
-
-  const partway = async (name: string): Promise<Deployment> => {
+describe.skipIf(!available)('writes while an import holds the workspace', () => {
+  /** Stopped part-way in, holding the workspace in `importing`, until `ready` says so. */
+  const partway = async (name: string, ready: (d: Deployment) => Promise<boolean>): Promise<Deployment> => {
     const d = await freshDestination(name)
-    // Far enough in that a note is committed, so that a write aimed at one is
-    // refused by the fence rather than by the row not being there yet — or, for
-    // a directory, by the kind.
-    for (let round = 0; round < 200 && !(await writable(d)); round += 1) {
+    for (let round = 0; round < 1000 && !(await ready(d)); round += 1) {
       const step = await d.runImport({ importId: ID }, Date.now() - 1)
       expect(step.complete).toBe(false)
     }
+    expect(await ready(d)).toBe(true)
     expect(await workspaceRow(d)).toMatchObject({ transferKind: 'import', transferPhase: 'importing' })
     return d
   }
 
-  it('refuses every way of writing, naming the import to wait for', async () => {
-    const d = await partway('fw1')
-    const held = /^an import is restoring this workspace: import refused is in phase importing/
+  const held = /^importing: an import is restoring this workspace: import refused is in phase importing/
 
-    // The four that ask at the door, because their transactions are full.
-    expect(await failureOf(d.call('createObject', { kind: 'note', title: 'no', content: 'no' }))).toMatch(held)
-    expect(await failureOf(d.call('capture', { items: ['no'] }))).toMatch(held)
-    // An object the import has already committed, so that what refuses these
-    // two is the fence rather than the row not being there yet.
-    const committed = (await writable(d))!
-    const already = {
-      objectId: String(committed.objectId),
-      expectedRevisionId: String(committed.currentRevisionId),
+  it('refuses every page write and leaves the issue counter and the seeding row exactly as they were', async () => {
+    // Far enough in that the counter has been restored and every page and name
+    // is there — so a seeding run finds all five titles and reaches its row.
+    const d = await partway('fhold', async (at) => (await scanAll(at, 'Sequence')).length > 0)
+    const before = JSON.stringify(await scanAll(d, 'Sequence'))
+    const sequenceWrites: string[] = []
+    d.proxy.onRequest = (event: DdbEvent) => {
+      if (event.table === d.table('Sequence') && event.operation !== 'GetItem' && event.operation !== 'Query') {
+        sequenceWrites.push(event.operation)
+      }
     }
-    expect(await failureOf(d.call('updateObject', { ...already, content: 'no' }))).toMatch(held)
-    expect(await failureOf(d.call('deleteObject', already))).toMatch(held)
 
-    // And one that asks inside its own transaction, on the row the import holds.
-    expect(await failureOf(d.call('createNode', { kind: 'directory', parentObjectId: 'root', title: 'no' }))).toMatch(
-      held,
-    )
+    expect(await failureOf(createPage(d, 'A new issue', 'no', 'issue'))).toMatch(held)
+    expect(await failureOf(createPage(d, 'A new document', 'no'))).toMatch(held)
+    const imported = (await scanAll(d, 'Page')).find((row) => row.pageId === document.pageId)!
     expect(
-      await failureOf(
-        d.call('putFile', {
-          name: 'no.txt',
-          contentBase64: Buffer.from('no').toString('base64'),
-          declaredMimeType: 'text/plain',
-        }),
-      ),
+      await failureOf(editPage(d, { pageId: document.pageId, revisionId: String(imported.currentRevisionId) }, { type: 'issue' })),
     ).toMatch(held)
+    const seeded = (await d.call('seedPages', {})) as { complete: boolean; failed: { reason: string }[] }
+    expect(seeded.complete).toBe(false)
+    expect(seeded.failed.map((failure) => failure.reason)).toEqual([
+      expect.stringMatching(/^PageRefusal: an import is restoring this workspace/),
+    ])
 
-    // Every refusal says which import and how to be rid of it.
-    expect(await failureOf(d.call('createObject', { kind: 'note', title: 'no', content: 'no' }))).toContain(
-      `{ "importId": "${ID}" }`,
+    expect(sequenceWrites).toEqual([])
+    expect(JSON.stringify(await scanAll(d, 'Sequence'))).toBe(before)
+
+    // The objects of the old model are fenced too, until they go.
+    expect(await failureOf(d.call('createObject', { kind: 'note', title: 'no', content: 'no' }))).toMatch(
+      /^an import is restoring this workspace: import refused is in phase importing/,
     )
 
-    // Nothing of any of them landed.
-    const written = (await scanAll(d, 'Object')).filter((row) => String(row.title).includes('no'))
-    expect(written).toEqual([])
-
-    // And the import goes on to finish.
+    // And the import goes on to finish, with nothing it did not write.
+    d.proxy.onRequest = undefined
     const done = await importToCompletion(d, ID)
     expect(done.last).toMatchObject({ complete: true, released: true })
-  }, 120_000)
+    expect(await scanAll(d, 'Sequence')).toEqual([
+      expect.objectContaining({ name: 'issue', value: 1 }),
+    ])
+  }, 300_000)
 
   it('lets a write through while an export holds it, which is the whole difference', async () => {
-    const d = await freshDestination('fw2')
-    // An export's hold, taken exactly as the export Lambda takes it. An export
-    // does not stop writes — it reads each object whole and the archive's
-    // snapshot boundary is per object — so this must not be fenced.
+    const d = await freshDestination('fexport')
     await d.db.send(
       new UpdateCommand(
         acquireTransferHold({
@@ -309,103 +312,63 @@ describe.skipIf(!available)('ordinary writes while an import holds the workspace
         }),
       ),
     )
-    expect(await workspaceRow(d)).toMatchObject({ transferKind: 'export', transferPhase: 'exporting' })
-
-    const written = (await d.call('createObject', {
-      kind: 'note',
-      title: 'written during an export',
-      content: 'and that is allowed',
-    })) as unknown as { objectId: string }
-    expect(written.objectId).toEqual(expect.any(String))
-    // The structural path too, which is fenced inside its own transaction.
-    await d.call('createNode', { kind: 'directory', parentObjectId: 'root', title: 'during an export' })
-    expect((await scanAll(d, 'Object')).length).toBe(3)
+    const written = await createPage(d, 'Written during an export', 'and that is allowed', 'issue')
+    expect(written.issueNumber).toBe(1)
   })
 })
 
 describe.skipIf(!available)('something written into the deployment after the second look', () => {
   it('stops the import short of cleanup, naming it, with the hold and the archive intact', async () => {
-    const d = await freshDestination('fw3')
-
-    // Right up to the last step, which is where the question is asked.
+    const d = await freshDestination('fafter')
     let step = await d.runImport({ importId: ID }, Date.now() - 1)
-    for (let round = 0; round < 400 && step.step !== 'finish'; round += 1) {
+    for (let round = 0; round < 1000 && step.step !== 'finish'; round += 1) {
       step = await d.runImport({ importId: ID }, Date.now() - 1)
     }
     expect(step.step).toBe('finish')
 
-    // Written straight to the table, past the fence: this stands for a writer
-    // the fence does not cover, which is the case the check exists for.
+    // Written straight to the tables, past the gate: this stands for a writer
+    // the gate did not stop, which is the case the check exists for.
     const now = new Date().toISOString()
     await d.db.send(
       new PutCommand({
+        TableName: d.table('Page'),
+        Item: { workspaceId: WORKSPACE_ID, pageId: 'not-in-the-archive', type: 'document', status: 'active', title: 'x', createdAt: now, updatedAt: now, writeCount: 1 },
+      }),
+    )
+    await d.db.send(
+      new UpdateCommand({
+        TableName: d.table('Page'),
+        Key: { workspaceId: WORKSPACE_ID, pageId: document.pageId },
+        UpdateExpression: 'ADD writeCount :one',
+        ExpressionAttributeValues: { ':one': 1 },
+      }),
+    )
+    await d.db.send(
+      new PutCommand({
         TableName: d.table('Object'),
-        Item: {
-          workspaceId: WORKSPACE_ID,
-          objectId: 'not-in-the-archive',
-          kind: 'note',
-          title: 'nobody exported this',
-          currentRevisionId: 'r1',
-          createdAt: now,
-          updatedAt: now,
-          wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
-        },
+        Item: { workspaceId: WORKSPACE_ID, objectId: 'an-object', kind: 'note', title: 'x', currentRevisionId: 'r1', createdAt: now, updatedAt: now, wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID) },
       }),
     )
 
     const said = await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))
-    expect(said).toMatch(/^import conflict: this deployment holds 1 object\(s\) the archive does not carry/)
-    expect(said).toContain('not-in-the-archive')
+    expect(said).toMatch(/^import conflict: this deployment holds 3 thing\(s\) the archive does not carry/)
+    expect(said).toContain('page not-in-the-archive, which the archive does not carry')
+    expect(said).toContain(`page ${document.pageId}, written to since this import restored it`)
+    expect(said).toContain('object an-object')
     expect(said).toContain('The hold and the archive both stay')
-
-    // And they do: the hold is still `importing` and the archive is still whole.
     expect(await workspaceRow(d)).toMatchObject({ transferId: ID, transferPhase: 'importing' })
-    expect([...filesUnder(d, `imports/${ID}/`).keys()].sort()).toEqual(
-      [...archive.keys(), 'import-progress.json'].sort(),
-    )
 
     // Taken away again, it finishes.
+    await d.db.send(new DeleteCommand({ TableName: d.table('Page'), Key: { workspaceId: WORKSPACE_ID, pageId: 'not-in-the-archive' } }))
     await d.db.send(
-      new DeleteCommand({
-        TableName: d.table('Object'),
-        Key: { workspaceId: WORKSPACE_ID, objectId: 'not-in-the-archive' },
+      new UpdateCommand({
+        TableName: d.table('Page'),
+        Key: { workspaceId: WORKSPACE_ID, pageId: document.pageId },
+        UpdateExpression: 'REMOVE writeCount',
       }),
     )
+    await d.db.send(new DeleteCommand({ TableName: d.table('Object'), Key: { workspaceId: WORKSPACE_ID, objectId: 'an-object' } }))
     const done = await importToCompletion(d, ID)
     expect(done.last).toMatchObject({ complete: true, released: true })
   }, 300_000)
-})
-
-describe.skipIf(!available)('a purge asked for while an import holds the workspace', () => {
-  it('is refused as held by the transfer, and changes nothing', async () => {
-    const d = await freshDestination('fr7', { backfillSettled: true })
-
-    // Part-way in, by invoking with no time at all until a live file has been
-    // committed — which is the state a purge needs something to purge in.
-    let file: Record<string, unknown> | undefined
-    for (let round = 0; round < 200 && !file; round += 1) {
-      const step = await d.runImport({ importId: ID }, Date.now() - 1)
-      expect(step.complete).toBe(false)
-      file = (await scanAll(d, 'Object')).find((row) => row.kind === 'file' && !row.deletedAt)
-    }
-    expect(file).toBeDefined()
-    expect(await workspaceRow(d)).toMatchObject({ transferKind: 'import', transferPhase: 'importing' })
-
-    const objectId = String(file!.objectId)
-    const said = await failureOf(d.call('purgeObject', { objectId }))
-    expect(said).toMatch(/^purge is held by a workspace transfer: import refused \(phase importing\)/)
-    expect(said).toContain('let import refused run to completion')
-
-    // Nothing of the purge happened: no fence on the object, no job, no audit row.
-    const after = (await scanAll(d, 'Object')).find((row) => String(row.objectId) === objectId)
-    expect(after).not.toHaveProperty('purgeState')
-    expect(after!.title).toBe(file!.title)
-    expect(await scanAll(d, 'CleanupJob')).toEqual([])
-    expect(await scanAll(d, 'AuditEvent')).toEqual([])
-
-    // And the import goes on to finish, which is what releases the hold.
-    const done = await importToCompletion(d, ID)
-    expect(done.last).toMatchObject({ complete: true, released: true })
-    expect(await workspaceRow(d)).not.toHaveProperty('transferId')
-  }, 120_000)
 })

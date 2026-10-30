@@ -1,8 +1,6 @@
 import {
-  CopyObjectCommand,
   DeleteObjectCommand,
   GetObjectCommand,
-  HeadObjectCommand,
   ListObjectVersionsCommand,
   PutObjectCommand,
   S3Client,
@@ -14,59 +12,56 @@ import {
   PutCommand,
   QueryCommand,
   ScanCommand,
-  TransactWriteCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb'
-import type { TransactWriteCommandInput } from '@aws-sdk/lib-dynamodb'
 import { createHash } from 'node:crypto'
 
-import {
-  IMPORT_SETTLE_MS,
-  MAX_TRANSACT_ACTIONS,
-  RESERVATION_MS,
-  ROOT_OBJECT_ID,
-  WORKSPACE_ID,
-} from '../../shared/constants'
-import type { ObjectKind, TaskStatus, TransferPhase } from '../../shared/constants'
-import { findingIndexFits, findingKeysOf } from '../../shared/decisions'
+import { IMPORT_SETTLE_MS, ROOT_OBJECT_ID, WORKSPACE_ID } from '../../shared/constants'
+import type { PageStatus, PageType, TransferPhase } from '../../shared/constants'
+import { utf8ByteLength } from '../../shared/content'
 import {
   AUDIT_PATH,
   FORMAT_VERSION,
   MANIFEST_PATH,
+  NAMES_PATH,
+  PRE_WIKI_FORMAT_VERSION,
+  PRE_WIKI_REFUSAL,
+  SEQUENCE_PATH,
   WORKSPACE_PATH,
-  bytesPath,
-  objectPath,
+  pageIdsOf,
+  pagePath,
   verifyArchive,
 } from '../../shared/export-format'
 import type {
   ArchiveAuditEvent,
-  ArchiveObject,
+  ArchiveComment,
+  ArchiveName,
+  ArchivePage,
   ArchiveRevision,
+  ArchiveSequence,
   ArchiveWorkspace,
   Manifest,
 } from '../../shared/export-format'
 import { newId, snippetOf } from '../../shared/ids'
+import { keywordStatIndexKeys, rebuildKeywordStats } from '../../shared/keyword-stats'
+import type { KeywordStatFacts } from '../../shared/keyword-stats'
 import {
   actorPk,
   actorSk,
-  blobExpiryPk,
-  blobStatePk,
-  findingCurrentPk,
-  kindTitlePk,
-  kindUpdatedPk,
-  kindUpdatedSk,
+  activeCommentPk,
+  commentSk,
+  keywordPk,
+  linkedSk,
   normalizeName,
-  parentNamePk,
-  parentNameSk,
-  statusDuePk,
-  statusDueSk,
-  tagPk,
-  tagSk,
-  workspaceObjectId,
+  pageSizePk,
+  pageSizeSk,
+  pageTitlePk,
+  pageTypeStatusPk,
+  pageTypeStatusSk,
+  workspacePageId,
   wsUpdatedPk,
   wsUpdatedSk,
 } from '../../shared/keys'
-import { epochSeconds } from '../../shared/retention'
 import {
   acquireTransferHold,
   advanceTransferHold,
@@ -76,8 +71,7 @@ import {
   transferLease,
   transferLeaseUntil,
 } from '../shared/transfer'
-import { rewriteActorTags } from './actors'
-import { PRESENT, blobStep, commitStep, orderObjects, rowStep } from './replay'
+import { rowStep } from './replay'
 import type { Expected } from './replay'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
@@ -86,13 +80,30 @@ const s3 = new S3Client({})
 /**
  * Taking an archive back into a deployment that has nothing in it.
  *
+ * **What it writes: pages** (#124). Each page's revisions, comments and
+ * keyword rows, then the page row; then the name rows, the keyword tallies and
+ * the `Sequence` rows; then the audit record and what the workspace calls
+ * itself. Every index key is built here from the same builders the writers
+ * use, and everything derived — a page's snippet, size and cached keywords, its
+ * comment counts, the posting list and the whole of `KeywordStat` — is derived
+ * here from what was written rather than copied.
+ *
  * **What makes it safe to run twice.** No journal. Every key this writes is
  * derived from an id the archive carries, and the deployment it writes into was
- * empty and is held, so nothing else can name those keys. Before each step it
- * reads what is actually there, strongly, builds what it would have written, and
- * goes on only when the two are identical; anything else stops the run. The
- * rules for that comparison are in `replay.ts`, once, so the table in the plan
- * and the code cannot drift apart.
+ * empty and is held, so nothing else can name those keys. Every row is a `Put`
+ * on condition that nothing is there; when something is, it is read strongly
+ * and compared with what this import would have written, and only an identical
+ * row is passed over — anything else stops the run. The comparison is in
+ * `replay.ts`, once.
+ *
+ * **Why the order within a page is what it is.** The page row is the last thing
+ * written for a page, and so it is the page's completion mark: nothing lists a
+ * page, resolves a name to it or opens it before that row is there, and an
+ * import resumed after a crash finds a page either finished or not yet visible.
+ * Revisions go first, oldest first, so a chain is never briefly broken; the
+ * keyword rows go after the comments and are built from the current revision,
+ * so the page row can say it is indexed at that revision (#124 §6-2: a page
+ * whose index lagged where the archive came from is caught up here).
  *
  * **What a restart reads to learn where it was.** The phase on the transfer
  * hold, never the archive — the archive is what the last step deletes.
@@ -100,31 +111,17 @@ const s3 = new S3Client({})
  * calling a half-restored deployment finished; `cleanup` carries on emptying
  * whether or not anything is left to empty.
  *
- * **Why the order within an object is what it is.** Bytes are reserved before
- * they are put, because the sweep only walks `committed/` and a version nothing
- * names under that prefix is a version nothing will ever collect. The `Artifact`
- * rows that describe those bytes go in beside them, for the same reason and one
- * more: there is no bound on how many a much-replaced file has, and anything
- * unbounded has to be outside the transaction below. Revisions come next, oldest
- * first, so a chain is never briefly broken. The commit — the object row, its
- * facet, its tags, its finding rows and the tick on its parent's child count —
- * is one transaction, and that transaction is the object's completion point.
- *
  * **Who wrote all of it.** The owner of this deployment, for every actor the
- * archive records — in the actor fields and equally in the three tag namespaces
- * that are a member id by another name (`actors.ts`). The originals are in the
- * manifest and stay there; there is nowhere in a new user pool for them to
- * resolve to.
+ * archive records. The originals are in the manifest and stay there; there is
+ * nowhere in a new user pool for them to resolve to. Pages carry no tag built
+ * out of a member id, so the actor fields are all there is to rewrite.
  */
 
-/** How long one invocation works before stopping at the next object. */
+/** How long one invocation works before stopping at the next unit. */
 const BUDGET_MS = 13 * 60 * 1000
 
 /** One listing's worth of versions to delete, before asking again from the start. */
 const DELETE_PAGE = 1000
-
-/** Object files read per invocation of the ordering pass before the place is saved. */
-const ORDER_PAGE = 50
 
 const table = (variable: string): string => {
   const name = process.env[variable]
@@ -156,13 +153,24 @@ const prefixOf = (importId: string): string => `imports/${importId}/`
  */
 const PROGRESS = 'import-progress.json'
 
+/**
+ * The keyword tallies this import is writing, computed once from the archive
+ * and kept beside it under a name the manifest does not list.
+ *
+ * Computing them reads every page file, and the step that writes them can be
+ * spread over many invocations; keeping the result means only the first of
+ * them pays for the reading. It is derived, so losing it costs that reading
+ * again and nothing else, and the cleanup takes it out with the archive.
+ */
+const KEYWORD_STATS = 'import-keyword-stats.json'
+
 export type ImportEvent = { mode?: string; importId?: string }
 
 export type ImportResult = {
   complete: boolean
   importId: string
   phase: string
-  /** Where an unfinished import stopped: `settling`, `order`, `objects`, `finish` or `cleanup`. */
+  /** Where an unfinished import stopped: `settling`, `pages`, `names`, `keywords`, `sequence`, `finish` or `cleanup`. */
   step?: string
   /**
    * When the settling window closes, on a reply that stopped inside it. Nothing
@@ -170,28 +178,33 @@ export type ImportResult = {
    * moment carries on.
    */
   settlingUntil?: string
-  objectsWritten?: number
+  pagesWritten?: number
   counts?: ImportCounts
   versionsDeleted?: number
   released?: boolean
 }
 
+/** Rows written, each counted once however many invocations it took. */
 type ImportCounts = {
-  objects: number
+  pages: number
   revisions: number
-  bytes: number
-  artifacts: number
+  comments: number
+  keywords: number
+  names: number
+  keywordStats: number
+  sequences: number
   auditEvents: number
-  expiredBytes: number
 }
 
 const zeroCounts = (): ImportCounts => ({
-  objects: 0,
+  pages: 0,
   revisions: 0,
-  bytes: 0,
-  artifacts: 0,
+  comments: 0,
+  keywords: 0,
+  names: 0,
+  keywordStats: 0,
+  sequences: 0,
   auditEvents: 0,
-  expiredBytes: 0,
 })
 
 /**
@@ -229,9 +242,6 @@ const isNotFound = (error: unknown): boolean =>
 
 const isConditionFailed = (error: unknown): boolean =>
   errorName(error) === 'ConditionalCheckFailedException'
-
-const isTransactionCancelled = (error: unknown): boolean =>
-  errorName(error) === 'TransactionCanceledException'
 
 /** Drops the keys whose value is `undefined`, so an absent field is absent from the row. */
 const compact = <T extends Record<string, unknown>>(value: T): T =>
@@ -272,11 +282,11 @@ const holdOf = (workspace: Record<string, unknown> | undefined) =>
  * Takes this invocation's claim to be the one writing, in the phase it is
  * writing in.
  *
- * Both of an import's phases write — rows and bytes while `importing`, the
- * archive's own deletion while `cleanup` — so both are leased. A second
- * invocation of the same import that arrives while the first is still inside
- * its lease is refused **before it writes anything**, which is the point: two
- * invocations reserving the same blob key, or two emptying the same prefix, are
+ * Both of an import's phases write — rows while `importing`, the archive's
+ * own deletion while `cleanup` — so both are leased. A second invocation of
+ * the same import that arrives while the first is still inside its lease is
+ * refused **before it writes anything**, which is the point: two invocations
+ * writing the same page, or two emptying the same prefix, are
  * races the lease exists to stop rather than to clean up after.
  */
 const takeLease = async (importId: string, owner: string, phase: TransferPhase): Promise<void> => {
@@ -462,17 +472,96 @@ const soleOwner = async (): Promise<string> => {
   return String(active[0]!.memberId)
 }
 
-/** That nothing but the root directory is in the deployment, which is what makes the ids free. */
+/**
+ * The tables whose rows are a workspace's, keyed by the workspace — read with
+ * a strong `Query` of its one partition.
+ */
+const WORKSPACE_KEYED = [
+  ['Page', 'PAGE_TABLE'],
+  ['PageName', 'PAGE_NAME_TABLE'],
+  ['KeywordStat', 'KEYWORD_STAT_TABLE'],
+  ['Sequence', 'SEQUENCE_TABLE'],
+] as const
+
+/**
+ * The tables keyed by a page, whose partition key no workspace-wide question
+ * can name — read with a strong `Scan` that stops at the first row.
+ */
+const PAGE_KEYED = [
+  ['PageRevision', 'PAGE_REVISION_TABLE'],
+  ['PageKeyword', 'PAGE_KEYWORD_TABLE'],
+  ['Comment', 'COMMENT_TABLE'],
+] as const
+
+/** Whether a table holds any row at all, by a strong `Scan` that stops at the first. */
+const anyRow = async (variable: string): Promise<Record<string, unknown> | undefined> => {
+  let startKey: Record<string, unknown> | undefined
+  do {
+    const page = await db.send(
+      new ScanCommand({
+        TableName: table(variable),
+        ConsistentRead: true,
+        ExclusiveStartKey: startKey,
+        Limit: 1,
+      }),
+    )
+    const [first] = page.Items ?? []
+    if (first) return first as Record<string, unknown>
+    // An empty page with a key to carry on from is a scan that has not looked
+    // everywhere yet, not an answer.
+    startKey = page.LastEvaluatedKey as Record<string, unknown> | undefined
+  } while (startKey)
+  return undefined
+}
+
+/**
+ * That the deployment holds nothing of its own, which is what makes the ids
+ * free.
+ *
+ * Strongly, every read, because the question is about **absence** and an index
+ * or a stale replica says nothing about that: a page written a moment ago is
+ * exactly the row an eventually consistent read is entitled to miss.
+ *
+ * - The seven page tables (#118 §8-21). `Sequence` among them is what refuses a
+ *   deployment whose seed pages have been put in place, or that has drawn an
+ *   issue number — an import goes in before `seedPages`, never after.
+ * - `Object`, apart from the root directory every deployment is made with,
+ *   until stage 3 takes the old tables away: an object written there is
+ *   something this deployment holds that no archive of pages would carry.
+ */
 const assertEmpty = async (): Promise<void> => {
+  const notEmpty = (what: string, detail: Record<string, unknown>) =>
+    refuse(
+      `this deployment is not empty: ${what} is already here. An import restores ids from the archive, so it can` +
+        ' only be run into a deployment that has nothing in it — before anybody has written a page, and before' +
+        ' the seed pages are put in place',
+      { reason: 'not-empty', ...detail },
+    )
+
+  for (const [model, variable] of WORKSPACE_KEYED) {
+    const { Items } = await db.send(
+      new QueryCommand({
+        TableName: table(variable),
+        KeyConditionExpression: 'workspaceId = :ws',
+        ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+        ConsistentRead: true,
+        Limit: 1,
+      }),
+    )
+    const [first] = Items ?? []
+    if (first) throw notEmpty(`a ${model} row`, { table: model, row: first.pageId ?? first.name ?? first.keyword })
+  }
+  for (const [model, variable] of PAGE_KEYED) {
+    const first = await anyRow(variable)
+    if (first) throw notEmpty(`a ${model} row`, { table: model, pageId: first.pageId })
+  }
+
   let startKey: Record<string, unknown> | undefined
   do {
     const page = await db.send(
       new ScanCommand({
         TableName: table('OBJECT_TABLE'),
         ProjectionExpression: 'workspaceId, objectId',
-        // Strongly, because the question is about **absence** and an index or a
-        // stale replica says nothing about that: a note written a moment ago is
-        // exactly the row an eventually consistent scan is entitled to miss.
         ConsistentRead: true,
         ExclusiveStartKey: startKey,
         Limit: 50,
@@ -481,11 +570,7 @@ const assertEmpty = async (): Promise<void> => {
     for (const item of page.Items ?? []) {
       if (String(item.workspaceId) !== WORKSPACE_ID) continue
       if (String(item.objectId) === ROOT_OBJECT_ID) continue
-      throw refuse(
-        `this deployment is not empty: object ${String(item.objectId)} is already here. An import restores ids` +
-          ' from the archive, so it can only be run into a deployment that has nothing but its root directory',
-        { reason: 'not-empty', objectId: item.objectId },
-      )
+      throw notEmpty(`object ${String(item.objectId)}`, { table: 'Object', objectId: item.objectId })
     }
     startKey = page.LastEvaluatedKey as Record<string, unknown> | undefined
   } while (startKey)
@@ -515,40 +600,31 @@ const readArchiveJson = async <T>(importId: string, path: string): Promise<T | u
   }
 }
 
+type Step = 'pages' | 'names' | 'keywords' | 'sequence' | 'finish'
+
 type Progress = {
   importId: string
   startedAt: string
   /** Which invocation saved this, so two saves of the same place are never byte-identical. */
   invocation: string
   savedAt: string
-  step: 'order' | 'objects' | 'finish'
-  /**
-   * Each object's parent, as the archive gives it, which is all the ordering
-   * needs. Parents commit before their children so that a child's tick on the
-   * child count lands on a facet that is already there.
-   */
-  parents: Record<string, string>
-  /** How far through the ordered objects this has committed. */
+  step: Step
+  /** How far through the step's list — pages, names, tallies or sequences — this has written. */
   at: number
   /**
-   * Where inside the object at `at` this had got to, when an invocation ran out
+   * Where inside the page at `at` this had got to, when an invocation ran out
    * of budget in the middle of one.
    *
-   * A single file whose history is long enough — thousands of revisions, an
-   * artifact for each — is more work than one invocation of a Lambda has, and
-   * an import that could only stop between objects would start that object
-   * again every time and never finish it. So the clock is read between units as
-   * well, and this is what the next invocation carries on from.
-   *
-   * The three counts are how far each kind of unit got. The bytes are still
-   * **walked** from the start on every invocation, because what a byte unit
-   * produces is the version its copy landed as and that is read back from S3
-   * rather than remembered; the count says which of them this import has
-   * already confirmed, and so which of them may be passed without stopping
-   * again. Re-walking one costs a point read and a head, while the copy — the
-   * expensive half — is skipped because the checksum already matches.
+   * A page can have thousands of revisions and comments, and an import that
+   * could only stop between pages would begin that page again on every
+   * invocation and never reach the end of it. So the clock is read between
+   * rows as well, and this is what the next invocation carries on from: the
+   * rows of each kind already written. Skipping them is the trust `at` already
+   * asks for — the place was saved by this import, under its own lease,
+   * against the ETag of the file it saved — and losing the place costs a walk
+   * that finds every one of those rows already there.
    */
-  within?: { objectId: string; bytes: number; artifacts: number; revisions: number }
+  within?: { pageId: string; revisions: number; comments: number; keywords: number }
   /** The sort key of the last audit event written, for the same reason. */
   audit?: string
   counts: ImportCounts
@@ -605,655 +681,250 @@ const saveProgress = async (progress: Progress, etag: string | undefined): Promi
 }
 
 // ---------------------------------------------------------------------------
-// Bytes
+// Rows, written once
 // ---------------------------------------------------------------------------
 
-/** Which retention a destination key means, and a refusal for a key that means neither. */
-const retentionOfKey = (s3Key: string, artifactId: string, where: Record<string, unknown>) => {
-  if (s3Key === `committed/${artifactId}`) return 'permanent' as const
-  if (s3Key === `ephemeral/${artifactId}`) return 'ephemeral' as const
-  throw failure(
-    `the archive names bytes at ${s3Key}, which is neither committed/${artifactId} nor ephemeral/${artifactId}.` +
-      ' An import only ever writes a key it can derive from the id in the archive',
-    { ...where, s3Key, artifactId },
-  )
-}
-
 /**
- * The bytes at one destination key, and the version they ended up as.
+ * One row, put where nothing is, or recognised as this import's own.
  *
- * The version is read back from S3 rather than remembered anywhere: a copy that
- * landed and a run that died before recording it are the same thing to the next
- * invocation, which heads the key, finds the checksum it expected, and takes
- * that version's id. A key already holding something that hashes differently is
- * a conflict — nothing else should be able to write these keys, so something did.
+ * The `Put` is conditioned on the key being free, so the ordinary case costs
+ * one write and no read. When the key is taken it is read strongly and judged
+ * by `rowStep`: exactly the row this import would write is a row an earlier
+ * invocation of it wrote, and is passed over; anything else is somebody else's
+ * row on a key only this import should be able to name, and stops the run.
+ * Answers whether it wrote.
  */
-const putBytes = async (args: {
-  importId: string
-  s3Key: string
-  /** Base64, as a revision and S3 both carry it. */
-  checksumSha256: string
-  /** The file under `bytes/` in the archive, by its hex name. */
-  sourcePath: string
+const putOnce = async (args: {
+  variable: string
+  key: Record<string, unknown>
+  item: Expected
+  what: string
   where: Record<string, unknown>
-}): Promise<{ versionId: string; copied: boolean }> => {
+}): Promise<boolean> => {
+  const keyAttribute = Object.keys(args.key).at(-1)!
   try {
-    const there = await s3.send(
-      new HeadObjectCommand({ Bucket: bucket(), Key: args.s3Key, ChecksumMode: 'ENABLED' }),
-    )
-    if (there.ChecksumSHA256 === args.checksumSha256) {
-      if (!there.VersionId) throw failure('the bucket is not versioned; refusing to import into it', args.where)
-      return { versionId: there.VersionId, copied: false }
-    }
-    throw conflict(
-      `${args.s3Key} already holds bytes that hash to ${String(there.ChecksumSHA256)}, not the` +
-        ` ${args.checksumSha256} the archive names. Nothing else should be writing this key`,
-      { ...args.where, s3Key: args.s3Key },
-    )
-  } catch (error) {
-    if (!isNotFound(error)) throw error
-  }
-
-  const source = `${bucket()}/${encodeURIComponent(`${prefixOf(args.importId)}${args.sourcePath}`)}`
-  let copied
-  try {
-    copied = await s3.send(
-      new CopyObjectCommand({
-        Bucket: bucket(),
-        Key: args.s3Key,
-        CopySource: source,
-        ChecksumAlgorithm: 'SHA256',
+    await db.send(
+      new PutCommand({
+        TableName: table(args.variable),
+        Item: args.item,
+        ConditionExpression: 'attribute_not_exists(#key)',
+        ExpressionAttributeNames: { '#key': keyAttribute },
       }),
     )
+    return true
   } catch (error) {
-    if (isNotFound(error)) {
-      throw conflict(
-        `the archive's ${args.sourcePath} is not in the bucket any more. Put the archive back under` +
-          ` ${prefixOf(args.importId)} and invoke again`,
-        { ...args.where, sourcePath: args.sourcePath },
-      )
-    }
-    throw error
+    if (!isConditionFailed(error)) throw error
   }
-
-  const computed = copied.CopyObjectResult?.ChecksumSHA256
-  if (computed !== args.checksumSha256) {
-    if (copied.VersionId) {
-      await s3.send(
-        new DeleteObjectCommand({ Bucket: bucket(), Key: args.s3Key, VersionId: copied.VersionId }),
-      )
-    }
-    throw failure(
-      `${args.sourcePath} hashes to ${String(computed)}, not the ${args.checksumSha256} the archive names`,
-      { ...args.where, s3Key: args.s3Key },
-    )
-  }
-  if (!copied.VersionId) throw failure('the bucket is not versioned; refusing to import into it', args.where)
-  return { versionId: copied.VersionId, copied: true }
-}
-
-// ---------------------------------------------------------------------------
-// One object
-// ---------------------------------------------------------------------------
-
-/** Bytes one revision names, at the key they will be written to here. */
-type Bytes = {
-  s3Key: string
-  /** Exactly one of these, which is what a blob row says the bytes are for. */
-  artifactId?: string
-  revisionId?: string
-  checksumSha256: string
-  sourcePath: string
-  /** The deadline ephemeral bytes keep. Not extended by being moved. */
-  expiresAt?: string
-}
-
-const blobKey = (objectId: string, s3Key: string) => ({
-  workspaceObjectId: workspaceObjectId(WORKSPACE_ID, objectId),
-  s3Key,
-})
-
-const blobExpectations = (objectId: string, bytes: Bytes): { reserved: Expected; live: Expected } => {
-  const common = {
-    ...blobKey(objectId, bytes.s3Key),
-    workspaceId: WORKSPACE_ID,
-    objectId,
-    artifactId: bytes.artifactId,
-    revisionId: bytes.revisionId,
-    createdAt: PRESENT,
-    __typename: 'ObjectBlob',
-  }
-  return {
-    reserved: {
-      ...common,
-      state: 'reserved',
-      reservedUntil: PRESENT,
-      blobStatePk: blobStatePk(WORKSPACE_ID, 'reserved'),
-      expiresAt: undefined,
-      blobExpiryPk: undefined,
-    },
-    live: {
-      ...common,
-      state: 'live',
-      reservedUntil: undefined,
-      blobStatePk: undefined,
-      expiresAt: bytes.expiresAt,
-      blobExpiryPk: bytes.expiresAt ? blobExpiryPk(WORKSPACE_ID) : undefined,
-    },
-  }
-}
-
-const readBlob = async (objectId: string, s3Key: string) => {
   const { Item } = await db.send(
-    new GetCommand({
-      TableName: table('OBJECT_BLOB_TABLE'),
-      Key: blobKey(objectId, s3Key),
-      ConsistentRead: true,
-    }),
+    new GetCommand({ TableName: table(args.variable), Key: args.key, ConsistentRead: true }),
   )
-  return Item as Record<string, unknown> | undefined
+  const step = rowStep(args.what, args.item, Item as Record<string, unknown> | undefined)
+  if (step.do === 'done') return false
+  throw conflict(
+    step.do === 'conflict' ? step.reason : `${args.what} was there a moment ago and is gone; nothing here deletes it`,
+    args.where,
+  )
 }
 
-/**
- * One stretch of bytes, from the archive into the deployment, with the row that
- * names it in place before and after.
- *
- * Reserve, put, go live — the order every writer here follows, because the
- * sweep collects a version under `committed/` that no row names and nothing
- * collects one that is never swept. Each of the three is judged against what is
- * already there, so an invocation that died anywhere in the middle picks up at
- * the point it stopped.
- */
-const restoreBytes = async (
-  progress: Progress,
-  objectId: string,
-  bytes: Bytes,
-  where: Record<string, unknown>,
-): Promise<string> => {
-  const expectations = blobExpectations(objectId, bytes)
-  const at = { ...where, s3Key: bytes.s3Key }
+// ---------------------------------------------------------------------------
+// One page
+// ---------------------------------------------------------------------------
 
-  let row = await readBlob(objectId, bytes.s3Key)
-  let step = blobStep({ ...expectations, actual: row, now: new Date().toISOString() })
-
-  if (step.do === 'reserve') {
-    const now = new Date()
-    try {
-      await db.send(
-        new PutCommand({
-          TableName: table('OBJECT_BLOB_TABLE'),
-          Item: compact({
-            ...blobKey(objectId, bytes.s3Key),
-            workspaceId: WORKSPACE_ID,
-            objectId,
-            artifactId: bytes.artifactId,
-            revisionId: bytes.revisionId,
-            state: 'reserved',
-            reservedUntil: new Date(now.getTime() + RESERVATION_MS).toISOString(),
-            blobStatePk: blobStatePk(WORKSPACE_ID, 'reserved'),
-            createdAt: now.toISOString(),
-            __typename: 'ObjectBlob',
-          }),
-          ConditionExpression: 'attribute_not_exists(s3Key)',
-        }),
-      )
-    } catch (error) {
-      if (!isConditionFailed(error)) throw error
-      // Somebody — almost certainly another invocation of this import — put the
-      // row between the read and the write. Judge it rather than assume.
-    }
-    row = await readBlob(objectId, bytes.s3Key)
-    step = blobStep({ ...expectations, actual: row, now: new Date().toISOString() })
-  }
-
-  if (step.do === 'extend') {
-    /*
-     * A reservation this import made, past its hour.
-     *
-     * Restarting a day later is ordinary here — an import is run by hand — so
-     * the window closing is not a fault. Extending is conditional on the exact
-     * value read, which is the same row the collector claims by moving to
-     * `reaping`: one of the two wins, and the collector moves the row *before*
-     * it touches the bytes, so winning here means the bytes are untouched.
-     */
-    try {
-      await db.send(
-        new UpdateCommand({
-          TableName: table('OBJECT_BLOB_TABLE'),
-          Key: blobKey(objectId, bytes.s3Key),
-          UpdateExpression: 'SET reservedUntil = :next',
-          ConditionExpression: '#state = :reserved AND reservedUntil = :read',
-          ExpressionAttributeNames: { '#state': 'state' },
-          ExpressionAttributeValues: {
-            ':next': new Date(Date.now() + RESERVATION_MS).toISOString(),
-            ':reserved': 'reserved',
-            ':read': step.reservedUntil,
-          },
-        }),
-      )
-    } catch (error) {
-      if (!isConditionFailed(error)) throw error
-    }
-    row = await readBlob(objectId, bytes.s3Key)
-    step = blobStep({ ...expectations, actual: row, now: new Date().toISOString() })
-  }
-
-  if (step.do === 'conflict') throw conflict(step.reason, at)
-
-  const put = await putBytes({
-    importId: progress.importId,
-    s3Key: bytes.s3Key,
-    checksumSha256: bytes.checksumSha256,
-    sourcePath: bytes.sourcePath,
-    where: at,
-  })
-  if (put.copied) progress.counts.bytes += 1
-
-  if (step.do === 'commit') {
-    try {
-      await db.send(
-        new UpdateCommand({
-          TableName: table('OBJECT_BLOB_TABLE'),
-          Key: blobKey(objectId, bytes.s3Key),
-          UpdateExpression:
-            'SET #state = :live' +
-            (bytes.expiresAt ? ', expiresAt = :expiresAt, blobExpiryPk = :expiryPk' : '') +
-            ' REMOVE blobStatePk, reservedUntil',
-          ConditionExpression: '#state = :reserved AND reservedUntil > :now',
-          ExpressionAttributeNames: { '#state': 'state' },
-          ExpressionAttributeValues: {
-            ':live': 'live',
-            ':reserved': 'reserved',
-            ':now': new Date().toISOString(),
-            ...(bytes.expiresAt
-              ? { ':expiresAt': bytes.expiresAt, ':expiryPk': blobExpiryPk(WORKSPACE_ID) }
-              : {}),
-          },
-        }),
-      )
-    } catch (error) {
-      if (!isConditionFailed(error)) throw error
-      const after = blobStep({ ...expectations, actual: await readBlob(objectId, bytes.s3Key), now: new Date().toISOString() })
-      if (after.do !== 'done') {
-        throw conflict(
-          after.do === 'conflict'
-            ? after.reason
-            : `the reservation for ${bytes.s3Key} could not be made live and is now ${after.do}`,
-          at,
-        )
-      }
-    }
-  }
-
-  return put.versionId
-}
-
-/** The revisions of one object, oldest first, walked from the current one. */
-const chainOf = (object: ArchiveObject): ArchiveRevision[] => {
-  const byId = new Map(object.revisions.map((revision) => [revision.revisionId, revision]))
+/** The revisions of one page, oldest first, walked from the current one. The verifier has already said it closes. */
+const chainOf = (page: ArchivePage): ArchiveRevision[] => {
+  const byId = new Map(page.revisions.map((revision) => [revision.revisionId, revision]))
   const chain: ArchiveRevision[] = []
-  const seen = new Set<string>()
-  let cursor: string | undefined = object.currentRevisionId
+  let cursor: string | undefined = page.currentRevisionId
   while (cursor) {
-    if (seen.has(cursor)) {
-      throw failure(`the archive's chain for object ${object.objectId} loops at ${cursor}`, {
-        objectId: object.objectId,
-      })
-    }
     const revision = byId.get(cursor)
-    if (!revision) {
-      throw failure(
-        `the archive's chain for object ${object.objectId} names revision ${cursor}, which it does not carry`,
-        { objectId: object.objectId },
-      )
+    if (!revision || chain.includes(revision)) {
+      throw failure(`the archive's chain for page ${page.pageId} breaks at ${cursor}`, { pageId: page.pageId })
     }
-    seen.add(cursor)
     chain.push(revision)
     cursor = revision.parentRevisionId
   }
   return chain.reverse()
 }
 
-/** The bytes one revision names here, if it names any that this import carries. */
-const bytesOf = (
-  object: ArchiveObject,
-  revision: ArchiveRevision,
-  where: Record<string, unknown>,
-): Bytes[] => {
-  const found: Bytes[] = []
-  if (revision.contentSha256) {
-    found.push({
-      s3Key: `content/${object.objectId}/${revision.revisionId}`,
-      revisionId: revision.revisionId,
-      checksumSha256: Buffer.from(revision.contentSha256, 'hex').toString('base64'),
-      sourcePath: bytesPath(revision.contentSha256),
-    })
-  }
-  const artifact = revision.artifact
-  if (artifact && revision.bytes !== 'expired') {
-    const retention = retentionOfKey(artifact.s3Key, artifact.artifactId, where)
-    if (retention === 'ephemeral' && !artifact.expiresAt) {
-      throw failure(
-        `the archive's artifact ${artifact.artifactId} is under ephemeral/ and records no deadline`,
-        where,
-      )
-    }
-    if (retention === 'permanent' && artifact.expiresAt) {
-      throw failure(
-        `the archive's artifact ${artifact.artifactId} is under committed/ and records a deadline of` +
-          ` ${artifact.expiresAt}`,
-        where,
-      )
-    }
-    const checksum =
-      artifact.checksumSha256 ??
-      (artifact.sha256 ? Buffer.from(artifact.sha256, 'hex').toString('base64') : undefined)
-    if (!checksum || !artifact.sha256) {
-      throw failure(`the archive's artifact ${artifact.artifactId} names bytes with no SHA-256`, where)
-    }
-    found.push({
-      s3Key: artifact.s3Key,
-      artifactId: artifact.artifactId,
-      checksumSha256: checksum,
-      sourcePath: bytesPath(artifact.sha256),
-      expiresAt: artifact.expiresAt,
-    })
-  }
-  return found
-}
+/** The thread in the order the table keeps it, which is its sort key's. */
+const threadOf = (page: ArchivePage): ArchiveComment[] =>
+  [...page.comments].sort((a, b) => {
+    const left = commentSk(a.createdAt, a.commentId)
+    const right = commentSk(b.createdAt, b.commentId)
+    return left < right ? -1 : left > right ? 1 : 0
+  })
 
-/** The revision row this import would write, with every actor rewritten to the owner. */
-const revisionExpectation = (args: {
-  object: ArchiveObject
-  revision: ArchiveRevision
-  owner: string
-  /** The destination version of the bytes this revision names, where it names some. */
-  artifactVersionId?: string
-}): Expected => {
-  const { object, revision, owner } = args
-  const artifact = revision.artifact
-  return compact({
-    workspaceObjectId: workspaceObjectId(WORKSPACE_ID, object.objectId),
+/**
+ * The posting rows the page's current revision calls for, with when each was
+ * linked.
+ *
+ * The archive's `linkedAt` where it has one. Where it has none, the page's
+ * keyword rows had not caught up when it was exported, and the time is the
+ * current revision's `createdAt` — the time the catch-up itself would have
+ * written (#118 §8-10). A deleted page declares nothing: its current revision
+ * is the tombstone.
+ */
+const postingOf = (page: ArchivePage, current: ArchiveRevision): { keyword: string; linkedAt: string }[] =>
+  page.keywords.map((entry) => ({ keyword: entry.keyword, linkedAt: entry.linkedAt ?? current.createdAt }))
+
+const revisionRow = (page: ArchivePage, revision: ArchiveRevision, owner: string): Expected =>
+  compact({
+    workspacePageId: workspacePageId(WORKSPACE_ID, page.pageId),
     revisionId: revision.revisionId,
     workspaceId: WORKSPACE_ID,
-    objectId: object.objectId,
+    pageId: page.pageId,
     parentRevisionId: revision.parentRevisionId,
     content: revision.content,
-    contentS3Key: revision.contentSha256
-      ? `content/${object.objectId}/${revision.revisionId}`
-      : undefined,
-    contentBytes: revision.contentBytes,
-    metadata: revision.metadata,
+    contentBytes: utf8ByteLength(revision.content),
+    title: revision.title,
+    type: revision.type,
     createdByActorId: owner,
     createdByAgent: revision.createdByAgent,
     createdAt: revision.createdAt,
-    // `byActor` is sparse, and the archive records which revisions were kept out
-    // of it — a file's first revision, written before its bytes arrived.
-    ...(revision.unattributed
-      ? {}
-      : {
-          actorPk: actorPk(WORKSPACE_ID, owner),
-          actorSk: actorSk(revision.createdAt, revision.revisionId),
-        }),
-    ...(artifact
-      ? compact({
-          artifactId: artifact.artifactId,
-          artifactVersionId: args.artifactVersionId,
-          artifactChecksumSha256: artifact.checksumSha256,
-          artifactSize: artifact.size,
-          artifactDeclaredMimeType: artifact.declaredMimeType,
-          artifactS3Key: artifact.s3Key,
-          artifactExpiresAt: artifact.expiresAt,
-        })
-      : {}),
-    redactedAt: revision.redactedAt,
-    redactedByActorId: revision.redactedByActorId ? owner : undefined,
-    purgeJobId: revision.purgeJobId,
-    __typename: 'ObjectRevision',
+    actorPk: actorPk(WORKSPACE_ID, owner),
+    actorSk: actorSk(revision.createdAt, revision.revisionId),
+    __typename: 'PageRevision',
   })
-}
+
+const commentRow = (page: ArchivePage, comment: ArchiveComment, owner: string): Expected =>
+  compact({
+    workspacePageId: workspacePageId(WORKSPACE_ID, page.pageId),
+    commentSk: commentSk(comment.createdAt, comment.commentId),
+    commentId: comment.commentId,
+    workspaceId: WORKSPACE_ID,
+    pageId: page.pageId,
+    kind: comment.kind,
+    body: comment.body,
+    status: comment.status,
+    resolvedRevisionId: comment.resolvedRevisionId,
+    hiddenByActorId: comment.hiddenByActorId ? owner : undefined,
+    hiddenAt: comment.hiddenAt,
+    restoredByActorId: comment.restoredByActorId ? owner : undefined,
+    restoredAt: comment.restoredAt,
+    fromStatus: comment.fromStatus,
+    toStatus: comment.toStatus,
+    createdByActorId: owner,
+    createdByAgent: comment.createdByAgent,
+    createdAt: comment.createdAt,
+    // `byPageActive` is sparse: an active comment is in it, a hidden one and an
+    // event are not.
+    activeCommentPk:
+      comment.kind === 'comment' && comment.status === 'active'
+        ? activeCommentPk(WORKSPACE_ID, page.pageId)
+        : undefined,
+    actorPk: actorPk(WORKSPACE_ID, owner),
+    actorSk: actorSk(comment.createdAt, comment.commentId),
+    __typename: 'Comment',
+  })
+
+const keywordRow = (page: ArchivePage, posting: { keyword: string; linkedAt: string }): Expected => ({
+  workspacePageId: workspacePageId(WORKSPACE_ID, page.pageId),
+  keyword: posting.keyword,
+  workspaceId: WORKSPACE_ID,
+  pageId: page.pageId,
+  keywordPk: keywordPk(WORKSPACE_ID, posting.keyword),
+  linkedSk: linkedSk(posting.linkedAt, page.pageId),
+  linkedAt: posting.linkedAt,
+  __typename: 'PageKeyword',
+})
 
 /**
- * Whether an object is one its parent counts.
+ * The `Page` row, index keys and all, from the archive's logical form.
  *
- * The same rule the writers keep: a directory's `childCount` counts what is
- * shown in it, because that count is what decides whether the directory may be
- * deleted. A tombstone and a purged file are out of the listing and out of the
- * count; a file still waiting for its first upload is neither here nor in the
- * archive at all.
+ * Built as the writers leave it: the change feed's keys on every page,
+ * tombstones included; the listing keys only on a page that is not deleted,
+ * because `deleteSteps` takes them off. The snippet, the size and the cached
+ * keywords are the current revision's, the comment counts are the comments
+ * this import wrote, and `indexedRevisionId` is the current revision, because
+ * the posting rows were written from it a step ago. `writeCount` is left out:
+ * nothing has written this page here yet, and an absent count is zero.
  */
-const listed = (object: ArchiveObject): boolean => !object.deletedAt && !object.purgeState
-
-/**
- * The `Object` row, index keys and all, from the archive's logical form.
- *
- * `tags` is passed in rather than taken off the archive, because the tags this
- * deployment stores are not quite the ones the archive carries: the three
- * namespaces built out of a member id are named as this deployment's owner. The
- * `ObjectTag` rows in the same transaction are built from the same list, so the
- * row and the cache on the object cannot say different things.
- */
-const objectExpectation = (
-  object: ArchiveObject,
-  owner: string,
-  snippet: string | undefined,
-  tags: readonly string[],
-): Expected => {
-  const purged = Boolean(object.purgeState)
-  const kind = object.kind as ObjectKind
+const pageRow = (page: ArchivePage, current: ArchiveRevision, owner: string): Expected => {
+  const type = page.type as PageType
+  const status = page.status as PageStatus
+  const contentBytes = utf8ByteLength(current.content)
+  const comments = page.comments.filter((comment) => comment.kind === 'comment')
   return compact({
     workspaceId: WORKSPACE_ID,
-    objectId: object.objectId,
-    kind: object.kind,
-    title: object.title,
-    // A purge takes the title index and the body's copy off the row; everything
-    // else, tombstones included, keeps them.
-    normalizedTitle: purged ? undefined : normalizeName(object.title),
-    snippet: purged ? undefined : snippet,
-    currentRevisionId: object.currentRevisionId,
-    createdByActorId: object.createdByActorId ? owner : undefined,
-    lastEditedByActorId: object.lastEditedByActorId ? owner : undefined,
-    tags,
-    createdAt: object.createdAt,
-    updatedAt: object.updatedAt,
-    deletedAt: object.deletedAt,
-    purgeState: object.purgeState,
-    // The change feed keeps tombstones deliberately; the kind listing and the
-    // title index do not.
+    pageId: page.pageId,
+    type,
+    status,
+    title: page.title,
+    normalizedTitle: normalizeName(page.title),
+    issueNumber: page.issueNumber,
+    currentRevisionId: page.currentRevisionId,
+    indexedRevisionId: page.currentRevisionId,
+    snippet: snippetOf(current.content),
+    contentBytes,
+    keywords: page.keywords.map((entry) => entry.keyword),
+    commentCount: comments.length,
+    activeCommentCount: comments.filter((comment) => comment.status === 'active').length,
+    createdByActorId: page.createdByActorId ? owner : undefined,
+    lastEditedByActorId: page.lastEditedByActorId ? owner : undefined,
+    createdAt: page.createdAt,
+    updatedAt: page.updatedAt,
+    deletedAt: page.deletedAt,
     wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
-    wsUpdatedSk: wsUpdatedSk(object.updatedAt, object.objectId),
-    ...(listed(object)
-      ? {
-          kindUpdatedPk: kindUpdatedPk(WORKSPACE_ID, kind),
-          kindUpdatedSk: kindUpdatedSk(object.updatedAt, object.objectId),
-          kindTitlePk: kindTitlePk(WORKSPACE_ID, kind),
-        }
-      : {}),
-    __typename: 'Object',
+    wsUpdatedSk: wsUpdatedSk(page.updatedAt, page.pageId),
+    ...(page.deletedAt
+      ? {}
+      : {
+          typeStatusPk: pageTypeStatusPk(WORKSPACE_ID, type, status),
+          typeStatusSk: pageTypeStatusSk(page.updatedAt, page.pageId),
+          titlePk: pageTitlePk(WORKSPACE_ID, type),
+          sizePk: pageSizePk(WORKSPACE_ID),
+          sizeSk: pageSizeSk(contentBytes, page.pageId),
+        }),
+    __typename: 'Page',
   })
 }
 
 /**
- * One object, and everything that belongs to it, into the deployment.
+ * One page, and everything that belongs to it, into the deployment.
  *
- * **Stoppable in the middle of one object**, which is the point of the deadline
- * being read between units rather than only between objects. A file whose
- * history is thousands of revisions long is more work than one invocation of a
- * Lambda has, and an import that could only save its place between objects
- * would begin that file again on every invocation and never reach the end of
- * it. Answers whether the object is finished, and whether anything was written.
- *
- * The bytes are walked from the start every time and the artifacts and
- * revisions from where the place says. That difference is not an oversight: a
- * byte unit's product is the version its copy landed as, which is read back from
- * S3, so the ones already done have to be looked at again — at one point read
- * and one head apiece, with the copy itself skipped because the checksum
- * already matches. Skipping the other two is the same trust `progress.at`
- * already asks for: the place was saved by this import, under its own lease,
- * against the ETag of the file it saved.
+ * **Stoppable in the middle of one page**, which is the point of the deadline
+ * being read between rows rather than only between pages. Answers whether the
+ * page is finished — its row written or found — and whether anything was
+ * written.
  */
-const importObject = async (
+const importPage = async (
   progress: Progress,
-  object: ArchiveObject,
+  page: ArchivePage,
   owner: string,
   deadline: number,
   save: () => Promise<void>,
 ): Promise<{ done: boolean; wrote: boolean }> => {
-  const where = { importId: progress.importId, objectId: object.objectId }
-  const chain = chainOf(object)
-  // Every actor the archive names, named as this deployment's owner — in the
-  // tags as much as in the actor fields. See `actors.ts`.
-  const tags = rewriteActorTags(object.tags, owner)
+  const where = { importId: progress.importId, pageId: page.pageId }
+  const chain = chainOf(page)
+  const current = chain.at(-1)!
+  const thread = threadOf(page)
+  const postings = postingOf(page, current)
+  const pageKey = workspacePageId(WORKSPACE_ID, page.pageId)
 
   const within =
-    progress.within?.objectId === object.objectId
+    progress.within?.pageId === page.pageId
       ? progress.within
-      : { objectId: object.objectId, bytes: 0, artifacts: 0, revisions: 0 }
+      : { pageId: page.pageId, revisions: 0, comments: 0, keywords: 0 }
   progress.within = within
 
   let wrote = false
-  /** Out of budget, with the place saved and the object unfinished. */
+  /** Out of budget, with the place saved and the page unfinished. */
   const suspend = async (): Promise<{ done: false; wrote: boolean }> => {
     await save()
     return { done: false, wrote }
   }
 
-  /*
-   * Bytes first, keyed by where they land.
-   *
-   * Two revisions of one file name the same artifact whenever a rename or a
-   * move carried the snapshot forward, and that is one key, one row and one
-   * copy — `ObjectBlob` is keyed by the destination key, so a second pass over
-   * it would be a second reservation of a key already live.
-   */
-  const wanted = new Map<string, Bytes>()
-  for (const revision of chain) {
-    for (const bytes of bytesOf(object, revision, { ...where, revisionId: revision.revisionId })) {
-      const already = wanted.get(bytes.s3Key)
-      if (already && already.checksumSha256 !== bytes.checksumSha256) {
-        throw failure(
-          `the archive names ${bytes.s3Key} with two different checksums`,
-          { ...where, s3Key: bytes.s3Key },
-        )
-      }
-      wanted.set(bytes.s3Key, bytes)
-    }
-  }
-
-  /*
-   * The units this invocation still has to do, and **only** those.
-   *
-   * Nothing is read or written for a unit an earlier invocation confirmed. That
-   * is not an optimisation: re-walking them cost a point read and a head
-   * apiece, and an object with enough of them spends a whole invocation on work
-   * that is already done and reaches the first undone unit never — the same
-   * shape of failure as stopping between objects, one level down.
-   *
-   * What re-walking bought was the version each copy landed as, which the rows
-   * below name. That is fetched one key at a time instead, at the moment a row
-   * needs it, by `versionOf`: a resumed invocation pays for the versions its
-   * own rows want and for no others. The place still records only a position —
-   * the version is never carried in it, and is always read back from S3.
-   */
-  const units = [...wanted.values()]
-  const heads = new Map<string, string>()
-  for (let i = within.bytes; i < units.length; i += 1) {
-    const bytes = units[i]!
-    heads.set(bytes.s3Key, await restoreBytes(progress, object.objectId, bytes, where))
-    within.bytes = i + 1
-    // The last one falls through: stopping there would save a place identical
-    // to the one the next step reaches anyway.
-    if (i + 1 < units.length && Date.now() >= deadline) return suspend()
-  }
-
-  const byKey = new Map(units.map((bytes) => [bytes.s3Key, bytes]))
-  /** The destination version of one key, read from S3 once and remembered for this run. */
-  const versionOf = async (s3Key: string): Promise<string> => {
-    const known = heads.get(s3Key)
-    if (known !== undefined) return known
-    const bytes = byKey.get(s3Key)
-    if (!bytes) throw failure(`nothing in this object names ${s3Key}`, { ...where, s3Key })
-    const put = await putBytes({
-      importId: progress.importId,
-      s3Key,
-      checksumSha256: bytes.checksumSha256,
-      sourcePath: bytes.sourcePath,
-      where: { ...where, s3Key },
-    })
-    if (put.copied) progress.counts.bytes += 1
-    heads.set(s3Key, put.versionId)
-    return put.versionId
-  }
-
-  // The rows that say what those bytes are, beside them and before the
-  // revisions that name them, for the reason `artifactRows` gives.
-  const artifacts = artifactRows(object, chain)
-  for (let i = within.artifacts; i < artifacts.length; i += 1) {
-    const row = await artifacts[i]!(owner, versionOf)
-    if (await restoreArtifact(progress, row, where)) wrote = true
-    within.artifacts = i + 1
-    if (Date.now() >= deadline) return suspend()
-  }
-
-  // The body of the current revision, for the snippet the object row carries.
-  let snippet: string | undefined
-  if (!object.purgeState) {
-    const current = chain.at(-1)!
-    if (current.contentSha256) {
-      const data = await readArchive(progress.importId, bytesPath(current.contentSha256))
-      if (!data) {
-        throw conflict(
-          `the archive's ${bytesPath(current.contentSha256)} is not in the bucket any more. Put the archive` +
-            ` back under ${prefixOf(progress.importId)} and invoke again`,
-          where,
-        )
-      }
-      snippet = snippetOf(data.toString('utf8'))
-    } else {
-      snippet = snippetOf(current.content ?? '')
-    }
-  }
-
   for (let i = within.revisions; i < chain.length; i += 1) {
     const revision = chain[i]!
-    const expected = revisionExpectation({
-      object,
-      revision,
-      owner,
-      // Asked of S3 only for a revision this invocation is about to look at,
-      // and only once per key however many revisions name it. A revision whose
-      // bytes the archive records as expired names no key here, and gets no
-      // version — which is what it had before any of this was lazy.
-      artifactVersionId:
-        revision.artifact && byKey.has(revision.artifact.s3Key)
-          ? await versionOf(revision.artifact.s3Key)
-          : undefined,
-    })
-    const { Item } = await db.send(
-      new GetCommand({
-        TableName: table('REVISION_TABLE'),
-        Key: { workspaceObjectId: workspaceObjectId(WORKSPACE_ID, object.objectId), revisionId: revision.revisionId },
-        ConsistentRead: true,
-      }),
-    )
-    const step = rowStep(`revision ${revision.revisionId}`, expected, Item as Record<string, unknown> | undefined)
-    if (step.do === 'conflict') throw conflict(step.reason, { ...where, revisionId: revision.revisionId })
-    if (step.do === 'write') {
-      try {
-        await db.send(
-          new PutCommand({
-            TableName: table('REVISION_TABLE'),
-            Item: expected as Record<string, unknown>,
-            ConditionExpression: 'attribute_not_exists(revisionId)',
-          }),
-        )
-      } catch (error) {
-        if (!isConditionFailed(error)) throw error
-        throw conflict(
-          `revision ${revision.revisionId} of object ${object.objectId} appeared while this import was writing it`,
-          { ...where, revisionId: revision.revisionId },
-        )
-      }
+    if (
+      await putOnce({
+        variable: 'PAGE_REVISION_TABLE',
+        key: { workspacePageId: pageKey, revisionId: revision.revisionId },
+        item: revisionRow(page, revision, owner),
+        what: `revision ${revision.revisionId} of page ${page.pageId}`,
+        where: { ...where, revisionId: revision.revisionId },
+      })
+    ) {
       progress.counts.revisions += 1
       wrote = true
     }
@@ -1261,301 +932,164 @@ const importObject = async (
     if (Date.now() >= deadline) return suspend()
   }
 
-  const { Item: existing } = await db.send(
-    new GetCommand({
-      TableName: table('OBJECT_TABLE'),
-      Key: { workspaceId: WORKSPACE_ID, objectId: object.objectId },
-      ConsistentRead: true,
-    }),
-  )
-  const commit = commitStep(
-    { objectId: object.objectId, createdAt: object.createdAt },
-    existing as Record<string, unknown> | undefined,
-  )
-  if (commit.do === 'conflict') throw conflict(commit.reason, where)
-  if (commit.do === 'done') {
-    progress.within = undefined
-    return { done: true, wrote }
+  for (let i = within.comments; i < thread.length; i += 1) {
+    const comment = thread[i]!
+    const sk = commentSk(comment.createdAt, comment.commentId)
+    if (
+      await putOnce({
+        variable: 'COMMENT_TABLE',
+        key: { workspacePageId: pageKey, commentSk: sk },
+        item: commentRow(page, comment, owner),
+        what: `${comment.kind} ${comment.commentId} on page ${page.pageId}`,
+        where: { ...where, commentSk: sk },
+      })
+    ) {
+      progress.counts.comments += 1
+      wrote = true
+    }
+    within.comments = i + 1
+    if (Date.now() >= deadline) return suspend()
   }
 
-  const items = commitActions(object, owner, snippet, tags)
-  if (items.length > MAX_TRANSACT_ACTIONS) {
-    throw failure(
-      `object ${object.objectId} needs ${items.length} actions to commit, and one transaction takes` +
-        ` ${MAX_TRANSACT_ACTIONS}. It carries ${tags.length} tags`,
-      { ...where, actions: items.length },
-    )
+  for (let i = within.keywords; i < postings.length; i += 1) {
+    const posting = postings[i]!
+    if (
+      await putOnce({
+        variable: 'PAGE_KEYWORD_TABLE',
+        key: { workspacePageId: pageKey, keyword: posting.keyword },
+        item: keywordRow(page, posting),
+        what: `keyword ${posting.keyword} of page ${page.pageId}`,
+        where: { ...where, keyword: posting.keyword },
+      })
+    ) {
+      progress.counts.keywords += 1
+      wrote = true
+    }
+    within.keywords = i + 1
+    if (Date.now() >= deadline) return suspend()
   }
 
-  try {
-    await db.send(new TransactWriteCommand({ TransactItems: items }))
-  } catch (error) {
-    if (!isTransactionCancelled(error) && !isConditionFailed(error)) throw error
-    throw conflict(
-      `object ${object.objectId} could not be committed: ${String((error as Error).message)}`,
+  // Last, because its presence is what makes the page exist to every reader.
+  if (
+    await putOnce({
+      variable: 'PAGE_TABLE',
+      key: { workspaceId: WORKSPACE_ID, pageId: page.pageId },
+      item: pageRow(page, current, owner),
+      what: `page ${page.pageId}`,
       where,
+    })
+  ) {
+    progress.counts.pages += 1
+    wrote = true
+  }
+  progress.within = undefined
+  return { done: true, wrote }
+}
+
+// ---------------------------------------------------------------------------
+// Names, tallies, counters
+// ---------------------------------------------------------------------------
+
+const nameRow = (name: ArchiveName): Expected => ({
+  workspaceId: WORKSPACE_ID,
+  name: name.name,
+  pageId: name.pageId,
+  createdAt: name.createdAt,
+  __typename: 'PageName',
+})
+
+const sequenceRow = (row: ArchiveSequence): Expected =>
+  compact({
+    workspaceId: WORKSPACE_ID,
+    name: row.name,
+    value: row.value,
+    completedAt: row.completedAt,
+    __typename: 'Sequence',
+  })
+
+/**
+ * A rebuilt tally, as a row: the counts, and the index keys the live writers'
+ * own rule (`keywordStatIndexKeys`) calls for. `version` starts at one, as the
+ * first `ADD` of a live tally leaves it.
+ */
+const keywordStatRow = (row: KeywordStatFacts): Expected =>
+  compact({
+    workspaceId: WORKSPACE_ID,
+    keyword: row.keyword,
+    count: row.count,
+    lastLinkedAt: row.lastLinkedAt,
+    hasDocument: row.hasDocument,
+    version: 1,
+    ...keywordStatIndexKeys(WORKSPACE_ID, row).set,
+    __typename: 'KeywordStat',
+  })
+
+/** A list file the archive must have, or a conflict that keeps the hold. */
+const requireList = async <T>(importId: string, path: string): Promise<T[]> => {
+  const value = await readArchiveJson<T[]>(importId, path)
+  if (!Array.isArray(value)) {
+    throw conflict(
+      `the archive's ${path} is not in the bucket any more. Put the archive back under ${prefixOf(importId)} and` +
+        ' invoke again',
+      { importId, path },
     )
   }
-  progress.counts.objects += 1
-  // Counted at the commit, which happens once per object however many
-  // invocations the object took, so a resumed run does not count them twice.
-  progress.counts.expiredBytes += chain.filter((revision) => revision.bytes === 'expired').length
-  progress.within = undefined
-  return { done: true, wrote: true }
+  return value
+}
+
+const requirePage = async (importId: string, pageId: string): Promise<ArchivePage> => {
+  const page = await readArchiveJson<ArchivePage>(importId, pagePath(pageId))
+  if (!page) {
+    throw conflict(
+      `the archive's ${pagePath(pageId)} is not in the bucket any more. Put the archive back under` +
+        ` ${prefixOf(importId)} and invoke again`,
+      { importId, pageId },
+    )
+  }
+  return page
 }
 
 /**
- * The `Artifact` rows the archive does not carry, rebuilt from the snapshots
- * that do — and written in a step of their own.
+ * The tallies this import writes: from the cache beside the archive, or
+ * counted from every page file and the document titles in `names.json`, and
+ * then cached.
  *
- * They used to ride in the object's commit transaction, which was wrong for a
- * reason that only shows up at size: a file replaced eighty times names eighty
- * artifacts, and eighty actions plus the row, the facet, the tags and the
- * finding rows is past the hundred a transaction takes. An `Artifact` row is
- * keyed by an id the archive carries, is written once and never changed, and is
- * of no use to a reader until the revision naming it exists — exactly like the
- * bytes it describes. So it belongs beside them, judged the same way: written
- * when absent, skipped when identical, and a conflict when it is neither.
- *
- * A row for bytes past their deadline is not written at all. DynamoDB's own TTL
- * took that row in the deployment the archive came from, which is the same
- * reason the archive has no bytes of it to carry.
+ * From the archive rather than from the rows already written, because the
+ * archive is what those rows were written from, and reading it again needs
+ * nothing but the bucket. The counting is `rebuildKeywordStats`, which a unit
+ * test holds to the rules of #124 §3.
  */
-type VersionOf = (s3Key: string) => Promise<string>
+const keywordStatsOf = async (importId: string, manifest: Manifest): Promise<KeywordStatFacts[]> => {
+  const cached = await readArchiveJson<KeywordStatFacts[]>(importId, KEYWORD_STATS)
+  if (cached) return cached
 
-const artifactRows = (
-  object: ArchiveObject,
-  chain: readonly ArchiveRevision[],
-): ((owner: string, versionOf: VersionOf) => Promise<Expected>)[] => {
-  const seen = new Set<string>()
-  const rows: ((owner: string, versionOf: VersionOf) => Promise<Expected>)[] = []
-  for (const revision of chain) {
-    const artifact = revision.artifact
-    if (!artifact || revision.bytes === 'expired' || seen.has(artifact.artifactId)) continue
-    seen.add(artifact.artifactId)
-    // Built when it is wanted rather than up front, because the version is the
-    // one field that has to be asked of S3 and only a row about to be written
-    // should pay for it.
-    rows.push(async (owner, versionOf) =>
-      compact({
-        artifactId: artifact.artifactId,
-        workspaceId: WORKSPACE_ID,
-        objectId: object.objectId,
-        memberId: owner,
-        s3Key: artifact.s3Key,
-        versionId: await versionOf(artifact.s3Key),
-        size: artifact.size,
-        checksumSha256: artifact.checksumSha256,
-        declaredMimeType: artifact.declaredMimeType,
-        state: 'committed',
-        retention: artifact.s3Key.startsWith('ephemeral/') ? 'ephemeral' : 'permanent',
-        expiresAt: artifact.expiresAt,
-        expiresAtEpoch: artifact.expiresAt ? epochSeconds(artifact.expiresAt) : undefined,
-        createdAt: revision.createdAt,
-        __typename: 'Artifact',
-      }),
-    )
+  const postings: { keyword: string; linkedAt: string }[][] = []
+  for (const pageId of pageIdsOf(manifest.files)) {
+    const page = await requirePage(importId, pageId)
+    postings.push(postingOf(page, chainOf(page).at(-1)!))
   }
+  const titles = (await requireList<ArchiveName>(importId, NAMES_PATH))
+    .filter((row) => row.name.startsWith('t:'))
+    .map((row) => row.name.slice('t:'.length))
+  const rows = rebuildKeywordStats(postings, titles)
+  await s3.send(
+    new PutObjectCommand({
+      Bucket: bucket(),
+      Key: `${prefixOf(importId)}${KEYWORD_STATS}`,
+      Body: JSON.stringify(rows),
+      ContentType: 'application/json',
+    }),
+  )
+  console.log(JSON.stringify({ event: 'import.keywords_counted', importId, keywords: rows.length }))
   return rows
 }
 
-/** One of those rows, written or recognised. Answers whether it was written. */
-const restoreArtifact = async (
-  progress: Progress,
-  expected: Expected,
-  where: Record<string, unknown>,
-): Promise<boolean> => {
-  const artifactId = String(expected.artifactId)
-  const at = { ...where, artifactId }
-  const { Item } = await db.send(
-    new GetCommand({
-      TableName: table('ARTIFACT_TABLE'),
-      Key: { artifactId },
-      ConsistentRead: true,
-    }),
-  )
-  const step = rowStep(`artifact ${artifactId}`, expected, Item as Record<string, unknown> | undefined)
-  if (step.do === 'conflict') throw conflict(step.reason, at)
-  if (step.do === 'done') return false
-  try {
-    await db.send(
-      new PutCommand({
-        TableName: table('ARTIFACT_TABLE'),
-        Item: expected as Record<string, unknown>,
-        ConditionExpression: 'attribute_not_exists(artifactId)',
-      }),
-    )
-  } catch (error) {
-    if (!isConditionFailed(error)) throw error
-    throw conflict(`artifact ${artifactId} appeared while this import was writing it`, at)
-  }
-  progress.counts.artifacts += 1
-  return true
-}
-
-/**
- * Everything one object's commit writes, in one transaction.
- *
- * What is in it, and therefore how big it can get: the `Object` row, at most one
- * facet, one `ObjectTag` row per tag, one `FindingCurrent` row per anchor-and-
- * type pair the object claims, and the tick on its parent's child count. The
- * tag budget caps the third at forty and `MAX_FINDING_INDEX_ROWS` the fourth at
- * five, so the ceiling is forty-eight against a hundred — which is why the bytes
- * and the `Artifact` rows, neither of which is bounded by anything, are written
- * before this rather than inside it. The check on the assembled list stays all
- * the same: counting what is actually being sent is the only count that cannot
- * be out of step with it.
- */
-const commitActions = (
-  object: ArchiveObject,
-  owner: string,
-  snippet: string | undefined,
-  tags: readonly string[],
-): NonNullable<TransactWriteCommandInput['TransactItems']> => {
-  const objectId = object.objectId
-  const keys = findingKeysOf(object.kind, tags)
-  const findingRows = findingIndexFits(tags.length, keys.length) ? keys : []
-
-  return [
-    {
-      Put: {
-        TableName: table('OBJECT_TABLE'),
-        Item: objectExpectation(object, owner, snippet, tags) as Record<string, unknown>,
-        // The whole transaction turns on this one: a second invocation that got
-        // past the read above cannot add a second tick to the parent's count.
-        ConditionExpression: 'attribute_not_exists(objectId)',
-      },
-    },
-    ...(object.task
-      ? [
-          {
-            Put: {
-              TableName: table('TASK_FACET_TABLE'),
-              Item: compact({
-                workspaceId: WORKSPACE_ID,
-                objectId,
-                status: object.task.status,
-                dueAt: object.task.dueAt,
-                priority: object.task.priority,
-                completedAt: object.task.completedAt,
-                /*
-                 * A tombstoned task keeps its facet and loses its place in
-                 * `byStatusDue`, exactly as `deleteObject` leaves it: the index
-                 * is sparse, and a tombstone is not owed by anybody.
-                 *
-                 * `seq` is the item's position within the write that created a
-                 * task, and only `capture` ever writes more than one. The
-                 * archive does not record it — a sort key is an index key, and
-                 * index keys are rebuilt rather than carried — so tasks
-                 * captured together come back ordered by id among themselves
-                 * instead of by the order they were captured in. Everything
-                 * else about them is exact.
-                 */
-                ...(listed(object)
-                  ? {
-                      statusDuePk: statusDuePk(WORKSPACE_ID, object.task.status as TaskStatus),
-                      statusDueSk: statusDueSk(object.task.dueAt, object.createdAt, 0, objectId),
-                    }
-                  : {}),
-                __typename: 'TaskFacet',
-              }),
-            },
-          },
-        ]
-      : []),
-    ...(object.file
-      ? [
-          {
-            Put: {
-              TableName: table('FILE_FACET_TABLE'),
-              Item: compact({
-                workspaceId: WORKSPACE_ID,
-                objectId,
-                parentObjectId: object.file.parentObjectId,
-                normalizedName: object.file.normalizedName,
-                // Counted up by the children as they commit, never copied: the
-                // archive's number is what the source believed, and this one is
-                // what the children actually are.
-                ...(object.kind === 'directory' ? { childCount: 0 } : {}),
-                currentArtifactId: object.file.currentArtifactId,
-                declaredMimeType: object.file.declaredMimeType,
-                size: object.file.size,
-                ...(object.file.normalizedName && listed(object) && object.file.parentObjectId
-                  ? {
-                      parentNamePk: parentNamePk(WORKSPACE_ID, object.file.parentObjectId),
-                      parentNameSk: parentNameSk(object.file.normalizedName, objectId),
-                    }
-                  : {}),
-                __typename: 'FileFacet',
-              }),
-            },
-          },
-        ]
-      : []),
-    ...tags.map((tag) => ({
-      Put: {
-        TableName: table('OBJECT_TAG_TABLE'),
-        Item: {
-          workspaceObjectId: workspaceObjectId(WORKSPACE_ID, objectId),
-          tag,
-          workspaceId: WORKSPACE_ID,
-          objectId,
-          tagPk: tagPk(WORKSPACE_ID, tag),
-          tagSk: tagSk(object.updatedAt, objectId),
-          updatedAt: object.updatedAt,
-          __typename: 'ObjectTag',
-        },
-      },
-    })),
-    ...findingRows.map((key) => ({
-      Put: {
-        TableName: table('FINDING_CURRENT_TABLE'),
-        Item: {
-          findingPk: findingCurrentPk(WORKSPACE_ID, key.anchor, key.type, key.subject),
-          objectId,
-          workspaceId: WORKSPACE_ID,
-          anchor: key.anchor,
-          type: key.type,
-          subject: key.subject,
-          updatedAt: object.updatedAt,
-          __typename: 'FindingCurrent',
-        },
-      },
-    })),
-    ...(object.file?.parentObjectId && listed(object)
-      ? [
-          {
-            Update: {
-              TableName: table('FILE_FACET_TABLE'),
-              Key: { workspaceId: WORKSPACE_ID, objectId: object.file.parentObjectId },
-              UpdateExpression: 'ADD childCount :one',
-              ConditionExpression: 'attribute_exists(objectId)',
-              ExpressionAttributeValues: { ':one': 1 },
-            },
-          },
-        ]
-      : []),
-  ]
-}
-
-// ---------------------------------------------------------------------------
-// The run
-// ---------------------------------------------------------------------------
-
-const objectIdsOf = (manifest: Manifest): string[] =>
-  manifest.files
-    .map((file) => file.path)
-    .filter((path) => /^objects\/[^/]+\.json$/.test(path))
-    .map((path) => path.slice('objects/'.length, -'.json'.length))
-    .sort()
-
-const freshProgress = (importId: string, manifest: Manifest): Progress => ({
+const freshProgress = (importId: string): Progress => ({
   importId,
   startedAt: new Date().toISOString(),
   invocation: newId(),
   savedAt: new Date().toISOString(),
-  step: 'order',
-  parents: Object.fromEntries(objectIdsOf(manifest).map((objectId) => [objectId, ''])),
+  step: 'pages',
   at: 0,
   counts: zeroCounts(),
 })
@@ -1567,7 +1101,7 @@ const freshProgress = (importId: string, manifest: Manifest): Progress => ({
  * that a refusal for it leaves no hold behind and no trace in the deployment.
  * Then the hold. Then the two questions asked again — one active member, nothing
  * but the root — because between the first asking and the hold somebody could
- * have signed up or written a note, and after the hold nobody can.
+ * have signed up or written a page, and after the hold nobody can.
  */
 const beginImport = async (
   importId: string,
@@ -1584,6 +1118,9 @@ const beginImport = async (
         ' `aws s3 sync` and invoke again',
       { reason: 'no-archive', importId },
     )
+  }
+  if (manifest.formatVersion === PRE_WIKI_FORMAT_VERSION) {
+    throw refuse(PRE_WIKI_REFUSAL, { reason: 'pre-wiki-format', importId, formatVersion: manifest.formatVersion })
   }
   if (manifest.formatVersion !== FORMAT_VERSION) {
     throw refuse(
@@ -1661,12 +1198,12 @@ const beginImport = async (
   /*
    * The hold is up; now wait for everything that was already writing to stop.
    *
-   * The fence a write carries is a condition inside its own transaction, so a
-   * write that reaches its transaction from here on is refused. What that
-   * cannot reach is a request that passed the door check a moment *before* the
-   * hold existed and has not sent its transaction yet — nothing in that
-   * transaction mentions the hold, and no check made afterwards can see a write
-   * that has not landed.
+   * A page write asks the import gate before it sends (#118 §8-17), and an
+   * issue number or the seed pages' row asks before it is written (#124 §3.1),
+   * so a write that asks from here on is refused. What that cannot reach is a
+   * request that asked a moment *before* the hold existed and has not sent its
+   * write yet — nothing in that write mentions the hold, and no check made
+   * afterwards can see a write that has not landed.
    *
    * What bounds it is the writer's own life: `IMPORT_SETTLE_MS`. After that
    * long, every request that was in flight when the hold went up has committed
@@ -1759,11 +1296,11 @@ const finishSettling = async (
     )
   }
 
-  const progress = freshProgress(importId, manifest)
+  const progress = freshProgress(importId)
   progress.invocation = owner
   const etag = await saveProgress(progress, undefined)
-  console.log(JSON.stringify({ event: 'import.started', importId, objects: Object.keys(progress.parents).length }))
-  return proceed({ progress, etag }, owner, deadline)
+  console.log(JSON.stringify({ event: 'import.started', importId, pages: pageIdsOf(manifest.files).length }))
+  return proceed({ progress, etag }, manifest, owner, deadline)
 }
 
 /**
@@ -1788,7 +1325,7 @@ const abandonFreshHold = async (importId: string): Promise<void> => {
  * Neither the wait nor the emptiness check happens here, and that is not an
  * omission: being in `importing` at all is the proof that both were done, and
  * asking again would be asking of a deployment that now holds the archive's own
- * objects. A lost place is answered by replaying against what is actually
+ * pages. A lost place is answered by replaying against what is actually
  * there — see `proceed` — which is what keeps a part-restored deployment
  * resumable.
  */
@@ -1815,15 +1352,15 @@ const continueImport = async (
   const saved = await readProgress(importId)
   if (saved) {
     saved.progress.invocation = owner
-    return proceed(saved, owner, deadline)
+    return proceed(saved, manifest, owner, deadline)
   }
   // The place is a convenience, not the truth: every step is judged against the
   // deployment itself, so a lost `progress.json` costs a walk from the start
   // rather than the import.
   console.log(JSON.stringify({ event: 'import.progress_rebuilt', importId }))
-  const fresh = freshProgress(importId, manifest)
+  const fresh = freshProgress(importId)
   fresh.invocation = owner
-  return proceed({ progress: fresh, etag: undefined }, owner, deadline)
+  return proceed({ progress: fresh, etag: undefined }, manifest, owner, deadline)
 }
 
 const suspended = (progress: Progress, written: number): ImportResult => {
@@ -1833,74 +1370,124 @@ const suspended = (progress: Progress, written: number): ImportResult => {
     importId: progress.importId,
     phase: 'importing',
     step: progress.step,
-    objectsWritten: written,
+    pagesWritten: written,
     counts: progress.counts,
   }
 }
 
-const proceed = async (saved: Saved, owner: string, deadline: number): Promise<ImportResult> => {
+const proceed = async (
+  saved: Saved,
+  manifest: Manifest,
+  owner: string,
+  deadline: number,
+): Promise<ImportResult> => {
   const { progress } = saved
+  const { importId } = progress
   let etag = saved.etag
   let written = 0
 
   const save = async () => {
-    await assertStillImporting(progress.importId, owner)
+    await assertStillImporting(importId, owner)
     etag = await saveProgress(progress, etag)
   }
-
-  if (progress.step === 'order') {
-    // Which object is whose child, read once, so that the walk below can put
-    // parents first without asking again.
-    let read = 0
-    for (const objectId of Object.keys(progress.parents).sort()) {
-      if (progress.parents[objectId] !== '') continue
-      const object = await readArchiveJson<ArchiveObject>(progress.importId, objectPath(objectId))
-      if (!object) {
-        throw conflict(
-          `the archive's ${objectPath(objectId)} is not in the bucket any more. Put the archive back under` +
-            ` ${prefixOf(progress.importId)} and invoke again`,
-          { importId: progress.importId, objectId },
-        )
-      }
-      progress.parents[objectId] = object.file?.parentObjectId ?? ROOT_OBJECT_ID
-      read += 1
-      if (read % ORDER_PAGE === 0) {
-        await save()
-        if (Date.now() >= deadline) return suspended(progress, written)
-      }
-    }
-    progress.step = 'objects'
+  /** Moves on to the next step, at its start, and says whether there is budget left to begin it. */
+  const advance = async (step: Step): Promise<boolean> => {
+    progress.step = step
     progress.at = 0
     await save()
-    if (Date.now() >= deadline) return suspended(progress, written)
+    return Date.now() < deadline
   }
 
-  if (progress.step === 'objects') {
+  if (progress.step === 'pages') {
     const ownerId = await soleOwner()
-    const order = orderObjects(progress.parents)
-    while (progress.at < order.length) {
-      const objectId = order[progress.at]!
-      const object = await readArchiveJson<ArchiveObject>(progress.importId, objectPath(objectId))
-      if (!object) {
-        throw conflict(
-          `the archive's ${objectPath(objectId)} is not in the bucket any more. Put the archive back under` +
-            ` ${prefixOf(progress.importId)} and invoke again`,
-          { importId: progress.importId, objectId },
-        )
-      }
-      const done = await importObject(progress, object, ownerId, deadline, save)
+    const pageIds = pageIdsOf(manifest.files)
+    while (progress.at < pageIds.length) {
+      const page = await requirePage(importId, pageIds[progress.at]!)
+      const done = await importPage(progress, page, ownerId, deadline, save)
       if (done.wrote) written += 1
-      // Not finished, and its place inside the object is saved: the next
-      // invocation carries that object on rather than beginning it again.
+      // Not finished, and its place inside the page is saved: the next
+      // invocation carries that page on rather than beginning it again.
       if (!done.done) return suspended(progress, written)
       progress.at += 1
-      progress.within = undefined
       await save()
       if (Date.now() >= deadline) return suspended(progress, written)
     }
-    progress.step = 'finish'
-    await save()
-    if (Date.now() >= deadline) return suspended(progress, written)
+    if (!(await advance('names'))) return suspended(progress, written)
+  }
+
+  /*
+   * The three lists after the pages — names, tallies, counters — each written
+   * row by row from where the place says, with the clock read after every row
+   * so that every invocation moves by at least one.
+   */
+  const writeList = async <T>(
+    rows: readonly T[],
+    write: (row: T) => Promise<boolean>,
+    counted: keyof ImportCounts,
+  ): Promise<boolean> => {
+    while (progress.at < rows.length) {
+      if (await write(rows[progress.at]!)) progress.counts[counted] += 1
+      progress.at += 1
+      if (Date.now() >= deadline) {
+        await save()
+        return false
+      }
+    }
+    return true
+  }
+
+  if (progress.step === 'names') {
+    const names = await requireList<ArchiveName>(importId, NAMES_PATH)
+    const done = await writeList(
+      names,
+      (name) =>
+        putOnce({
+          variable: 'PAGE_NAME_TABLE',
+          key: { workspaceId: WORKSPACE_ID, name: name.name },
+          item: nameRow(name),
+          what: `name ${name.name}`,
+          where: { importId, name: name.name },
+        }),
+      'names',
+    )
+    if (!done) return suspended(progress, written)
+    if (!(await advance('keywords'))) return suspended(progress, written)
+  }
+
+  if (progress.step === 'keywords') {
+    const stats = await keywordStatsOf(importId, manifest)
+    const done = await writeList(
+      stats,
+      (row) =>
+        putOnce({
+          variable: 'KEYWORD_STAT_TABLE',
+          key: { workspaceId: WORKSPACE_ID, keyword: row.keyword },
+          item: keywordStatRow(row),
+          what: `the tally for ${row.keyword}`,
+          where: { importId, keyword: row.keyword },
+        }),
+      'keywordStats',
+    )
+    if (!done) return suspended(progress, written)
+    if (!(await advance('sequence'))) return suspended(progress, written)
+  }
+
+  if (progress.step === 'sequence') {
+    const sequences = await requireList<ArchiveSequence>(importId, SEQUENCE_PATH)
+    const done = await writeList(
+      sequences,
+      (row) =>
+        putOnce({
+          variable: 'SEQUENCE_TABLE',
+          key: { workspaceId: WORKSPACE_ID, name: row.name },
+          item: sequenceRow(row),
+          what: `the ${row.name} sequence`,
+          where: { importId, name: row.name },
+        }),
+      'sequences',
+    )
+    if (!done) return suspended(progress, written)
+    if (!(await advance('finish'))) return suspended(progress, written)
   }
 
   const ownerId = await soleOwner()
@@ -1908,22 +1495,20 @@ const proceed = async (saved: Saved, owner: string, deadline: number): Promise<I
   await restoreWorkspace(progress, ownerId)
   // The last question, and the one that does not depend on having fenced every
   // writer: is this deployment the archive and nothing else?
-  await assertNothingOutsideArchive(progress)
+  await assertNothingOutsideArchive(progress, manifest)
   await save()
 
   try {
-    await db.send(new UpdateCommand(advanceTransferHold({ transferId: progress.importId, step: 'importing->cleanup' })))
+    await db.send(new UpdateCommand(advanceTransferHold({ transferId: importId, step: 'importing->cleanup' })))
   } catch (error) {
     if (!isConditionFailed(error)) throw error
-    throw conflict(`import ${progress.importId} left phase importing before its last step was recorded`, {
-      importId: progress.importId,
-    })
+    throw conflict(`import ${importId} left phase importing before its last step was recorded`, { importId })
   }
-  console.log(JSON.stringify({ event: 'import.restored', importId: progress.importId, counts: progress.counts }))
+  console.log(JSON.stringify({ event: 'import.restored', importId, counts: progress.counts }))
   // Straight on into the cleanup, still under this invocation's lease: the
   // phase moved but the claim did not, so there is nothing to take again.
-  const cleaned = await runCleanup(progress.importId, owner, deadline)
-  return { ...cleaned, objectsWritten: written, counts: progress.counts }
+  const cleaned = await runCleanup(importId, owner, deadline)
+  return { ...cleaned, pagesWritten: written, counts: progress.counts }
 }
 
 /**
@@ -1931,7 +1516,7 @@ const proceed = async (saved: Saved, owner: string, deadline: number): Promise<I
  * away.
  *
  * Walked in sort-key order and resumed from the last one written, for the same
- * reason an object is: a workspace with tens of thousands of purges behind it
+ * reason a page is: a workspace with tens of thousands of purges behind it
  * is more of this than one invocation has, and starting from the top every time
  * would mean never reaching the bottom. Answers whether it got to the end.
  */
@@ -1991,50 +1576,116 @@ const restoreAudit = async (
   return true
 }
 
+/** Every row of this workspace's partition of a base table, strongly. */
+const workspaceRows = async (variable: string, projection?: string): Promise<Record<string, unknown>[]> => {
+  const rows: Record<string, unknown>[] = []
+  let startKey: Record<string, unknown> | undefined
+  do {
+    const page = await db.send(
+      new QueryCommand({
+        TableName: table(variable),
+        KeyConditionExpression: 'workspaceId = :ws',
+        ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+        ...(projection ? { ProjectionExpression: projection } : {}),
+        ConsistentRead: true,
+        ExclusiveStartKey: startKey,
+      }),
+    )
+    rows.push(...((page.Items ?? []) as Record<string, unknown>[]))
+    startKey = page.LastEvaluatedKey as Record<string, unknown> | undefined
+  } while (startKey)
+  return rows
+}
+
 /**
  * That nothing has appeared in the deployment that the archive does not carry.
  *
  * The last thing asked before the archive is taken out of the bucket, and the
- * one check that does not depend on having guessed every way in. Ordinary
- * writes are fenced on this import's own hold, so a note written while it ran
- * is refused — but the fence was added to the writers this code knows about,
- * and "the deployment holds only what was restored" is the completion condition
- * itself. So it is asked of the deployment rather than inferred from the
- * writers, and the import stops short of `cleanup` if the answer is no: the
- * hold stays, the archive stays, and what is extra is named.
+ * one check that does not depend on having guessed every way in. Page writes
+ * ask the import gate before they send, and the issue counter and the seed
+ * pages' row ask it before they write (#124 §3.1) — but the gate is sound only
+ * because of the settling window, and "the deployment holds only what was
+ * restored" is the completion condition itself (#118 §8-21). So it is asked of
+ * the deployment rather than inferred from the writers, and the import stops
+ * short of `cleanup` if the answer is no: the hold stays, the archive stays,
+ * and what is extra is named.
+ *
+ * What is asked, and why it is enough:
+ *
+ * - **`Page`**: every row is a page the archive carries, and none has a
+ *   `writeCount`. This import writes none, and every transaction that writes
+ *   a page's revisions, comments or status adds one — so a write that slipped
+ *   past the gate onto a restored page shows here, and one that made a new page
+ *   shows as a page the archive does not carry. That is why the three tables
+ *   keyed by a page are not scanned: nothing writes them without writing a
+ *   page row in the same transaction, apart from the keyword catch-up, which
+ *   only works on a page whose row says it is behind.
+ * - **`PageName`** and **`Sequence`**: exactly the archive's rows. A drawn
+ *   issue number or a seeding that finished here is a row that differs.
+ * - **`KeywordStat`**: exactly the keywords this import counted, each still at
+ *   the `version` it was written with, which any live tally would have moved.
+ * - **`Object`**: nothing but the root directory, until stage 3.
  */
-const assertNothingOutsideArchive = async (progress: Progress): Promise<void> => {
-  const carried = new Set(Object.keys(progress.parents))
+const assertNothingOutsideArchive = async (progress: Progress, manifest: Manifest): Promise<void> => {
+  const { importId } = progress
   const extra: string[] = []
+
+  const carried = new Set(pageIdsOf(manifest.files))
+  for (const row of await workspaceRows('PAGE_TABLE', 'pageId, writeCount')) {
+    const pageId = String(row.pageId)
+    if (!carried.has(pageId)) extra.push(`page ${pageId}, which the archive does not carry`)
+    else if (row.writeCount !== undefined) extra.push(`page ${pageId}, written to since this import restored it`)
+  }
+
+  const names = new Map(
+    (await requireList<ArchiveName>(importId, NAMES_PATH)).map((name) => [name.name, name.pageId]),
+  )
+  for (const row of await workspaceRows('PAGE_NAME_TABLE')) {
+    const name = String(row.name)
+    if (names.get(name) !== String(row.pageId)) extra.push(`the name ${name}, for page ${String(row.pageId)}`)
+  }
+
+  const sequences = new Map(
+    (await requireList<ArchiveSequence>(importId, SEQUENCE_PATH)).map((row) => [row.name, sequenceRow(row)]),
+  )
+  for (const row of await workspaceRows('SEQUENCE_TABLE')) {
+    const name = String(row.name)
+    const expected = sequences.get(name)
+    if (!expected || rowStep(name, expected, row).do !== 'done') {
+      extra.push(`the ${name} sequence, ${JSON.stringify({ value: row.value, completedAt: row.completedAt })}`)
+    }
+  }
+
+  const keywords = new Set((await keywordStatsOf(importId, manifest)).map((row) => row.keyword))
+  for (const row of await workspaceRows('KEYWORD_STAT_TABLE')) {
+    const keyword = String(row.keyword)
+    if (!keywords.has(keyword) || row.version !== 1) extra.push(`the tally for ${keyword}`)
+  }
+
   let startKey: Record<string, unknown> | undefined
   do {
     const page = await db.send(
       new ScanCommand({
         TableName: table('OBJECT_TABLE'),
         ProjectionExpression: 'workspaceId, objectId',
-        // Strongly, for the reason `assertEmpty` is: this is a question about
-        // absence, asked at the last moment it can still be acted on.
         ConsistentRead: true,
         ExclusiveStartKey: startKey,
         Limit: 100,
       }),
     )
     for (const item of page.Items ?? []) {
-      if (String(item.workspaceId) !== WORKSPACE_ID) continue
-      const objectId = String(item.objectId)
-      if (objectId === ROOT_OBJECT_ID || carried.has(objectId)) continue
-      if (extra.length < 20) extra.push(objectId)
+      if (String(item.workspaceId) !== WORKSPACE_ID || String(item.objectId) === ROOT_OBJECT_ID) continue
+      extra.push(`object ${String(item.objectId)}`)
     }
     startKey = page.LastEvaluatedKey as Record<string, unknown> | undefined
   } while (startKey)
 
   if (extra.length === 0) return
   throw conflict(
-    `this deployment holds ${extra.length === 20 ? 'at least 20' : String(extra.length)} object(s) the` +
-      ` archive does not carry (${extra.slice(0, 5).join(', ')}${extra.length > 5 ? ', …' : ''}), so it is` +
-      ' not the workspace the archive describes. The hold and the archive both stay. Remove what does not' +
-      ' belong and invoke again, or start again from an empty deployment',
-    { reason: 'not-only-the-archive', importId: progress.importId, extra: extra.slice(0, 5) },
+    `this deployment holds ${extra.length} thing(s) the archive does not carry (${extra.slice(0, 5).join('; ')}` +
+      `${extra.length > 5 ? '; …' : ''}), so it is not the workspace the archive describes. The hold and the` +
+      ' archive both stay. Remove what does not belong and invoke again, or start again from an empty deployment',
+    { reason: 'not-only-the-archive', importId, extra: extra.slice(0, 5) },
   )
 }
 
@@ -2179,7 +1830,7 @@ const requireImportId = (importId: unknown): string => {
  *
  * Exported with the deadline as a parameter, as the export and the backfill are,
  * so a test can hand it one that has already passed and watch every invocation
- * still move by at least one object.
+ * still move by at least one row.
  */
 export const runImport = async (event: ImportEvent, deadline: number): Promise<ImportResult> => {
   const mode = event.mode ?? 'import'
@@ -2231,8 +1882,8 @@ export const runImport = async (event: ImportEvent, deadline: number): Promise<I
  * `{ importId }` starts an import of the archive under `imports/{importId}/`,
  * and carries it on; invoke it again until it answers `complete: true`, at which
  * point the archive has been taken out of the bucket and the workspace is no
- * longer held. Then run `backfill-blobs` until it says complete, which is what
- * rebuilds the tag counts.
+ * longer held. Nothing needs running afterwards: the keyword tallies are rebuilt
+ * by the import itself.
  */
 export const handler = async (event: ImportEvent = {}): Promise<ImportResult> =>
   runImport(event ?? {}, Date.now() + BUDGET_MS)

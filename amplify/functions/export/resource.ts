@@ -12,10 +12,11 @@ import { LOG_RETENTION } from '../../shared/logging'
  * the workspace's transfer hold keeps every purge out, so leaving one there is
  * a decision with a cost, and nothing here makes it on the owner's behalf.
  *
- * The longest timeout Lambda offers, and a budget under it, because every run
- * is a `Scan` of `Object` and a copy of every stretch of bytes history names.
- * It keeps its place in the archive's own `progress.json`, so running out of
- * time costs another invocation rather than the work.
+ * The longest timeout Lambda offers, and a budget under it, because a run reads
+ * every page with its whole history and thread. It keeps its place in the
+ * archive's own `progress.json` — inside a page too, when one page is longer
+ * than an invocation — so running out of time costs another invocation rather
+ * than the work.
  */
 export const exportWorkspace = defineFunction({
   name: 'export-workspace',

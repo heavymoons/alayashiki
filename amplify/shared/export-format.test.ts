@@ -2,153 +2,150 @@ import { describe, expect, it } from 'vitest'
 
 import {
   FORMAT_VERSION,
-  bytesPath,
+  PRE_WIKI_REFUSAL,
   markdownIndex,
-  objectMarkdown,
-  objectPath,
+  nameProblems,
+  pageMarkdown,
+  pagePath,
+  pageProblems,
+  sequenceProblems,
   serialise,
   sha256Hex,
-  treePath,
-  treeProblems,
   verifyArchive,
 } from './export-format'
-import type { ArchiveCounts, ArchiveObject, Manifest, MarkdownNode, TreeNode } from './export-format'
-import { MAX_ANCESTOR_HOPS } from './constants'
+import type { ArchiveCounts, ArchiveName, ArchivePage, ArchiveSequence, Manifest } from './export-format'
+
+type Files = Map<string, Buffer>
 
 /**
  * The verifier, one rule at a time.
  *
- * Each case starts from an archive that passes and breaks exactly one thing,
- * then asks that the answer names that thing and where. An archive that merely
- * fails would pass a verifier that failed everything; what is being pinned is
- * that each rule is there, and that it says which file.
+ * Every case starts from an archive that verifies and breaks exactly one thing,
+ * so a case that passes says that rule is checked, and a regression in one rule
+ * fails one case rather than all of them.
  */
 
-type Files = Map<string, Buffer>
+const document = (): ArchivePage => ({
+  pageId: 'p-doc',
+  type: 'document',
+  status: 'active',
+  title: 'Home',
+  currentRevisionId: 'r2',
+  createdAt: '2026-10-01T00:00:00.000Z',
+  updatedAt: '2026-10-03T00:00:00.000Z',
+  createdByActorId: 'a',
+  lastEditedByActorId: 'a',
+  commentCount: 2,
+  activeCommentCount: 1,
+  keywords: [{ keyword: 'design', linkedAt: '2026-10-02T00:00:00.000Z' }, { keyword: '#1' }],
+  revisions: [
+    { revisionId: 'r1', title: 'Home', type: 'document', content: 'first', createdAt: '2026-10-01T00:00:00.000Z', createdByActorId: 'a' },
+    {
+      revisionId: 'r2',
+      parentRevisionId: 'r1',
+      title: 'Home',
+      type: 'document',
+      content: 'see [[Design]] and #1',
+      createdAt: '2026-10-02T00:00:00.000Z',
+      createdByActorId: 'a',
+    },
+  ],
+  comments: [
+    {
+      commentId: 'c1',
+      kind: 'comment',
+      body: 'taken in',
+      status: 'inactive',
+      resolvedRevisionId: 'r2',
+      hiddenAt: '2026-10-02T00:00:00.000Z',
+      hiddenByActorId: 'a',
+      createdAt: '2026-10-01T12:00:00.000Z',
+      createdByActorId: 'a',
+    },
+    { commentId: 'c2', kind: 'comment', body: 'still open', status: 'active', createdAt: '2026-10-03T00:00:00.000Z', createdByActorId: 'a' },
+  ],
+})
 
-const fileBytes = Buffer.from('the bytes of a file')
-const bodyBytes = Buffer.from('x'.repeat(70_000))
-const fileSha = sha256Hex(fileBytes)
-const bodySha = sha256Hex(bodyBytes)
+const issue = (): ArchivePage => ({
+  pageId: 'p-issue',
+  type: 'issue',
+  status: 'inactive',
+  title: 'Fix it',
+  issueNumber: 1,
+  currentRevisionId: 'r1',
+  createdAt: '2026-10-01T00:00:00.000Z',
+  updatedAt: '2026-10-04T00:00:00.000Z',
+  createdByActorId: 'a',
+  lastEditedByActorId: 'a',
+  commentCount: 0,
+  activeCommentCount: 0,
+  keywords: [],
+  revisions: [{ revisionId: 'r1', title: 'Fix it', type: 'issue', content: 'broken', createdAt: '2026-10-01T00:00:00.000Z', createdByActorId: 'a' }],
+  comments: [
+    { commentId: 'e1', kind: 'event', body: 'status: active → inactive', fromStatus: 'active', toStatus: 'inactive', createdAt: '2026-10-02T00:00:00.000Z', createdByActorId: 'a' },
+    { commentId: 'e2', kind: 'event', body: 'status: inactive → active', fromStatus: 'inactive', toStatus: 'active', createdAt: '2026-10-03T00:00:00.000Z', createdByActorId: 'a' },
+    { commentId: 'e3', kind: 'event', body: 'status: active → inactive', fromStatus: 'active', toStatus: 'inactive', createdAt: '2026-10-04T00:00:00.000Z', createdByActorId: 'a' },
+  ],
+})
 
-const baseObjects = (): ArchiveObject[] => [
-  {
-    objectId: 'dir-1',
-    kind: 'directory',
-    title: 'docs',
-    tags: [],
-    currentRevisionId: 'd-r1',
-    createdAt: '2026-09-01T00:00:00.000Z',
-    updatedAt: '2026-09-01T00:00:00.000Z',
-    file: { parentObjectId: 'root', normalizedName: 'docs', childCount: 1 },
-    revisions: [{ revisionId: 'd-r1', createdAt: '2026-09-01T00:00:00.000Z', createdByActorId: 'a', content: '' }],
-  },
-  {
-    objectId: 'file-1',
-    kind: 'file',
-    title: 'a.txt',
-    tags: ['topic:x'],
-    currentRevisionId: 'f-r2',
-    createdAt: '2026-09-01T00:00:00.000Z',
-    updatedAt: '2026-09-02T00:00:00.000Z',
-    file: { parentObjectId: 'dir-1', normalizedName: 'a.txt' },
-    revisions: [
-      { revisionId: 'f-r1', createdAt: '2026-09-01T00:00:00.000Z', createdByActorId: 'a', content: '' },
-      {
-        revisionId: 'f-r2',
-        parentRevisionId: 'f-r1',
-        createdAt: '2026-09-02T00:00:00.000Z',
-        createdByActorId: 'a',
-        content: '',
-        artifact: {
-          artifactId: 'art-1',
-          sha256: fileSha,
-          checksumSha256: Buffer.from(fileSha, 'hex').toString('base64'),
-          s3Key: 'committed/art-1',
-          versionId: 'v1',
-        },
-      },
-    ],
-  },
-  {
-    objectId: 'note-1',
-    kind: 'note',
-    title: 'long',
-    tags: [],
-    currentRevisionId: 'n-r1',
-    createdAt: '2026-09-01T00:00:00.000Z',
-    updatedAt: '2026-09-01T00:00:00.000Z',
-    revisions: [
-      { revisionId: 'n-r1', createdAt: '2026-09-01T00:00:00.000Z', createdByActorId: 'a', contentSha256: bodySha },
-    ],
-  },
-  {
-    objectId: 'eph-1',
-    kind: 'file',
-    title: 'gone.png',
-    tags: [],
-    currentRevisionId: 'e-r1',
-    createdAt: '2026-09-01T00:00:00.000Z',
-    updatedAt: '2026-09-01T00:00:00.000Z',
-    file: { parentObjectId: 'root' },
-    revisions: [
-      {
-        revisionId: 'e-r1',
-        createdAt: '2026-09-01T00:00:00.000Z',
-        createdByActorId: 'a',
-        artifact: { artifactId: 'art-e', sha256: 'f'.repeat(64), s3Key: 'ephemeral/art-e' },
-        bytes: 'expired',
-      },
-    ],
-  },
-  {
-    objectId: 'purged-1',
-    kind: 'file',
-    title: '[purged]',
-    tags: [],
-    currentRevisionId: 'p-r2',
-    createdAt: '2026-09-01T00:00:00.000Z',
-    updatedAt: '2026-09-03T00:00:00.000Z',
-    deletedAt: '2026-09-03T00:00:00.000Z',
-    purgeState: 'requested',
-    file: { parentObjectId: 'root' },
-    revisions: [
-      { revisionId: 'p-r1', createdAt: '2026-09-01T00:00:00.000Z', createdByActorId: 'a', redactedAt: '2026-09-03T01:00:00.000Z' },
-      {
-        revisionId: 'p-r2',
-        parentRevisionId: 'p-r1',
-        createdAt: '2026-09-03T00:00:00.000Z',
-        createdByActorId: 'a',
-        redactedAt: '2026-09-03T01:00:00.000Z',
-      },
-    ],
-  },
+const gone = (): ArchivePage => ({
+  pageId: 'p-gone',
+  type: 'document',
+  status: 'active',
+  title: 'Old',
+  currentRevisionId: 'r2',
+  createdAt: '2026-10-01T00:00:00.000Z',
+  updatedAt: '2026-10-05T00:00:00.000Z',
+  deletedAt: '2026-10-05T00:00:00.000Z',
+  commentCount: 0,
+  activeCommentCount: 0,
+  keywords: [],
+  revisions: [
+    { revisionId: 'r1', title: 'Old', type: 'document', content: 'was [[Design]]', createdAt: '2026-10-01T00:00:00.000Z', createdByActorId: 'a' },
+    { revisionId: 'r2', parentRevisionId: 'r1', title: 'Old', type: 'document', content: '', createdAt: '2026-10-05T00:00:00.000Z', createdByActorId: 'a' },
+  ],
+  comments: [],
+})
+
+const basePages = (): ArchivePage[] => [document(), issue(), gone()]
+
+const baseNames = (): ArchiveName[] => [
+  { name: 'n:1', pageId: 'p-issue', createdAt: '2026-10-01T00:00:00.000Z' },
+  { name: 't:home', pageId: 'p-doc', createdAt: '2026-10-01T00:00:00.000Z' },
 ]
 
-const counts = (objects: ArchiveObject[], extra: Partial<ArchiveCounts> = {}): ArchiveCounts => ({
-  objects: objects.length,
-  revisions: objects.reduce((n, o) => n + o.revisions.length, 0),
-  tombstones: objects.filter((o) => o.deletedAt).length,
-  purged: objects.filter((o) => o.purgeState).length,
-  redactedRevisions: objects.reduce((n, o) => n + o.revisions.filter((r) => r.redactedAt).length, 0),
-  bytes: 2,
-  expiredBytes: 1,
-  pendingUploads: 0,
+const baseSequences = (): ArchiveSequence[] => [
+  { name: 'issue', value: 3 },
+  { name: 'seeds', completedAt: '2026-10-01T00:00:00.000Z' },
+]
+
+const counts = (pages: ArchivePage[], extra: Partial<ArchiveCounts> = {}): ArchiveCounts => ({
+  pages: pages.length,
+  deletedPages: pages.filter((page) => page.deletedAt).length,
+  revisions: pages.reduce((n, page) => n + page.revisions.length, 0),
+  comments: pages.reduce((n, page) => n + page.comments.filter((c) => c.kind === 'comment').length, 0),
+  hiddenComments: pages.reduce((n, page) => n + page.comments.filter((c) => c.kind === 'comment' && c.status === 'inactive').length, 0),
+  events: pages.reduce((n, page) => n + page.comments.filter((c) => c.kind === 'event').length, 0),
+  names: 2,
+  sequences: 2,
   auditEvents: 1,
   ...extra,
 })
 
 /** Lays out an archive, and a manifest that describes it exactly. */
 const build = (
-  objects: ArchiveObject[] = baseObjects(),
+  pages: ArchivePage[] = basePages(),
   change: (files: Files, manifest: Manifest) => void = () => undefined,
+  lists: { names?: ArchiveName[]; sequences?: ArchiveSequence[] } = {},
 ): Files => {
   const files: Files = new Map()
+  const names = lists.names ?? baseNames()
+  const sequences = lists.sequences ?? baseSequences()
   files.set('workspace.json', Buffer.from(serialise({ label: 'me', purpose: 'personal' })))
   files.set('audit.json', Buffer.from(serialise([{ eventId: 'e', occurredAt: 't', actorId: 'a', action: 'purge' }])))
-  for (const object of objects) files.set(objectPath(object.objectId), Buffer.from(serialise(object)))
-  files.set(bytesPath(fileSha), fileBytes)
-  files.set(bytesPath(bodySha), bodyBytes)
+  files.set('names.json', Buffer.from(serialise(names)))
+  files.set('sequence.json', Buffer.from(serialise(sequences)))
+  for (const page of pages) files.set(pagePath(page.pageId), Buffer.from(serialise(page)))
   files.set('markdown/index.md', Buffer.from('# index\n'))
 
   const manifest: Manifest = {
@@ -157,9 +154,8 @@ const build = (
     exportedAt: 't0',
     completedAt: 't1',
     source: { purpose: 'personal' },
-    backfillFlags: {},
     actors: [{ actorId: 'a', member: true }],
-    counts: counts(objects),
+    counts: counts(pages, { names: names.length, sequences: sequences.length }),
     files: [],
   }
   change(files, manifest)
@@ -176,6 +172,17 @@ const build = (
 const verify = (files: Files) => verifyArchive(async (path) => files.get(path))
 
 const problemsOf = async (files: Files) => (await verify(files)).problems
+
+/** The archive with one page changed, and everything else — the manifest included — consistent with it. */
+const withPage = (pageId: string, change: (page: ArchivePage) => void, lists?: Parameters<typeof build>[2]) =>
+  build(
+    basePages().map((page) => {
+      if (page.pageId === pageId) change(page)
+      return page
+    }),
+    undefined,
+    lists,
+  )
 
 describe('verifyArchive', () => {
   it('passes an archive that is whole', async () => {
@@ -199,403 +206,317 @@ describe('verifyArchive', () => {
     expect(await problemsOf(files)).toEqual([expect.objectContaining({ path: 'manifest.json', problem: expect.stringMatching(/not a JSON object/) })])
   })
 
+  it('refuses version 1 as the archive of the model before the wiki, and says so', async () => {
+    const files = build(undefined, (_files, manifest) => {
+      manifest.formatVersion = 1
+    })
+    expect(await problemsOf(files)).toEqual([{ path: 'manifest.json', problem: PRE_WIKI_REFUSAL }])
+    expect(PRE_WIKI_REFUSAL).toMatch(/^formatVersion 1 is an archive of the model before the wiki/)
+    expect(PRE_WIKI_REFUSAL).toMatch(/cannot be imported/)
+  })
+
   it('refuses a format version it does not know', async () => {
     const files = build(undefined, (_files, manifest) => {
       manifest.formatVersion = FORMAT_VERSION + 1
     })
     expect(await problemsOf(files)).toEqual([
-      expect.objectContaining({ path: 'manifest.json', problem: expect.stringMatching(/formatVersion 2 is not one this reader knows/) }),
+      expect.objectContaining({ path: 'manifest.json', problem: expect.stringMatching(/formatVersion 3 is not one this reader knows/) }),
     ])
   })
 
   it('names a file whose contents changed by one byte', async () => {
     const files = build()
-    const changed = Buffer.from(files.get(bytesPath(fileSha))!)
-    changed[0] = changed[0]! ^ 1
-    files.set(bytesPath(fileSha), changed)
-    const problems = await problemsOf(files)
-    expect(problems).toContainEqual(
-      expect.objectContaining({ path: bytesPath(fileSha), problem: expect.stringMatching(/^sha256 is .*; the manifest says/) }),
+    const changed = Buffer.from(files.get(pagePath('p-doc'))!)
+    changed[10] = changed[10]! ^ 1
+    files.set(pagePath('p-doc'), changed)
+    expect(await problemsOf(files)).toContainEqual(
+      expect.objectContaining({ path: pagePath('p-doc'), problem: expect.stringMatching(/^sha256 is .*; the manifest says/) }),
     )
   })
 
   it('names a file whose size is not what the manifest says', async () => {
     const files = build()
     files.set('markdown/index.md', Buffer.from('# index\nmore\n'))
-    const problems = await problemsOf(files)
-    expect(problems).toContainEqual(expect.objectContaining({ path: 'markdown/index.md', problem: expect.stringMatching(/^size is 13 bytes; the manifest says 8/) }))
+    expect(await problemsOf(files)).toContainEqual(
+      expect.objectContaining({ path: 'markdown/index.md', problem: expect.stringMatching(/^size is 13 bytes; the manifest says 8/) }),
+    )
   })
 
   it('names a listed file that is not there', async () => {
     const files = build()
     files.delete('markdown/index.md')
-    expect(await problemsOf(files)).toContainEqual({
-      path: 'markdown/index.md',
-      problem: 'listed in the manifest but not in the archive',
+    expect(await problemsOf(files)).toContainEqual({ path: 'markdown/index.md', problem: 'listed in the manifest but not in the archive' })
+  })
+
+  it('names a page file that is not JSON', async () => {
+    const files = build(undefined, (all) => {
+      all.set(pagePath('p-doc'), Buffer.from('{ broken'))
     })
+    expect(await problemsOf(files)).toContainEqual(
+      expect.objectContaining({ path: pagePath('p-doc'), problem: expect.stringMatching(/^not valid JSON/) }),
+    )
   })
 
   it('refuses a manifest that lists an unsafe path or itself', async () => {
     const files = build(undefined, (all, manifest) => {
       manifest.files = [...all.keys()]
-        .filter((path) => path !== 'manifest.json')
+        .sort()
         .map((path) => ({ path, size: all.get(path)!.length, sha256: sha256Hex(all.get(path)!) }))
-      manifest.files.push({ path: '../secret', size: 1, sha256: 'a' })
-      manifest.files.push({ path: 'manifest.json', size: 1, sha256: 'a' })
+      manifest.files.push({ path: '../etc/passwd', size: 1, sha256: 'x' }, { path: 'manifest.json', size: 1, sha256: 'x' })
     })
     const problems = await problemsOf(files)
-    expect(problems).toContainEqual(expect.objectContaining({ path: 'manifest.json', problem: expect.stringMatching(/not a usable file entry.*\.\.\/secret/) }))
+    expect(problems).toContainEqual(expect.objectContaining({ problem: expect.stringMatching(/^not a usable file entry/) }))
     expect(problems).toContainEqual({ path: 'manifest.json', problem: 'the manifest lists itself' })
   })
 
-  it('requires workspace.json and audit.json', async () => {
+  it('requires workspace.json, audit.json, names.json and sequence.json', async () => {
     const files = build(undefined, (all) => {
-      all.delete('workspace.json')
-      all.delete('audit.json')
+      for (const path of ['workspace.json', 'audit.json', 'names.json', 'sequence.json']) all.delete(path)
     })
     const problems = await problemsOf(files)
-    expect(problems).toContainEqual({ path: 'workspace.json', problem: 'not listed in the manifest' })
-    expect(problems).toContainEqual({ path: 'audit.json', problem: 'not listed in the manifest' })
+    for (const path of ['workspace.json', 'audit.json', 'names.json', 'sequence.json']) {
+      expect(problems).toContainEqual({ path, problem: 'not listed in the manifest' })
+    }
   })
 
-  it('names an object file that holds a different object', async () => {
-    const objects = baseObjects()
-    const files = build(objects, (all) => {
-      all.set(objectPath('dir-1'), Buffer.from(serialise({ ...objects[0], objectId: 'dir-2' })))
+  it('names a page file that holds a different page', async () => {
+    const files = build(undefined, (all) => {
+      all.set(pagePath('p-other'), all.get(pagePath('p-gone'))!)
+      all.delete(pagePath('p-gone'))
     })
-    expect(await problemsOf(files)).toContainEqual(
-      expect.objectContaining({ path: objectPath('dir-1'), problem: expect.stringMatching(/names object dir-2/) }),
-    )
+    expect(await problemsOf(files)).toContainEqual({ path: pagePath('p-other'), problem: `names page p-gone, which belongs at ${pagePath('p-gone')}` })
   })
 
   it('names a chain that breaks', async () => {
-    const objects = baseObjects()
-    objects[1]!.revisions = [objects[1]!.revisions[1]!]
-    const problems = await problemsOf(build(objects))
-    expect(problems).toContainEqual({
-      path: objectPath('file-1'),
-      problem: 'the chain breaks: revision f-r1 is named as a parent but is not in the archive',
+    const files = withPage('p-doc', (page) => {
+      page.revisions = page.revisions.filter((revision) => revision.revisionId !== 'r1')
+    })
+    expect(await problemsOf(files)).toContainEqual({
+      path: pagePath('p-doc'),
+      problem: 'the chain breaks: revision r1 is named as a parent but is not in the archive',
     })
   })
 
   it('names a currentRevisionId that is not among the revisions', async () => {
-    const objects = baseObjects()
-    objects[0]!.currentRevisionId = 'nowhere'
-    expect(await problemsOf(build(objects))).toContainEqual({
-      path: objectPath('dir-1'),
-      problem: 'currentRevisionId nowhere is not among its revisions',
+    const files = withPage('p-doc', (page) => {
+      page.currentRevisionId = 'r9'
     })
+    expect(await problemsOf(files)).toContainEqual({ path: pagePath('p-doc'), problem: 'currentRevisionId r9 is not among its revisions' })
   })
 
   it('names a chain that loops', async () => {
-    const objects = baseObjects()
-    objects[1]!.revisions[0]!.parentRevisionId = 'f-r2'
-    expect(await problemsOf(build(objects))).toContainEqual({
-      path: objectPath('file-1'),
-      problem: 'the chain loops at revision f-r2',
+    const files = withPage('p-doc', (page) => {
+      page.revisions[0]!.parentRevisionId = 'r2'
     })
+    expect(await problemsOf(files)).toContainEqual({ path: pagePath('p-doc'), problem: 'the chain loops at revision r2' })
   })
 
   it('names a revision that is not on the chain', async () => {
-    const objects = baseObjects()
-    objects[0]!.revisions.push({ revisionId: 'stray', createdAt: 't', createdByActorId: 'a' })
-    const problems = await problemsOf(build(objects, (_f, manifest) => {
-      manifest.counts.revisions += 0
-    }))
-    expect(problems).toContainEqual({
-      path: objectPath('dir-1'),
-      problem: 'revision stray is not on the chain from currentRevisionId',
+    const files = withPage('p-doc', (page) => {
+      page.revisions.push({ ...page.revisions[1]!, revisionId: 'r3', parentRevisionId: 'r2' })
     })
+    expect(await problemsOf(files)).toContainEqual({ path: pagePath('p-doc'), problem: 'revision r3 is not on the chain from currentRevisionId' })
   })
 
-  it('names bytes a revision needs that the archive does not have', async () => {
-    const files = build(undefined, (all, manifest) => {
-      all.delete(bytesPath(fileSha))
-      manifest.counts.bytes = 1
+  it('names keywords that are not the ones the current body declares', async () => {
+    const files = withPage('p-doc', (page) => {
+      page.keywords = [{ keyword: 'design' }]
     })
     expect(await problemsOf(files)).toContainEqual({
-      path: objectPath('file-1'),
-      problem: `revision f-r2's artifact art-1 needs ${bytesPath(fileSha)}, which is not in the archive`,
+      path: pagePath('p-doc'),
+      problem: 'its keywords are [design], and its current body declares [design, #1]',
     })
   })
 
-  it('names a spilled body that the archive does not have', async () => {
-    const files = build(undefined, (all, manifest) => {
-      all.delete(bytesPath(bodySha))
-      manifest.counts.bytes = 1
+  it('names a current body no page could have been written with', async () => {
+    const links = Array.from({ length: 101 }, (_, i) => `[[k${i}]]`).join(' ')
+    const files = withPage('p-doc', (page) => {
+      page.revisions[1]!.content = links
+      page.keywords = Array.from({ length: 101 }, (_, i) => ({ keyword: `k${i}` }))
+    })
+    expect(await problemsOf(files)).toContainEqual(
+      expect.objectContaining({ path: pagePath('p-doc'), problem: expect.stringMatching(/^the current body could not have been written: this page declares 101 keywords/) }),
+    )
+  })
+
+  it('names a comment resolved by a revision the archive does not have', async () => {
+    const files = withPage('p-doc', (page) => {
+      page.comments[0]!.resolvedRevisionId = 'r-later'
     })
     expect(await problemsOf(files)).toContainEqual({
-      path: objectPath('note-1'),
-      problem: `revision n-r1's body needs ${bytesPath(bodySha)}, which is not in the archive`,
+      path: pagePath('p-doc'),
+      problem: 'comment c1 names resolvedRevisionId r-later, which is not one of its revisions',
     })
   })
 
-  it('does not ask for bytes recorded as expired, and counts them', async () => {
-    const result = await verify(build())
-    expect(result.problems).toEqual([])
-    const objects = baseObjects()
-    delete objects[3]!.revisions[0]!.bytes
-    const problems = await problemsOf(build(objects, (_f, manifest) => {
-      manifest.counts.expiredBytes = 0
-    }))
-    expect(problems).toContainEqual({
-      path: objectPath('eph-1'),
-      problem: `revision e-r1's artifact art-e needs ${bytesPath('f'.repeat(64))}, which is not in the archive`,
+  it('names comment counts that are not the comments it holds', async () => {
+    const files = withPage('p-doc', (page) => {
+      page.commentCount = 3
+      page.activeCommentCount = 2
     })
+    const problems = await problemsOf(files)
+    expect(problems).toContainEqual({ path: pagePath('p-doc'), problem: 'commentCount is 3; it holds 2 comments' })
+    expect(problems).toContainEqual({ path: pagePath('p-doc'), problem: 'activeCommentCount is 2; 1 of its comments are active' })
   })
 
-  it('names a parent that is neither root nor in the archive', async () => {
-    const objects = baseObjects()
-    objects[1]!.file!.parentObjectId = 'elsewhere'
-    expect(await problemsOf(build(objects))).toContainEqual({
-      path: objectPath('file-1'),
-      problem: 'parentObjectId elsewhere is neither root nor an object in the archive',
-    })
-  })
-
-  /**
-   * A tree the deployment never had, made of object-sized snapshots taken at
-   * different moments. None of these is a state an import could restore, and
-   * none of them is visible from any one object on its own.
-   */
-  it('names a loop the archive holds even though no read ever saw one', async () => {
-    const objects = baseObjects()
-    // dir-1 is under file-1's parent; file-1 says it is under dir-1.
-    objects[0]!.file!.parentObjectId = 'dir-2'
-    objects.push({
-      objectId: 'dir-2',
-      kind: 'directory',
-      title: 'other',
-      tags: [],
-      currentRevisionId: 'd2-r1',
-      createdAt: 't',
-      updatedAt: 't',
-      file: { parentObjectId: 'dir-1' },
-      revisions: [{ revisionId: 'd2-r1', createdAt: 't', createdByActorId: 'a', content: '' }],
-    })
-    const problems = await problemsOf(build(objects))
-    expect(problems).toContainEqual({
-      path: objectPath('dir-1'),
-      problem: 'the tree loops: dir-1 → dir-2 → dir-1',
-    })
-    expect(problems).toContainEqual({
-      path: objectPath('dir-2'),
-      problem: 'the tree loops: dir-2 → dir-1 → dir-2',
-    })
-  })
-
-  it('names a live file left hanging from a directory that is gone', async () => {
-    const objects = baseObjects()
-    objects[0]!.deletedAt = '2026-09-04T00:00:00.000Z'
-    const problems = await problemsOf(build(objects, (_f, manifest) => {
-      manifest.counts.tombstones += 1
-    }))
-    expect(problems).toContainEqual({
-      path: objectPath('file-1'),
-      problem: 'its ancestor dir-1 is gone, so nothing could reach this again',
-    })
-  })
-
-  it('names a node whose parent is not a directory at all', async () => {
-    const objects = baseObjects()
-    objects[1]!.file!.parentObjectId = 'eph-1'
-    expect(await problemsOf(build(objects))).toContainEqual({
-      path: objectPath('file-1'),
-      problem: 'its parent eph-1 is a file, not a directory',
-    })
-  })
-
-  it('names a live file in the tree with no parent recorded at all', async () => {
-    const objects = baseObjects()
-    delete objects[1]!.file!.parentObjectId
-    expect(await problemsOf(build(objects))).toContainEqual({
-      path: objectPath('file-1'),
-      problem: 'a file in the tree with no parent',
-    })
-  })
-
-  it('names a redacted revision that still carries a body', async () => {
-    const objects = baseObjects()
-    objects[4]!.revisions[0]!.content = 'the secret'
-    expect(await problemsOf(build(objects))).toContainEqual({
-      path: objectPath('purged-1'),
-      problem: 'revision p-r1 is redacted but still carries a body or bytes',
-    })
-  })
-
-  it('names a purged object whose revision still carries bytes', async () => {
-    const objects = baseObjects()
-    const revision = objects[4]!.revisions[1]!
-    delete revision.redactedAt
-    revision.artifact = { artifactId: 'art-p', sha256: fileSha, s3Key: 'committed/art-p' }
-    const problems = await problemsOf(build(objects, (_f, manifest) => {
-      manifest.counts.redactedRevisions -= 1
-    }))
-    expect(problems).toContainEqual({
-      path: objectPath('purged-1'),
-      problem: 'revision p-r2 belongs to a purged object but still carries a body or bytes',
-    })
-  })
-
-  it('names bytes in the archive that no revision names', async () => {
-    const stray = Buffer.from('what a purge should have destroyed')
-    const files = build(undefined, (all, manifest) => {
-      all.set(bytesPath(sha256Hex(stray)), stray)
-      manifest.counts.bytes = 3
-    })
-    expect(await problemsOf(files)).toEqual([
-      { path: bytesPath(sha256Hex(stray)), problem: 'no revision in the archive names these bytes' },
-    ])
-  })
-
-  it('names a bytes file that is not named by its own hash', async () => {
-    const files = build(undefined, (all) => {
-      all.set(bytesPath('0'.repeat(64)), Buffer.from('not zero'))
+  it('names a status its latest status change does not agree with', async () => {
+    const files = withPage('p-issue', (page) => {
+      page.status = 'active'
     })
     expect(await problemsOf(files)).toContainEqual({
-      path: bytesPath('0'.repeat(64)),
-      problem: 'a file under bytes/ is not named by the hash of its contents',
+      path: pagePath('p-issue'),
+      problem: 'its status is active, and its latest status change moved it to inactive',
     })
+  })
+
+  it('accepts either of two status changes landing in the same millisecond', async () => {
+    const files = withPage('p-issue', (page) => {
+      // Sorted by their random ids, the reopen comes after the close; the
+      // page says closed, which one of the two latest does.
+      page.comments[2]!.createdAt = page.comments[1]!.createdAt
+      page.comments[1]!.commentId = 'z-reopened'
+      page.comments[2]!.commentId = 'a-closed'
+    })
+    expect(await problemsOf(files)).toEqual([])
+  })
+
+  it('names an issue without a number', async () => {
+    const files = withPage('p-issue', (page) => {
+      delete page.issueNumber
+    })
+    const problems = await problemsOf(files)
+    expect(problems).toContainEqual({ path: pagePath('p-issue'), problem: 'an issue with no issueNumber' })
+  })
+
+  it('names a title row the pages do not call for, and one they call for that is missing', async () => {
+    const extra = build(undefined, undefined, {
+      names: [...baseNames(), { name: 't:old', pageId: 'p-gone', createdAt: 't' }],
+    })
+    expect(await problemsOf(extra)).toContainEqual({ path: 'names.json', problem: 't:old: names page p-gone, and no page in the archive answers to it' })
+
+    const missing = build(undefined, undefined, { names: baseNames().filter((row) => row.name !== 't:home') })
+    expect(await problemsOf(missing)).toContainEqual({ path: 'names.json', problem: 't:home: page p-doc answers to it, and names.json has no row' })
+  })
+
+  it('names a title that answers to a different page than the one that has it — a rename the export read across', async () => {
+    const files = withPage('p-doc', (page) => {
+      page.title = 'Start'
+    })
+    const problems = await problemsOf(files)
+    expect(problems).toContainEqual({ path: 'names.json', problem: 't:home: names page p-doc, and no page in the archive answers to it' })
+    expect(problems).toContainEqual({ path: 'names.json', problem: 't:start: page p-doc answers to it, and names.json has no row' })
+  })
+
+  it('names a sequence it does not know, and an issue counter below an issue number', async () => {
+    const unknown = build(undefined, undefined, { sequences: [...baseSequences(), { name: 'tickets', value: 1 }] })
+    expect(await problemsOf(unknown)).toContainEqual({
+      path: 'sequence.json',
+      problem: 'tickets is not a sequence this format carries (issue, seeds)',
+    })
+
+    const short = withPage('p-issue', (page) => {
+      page.issueNumber = 4
+    }, { names: [{ name: 'n:4', pageId: 'p-issue', createdAt: 't' }, baseNames()[1]!] })
+    expect(await problemsOf(short)).toContainEqual(
+      expect.objectContaining({ path: 'sequence.json', problem: expect.stringMatching(/^the issue sequence is at 3, below issue #4 in the archive/) }),
+    )
+
+    const none = build(undefined, undefined, { sequences: [] })
+    expect(await problemsOf(none)).toContainEqual(
+      expect.objectContaining({ path: 'sequence.json', problem: expect.stringMatching(/^the issue sequence is at nothing, below issue #1/) }),
+    )
   })
 
   it('names counts that do not describe the archive', async () => {
-    const files = build(undefined, (_f, manifest) => {
-      manifest.counts.objects = 99
-      manifest.counts.auditEvents = 0
+    const files = build(undefined, (_files, manifest) => {
+      manifest.counts.revisions += 1
+      manifest.counts.events = 0
     })
     const problems = await problemsOf(files)
-    expect(problems).toContainEqual({ path: 'manifest.json', problem: 'counts.objects is 99; the archive holds 5' })
-    expect(problems).toContainEqual({ path: 'manifest.json', problem: 'counts.auditEvents is 0; the archive holds 1' })
+    expect(problems).toContainEqual({ path: 'manifest.json', problem: 'counts.revisions is 6; the archive holds 5' })
+    expect(problems).toContainEqual({ path: 'manifest.json', problem: 'counts.events is 0; the archive holds 3' })
   })
 
   it('lists every problem rather than stopping at the first', async () => {
-    const objects = baseObjects()
-    objects[1]!.file!.parentObjectId = 'elsewhere'
-    objects[0]!.currentRevisionId = 'nowhere'
-    const files = build(objects)
-    files.delete('markdown/index.md')
-    const problems = await problemsOf(files)
-    expect(problems.map((entry) => entry.path)).toEqual(
-      expect.arrayContaining(['markdown/index.md', objectPath('dir-1'), objectPath('file-1')]),
-    )
+    const files = withPage('p-doc', (page) => {
+      page.currentRevisionId = 'r9'
+      page.commentCount = 9
+    })
+    expect((await problemsOf(files)).length).toBeGreaterThanOrEqual(2)
+  })
+})
+
+describe('the rules on their own', () => {
+  it('passes the pages the verifier passes', () => {
+    for (const page of basePages()) expect(pageProblems(page)).toEqual([])
+  })
+
+  it('finds two pages answering to one name', () => {
+    expect(
+      nameProblems(
+        [
+          { pageId: 'p1', type: 'document', title: 'Same', deleted: false },
+          { pageId: 'p2', type: 'document', title: 'same', deleted: false },
+        ],
+        [{ name: 't:same', pageId: 'p1', createdAt: 't' }],
+      ),
+    ).toContainEqual({ name: 't:same', problem: 'both page p1 and page p2 answer to it' })
+  })
+
+  it('keeps an issue number on a page that is a document again, and on one that is deleted', () => {
+    expect(
+      nameProblems(
+        [
+          { pageId: 'p1', type: 'document', title: 'Was an issue', issueNumber: 2, deleted: false },
+          { pageId: 'p2', type: 'issue', title: 'Gone', issueNumber: 3, deleted: true },
+        ],
+        [
+          { name: 'n:2', pageId: 'p1', createdAt: 't' },
+          { name: 'n:3', pageId: 'p2', createdAt: 't' },
+          { name: 't:was an issue', pageId: 'p1', createdAt: 't' },
+        ],
+      ),
+    ).toEqual([])
+  })
+
+  it('accepts a counter with gaps above the highest number, and no counter where there are no issues', () => {
+    expect(sequenceProblems([{ name: 'issue', value: 9 }], 3)).toEqual([])
+    expect(sequenceProblems([], 0)).toEqual([])
+    expect(sequenceProblems([{ name: 'seeds' }], 0)).toEqual(['seeds has no completedAt'])
   })
 })
 
 describe('markdown', () => {
-  it('writes the frontmatter the plan names, and the body', () => {
-    const text = objectMarkdown(
-      {
-        objectId: 'task-1',
-        kind: 'task',
-        title: 'Say "hi": now',
-        tags: ['topic:x', 'user:a'],
-        currentRevisionId: 'r',
-        createdAt: '2026-09-01T00:00:00.000Z',
-        updatedAt: '2026-09-02T00:00:00.000Z',
-        task: { status: 'next', dueAt: '2026-09-30' },
-        revisions: [],
-      },
-      'the body',
-    )
-    expect(text).toBe(
+  it('writes the frontmatter, and the body', () => {
+    const page = issue()
+    expect(pageMarkdown(page, 'broken')).toBe(
       [
         '---',
-        'title: "Say \\"hi\\": now"',
-        'tags:',
-        '  - "topic:x"',
-        '  - "user:a"',
-        'status: "next"',
-        'dueAt: "2026-09-30"',
-        'createdAt: "2026-09-01T00:00:00.000Z"',
-        'updatedAt: "2026-09-02T00:00:00.000Z"',
-        'objectId: "task-1"',
+        'title: "Fix it"',
+        'type: "issue"',
+        'status: "inactive"',
+        'issueNumber: 1',
+        'createdAt: "2026-10-01T00:00:00.000Z"',
+        'updatedAt: "2026-10-04T00:00:00.000Z"',
+        'pageId: "p-issue"',
         '---',
         '',
-        'the body',
+        'broken',
         '',
       ].join('\n'),
     )
   })
 
-  it('leaves out what does not apply', () => {
-    const text = objectMarkdown(
-      { objectId: 'n', kind: 'note', title: 't', tags: [], currentRevisionId: 'r', createdAt: 'c', updatedAt: 'u', revisions: [] },
-      '',
-    )
-    expect(text).toContain('tags: []')
-    expect(text).not.toContain('status:')
-    expect(text).not.toContain('dueAt:')
-  })
-
-  it('lists files by their place in the tree and points at their bytes', () => {
-    const nodes: MarkdownNode[] = [
-      { objectId: 'd', kind: 'directory', title: 'docs', parentObjectId: 'root', deleted: false },
-      { objectId: 'f', kind: 'file', title: 'a.txt', parentObjectId: 'd', deleted: false, sha256: 'ab' },
-      { objectId: 'e', kind: 'file', title: 'old.png', parentObjectId: 'root', deleted: false, expired: true },
-      { objectId: 'x', kind: 'file', title: 'gone', parentObjectId: 'root', deleted: true, sha256: 'cd' },
-      { objectId: 'n', kind: 'note', title: 'hello', deleted: false },
-    ]
-    expect(treePath('f', new Map(nodes.map((node) => [node.objectId, node])))).toBe('/docs/a.txt')
-    const index = markdownIndex(nodes)
-    expect(index).toContain('- [/docs/a.txt](../bytes/ab)')
-    expect(index).toContain('- /old.png (bytes expired)')
-    expect(index).toContain('- [hello](notes/n.md)')
-    expect(index).not.toContain('gone')
-  })
-})
-
-describe('the tree on its own', () => {
-  const node = (objectId: string, parentObjectId?: string, over: Partial<TreeNode> = {}): TreeNode => ({
-    objectId,
-    kind: 'directory',
-    parentObjectId,
-    deleted: false,
-    ...over,
-  })
-
-  const map = (nodes: TreeNode[]) => new Map(nodes.map((entry) => [entry.objectId, entry]))
-
-  it('is content with a tree', () => {
-    expect(
-      treeProblems(
-        map([
-          node('a', 'root'),
-          node('b', 'a'),
-          node('c', 'b', { kind: 'file' }),
-          // A tombstone may hang from anything, including another tombstone.
-          node('gone', 'also-gone', { deleted: true }),
-          // Notes and tasks are not in the tree and are not asked about it.
-          node('note', undefined, { kind: 'note' }),
-        ]),
-      ),
-    ).toEqual([])
-  })
-
-  /**
-   * The depth every ancestor walk in this system stops at. An archive deeper
-   * than that holds a tree the deployment's own reads would refuse to follow,
-   * so it is named here rather than after an import has written it.
-   */
-  it('refuses a tree deeper than any walk here follows', () => {
-    const chain = [node('d0', 'root')]
-    for (let level = 1; level <= MAX_ANCESTOR_HOPS + 2; level += 1) {
-      chain.push(node(`d${level}`, `d${level - 1}`))
-    }
-    const problems = treeProblems(map(chain))
-    expect(problems.map((problem) => problem.objectId)).toEqual([
-      `d${MAX_ANCESTOR_HOPS + 1}`,
-      `d${MAX_ANCESTOR_HOPS + 2}`,
+  it('lists the documents still there, and the issues open and closed', () => {
+    const index = markdownIndex([
+      { pageId: 'p-doc', type: 'document', status: 'active', title: 'Home [1]', deleted: false },
+      { pageId: 'p-gone', type: 'document', status: 'active', title: 'Old', deleted: true },
+      { pageId: 'p-2', type: 'issue', status: 'active', title: 'Open one', issueNumber: 2, deleted: false },
+      { pageId: 'p-1', type: 'issue', status: 'inactive', title: 'Done', issueNumber: 1, deleted: false },
     ])
-    expect(problems[0]!.problem).toBe(
-      `more than ${MAX_ANCESTOR_HOPS} levels below the root, which no ancestor walk here follows`,
-    )
-    // One level shallower is a tree this is content with.
-    expect(treeProblems(map(chain.slice(0, MAX_ANCESTOR_HOPS + 1)))).toEqual([])
-  })
-
-  it('names an ancestor that is not in the archive at all', () => {
-    expect(treeProblems(map([node('a', 'elsewhere')]))).toEqual([
-      { objectId: 'a', problem: 'its ancestor elsewhere is not in the archive' },
-    ])
+    expect(index).toContain('- [Home \\[1\\]](pages/p-doc.md)')
+    expect(index).not.toContain('Old')
+    expect(index).toMatch(/## Open issues\n\n- \[#2 Open one\]\(pages\/p-2\.md\)/)
+    expect(index).toMatch(/## Closed issues\n\n- \[#1 Done\]\(pages\/p-1\.md\)/)
   })
 })
