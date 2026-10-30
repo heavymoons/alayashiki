@@ -671,8 +671,57 @@ describe('showing a hidden comment again', () => {
 
   it('counts it as active on the page again', () => {
     const { pageStep, pageUpdate } = built()
-    expect(pageUpdate.UpdateExpression).toBe('ADD activeCommentCount :one')
+    expect(pageUpdate.UpdateExpression).toBe('ADD activeCommentCount :one, writeCount :one')
     expect(pageUpdate.ExpressionAttributeValues).toEqual({ ':one': 1 })
     expect(pageStep.role).toBe('page')
+  })
+})
+
+/**
+ * Every transaction that writes a page row counts itself on it (#124 §2).
+ *
+ * The export reads a page before and after its children and trusts what it
+ * read only when the two `writeCount`s agree, so a page transaction that did
+ * not move it would be a write the export could read across without knowing.
+ * All seven builders with a `page` step are listed here; the keyword catch-up,
+ * which leaves it alone on purpose, is held to that as well.
+ */
+describe('the count of writes on a page', () => {
+  const pageStepOf = (steps: readonly Step[]) => {
+    const found = steps.filter((step) => step.role === 'page')
+    expect(found).toHaveLength(1)
+    return found[0]!.action
+  }
+  const adds = (action: Action) => {
+    const update = action.Update
+    if (!update) return action.Put!.Item!.writeCount === 1
+    return /\bADD\b.*\bwriteCount :one\b/.test(String(update.UpdateExpression)) &&
+      (update.ExpressionAttributeValues as Record<string, unknown>)[':one'] === 1
+  }
+
+  it('is moved by every one of the seven page transactions', () => {
+    const built = {
+      create: createSteps({
+        pageId: 'page-1', revisionId: 'rev-1', type: 'document', title: 'T', normalizedTitle: 't',
+        content: 'x', contentBytes: 1, keywords: [], who, now,
+      }),
+      edit: editSteps({
+        page: page(), expectedRevisionId: 'rev-1', revisionId: 'rev-2', type: 'document', title: 'Old',
+        normalizedTitle: 'old', content: 'x', contentBytes: 1, keywords: [], who, now,
+      }),
+      status: statusSteps({ page: page(), to: 'inactive', who, now }),
+      comment: commentSteps({ page: page(), commentId: 'c-1', body: 'b', who, now }),
+      hide: hideSteps({ pageId: 'page-1', commentSk: 'sk-1', who, now }),
+      restore: restoreSteps({ pageId: 'page-1', commentSk: 'sk-1', who, now }),
+      delete: deleteSteps({ page: page(), expectedRevisionId: 'rev-1', revisionId: 'rev-2', who, now }),
+    }
+    expect(Object.keys(built)).toHaveLength(7)
+    for (const [name, steps] of Object.entries(built)) expect(adds(pageStepOf(steps)), name).toBe(true)
+  })
+
+  it('is left alone by the keyword catch-up', () => {
+    for (const batch of convergenceBatches({ pageId: 'page-1', revisionId: 'rev-1', target: ['a'], actual: [], linkedAt: now })) {
+      expect(JSON.stringify(batch.actions)).not.toContain('writeCount')
+    }
   })
 })

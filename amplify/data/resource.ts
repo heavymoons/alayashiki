@@ -1161,6 +1161,17 @@ const schema = a
         pendingSince: a.string(),
         indexPendingPk: a.string(),
         indexPendingSk: a.string(),
+        /**
+         * How many transactions have written this row: one more for every
+         * create, edit, status change, comment, hide, restore and delete, and
+         * nothing for the keyword catch-up. Absent counts as zero.
+         *
+         * The export reads the page before and after its revisions and
+         * comments, and keeps what it read only when the two counts agree
+         * (#124 §2) — the one thing on the row that a hide followed by a
+         * restore cannot leave as it found it.
+         */
+        writeCount: a.integer(),
       })
       .identifier(['workspaceId', 'pageId'])
       .secondaryIndexes((index) => [
