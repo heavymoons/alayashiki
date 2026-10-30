@@ -13,7 +13,8 @@
  *
  * **Nothing here is reachable through a tool yet.** The old surface and this
  * one may not be exposed side by side (Requirements R1), so stage 1 is the
- * library and its tests; stage 2 swaps the surface.
+ * library and its tests, stage 2a puts GraphQL fields over it
+ * (`objects/page-resolvers.ts`), and stage 2b swaps the tools onto those.
  *
  * Every function takes its client, as `tagstats.ts` does, so the reconcile
  * sweep can drive the catch-up with its own.
@@ -924,6 +925,56 @@ export const hideSteps = (args: {
         UpdateExpression: 'ADD activeCommentCount :minus',
         ConditionExpression: 'attribute_exists(pageId) AND attribute_not_exists(purgeState)',
         ExpressionAttributeValues: { ':minus': -1 },
+      },
+    },
+  },
+]
+
+/**
+ * Showing a hidden comment again: `hideSteps` the other way round.
+ *
+ * The comment goes back into `byPageActive` and the page counts it as active
+ * again. What hiding recorded — who, when, and the revision that took the
+ * discussion in — is removed rather than kept beside an active status, because
+ * showing the comment again says the body did not take it in after all, and a
+ * comment that reads as both active and resolved by a revision says two things.
+ * Who showed it again, and when, is recorded in their place.
+ */
+export const restoreSteps = (args: { pageId: string; commentSk: string; who: Who; now: string }): Step[] => [
+  {
+    role: 'comment',
+    action: {
+      Update: {
+        TableName: table('COMMENT_TABLE'),
+        Key: { workspacePageId: workspacePageId(WORKSPACE_ID, args.pageId), commentSk: args.commentSk },
+        UpdateExpression:
+          'SET #status = :active, activeCommentPk = :activePk, restoredByActorId = :actor, restoredAt = :now' +
+          ' REMOVE hiddenByActorId, hiddenAt, resolvedRevisionId',
+        // Inactive, and a comment. The first is what makes showing twice count
+        // once; an event was never active, so there is nothing to show again.
+        ConditionExpression: 'attribute_exists(commentSk) AND kind = :comment AND #status = :inactive',
+        ExpressionAttributeNames: { '#status': 'status' },
+        ExpressionAttributeValues: {
+          ':active': 'active',
+          ':inactive': 'inactive',
+          ':comment': 'comment',
+          ':activePk': activeCommentPk(WORKSPACE_ID, args.pageId),
+          ':actor': args.who.actorId,
+          ':now': args.now,
+        },
+        ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
+      },
+    },
+  },
+  {
+    role: 'page',
+    action: {
+      Update: {
+        TableName: table('PAGE_TABLE'),
+        Key: pageKey(args.pageId),
+        UpdateExpression: 'ADD activeCommentCount :one',
+        ConditionExpression: 'attribute_exists(pageId) AND attribute_not_exists(purgeState)',
+        ExpressionAttributeValues: { ':one': 1 },
       },
     },
   },
@@ -1865,6 +1916,56 @@ export const hideComments = async (
     }
   }
   return { hidden, alreadyHidden }
+}
+
+/** How a restore that found the comment already showing is told apart from a real conflict. */
+const ALREADY_ACTIVE = 'this comment is already active'
+
+/**
+ * Shows hidden comments again — the way back from `hideComments`.
+ *
+ * Hiding is not deletion (#117 §1.0): a comment hidden by mistake, or one the
+ * body turned out not to have settled, has to be able to come back, or hiding
+ * is a delete with extra steps. Built the same way as hiding: one small
+ * transaction per comment, a failure leaves that comment as it was, and asking
+ * for one already showing is reported as already active rather than refused,
+ * so a caller may say again everything it meant.
+ */
+export const restoreComments = async (
+  client: DynamoDBDocumentClient,
+  args: { pageId: string; commentSks: readonly string[]; now?: string } & Who,
+): Promise<{ restored: string[]; alreadyActive: string[] }> => {
+  const now = args.now ?? new Date().toISOString()
+  const restored: string[] = []
+  const alreadyActive: string[] = []
+  const gate = importGate(client)
+
+  for (const sk of new Set(args.commentSks)) {
+    try {
+      await sendSteps(
+        client,
+        gate,
+        restoreSteps({ pageId: args.pageId, commentSk: sk, who: args, now }),
+        'show the comment again',
+        (role, item) => {
+          if (role !== 'comment') return new PageRefusal('gone', 'this page does not exist or is being purged')
+          if (!item) return new PageRefusal('notFound', `this page has no comment ${sk}`)
+          if (textOf(item, 'kind') !== 'comment') {
+            return new PageRefusal('invalid', `${sk} is an event, not a comment, and is never shown`)
+          }
+          return new PageRefusal('conflict', ALREADY_ACTIVE)
+        },
+      )
+      restored.push(sk)
+    } catch (error) {
+      if (error instanceof PageRefusal && error.message === ALREADY_ACTIVE) {
+        alreadyActive.push(sk)
+        continue
+      }
+      throw error
+    }
+  }
+  return { restored, alreadyActive }
 }
 
 /**

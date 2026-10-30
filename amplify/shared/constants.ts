@@ -457,6 +457,15 @@ export const LATELY_MAX_PAGES = 4
 /** How many tags of one namespace the block names before it stops naming them. */
 export const LATELY_TAGS_PER_NAMESPACE = 8
 
+/**
+ * How many keywords the page block names, most recently linked first.
+ *
+ * One flat list where the object block groups tags by namespace: keywords are
+ * read from an index already in the order a writer wants them, so there is
+ * nothing to group, and this is the whole of the vocabulary's share.
+ */
+export const LATELY_KEYWORDS_SHOWN = 20
+
 /** How much of one row's snippet is carried. A glance, not the note. */
 export const LATELY_SNIPPET_BYTES = 160
 
@@ -1395,6 +1404,38 @@ export const MAX_PAGE_CONTENT_BYTES = 384 * 1024
 export const MAX_COMMENT_BYTES = 64 * 1024
 
 /**
+ * How much one page read may answer with, measured as serialised JSON: a
+ * page opened with its comments, or one call's worth of its history.
+ *
+ * A row limit does not bound either. A page's comments have no count limit at
+ * all, and a hundred history rows may each carry a comment body: ninety-seven
+ * comments at `MAX_COMMENT_BYTES` are already past `INVOKE_PAYLOAD_LIMIT_BYTES`,
+ * and a page whose discussion has grown that far would fail to open rather
+ * than open with less. So both reads stop at this many bytes and hand back a
+ * cursor to the rest.
+ *
+ * Measured on the JSON, not on the UTF-8 of the text, because the JSON is what
+ * travels: escaping can make a body several times its stored size. What is
+ * counted is the rows as read — the page row and the revision for an opened
+ * page, then each comment row; each entry for a history — which carry more
+ * than the answer shows, so the count runs over what is sent rather than under.
+ *
+ * One mebibyte holds a full `MAX_PAGE_CONTENT_BYTES` body two and a half times
+ * over, or sixteen comments at the largest a comment may be, so an ordinary
+ * page opens in one call and only a long discussion pages at all. It is a fifth
+ * of `MAX_RESPONSE_PAYLOAD_BYTES`, which bounds a whole MCP batch rather than
+ * one answer in it, so a batch can open several pages at once without being
+ * refused; and the answer is quoted as a string once more on its way to an
+ * agent, which the rest of that ceiling absorbs.
+ *
+ * A read always returns at least one row once it has started, even past this,
+ * so that a cursor always moves. The worst that allows — a largest body escaped
+ * at its worst, and one largest comment beside it — stays under
+ * `INVOKE_PAYLOAD_LIMIT_BYTES`.
+ */
+export const PAGE_READ_BUDGET_BYTES = 1024 * 1024
+
+/**
  * The longest a normalised title or keyword may be, in UTF-8 bytes.
  *
  * Both end up in index keys — a keyword in `byKeyword`'s partition key, a title
@@ -1434,3 +1475,15 @@ export const KEYWORD_RECOUNT_GRACE_MS = VOCABULARY_GRACE_MS
 
 /** The `Sequence` row issue numbers are drawn from. */
 export const ISSUE_SEQUENCE = 'issue'
+
+/**
+ * The `Sequence` row that says the seed pages have been put in place (#123 §4).
+ *
+ * Its presence is the whole of "seeding is finished", and not whether `Home`
+ * exists: a seeding that stopped after `Home` would otherwise never come back
+ * for the other four, and a `Home` a person wrote first would be read as the
+ * seeding having run. Not on the `Workspace` row, for the reason the issue
+ * counter is not: every page write reads that row first, and a row every write
+ * reads is not one to add to.
+ */
+export const SEED_SEQUENCE = 'seeds'

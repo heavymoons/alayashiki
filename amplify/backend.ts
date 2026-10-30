@@ -237,9 +237,10 @@ const objectTables = {
   // transaction, because a record of a destruction that can fail to be written
   // is not a record of it.
   AUDIT_EVENT_TABLE: 'AuditEvent',
-  // The wiki's tables (#117, keys in #118). Nothing in this function writes
-  // them until the tool surface is switched over; they are granted here, with
-  // the tables they replace, because this is the function that will.
+  // The wiki's tables (#117, keys in #118), written and read by the page
+  // fields (`objects/page-resolvers.ts`, #123), which no tool reaches until the
+  // surface is switched over. Seeding reads `PageName` with `BatchGetItem` and
+  // writes its finished row to `Sequence`; both are in `grantReadWriteData`.
   // `PageRevision` is not among them — see below.
   PAGE_TABLE: 'Page',
   PAGE_NAME_TABLE: 'PageName',

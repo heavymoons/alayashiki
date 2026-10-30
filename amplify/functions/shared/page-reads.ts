@@ -13,8 +13,9 @@
 import { BatchGetCommand, GetCommand, QueryCommand } from '@aws-sdk/lib-dynamodb'
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb'
 
-import { DRIVE_PAGE_SIZE, MAX_DRIVE_PAGES, WORKSPACE_ID } from '../../shared/constants'
+import { DRIVE_PAGE_SIZE, MAX_DRIVE_PAGES, PAGE_READ_BUDGET_BYTES, WORKSPACE_ID } from '../../shared/constants'
 import type { PageStatus, PageType } from '../../shared/constants'
+import { utf8ByteLength } from '../../shared/content'
 import { openCursor, sealCursor } from '../../shared/decisions'
 import {
   activeCommentPk,
@@ -30,7 +31,10 @@ import {
   workspacePageId,
   wsUpdatedPk,
 } from '../../shared/keys'
+import { anchorMerge } from './anchors'
+import type { AnchorPager, AnchorPositions, DrivenItem } from './anchors'
 import { batchGetAll } from './batches'
+import { PageRefusal } from './pages'
 
 const table = (variable: string): string => {
   const name = process.env[variable]
@@ -69,19 +73,65 @@ export const resolveDocument = (client: DynamoDBDocumentClient, title: string) =
 export const resolveIssue = (client: DynamoDBDocumentClient, issueNumber: number) =>
   resolveName(client, issueName(issueNumber))
 
+/** Serialised bytes: what a row adds to an answer, escaping included. */
+const jsonBytes = (value: unknown): number => utf8ByteLength(JSON.stringify(value))
+
 /**
- * A page as it opens: its row, its current body, and its active comments.
+ * A page as it opens: its row, a revision's body, and its active comments —
+ * as many of those as fit in `PAGE_READ_BUDGET_BYTES`, and a cursor to the rest.
  *
  * The hidden ones are not read — `byPageActive` holds only the active — and are
  * reported as a number, so a settled discussion costs a page nothing to carry.
+ * The active ones are not bounded by anything but this: a page may gather any
+ * number of them, and before the budget a page whose discussion had grown past
+ * six megabytes could not be opened at all, the body included.
+ *
+ * The body counts against the budget first, so a large body leaves less room
+ * for comments rather than pushing the answer over. At least one comment comes
+ * back whenever any are left, whatever the body weighs, so that following the
+ * cursor always gets somewhere; one comment is at most `MAX_COMMENT_BYTES`.
+ *
+ * `revisionId` opens that revision's body instead of the current one — read in
+ * place of it rather than beside it, since the current body would only be
+ * thrown away and would have taken room from the comments. It is fetched by
+ * its full key inside this page's partition, so another page's revision misses
+ * rather than crossing over, and a miss is `notFound`. A miss on the current
+ * revision is something else, and is not answered as an empty body.
+ *
+ * The cursor names the last comment returned — not the last one read, since a
+ * DynamoDB page can hold more than there was room for — and the page it
+ * belongs to. Resuming is a query from just after that comment's `commentSk`,
+ * which is `byPageActive`'s sort key, so a comment hidden in between costs
+ * nothing and one added since arrives in its place in the order. A cursor
+ * handed back for a different page is refused, as `pageHistory` refuses one.
  */
 export const readPage = async (
   client: DynamoDBDocumentClient,
-  pageId: string,
+  args: { workspaceRef: string; pageId: string; revisionId?: string; commentsCursor?: string | null },
 ): Promise<
-  | { page: Item; content: string; activeComments: Item[]; inactiveCommentCount: number }
+  | {
+      page: Item
+      /** The revision whose body this is: the current one, or the one asked for. */
+      revision: Item
+      content: string
+      activeComments: Item[]
+      /** Where the rest of the active comments start. Absent when every one is here. */
+      commentsCursor?: string
+      inactiveCommentCount: number
+    }
   | undefined
 > => {
+  const { pageId } = args
+  let after: string | undefined
+  const opened = openCursor(args.workspaceRef, args.commentsCursor)
+  if (opened.kind === 'ours') {
+    const k = opened.k as { pageId?: unknown; commentSk?: unknown }
+    if (k.pageId !== pageId || typeof k.commentSk !== 'string') {
+      throw new Error("this cursor is for a different page's comments; pass back the one this page gave you")
+    }
+    after = k.commentSk
+  }
+
   const { Item: page } = await client.send(
     new GetCommand({
       TableName: table('PAGE_TABLE'),
@@ -90,56 +140,70 @@ export const readPage = async (
     }),
   )
   if (!page) return undefined
-  const [revision, activeComments] = await Promise.all([
-    client.send(
-      new GetCommand({
-        TableName: table('PAGE_REVISION_TABLE'),
-        Key: {
-          workspacePageId: workspacePageId(WORKSPACE_ID, pageId),
-          revisionId: String(page.currentRevisionId),
-        },
-        // Strongly, like the page: a revision committed with it is a revision
-        // that must be visible with it, and an eventually consistent read could
-        // answer "no such revision" for the one the page has just named.
-        ConsistentRead: true,
-      }),
-    ),
-    (async () => {
-      const comments: Item[] = []
-      let start: Item | undefined
-      do {
-        const result = await client.send(
-          new QueryCommand({
-            TableName: table('COMMENT_TABLE'),
-            IndexName: 'byPageActive',
-            KeyConditionExpression: 'activeCommentPk = :pk',
-            ExpressionAttributeValues: { ':pk': activeCommentPk(WORKSPACE_ID, pageId) },
-            ...(start ? { ExclusiveStartKey: start } : {}),
-          }),
-        )
-        comments.push(...(result.Items ?? []))
-        start = result.LastEvaluatedKey
-      } while (start)
-      return comments
-    })(),
-  ])
-  if (!revision.Item) {
+  const current = String(page.currentRevisionId)
+  const revisionId = args.revisionId ?? current
+  const { Item: revision } = await client.send(
+    new GetCommand({
+      TableName: table('PAGE_REVISION_TABLE'),
+      Key: { workspacePageId: workspacePageId(WORKSPACE_ID, pageId), revisionId },
+      // Strongly, like the page: a revision committed with it is a revision
+      // that must be visible with it, and an eventually consistent read could
+      // answer "no such revision" for the one the page has just named.
+      ConsistentRead: true,
+    }),
+  )
+  if (!revision) {
+    if (revisionId !== current) throw new PageRefusal('notFound', `this page has no revision ${revisionId}`)
     // The page names a revision that is not there. That is never an empty
     // body: answering one would hand a reader a revision id to edit against
     // and nothing in it (#118 §8-13).
-    console.error(
-      JSON.stringify({
-        event: 'page.revision_missing',
-        pageId,
-        revisionId: String(page.currentRevisionId),
+    console.error(JSON.stringify({ event: 'page.revision_missing', pageId, revisionId }))
+    throw new Error(`page ${pageId} names revision ${revisionId}, which is not there`)
+  }
+
+  // The rows as read, which hold everything the answer shows of them and more.
+  let used = jsonBytes(page) + jsonBytes(revision)
+  const activeComments: Item[] = []
+  let cutShort = false
+  let start: Item | undefined =
+    after === undefined
+      ? undefined
+      : {
+          activeCommentPk: activeCommentPk(WORKSPACE_ID, pageId),
+          workspacePageId: workspacePageId(WORKSPACE_ID, pageId),
+          commentSk: after,
+        }
+  reading: do {
+    const result = await client.send(
+      new QueryCommand({
+        TableName: table('COMMENT_TABLE'),
+        IndexName: 'byPageActive',
+        KeyConditionExpression: 'activeCommentPk = :pk',
+        ExpressionAttributeValues: { ':pk': activeCommentPk(WORKSPACE_ID, pageId) },
+        ...(start ? { ExclusiveStartKey: start } : {}),
       }),
     )
-    throw new Error(`page ${pageId} names revision ${String(page.currentRevisionId)}, which is not there`)
-  }
+    for (const comment of result.Items ?? []) {
+      const bytes = jsonBytes(comment)
+      if (activeComments.length > 0 && used + bytes > PAGE_READ_BUDGET_BYTES) {
+        cutShort = true
+        break reading
+      }
+      activeComments.push(comment)
+      used += bytes
+    }
+    start = result.LastEvaluatedKey
+  } while (start)
+
+  const last = activeComments[activeComments.length - 1]
   return {
     page,
-    content: String(revision.Item.content ?? ''),
+    revision,
+    content: String(revision.content ?? ''),
     activeComments,
+    ...(cutShort && last
+      ? { commentsCursor: sealCursor(args.workspaceRef, { pageId, commentSk: String(last.commentSk) }) }
+      : {}),
     inactiveCommentCount: Math.max(
       0,
       Number(page.commentCount ?? 0) - Number(page.activeCommentCount ?? 0),
@@ -167,6 +231,299 @@ export const readTimeline = async (
     start = result.LastEvaluatedKey
   } while (start)
   return items
+}
+
+/**
+ * What a revision row says about itself, without its body.
+ *
+ * A history is read as a list, and a list never carries bodies (Requirements
+ * R1): a page edited fifty times would otherwise answer with fifty copies of
+ * itself. A body is opened one at a time, by naming the revision to `readPage`'s
+ * caller. `workspacePageId` is asked for because it is half of the row's key,
+ * and the cursor resumes after a row by its key.
+ */
+const REVISION_FIELDS: Record<string, string> = {
+  '#wp': 'workspacePageId',
+  '#rev': 'revisionId',
+  '#parent': 'parentRevisionId',
+  '#at': 'createdAt',
+  '#actor': 'createdByActorId',
+  '#agent': 'createdByAgent',
+  '#title': 'title',
+  '#type': 'type',
+  '#bytes': 'contentBytes',
+}
+const REVISION_PROJECTION = Object.keys(REVISION_FIELDS).join(', ')
+
+/** One page of `byPageTime`, which orders a page's revisions by when they were written. */
+const revisionPage = async (
+  client: DynamoDBDocumentClient,
+  pageId: string,
+  descending: boolean,
+  limit: number,
+  start: Item | undefined,
+): Promise<{ items: Item[]; next?: Item }> => {
+  const result = await client.send(
+    new QueryCommand({
+      TableName: table('PAGE_REVISION_TABLE'),
+      IndexName: 'byPageTime',
+      KeyConditionExpression: '#wp = :k',
+      ExpressionAttributeNames: REVISION_FIELDS,
+      ExpressionAttributeValues: { ':k': workspacePageId(WORKSPACE_ID, pageId) },
+      ProjectionExpression: REVISION_PROJECTION,
+      ScanIndexForward: !descending,
+      Limit: limit,
+      ...(start ? { ExclusiveStartKey: start } : {}),
+    }),
+  )
+  return {
+    items: result.Items ?? [],
+    ...(result.LastEvaluatedKey ? { next: result.LastEvaluatedKey as Item } : {}),
+  }
+}
+
+/**
+ * A page's revisions, oldest first unless asked otherwise, without their bodies.
+ *
+ * This is how an old revision is found at all. The page row names only the
+ * current one, and every revision before it — a body edited three times over
+ * with no comment on the way — is reachable only from here: its `revisionId`
+ * is what opens it.
+ */
+export const listRevisions = async (
+  client: DynamoDBDocumentClient,
+  args: {
+    workspaceRef: string
+    pageId: string
+    descending?: boolean
+    limit?: number
+    cursor?: string | null
+  },
+): Promise<{ revisions: Item[]; cursor?: string }> => {
+  const { items, next } = await revisionPage(
+    client,
+    args.pageId,
+    args.descending === true,
+    Math.min(Math.max(args.limit ?? DRIVE_PAGE_SIZE, 1), DRIVE_PAGE_SIZE),
+    startOf(args.workspaceRef, args.cursor),
+  )
+  const cursor = cursorOf(args.workspaceRef, next)
+  return { revisions: items, ...(cursor ? { cursor } : {}) }
+}
+
+/**
+ * One row of a page's history: a revision, a comment, or an event.
+ *
+ * A revision carries what was written and by whom, never the body. A comment
+ * carries its body and its status, hidden ones included — this is where a
+ * hidden comment is read, since a page opens with only the active ones — and
+ * who last hid it and who last showed it again, with when. Showing one again
+ * removes what hiding recorded and hiding keeps what showing recorded, so a
+ * comment hidden, shown and hidden again has both, and the later of
+ * `hiddenAt` and `restoredAt` is the one its `status` follows. An event is a
+ * status change, from and to.
+ */
+export type HistoryEntry =
+  | {
+      entry: 'revision'
+      at: string
+      revisionId: string
+      parentRevisionId?: string
+      title: string
+      type: PageType
+      contentBytes: number
+      createdByActorId: string
+      createdByAgent?: string
+    }
+  | {
+      entry: 'comment' | 'event'
+      at: string
+      commentId: string
+      commentSk: string
+      body: string
+      status?: PageStatus
+      resolvedRevisionId?: string
+      hiddenAt?: string
+      hiddenByActorId?: string
+      restoredAt?: string
+      restoredByActorId?: string
+      fromStatus?: PageStatus
+      toStatus?: PageStatus
+      createdByActorId: string
+      createdByAgent?: string
+    }
+
+const optional = (item: Item, field: string): string | undefined =>
+  typeof item[field] === 'string' ? (item[field] as string) : undefined
+
+const historyEntry = (item: Item, from: 'revisions' | 'comments'): HistoryEntry => {
+  const agent = optional(item, 'createdByAgent')
+  if (from === 'revisions') {
+    const parent = optional(item, 'parentRevisionId')
+    return {
+      entry: 'revision',
+      at: String(item.createdAt),
+      revisionId: String(item.revisionId),
+      ...(parent ? { parentRevisionId: parent } : {}),
+      title: String(item.title),
+      type: item.type as PageType,
+      contentBytes: Number(item.contentBytes ?? 0),
+      createdByActorId: String(item.createdByActorId),
+      ...(agent ? { createdByAgent: agent } : {}),
+    }
+  }
+  const pick = (field: string) => {
+    const value = optional(item, field)
+    return value === undefined ? {} : { [field]: value }
+  }
+  return {
+    entry: item.kind === 'event' ? 'event' : 'comment',
+    at: String(item.createdAt),
+    commentId: String(item.commentId),
+    commentSk: String(item.commentSk),
+    body: String(item.body ?? ''),
+    ...pick('status'),
+    ...pick('resolvedRevisionId'),
+    ...pick('hiddenAt'),
+    ...pick('hiddenByActorId'),
+    ...pick('restoredAt'),
+    ...pick('restoredByActorId'),
+    ...pick('fromStatus'),
+    ...pick('toStatus'),
+    createdByActorId: String(item.createdByActorId),
+    ...(agent ? { createdByAgent: agent } : {}),
+  } as HistoryEntry
+}
+
+/**
+ * A page's whole history as one list: its revisions and its thread, in time
+ * order, with one cursor.
+ *
+ * Two tables, so two streams — `PageRevision.byPageTime` and the page's
+ * `Comment` partition — and `anchorMerge` reads them as one, as it reads two
+ * anchors in `find_context`. Each row is merged under a key that is its time
+ * followed by its own id, and named by an id of its own kind (`r:` and `c:`),
+ * never by the page's: the merge treats two rows with one id as one row seen
+ * twice and drops the second, which with the page's id on every row would
+ * return one row of the whole history.
+ *
+ * One call returns at most `limit` rows and at most `PAGE_READ_BUDGET_BYTES`
+ * of them, serialised: a comment row carries its whole body, so a hundred rows
+ * may weigh six megabytes and more, and an answer that cannot be sent hands
+ * back no cursor to read the rest with either. At least one row comes back
+ * whenever any are left, so the cursor always moves.
+ *
+ * The cursor carries where each stream stopped, and the page it belongs to. A
+ * cursor handed back for a different page is refused: its positions are keys
+ * in another page's partition, and resuming from them would answer with that
+ * page's rows, or with an error from DynamoDB about a key it did not expect.
+ */
+export const pageHistory = async (
+  client: DynamoDBDocumentClient,
+  args: {
+    workspaceRef: string
+    pageId: string
+    descending?: boolean
+    limit?: number
+    cursor?: string | null
+  },
+): Promise<{ entries: HistoryEntry[]; cursor?: string }> => {
+  const descending = args.descending === true
+  const limit = Math.min(Math.max(args.limit ?? 50, 1), DRIVE_PAGE_SIZE)
+  const opened = openCursor(args.workspaceRef, args.cursor)
+  let from: AnchorPositions | undefined
+  if (opened.kind === 'ours') {
+    const k = opened.k as { pageId?: unknown; positions?: unknown }
+    if (k.pageId !== args.pageId) {
+      throw new Error('this cursor is for the history of a different page; pass back the one this page gave you')
+    }
+    from = k.positions as AnchorPositions
+  }
+
+  const read = new Map<string, { item: Item; from: 'revisions' | 'comments' }>()
+  const pager: AnchorPager = async (stream, startKey) => {
+    if (stream === 'revisions') {
+      const { items, next } = await revisionPage(client, args.pageId, descending, DRIVE_PAGE_SIZE, startKey)
+      return {
+        items: items.map((item): DrivenItem => {
+          const id = `r:${String(item.revisionId)}`
+          read.set(id, { item, from: 'revisions' })
+          return {
+            objectId: id,
+            sortKey: `${String(item.createdAt)}#${String(item.revisionId)}`,
+            key: {
+              workspacePageId: item.workspacePageId,
+              revisionId: item.revisionId,
+              createdAt: item.createdAt,
+            },
+          }
+        }),
+        ...(next ? { nextStartKey: next } : {}),
+      }
+    }
+    const result = await client.send(
+      new QueryCommand({
+        TableName: table('COMMENT_TABLE'),
+        KeyConditionExpression: 'workspacePageId = :k',
+        ExpressionAttributeValues: { ':k': workspacePageId(WORKSPACE_ID, args.pageId) },
+        ScanIndexForward: !descending,
+        Limit: DRIVE_PAGE_SIZE,
+        ...(startKey ? { ExclusiveStartKey: startKey } : {}),
+      }),
+    )
+    return {
+      items: (result.Items ?? []).map((item): DrivenItem => {
+        const id = `c:${String(item.commentId)}`
+        read.set(id, { item, from: 'comments' })
+        return {
+          objectId: id,
+          sortKey: String(item.commentSk),
+          key: { workspacePageId: item.workspacePageId, commentSk: item.commentSk },
+        }
+      }),
+      ...(result.LastEvaluatedKey ? { nextStartKey: result.LastEvaluatedKey as Item } : {}),
+    }
+  }
+
+  const merge = anchorMerge({
+    anchors: ['revisions', 'comments'],
+    pager,
+    budget: MAX_DRIVE_PAGES,
+    order: descending ? 'descending' : 'ascending',
+    ...(from ? { from } : {}),
+  })
+  // Rows are kept in the order taken until the next would pass the budget.
+  // Nothing else is dropped after the merge, so the positions the last row
+  // kept carries — each taken row carries its own, for exactly this — are where
+  // the next call starts; the merge's own positions are past rows that were
+  // read and not returned. Laid over the positions this call started from,
+  // because the merge names only the streams it took a row from: a stream that
+  // gave nothing to this page would otherwise be left out of the cursor, and
+  // read again from its first row on the next call.
+  const taken = await merge.take(limit)
+  const entries: HistoryEntry[] = []
+  let used = 0
+  for (const row of taken) {
+    const found = read.get(row.objectId)!
+    const entry = historyEntry(found.item, found.from)
+    const bytes = jsonBytes(entry)
+    if (entries.length > 0 && used + bytes > PAGE_READ_BUDGET_BYTES) break
+    entries.push(entry)
+    used += bytes
+  }
+  const cutShort = entries.length < taken.length
+  const after = {
+    ...(from ?? {}),
+    ...(entries.length > 0 ? taken[entries.length - 1]!.positions : merge.positions()),
+  }
+  // The merge may have reached the end of both streams while the budget left
+  // rows of it unreturned; those are still owed, and the cursor is how.
+  return {
+    entries,
+    ...(merge.exhausted && !cutShort
+      ? {}
+      : { cursor: sealCursor(args.workspaceRef, { pageId: args.pageId, positions: after }) }),
+  }
 }
 
 /** The listings that are one index and one partition each. */

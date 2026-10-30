@@ -81,6 +81,8 @@ import { bumpTagPairs, updateTagStats } from '../shared/tagstats'
 import { artifactSnapshotOf, recoverSnapshot } from '../shared/snapshots'
 import type { ArtifactSnapshot } from '../shared/snapshots'
 import { cancelledGuard, isConflict } from '../shared/conflict'
+import { isPageField, pageLatelyBlock, resolvePageField } from './page-resolvers'
+import type { PageResolverDeps } from './page-resolvers'
 import { countActiveMembers } from '../shared/members'
 import { ensureWorkspaceRef } from '../shared/workspace'
 import {
@@ -122,6 +124,7 @@ import {
   SUBJECT_PREFIX,
   belongsInLately,
   carriesLately,
+  carriesPageLately,
   latelyDeadline,
   latelyReachesCaller,
   packLately,
@@ -4440,13 +4443,18 @@ const LATE = Symbol('lately.deadline')
  * layer's, which stops asking at all when a batch cannot afford twenty of
  * these.
  */
-const latelyFor = async (where: string, ms: number): Promise<{ lately?: Lately }> => {
+const latelyFor = async <Block>(
+  where: string,
+  ms: number,
+  /** Which block: the object one, or the page one for the page fields. */
+  block: (where: string) => Promise<Block | undefined> = latelyBlock as never,
+): Promise<{ lately?: Block }> => {
   let timer: ReturnType<typeof setTimeout> | undefined
   const deadline = new Promise<typeof LATE>((resolve) => {
     timer = setTimeout(() => resolve(LATE), ms)
   })
   try {
-    const answer = await Promise.race([latelyBlock(where), deadline])
+    const answer = await Promise.race([block(where), deadline])
     if (answer === LATE) {
       console.error(JSON.stringify({ event: 'lately.deadline', where, ms }))
       return {}
@@ -7073,6 +7081,15 @@ const listDirectory = async (event: ResolverEvent<ListDirectoryArgs>) => {
   }
 }
 
+/** What the page fields are given from here: the client, who is calling, and the ref. */
+const pageDeps: PageResolverDeps = {
+  client,
+  requireMember: (event) => requireMember(event as ResolverEvent<unknown>),
+  actorOf: (event) => actorOf(event as ResolverEvent<unknown>),
+  agentOf: (event) => agentOf(event as ResolverEvent<unknown>),
+  workspaceRef,
+}
+
 /**
  * Which resolver answers which field. Everything above it, and nothing else.
  */
@@ -7163,6 +7180,9 @@ const route = async (event: ResolverEvent<never>): Promise<unknown> => {
     case 'readObject':
       return getObject(event as unknown as ResolverEvent<GetArgs>)
     default:
+      // The page fields (#123 stage 2a) live in a module of their own, and are
+      // handed over as a set rather than one case each.
+      if (isPageField(event.fieldName)) return resolvePageField(pageDeps, event)
       throw new Error(`unsupported field ${event.fieldName}`)
   }
 }
@@ -7193,7 +7213,8 @@ export const handler = async (
   context?: { getRemainingTimeInMillis?: () => number },
 ) => {
   const answer = await route(event)
-  if (!carriesLately(event.fieldName)) return answer
+  const pages = carriesPageLately(event.fieldName)
+  if (!carriesLately(event.fieldName) && !pages) return answer
   // Not for a person at a screen. They have `/search`, the notes and tasks
   // screens and `/files` — this information presented properly, whenever they
   // want it — so the block is a field their page never renders and the reads
@@ -7217,5 +7238,10 @@ export const handler = async (
     reserve: LATELY_RESOLVER_RESERVE_MS,
   })
   if (ms <= 0) return answer
-  return { ...(answer as Record<string, unknown>), ...(await latelyFor(event.fieldName, ms)) }
+  return {
+    ...(answer as Record<string, unknown>),
+    ...(await (pages
+      ? latelyFor(event.fieldName, ms, (where) => pageLatelyBlock(client, where))
+      : latelyFor(event.fieldName, ms))),
+  }
 }

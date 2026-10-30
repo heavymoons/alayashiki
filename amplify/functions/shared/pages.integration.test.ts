@@ -824,7 +824,7 @@ describe.skipIf(!available)('status and comments', () => {
     })
     expect(again).toEqual({ hidden: [comments[2]!.commentSk], alreadyHidden: [comments[1]!.commentSk] })
 
-    const opened = (await reads.readPage(direct, created.pageId))!
+    const opened = (await reads.readPage(direct, { workspaceRef: ref, pageId: created.pageId }))!
     expect(opened.activeComments.map((comment) => comment.body)).toEqual(['first'])
     expect(opened.inactiveCommentCount).toBe(2)
     expect(opened.page.commentCount).toBe(3)

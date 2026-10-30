@@ -1,0 +1,781 @@
+import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb'
+import type { QueryCommandInput } from '@aws-sdk/lib-dynamodb'
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+
+import {
+  DRIVE_PAGE_SIZE,
+  INVOKE_PAYLOAD_LIMIT_BYTES,
+  MAX_COMMENT_BYTES,
+  PAGE_READ_BUDGET_BYTES,
+  WORKSPACE_ID,
+} from '../../shared/constants'
+import { PAGE_FIELDS_CARRYING_LATELY } from '../../shared/decisions'
+import { activeCommentPk, workspacePageId } from '../../shared/keys'
+import { startDdbProxy } from '../../testing/ddb'
+import type { DdbProxy } from '../../testing/ddb'
+import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
+import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
+
+/**
+ * The page fields, through the objects handler, against a real DynamoDB.
+ *
+ * These are what #123 §8-2 asks to be shown working end to end: that every
+ * revision of a body edited with no comment on the way can be found and
+ * opened, that a hidden comment is still readable and comes back with its
+ * counts, and — in `seeds.integration.test.ts` — that seeding finishes from
+ * where it stopped. Around them, each field's ordinary answer and the
+ * refusals a caller is most likely to meet, read as a caller reads them: the
+ * word before the colon.
+ */
+const suffix = `pgf${Date.now()}`
+const available = await localAvailable()
+const db = DynamoDBDocumentClient.from(localClient())
+const env = tableEnvironment(suffix)
+
+type Answer = Record<string, unknown> & { lately?: { readWith: string; recent: { pageId: string }[] } }
+type Handler = (event: unknown) => Promise<Answer>
+let handler: Handler
+let proxy: DdbProxy
+
+const member = 'member-pages'
+const AGENT = { userArn: 'arn:aws:sts::111122223333:assumed-role/alayashiki-mcp/session' }
+const PERSON = { sub: member }
+
+const call = (
+  typeName: 'Query' | 'Mutation',
+  fieldName: string,
+  args: Record<string, unknown>,
+  how: { as?: 'agent' | 'person'; actor?: string } = {},
+) =>
+  handler({
+    typeName,
+    fieldName,
+    arguments: how.as === 'person' ? args : { ...args, actorId: how.actor ?? member, agent: 'test-agent' },
+    identity: how.as === 'person' ? PERSON : AGENT,
+    source: null,
+    request: { headers: {} },
+    prev: null,
+  })
+
+const query = (field: string, args: Record<string, unknown>) => call('Query', field, args)
+const mutate = (field: string, args: Record<string, unknown>) => call('Mutation', field, args)
+
+/** The code a refusal reads as: the word before the colon. */
+const refusedWith = async (pending: Promise<unknown>): Promise<string> => {
+  try {
+    await pending
+  } catch (error) {
+    return String((error as Error).message).split(':')[0]!
+  }
+  throw new Error('it was not refused')
+}
+
+const unique = (label: string) => `${label} ${Math.random().toString(36).slice(2, 8)}`
+
+type Written = { pageId: string; revisionId: string; issueNumber?: number }
+const create = async (title: string, content = 'body', type = 'document') =>
+  (await mutate('writePage', { title, content, type })) as unknown as Written
+
+beforeAll(async () => {
+  if (!available) return
+  await createTables(localClient(), suffix)
+  proxy = await startDdbProxy(LOCAL_ENDPOINT)
+  useLocalEnvironment(env)
+  process.env.AWS_ENDPOINT_URL_DYNAMODB = proxy.endpoint
+  ;({ handler } = (await import('./handler')) as never)
+  await db.send(
+    new PutCommand({
+      TableName: tableName('Member', suffix),
+      Item: { workspaceId: WORKSPACE_ID, memberId: member, role: 'member', status: 'active', createdAt: 'now', updatedAt: 'now' },
+    }),
+  )
+  await db.send(
+    new PutCommand({
+      TableName: tableName('Workspace', suffix),
+      Item: { workspaceId: WORKSPACE_ID, adminCount: 1, treeVersion: 0, createdAt: 'now' },
+    }),
+  )
+}, 120_000)
+
+afterEach(() => {
+  if (proxy) proxy.onRequest = undefined
+})
+
+afterAll(async () => {
+  if (!available) return
+  await proxy.close()
+  await dropTables(localClient(), suffix)
+})
+
+describe.skipIf(!available)('every revision can be found and opened (#123 §8-2)', () => {
+  it('lists all four revisions of a body edited three times, and opens each one', async () => {
+    const title = unique('history')
+    const bodies = ['first body', 'second body', 'third body', 'fourth body']
+    const created = await create(title, bodies[0])
+    const ids = [created.revisionId]
+    for (const body of bodies.slice(1)) {
+      const edited = (await mutate('writePage', {
+        pageId: created.pageId,
+        expectedRevisionId: ids[ids.length - 1],
+        content: body,
+      })) as unknown as Written
+      ids.push(edited.revisionId)
+    }
+
+    const history = (await query('pageHistory', { title })) as unknown as {
+      entries: { entry: string; revisionId?: string; content?: string }[]
+      cursor?: string
+    }
+    const revisions = history.entries.filter((entry) => entry.entry === 'revision')
+    expect(revisions.map((entry) => entry.revisionId)).toEqual(ids)
+    // A history is a list, and a list never carries bodies.
+    for (const entry of history.entries) expect(entry).not.toHaveProperty('content')
+
+    for (const [index, revisionId] of ids.entries()) {
+      const opened = await query('readPage', { title, revisionId })
+      expect({ revisionId, content: opened.content }).toEqual({ revisionId, content: bodies[index] })
+      expect(opened.currentRevisionId).toBe(ids[ids.length - 1])
+    }
+  })
+
+  it('pages through a long history with no row twice and none missed', async () => {
+    const page = await create(unique('long history'), 'v1')
+    let revisionId = page.revisionId
+    const expected: string[] = [revisionId]
+    for (let n = 0; n < 4; n += 1) {
+      const commented = (await mutate('commentOnPage', { pageId: page.pageId, body: `note ${n}` })) as {
+        commentId: string
+      }
+      expected.push(commented.commentId)
+      const edited = (await mutate('writePage', {
+        pageId: page.pageId,
+        expectedRevisionId: revisionId,
+        content: `v${n + 2}`,
+      })) as unknown as Written
+      revisionId = edited.revisionId
+      expected.push(revisionId)
+    }
+
+    const seen: string[] = []
+    let cursor: string | undefined
+    do {
+      const history = (await query('pageHistory', { pageId: page.pageId, limit: 3, cursor })) as unknown as {
+        entries: { revisionId?: string; commentId?: string }[]
+        cursor?: string
+      }
+      seen.push(...history.entries.map((entry) => entry.revisionId ?? entry.commentId!))
+      cursor = history.cursor
+    } while (cursor)
+    expect(seen).toEqual(expected)
+  })
+
+  it("refuses an old revision of another page, and a cursor from another page's history", async () => {
+    const one = await create(unique('one'))
+    const two = await create(unique('two'))
+    expect(await refusedWith(query('readPage', { pageId: two.pageId, revisionId: one.revisionId }))).toBe('notFound')
+
+    await mutate('commentOnPage', { pageId: one.pageId, body: 'a' })
+    const first = (await query('pageHistory', { pageId: one.pageId, limit: 1 })) as { cursor?: string }
+    expect(first.cursor).toBeDefined()
+    await expect(query('pageHistory', { pageId: two.pageId, cursor: first.cursor })).rejects.toThrow(/different page/)
+  })
+})
+
+type Opened = {
+  activeComments: { commentSk: string; body: string }[]
+  hiddenCommentCount: number
+  hiddenCommentsReadWith?: string
+  currentRevisionId: string
+}
+
+describe.skipIf(!available)('hiding a comment and showing it again (#123 §8-2)', () => {
+  it('hides it from the page, keeps it readable in the history, and brings it back with its counts', async () => {
+    const page = await create(unique('discussion'))
+    const kept = (await mutate('commentOnPage', { pageId: page.pageId, body: 'still open' })) as { commentSk: string }
+    const settled = (await mutate('commentOnPage', { pageId: page.pageId, body: 'settled: use X' })) as {
+      commentSk: string
+    }
+
+    // The edit takes the discussion in, and hides it once it has committed.
+    const edit = (await mutate('writePage', {
+      pageId: page.pageId,
+      expectedRevisionId: page.revisionId,
+      content: 'body, now using X',
+      resolvesComments: [settled.commentSk],
+    })) as unknown as Written & { commentsHidden: string[]; commentsNotHidden: unknown[] }
+    expect(edit.commentsHidden).toEqual([settled.commentSk])
+    expect(edit.commentsNotHidden).toEqual([])
+
+    let opened = (await query('readPage', { pageId: page.pageId })) as unknown as Opened
+    expect(opened.activeComments.map((comment) => comment.commentSk)).toEqual([kept.commentSk])
+    expect(opened.hiddenCommentCount).toBe(1)
+    expect(opened.hiddenCommentsReadWith).toContain('page_history')
+
+    const history = (await query('pageHistory', { pageId: page.pageId })) as unknown as {
+      entries: { commentSk?: string; body?: string; status?: string; resolvedRevisionId?: string }[]
+    }
+    expect(history.entries.find((entry) => entry.commentSk === settled.commentSk)).toMatchObject({
+      body: 'settled: use X',
+      status: 'inactive',
+      resolvedRevisionId: edit.revisionId,
+    })
+
+    // Hiding it again is not an error and changes nothing.
+    const again = await mutate('setCommentStatus', {
+      pageId: page.pageId,
+      commentSks: [settled.commentSk],
+      status: 'inactive',
+    })
+    expect(again).toMatchObject({ changed: [], unchanged: [settled.commentSk] })
+
+    const restored = await mutate('setCommentStatus', {
+      pageId: page.pageId,
+      commentSks: [settled.commentSk],
+      status: 'active',
+    })
+    expect(restored).toMatchObject({ changed: [settled.commentSk], unchanged: [] })
+
+    opened = (await query('readPage', { pageId: page.pageId })) as unknown as Opened
+    expect(opened.activeComments.map((comment) => comment.commentSk).sort()).toEqual(
+      [kept.commentSk, settled.commentSk].sort(),
+    )
+    expect(opened.hiddenCommentCount).toBe(0)
+    expect(opened.hiddenCommentsReadWith ?? null).toBeNull()
+
+    // Showing it again twice is not an error either, and counts once.
+    const twice = await mutate('setCommentStatus', {
+      pageId: page.pageId,
+      commentSks: [settled.commentSk],
+      status: 'active',
+    })
+    expect(twice).toMatchObject({ changed: [], unchanged: [settled.commentSk] })
+    const { Item } = await db.send(
+      new GetCommand({ TableName: tableName('Page', suffix), Key: { workspaceId: WORKSPACE_ID, pageId: page.pageId } }),
+    )
+    expect({ commentCount: Item?.commentCount, activeCommentCount: Item?.activeCommentCount }).toEqual({
+      commentCount: 2,
+      activeCommentCount: 2,
+    })
+
+    // What hiding recorded goes with it: the comment is not resolved by a revision now.
+    const after = (await query('pageHistory', { pageId: page.pageId })) as unknown as {
+      entries: { commentSk?: string; status?: string; resolvedRevisionId?: string | null }[]
+    }
+    const back = after.entries.find((entry) => entry.commentSk === settled.commentSk)!
+    expect(back.status).toBe('active')
+    expect(back.resolvedRevisionId ?? null).toBeNull()
+  })
+
+  it('refuses to show an event, which never was shown', async () => {
+    const page = await create(unique('closing'))
+    await mutate('setPageStatus', { pageId: page.pageId, status: 'inactive' })
+    const history = (await query('pageHistory', { pageId: page.pageId })) as unknown as {
+      entries: { entry: string; commentSk?: string }[]
+    }
+    const event = history.entries.find((entry) => entry.entry === 'event')!
+    expect(
+      await refusedWith(mutate('setCommentStatus', { pageId: page.pageId, commentSks: [event.commentSk], status: 'active' })),
+    ).toBe('invalid')
+  })
+
+  it('reports a comment an edit could not hide, and keeps the edit', async () => {
+    const page = await create(unique('half resolved'))
+    const edit = (await mutate('writePage', {
+      pageId: page.pageId,
+      expectedRevisionId: page.revisionId,
+      content: 'edited',
+      resolvesComments: ['2026-01-01T00:00:00.000Z#no-such-comment'],
+    })) as unknown as Written & { commentsNotHidden: { commentSk: string; reason: string }[] }
+    expect(edit.commentsNotHidden).toHaveLength(1)
+    expect(edit.commentsNotHidden[0]!.reason).toMatch(/^notFound/)
+    expect((await query('readPage', { pageId: page.pageId })).currentRevisionId).toBe(edit.revisionId)
+  })
+})
+
+describe.skipIf(!available)('readPage', () => {
+  it('opens a document by title, an issue by number, and either by id', async () => {
+    const title = unique('Readable Doc')
+    const doc = await create(title, 'see [[somewhere]]')
+    const issue = await create(unique('an issue'), 'to do', 'issue')
+    expect(issue.issueNumber).toBeGreaterThan(0)
+
+    // The title is matched as it is normalised.
+    const byTitle = await query('readPage', { title: title.toUpperCase() })
+    expect(byTitle).toMatchObject({ pageId: doc.pageId, type: 'document', status: 'active', content: 'see [[somewhere]]' })
+    expect(byTitle.keywords).toEqual(['somewhere'])
+    expect(byTitle.revisionId).toBe(doc.revisionId)
+    expect(byTitle.indexed).toBe(true)
+
+    expect(await query('readPage', { issueNumber: issue.issueNumber })).toMatchObject({ pageId: issue.pageId, type: 'issue' })
+    expect(await query('readPage', { pageId: doc.pageId })).toMatchObject({ title })
+  })
+
+  it('refuses no name, two names, and a name that answers to nothing', async () => {
+    expect(await refusedWith(query('readPage', {}))).toBe('invalid')
+    const doc = await create(unique('two names'))
+    expect(await refusedWith(query('readPage', { pageId: doc.pageId, issueNumber: 1 }))).toBe('invalid')
+    expect(await refusedWith(query('readPage', { title: unique('nothing') }))).toBe('notFound')
+    expect(await refusedWith(query('readPage', { issueNumber: 999_999 }))).toBe('notFound')
+    expect(await refusedWith(query('readPage', { pageId: 'no-such-page' }))).toBe('notFound')
+  })
+
+  it('refuses a caller who is not a member', async () => {
+    await expect(call('Query', 'readPage', { title: 'Home' }, { actor: 'stranger' })).rejects.toThrow(/not an active member/)
+  })
+})
+
+describe.skipIf(!available)('writePage', () => {
+  it('refuses to create a document whose title is taken, and names the page and revision to edit instead', async () => {
+    const title = unique('Taken')
+    const first = await create(title)
+    let message = ''
+    try {
+      await mutate('writePage', { title: title.toLowerCase(), content: 'second' })
+    } catch (error) {
+      message = (error as Error).message
+    }
+    expect(message.startsWith('nameTaken:')).toBe(true)
+    expect(message).toContain(first.pageId)
+    expect(message).toContain(first.revisionId)
+  })
+
+  it('refuses an edit against a revision that is no longer current', async () => {
+    const page = await create(unique('contested'))
+    await mutate('writePage', { pageId: page.pageId, expectedRevisionId: page.revisionId, content: 'mine' })
+    expect(
+      await refusedWith(mutate('writePage', { pageId: page.pageId, expectedRevisionId: page.revisionId, content: 'theirs' })),
+    ).toBe('conflict')
+  })
+
+  it('renames, closes and converts in an edit, naming the page by its number', async () => {
+    const issue = await create(unique('to convert'), 'body', 'issue')
+    const newTitle = unique('Converted')
+    const edited = (await mutate('writePage', {
+      issueNumber: issue.issueNumber,
+      expectedRevisionId: issue.revisionId,
+      title: newTitle,
+      type: 'document',
+      status: 'inactive',
+    })) as unknown as Written
+    expect(await query('readPage', { title: newTitle })).toMatchObject({
+      pageId: issue.pageId,
+      type: 'document',
+      status: 'inactive',
+      currentRevisionId: edited.revisionId,
+      content: 'body',
+    })
+  })
+
+  it('refuses what a create cannot be', async () => {
+    const page = await create(unique('exists'))
+    expect(await refusedWith(mutate('writePage', { pageId: page.pageId, content: 'x' }))).toBe('invalid')
+    expect(await refusedWith(mutate('writePage', { content: 'x' }))).toBe('invalid')
+    expect(await refusedWith(mutate('writePage', { title: unique('closed'), status: 'inactive' }))).toBe('invalid')
+    expect(await refusedWith(mutate('writePage', { title: unique('typed'), type: 'note' }))).toBe('invalid')
+    expect(await refusedWith(mutate('writePage', { title: '#12' }))).toBe('invalid')
+  })
+})
+
+describe.skipIf(!available)('commentOnPage, setPageStatus and deletePage', () => {
+  it('closes an issue with a comment, and reopens it with a status change that says whether it changed', async () => {
+    const issue = await create(unique('closing issue'), 'x', 'issue')
+    const commented = await mutate('commentOnPage', { issueNumber: issue.issueNumber, body: 'done', status: 'inactive' })
+    expect(commented).toMatchObject({ pageId: issue.pageId })
+    expect(String(commented.commentSk)).toContain(String(commented.commentId))
+    expect(await query('readPage', { pageId: issue.pageId })).toMatchObject({ status: 'inactive' })
+
+    expect(await mutate('setPageStatus', { pageId: issue.pageId, status: 'active' })).toMatchObject({ changed: true })
+    expect(await mutate('setPageStatus', { pageId: issue.pageId, status: 'active' })).toMatchObject({ changed: false })
+    expect(await refusedWith(mutate('setPageStatus', { pageId: issue.pageId, status: 'closed' }))).toBe('invalid')
+    expect(await refusedWith(mutate('commentOnPage', { pageId: issue.pageId, body: '   ' }))).toBe('invalid')
+  })
+
+  it('deletes against the current revision only, leaves the history readable, and frees the title', async () => {
+    const title = unique('Doomed')
+    const page = await create(title, 'what it said')
+    expect(await refusedWith(mutate('deletePage', { title, expectedRevisionId: 'stale' }))).toBe('conflict')
+    const deleted = await mutate('deletePage', { title, expectedRevisionId: page.revisionId })
+    expect(deleted).toMatchObject({ pageId: page.pageId })
+    expect(deleted.lately).toBeUndefined()
+
+    expect(await refusedWith(query('readPage', { pageId: page.pageId }))).toBe('gone')
+    expect(await query('readPage', { pageId: page.pageId, revisionId: page.revisionId })).toMatchObject({
+      content: 'what it said',
+      deletedAt: expect.any(String),
+    })
+    expect(await refusedWith(query('readPage', { title }))).toBe('notFound')
+    const history = (await query('pageHistory', { pageId: page.pageId })) as { entries: unknown[] }
+    expect(history.entries).toHaveLength(2)
+
+    const again = await create(title, 'a new one')
+    expect(again.pageId).not.toBe(page.pageId)
+    expect(await refusedWith(mutate('commentOnPage', { pageId: page.pageId, body: 'too late' }))).toBe('gone')
+  })
+})
+
+type Summary = { pageId: string; title: string; deleted: boolean; contentBytes: number }
+type Listed = { pages: Summary[]; cursor?: string; since?: string }
+
+describe.skipIf(!available)('the lists', () => {
+  it('lists open issues, recent changes, the untouched, the longest and a title prefix', async () => {
+    const issue = await create(unique('open one'), 'x', 'issue')
+    const prefix = `Prefix${Math.random().toString(36).slice(2, 7)}`
+    const long = await create(`${prefix} long`, 'y'.repeat(50_000))
+    const short = await create(`${prefix} short`, 'y')
+
+    const open = (await query('listDerivedPages', { list: 'open_issues', limit: 100 })) as unknown as Listed
+    expect(open.pages.map((page) => page.pageId)).toContain(issue.pageId)
+    expect(open.pages.every((page) => (page as unknown as { type: string }).type === 'issue')).toBe(true)
+
+    const recent = (await query('listDerivedPages', { list: 'recent', limit: 1 })) as unknown as Listed
+    expect(recent.pages[0]!.pageId).toBe(short.pageId)
+    expect(recent.since).toBeDefined()
+
+    const longest = (await query('listDerivedPages', { list: 'longest', limit: 1 })) as unknown as Listed
+    expect(longest.pages[0]!.contentBytes).toBeGreaterThanOrEqual(50_000)
+
+    const ancient = (await query('listDerivedPages', { list: 'ancient', limit: 100 })) as unknown as Listed
+    const order = ancient.pages.map((page) => page.pageId)
+    expect(order.indexOf(long.pageId)).toBeLessThan(order.indexOf(short.pageId))
+
+    const titled = (await query('listDerivedPages', { prefix: prefix.toLowerCase() })) as unknown as Listed
+    expect(titled.pages.map((page) => page.title)).toEqual([`${prefix} long`, `${prefix} short`])
+  })
+
+  it('refuses a list and a prefix together, neither, an unknown list, and a type where it chooses nothing', async () => {
+    expect(await refusedWith(query('listDerivedPages', { list: 'recent', prefix: 'a' }))).toBe('invalid')
+    expect(await refusedWith(query('listDerivedPages', {}))).toBe('invalid')
+    expect(await refusedWith(query('listDerivedPages', { list: 'popular' }))).toBe('invalid')
+    expect(await refusedWith(query('listDerivedPages', { list: 'recent', type: 'issue' }))).toBe('invalid')
+  })
+
+  it('carries on from the newest of recent with the feed, and the feed reports a deletion', async () => {
+    const recent = (await query('listDerivedPages', { list: 'recent', limit: 1 })) as unknown as Listed
+    const later = await create(unique('later'))
+    await mutate('deletePage', { pageId: later.pageId, expectedRevisionId: later.revisionId })
+
+    const feed = (await query('listPageChanges', { since: recent.since })) as unknown as {
+      items: Summary[]
+      cursor?: string
+    }
+    expect(feed.items.map((item) => item.pageId)).toEqual([later.pageId])
+    expect(feed.items[0]!.deleted).toBe(true)
+
+    const quiet = (await query('listPageChanges', { since: feed.cursor })) as unknown as { items: Summary[] }
+    expect(quiet.items).toEqual([])
+  })
+})
+
+describe.skipIf(!available)('pagesLinking and listKeywords', () => {
+  it('finds the pages that link a keyword, however the caller writes it, and can leave out the inactive', async () => {
+    const keyword = `topic:${Math.random().toString(36).slice(2, 8)}`
+    const issue = await create(unique('linked issue'), 'x', 'issue')
+    const linking = await create(unique('linking'), `about [[${keyword}]] and #${issue.issueNumber}`)
+    const closed = await create(unique('closed linking'), `also [[${keyword}|label]]`)
+    await mutate('setPageStatus', { pageId: closed.pageId, status: 'inactive' })
+
+    const all = (await query('pagesLinking', { keyword: `[[${keyword.toUpperCase()}]]` })) as unknown as Listed & {
+      keyword: string
+    }
+    expect(all.keyword).toBe(keyword)
+    expect(all.pages.map((page) => page.pageId).sort()).toEqual([linking.pageId, closed.pageId].sort())
+
+    const active = (await query('pagesLinking', { keyword, activeOnly: true })) as unknown as Listed
+    expect(active.pages.map((page) => page.pageId)).toEqual([linking.pageId])
+
+    const references = (await query('pagesLinking', { keyword: `#0${issue.issueNumber}` })) as unknown as Listed
+    expect(references.pages.map((page) => page.pageId)).toEqual([linking.pageId])
+  })
+
+  it('finds a link to [[#012]] by that link, and not by the issue number it is not', async () => {
+    // A link's target is a title, so `[[#0n]]` is indexed as `#0n` as written;
+    // a bare `#0n` is issue n. Asked the way each was written, each finds its own.
+    const n = 10_000_000 + Math.floor(Math.random() * 89_999_999)
+    const titled = await create(unique('links a title'), `see [[#0${n}]]`)
+    const numbered = await create(unique('links an issue'), `see #0${n}`)
+    const byLink = (await query('pagesLinking', { keyword: `[[#0${n}]]` })) as unknown as Listed & { keyword: string }
+    expect(byLink.keyword).toBe(`#0${n}`)
+    expect(byLink.pages.map((page) => page.pageId)).toEqual([titled.pageId])
+    const byNumber = (await query('pagesLinking', { keyword: `#0${n}` })) as unknown as Listed & { keyword: string }
+    expect(byNumber.keyword).toBe(`#${n}`)
+    expect(byNumber.pages.map((page) => page.pageId)).toEqual([numbered.pageId])
+  })
+
+  it('lists a keyword as wanted until a document has its title', async () => {
+    const keyword = `Wanted ${Math.random().toString(36).slice(2, 8)}`
+    await create(unique('wanting'), `needs [[${keyword}]]`)
+    const words = (await query('listKeywords', { limit: 100 })) as unknown as { keywords: { keyword: string }[] }
+    expect(words.keywords.map((row) => row.keyword)).toContain(keyword.toLowerCase())
+
+    const wanted = async () =>
+      ((await query('listKeywords', { which: 'wanted', limit: 100 })) as unknown as { keywords: { keyword: string }[] }).keywords.map(
+        (row) => row.keyword,
+      )
+    expect(await wanted()).toContain(keyword.toLowerCase())
+    await create(keyword, 'written up')
+    expect(await wanted()).not.toContain(keyword.toLowerCase())
+    expect(await refusedWith(query('listKeywords', { which: 'popular' }))).toBe('invalid')
+  })
+})
+
+describe.skipIf(!available)('the news on page answers', () => {
+  it('rides on every page field the list names, for an agent, with page rows', async () => {
+    const page = await create(unique('newsworthy'))
+    const comment = (await mutate('commentOnPage', { pageId: page.pageId, body: 'c' })) as { commentSk: string }
+    const answers: Record<string, Answer> = {
+      writePage: await mutate('writePage', { title: unique('news write') }),
+      commentOnPage: await mutate('commentOnPage', { pageId: page.pageId, body: 'more' }),
+      setPageStatus: await mutate('setPageStatus', { pageId: page.pageId, status: 'inactive' }),
+      setCommentStatus: await mutate('setCommentStatus', {
+        pageId: page.pageId,
+        commentSks: [comment.commentSk],
+        status: 'inactive',
+      }),
+      pagesLinking: await query('pagesLinking', { keyword: 'anything' }),
+    }
+    expect(Object.keys(answers).sort()).toEqual([...PAGE_FIELDS_CARRYING_LATELY].sort())
+    for (const [field, answer] of Object.entries(answers)) {
+      expect({ field, readWith: answer.lately?.readWith }).toEqual({ field, readWith: expect.stringContaining('read_page') })
+      expect(answer.lately!.recent.length).toBeGreaterThan(0)
+      expect(answer.lately!.recent[0]).toHaveProperty('pageId')
+    }
+  })
+
+  it('does not ride on reads, on a delete, or for a person, or when the caller declines it', async () => {
+    const page = await create(unique('quiet'))
+    expect((await query('readPage', { pageId: page.pageId })).lately).toBeUndefined()
+    expect((await query('pageHistory', { pageId: page.pageId })).lately).toBeUndefined()
+    expect((await query('listDerivedPages', { list: 'recent' })).lately).toBeUndefined()
+    expect((await call('Mutation', 'writePage', { title: unique('by a person') }, { as: 'person' })).lately).toBeUndefined()
+    expect((await mutate('writePage', { title: unique('declined'), withLately: false })).lately).toBeUndefined()
+  })
+})
+
+/** Where DynamoDB itself ends each page of a query: the running count of rows after each. */
+const pageEnds = async (input: QueryCommandInput): Promise<number[]> => {
+  const ends: number[] = []
+  let seen = 0
+  let start: Record<string, unknown> | undefined
+  do {
+    const result = await db.send(new QueryCommand({ ...input, ...(start ? { ExclusiveStartKey: start } : {}) }))
+    seen += result.Items?.length ?? 0
+    ends.push(seen)
+    start = result.LastEvaluatedKey
+  } while (start)
+  return ends
+}
+
+/** What an answer weighs as JSON. These fields carry no `lately`, and that is checked rather than assumed. */
+const bytesOf = (answer: Answer): number => {
+  expect(answer.lately).toBeUndefined()
+  return Buffer.byteLength(JSON.stringify(answer))
+}
+
+/** Waits long enough for the next write's timestamp to sort after the last one's. */
+const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
+
+type CommentView = { commentSk: string; body: string }
+type OpenedPage = { activeComments: CommentView[]; commentsCursor?: string | null; content: string; revisionId: string }
+type HistoryPage = {
+  entries: { entry: string; revisionId?: string; commentSk?: string }[]
+  cursor?: string | null
+}
+
+/**
+ * A discussion too large for one answer.
+ *
+ * A page opened with all its comments, or a history of a hundred rows, used to
+ * come back whole whatever it weighed, and a hundred comments at the largest a
+ * comment may be are past what a Lambda can return: the page could no longer
+ * be opened at all. Each answer here is held to the budget, and following the
+ * cursors has to give back every comment and every row exactly once, in order
+ * — including when the budget runs out partway through a page DynamoDB
+ * returned, so that the cursor has to name the last row sent rather than the
+ * last row read.
+ */
+describe.skipIf(!available)('a discussion larger than one answer', () => {
+  const COMMENTS = 100
+  const body = 'b'.repeat(300 * 1024)
+  let page: Written
+  const sks: string[] = []
+
+  beforeAll(async () => {
+    if (!available) return
+    page = await create(unique('long discussion'), body)
+    for (let n = 0; n < COMMENTS; n += 1) {
+      const text = `${String(n).padStart(3, '0')} ${'c'.repeat(MAX_COMMENT_BYTES - 4)}`
+      const added = (await mutate('commentOnPage', { pageId: page.pageId, body: text })) as { commentSk: string }
+      sks.push(added.commentSk)
+    }
+    sks.sort()
+  }, 120_000)
+
+  it('is a discussion the old read could not have returned', () => {
+    expect(COMMENTS * MAX_COMMENT_BYTES + body.length).toBeGreaterThan(INVOKE_PAYLOAD_LIMIT_BYTES)
+  })
+
+  it('opens the page with as many comments as fit, and the rest by following the cursor', async () => {
+    const seen: string[] = []
+    const sizes: number[] = []
+    let cursor: string | undefined
+    let first: OpenedPage | undefined
+    do {
+      const answer = await query('readPage', { pageId: page.pageId, ...(cursor ? { commentsCursor: cursor } : {}) })
+      sizes.push(bytesOf(answer))
+      const opened = answer as unknown as OpenedPage
+      first ??= opened
+      expect(opened.content).toBe(body)
+      expect(opened.activeComments.length).toBeGreaterThan(0)
+      seen.push(...opened.activeComments.map((comment) => comment.commentSk))
+      cursor = opened.commentsCursor ?? undefined
+    } while (cursor && sizes.length < 50)
+
+    for (const size of sizes) expect(size).toBeLessThanOrEqual(PAGE_READ_BUDGET_BYTES)
+    expect(sizes.length).toBeGreaterThan(1)
+    expect(seen).toEqual(sks)
+
+    // The first answer stopped inside a page DynamoDB returned, not at its end.
+    const ends = await pageEnds({
+      TableName: tableName('Comment', suffix),
+      IndexName: 'byPageActive',
+      KeyConditionExpression: 'activeCommentPk = :pk',
+      ExpressionAttributeValues: { ':pk': activeCommentPk(WORKSPACE_ID, page.pageId) },
+    })
+    expect(ends).not.toContain(first!.activeComments.length)
+  })
+
+  it("refuses a cursor from another page's comments", async () => {
+    const opened = (await query('readPage', { pageId: page.pageId })) as unknown as OpenedPage
+    expect(opened.commentsCursor).toBeTruthy()
+    const other = await create(unique('another page'))
+    await expect(query('readPage', { pageId: other.pageId, commentsCursor: opened.commentsCursor })).rejects.toThrow(
+      /different page/,
+    )
+  })
+
+  it('reads a history of a hundred large rows in answers that fit, every row once, either way round', async () => {
+    const expected = [page.revisionId, ...sks]
+    for (const newestFirst of [false, true]) {
+      const seen: string[] = []
+      const sizes: number[] = []
+      let cursor: string | undefined
+      let firstCount = 0
+      do {
+        const answer = await query('pageHistory', { pageId: page.pageId, limit: DRIVE_PAGE_SIZE, newestFirst, cursor })
+        sizes.push(bytesOf(answer))
+        const history = answer as unknown as HistoryPage
+        if (sizes.length === 1) firstCount = history.entries.filter((entry) => entry.entry === 'comment').length
+        expect(history.entries.length).toBeGreaterThan(0)
+        seen.push(...history.entries.map((entry) => entry.revisionId ?? entry.commentSk!))
+        cursor = history.cursor ?? undefined
+      } while (cursor && sizes.length < 50)
+
+      // The entries are held to the budget; the envelope beside them is a page id and a cursor.
+      for (const size of sizes) expect(size).toBeLessThanOrEqual(PAGE_READ_BUDGET_BYTES + 2048)
+      expect(sizes.length).toBeGreaterThan(1)
+      expect(seen).toEqual(newestFirst ? [...expected].reverse() : expected)
+
+      const ends = await pageEnds({
+        TableName: tableName('Comment', suffix),
+        KeyConditionExpression: 'workspacePageId = :k',
+        ExpressionAttributeValues: { ':k': workspacePageId(WORKSPACE_ID, page.pageId) },
+        ScanIndexForward: !newestFirst,
+        Limit: DRIVE_PAGE_SIZE,
+      })
+      expect(ends).not.toContain(firstCount)
+    }
+  })
+})
+
+describe.skipIf(!available)('a comments cursor over a discussion that moves', () => {
+  it('carries on after the last comment returned even once that comment is hidden, and with an old revision', async () => {
+    const page = await create(unique('moving discussion'), 'first body')
+    const sks: string[] = []
+    for (let n = 0; n < 30; n += 1) {
+      const text = `${String(n).padStart(3, '0')} ${'d'.repeat(MAX_COMMENT_BYTES - 4)}`
+      sks.push(((await mutate('commentOnPage', { pageId: page.pageId, body: text })) as { commentSk: string }).commentSk)
+    }
+    sks.sort()
+    await mutate('writePage', { pageId: page.pageId, expectedRevisionId: page.revisionId, content: 'second body' })
+
+    const first = (await query('readPage', { pageId: page.pageId, revisionId: page.revisionId })) as unknown as OpenedPage
+    expect(first.content).toBe('first body')
+    expect(first.commentsCursor).toBeTruthy()
+    const last = first.activeComments[first.activeComments.length - 1]!.commentSk
+    await mutate('setCommentStatus', { pageId: page.pageId, commentSks: [last], status: 'inactive' })
+
+    const seen = first.activeComments.map((comment) => comment.commentSk)
+    let cursor = first.commentsCursor ?? undefined
+    while (cursor) {
+      const next = (await query('readPage', {
+        pageId: page.pageId,
+        revisionId: page.revisionId,
+        commentsCursor: cursor,
+      })) as unknown as OpenedPage
+      expect(next.content).toBe('first body')
+      seen.push(...next.activeComments.map((comment) => comment.commentSk))
+      cursor = next.commentsCursor ?? undefined
+    }
+    expect(seen).toEqual(sks)
+  })
+})
+
+/**
+ * Who hid a comment and who showed it again, as the history says it.
+ *
+ * Showing one again removes what hiding recorded; hiding it again keeps what
+ * showing recorded. So the history of a comment hidden, shown and hidden again
+ * carries both, and the later time is the one its status follows.
+ */
+describe.skipIf(!available)('a comment hidden, shown again, and hidden again', () => {
+  const other = 'member-pages-other'
+
+  beforeAll(async () => {
+    if (!available) return
+    await db.send(
+      new PutCommand({
+        TableName: tableName('Member', suffix),
+        Item: { workspaceId: WORKSPACE_ID, memberId: other, role: 'member', status: 'active', createdAt: 'now', updatedAt: 'now' },
+      }),
+    )
+  })
+
+  type Entry = {
+    commentSk?: string
+    status?: string
+    hiddenAt?: string | null
+    hiddenByActorId?: string | null
+    restoredAt?: string | null
+    restoredByActorId?: string | null
+  }
+  const entryOf = async (pageId: string, commentSk: string): Promise<Entry> => {
+    const history = (await query('pageHistory', { pageId })) as unknown as { entries: Entry[] }
+    return history.entries.find((entry) => entry.commentSk === commentSk)!
+  }
+  const setStatus = (pageId: string, commentSk: string, status: string, actor: string) =>
+    call('Mutation', 'setCommentStatus', { pageId, commentSks: [commentSk], status }, { actor })
+
+  it('says who did each, and the later time is the one the status follows', async () => {
+    const page = await create(unique('back and forth'))
+    const { commentSk } = (await mutate('commentOnPage', { pageId: page.pageId, body: 'a point' })) as { commentSk: string }
+
+    await setStatus(page.pageId, commentSk, 'inactive', member)
+    await tick()
+    await setStatus(page.pageId, commentSk, 'active', other)
+    const shown = await entryOf(page.pageId, commentSk)
+    expect(shown).toMatchObject({ status: 'active', restoredByActorId: other, restoredAt: expect.any(String) })
+    expect(shown.hiddenAt ?? null).toBeNull()
+    expect(shown.hiddenByActorId ?? null).toBeNull()
+
+    await tick()
+    await setStatus(page.pageId, commentSk, 'inactive', member)
+    const hidden = await entryOf(page.pageId, commentSk)
+    expect(hidden).toMatchObject({
+      status: 'inactive',
+      hiddenByActorId: member,
+      restoredByActorId: other,
+      restoredAt: shown.restoredAt,
+    })
+    expect(hidden.hiddenAt! > hidden.restoredAt!).toBe(true)
+  })
+})

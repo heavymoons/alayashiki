@@ -22,6 +22,7 @@ import {
   editSteps,
   hideSteps,
   pageBudgetRefusal,
+  restoreSteps,
   statusSteps,
   validateContent,
   validateTitle,
@@ -198,6 +199,10 @@ describe('what one write costs', () => {
 
   it('hiding a comment is two, per comment', () => {
     expect(actionsOf(hideSteps({ pageId: 'page-1', commentSk: 'sk', who, now }))).toBe(2)
+  })
+
+  it('showing one again is two, per comment', () => {
+    expect(actionsOf(restoreSteps({ pageId: 'page-1', commentSk: 'sk', who, now }))).toBe(2)
   })
 
   it('deleting a document is four and an issue two', () => {
@@ -385,6 +390,7 @@ describe('no page transaction names the Workspace row', () => {
       statusSteps({ page: page(), to: 'inactive', who, now }),
       commentSteps({ page: page(), commentId: 'c', body: 'x', to: 'inactive', who, now }),
       hideSteps({ pageId: 'page-1', commentSk: 'sk', who, now }),
+      restoreSteps({ pageId: 'page-1', commentSk: 'sk', who, now }),
       deleteSteps({ page: page(), expectedRevisionId: 'rev-1', revisionId: 'rev-2', who, now }),
       ...convergenceBatches({ pageId: 'page-1', revisionId: 'rev-2', target: ['a'], actual: ['b'], linkedAt: now }).map(
         (batch) => batch.actions,
@@ -621,5 +627,52 @@ describe('the import gate', () => {
     await gate()
     await gate()
     expect(reads).toBe(2)
+  })
+})
+
+/**
+ * Showing a hidden comment again, as `hideSteps` hides one, the other way round.
+ *
+ * What these hold is what the condition and the update say, because those are
+ * the two things that make a restore count once and put the comment back
+ * where a page opening reads it: `byPageActive` is keyed on `activeCommentPk`,
+ * and a restore that set the status without it would leave a comment called
+ * active that no page ever shows.
+ */
+describe('showing a hidden comment again', () => {
+  // Built inside each test: the builders read their table names from the
+  // environment, which is set in `beforeAll`.
+  const built = () => {
+    const [comment, pageStep] = restoreSteps({ pageId: 'page-1', commentSk: 'sk-1', who, now })
+    return { update: comment!.action.Update!, pageStep: pageStep!, pageUpdate: pageStep!.action.Update! }
+  }
+
+  it('holds that it is a hidden comment, so showing twice counts once and an event is never shown', () => {
+    const { update } = built()
+    expect(update.ConditionExpression).toBe(
+      'attribute_exists(commentSk) AND kind = :comment AND #status = :inactive',
+    )
+    expect(update.ExpressionAttributeValues).toMatchObject({ ':comment': 'comment', ':inactive': 'inactive' })
+  })
+
+  it('puts it back in the index a page opens from, active', () => {
+    const { update } = built()
+    expect(update.UpdateExpression).toContain('#status = :active')
+    expect(update.UpdateExpression).toContain('activeCommentPk = :activePk')
+    expect(update.ExpressionAttributeValues![':activePk']).toBe('WS#ws-default#PAGE#page-1')
+  })
+
+  it('takes away what hiding recorded, and records who showed it', () => {
+    const { update } = built()
+    expect(update.UpdateExpression).toMatch(/REMOVE hiddenByActorId, hiddenAt, resolvedRevisionId$/)
+    expect(update.UpdateExpression).toContain('restoredByActorId = :actor')
+    expect(update.ExpressionAttributeValues![':actor']).toBe(who.actorId)
+  })
+
+  it('counts it as active on the page again', () => {
+    const { pageStep, pageUpdate } = built()
+    expect(pageUpdate.UpdateExpression).toBe('ADD activeCommentCount :one')
+    expect(pageUpdate.ExpressionAttributeValues).toEqual({ ':one': 1 })
+    expect(pageStep.role).toBe('page')
   })
 })

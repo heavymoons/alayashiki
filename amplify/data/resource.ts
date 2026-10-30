@@ -1288,6 +1288,9 @@ const schema = a
         resolvedRevisionId: a.string(),
         hiddenByActorId: a.string(),
         hiddenAt: a.string(),
+        /** Who last showed a hidden comment again, and when. Kept if it is hidden again; the times say which came last. */
+        restoredByActorId: a.string(),
+        restoredAt: a.string(),
         /** An event's: the status the page moved from and to. */
         fromStatus: a.enum([...PAGE_STATUSES]),
         toStatus: a.enum([...PAGE_STATUSES]),
@@ -1364,6 +1367,8 @@ const schema = a
         workspaceId: a.id().required(),
         name: a.id().required(),
         value: a.integer(),
+        /** On the `seeds` row: when the seed pages were all in place. */
+        completedAt: a.string(),
       })
       .identifier(['workspaceId', 'name'])
       .disableOperations(['queries', 'mutations', 'subscriptions'])
@@ -3334,6 +3339,458 @@ const schema = a
       .returns(a.ref('OperationOutcome'))
       .handler(a.handler.function(bootstrap))
       .authorization((allow) => [allow.groups([INTERNAL_ONLY])]),
+
+    // -----------------------------------------------------------------------
+    // Pages (#123 stage 2a)
+    //
+    // One field for each tool #123 §1 names, answered by
+    // `objects/page-resolvers.ts`. Fields and not yet tools: the MCP surface
+    // moves onto them in stage 2b, and the old tools and these are never
+    // offered side by side (Requirements R1).
+    //
+    // A page is named by exactly one of `pageId`, `title` (a document's) or
+    // `issueNumber` (an issue's). A refusal is an error whose message starts
+    // with its code and a colon: `conflict:`, `nameTaken:`, `notFound:`,
+    // `gone:`, `invalid:`, `importing:`.
+    //
+    // Named apart from the models where a model would generate the same name:
+    // `Page` generates `listPages`, and a custom field of that name would take
+    // the generated arguments (see `listObjectsByKind`), so the derived lists
+    // are `listDerivedPages`.
+    // -----------------------------------------------------------------------
+
+    /** A comment as a page opens with it. Only active ones are; hidden ones are in `pageHistory`. */
+    PageComment: a.customType({
+      commentId: a.string().required(),
+      /** What names the comment to `setCommentStatus` and `resolvesComments`: `{createdAt}#{commentId}`. */
+      commentSk: a.string().required(),
+      body: a.string().required(),
+      createdAt: a.string().required(),
+      createdByActorId: a.string().required(),
+      createdByAgent: a.string(),
+    }),
+
+    /** A page opened: its body, its active comments, and how many are hidden. */
+    PageView: a.customType({
+      pageId: a.string().required(),
+      type: a.string().required(),
+      status: a.string().required(),
+      title: a.string().required(),
+      issueNumber: a.integer(),
+      keywords: a.string().array().required(),
+      /** What an edit passes back as `expectedRevisionId`. */
+      currentRevisionId: a.string().required(),
+      /** The revision whose body this is: the current one unless another was asked for. */
+      revisionId: a.string().required(),
+      /** What an older revision recorded about itself. Absent when the body is the current one. */
+      revisionTitle: a.string(),
+      revisionType: a.string(),
+      revisionCreatedAt: a.string(),
+      revisionCreatedByActorId: a.string(),
+      content: a.string().required(),
+      contentBytes: a.integer().required(),
+      createdAt: a.string(),
+      updatedAt: a.string().required(),
+      createdByActorId: a.string(),
+      lastEditedByActorId: a.string(),
+      /** Set on a deleted page, which opens only at a named revision. */
+      deletedAt: a.string(),
+      /** As many as fit beside the body in one answer, oldest first. */
+      activeComments: a.ref('PageComment').array().required(),
+      /** Where the rest of the active comments start, passed back as `commentsCursor`. Absent when all are here. Good for this page only. */
+      commentsCursor: a.string(),
+      hiddenCommentCount: a.integer().required(),
+      /** Where the hidden ones are read, when there are any. */
+      hiddenCommentsReadWith: a.string(),
+      /** False while the keyword index is still catching up with the current revision. */
+      indexed: a.boolean().required(),
+    }),
+
+    /** A comment `resolvesComments` named and could not hide, and why. The edit stands. */
+    CommentNotHidden: a.customType({
+      commentSk: a.string().required(),
+      reason: a.string().required(),
+    }),
+
+    /** What a page write did. `revisionId` is the caller's next `expectedRevisionId`. */
+    PageWriteResult: a.customType({
+      pageId: a.string().required(),
+      revisionId: a.string().required(),
+      updatedAt: a.string().required(),
+      /** An issue's number, when this write created the issue or made the page one. */
+      issueNumber: a.integer(),
+      /** False when the keyword rows were left for the reconcile sweep. The page is written either way. */
+      indexed: a.boolean().required(),
+      created: a.boolean().required(),
+      /** Present when the write named `resolvesComments`. */
+      commentsHidden: a.string().array(),
+      commentsAlreadyHidden: a.string().array(),
+      commentsNotHidden: a.ref('CommentNotHidden').array(),
+      lately: a.ref('PageLately'),
+    }),
+
+    PageCommentResult: a.customType({
+      pageId: a.string().required(),
+      commentId: a.string().required(),
+      commentSk: a.string().required(),
+      updatedAt: a.string().required(),
+      lately: a.ref('PageLately'),
+    }),
+
+    PageStatusResult: a.customType({
+      pageId: a.string().required(),
+      status: a.string().required(),
+      /** False when the page already had this status; nothing was written. */
+      changed: a.boolean().required(),
+      updatedAt: a.string(),
+      lately: a.ref('PageLately'),
+    }),
+
+    CommentStatusResult: a.customType({
+      pageId: a.string().required(),
+      status: a.string().required(),
+      /** The comments this call moved to `status`. */
+      changed: a.string().array().required(),
+      /** The ones that already had it. Asking again is not an error. */
+      unchanged: a.string().array().required(),
+      lately: a.ref('PageLately'),
+    }),
+
+    PageDeleteResult: a.customType({
+      pageId: a.string().required(),
+      /** The tombstone's revision. */
+      revisionId: a.string().required(),
+      updatedAt: a.string().required(),
+      indexed: a.boolean().required(),
+    }),
+
+    /**
+     * One row of a page's history. `entry` says which fields it has:
+     * `revision` — `revisionId` and what the revision recorded, never its body;
+     * `comment` — `commentSk`, `body` and `status`, hidden ones included;
+     * `event` — a status change, `fromStatus` to `toStatus`.
+     */
+    PageHistoryEntry: a.customType({
+      entry: a.string().required(),
+      at: a.string().required(),
+      createdByActorId: a.string().required(),
+      createdByAgent: a.string(),
+      revisionId: a.string(),
+      parentRevisionId: a.string(),
+      title: a.string(),
+      type: a.string(),
+      contentBytes: a.integer(),
+      commentId: a.string(),
+      commentSk: a.string(),
+      body: a.string(),
+      status: a.string(),
+      resolvedRevisionId: a.string(),
+      /** Who last hid the comment, and when. */
+      hiddenAt: a.string(),
+      hiddenByActorId: a.string(),
+      /**
+       * Who last showed it again, and when. Showing it removes what hiding
+       * recorded and hiding keeps this, so a comment hidden again has both,
+       * and `status` follows the later of the two times.
+       */
+      restoredAt: a.string(),
+      restoredByActorId: a.string(),
+      fromStatus: a.string(),
+      toStatus: a.string(),
+    }),
+
+    PageHistory: a.customType({
+      pageId: a.string().required(),
+      /** At most `limit`, and fewer when the comment bodies among them would make the answer too large. */
+      entries: a.ref('PageHistoryEntry').array().required(),
+      /** Where the next page of history starts. Absent at the end. Good for this page only. */
+      cursor: a.string(),
+    }),
+
+    /** A page in a listing: what it is and where it stands, never its body. */
+    PageSummary: a.customType({
+      pageId: a.string().required(),
+      type: a.string().required(),
+      status: a.string().required(),
+      title: a.string().required(),
+      issueNumber: a.integer(),
+      snippet: a.string(),
+      contentBytes: a.integer().required(),
+      currentRevisionId: a.string().required(),
+      createdAt: a.string(),
+      updatedAt: a.string().required(),
+      lastEditedByActorId: a.string(),
+      activeCommentCount: a.integer().required(),
+      deleted: a.boolean().required(),
+    }),
+
+    PageSummaryList: a.customType({
+      pages: a.ref('PageSummary').array().required(),
+      cursor: a.string(),
+      /** On the first page of `recent`: where to start `listPageChanges` for what comes after. */
+      since: a.string(),
+    }),
+
+    PagesLinkingResult: a.customType({
+      /** The keyword as it was looked up, after normalising. */
+      keyword: a.string().required(),
+      pages: a.ref('PageSummary').array().required(),
+      cursor: a.string(),
+      /** Posting-list rows read for this answer, inactive and deleted included. */
+      rowsRead: a.integer().required(),
+      lately: a.ref('PageLately'),
+    }),
+
+    KeywordEntry: a.customType({
+      keyword: a.string().required(),
+      /** How many pages link it. */
+      count: a.integer().required(),
+      lastLinkedAt: a.string(),
+      /** Whether a document has it as its title. */
+      hasDocument: a.boolean().required(),
+    }),
+
+    KeywordList: a.customType({
+      which: a.string().required(),
+      keywords: a.ref('KeywordEntry').array().required(),
+      cursor: a.string(),
+    }),
+
+    PageChangeList: a.customType({
+      items: a.ref('PageSummary').array().required(),
+      cursor: a.string(),
+    }),
+
+    /** The page block of news: `Lately`, with pages for rows and keywords for vocabulary. */
+    PageLately: a.customType({
+      readWith: a.string().required(),
+      recent: a.ref('PageLatelyRow').array().required(),
+      cutShort: a.boolean().required(),
+      vocabulary: a.ref('KeywordUse').array(),
+    }),
+
+    PageLatelyRow: a.customType({
+      pageId: a.string().required(),
+      type: a.string().required(),
+      title: a.string().required(),
+      issueNumber: a.integer(),
+      status: a.string().required(),
+      snippet: a.string(),
+      updatedAt: a.string().required(),
+    }),
+
+    KeywordUse: a.customType({
+      keyword: a.string().required(),
+      count: a.integer().required(),
+    }),
+
+    SeedFailure: a.customType({
+      /** Absent when what failed was not one page. */
+      title: a.string(),
+      reason: a.string().required(),
+    }),
+
+    /** What seeding did. `complete` once the `seeds` row is there; it is never redone after that. */
+    SeedResult: a.customType({
+      complete: a.boolean().required(),
+      created: a.string().array().required(),
+      present: a.string().array().required(),
+      failed: a.ref('SeedFailure').array().required(),
+    }),
+
+    /** A page: its body and active comments, or the body of an older revision. */
+    readPage: a
+      .query()
+      .arguments({
+        pageId: a.string(),
+        title: a.string(),
+        issueNumber: a.integer(),
+        /** An older revision to open, from `pageHistory`. The only way into a deleted page. */
+        revisionId: a.string(),
+        /** The `commentsCursor` an earlier read of this page answered with: its comments from there on. */
+        commentsCursor: a.string(),
+        actorId: a.string(),
+      })
+      .returns(a.ref('PageView'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Creates a page when there is no `expectedRevisionId`, and edits one when
+     * there is. An edit names its page by `pageId` or `issueNumber`; `title`
+     * is always the title the page will have.
+     */
+    writePage: a
+      .mutation()
+      .arguments({
+        pageId: a.string(),
+        issueNumber: a.integer(),
+        expectedRevisionId: a.string(),
+        /** `document` (the default for a new page) or `issue`. */
+        type: a.string(),
+        title: a.string(),
+        content: a.string(),
+        /** An edit only: `active` or `inactive`. */
+        status: a.string(),
+        /** An edit only: the comments it took in, by `commentSk`, hidden once it has committed. */
+        resolvesComments: a.string().array(),
+        actorId: a.string(),
+        agent: a.string(),
+        /** False when the caller has no time for the `lately` block. Absent means it does. */
+        withLately: a.boolean(),
+      })
+      .returns(a.ref('PageWriteResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    commentOnPage: a
+      .mutation()
+      .arguments({
+        pageId: a.string(),
+        title: a.string(),
+        issueNumber: a.integer(),
+        body: a.string().required(),
+        /** Closes (`inactive`) or reopens (`active`) the page with the same write. */
+        status: a.string(),
+        actorId: a.string(),
+        agent: a.string(),
+        withLately: a.boolean(),
+      })
+      .returns(a.ref('PageCommentResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** The page's status, without a comment and without touching the body. */
+    setPageStatus: a
+      .mutation()
+      .arguments({
+        pageId: a.string(),
+        title: a.string(),
+        issueNumber: a.integer(),
+        status: a.string().required(),
+        actorId: a.string(),
+        agent: a.string(),
+        withLately: a.boolean(),
+      })
+      .returns(a.ref('PageStatusResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** Hides comments (`inactive`) or shows them again (`active`). */
+    setCommentStatus: a
+      .mutation()
+      .arguments({
+        pageId: a.string(),
+        title: a.string(),
+        issueNumber: a.integer(),
+        commentSks: a.string().array().required(),
+        status: a.string().required(),
+        actorId: a.string(),
+        agent: a.string(),
+        withLately: a.boolean(),
+      })
+      .returns(a.ref('CommentStatusResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** Deletes a page, leaving a tombstone revision and every earlier one. */
+    deletePage: a
+      .mutation()
+      .arguments({
+        pageId: a.string(),
+        title: a.string(),
+        issueNumber: a.integer(),
+        expectedRevisionId: a.string().required(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('PageDeleteResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** A page's revisions and thread as one list in time order, hidden comments included. */
+    pageHistory: a
+      .query()
+      .arguments({
+        pageId: a.string(),
+        title: a.string(),
+        issueNumber: a.integer(),
+        newestFirst: a.boolean(),
+        limit: a.integer(),
+        cursor: a.string(),
+        actorId: a.string(),
+      })
+      .returns(a.ref('PageHistory'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** `open_issues`, `recent`, `ancient` or `longest` — or, with `prefix` instead, titles beginning with it. */
+    listDerivedPages: a
+      .query()
+      .arguments({
+        list: a.string(),
+        prefix: a.string(),
+        /** For `ancient` and `prefix`: `document` (the default) or `issue`. */
+        type: a.string(),
+        limit: a.integer(),
+        cursor: a.string(),
+        actorId: a.string(),
+      })
+      .returns(a.ref('PageSummaryList'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** The pages that link a keyword: `[[X]]`'s backlinks, `#12`'s references. Most recently linked first. */
+    pagesLinking: a
+      .query()
+      .arguments({
+        keyword: a.string().required(),
+        activeOnly: a.boolean(),
+        oldestFirst: a.boolean(),
+        limit: a.integer(),
+        cursor: a.string(),
+        actorId: a.string(),
+        withLately: a.boolean(),
+      })
+      .returns(a.ref('PagesLinkingResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** The keywords in use (`vocabulary`, the default), or linked with no document yet (`wanted`). */
+    listKeywords: a
+      .query()
+      .arguments({
+        which: a.string(),
+        limit: a.integer(),
+        cursor: a.string(),
+        actorId: a.string(),
+      })
+      .returns(a.ref('KeywordList'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** The page feed, oldest first from `since`. Deletions included. */
+    listPageChanges: a
+      .query()
+      .arguments({
+        since: a.string(),
+        limit: a.integer(),
+        actorId: a.string(),
+      })
+      .returns(a.ref('PageChangeList'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** Puts the seed pages in place until that has finished once (#123 §4). Never fails for a page. */
+    seedPages: a
+      .mutation()
+      .arguments({
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('SeedResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
   })
   /**
    * The schema-level rules grant the two Cognito triggers, and nobody else.
