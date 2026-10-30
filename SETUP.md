@@ -388,12 +388,17 @@ the workspace, its history, the accounts. **There is no undo**, so take out what
 before you do it.
 
 **A personal workspace can be written out whole.** `export-workspace` copies it into the bucket —
-every object, its whole revision history, its tags, its tasks, the file tree and the bytes under it —
-`aws s3 sync` brings that archive to your own disk, and `pnpm export:verify` checks it there without
-AWS credentials or a network call. The same archive reads back into a new deployment with
-`import-workspace`, which is how a workspace changes account rather than ends. The steps, and what
-does not come along with it — the members, the API keys — are in
-[DEVELOPMENT.md](DEVELOPMENT.md#taking-a-workspace-out-and-bringing-it-back).
+every page, deleted ones too, with its whole revision history and its whole thread, the names, and the
+issue counter — `aws s3 sync` brings that archive to your own disk, and `pnpm export:verify` checks it
+there without AWS credentials or a network call. The same archive reads back into a new deployment
+with `import-workspace`, which is how a workspace changes account rather than ends. **Import into the
+new deployment before its seed pages are put in place** (`seedPages`): a seeded deployment is not
+empty, and an import is refused. The steps, and what does not come along with it — the members, the
+API keys — are in [DEVELOPMENT.md](DEVELOPMENT.md#taking-a-workspace-out-and-bringing-it-back).
+
+**An archive from before the wiki cannot be read back.** Format version 1 carried objects, tasks and
+files, and a deployment that keeps pages refuses it by name. If you want that copy, take it with the
+exporter you have now, before you upgrade.
 
 **Do it before you delete the app.** The archive is written into the bucket this app owns, so once
 the stack is gone there is nothing left to export from.
