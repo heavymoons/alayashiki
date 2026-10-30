@@ -28,7 +28,6 @@ import {
   ISSUE_SEQUENCE,
   KEYWORD_BATCH_ACTIONS,
   MAX_COMMENT_BYTES,
-  MAX_NAME_BYTES,
   MAX_PAGE_CONTENT_BYTES,
   MAX_TRANSACT_ACTIONS,
   TALLY_CHUNK_ITEMS,
@@ -48,7 +47,6 @@ import {
   indexPendingSk,
   issueName,
   keywordPk,
-  keywordStatSk,
   linkedSk,
   normalizeName,
   pageSizePk,
@@ -56,12 +54,12 @@ import {
   pageTitlePk,
   pageTypeStatusPk,
   pageTypeStatusSk,
-  vocabularyPk,
-  wantedPk,
   workspacePageId,
   wsUpdatedPk,
   wsUpdatedSk,
+  titleProblem,
 } from '../../shared/keys'
+import { keywordStatIndexKeys } from '../../shared/keyword-stats'
 import { extractKeywords, keywordRefusal } from '../../shared/wikitext'
 import { isCollision, isItemCollision, retryingCollisions } from './conflict'
 import { heldTransfer, importInProgressMessage } from './transfer'
@@ -344,30 +342,9 @@ const retryingBehind = async <T>(doing: string, write: () => Promise<T>): Promis
 
 /** A title, normalised and checked. A document's is its identity; an issue's may repeat. */
 export const validateTitle = (type: PageType, title: string): string => {
-  // The raw title is what the page and its revision store, so it is held to the
-  // limit too, not only what it normalises to (#118 §8-16).
-  if (utf8ByteLength(title) > MAX_NAME_BYTES) {
-    throw new PageRefusal(
-      'invalid',
-      `a title may be at most ${MAX_NAME_BYTES} bytes; this one is ${utf8ByteLength(title)}`,
-    )
-  }
-  const normalized = normalizeName(title)
-  if (normalized === '') throw new PageRefusal('invalid', 'a page needs a title')
-  if (utf8ByteLength(normalized) > MAX_NAME_BYTES) {
-    throw new PageRefusal(
-      'invalid',
-      `a title may be at most ${MAX_NAME_BYTES} bytes once normalised; this one is` +
-        ` ${utf8ByteLength(normalized)}`,
-    )
-  }
-  if (type === 'document' && ISSUE_KEYWORD.test(normalized)) {
-    throw new PageRefusal(
-      'invalid',
-      `"${title}" is how an issue is referred to, so no document may be called it`,
-    )
-  }
-  return normalized
+  const problem = titleProblem(type, title)
+  if (problem !== undefined) throw new PageRefusal('invalid', problem)
+  return normalizeName(title)
 }
 
 /** A body, measured and read for its keywords. */
@@ -534,6 +511,25 @@ const pendingValues = (pageId: string, now: string) => ({
 /** Writable: not deleted, and not on its way to being purged. */
 const LIVE = 'attribute_not_exists(deletedAt) AND attribute_not_exists(purgeState)'
 
+/**
+ * Every transaction that writes the page row counts itself on it (#124 §2).
+ *
+ * The export reads a page, then its revisions, comments and keyword rows, then
+ * the page again, and keeps what it read only if no page transaction committed
+ * in between. Nothing else on the row can say that: hiding a comment and
+ * showing it again moves `activeCommentCount` down and back up and leaves
+ * `updatedAt` alone, so the row reads the same before and after although a
+ * comment changed underneath. A counter that only ever goes up cannot come back
+ * to a value it had, so two equal readings mean nothing committed between them.
+ *
+ * Added by all seven transactions that carry a `page` step — create, edit,
+ * status, comment, hide, restore, delete — and by nothing else. The keyword
+ * catch-up leaves it alone: it writes `indexedRevisionId` and the posting rows,
+ * neither of which an archive carries, so reading across one is harmless. A
+ * row written before this existed has none, which counts as zero.
+ */
+const COUNT_WRITE = 'writeCount :one'
+
 export const createSteps = (args: {
   pageId: string
   revisionId: string
@@ -583,6 +579,7 @@ export const createSteps = (args: {
             pendingSince: now,
             indexPendingPk: indexPendingPk(WORKSPACE_ID),
             indexPendingSk: indexPendingSk(now, pageId),
+            writeCount: 1,
             __typename: 'Page',
           },
           ConditionExpression: 'attribute_not_exists(pageId)',
@@ -671,6 +668,7 @@ export const editSteps = (args: {
     ':tsSk': pageTypeStatusSk(now, pageId),
     ':sizeSk': pageSizeSk(args.contentBytes, pageId),
     ':expected': args.expectedRevisionId,
+    ':one': 1,
     ...pendingValues(pageId, now),
   }
   const names: Record<string, string> = { '#type': 'type' }
@@ -728,7 +726,7 @@ export const editSteps = (args: {
         Update: {
           TableName: table('PAGE_TABLE'),
           Key: pageKey(pageId),
-          UpdateExpression: `SET ${set.join(', ')}`,
+          UpdateExpression: `SET ${set.join(', ')} ADD ${COUNT_WRITE}`,
           ConditionExpression: condition,
           ExpressionAttributeNames: names,
           ExpressionAttributeValues: values,
@@ -798,13 +796,13 @@ export const statusSteps = (args: { page: PageRow; to: PageStatus; who: Who; now
         Update: {
           TableName: table('PAGE_TABLE'),
           Key: pageKey(page.pageId),
-          UpdateExpression: `SET ${[...status.set, ...touch.set].join(', ')}`,
+          UpdateExpression: `SET ${[...status.set, ...touch.set].join(', ')} ADD ${COUNT_WRITE}`,
           // Not `currentRevisionId`: closing an issue does not conflict with
           // somebody editing its body, any more than it does on GitHub.
           ConditionExpression:
             `attribute_exists(pageId) AND ${LIVE} AND ${status.condition} AND ${touch.condition}`,
           ExpressionAttributeNames: status.names,
-          ExpressionAttributeValues: { ...status.values, ...touch.values },
+          ExpressionAttributeValues: { ...status.values, ...touch.values, ':one': 1 },
           ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
         },
       },
@@ -862,7 +860,7 @@ export const commentSteps = (args: {
           Key: pageKey(page.pageId),
           UpdateExpression:
             `SET ${[...(status?.set ?? []), ...touch.set].join(', ')}` +
-            ' ADD commentCount :one, activeCommentCount :one',
+            ` ADD commentCount :one, activeCommentCount :one, ${COUNT_WRITE}`,
           ConditionExpression:
             `attribute_exists(pageId) AND ${LIVE} AND ${touch.condition}` +
             (status ? ` AND ${status.condition}` : held ? ' AND #status = :readStatus' : ''),
@@ -922,9 +920,9 @@ export const hideSteps = (args: {
       Update: {
         TableName: table('PAGE_TABLE'),
         Key: pageKey(args.pageId),
-        UpdateExpression: 'ADD activeCommentCount :minus',
+        UpdateExpression: `ADD activeCommentCount :minus, ${COUNT_WRITE}`,
         ConditionExpression: 'attribute_exists(pageId) AND attribute_not_exists(purgeState)',
-        ExpressionAttributeValues: { ':minus': -1 },
+        ExpressionAttributeValues: { ':minus': -1, ':one': 1 },
       },
     },
   },
@@ -972,7 +970,7 @@ export const restoreSteps = (args: { pageId: string; commentSk: string; who: Who
       Update: {
         TableName: table('PAGE_TABLE'),
         Key: pageKey(args.pageId),
-        UpdateExpression: 'ADD activeCommentCount :one',
+        UpdateExpression: `ADD activeCommentCount :one, ${COUNT_WRITE}`,
         ConditionExpression: 'attribute_exists(pageId) AND attribute_not_exists(purgeState)',
         ExpressionAttributeValues: { ':one': 1 },
       },
@@ -1014,7 +1012,8 @@ export const deleteSteps = (args: {
             PENDING_SET +
             // Out of every listing, and still in the feed: a feed that omits
             // removals makes every reader reconcile against a full listing.
-            ' REMOVE typeStatusPk, typeStatusSk, titlePk, sizePk, sizeSk',
+            ' REMOVE typeStatusPk, typeStatusSk, titlePk, sizePk, sizeSk' +
+            ` ADD ${COUNT_WRITE}`,
           ConditionExpression: `currentRevisionId = :expected AND ${LIVE} AND ${NOT_BACKWARDS}`,
           ExpressionAttributeValues: {
             ':wsSk': wsUpdatedSk(now, pageId),
@@ -1024,6 +1023,7 @@ export const deleteSteps = (args: {
             ':zero': 0,
             ':actor': args.who.actorId,
             ':expected': args.expectedRevisionId,
+            ':one': 1,
             ...pendingValues(pageId, now),
           },
           ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
@@ -1355,27 +1355,21 @@ export const settleKeywordStat = async (
   row: Record<string, unknown>,
 ): Promise<void> => {
   const keyword = String(row.keyword)
-  const count = Number(row.count ?? 0)
-  const lastLinkedAt = typeof row.lastLinkedAt === 'string' ? row.lastLinkedAt : undefined
-  const listed = count > 0 && lastLinkedAt !== undefined
-  const wanted = listed && row.hasDocument !== true
+  // The rule itself is shared with the import, which rebuilds these rows from
+  // an archive and has to file them exactly as this would.
+  const keys = keywordStatIndexKeys(WORKSPACE_ID, {
+    keyword,
+    count: Number(row.count ?? 0),
+    ...(typeof row.lastLinkedAt === 'string' ? { lastLinkedAt: row.lastLinkedAt } : {}),
+    hasDocument: row.hasDocument === true,
+  })
 
   const set: string[] = []
-  const remove: string[] = []
+  const remove = keys.remove
   const values: Record<string, unknown> = { ':version': row.version }
-  if (listed) {
-    set.push('vocabularyPk = :vPk', 'vocabularySk = :sk')
-    values[':vPk'] = vocabularyPk(WORKSPACE_ID)
-    values[':sk'] = keywordStatSk(lastLinkedAt!, keyword)
-  } else {
-    remove.push('vocabularyPk', 'vocabularySk')
-  }
-  if (wanted) {
-    set.push('wantedPk = :wPk', 'wantedSk = :sk')
-    values[':wPk'] = wantedPk(WORKSPACE_ID)
-    values[':sk'] = keywordStatSk(lastLinkedAt!, keyword)
-  } else {
-    remove.push('wantedPk', 'wantedSk')
+  for (const [name, value] of Object.entries(keys.set)) {
+    set.push(`${name} = :${name}`)
+    values[`:${name}`] = value
   }
 
   try {
@@ -1523,8 +1517,18 @@ export const settleKeywordDocuments = async (
  * Before the page's transaction and outside it, so a transaction that fails
  * leaves the number unused — a gap, which is allowed. Never reused: the counter
  * only goes up, and a deleted issue keeps its `n:` row.
+ *
+ * **The import gate first, and it is not optional** (#124 §3.1). The draw is an
+ * unconditional `UpdateItem` on `Sequence`, and an import restores that row
+ * from the archive: a draw landing before the import writes it makes the
+ * import's conditional `Put` collide, and one landing after moves the value the
+ * import restored. The page's own transaction is refused by the gate, but only
+ * after the number was drawn — so the gate is a parameter here, asked before
+ * the draw, and a caller cannot draw without one. The writers pass the gate
+ * they go on to send their transaction under, so asking costs no second read.
  */
-export const nextIssueNumber = async (client: DynamoDBDocumentClient): Promise<number> => {
+export const nextIssueNumber = async (client: DynamoDBDocumentClient, gate: ImportGate): Promise<number> => {
+  await gate()
   const { Attributes } = await client.send(
     new UpdateCommand({
       TableName: table('SEQUENCE_TABLE'),
@@ -1596,10 +1600,10 @@ export const createPage = async (
   const now = args.now ?? new Date().toISOString()
   const normalizedTitle = validateTitle(args.type, args.title)
   const { keywords, contentBytes } = validateContent(args.content)
-  const issueNumber = args.type === 'issue' ? await nextIssueNumber(client) : undefined
+  const gate = importGate(client)
+  const issueNumber = args.type === 'issue' ? await nextIssueNumber(client, gate) : undefined
   const pageId = newId()
   const revisionId = newId()
-  const gate = importGate(client)
 
   await sendSteps(
     client,
@@ -1695,7 +1699,7 @@ export const editPage = async (
     const content = args.content ?? (await loadContent(client, page.pageId, args.expectedRevisionId))
     const normalizedTitle = validateTitle(type, title)
     const { keywords, contentBytes } = validateContent(content)
-    if (type === 'issue' && page.issueNumber === undefined) drawn ??= await nextIssueNumber(client)
+    if (type === 'issue' && page.issueNumber === undefined) drawn ??= await nextIssueNumber(client, gate)
     const newIssueNumber = type === 'issue' && page.issueNumber === undefined ? drawn : undefined
     const revisionId = newId()
 

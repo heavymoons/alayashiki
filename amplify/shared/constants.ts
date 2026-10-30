@@ -1487,3 +1487,21 @@ export const ISSUE_SEQUENCE = 'issue'
  * reads is not one to add to.
  */
 export const SEED_SEQUENCE = 'seeds'
+
+/**
+ * How many times the export reads one page from the start before it gives up
+ * on the export (#124 §2).
+ *
+ * A page is read, then its revisions, comments and keyword rows, then read
+ * again; when `writeCount` moved in between, a page transaction committed
+ * while the children were being read and what was read may not belong
+ * together — a comment resolved by a revision the chain does not have — so the
+ * page is read again from the beginning. A page somebody is writing to as fast
+ * as the export can read it never holds still, and an export that waited for it
+ * would never finish; after this many readings the export fails and says to
+ * run it again, rather than writing an archive whose page does not hold
+ * together. Five, because a page that changed during four readings in a row is
+ * a page being written continuously, and a sixth reading is not going to be the
+ * one that lands in a quiet moment.
+ */
+export const EXPORT_PAGE_READ_ATTEMPTS = 5

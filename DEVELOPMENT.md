@@ -576,7 +576,8 @@ halves, and neither carries a schedule, for the reason `backfill-blobs` has none
 decision somebody makes at a moment they can name.
 
 Both are invoked by hand, and both are invoked **until they answer `complete: true`**. A run works to
-a budget under Lambda's fifteen minutes, stops at the next object when it is spent, and answers
+a budget under Lambda's fifteen minutes, stops at the next unit — a page, or part of a long one —
+when it is spent, and answers
 `complete: false` with the step it stopped in; invoking it again carries on from there. A suspended
 run is not an error and leaves nothing to clean up.
 
@@ -631,26 +632,39 @@ pnpm export:verify ./backup
 [amplify/shared/export-format.ts](amplify/shared/export-format.ts) run over files on a disk — the
 same function the import runs before it writes a single row, which is the whole point of it: a copy
 that passes here is a copy an import will accept. It reads every file the manifest lists and checks
-its size and its SHA-256, insists that every stretch of bytes a revision names is present and that
-nothing under `bytes/` is named by nobody, walks each object's revision chain and the tree the live
-objects make, and compares the manifest's counts against what it actually found. The `progress.json`
-that a sync brings along is the export's own place-keeping, is listed in no manifest, and is read by
-neither side.
+its size and its SHA-256, then checks what the files mean: each page's revisions form one chain from
+its current revision, its keywords are the ones its current body declares, every comment resolved by
+a revision names one the page carries, its comment counts are its comments, and its latest status
+change agrees with its status; the name rows are exactly the ones the pages call for; the `Sequence`
+rows are ones the format knows and the issue counter is not below any issue number; and the
+manifest's counts are what it actually found. The `progress.json` that a sync brings along is the
+export's own place-keeping, is listed in no manifest, and is read by neither side.
 
-**Three things are refused, each before anything has been taken or written.**
+**What an archive is.** Format version 2 carries pages and nothing of the model before them
+(#124): one file per page under `pages/` — the page, its whole revision chain with the bodies, its
+whole thread with events and hidden comments, and when it started linking each keyword — then
+`names.json` (the `PageName` rows), `sequence.json` (every `Sequence` row: the issue counter, gaps
+and all, and `seeds`, which says the seed pages were put in place), `workspace.json`, `audit.json`
+and Markdown under `markdown/` for a person to read. **A version-1 archive — objects, tasks and files
+— cannot be imported** into a deployment that keeps pages: there is no way from that model to this
+one. Take one with the old exporter before upgrading if you want to keep it as files.
+
+**Writes are not stopped while an export reads, and it does not need them to be.** Each page is read
+as one state: the page row, then its revisions, comments and keyword rows, then the page row again.
+Every write to a page counts itself on the row (`writeCount`), so a page that was written to in
+between is read again from the start; one written to during five readings running fails the export
+with "writes keep landing", and it is run again later. A page created, renamed or deleted after it was
+passed shows up as names that disagree with the pages, and that fails the export too. Either way the
+archive it had begun is never finished as if it were sound: invoke `delete` and export again.
+
+**Two things are refused, each before anything has been taken or written.**
 
 - **The purpose has to be `personal`.** An archive is one person's copy of a workspace, taken home,
   and a shared workspace's content is not one member's to carry out.
-- **`complete-due-dates` has to be up.** The archive carries `dueAt` exactly as the row holds it and
-  the import writes it back exactly as the archive carries it, so an instant the migration above
-  could not decide would arrive in the new deployment unchanged — where its own backfill would count
-  it as unconvertible and never raise the flag, and the export after that would be refused for the
-  same reason, with nobody left who remembers what the date meant. Run `backfill-blobs` until it
-  answers `complete: true`, then export.
 - **No purge may be open.** The hold is taken *before* the open cleanup jobs are read, and a purge's
   own transaction is conditioned on that hold being absent, so whichever commits first the other sees
   it: a purge that got in first is an open job this read finds, and one that comes after is refused.
-  An archive of an object a purge is halfway through destroying would be the one copy that purge
+  An archive of something a purge is halfway through destroying would be the one copy that purge
   never reaches.
 
 ### Taking the archive out of the bucket
@@ -684,7 +698,12 @@ the bucket.** An archive left there is a workspace that cannot destroy anything.
 
 An import restores the ids the archive carries, so it can only run into a deployment that has nothing
 of its own. Make a new one the way [SETUP.md](SETUP.md) says, sign up as its first person — which is
-what makes you its owner and its only member — and put nothing in it. Then:
+what makes you its owner and its only member — and put nothing in it. **Import before the seed pages
+are put in place (`seedPages`)**: a seeded deployment holds pages and a `seeds` row, so it is not
+empty and the import is refused. The archive carries the source's own `seeds` row when its seeding
+had finished, and then seeding afterwards creates nothing — a seed page the source had deleted or
+renamed stays that way. Without one, seeding afterwards creates only the seed pages whose titles are
+missing. Then:
 
 ```sh
 aws s3 sync ./backup/ s3://<bucket>/imports/<importId>/
@@ -698,32 +717,23 @@ letters, digits and hyphens, because it is spliced into the prefix this reads fr
 Invoke it until it answers `complete: true`, at which point the archive has been taken out of the
 bucket and the workspace is no longer held.
 
-**Then run the backfill, until it too answers `complete: true`:**
-
-```sh
-aws lambda invoke --function-name <the function Amplify deployed for backfill-blobs> --cli-read-timeout 0 /dev/stdout
-```
-
-`TagStat` and `TagPair` are tallies rather than facts, so no archive carries them and the import
-writes none: the vocabulary is empty until this has run. The same invocation raises the three
-completion flags, which a new deployment does not inherit either — they are `BackfillState` rows and
-no archive carries those — and until they are up **purge is gated and a further export is refused**.
-The wait in step 2 of [Rolling out the blob relations](#rolling-out-the-blob-relations) does not apply
-here: it is about writers running under code that predates `ObjectBlob`, and a deployment created
-from this repository has never had any — while the import wrote a row for every stretch of bytes it
-copied.
+Nothing needs running afterwards. The keyword tallies (`KeywordStat`) are not in the archive — they
+are counts, not facts — and the import rebuilds them itself from the posting rows it wrote and the
+document titles.
 
 **Two refusals, both asked twice.** An import needs **exactly one active member** — every actor in
-the archive is rewritten to it, so there has to be one to be — and **nothing but the root
-directory**, because the ids come from the archive. Both are asked before the hold is taken, so that
-a refusal leaves nothing behind, and both are asked again after it, because between the first asking
-and the hold somebody could have signed up or written a note. A refusal on the second asking hands
+the archive is rewritten to it, so there has to be one to be — and **an empty deployment**: no row in
+any of the seven page tables, and nothing in `Object` but the root directory while the old tables are
+still there. The ids come from the archive. Both are asked before the hold is taken, so that a
+refusal leaves nothing behind, and both are asked again after it, because between the first asking
+and the hold somebody could have signed up or written a page. A refusal on the second asking hands
 the hold back and **leaves the archive where it is**: refusing to start is not a reason to delete
 somebody's backup.
 
 Before any of that, the archive itself is verified — by the same `verifyArchive` that
-`pnpm export:verify` runs — and its `formatVersion` has to be one this deployment reads. Both of
-those are asked before the hold is taken, so a refusal for either leaves the deployment untouched.
+`pnpm export:verify` runs — and its `formatVersion` has to be 2; version 1 is refused with the reason.
+Both of those are asked before the hold is taken, so a refusal for either leaves the deployment
+untouched.
 
 **There is no abort.** An export is abandoned with `delete`; an import has no equivalent, because
 releasing a hold is not what would make a half-restored deployment safe. If one cannot be finished,
@@ -733,17 +743,16 @@ step, so it can be imported again into the new one.
 ### While an import is running
 
 Ordinary writes are refused for as long as an import holds the workspace, with a message naming the
-import and what to invoke. That is not caution, it is the completion condition: a note written while
-the import ran is in no archive, and the import would then delete the archive, release the hold and
-report a workspace restored that holds something nobody exported.
+import and what to invoke — page writes, and drawing an issue number, and seeding's `seeds` row,
+each of which asks before it writes. That is not caution, it is the completion condition: a page
+written while the import ran is in no archive, and the import would then delete the archive, release
+the hold and report a workspace restored that holds something nobody exported.
 
-**So the first thing an import does after taking the hold is wait.** The refusal is a condition inside
-each writing transaction, so a write that reaches its transaction after the hold is up loses — but
-four of those transactions are sized to fill DynamoDB's hundred actions exactly and cannot afford the
-extra one, so they ask at the door instead, and a request that passed *that* question a moment before
-the hold existed is still on its way. Nothing the import checks afterwards, however late, can see a
-write that has not landed. What bounds it is the writer's own life: every function that writes objects
-is given `WRITE_REQUEST_TIMEOUT_SECONDS` and no more, so `IMPORT_SETTLE_MS` — twice that, for clock
+**So the first thing an import does after taking the hold is wait.** A page write asks whether an
+import holds the workspace before it sends its transaction, rather than inside it, and a request that
+asked a moment before the hold existed is still on its way. Nothing the import checks afterwards,
+however late, can see a write that has not landed. What bounds it is the writer's own life: every
+function that writes pages is given `WRITE_REQUEST_TIMEOUT_SECONDS` and no more, so `IMPORT_SETTLE_MS` — twice that, for clock
 skew and for a request already on the wire when its Lambda was killed — is how long "no writer can
 still be running" takes to become a fact rather than a hope. Only then is the deployment asked whether
 it is empty, and never the other way round. The wait runs from the moment the hold was taken, so an
@@ -751,23 +760,24 @@ invocation that ran out of budget inside it does not begin it again; the reply s
 back at.
 
 Waited or not, **the last question is asked of the deployment rather than inferred from it**: before
-the archive is deleted, the import scans for objects the archive does not carry, names what it finds,
-and stops with its hold and its archive intact.
+the archive is deleted, the import looks for pages, names, counters or tallies the archive does not
+carry — or a restored page somebody has written to since — names what it finds, and stops with its
+hold and its archive intact.
 
 ### What moves, and what does not
 
 | | |
 | --- | --- |
-| **Carried** | Objects and their whole revision history; tags; tasks; the file tree and the bytes under it; tombstones and the redacted revisions a purge left; the audit record of every purge; what the workspace calls itself — label, purpose, project scope |
-| **Rebuilt** | Every index key; `ObjectTag`; `FindingCurrent`; `ObjectBlob`; `Artifact`; a directory's `childCount` — all by the import itself, and `TagStat` and `TagPair` by the backfill afterwards |
-| **Not carried** | Members and the record of who belonged; API keys; the bootstrap; the workspace's `ref`, `treeVersion` and admin count; open cleanup jobs, backfill flags and every other piece of operating state |
+| **Carried** | Every page, deleted ones included, with its whole revision history and bodies; every comment and event, hidden ones included; when each page started linking each keyword; the name rows; the issue counter and whether seeding finished; the audit record; what the workspace calls itself — label, purpose, project scope |
+| **Rebuilt** | Every index key; a page's snippet, size, cached keywords and comment counts; the posting list (`PageKeyword`), from each page's current revision; the keyword tallies (`KeywordStat`) — all by the import itself |
+| **Not carried** | The model before the wiki (`Object` and its facets, their revisions and bytes); members and the record of who belonged; API keys; the bootstrap; the workspace's `ref`, `treeVersion` and admin count; open cleanup jobs and every other piece of operating state |
 
 **The archive is a logical form rather than the rows as DynamoDB holds them**, which is the whole of
-the second line. No index key is written into it: `statusDueSk`, `parentNameSk`, `tagSk` and the rest
-are built again from the same key builders the writers use, so a storage migration is absorbed by the
-exporter rather than by every archive ever made. A directory's `childCount` is counted up by its
-children as they commit rather than copied — the archive's number is what the source believed, and
-this one is what the children are.
+the second line. No index key is written into it: `wsUpdatedSk`, `typeStatusPk`, `keywordPk` and the
+rest are built again from the same key builders the writers use, so a storage migration is absorbed
+by the exporter rather than by every archive ever made. Comment counts are counted from the comments
+the import writes rather than copied — the archive carries the source's numbers only so the verifier
+can check them against its comments.
 
 **And the third line is what keeps a restored deployment honest.** It has its own user pool and its
 one member, so there is nobody for the archive's members to be. Its `ref`, its `treeVersion` and its
@@ -779,26 +789,17 @@ must not claim to be.
 **Known properties of a restored workspace.** None of these is a bug to be fixed later; each is what
 the archive can honestly say.
 
-- **Every actor becomes the owner.** `createdByActorId`, `lastEditedByActorId`, whoever redacted a
-  revision and whoever an audit event names all become this deployment's one member — and so do the
-  tags that are a member id by another name: `userId:`, which every object carries because every
-  write signs itself, `user:`, which is how a task says who is holding it, and `finishedBy:`.
-  Rewriting the fields and leaving those alone would restore a workspace where every task is held by
-  somebody who does not exist. Two members' tags on one task become one tag. The original ids stay in
-  the manifest, with whatever the export could say about each — role, status, display name, email —
-  and that is where they stay: there is nowhere in a new user pool for them to resolve to.
-- **Tasks captured together lose their order among themselves.** `statusDueSk` carries a `seq`, the
-  item's position within the write that created it, and only `capture` ever writes more than one. A
-  sort key is an index key and index keys are rebuilt, so tasks sharing a `dueAt` and a `createdAt` —
-  which is what having been captured in one transaction means — come back ordered by object id.
-  Everything else about them is exact.
-- **Ephemeral bytes past their deadline arrive as a record with no bytes.** DynamoDB's TTL had already
-  taken the `Artifact` row where the archive came from, which is the same reason the export had
-  nothing to copy; the revision says `expired`, the import writes no row for it, and the count is in
-  the manifest.
-- **A file still waiting for its first upload is not carried at all.** It names no bytes and appears
-  in no listing, and the hourly sweep buries it if its upload never comes. The manifest counts those
-  too.
+- **Every actor becomes the owner.** Whoever created or last edited a page, wrote a revision or a
+  comment, or hid or showed one again, and whoever an audit event names, become this deployment's one
+  member. The original ids stay in the manifest, with whatever the export could say about each — role,
+  status, display name, email — and that is where they stay: there is nowhere in a new user pool for
+  them to resolve to.
+- **A page whose keyword rows had not caught up is caught up.** The posting list is rebuilt from each
+  page's current revision, and a keyword the source had not indexed yet is given the current revision's
+  time, which is what the catch-up itself would have given it.
+- **A tally is ordered by the links that are still there.** The live tally remembers when a keyword
+  was last linked even after that link was removed; a rebuilt one has only the links there are, so it
+  takes the latest of those.
 
 **What makes a restart safe is not the place either side keeps.** The export's `progress.json` is
 saved against its own ETag, so two invocations of one export cannot both carry on writing, but what

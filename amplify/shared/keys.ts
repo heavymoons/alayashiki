@@ -10,7 +10,8 @@
  * in the same millisecond would otherwise be indistinguishable to a cursor, and
  * one of them would be silently skipped.
  */
-import { DUE_AT_SENTINEL } from './constants'
+import { DUE_AT_SENTINEL, MAX_NAME_BYTES } from './constants'
+import { utf8ByteLength } from './content'
 import type { BlobState, ObjectKind, PageStatus, PageType, TaskStatus } from './constants'
 
 /**
@@ -255,6 +256,33 @@ export const issueName = (issueNumber: number): string => `n:${issueNumber}`
  */
 export const issueKeyword = (issueNumber: number): string => `#${issueNumber}`
 export const ISSUE_KEYWORD = /^#[0-9]+$/
+
+/**
+ * Why a page may not have this title, or undefined when it may.
+ *
+ * One rule for the live write (`validateTitle`) and for an archive's verifier,
+ * so that a title the writers refuse cannot be carried in by an import — an
+ * empty one would be an empty sort key for `byTitle` and fail the page row.
+ */
+export const titleProblem = (type: PageType, title: string): string | undefined => {
+  // The raw title is what the page and its revision store, so it is held to the
+  // limit too, not only what it normalises to (#118 §8-16).
+  if (utf8ByteLength(title) > MAX_NAME_BYTES) {
+    return `a title may be at most ${MAX_NAME_BYTES} bytes; this one is ${utf8ByteLength(title)}`
+  }
+  const normalized = normalizeName(title)
+  if (normalized === '') return 'a page needs a title'
+  if (utf8ByteLength(normalized) > MAX_NAME_BYTES) {
+    return (
+      `a title may be at most ${MAX_NAME_BYTES} bytes once normalised; this one is` +
+      ` ${utf8ByteLength(normalized)}`
+    )
+  }
+  if (type === 'document' && ISSUE_KEYWORD.test(normalized)) {
+    return `"${title}" is how an issue is referred to, so no document may be called it`
+  }
+  return undefined
+}
 
 /** `byTypeStatus` — open issues newest first, documents nobody has touched oldest first. Stripped on delete. */
 export const pageTypeStatusPk = (workspaceId: string, type: PageType, status: PageStatus): string =>

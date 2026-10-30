@@ -20,6 +20,9 @@
  *   decision about their workspace. One deleted before seeding finished is
  *   made again, because seeding was still in progress.
  *
+ * - **Not while an import runs.** The row is written only after the import
+ *   gate says no import holds the workspace, as an issue number is drawn.
+ *
  * And none of it may fail the call it rides on. A failure is logged, the row
  * is left unwritten, and the next call carries on from what is there.
  */
@@ -31,7 +34,7 @@ import { documentName, normalizeName } from '../../shared/keys'
 import { SEED_PAGES } from '../../shared/seeds'
 import type { SeedPage } from '../../shared/seeds'
 import { batchGetAll } from './batches'
-import { PageRefusal, createPage } from './pages'
+import { PageRefusal, createPage, importGate } from './pages'
 
 const table = (variable: string): string => {
   const name = process.env[variable]
@@ -112,6 +115,7 @@ export const ensureSeedPages = async (
 ): Promise<SeedOutcome> => {
   const pages = args.pages ?? SEED_PAGES
   const outcome: SeedOutcome = { complete: false, created: [], present: [], failed: [] }
+  const gate = importGate(client)
   try {
     if (await seeded(client)) return { ...outcome, complete: true }
 
@@ -144,6 +148,18 @@ export const ensureSeedPages = async (
     }
 
     if (outcome.failed.length === 0) {
+      /*
+       * The import gate before the row, as before an issue number (#124 §3.1).
+       *
+       * An import restores `Sequence` from the archive, `seeds` included, and
+       * the five titles may already be among the pages it has written. A row
+       * put here while it runs would either collide with the one it is about to
+       * restore or, if the archive has none, be a row the archive does not
+       * carry — and that row is what decides whether the seed pages ever come
+       * back. Refused, it is a failure like any other: logged, the row left
+       * unwritten, and the next call carries on.
+       */
+      await gate()
       try {
         await client.send(
           new PutCommand({
