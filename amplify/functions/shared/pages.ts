@@ -28,7 +28,6 @@ import {
   ISSUE_SEQUENCE,
   KEYWORD_BATCH_ACTIONS,
   MAX_COMMENT_BYTES,
-  MAX_NAME_BYTES,
   MAX_PAGE_CONTENT_BYTES,
   MAX_TRANSACT_ACTIONS,
   TALLY_CHUNK_ITEMS,
@@ -58,6 +57,7 @@ import {
   workspacePageId,
   wsUpdatedPk,
   wsUpdatedSk,
+  titleProblem,
 } from '../../shared/keys'
 import { keywordStatIndexKeys } from '../../shared/keyword-stats'
 import { extractKeywords, keywordRefusal } from '../../shared/wikitext'
@@ -342,30 +342,9 @@ const retryingBehind = async <T>(doing: string, write: () => Promise<T>): Promis
 
 /** A title, normalised and checked. A document's is its identity; an issue's may repeat. */
 export const validateTitle = (type: PageType, title: string): string => {
-  // The raw title is what the page and its revision store, so it is held to the
-  // limit too, not only what it normalises to (#118 §8-16).
-  if (utf8ByteLength(title) > MAX_NAME_BYTES) {
-    throw new PageRefusal(
-      'invalid',
-      `a title may be at most ${MAX_NAME_BYTES} bytes; this one is ${utf8ByteLength(title)}`,
-    )
-  }
-  const normalized = normalizeName(title)
-  if (normalized === '') throw new PageRefusal('invalid', 'a page needs a title')
-  if (utf8ByteLength(normalized) > MAX_NAME_BYTES) {
-    throw new PageRefusal(
-      'invalid',
-      `a title may be at most ${MAX_NAME_BYTES} bytes once normalised; this one is` +
-        ` ${utf8ByteLength(normalized)}`,
-    )
-  }
-  if (type === 'document' && ISSUE_KEYWORD.test(normalized)) {
-    throw new PageRefusal(
-      'invalid',
-      `"${title}" is how an issue is referred to, so no document may be called it`,
-    )
-  }
-  return normalized
+  const problem = titleProblem(type, title)
+  if (problem !== undefined) throw new PageRefusal('invalid', problem)
+  return normalizeName(title)
 }
 
 /** A body, measured and read for its keywords. */

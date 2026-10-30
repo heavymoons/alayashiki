@@ -612,6 +612,22 @@ describe('the shape of every record an import reads', () => {
     expect(result.problems).toContainEqual({ path: pagePath('p-issue'), problem: 'title is missing' })
   })
 
+  it.each([
+    ['an empty issue title', 'p-issue', '', /^title: a page needs a title$/],
+    ['a whitespace-only issue title', 'p-issue', '   ', /^title: a page needs a title$/],
+    ['a title over the name limit', 'p-issue', 'x'.repeat(513), /^title: a title may be at most 512 bytes; this one is 513$/],
+    ['a document titled like an issue', 'p-doc', '#3', /^title: "#3" is how an issue is referred to/],
+  ])('refuses %s through the verifier, naming the page file', async (_what, id, title, said) => {
+    const files = withPage(id, (page) => {
+      page.title = title
+    })
+    const result = await verify(files)
+    expect(result.ok).toBe(false)
+    expect(result.problems.filter((p) => p.path === pagePath(id)).map((p) => p.problem)).toEqual([
+      expect.stringMatching(said),
+    ])
+  })
+
   /** [what is broken, the file, the change to a whole archive, what the refusal has to say] */
   type FileCase = [string, string, (files: Files, manifest: Manifest) => void, RegExp]
   const rewrite = (path: string, change: (value: Record_[] & Record_) => void) => (files: Files) => {

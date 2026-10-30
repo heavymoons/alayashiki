@@ -44,8 +44,9 @@ import {
   PAGE_TYPES,
   SEED_SEQUENCE,
 } from './constants'
+import type { PageType } from './constants'
 import { utf8ByteLength } from './content'
-import { documentName, issueName, normalizeName } from './keys'
+import { documentName, issueName, normalizeName, titleProblem } from './keys'
 import { extractKeywords, keywordRefusal } from './wikitext'
 
 /** Bumped when a reader of version N could misread version N+1. An importer refuses one it does not know. */
@@ -331,8 +332,9 @@ const fieldsOf = (record: Record<string, unknown>, label: string, problems: stri
  *
  * Traced from what the import does with each record, not from what the export
  * happens to write: the strings that become key parts or are normalised (the
- * ids, `title`, the keyword), the times spliced into sort keys, the values an
- * index key is built from (`type`, `status`, `kind`), and the numbers. An
+ * ids, `title` — held to the rule the writers hold it to — the keyword), the
+ * times spliced into sort keys, the values an index key is built from (`type`,
+ * `status`, `kind`), and the numbers. An
  * archive that verified without one of these was taken in, held the
  * workspace, wrote some of a page's rows, and then threw building the page row
  * — leaving a deployment half-written under a hold no re-run could get past.
@@ -350,6 +352,11 @@ export const pageShapeProblems = (value: unknown): string[] => {
   page.oneOf('type', PAGE_TYPES)
   page.oneOf('status', PAGE_STATUSES)
   page.text('title')
+  // The same rule the writers hold a title to: an empty one is an empty sort key.
+  if (typeof value.title === 'string' && (PAGE_TYPES as readonly string[]).includes(value.type as string)) {
+    const problem = titleProblem(value.type as PageType, value.title)
+    if (problem !== undefined) problems.push(`title: ${problem}`)
+  }
   page.positive('issueNumber', false)
   page.id('currentRevisionId')
   page.time('createdAt')

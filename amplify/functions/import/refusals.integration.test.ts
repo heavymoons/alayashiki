@@ -188,6 +188,16 @@ describe.skipIf(!available)('an archive missing a field the import builds rows f
     }
   })
 
+  it('refuses an issue whose title is empty, which the byTitle key could not take, before the hold or any row', async () => {
+    const path = pagePath(issue.pageId)
+    const files = rewritten(path, (page) => ({ ...(page as ArchivePage), title: '' }))
+    const d = await freshDestination('femptytitle', files)
+    const said = await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))
+    expect(said).toMatch(/^import refused: the archive at imports\/refused\/ does not verify, so nothing was written\./)
+    expect(said).toContain(`${path}: title: a page needs a title`)
+    await untouched(d, files)
+  })
+
   it('refuses a revision whose createdAt is not a time, because it would be spliced into a sort key', async () => {
     const path = pagePath(issue.pageId)
     const files = rewritten(path, (page) => {
