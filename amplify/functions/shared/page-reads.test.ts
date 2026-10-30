@@ -2,6 +2,7 @@ import { GetCommand, QueryCommand } from '@aws-sdk/lib-dynamodb'
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
+import { PAGE_READ_BUDGET_BYTES } from '../../shared/constants'
 import { listRevisions, pageHistory, readPage } from './page-reads'
 
 /**
@@ -45,7 +46,7 @@ describe('opening a page', () => {
   it('reads the revision strongly, as it reads the page', async () => {
     const { client, asked } = missingRevision()
     vi.spyOn(console, 'error').mockImplementation(() => {})
-    await readPage(client, 'page-1').catch(() => undefined)
+    await readPage(client, { workspaceRef: 'ref-unit', pageId: 'page-1' }).catch(() => undefined)
     const revisionRead = asked.find(
       (command) => command instanceof GetCommand && command.input.TableName === 'PAGE_REVISION_TABLE-unit',
     ) as GetCommand
@@ -55,7 +56,7 @@ describe('opening a page', () => {
   it('refuses, and says so, rather than open a missing revision as an empty body', async () => {
     const { client } = missingRevision()
     const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
-    await expect(readPage(client, 'page-1')).rejects.toThrow(/rev-9/)
+    await expect(readPage(client, { workspaceRef: 'ref-unit', pageId: 'page-1' })).rejects.toThrow(/rev-9/)
     expect(logged).toHaveBeenCalledTimes(1)
     expect(JSON.parse(String(logged.mock.calls[0]![0]))).toEqual({
       event: 'page.revision_missing',
@@ -194,6 +195,80 @@ describe("a page's history", () => {
     expect(hidden).toMatchObject({ body: 'comment 6', status: 'inactive', resolvedRevisionId: 'rev-9' })
     expect(entries.find((entry) => entry.entry === 'event')).toMatchObject({ fromStatus: 'active', toStatus: 'inactive' })
     for (const entry of entries.filter((e) => e.entry === 'revision')) expect(entry).not.toHaveProperty('content')
+  })
+
+  it('carries who showed a comment again and when, beside who hid it', async () => {
+    const { client } = pagingClient(
+      [revision(1, at(1))],
+      [
+        comment(2, at(2), { restoredAt: at(4), restoredByActorId: 'member-3' }),
+        comment(3, at(3), {
+          status: 'inactive',
+          hiddenAt: at(6),
+          hiddenByActorId: 'member-4',
+          restoredAt: at(5),
+          restoredByActorId: 'member-3',
+        }),
+      ],
+    )
+    const { entries } = await pageHistory(client, { workspaceRef: ref, pageId: 'page-1', limit: 100 })
+    expect(entries.find((entry) => 'commentId' in entry && entry.commentId === 'c-2')).toMatchObject({
+      status: 'active',
+      restoredAt: at(4),
+      restoredByActorId: 'member-3',
+    })
+    expect(entries.find((entry) => 'commentId' in entry && entry.commentId === 'c-3')).toMatchObject({
+      status: 'inactive',
+      hiddenAt: at(6),
+      hiddenByActorId: 'member-4',
+      restoredAt: at(5),
+      restoredByActorId: 'member-3',
+    })
+  })
+
+  /**
+   * A hundred rows is a legal call, and each comment row carries its body: a
+   * history of large comments must come back in answers that can be sent,
+   * still every row once and in order. Here the whole history is one table
+   * page per stream, so the first call's merge reaches the end of both — and
+   * the rows the budget left out are still owed a cursor.
+   */
+  it('stops at the byte budget, and resumes after the last row it returned', async () => {
+    const large = 'x'.repeat(60_000)
+    const many = Array.from({ length: 40 }, (_, n) => comment(n + 10, `2026-10-29T00:01:${String(n).padStart(2, '0')}.000Z`, { body: `${n} ${large}` }))
+    const expected = ['rev-1', ...many.map((row) => String(row.commentId)), 'rev-9']
+    for (const newestFirst of [false, true]) {
+      const { client } = pagingClient([revision(1, at(1)), revision(9, '2026-10-29T00:02:00.000Z')], many)
+      const seen: string[] = []
+      let cursor: string | undefined
+      let calls = 0
+      do {
+        const page = await pageHistory(client, { workspaceRef: ref, pageId: 'page-1', limit: 100, cursor, descending: newestFirst })
+        expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(PAGE_READ_BUDGET_BYTES + 1024)
+        expect(page.entries.length).toBeGreaterThan(0)
+        seen.push(...page.entries.map((entry) => ('revisionId' in entry ? entry.revisionId : entry.commentId)))
+        cursor = page.cursor
+        calls += 1
+      } while (cursor && calls < 20)
+      expect(calls).toBeGreaterThan(1)
+      expect(seen).toEqual(newestFirst ? [...expected].reverse() : expected)
+    }
+  })
+
+  it('returns one row past the budget rather than none, so the cursor moves', async () => {
+    // Escaped six times over as JSON: each row alone is past the budget.
+    const huge = '\u0001'.repeat(200_000)
+    const { client } = pagingClient([], Array.from({ length: 3 }, (_, n) => comment(n, at(n), { body: huge })))
+    const seen: string[] = []
+    let cursor: string | undefined
+    for (let call = 0; call < 3; call += 1) {
+      const page = await pageHistory(client, { workspaceRef: ref, pageId: 'page-1', limit: 100, cursor })
+      expect(page.entries).toHaveLength(1)
+      seen.push(...page.entries.map((entry) => ('commentId' in entry ? entry.commentId : '')))
+      cursor = page.cursor
+    }
+    expect(seen).toEqual(['c-0', 'c-1', 'c-2'])
+    expect(cursor).toBeUndefined()
   })
 
   it("refuses a cursor from another page's history", async () => {

@@ -79,6 +79,13 @@ const withoutCodeSpans = (content: string): string => {
 
 /** `[[target]]` or `[[target|label]]`, on one line, with no brackets inside. */
 const WIKI_LINK = /\[\[([^[\]\n]+?)\]\]/g
+const ONE_LINK = new RegExp(`^${WIKI_LINK.source}$`)
+
+/**
+ * Whether `text` is one link and nothing else — what `extractKeywords` reads
+ * as a link, so that a caller handed `[[x]]` can read it the same way.
+ */
+export const isOneLink = (text: string): boolean => ONE_LINK.test(text)
 
 /**
  * `#12`, where it is a reference and not something else that contains `#`.

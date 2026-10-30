@@ -3395,7 +3395,10 @@ const schema = a
       lastEditedByActorId: a.string(),
       /** Set on a deleted page, which opens only at a named revision. */
       deletedAt: a.string(),
+      /** As many as fit beside the body in one answer, oldest first. */
       activeComments: a.ref('PageComment').array().required(),
+      /** Where the rest of the active comments start, passed back as `commentsCursor`. Absent when all are here. Good for this page only. */
+      commentsCursor: a.string(),
       hiddenCommentCount: a.integer().required(),
       /** Where the hidden ones are read, when there are any. */
       hiddenCommentsReadWith: a.string(),
@@ -3482,14 +3485,23 @@ const schema = a
       body: a.string(),
       status: a.string(),
       resolvedRevisionId: a.string(),
+      /** Who last hid the comment, and when. */
       hiddenAt: a.string(),
       hiddenByActorId: a.string(),
+      /**
+       * Who last showed it again, and when. Showing it removes what hiding
+       * recorded and hiding keeps this, so a comment hidden again has both,
+       * and `status` follows the later of the two times.
+       */
+      restoredAt: a.string(),
+      restoredByActorId: a.string(),
       fromStatus: a.string(),
       toStatus: a.string(),
     }),
 
     PageHistory: a.customType({
       pageId: a.string().required(),
+      /** At most `limit`, and fewer when the comment bodies among them would make the answer too large. */
       entries: a.ref('PageHistoryEntry').array().required(),
       /** Where the next page of history starts. Absent at the end. Good for this page only. */
       cursor: a.string(),
@@ -3595,6 +3607,8 @@ const schema = a
         issueNumber: a.integer(),
         /** An older revision to open, from `pageHistory`. The only way into a deleted page. */
         revisionId: a.string(),
+        /** The `commentsCursor` an earlier read of this page answered with: its comments from there on. */
+        commentsCursor: a.string(),
         actorId: a.string(),
       })
       .returns(a.ref('PageView'))

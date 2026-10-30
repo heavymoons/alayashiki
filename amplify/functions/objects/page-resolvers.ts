@@ -43,7 +43,8 @@ import type { PageStatus, PageType } from '../../shared/constants'
 import { openCursor, packPageLately, pageBelongsInLately, sealCursor } from '../../shared/decisions'
 import type { PageLately, PageLatelyRow } from '../../shared/decisions'
 import { utf8ByteLength } from '../../shared/content'
-import { normalizeName, vocabularyPk, workspacePageId, wsUpdatedPk } from '../../shared/keys'
+import { normalizeName, vocabularyPk, wsUpdatedPk } from '../../shared/keys'
+import { extractKeywords, isOneLink } from '../../shared/wikitext'
 import {
   listKeywords,
   listPages,
@@ -165,17 +166,34 @@ const resolveRef = async (client: DynamoDBDocumentClient, ref: PageRef): Promise
 
 /**
  * A keyword as a caller may write it: bare, as `[[it]]`, as `[[it|label]]`,
- * or as `#12` with or without leading zeros — normalised the way the body's
- * own links are read, so that asking about what a page links finds it.
+ * or as `#12` with or without leading zeros — so that asking about what a
+ * page links finds it.
+ *
+ * A link or an issue reference is read by `extractKeywords` itself, the
+ * function that read the body's own links into the posting list, rather than
+ * by rules written again here: two copies of those rules are two chances to
+ * disagree, and a disagreement is a search that misses a page it should find.
+ * So `[[#012]]` is the keyword `#012`, as the body's `[[#012]]` was indexed —
+ * a link's target is a title, and a title is not an issue number — while a
+ * bare `#012` is `#12`. Whatever the body would not have indexed — `[[ ]]`,
+ * `#0`, ten digits — is refused here rather than searched for and not found.
+ *
+ * Anything else is a keyword as written, normalised on the way to the index.
  */
 export const keywordArgument = (raw: string): string => {
-  let keyword = raw.trim()
-  const linked = /^\[\[(.*)\]\]$/.exec(keyword)
-  if (linked) keyword = (linked[1] ?? '').split('|')[0]!.trim()
-  const issue = /^#0*([0-9]{1,9})$/.exec(keyword)
-  if (issue) {
-    if (Number(issue[1]) === 0) throw invalid('#0 is not an issue')
-    return `#${Number(issue[1])}`
+  const keyword = raw.trim()
+  const linked = keyword.startsWith('[[') && keyword.endsWith(']]')
+  if (linked && !isOneLink(keyword)) {
+    throw invalid('write one link, [[target]] or [[target|label]], on one line and with no brackets inside')
+  }
+  if (linked || /^#[0-9]+$/.test(keyword)) {
+    const [declared] = extractKeywords(keyword)
+    if (declared !== undefined) return declared
+    throw invalid(
+      linked
+        ? 'name a keyword: this link declares none'
+        : `${keyword} is not an issue reference: #0 is no issue, and a number has at most nine digits`,
+    )
   }
   if (keyword === '') throw invalid('name a keyword')
   return keyword
@@ -221,7 +239,7 @@ const commentView = (comment: Item) => ({
 // The fields
 // ---------------------------------------------------------------------------
 
-type ReadArgs = PageRef & { revisionId?: string | null }
+type ReadArgs = PageRef & { revisionId?: string | null; commentsCursor?: string | null }
 
 /**
  * A page as it opens: its body, its active comments, and how many are hidden.
@@ -230,14 +248,25 @@ type ReadArgs = PageRef & { revisionId?: string | null }
  * one is read, its id having come from `pageHistory`. A deleted page opens
  * only that way, as a deleted object does: its current revision is a
  * tombstone, and what is worth reading of it is what it was.
+ *
+ * The comments come as many as fit beside the body in one answer, with
+ * `commentsCursor` when there are more; passed back, it opens the page again
+ * with the comments after the last one returned. The body comes with every
+ * call, so a reader paging through a discussion is never holding comments
+ * without the revision they were made against.
  */
 const readPage = async (deps: PageResolverDeps, event: PageEvent<ReadArgs>) => {
   const { client } = deps
   const pageId = await resolveRef(client, event.arguments)
-  const opened = await openPage(client, pageId)
-  if (!opened) throw new PageRefusal('notFound', `no page has the id ${pageId}`)
-  const { page, activeComments, inactiveCommentCount } = opened
   const asked = event.arguments.revisionId ?? undefined
+  const opened = await openPage(client, {
+    workspaceRef: await deps.workspaceRef(),
+    pageId,
+    ...(asked ? { revisionId: asked } : {}),
+    commentsCursor: event.arguments.commentsCursor ?? null,
+  })
+  if (!opened) throw new PageRefusal('notFound', `no page has the id ${pageId}`)
+  const { page, content, activeComments, inactiveCommentCount } = opened
   if (!asked && page.deletedAt) {
     throw new PageRefusal(
       'gone',
@@ -245,23 +274,7 @@ const readPage = async (deps: PageResolverDeps, event: PageEvent<ReadArgs>) => {
         ' revision from it by its revisionId',
     )
   }
-
-  let content = opened.content
-  let revision: Item | undefined
-  if (asked && asked !== page.currentRevisionId) {
-    const { Item: found } = await client.send(
-      new GetCommand({
-        TableName: tableOf('PAGE_REVISION_TABLE'),
-        Key: { workspacePageId: workspacePageId(WORKSPACE_ID, pageId), revisionId: asked },
-        ConsistentRead: true,
-      }),
-    )
-    // Fetched by its full key, inside this page's partition, so a revision of
-    // another page misses rather than crossing over.
-    if (!found) throw new PageRefusal('notFound', `this page has no revision ${asked}`)
-    revision = found
-    content = String(found.content ?? '')
-  }
+  const revision = asked && asked !== page.currentRevisionId ? opened.revision : undefined
 
   return {
     pageId,
@@ -286,6 +299,7 @@ const readPage = async (deps: PageResolverDeps, event: PageEvent<ReadArgs>) => {
     lastEditedByActorId: text(page, 'lastEditedByActorId'),
     deletedAt: text(page, 'deletedAt'),
     activeComments: activeComments.map(commentView),
+    commentsCursor: opened.commentsCursor,
     hiddenCommentCount: inactiveCommentCount,
     // Said, not left to be inferred from a count: a hidden comment is not gone,
     // and the one place it is read is worth naming where its absence shows.

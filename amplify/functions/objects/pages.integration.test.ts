@@ -1,8 +1,16 @@
-import { DynamoDBDocumentClient, GetCommand, PutCommand } from '@aws-sdk/lib-dynamodb'
+import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb'
+import type { QueryCommandInput } from '@aws-sdk/lib-dynamodb'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 
-import { WORKSPACE_ID } from '../../shared/constants'
+import {
+  DRIVE_PAGE_SIZE,
+  INVOKE_PAYLOAD_LIMIT_BYTES,
+  MAX_COMMENT_BYTES,
+  PAGE_READ_BUDGET_BYTES,
+  WORKSPACE_ID,
+} from '../../shared/constants'
 import { PAGE_FIELDS_CARRYING_LATELY } from '../../shared/decisions'
+import { activeCommentPk, workspacePageId } from '../../shared/keys'
 import { startDdbProxy } from '../../testing/ddb'
 import type { DdbProxy } from '../../testing/ddb'
 import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
@@ -479,6 +487,20 @@ describe.skipIf(!available)('pagesLinking and listKeywords', () => {
     expect(references.pages.map((page) => page.pageId)).toEqual([linking.pageId])
   })
 
+  it('finds a link to [[#012]] by that link, and not by the issue number it is not', async () => {
+    // A link's target is a title, so `[[#0n]]` is indexed as `#0n` as written;
+    // a bare `#0n` is issue n. Asked the way each was written, each finds its own.
+    const n = 10_000_000 + Math.floor(Math.random() * 89_999_999)
+    const titled = await create(unique('links a title'), `see [[#0${n}]]`)
+    const numbered = await create(unique('links an issue'), `see #0${n}`)
+    const byLink = (await query('pagesLinking', { keyword: `[[#0${n}]]` })) as unknown as Listed & { keyword: string }
+    expect(byLink.keyword).toBe(`#0${n}`)
+    expect(byLink.pages.map((page) => page.pageId)).toEqual([titled.pageId])
+    const byNumber = (await query('pagesLinking', { keyword: `#0${n}` })) as unknown as Listed & { keyword: string }
+    expect(byNumber.keyword).toBe(`#${n}`)
+    expect(byNumber.pages.map((page) => page.pageId)).toEqual([numbered.pageId])
+  })
+
   it('lists a keyword as wanted until a document has its title', async () => {
     const keyword = `Wanted ${Math.random().toString(36).slice(2, 8)}`
     await create(unique('wanting'), `needs [[${keyword}]]`)
@@ -526,5 +548,234 @@ describe.skipIf(!available)('the news on page answers', () => {
     expect((await query('listDerivedPages', { list: 'recent' })).lately).toBeUndefined()
     expect((await call('Mutation', 'writePage', { title: unique('by a person') }, { as: 'person' })).lately).toBeUndefined()
     expect((await mutate('writePage', { title: unique('declined'), withLately: false })).lately).toBeUndefined()
+  })
+})
+
+/** Where DynamoDB itself ends each page of a query: the running count of rows after each. */
+const pageEnds = async (input: QueryCommandInput): Promise<number[]> => {
+  const ends: number[] = []
+  let seen = 0
+  let start: Record<string, unknown> | undefined
+  do {
+    const result = await db.send(new QueryCommand({ ...input, ...(start ? { ExclusiveStartKey: start } : {}) }))
+    seen += result.Items?.length ?? 0
+    ends.push(seen)
+    start = result.LastEvaluatedKey
+  } while (start)
+  return ends
+}
+
+/** What an answer weighs as JSON. These fields carry no `lately`, and that is checked rather than assumed. */
+const bytesOf = (answer: Answer): number => {
+  expect(answer.lately).toBeUndefined()
+  return Buffer.byteLength(JSON.stringify(answer))
+}
+
+/** Waits long enough for the next write's timestamp to sort after the last one's. */
+const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
+
+type CommentView = { commentSk: string; body: string }
+type OpenedPage = { activeComments: CommentView[]; commentsCursor?: string | null; content: string; revisionId: string }
+type HistoryPage = {
+  entries: { entry: string; revisionId?: string; commentSk?: string }[]
+  cursor?: string | null
+}
+
+/**
+ * A discussion too large for one answer.
+ *
+ * A page opened with all its comments, or a history of a hundred rows, used to
+ * come back whole whatever it weighed, and a hundred comments at the largest a
+ * comment may be are past what a Lambda can return: the page could no longer
+ * be opened at all. Each answer here is held to the budget, and following the
+ * cursors has to give back every comment and every row exactly once, in order
+ * — including when the budget runs out partway through a page DynamoDB
+ * returned, so that the cursor has to name the last row sent rather than the
+ * last row read.
+ */
+describe.skipIf(!available)('a discussion larger than one answer', () => {
+  const COMMENTS = 100
+  const body = 'b'.repeat(300 * 1024)
+  let page: Written
+  const sks: string[] = []
+
+  beforeAll(async () => {
+    if (!available) return
+    page = await create(unique('long discussion'), body)
+    for (let n = 0; n < COMMENTS; n += 1) {
+      const text = `${String(n).padStart(3, '0')} ${'c'.repeat(MAX_COMMENT_BYTES - 4)}`
+      const added = (await mutate('commentOnPage', { pageId: page.pageId, body: text })) as { commentSk: string }
+      sks.push(added.commentSk)
+    }
+    sks.sort()
+  }, 120_000)
+
+  it('is a discussion the old read could not have returned', () => {
+    expect(COMMENTS * MAX_COMMENT_BYTES + body.length).toBeGreaterThan(INVOKE_PAYLOAD_LIMIT_BYTES)
+  })
+
+  it('opens the page with as many comments as fit, and the rest by following the cursor', async () => {
+    const seen: string[] = []
+    const sizes: number[] = []
+    let cursor: string | undefined
+    let first: OpenedPage | undefined
+    do {
+      const answer = await query('readPage', { pageId: page.pageId, ...(cursor ? { commentsCursor: cursor } : {}) })
+      sizes.push(bytesOf(answer))
+      const opened = answer as unknown as OpenedPage
+      first ??= opened
+      expect(opened.content).toBe(body)
+      expect(opened.activeComments.length).toBeGreaterThan(0)
+      seen.push(...opened.activeComments.map((comment) => comment.commentSk))
+      cursor = opened.commentsCursor ?? undefined
+    } while (cursor && sizes.length < 50)
+
+    for (const size of sizes) expect(size).toBeLessThanOrEqual(PAGE_READ_BUDGET_BYTES)
+    expect(sizes.length).toBeGreaterThan(1)
+    expect(seen).toEqual(sks)
+
+    // The first answer stopped inside a page DynamoDB returned, not at its end.
+    const ends = await pageEnds({
+      TableName: tableName('Comment', suffix),
+      IndexName: 'byPageActive',
+      KeyConditionExpression: 'activeCommentPk = :pk',
+      ExpressionAttributeValues: { ':pk': activeCommentPk(WORKSPACE_ID, page.pageId) },
+    })
+    expect(ends).not.toContain(first!.activeComments.length)
+  })
+
+  it("refuses a cursor from another page's comments", async () => {
+    const opened = (await query('readPage', { pageId: page.pageId })) as unknown as OpenedPage
+    expect(opened.commentsCursor).toBeTruthy()
+    const other = await create(unique('another page'))
+    await expect(query('readPage', { pageId: other.pageId, commentsCursor: opened.commentsCursor })).rejects.toThrow(
+      /different page/,
+    )
+  })
+
+  it('reads a history of a hundred large rows in answers that fit, every row once, either way round', async () => {
+    const expected = [page.revisionId, ...sks]
+    for (const newestFirst of [false, true]) {
+      const seen: string[] = []
+      const sizes: number[] = []
+      let cursor: string | undefined
+      let firstCount = 0
+      do {
+        const answer = await query('pageHistory', { pageId: page.pageId, limit: DRIVE_PAGE_SIZE, newestFirst, cursor })
+        sizes.push(bytesOf(answer))
+        const history = answer as unknown as HistoryPage
+        if (sizes.length === 1) firstCount = history.entries.filter((entry) => entry.entry === 'comment').length
+        expect(history.entries.length).toBeGreaterThan(0)
+        seen.push(...history.entries.map((entry) => entry.revisionId ?? entry.commentSk!))
+        cursor = history.cursor ?? undefined
+      } while (cursor && sizes.length < 50)
+
+      // The entries are held to the budget; the envelope beside them is a page id and a cursor.
+      for (const size of sizes) expect(size).toBeLessThanOrEqual(PAGE_READ_BUDGET_BYTES + 2048)
+      expect(sizes.length).toBeGreaterThan(1)
+      expect(seen).toEqual(newestFirst ? [...expected].reverse() : expected)
+
+      const ends = await pageEnds({
+        TableName: tableName('Comment', suffix),
+        KeyConditionExpression: 'workspacePageId = :k',
+        ExpressionAttributeValues: { ':k': workspacePageId(WORKSPACE_ID, page.pageId) },
+        ScanIndexForward: !newestFirst,
+        Limit: DRIVE_PAGE_SIZE,
+      })
+      expect(ends).not.toContain(firstCount)
+    }
+  })
+})
+
+describe.skipIf(!available)('a comments cursor over a discussion that moves', () => {
+  it('carries on after the last comment returned even once that comment is hidden, and with an old revision', async () => {
+    const page = await create(unique('moving discussion'), 'first body')
+    const sks: string[] = []
+    for (let n = 0; n < 30; n += 1) {
+      const text = `${String(n).padStart(3, '0')} ${'d'.repeat(MAX_COMMENT_BYTES - 4)}`
+      sks.push(((await mutate('commentOnPage', { pageId: page.pageId, body: text })) as { commentSk: string }).commentSk)
+    }
+    sks.sort()
+    await mutate('writePage', { pageId: page.pageId, expectedRevisionId: page.revisionId, content: 'second body' })
+
+    const first = (await query('readPage', { pageId: page.pageId, revisionId: page.revisionId })) as unknown as OpenedPage
+    expect(first.content).toBe('first body')
+    expect(first.commentsCursor).toBeTruthy()
+    const last = first.activeComments[first.activeComments.length - 1]!.commentSk
+    await mutate('setCommentStatus', { pageId: page.pageId, commentSks: [last], status: 'inactive' })
+
+    const seen = first.activeComments.map((comment) => comment.commentSk)
+    let cursor = first.commentsCursor ?? undefined
+    while (cursor) {
+      const next = (await query('readPage', {
+        pageId: page.pageId,
+        revisionId: page.revisionId,
+        commentsCursor: cursor,
+      })) as unknown as OpenedPage
+      expect(next.content).toBe('first body')
+      seen.push(...next.activeComments.map((comment) => comment.commentSk))
+      cursor = next.commentsCursor ?? undefined
+    }
+    expect(seen).toEqual(sks)
+  })
+})
+
+/**
+ * Who hid a comment and who showed it again, as the history says it.
+ *
+ * Showing one again removes what hiding recorded; hiding it again keeps what
+ * showing recorded. So the history of a comment hidden, shown and hidden again
+ * carries both, and the later time is the one its status follows.
+ */
+describe.skipIf(!available)('a comment hidden, shown again, and hidden again', () => {
+  const other = 'member-pages-other'
+
+  beforeAll(async () => {
+    if (!available) return
+    await db.send(
+      new PutCommand({
+        TableName: tableName('Member', suffix),
+        Item: { workspaceId: WORKSPACE_ID, memberId: other, role: 'member', status: 'active', createdAt: 'now', updatedAt: 'now' },
+      }),
+    )
+  })
+
+  type Entry = {
+    commentSk?: string
+    status?: string
+    hiddenAt?: string | null
+    hiddenByActorId?: string | null
+    restoredAt?: string | null
+    restoredByActorId?: string | null
+  }
+  const entryOf = async (pageId: string, commentSk: string): Promise<Entry> => {
+    const history = (await query('pageHistory', { pageId })) as unknown as { entries: Entry[] }
+    return history.entries.find((entry) => entry.commentSk === commentSk)!
+  }
+  const setStatus = (pageId: string, commentSk: string, status: string, actor: string) =>
+    call('Mutation', 'setCommentStatus', { pageId, commentSks: [commentSk], status }, { actor })
+
+  it('says who did each, and the later time is the one the status follows', async () => {
+    const page = await create(unique('back and forth'))
+    const { commentSk } = (await mutate('commentOnPage', { pageId: page.pageId, body: 'a point' })) as { commentSk: string }
+
+    await setStatus(page.pageId, commentSk, 'inactive', member)
+    await tick()
+    await setStatus(page.pageId, commentSk, 'active', other)
+    const shown = await entryOf(page.pageId, commentSk)
+    expect(shown).toMatchObject({ status: 'active', restoredByActorId: other, restoredAt: expect.any(String) })
+    expect(shown.hiddenAt ?? null).toBeNull()
+    expect(shown.hiddenByActorId ?? null).toBeNull()
+
+    await tick()
+    await setStatus(page.pageId, commentSk, 'inactive', member)
+    const hidden = await entryOf(page.pageId, commentSk)
+    expect(hidden).toMatchObject({
+      status: 'inactive',
+      hiddenByActorId: member,
+      restoredByActorId: other,
+      restoredAt: shown.restoredAt,
+    })
+    expect(hidden.hiddenAt! > hidden.restoredAt!).toBe(true)
   })
 })
