@@ -17,6 +17,9 @@ import type { ArchiveCounts, ArchiveName, ArchivePage, ArchiveSequence, Manifest
 
 type Files = Map<string, Buffer>
 
+/** A time no rule cares about, written the way every writer writes one. */
+const T = '2026-10-01T00:00:00.000Z'
+
 /**
  * The verifier, one rule at a time.
  *
@@ -142,7 +145,7 @@ const build = (
   const names = lists.names ?? baseNames()
   const sequences = lists.sequences ?? baseSequences()
   files.set('workspace.json', Buffer.from(serialise({ label: 'me', purpose: 'personal' })))
-  files.set('audit.json', Buffer.from(serialise([{ eventId: 'e', occurredAt: 't', actorId: 'a', action: 'purge' }])))
+  files.set('audit.json', Buffer.from(serialise([{ eventId: 'e', occurredAt: T, actorId: 'a', action: 'purge' }])))
   files.set('names.json', Buffer.from(serialise(names)))
   files.set('sequence.json', Buffer.from(serialise(sequences)))
   for (const page of pages) files.set(pagePath(page.pageId), Buffer.from(serialise(page)))
@@ -151,8 +154,8 @@ const build = (
   const manifest: Manifest = {
     formatVersion: FORMAT_VERSION,
     exportId: 'exp-1',
-    exportedAt: 't0',
-    completedAt: 't1',
+    exportedAt: T,
+    completedAt: '2026-10-06T00:00:00.000Z',
     source: { purpose: 'personal' },
     actors: [{ actorId: 'a', member: true }],
     counts: counts(pages, { names: names.length, sequences: sequences.length }),
@@ -390,7 +393,7 @@ describe('verifyArchive', () => {
 
   it('names a title row the pages do not call for, and one they call for that is missing', async () => {
     const extra = build(undefined, undefined, {
-      names: [...baseNames(), { name: 't:old', pageId: 'p-gone', createdAt: 't' }],
+      names: [...baseNames(), { name: 't:old', pageId: 'p-gone', createdAt: T }],
     })
     expect(await problemsOf(extra)).toContainEqual({ path: 'names.json', problem: 't:old: names page p-gone, and no page in the archive answers to it' })
 
@@ -416,7 +419,7 @@ describe('verifyArchive', () => {
 
     const short = withPage('p-issue', (page) => {
       page.issueNumber = 4
-    }, { names: [{ name: 'n:4', pageId: 'p-issue', createdAt: 't' }, baseNames()[1]!] })
+    }, { names: [{ name: 'n:4', pageId: 'p-issue', createdAt: T }, baseNames()[1]!] })
     expect(await problemsOf(short)).toContainEqual(
       expect.objectContaining({ path: 'sequence.json', problem: expect.stringMatching(/^the issue sequence is at 3, below issue #4 in the archive/) }),
     )
@@ -458,7 +461,7 @@ describe('the rules on their own', () => {
           { pageId: 'p1', type: 'document', title: 'Same', deleted: false },
           { pageId: 'p2', type: 'document', title: 'same', deleted: false },
         ],
-        [{ name: 't:same', pageId: 'p1', createdAt: 't' }],
+        [{ name: 't:same', pageId: 'p1', createdAt: T }],
       ),
     ).toContainEqual({ name: 't:same', problem: 'both page p1 and page p2 answer to it' })
   })
@@ -471,9 +474,9 @@ describe('the rules on their own', () => {
           { pageId: 'p2', type: 'issue', title: 'Gone', issueNumber: 3, deleted: true },
         ],
         [
-          { name: 'n:2', pageId: 'p1', createdAt: 't' },
-          { name: 'n:3', pageId: 'p2', createdAt: 't' },
-          { name: 't:was an issue', pageId: 'p1', createdAt: 't' },
+          { name: 'n:2', pageId: 'p1', createdAt: T },
+          { name: 'n:3', pageId: 'p2', createdAt: T },
+          { name: 't:was an issue', pageId: 'p1', createdAt: T },
         ],
       ),
     ).toEqual([])
@@ -483,6 +486,175 @@ describe('the rules on their own', () => {
     expect(sequenceProblems([{ name: 'issue', value: 9 }], 3)).toEqual([])
     expect(sequenceProblems([], 0)).toEqual([])
     expect(sequenceProblems([{ name: 'seeds' }], 0)).toEqual(['seeds has no completedAt'])
+  })
+})
+
+/**
+ * Every field an import reads, missing or of the wrong type, one at a time.
+ *
+ * The import builds keys and index keys out of these and normalises some of
+ * them, and before this check an archive missing one of them verified, was
+ * taken in under the hold, and threw half-way through writing a page (PR #126).
+ * So each row here takes a whole, passing record and breaks exactly one field.
+ */
+describe('the shape of every record an import reads', () => {
+  type Record_ = Record<string, unknown>
+  const drop = (field: string) => (record: Record_) => {
+    delete record[field]
+  }
+  const set = (field: string, value: unknown) => (record: Record_) => {
+    record[field] = value
+  }
+
+  /** [what is broken, which part of which page, the change, what the refusal has to say] */
+  type Case = [string, (page: ArchivePage) => Record_, (record: Record_) => void, RegExp]
+  const thePage = (page: ArchivePage) => page as unknown as Record_
+  const revision = (page: ArchivePage) => page.revisions[1] as unknown as Record_
+  const comment = (page: ArchivePage) => page.comments[1] as unknown as Record_
+  const keyword = (page: ArchivePage) => page.keywords[0] as unknown as Record_
+
+  const onDocument: Case[] = [
+    ['page title missing', thePage, drop('title'), /^title is missing$/],
+    ['page title a number', thePage, set('title', 5), /^title is 5, not a string$/],
+    ['page pageId empty', thePage, set('pageId', ''), /^pageId is "", not a non-empty string$/],
+    ['page type missing', thePage, drop('type'), /^type is missing$/],
+    ['page type unknown', thePage, set('type', 'wiki'), /^type is "wiki", not one of document, issue$/],
+    ['page status missing', thePage, drop('status'), /^status is missing$/],
+    ['page status unknown', thePage, set('status', 'open'), /^status is "open", not one of active, inactive$/],
+    ['page currentRevisionId missing', thePage, drop('currentRevisionId'), /^currentRevisionId is missing$/],
+    ['page currentRevisionId a number', thePage, set('currentRevisionId', 2), /^currentRevisionId is 2,/],
+    ['page createdAt missing', thePage, drop('createdAt'), /^createdAt is missing$/],
+    ['page createdAt not a time', thePage, set('createdAt', 'October 1'), /^createdAt is "October 1", not an ISO 8601 time$/],
+    ['page createdAt a day that is not', thePage, set('createdAt', '2026-13-45T00:00:00.000Z'), /^createdAt is .*not an ISO 8601 time$/],
+    ['page updatedAt missing', thePage, drop('updatedAt'), /^updatedAt is missing$/],
+    ['page updatedAt a number', thePage, set('updatedAt', 1_759_276_800_000), /^updatedAt is 1759276800000, not an ISO 8601 time$/],
+    ['page deletedAt not a time', thePage, set('deletedAt', 'soon'), /^deletedAt is "soon", not an ISO 8601 time$/],
+    ['page createdByActorId a number', thePage, set('createdByActorId', 3), /^createdByActorId is 3, not a non-empty string$/],
+    ['page lastEditedByActorId empty', thePage, set('lastEditedByActorId', ''), /^lastEditedByActorId is "",/],
+    ['page issueNumber zero', thePage, set('issueNumber', 0), /^issueNumber is 0, not a whole number from 1$/],
+    ['page issueNumber a string', thePage, set('issueNumber', '1'), /^issueNumber is "1", not a whole number from 1$/],
+    ['page issueNumber a fraction', thePage, set('issueNumber', 1.5), /^issueNumber is 1.5,/],
+    ['page commentCount missing', thePage, drop('commentCount'), /^commentCount is missing$/],
+    ['page commentCount a string', thePage, set('commentCount', '2'), /^commentCount is "2", not a whole number from 0$/],
+    ['page activeCommentCount negative', thePage, set('activeCommentCount', -1), /^activeCommentCount is -1,/],
+    ['page revisions missing', thePage, drop('revisions'), /^revisions is missing$/],
+    ['page comments not a list', thePage, set('comments', 'none'), /^comments is "none", not a list$/],
+    ['page keywords missing', thePage, drop('keywords'), /^keywords is missing$/],
+
+    ['revision revisionId missing', revision, drop('revisionId'), /^revision \[1\]: revisionId is missing$/],
+    ['revision parentRevisionId a number', revision, set('parentRevisionId', 1), /^revision r2: parentRevisionId is 1,/],
+    ['revision title missing', revision, drop('title'), /^revision r2: title is missing$/],
+    ['revision type unknown', revision, set('type', 'note'), /^revision r2: type is "note", not one of document, issue$/],
+    ['revision type missing', revision, drop('type'), /^revision r2: type is missing$/],
+    ['revision content missing', revision, drop('content'), /^revision r2: content is missing$/],
+    ['revision content a number', revision, set('content', 7), /^revision r2: content is 7, not a string$/],
+    ['revision createdAt missing', revision, drop('createdAt'), /^revision r2: createdAt is missing$/],
+    ['revision createdAt not a time', revision, set('createdAt', '2026-10-02'), /^revision r2: createdAt is "2026-10-02", not an ISO 8601 time$/],
+    ['revision createdByActorId missing', revision, drop('createdByActorId'), /^revision r2: createdByActorId is missing$/],
+    ['revision createdByAgent a number', revision, set('createdByAgent', 1), /^revision r2: createdByAgent is 1, not a string$/],
+
+    ['comment commentId missing', comment, drop('commentId'), /^comment \[1\]: commentId is missing$/],
+    ['comment kind unknown', comment, set('kind', 'note'), /^comment c2: kind is "note", not one of comment, event$/],
+    ['comment createdAt missing', comment, drop('createdAt'), /^comment c2: createdAt is missing$/],
+    ['comment createdAt not a time', comment, set('createdAt', 'now'), /^comment c2: createdAt is "now", not an ISO 8601 time$/],
+    ['comment createdByActorId missing', comment, drop('createdByActorId'), /^comment c2: createdByActorId is missing$/],
+    ['comment body missing', comment, drop('body'), /^comment c2: body is missing$/],
+    ['comment status missing', comment, drop('status'), /^comment c2: status is missing$/],
+    ['comment status unknown', comment, set('status', 'resolved'), /^comment c2: status is "resolved", not one of active, inactive$/],
+    ['comment resolvedRevisionId a number', comment, set('resolvedRevisionId', 2), /^comment c2: resolvedRevisionId is 2,/],
+    ['comment hiddenAt not a time', comment, set('hiddenAt', 'earlier'), /^comment c2: hiddenAt is "earlier", not an ISO 8601 time$/],
+    ['comment hiddenByActorId empty', comment, set('hiddenByActorId', ''), /^comment c2: hiddenByActorId is "",/],
+    ['comment restoredAt not a time', comment, set('restoredAt', 5), /^comment c2: restoredAt is 5, not an ISO 8601 time$/],
+    ['comment restoredByActorId a number', comment, set('restoredByActorId', 5), /^comment c2: restoredByActorId is 5,/],
+
+    ['keyword missing', keyword, drop('keyword'), /^keywords\[0\]: keyword is missing$/],
+    ['keyword empty', keyword, set('keyword', ''), /^keywords\[0\]: keyword is "", not a non-empty string$/],
+    ['keyword linkedAt not a time', keyword, set('linkedAt', 'then'), /^keywords\[0\]: linkedAt is "then", not an ISO 8601 time$/],
+  ]
+
+  const event = (page: ArchivePage) => page.comments[0] as unknown as Record_
+  const onIssue: Case[] = [
+    ['event fromStatus missing', event, drop('fromStatus'), /^event e1: fromStatus is missing$/],
+    ['event toStatus unknown', event, set('toStatus', 'closed'), /^event e1: toStatus is "closed", not one of active, inactive$/],
+    ['event createdAt missing', event, drop('createdAt'), /^event e1: createdAt is missing$/],
+    ['event body a number', event, set('body', 1), /^event e1: body is 1, not a string$/],
+  ]
+
+  it.each(onDocument)('refuses a document whose %s', (_what, part, change, said) => {
+    const page = document()
+    change(part(page))
+    const problems = pageProblems(page)
+    expect(problems).toContainEqual(expect.stringMatching(said))
+  })
+
+  it.each(onIssue)('refuses an issue whose %s', (_what, part, change, said) => {
+    const page = issue()
+    change(part(page))
+    expect(pageProblems(page)).toContainEqual(expect.stringMatching(said))
+  })
+
+  it('leaves out what is optional without a word: an event with no body, a keyword with no linkedAt', () => {
+    const page = issue()
+    delete page.comments[0]!.body
+    expect(pageProblems(page)).toEqual([])
+    const doc = document()
+    delete doc.keywords[0]!.linkedAt
+    delete doc.createdByActorId
+    expect(pageProblems(doc)).toEqual([])
+  })
+
+  it('names the page file and the field, through the verifier, for an issue with no title', async () => {
+    const files = withPage('p-issue', (page) => {
+      delete (page as Partial<ArchivePage>).title
+    })
+    const result = await verify(files)
+    expect(result.ok).toBe(false)
+    expect(result.problems).toContainEqual({ path: pagePath('p-issue'), problem: 'title is missing' })
+  })
+
+  /** [what is broken, the file, the change to a whole archive, what the refusal has to say] */
+  type FileCase = [string, string, (files: Files, manifest: Manifest) => void, RegExp]
+  const rewrite = (path: string, change: (value: Record_[] & Record_) => void) => (files: Files) => {
+    const value = JSON.parse(files.get(path)!.toString('utf8')) as Record_[] & Record_
+    change(value)
+    files.set(path, Buffer.from(serialise(value)))
+  }
+  const first = (change: (record: Record_) => void) => (rows: Record_[]) => change(rows[0]!)
+
+  const fileCases: FileCase[] = [
+    ['name missing', 'names.json', rewrite('names.json', first(drop('name'))), /^row \[0\]: name is missing$/],
+    ['name pageId missing', 'names.json', rewrite('names.json', first(drop('pageId'))), /^row n:1: pageId is missing$/],
+    ['name createdAt not a time', 'names.json', rewrite('names.json', first(set('createdAt', 't'))), /^row n:1: createdAt is "t", not an ISO 8601 time$/],
+    ['names not a list', 'names.json', (files) => void files.set('names.json', Buffer.from(serialise({ rows: [] }))), /^not a list$/],
+    ['audit eventId missing', 'audit.json', rewrite('audit.json', first(drop('eventId'))), /^event \[0\]: eventId is missing$/],
+    ['audit occurredAt not a time', 'audit.json', rewrite('audit.json', first(set('occurredAt', 'once'))), /^event e: occurredAt is "once", not an ISO 8601 time$/],
+    ['audit actorId missing', 'audit.json', rewrite('audit.json', first(drop('actorId'))), /^event e: actorId is missing$/],
+    ['audit action missing', 'audit.json', rewrite('audit.json', first(drop('action'))), /^event e: action is missing$/],
+    ['audit note a number', 'audit.json', rewrite('audit.json', first(set('note', 1))), /^event e: note is 1, not a string$/],
+    ['workspace label a number', 'workspace.json', rewrite('workspace.json', set('label', 1)), /^label is 1, not a string$/],
+    ['workspace describedAt not a time', 'workspace.json', rewrite('workspace.json', set('describedAt', 'x')), /^describedAt is "x", not an ISO 8601 time$/],
+    ['workspace projectScope not strings', 'workspace.json', rewrite('workspace.json', set('projectScope', [1])), /^projectScope is \[1\], not a list of strings$/],
+    ['seeds completedAt not a time', 'sequence.json', rewrite('sequence.json', (rows) => set('completedAt', 'x')(rows[1]!)), /^seeds has completedAt "x", not an ISO 8601 time$/],
+    ['issue value a string', 'sequence.json', rewrite('sequence.json', first(set('value', '3'))), /^issue has value 3, not a whole number from 1$/],
+    ['manifest exportId missing', 'manifest.json', (_files, manifest) => drop('exportId')(manifest as unknown as Record_), /^exportId is missing$/],
+    ['manifest exportedAt not a time', 'manifest.json', (_files, manifest) => set('exportedAt', 't0')(manifest as unknown as Record_), /^exportedAt is "t0", not an ISO 8601 time$/],
+    ['manifest completedAt missing', 'manifest.json', (_files, manifest) => drop('completedAt')(manifest as unknown as Record_), /^completedAt is missing$/],
+  ]
+
+  it.each(fileCases)('refuses an archive whose %s', async (_what, path, change, said) => {
+    const problems = await problemsOf(build(undefined, change))
+    expect(problems).toContainEqual({ path, problem: expect.stringMatching(said) })
+  })
+
+  it('refuses a manifest that gives a size as a string', async () => {
+    const files = build(undefined, (all, manifest) => {
+      manifest.files = [...all.keys()]
+        .sort()
+        .map((path) => ({ path, size: all.get(path)!.length, sha256: sha256Hex(all.get(path)!) }))
+      ;(manifest.files[0] as unknown as Record_).size = String(manifest.files[0]!.size)
+    })
+    const problems = await problemsOf(files)
+    expect(problems).toContainEqual({ path: 'audit.json', problem: expect.stringMatching(/^size is \d+ bytes; the manifest says "\d+"$/) })
   })
 })
 

@@ -246,6 +246,236 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const isPositiveInteger = (value: unknown): value is number =>
   typeof value === 'number' && Number.isInteger(value) && value >= 1
 
+const isCount = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0
+
+/**
+ * A time as `Date.prototype.toISOString` writes it, which is how every writer
+ * here writes one.
+ *
+ * Not merely something `Date.parse` accepts: a time is spliced into sort keys
+ * (`wsUpdatedSk`, `commentSk`, `linkedSk`, `actorSk`, the audit's `eventSk`),
+ * where it is compared as a string, and "October 3" parses and sorts before
+ * every key the writers made.
+ */
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/
+
+const isIsoTime = (value: unknown): value is string =>
+  typeof value === 'string' && ISO_TIME.test(value) && Number.isFinite(Date.parse(value))
+
+const SHA256_HEX = /^[0-9a-f]{64}$/
+
+/** A comment's two states. The same words a page's are, and not the same thing. */
+const COMMENT_STATUSES: readonly string[] = ['active', 'inactive']
+
+/**
+ * The presence and type of each field of one record, as sentences that name
+ * the field.
+ *
+ * One small vocabulary, so that every record type below is a plain list of its
+ * fields and what each has to be — which is the thing a reader checks against
+ * what the import reads. `label` is put in front of every sentence, so a
+ * problem inside a page says which revision or comment it is about.
+ */
+const fieldsOf = (record: Record<string, unknown>, label: string, problems: string[]) => {
+  const say = (problem: string) => problems.push(`${label}${problem}`)
+  const present = (name: string, required: boolean): boolean => {
+    if (record[name] !== undefined) return true
+    if (required) say(`${name} is missing`)
+    return false
+  }
+  const describe = (value: unknown): string => JSON.stringify(value) ?? String(value)
+  return {
+    /** A string that becomes part of a key or names a row: never empty. */
+    id(name: string, required = true) {
+      if (!present(name, required)) return
+      const value = record[name]
+      if (typeof value !== 'string' || value === '') say(`${name} is ${describe(value)}, not a non-empty string`)
+    },
+    /** A string carried as it is: a title, a body. May be empty. */
+    text(name: string, required = true) {
+      if (!present(name, required)) return
+      if (typeof record[name] !== 'string') say(`${name} is ${describe(record[name])}, not a string`)
+    },
+    time(name: string, required = true) {
+      if (!present(name, required)) return
+      if (!isIsoTime(record[name])) say(`${name} is ${describe(record[name])}, not an ISO 8601 time`)
+    },
+    oneOf(name: string, values: readonly string[], required = true) {
+      if (!present(name, required)) return
+      if (!values.includes(record[name] as string)) {
+        say(`${name} is ${describe(record[name])}, not one of ${values.join(', ')}`)
+      }
+    },
+    count(name: string, required = true) {
+      if (!present(name, required)) return
+      if (!isCount(record[name])) say(`${name} is ${describe(record[name])}, not a whole number from 0`)
+    },
+    positive(name: string, required = true) {
+      if (!present(name, required)) return
+      if (!isPositiveInteger(record[name])) say(`${name} is ${describe(record[name])}, not a whole number from 1`)
+    },
+    list(name: string): unknown[] | undefined {
+      if (!present(name, true)) return undefined
+      const value = record[name]
+      if (Array.isArray(value)) return value
+      say(`${name} is ${describe(value)}, not a list`)
+      return undefined
+    },
+  }
+}
+
+/**
+ * Whether every field of a page's record that an import reads is there and of
+ * the type it reads it as.
+ *
+ * Traced from what the import does with each record, not from what the export
+ * happens to write: the strings that become key parts or are normalised (the
+ * ids, `title`, the keyword), the times spliced into sort keys, the values an
+ * index key is built from (`type`, `status`, `kind`), and the numbers. An
+ * archive that verified without one of these was taken in, held the
+ * workspace, wrote some of a page's rows, and then threw building the page row
+ * — leaving a deployment half-written under a hold no re-run could get past.
+ *
+ * Fields that only the archive carries for a person to read — `createdByAgent`,
+ * the actor ids an import rewrites to its owner — are still checked for type
+ * when present, because a number where a string belongs is a file somebody
+ * edited, and the import copies some of them as they are.
+ */
+export const pageShapeProblems = (value: unknown): string[] => {
+  const problems: string[] = []
+  if (!isRecord(value)) return ['not a page record']
+  const page = fieldsOf(value, '', problems)
+  page.id('pageId')
+  page.oneOf('type', PAGE_TYPES)
+  page.oneOf('status', PAGE_STATUSES)
+  page.text('title')
+  page.positive('issueNumber', false)
+  page.id('currentRevisionId')
+  page.time('createdAt')
+  page.time('updatedAt')
+  page.id('createdByActorId', false)
+  page.id('lastEditedByActorId', false)
+  page.time('deletedAt', false)
+  page.count('commentCount')
+  page.count('activeCommentCount')
+
+  const revisions = page.list('revisions') ?? []
+  revisions.forEach((entry, at) => {
+    if (!isRecord(entry)) {
+      problems.push(`revisions[${at}] is not a record`)
+      return
+    }
+    const label = `revision ${typeof entry.revisionId === 'string' ? entry.revisionId : `[${at}]`}: `
+    const revision = fieldsOf(entry, label, problems)
+    revision.id('revisionId')
+    revision.id('parentRevisionId', false)
+    revision.text('title')
+    revision.oneOf('type', PAGE_TYPES)
+    revision.text('content')
+    revision.time('createdAt')
+    revision.id('createdByActorId')
+    revision.text('createdByAgent', false)
+  })
+
+  const comments = page.list('comments') ?? []
+  comments.forEach((entry, at) => {
+    if (!isRecord(entry)) {
+      problems.push(`comments[${at}] is not a record`)
+      return
+    }
+    const label = `${entry.kind === 'event' ? 'event' : 'comment'} ${typeof entry.commentId === 'string' ? entry.commentId : `[${at}]`}: `
+    const comment = fieldsOf(entry, label, problems)
+    const isEvent = entry.kind === 'event'
+    comment.id('commentId')
+    comment.oneOf('kind', COMMENT_KINDS)
+    comment.time('createdAt')
+    comment.id('createdByActorId')
+    comment.text('createdByAgent', false)
+    // A comment is something said; an event's body is the line the timeline shows.
+    comment.text('body', !isEvent)
+    // Which index a comment is in is built from its status, and an event has none.
+    comment.oneOf('status', COMMENT_STATUSES, !isEvent)
+    comment.id('resolvedRevisionId', false)
+    comment.time('hiddenAt', false)
+    comment.id('hiddenByActorId', false)
+    comment.time('restoredAt', false)
+    comment.id('restoredByActorId', false)
+    comment.oneOf('fromStatus', PAGE_STATUSES, isEvent)
+    comment.oneOf('toStatus', PAGE_STATUSES, isEvent)
+  })
+
+  const keywords = page.list('keywords') ?? []
+  keywords.forEach((entry, at) => {
+    if (!isRecord(entry)) {
+      problems.push(`keywords[${at}] is not a record`)
+      return
+    }
+    const keyword = fieldsOf(entry, `keywords[${at}]: `, problems)
+    keyword.id('keyword')
+    keyword.time('linkedAt', false)
+  })
+  return problems
+}
+
+/**
+ * Every `names.json` row's fields: the name is the key, and all three are
+ * written into the row as they are.
+ */
+export const nameShapeProblems = (value: unknown): string[] => {
+  if (!Array.isArray(value)) return ['not a list']
+  const problems: string[] = []
+  value.forEach((entry, at) => {
+    if (!isRecord(entry)) {
+      problems.push(`row [${at}] is not a record`)
+      return
+    }
+    const row = fieldsOf(entry, `row ${typeof entry.name === 'string' ? entry.name : `[${at}]`}: `, problems)
+    row.id('name')
+    row.id('pageId')
+    row.time('createdAt')
+  })
+  return problems
+}
+
+/** Every `audit.json` event's fields. `occurredAt` and `eventId` are its sort key. */
+export const auditShapeProblems = (value: unknown): string[] => {
+  if (!Array.isArray(value)) return ['not a list']
+  const problems: string[] = []
+  value.forEach((entry, at) => {
+    if (!isRecord(entry)) {
+      problems.push(`event [${at}] is not a record`)
+      return
+    }
+    const event = fieldsOf(entry, `event ${typeof entry.eventId === 'string' ? entry.eventId : `[${at}]`}: `, problems)
+    event.id('eventId')
+    event.time('occurredAt')
+    event.id('actorId')
+    event.id('action')
+    event.text('objectId', false)
+    event.text('jobId', false)
+    event.text('note', false)
+  })
+  return problems
+}
+
+/** `workspace.json`, whose fields an import sets on the `Workspace` row as they are. */
+export const workspaceShapeProblems = (value: unknown): string[] => {
+  if (!isRecord(value)) return ['not a JSON object']
+  const problems: string[] = []
+  const workspace = fieldsOf(value, '', problems)
+  workspace.text('label', false)
+  workspace.text('purpose', false)
+  workspace.id('describedBy', false)
+  workspace.time('describedAt', false)
+  if (value.projectScope !== undefined) {
+    if (!Array.isArray(value.projectScope) || !value.projectScope.every((entry) => typeof entry === 'string')) {
+      problems.push(`projectScope is ${JSON.stringify(value.projectScope)}, not a list of strings`)
+    }
+  }
+  return problems
+}
+
 /**
  * Everything wrong with one page's record, as sentences.
  *
@@ -253,6 +483,8 @@ const isPositiveInteger = (value: unknown): value is number =>
  * has just read and before it writes the file, so an export that would produce
  * a page the verifier refuses fails there instead of finishing an archive.
  *
+ * 0. Every field is there and of its type (`pageShapeProblems`). A record that
+ *    fails that is not looked at further: the rules below read those fields.
  * 1. Its revisions form one chain: from `currentRevisionId`, through
  *    `parentRevisionId`, to a revision with no parent — every link present, no
  *    loop, and nothing in the list that is not on it.
@@ -274,29 +506,16 @@ const isPositiveInteger = (value: unknown): value is number =>
  *    so among the events sharing the latest time, one of them has to say it.
  */
 export const pageProblems = (page: ArchivePage): string[] => {
+  const shape = pageShapeProblems(page)
+  if (shape.length > 0) return shape
+
   const problems: string[] = []
-  if (!(PAGE_TYPES as readonly string[]).includes(page.type)) problems.push(`type ${String(page.type)} is not a page type`)
-  if (!(PAGE_STATUSES as readonly string[]).includes(page.status)) {
-    problems.push(`status ${String(page.status)} is not a page status`)
-  }
-  if (page.issueNumber !== undefined && !isPositiveInteger(page.issueNumber)) {
-    problems.push(`issueNumber ${String(page.issueNumber)} is not a whole number from 1`)
-  }
   if (page.type === 'issue' && page.issueNumber === undefined) problems.push('an issue with no issueNumber')
-  if (!Array.isArray(page.revisions) || !Array.isArray(page.comments) || !Array.isArray(page.keywords)) {
-    problems.push('revisions, comments and keywords have to be lists')
-    return problems
-  }
 
   // 1. One closed chain.
   const byId = new Map<string, ArchiveRevision>()
   for (const revision of page.revisions) {
-    if (!isRecord(revision) || typeof revision.revisionId !== 'string') {
-      problems.push('a revision without a revisionId')
-      continue
-    }
     if (byId.has(revision.revisionId)) problems.push(`revision ${revision.revisionId} appears twice`)
-    if (typeof revision.content !== 'string') problems.push(`revision ${revision.revisionId} has no body`)
     byId.set(revision.revisionId, revision)
   }
   const current = byId.get(page.currentRevisionId)
@@ -324,7 +543,7 @@ export const pageProblems = (page: ArchivePage): string[] => {
   }
 
   // 2. The keywords the current body declares.
-  if (current && typeof current.content === 'string') {
+  if (current) {
     const bytes = utf8ByteLength(current.content)
     if (bytes > MAX_PAGE_CONTENT_BYTES) {
       problems.push(`the current body is ${bytes} bytes, past the ${MAX_PAGE_CONTENT_BYTES} a page may have`)
@@ -332,7 +551,7 @@ export const pageProblems = (page: ArchivePage): string[] => {
     const declared = extractKeywords(current.content)
     const refusal = keywordRefusal(declared)
     if (refusal) problems.push(`the current body could not have been written: ${refusal}`)
-    const carried = page.keywords.map((entry) => (isRecord(entry) ? String(entry.keyword) : ''))
+    const carried = page.keywords.map((entry) => entry.keyword)
     if (carried.length !== declared.length || carried.some((keyword, at) => keyword !== declared[at])) {
       problems.push(
         `its keywords are [${carried.join(', ')}], and its current body declares [${declared.join(', ')}]`,
@@ -346,15 +565,8 @@ export const pageProblems = (page: ArchivePage): string[] => {
   let active = 0
   const events: ArchiveComment[] = []
   for (const comment of page.comments) {
-    if (!isRecord(comment) || typeof comment.commentId !== 'string' || typeof comment.createdAt !== 'string') {
-      problems.push('a comment without a commentId or a createdAt')
-      continue
-    }
     if (ids.has(comment.commentId)) problems.push(`comment ${comment.commentId} appears twice`)
     ids.add(comment.commentId)
-    if (!(COMMENT_KINDS as readonly string[]).includes(comment.kind)) {
-      problems.push(`comment ${comment.commentId} is of kind ${String(comment.kind)}, which is neither comment nor event`)
-    }
     if (comment.resolvedRevisionId !== undefined && !byId.has(comment.resolvedRevisionId)) {
       problems.push(
         `comment ${comment.commentId} names resolvedRevisionId ${comment.resolvedRevisionId}, which is not one of` +
@@ -364,15 +576,8 @@ export const pageProblems = (page: ArchivePage): string[] => {
     if (comment.kind === 'comment') {
       comments += 1
       if (comment.status === 'active') active += 1
-      else if (comment.status !== 'inactive') problems.push(`comment ${comment.commentId} has no status`)
     }
-    if (comment.kind === 'event') {
-      if (typeof comment.fromStatus !== 'string' || typeof comment.toStatus !== 'string') {
-        problems.push(`event ${comment.commentId} does not say which status it moved from and to`)
-      } else {
-        events.push(comment)
-      }
-    }
+    if (comment.kind === 'event') events.push(comment)
   }
   if (page.commentCount !== comments) {
     problems.push(`commentCount is ${String(page.commentCount)}; it holds ${comments} comments`)
@@ -488,8 +693,11 @@ export const sequenceProblems = (rows: readonly ArchiveSequence[], highestIssue:
       if (!isPositiveInteger(row.value)) problems.push(`issue has value ${String(row.value)}, not a whole number from 1`)
       else issue = row.value
     }
-    if (row.name === SEED_SEQUENCE && typeof row.completedAt !== 'string') {
-      problems.push('seeds has no completedAt')
+    if (row.name === SEED_SEQUENCE) {
+      if (row.completedAt === undefined) problems.push('seeds has no completedAt')
+      else if (!isIsoTime(row.completedAt)) {
+        problems.push(`seeds has completedAt ${JSON.stringify(row.completedAt)}, not an ISO 8601 time`)
+      }
     }
   }
   if (highestIssue > 0 && (issue === undefined || issue < highestIssue)) {
@@ -553,10 +761,14 @@ const KEPT = new Set([WORKSPACE_PATH, AUDIT_PATH, NAMES_PATH, SEQUENCE_PATH])
  *    That one rule is what catches a byte changed anywhere; everything below
  *    is about an archive whose files are intact and whose *meaning* is not.
  * 3. `workspace.json`, `audit.json`, `names.json` and `sequence.json` are
- *    listed, and each page file holds the page its name says.
- * 4. Every page passes `pageProblems`: one closed chain, keywords that are its
- *    body's, every `resolvedRevisionId` one of its revisions, comment counts
- *    that are its comments, and a status its latest event agrees with.
+ *    listed, each page file holds the page its name says, and every record in
+ *    them has each field an import reads, of the type it reads it as. The
+ *    import runs this before it takes the hold, so a field it would trip over
+ *    half-way through a page is a refusal that leaves nothing behind.
+ * 4. Every page passes `pageProblems`: every field there and of its type, one
+ *    closed chain, keywords that are its body's, every `resolvedRevisionId`
+ *    one of its revisions, comment counts that are its comments, and a status
+ *    its latest event agrees with.
  * 5. The names are exactly the ones the pages call for (`nameProblems`).
  * 6. The sequences are ones this format knows, and the issue counter is not
  *    below any issue number (`sequenceProblems`).
@@ -600,6 +812,12 @@ export const verifyArchive = async (read: ArchiveReader): Promise<VerifyResult> 
     report(MANIFEST_PATH, 'files is not a list')
     return { ok: false, problems, manifest }
   }
+  const header: string[] = []
+  const fields = fieldsOf(manifest as unknown as Record<string, unknown>, '', header)
+  fields.id('exportId')
+  fields.time('exportedAt')
+  fields.time('completedAt')
+  for (const problem of header) report(MANIFEST_PATH, problem)
 
   const readJson = (path: string, data: Uint8Array): unknown => {
     const parsed = parseJson(data)
@@ -639,12 +857,12 @@ export const verifyArchive = async (read: ArchiveReader): Promise<VerifyResult> 
       continue
     }
     let sound = true
-    if (data.length !== Number(entry.size)) {
-      report(path, `size is ${data.length} bytes; the manifest says ${String(entry.size)}`)
+    if (typeof entry.size !== 'number' || data.length !== entry.size) {
+      report(path, `size is ${data.length} bytes; the manifest says ${JSON.stringify(entry.size)}`)
       sound = false
     }
     const actual = sha256Hex(data)
-    if (actual !== entry.sha256) {
+    if (typeof entry.sha256 !== 'string' || !SHA256_HEX.test(entry.sha256) || actual !== entry.sha256) {
       report(path, `sha256 is ${actual}; the manifest says ${String(entry.sha256)}`)
       sound = false
     }
@@ -695,15 +913,18 @@ export const verifyArchive = async (read: ArchiveReader): Promise<VerifyResult> 
   for (const required of [WORKSPACE_PATH, AUDIT_PATH, NAMES_PATH, SEQUENCE_PATH]) {
     if (!listed.has(required)) report(required, 'not listed in the manifest')
   }
-  if (kept.has(WORKSPACE_PATH) && !isRecord(kept.get(WORKSPACE_PATH))) report(WORKSPACE_PATH, 'not a JSON object')
+  if (kept.has(WORKSPACE_PATH)) {
+    for (const problem of workspaceShapeProblems(kept.get(WORKSPACE_PATH))) report(WORKSPACE_PATH, problem)
+  }
   const audit = kept.get(AUDIT_PATH)
-  if (kept.has(AUDIT_PATH) && !Array.isArray(audit)) report(AUDIT_PATH, 'not a list')
+  if (kept.has(AUDIT_PATH)) for (const problem of auditShapeProblems(audit)) report(AUDIT_PATH, problem)
 
   // 5. The names.
   const names = kept.get(NAMES_PATH)
   if (kept.has(NAMES_PATH)) {
-    if (!Array.isArray(names) || !names.every((row) => isRecord(row) && typeof row.name === 'string')) {
-      report(NAMES_PATH, 'not a list of name rows')
+    const shape = nameShapeProblems(names)
+    if (shape.length > 0) {
+      for (const problem of shape) report(NAMES_PATH, problem)
     } else {
       for (const { name, problem } of nameProblems(facts, names as ArchiveName[])) {
         report(NAMES_PATH, `${name}: ${problem}`)

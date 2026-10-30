@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 import { DeleteObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3'
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { SEED_PAGES } from '../../shared/seeds'
 import { pageMarkdownPath, pagePath } from '../../shared/export-format'
@@ -341,6 +341,141 @@ describe.skipIf(!available)('a page longer than one invocation', () => {
     expect(archived.currentRevisionId).toBe(long.revisionId)
     expect(archived.revisions).toHaveLength(122)
     expect(archived.revisions.at(-1)!.content).toBe('written while the export was part-way through')
+    await deleteToCompletion(fx, exportId)
+  }, 600_000)
+
+  /** Invocations with no time left, until the export has spooled rows of the long page and saved that place. */
+  const spooledInside = async (): Promise<string> => {
+    let last = await fx.runExport({ mode: 'export' }, Date.now() - 1)
+    const exportId = last.exportId
+    while (placeOf(exportId).within?.pageId !== long.pageId || placeOf(exportId).within!.parts < 1) {
+      expect(last.complete).toBe(false)
+      last = await fx.runExport({ mode: 'export', exportId }, Date.now() - 1)
+    }
+    return exportId
+  }
+
+  const spoolKeys = (exportId: string) =>
+    fx.fake.keys().filter((key) => key.startsWith(`exports/${exportId}/spool/${long.pageId}/`))
+
+  /** Every version and delete marker left under an export's spool. */
+  const spoolVersions = (exportId: string) =>
+    fx.fake
+      .keys()
+      .filter((key) => key.startsWith(`exports/${exportId}/spool/`))
+      .reduce((n, key) => n + fx.fake.versions(key).length, 0)
+
+  /** The structured lines the handler logged with `console.error`, while `run` ran. */
+  const errorsDuring = async (run: () => Promise<unknown>) => {
+    const spy = vi.spyOn(console, 'error')
+    try {
+      await run()
+      return spy.mock.calls.flatMap(([line]) => {
+        try {
+          return [JSON.parse(String(line)) as Record<string, unknown>]
+        } catch {
+          return []
+        }
+      })
+    } finally {
+      spy.mockRestore()
+    }
+  }
+
+  /** The long page as it stands, exported in one go, for the others to be compared with. */
+  const uninterrupted = async () => {
+    const { exportId } = await exportToCompletion(fx)
+    const files = archiveOf(fx, exportId)
+    await deleteToCompletion(fx, exportId)
+    return files
+  }
+
+  it('keeps a finished page’s spool until the place past it is saved, so a lost save is carried on from', async () => {
+    const whole = await uninterrupted()
+
+    // 1. Out of time inside the long page, with its rows spooled.
+    const exportId = await spooledInside()
+    const named = placeOf(exportId).within!
+    expect(spoolKeys(exportId).length).toBeGreaterThanOrEqual(named.parts)
+
+    // 2. The next invocation finishes the page and writes its file, and the
+    //    save of the place past it never lands.
+    const progressKey = `exports/${exportId}/progress.json`
+    fx.fake.onRequest = (event: S3Event) => {
+      if (event.operation === 'put' && event.key === progressKey) throw new Error('the save timed out')
+    }
+    const said = await failureOf(fx.runExport({ mode: 'export', exportId }, Date.now() + 60_000))
+    fx.fake.onRequest = undefined
+    expect(said).not.toBe('it succeeded')
+    expect(fx.fake.keys()).toContain(`exports/${exportId}/pages/${long.pageId}.json`)
+    // The place still names the spool, and the spool is still there to read.
+    expect(placeOf(exportId).within).toEqual(named)
+    for (let part = 0; part < named.parts; part += 1) {
+      const key = `exports/${exportId}/spool/${long.pageId}/${part}.json`
+      expect(fx.fake.versions(key).at(-1)?.deleteMarker, key).toBe(false)
+    }
+
+    // 3. Carried on from the spool, not begun again, and finished.
+    const logged = await errorsDuring(() => exportOnFrom(fx, exportId))
+    expect(logged.filter((line) => line.event === 'export.spool_missing')).toEqual([])
+
+    const files = archiveOf(fx, exportId)
+    expect((await verifyFiles(files)).problems).toEqual([])
+    sameArchive(files, whole)
+    expect(spoolVersions(exportId)).toBe(0)
+    await deleteToCompletion(fx, exportId)
+  }, 600_000)
+
+  it('reads the page again from its first row when a part of its spool is gone, without counting it as an attempt', async () => {
+    const whole = await uninterrupted()
+    const exportId = await spooledInside()
+    const named = placeOf(exportId).within!
+    // `aws s3 rm` on a spool part, as somebody tidying the bucket would.
+    await fx.bytes.send(
+      new DeleteObjectCommand({ Bucket: fx.bucket, Key: `exports/${exportId}/spool/${long.pageId}/0.json` }),
+    )
+
+    const logged = await errorsDuring(async () => {
+      // One stretch of the page, read again from its first row: the same
+      // attempt, and only what this invocation read in the spool.
+      await fx.runExport({ mode: 'export', exportId }, Date.now() - 1)
+      expect(placeOf(exportId).within).toMatchObject({ pageId: long.pageId, attempt: named.attempt, stage: 'revisions', parts: 1 })
+      await exportOnFrom(fx, exportId)
+    })
+    expect(logged.filter((line) => line.event === 'export.spool_missing')).toEqual([
+      expect.objectContaining({ exportId, pageId: long.pageId, part: 0, parts: named.parts, attempt: named.attempt }),
+    ])
+    expect(logged.filter((line) => line.event === 'export.failed' || line.event === 'export.conflict')).toEqual([])
+
+    const files = archiveOf(fx, exportId)
+    expect((await verifyFiles(files)).problems).toEqual([])
+    sameArchive(files, whole)
+    expect(spoolVersions(exportId)).toBe(0)
+    await deleteToCompletion(fx, exportId)
+  }, 600_000)
+
+  it('sweeps a spool whose drop failed after the place moved past it, before writing the manifest', async () => {
+    const exportId = await spooledInside()
+    // Every plain drop of the long page's spool fails; the sweep's own deletes do not.
+    let swept = false
+    let refused = 0
+    fx.fake.onRequest = (event: S3Event) => {
+      if (event.operation === 'list' && event.prefix === `exports/${exportId}/spool/`) swept = true
+      if (!swept && event.operation === 'delete' && event.key.includes(`/spool/${long.pageId}/`)) {
+        refused += 1
+        throw new Error('the drop failed')
+      }
+    }
+    const logged = await errorsDuring(() => exportOnFrom(fx, exportId))
+    fx.fake.onRequest = undefined
+    expect(refused).toBeGreaterThan(0)
+    expect(swept).toBe(true)
+    expect(logged).toContainEqual(expect.objectContaining({ event: 'export.spool_drop_failed', exportId, pageId: long.pageId }))
+
+    const files = archiveOf(fx, exportId)
+    expect((await verifyFiles(files)).problems).toEqual([])
+    expect([...files.keys()].filter((path) => path.startsWith('spool/'))).toEqual([])
+    expect(spoolVersions(exportId)).toBe(0)
     await deleteToCompletion(fx, exportId)
   }, 600_000)
 })

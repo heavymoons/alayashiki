@@ -19,13 +19,16 @@ import {
   SEQUENCE_PATH,
   WORKSPACE_PATH,
   markdownIndex,
+  auditShapeProblems,
   nameProblems,
+  nameShapeProblems,
   pageMarkdown,
   pageMarkdownPath,
   pagePath,
   pageProblems,
   sequenceProblems,
   serialise,
+  workspaceShapeProblems,
 } from '../../shared/export-format'
 import type {
   ArchiveActor,
@@ -358,6 +361,13 @@ type Stage = (typeof STAGES)[number]
  * interruption is never the reason a page is read twice, and a write is the
  * only one; `attempt` counts readings across invocations, which is what bounds
  * a page that never holds still.
+ *
+ * **When a spool may go.** Dropping it on a re-read before the place is saved
+ * is safe, because the saved count is then one the page has already moved
+ * past, and the next invocation re-reads whatever the place says. Dropping a
+ * finished page's spool is not, because the saved place still names it with
+ * the count the page has; that one waits for the save (`PageEnd`). A part
+ * found missing all the same begins the page again (`readSpool`).
  */
 type Within = {
   pageId: string
@@ -479,7 +489,18 @@ const spoolKey = (exportId: string, pageId: string, part: number): string =>
 
 type SpoolPart = { stage: Stage; rows: Record<string, unknown>[] }
 
-const readSpool = async (exportId: string, within: Within): Promise<SpoolPart[]> => {
+/**
+ * The rows a reading kept before it was suspended, or `undefined` when one of
+ * its parts is not there.
+ *
+ * Nothing in this handler deletes a part that `progress.json` still names — a
+ * finished page's spool is dropped only once the place has moved past it —
+ * so a missing part is something done to the bucket from outside, or left by
+ * an invocation of an older build. Either way the rows are gone and the
+ * reading cannot carry on from where it stopped; the caller begins the page
+ * again rather than finishing it without them, or giving up on the export.
+ */
+const readSpool = async (exportId: string, within: Within): Promise<SpoolPart[] | undefined> => {
   const parts: SpoolPart[] = []
   for (let part = 0; part < within.parts; part += 1) {
     let got
@@ -487,13 +508,17 @@ const readSpool = async (exportId: string, within: Within): Promise<SpoolPart[]>
       got = await s3.send(new GetObjectCommand({ Bucket: bucket(), Key: spoolKey(exportId, within.pageId, part) }))
     } catch (error) {
       if (!isNotFound(error)) throw error
-      // The rows already read are gone, so the reading cannot carry on from
-      // where it stopped; it is begun again rather than finished without them.
-      throw conflict(
-        `export ${exportId} was part-way through page ${within.pageId} and its spool part ${part} is gone.` +
-          ` Invoke { mode: "delete", exportId: "${exportId}" } and start a new export`,
-        { exportId, pageId: within.pageId, part },
+      console.error(
+        JSON.stringify({
+          event: 'export.spool_missing',
+          exportId,
+          pageId: within.pageId,
+          part,
+          parts: within.parts,
+          attempt: within.attempt,
+        }),
       )
+      return undefined
     }
     parts.push(JSON.parse((await got.Body?.transformToString('utf-8')) ?? '') as SpoolPart)
   }
@@ -512,6 +537,44 @@ const dropSpool = async (exportId: string, within: Within): Promise<void> => {
   for (let part = 0; part < within.parts; part += 1) {
     await s3.send(new DeleteObjectCommand({ Bucket: bucket(), Key: spoolKey(exportId, within.pageId, part) }))
   }
+}
+
+/**
+ * Every spool under the export's prefix, every version and delete marker, gone.
+ *
+ * Run once the pages are all written and before the manifest, because the
+ * per-page drop comes *after* a checkpoint and so can be lost: an invocation
+ * that saved its place past a page and was then killed, or whose delete
+ * failed, leaves that page's spool behind with nothing naming it. This finds
+ * it by prefix rather than by remembering it. Every version rather than a
+ * delete marker, as `delete` does, because nothing will read a spool again
+ * and leaving its bytes as a noncurrent version would only be one more thing
+ * `delete` has to walk.
+ *
+ * Answers whether it got to the end. The clock is read after each delete,
+ * so an invocation always takes out at least one, and the next carries on
+ * from a fresh listing.
+ */
+const sweepSpool = async (exportId: string, deadline: number): Promise<boolean> => {
+  const prefix = `${prefixOf(exportId)}spool/`
+  let versionsDeleted = 0
+  for (;;) {
+    const page = await s3.send(new ListObjectVersionsCommand({ Bucket: bucket(), Prefix: prefix, MaxKeys: DELETE_PAGE }))
+    const entries = [...(page.Versions ?? []), ...(page.DeleteMarkers ?? [])].filter(
+      (entry) => entry.Key?.startsWith(prefix) && entry.VersionId,
+    )
+    if (entries.length === 0) break
+    for (const entry of entries) {
+      await s3.send(new DeleteObjectCommand({ Bucket: bucket(), Key: entry.Key!, VersionId: entry.VersionId! }))
+      versionsDeleted += 1
+      if (Date.now() >= deadline) {
+        console.log(JSON.stringify({ event: 'export.spool_sweep_suspended', exportId, versionsDeleted }))
+        return false
+      }
+    }
+  }
+  if (versionsDeleted > 0) console.log(JSON.stringify({ event: 'export.spool_swept', exportId, versionsDeleted }))
+  return true
 }
 
 // ---------------------------------------------------------------------------
@@ -628,9 +691,21 @@ const archivePageOf = (row: Record<string, unknown>, rows: Record<Stage, Record<
 }
 
 /**
- * One page, read as one state, into the archive. Answers whether the page is
- * finished; when it is not, its place inside the page is saved and the budget
- * is spent.
+ * How a page's export ended: unfinished, with its place inside the page saved
+ * and the budget spent; or finished, with the spool its reading kept.
+ *
+ * **Why the spool is handed back rather than dropped here.** A finished page's
+ * spool is still what the saved place names until the caller saves a place
+ * past it — `within` gone and `cursor` on this page. Dropped before that save,
+ * a save that failed or timed out would leave `progress.json` naming parts
+ * that are no longer there, and the next invocation, finding the page's count
+ * unchanged, would go to read them. So the caller drops it once the save has
+ * landed, and the sweep before the manifest takes out any it never got to.
+ */
+type PageEnd = { finished: false } | { finished: true; spool: Within }
+
+/**
+ * One page, read as one state, into the archive.
  *
  * The clock is read after each `Query`, never before, so every invocation reads
  * at least one stretch of rows — a budget too small for one would otherwise
@@ -641,7 +716,7 @@ const exportPage = async (
   pageId: string,
   deadline: number,
   save: () => Promise<void>,
-): Promise<boolean> => {
+): Promise<PageEnd> => {
   const where = { exportId: progress.exportId, pageId }
 
   for (;;) {
@@ -679,10 +754,27 @@ const exportPage = async (
         { ...where, attempts: EXPORT_PAGE_READ_ATTEMPTS },
       )
     }
-    progress.within = within
-
     const rows: Record<Stage, Record<string, unknown>[]> = { revisions: [], comments: [], keywords: [] }
-    for (const part of await readSpool(progress.exportId, within)) rows[part.stage].push(...part.rows)
+    const kept = await readSpool(progress.exportId, within)
+    if (kept) {
+      for (const part of kept) rows[part.stage].push(...part.rows)
+    } else {
+      /*
+       * Part of what this reading kept is gone, so it is begun again from the
+       * page's first row, under the count just read.
+       *
+       * Not another attempt. `attempt` bounds a page that writes keep landing
+       * on, and a lost spool says nothing about writes: counting it would let
+       * a bucket tidied by hand fail an export of a page nobody touched. Nor
+       * can it repeat by itself — the new reading starts with no parts to
+       * lose, and this handler never deletes a part the saved place names.
+       * What is left of the old parts is taken out now, and anything this
+       * misses goes in the sweep before the manifest.
+       */
+      await dropSpool(progress.exportId, within)
+      within = { pageId, attempt: within.attempt, writeCount: count, stage: 'revisions', parts: 0 }
+    }
+    progress.within = within
 
     // The rows this invocation reads, for the spool parts it writes if it stops.
     const fresh: Record<Stage, Record<string, unknown>[]> = { revisions: [], comments: [], keywords: [] }
@@ -714,7 +806,7 @@ const exportPage = async (
           // now: a page finished inside one invocation is never spooled.
           for (const stage of STAGES) await spool(progress.exportId, within, { stage, rows: fresh[stage] })
           await save()
-          return false
+          return { finished: false }
         }
         if (stageDone) break
       }
@@ -754,7 +846,8 @@ const exportPage = async (
       const current = archived.revisions.find((revision) => revision.revisionId === archived.currentRevisionId)
       await putArchiveFile(progress, pageMarkdownPath(pageId), pageMarkdown(archived, current?.content ?? ''))
     }
-    await dropSpool(progress.exportId, within)
+    // The spool stays until the caller has saved a place past this page; see
+    // `PageEnd`.
     progress.within = undefined
 
     progress.pages[pageId] = compact({
@@ -782,7 +875,7 @@ const exportPage = async (
       }
       if (comment.kind === 'event') progress.counts.events += 1
     }
-    return true
+    return { finished: true, spool: within }
   }
 }
 
@@ -1069,10 +1162,27 @@ const proceed = async (saved: Saved, deadline: number, owner: string): Promise<E
       )
       const pageIds = (listing.Items ?? []).map((item) => String(item.pageId))
       for (const pageId of pageIds) {
-        if (!(await exportPage(progress, pageId, deadline, save))) return suspended(progress, written)
+        const end = await exportPage(progress, pageId, deadline, save)
+        if (!end.finished) return suspended(progress, written)
         written += 1
         progress.cursor = pageId
         await save()
+        // Only now does nothing name the page's spool. A drop that fails is
+        // not a reason to fail the export: the sweep before the manifest
+        // finds what is left by its prefix.
+        try {
+          await dropSpool(progress.exportId, end.spool)
+        } catch (error) {
+          console.error(
+            JSON.stringify({
+              event: 'export.spool_drop_failed',
+              exportId: progress.exportId,
+              pageId,
+              parts: end.spool.parts,
+              message: String(error),
+            }),
+          )
+        }
         if (Date.now() >= deadline) return suspended(progress, written)
       }
       if (!listing.LastEvaluatedKey) break
@@ -1110,6 +1220,7 @@ const proceed = async (saved: Saved, deadline: number, owner: string): Promise<E
     const pages = Object.values(progress.pages)
     const highestIssue = pages.reduce((at, page) => Math.max(at, page.issueNumber ?? 0), 0)
     const problems = [
+      ...nameShapeProblems(names).map((problem) => `names: ${problem}`),
       ...nameProblems(pages, names).map(({ name, problem }) => `${name}: ${problem}`),
       ...sequenceProblems(sequences, highestIssue).map((problem) => `sequence: ${problem}`),
     ]
@@ -1145,8 +1256,6 @@ const proceed = async (saved: Saved, deadline: number, owner: string): Promise<E
       describedBy: optional(workspace.describedBy),
       describedAt: optional(workspace.describedAt),
     })
-    await putArchiveFile(progress, WORKSPACE_PATH, serialise(archivedWorkspace))
-
     const events: ArchiveAuditEvent[] = (await queryAll('AUDIT_EVENT_TABLE', { workspaceId: WORKSPACE_ID })).map(
       (row) =>
         compact({
@@ -1159,6 +1268,23 @@ const proceed = async (saved: Saved, deadline: number, owner: string): Promise<E
           note: optional(row.note),
         }),
     )
+    // The same checks the verifier makes of these two files, made before
+    // either is written, for the reason `pageProblems` is run on every page.
+    const broken = [
+      ...workspaceShapeProblems(archivedWorkspace).map((problem) => `${WORKSPACE_PATH}: ${problem}`),
+      ...auditShapeProblems(events).map((problem) => `${AUDIT_PATH}: ${problem}`),
+    ]
+    if (broken.length > 0) {
+      for (const problem of broken) {
+        console.error(JSON.stringify({ event: 'export.workspace_broken', exportId: progress.exportId, problem }))
+      }
+      throw failure(
+        `the workspace's own rows would not verify: ${broken[0]}` +
+          `${broken.length > 1 ? ` (and ${broken.length - 1} more)` : ''}`,
+        { exportId: progress.exportId, problems: broken.length },
+      )
+    }
+    await putArchiveFile(progress, WORKSPACE_PATH, serialise(archivedWorkspace))
     await putArchiveFile(progress, AUDIT_PATH, serialise(events))
 
     const actors = new Set(progress.actors)
@@ -1172,6 +1298,10 @@ const proceed = async (saved: Saved, deadline: number, owner: string): Promise<E
     await save()
     if (Date.now() >= deadline) return suspended(progress, written)
   }
+
+  // Before the manifest, so that an archive that says it is whole has no spool
+  // beside it for a sync to bring home.
+  if (!(await sweepSpool(progress.exportId, deadline))) return suspended(progress, written)
 
   // The manifest is last, and its presence is what says the archive is whole.
   const members = new Map(

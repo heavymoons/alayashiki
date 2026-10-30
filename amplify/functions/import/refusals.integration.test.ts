@@ -43,6 +43,7 @@ const ID = 'refused'
 let source: Deployment
 let archive: Map<string, Buffer>
 let document: Written
+let issue: Written
 const opened: Deployment[] = []
 
 const freshDestination = async (name: string, files: Map<string, Buffer> = archive): Promise<Deployment> => {
@@ -82,7 +83,7 @@ beforeAll(async () => {
   // seeding run during the import would find them all and write one.
   for (const seed of SEED_PAGES) await createPage(source, seed.title, seed.content)
   document = await createPage(source, 'A document', 'about [[Home]]')
-  await createPage(source, 'An issue', 'something to do', 'issue')
+  issue = await createPage(source, 'An issue', 'something to do', 'issue')
   await describeWorkspaceRow(source, { label: 'mine', purpose: 'personal', projectScope: ['alayashiki'] })
   const exported = await exportToCompletion(source)
   archive = archiveOf(source, exported.exportId)
@@ -160,6 +161,43 @@ describe.skipIf(!available)('an archive an import will not read', () => {
     expect(await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))).toContain(
       'names resolvedRevisionId r-missing, which is not one of its revisions',
     )
+    await untouched(d, files)
+  })
+})
+
+describe.skipIf(!available)('an archive missing a field the import builds rows from', () => {
+  /*
+   * The case PR #126's review found: an issue's name is its number, so neither
+   * the name check nor anything else noticed the title was gone, and the import
+   * took the hold, wrote the revision, and threw building the page row —
+   * leaving a deployment half-written under a hold no re-run could get past.
+   */
+  it('refuses an issue with no title before taking the hold or writing a row, and again on a second try', async () => {
+    const path = pagePath(issue.pageId)
+    const files = rewritten(path, (page) => {
+      const rest: Partial<ArchivePage> = { ...(page as ArchivePage) }
+      delete rest.title
+      return rest
+    })
+    const d = await freshDestination('fnotitle', files)
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const said = await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))
+      expect(said).toMatch(/^import refused: the archive at imports\/refused\/ does not verify, so nothing was written\./)
+      expect(said).toContain(`${path}: title is missing`)
+      await untouched(d, files)
+    }
+  })
+
+  it('refuses a revision whose createdAt is not a time, because it would be spliced into a sort key', async () => {
+    const path = pagePath(issue.pageId)
+    const files = rewritten(path, (page) => {
+      const value = page as ArchivePage
+      return { ...value, revisions: value.revisions.map((revision) => ({ ...revision, createdAt: 'yesterday' })) }
+    })
+    const d = await freshDestination('fbadtime', files)
+    const said = await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))
+    expect(said).toMatch(/^import refused: /)
+    expect(said).toContain(`${path}: revision ${issue.revisionId}: createdAt is "yesterday", not an ISO 8601 time`)
     await untouched(d, files)
   })
 })
