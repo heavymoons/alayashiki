@@ -29,6 +29,7 @@ const Icon = ({ path }: { path: string }) => (
 
 /** Drawn as strokes on a 24-unit grid, inheriting the text colour. */
 const PATHS = {
+  pages: 'M4 4h7v16H4zM13 4h7v16h-7zM6.5 8h2.5M6.5 12h2.5M15.5 8h2.5M15.5 12h2.5',
   notes: 'M6 3h9l5 5v13H6zM15 3v5h5M9 12h7M9 16h5',
   tasks: 'M4 7l2.5 2.5L11 5M4 17l2.5 2.5L11 13M14 8h6M14 16h6',
   files: 'M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z',
@@ -41,7 +42,17 @@ const PATHS = {
  * Keys, not strings: this array is built once when the module loads, and the
  * language is not known until a request is being answered.
  */
-const PRIMARY: { href: string; label: MessageKey | null; fallback?: string; icon: string }[] = [
+const PRIMARY: {
+  href: string
+  label: MessageKey | null
+  fallback?: string
+  icon: string
+  /** Other paths that are this section: one page and the keywords belong to the pages. */
+  also?: string[]
+}[] = [
+  // First: what agents write now (#129). The screens after it draw the model
+  // that came before pages, and go when its tables do (#117 §10).
+  { href: '/pages', label: 'nav.pages', icon: PATHS.pages, also: ['/page', '/keywords'] },
   { href: '/notes', label: 'nav.notes', icon: PATHS.notes },
   { href: '/tasks', label: 'nav.tasks', icon: PATHS.tasks },
   { href: '/files', label: 'nav.files', icon: PATHS.files },
@@ -99,7 +110,13 @@ export const Chrome = ({
                 className="tab"
                 // Marks the current section for a screen reader as well as for
                 // the eye, which weight and colour alone would not.
-                aria-current={path.startsWith(item.href) ? 'page' : undefined}
+                aria-current={
+                  [item.href, ...(item.also ?? [])].some(
+                    (prefix) => path === prefix || path.startsWith(`${prefix}/`),
+                  )
+                    ? 'page'
+                    : undefined
+                }
                 title={label}
               >
                 <Icon path={item.icon} />

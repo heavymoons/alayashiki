@@ -2,7 +2,9 @@ import { createElement } from 'react'
 import type { ReactElement, ReactNode } from 'react'
 import { describe, expect, it } from 'vitest'
 
-import { inline } from './markdown'
+import { normalizeName } from '../../amplify/shared/keys'
+import { extractKeywords } from '../../amplify/shared/wikitext'
+import { inline, Markdown } from './markdown'
 
 /**
  * The inline rules, against the regular expression they replaced.
@@ -29,7 +31,15 @@ const before = (text: string, key: string): ReactNode[] => {
     if (whole.startsWith('`')) {
       nodes.push(createElement('code', { key: `${key}-${index}` }, whole.slice(1, -1)))
     } else if (whole.startsWith('**')) {
-      nodes.push(createElement('strong', { key: `${key}-${index}` }, whole.slice(2, -2)))
+      // The inside of a strong span is read by the same rules now (#129), so
+      // the reference reads it again too. It holds no `*`, so this is one deep.
+      nodes.push(
+        createElement(
+          'strong',
+          { key: `${key}-${index}` },
+          before(whole.slice(2, -2), `${key}-${index}`),
+        ),
+      )
     } else {
       const label = whole.slice(1, whole.indexOf(']'))
       const href = match[4] ?? '#'
@@ -53,13 +63,20 @@ const shape = (nodes: readonly ReactNode[]): unknown[] =>
   nodes.map((node) => {
     if (typeof node === 'string') return node
     const element = node as ReactElement<{ children?: ReactNode; href?: string }>
+    const children = element.props.children
     return {
       type: element.type,
       key: element.key,
       href: element.props.href,
-      text: element.props.children,
+      text: Array.isArray(children) ? shape(children) : children,
     }
   })
+
+/** Whether `text` holds a `[[...]]` the renderer draws, by the rule `wikiLinkAt` follows. */
+const formsWikiLink = (text: string): boolean =>
+  [...text.matchAll(/\[\[([^[\]\n`]+?)\]\]/g)].some(
+    (match) => normalizeName(match[1]!.split('|')[0]!) !== '',
+  )
 
 const same = (text: string) => {
   expect(shape(inline(text, 'k')), JSON.stringify(text).slice(0, 120)).toEqual(
@@ -149,6 +166,9 @@ describe('what the inline rules render', () => {
       for (let i = 0; i < length; i += 1) {
         text += alphabet[Math.floor(next() * alphabet.length)]
       }
+      // A `[[...]]` is a rule the reference never had, and is checked against
+      // the index instead (below). Everything else is still what it was.
+      if (formsWikiLink(text)) continue
       same(text)
     }
   })
@@ -218,5 +238,175 @@ describe('how long the inline rules take', () => {
     // whole text to do it. The old pattern was quadratic here as well — 41ms at
     // ten thousand characters, 1,403ms at sixty thousand.
     expect(ratio((chars) => `${'[a'.repeat(chars / 2)}]`)).toBeLessThan(20)
+  })
+})
+
+/**
+ * Everything a rendered body links into the workspace, in the order drawn.
+ *
+ * `Markdown` calls no hooks, so it can be called as a function and its tree
+ * walked as it is — which is the tree a reader is shown, blocks and all.
+ */
+const linkedFrom = (node: ReactNode): string[] => {
+  if (node === null || node === undefined || typeof node !== 'object') return []
+  if (Array.isArray(node)) return node.flatMap(linkedFrom)
+  const element = node as ReactElement<{ children?: ReactNode; 'data-keyword'?: string }>
+  const own = element.props['data-keyword']
+  return [...(own === undefined ? [] : [own]), ...linkedFrom(element.props.children)]
+}
+
+const drawn = (text: string): string[] => linkedFrom(Markdown({ text }))
+
+type Linked = { keyword: string; href: string; text: unknown; className: string }
+
+const links = (text: string, missing?: ReadonlySet<string>): Linked[] =>
+  inline(text, 'k', missing)
+    .filter((node): node is ReactElement<Record<string, unknown>> => typeof node === 'object' && node !== null)
+    .filter((element) => element.props['data-keyword'] !== undefined)
+    .map((element) => ({
+      keyword: element.props['data-keyword'] as string,
+      href: element.props.href as string,
+      text: element.props.children,
+      className: element.props.className as string,
+    }))
+
+describe('links into the workspace', () => {
+  it('draws [[target|label]] to the target, showing the label', () => {
+    expect(links('see [[Design|設計]] here')).toEqual([
+      { keyword: 'design', href: '/page?title=Design', text: '設計', className: 'wiki' },
+    ])
+    expect(links('[[Design]]')).toEqual([
+      { keyword: 'design', href: '/page?title=Design', text: 'Design', className: 'wiki' },
+    ])
+    // The label may hold its own bars; only the first one divides.
+    expect(links('[[a|b|c]]').map((link) => [link.keyword, link.text])).toEqual([['a', 'b|c']])
+  })
+
+  it('links only what fits on one line with no bracket inside', () => {
+    expect(links('[[a\nb]]')).toEqual([])
+    expect(links('[[a[b]]')).toEqual([])
+    expect(links('[[a]b]]')).toEqual([])
+    expect(links('[[ ]]')).toEqual([])
+    expect(links('[[|label]]')).toEqual([])
+    // The innermost pair that closes is the link, as the index reads it.
+    expect(links('[[[a]]]').map((link) => link.keyword)).toEqual(['a'])
+  })
+
+  it('takes [[...]] before [label](href)', () => {
+    expect(links('[[a]](https://e.com)').map((link) => link.keyword)).toEqual(['a'])
+  })
+
+  it('reads #12 as the index does', () => {
+    expect(links('#12').map((link) => [link.keyword, link.href, link.text])).toEqual([
+      ['#12', '/page?issue=12', '#12'],
+    ])
+    expect(links('see #012.').map((link) => [link.keyword, link.href, link.text])).toEqual([
+      ['#12', '/page?issue=12', '#012'],
+    ])
+    expect(links('#0 and #00')).toEqual([])
+    expect(links('#123456789').map((link) => link.keyword)).toEqual(['#123456789'])
+    expect(links('#1234567890')).toEqual([])
+    expect(links('page#12 x.html#12 /#12 https://e.com/#12')).toEqual([])
+    expect(links('(#12) あ#3 -#4').map((link) => link.keyword)).toEqual(['#12', '#3', '#4'])
+    // A link's own text is not looked into for references.
+    expect(links('[[#12]]').map((link) => link.keyword)).toEqual(['#12'])
+    expect(links('[[about #12]]').map((link) => link.keyword)).toEqual(['about #12'])
+  })
+
+  it('links nothing inside code', () => {
+    expect(links('`[[a]] #12`')).toEqual([])
+    expect(drawn('```\n[[a]]\n\n#12\n```')).toEqual([])
+    expect(drawn('~~~md\n[[a]]\n~~~\n[[b]]')).toEqual(['b'])
+  })
+
+  it('reads the inside of bold with the same rules', () => {
+    expect(links('**[[a]]**')).toEqual([])
+    expect(drawn('**[[a]] and #3**')).toEqual(['a', '#3'])
+  })
+
+  it('draws a link to a page known to be unwritten in red', () => {
+    expect(links('[[A]] [[B]]', new Set(['a'])).map((link) => link.className)).toEqual([
+      'wiki missing',
+      'wiki',
+    ])
+  })
+
+  it('carries every title there is, . and .. included', () => {
+    expect(links('[[.]] [[..]]').map((link) => link.href)).toEqual([
+      '/page?title=.',
+      '/page?title=..',
+    ])
+  })
+
+  /**
+   * The property the grammar is written for: what a reader can follow from a
+   * page is what the page is listed under. A body here that draws a link the
+   * index does not have — or the other way round — is a backlink list that
+   * disagrees with the page it lists, and this is where that shows.
+   */
+  it('draws exactly the keywords the index reads, over a corpus', () => {
+    const corpus = [
+      '',
+      'plain text with no links',
+      '# Design\n\nSee [[Design|設計]] and [[ design ]] and [[DESIGN]].',
+      'Fixes #12, see #012 and #0 and #1234567890.',
+      'page#12 x.html#12 https://e.com/#12 /#12 a#1 (#2) [#3] あ#4',
+      '[[a]] `[[b]]` ``[[c]]`` **[[d]]** **#5**',
+      '```\n[[in code]]\n\n#6 still code\n```\n[[after]]',
+      'text\n```js\n[[fenced without a blank line]]\n```\n#7',
+      '~~~\n[[tilde]]\n~~~~\n#8',
+      '````\n```\n[[still in]]\n````\n[[out]]',
+      '```\nunclosed [[x]] #9',
+      '- [[item one]]\n- #10\n- `#11`',
+      '## Heading with [[link]] and #13\n\n### #14',
+      '[[a\nb]] [[c[d]] [[e]f]] [[ ]] [[|x]] [[g|]]',
+      '[[#15]] [[#016]] [[x #17]] #18',
+      '[[[nested]]] [[x]]] ]]y[[',
+      '[label](https://e.com/a) [[real]] #19',
+      '[[.]] [[..]] [[ . ]]',
+      'mixed **bold [[b1]]** and `code #20` and #21',
+    ]
+    for (const body of corpus) {
+      expect(new Set(drawn(body)), JSON.stringify(body)).toEqual(new Set(extractKeywords(body)))
+    }
+  })
+
+  /**
+   * Where the two still part, written down so that each is a decision rather
+   * than a surprise. The index reads code spans across the whole body with
+   * CommonMark's rule of matching backtick runs; the renderer reads a single
+   * backtick to the next, one block or one list line at a time.
+   */
+  it('parts from the index only where it says it does', () => {
+    const divergences: [string, string[], string[]][] = [
+      // A run of two holding a single backtick.
+      ['`` a`[[x]]`b ``', ['x'], []],
+      // A code span the index carries across a blank line.
+      ['`a\n\n[[x]]`', ['x'], []],
+      // An issue number inside an external link's label.
+      ['[see #12](https://e.com)', [], ['#12']],
+      // A backtick inside [[...]] that opens no code span.
+      ['[[a`b]]', [], ['a`b']],
+    ]
+    for (const [body, rendered, indexed] of divergences) {
+      expect(drawn(body), JSON.stringify(body)).toEqual(rendered)
+      expect(extractKeywords(body), JSON.stringify(body)).toEqual(indexed)
+    }
+  })
+
+  it('stays linear on runs of [[ and #', () => {
+    const ratio = (shape: (chars: number) => string) => {
+      const cost = (chars: number) => {
+        const text = shape(chars)
+        const started = process.hrtime.bigint()
+        for (let i = 0; i < 20; i += 1) inline(text, 'k')
+        return Number(process.hrtime.bigint() - started) / 1e6
+      }
+      cost(1_000)
+      return cost(80_000) / Math.max(cost(10_000), 0.01)
+    }
+    expect(ratio((chars) => '[['.repeat(chars / 2))).toBeLessThan(20)
+    expect(ratio((chars) => `[[${'a'.repeat(chars)}`)).toBeLessThan(20)
+    expect(ratio((chars) => '#'.repeat(chars))).toBeLessThan(20)
   })
 })

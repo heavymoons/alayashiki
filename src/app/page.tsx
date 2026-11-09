@@ -21,6 +21,7 @@ import {
 import { Chrome } from '@/lib/chrome'
 import { client, fetchViewer } from '@/lib/client'
 import { useT } from '@/lib/locale'
+import { pageHref } from '@/lib/pages'
 import type { Viewer } from '@/lib/client'
 
 type Mode = 'signIn' | 'signUp'
@@ -323,6 +324,14 @@ export default function Home() {
 
     return (
       <Chrome title="Home">
+        {/* The workspace's own Home page, which every agent reads at the start
+            of a session (#129). This screen is the account's, and stays so. */}
+        {status.viewer ? (
+          <p>
+            <Link href={pageHref({ by: 'title', title: 'Home' })}>{t('pages.home')}</Link>{' '}
+            <span className="hint">{t('pages.homeHint')}</span>
+          </p>
+        ) : null}
         {status.viewer ? (
           <dl className="viewer">
             <dt>member</dt>

@@ -9,7 +9,11 @@
  * against every member, running on this app's own origin. A note is text.
  */
 
+import Link from 'next/link'
 import type { ReactNode } from 'react'
+
+import { issueKeyword, normalizeName } from '../../amplify/shared/keys'
+import { pageHref } from './pages'
 
 /**
  * The delimiter a rule closes with, found once and never looked for twice.
@@ -53,6 +57,64 @@ const hrefAt = (text: string, from: number): string | undefined => {
 }
 
 /**
+ * `[[target]]` or `[[target|label]]` starting at `from`, or nothing.
+ *
+ * The grammar is the index's (`amplify/shared/wikitext.ts`), because a link
+ * drawn where nothing was indexed — or indexed where nothing is drawn — is a
+ * backlink list that disagrees with the page it lists: one line, no `[` or `]`
+ * inside, and a target that normalises to something. The target is what comes
+ * before the first `|`; what comes after is only what is shown.
+ *
+ * One rule more than the index has: no backtick inside. The index removes code
+ * spans before it looks for links, so `[[a `b]]` c`` is code there and no
+ * link; refusing the backtick is how a left-to-right scan arrives at the same
+ * answer without looking ahead for where a code span would close.
+ *
+ * The scan stops at the first bracket, newline or backtick, so it never passes
+ * a character that a later `[[` would scan again — except the one between two
+ * `[`, which is nothing.
+ */
+const wikiLinkAt = (
+  text: string,
+  from: number,
+): { target: string; label: string; keyword: string; end: number } | undefined => {
+  if (text[from] !== '[' || text[from + 1] !== '[') return undefined
+  let to = from + 2
+  while (to < text.length) {
+    const char = text[to]!
+    if (char === '[' || char === ']' || char === '\n' || char === '`') break
+    to += 1
+  }
+  if (to === from + 2 || text[to] !== ']' || text[to + 1] !== ']') return undefined
+  const inner = text.slice(from + 2, to)
+  const bar = inner.indexOf('|')
+  const target = bar === -1 ? inner : inner.slice(0, bar)
+  const keyword = normalizeName(target)
+  if (keyword === '') return undefined
+  const label = bar === -1 ? inner : inner.slice(bar + 1)
+  return { target: target.trim(), label: label.trim() === '' ? target.trim() : label, keyword, end: to + 2 }
+}
+
+/** What may stand before a `#12` that is not one: `page#12`, `x.html#12`, `/#12`. */
+const BEFORE_ISSUE = /[A-Za-z0-9/]/
+
+/**
+ * `#12` starting at `from`, or nothing — the index's rule again: not after a
+ * letter, a digit or `/`, one to nine digits and not a tenth, and never `#0`.
+ * `#012` is issue 12.
+ */
+const issueAt = (text: string, from: number): { issueNumber: number; end: number } | undefined => {
+  if (text[from] !== '#') return undefined
+  if (from > 0 && BEFORE_ISSUE.test(text[from - 1]!)) return undefined
+  let to = from + 1
+  while (to < text.length && text[to]! >= '0' && text[to]! <= '9') to += 1
+  const digits = to - from - 1
+  if (digits < 1 || digits > 9) return undefined
+  const issueNumber = Number(text.slice(from + 1, to))
+  return issueNumber > 0 ? { issueNumber, end: to } : undefined
+}
+
+/**
  * The inline rules, applied in one pass from left to right.
  *
  * They were one regular expression, and the link rule in it read as a single
@@ -71,8 +133,19 @@ const hrefAt = (text: string, from: number): string | undefined => {
  * are written the same way, because a rule that is safe by accident is one the
  * next edit breaks.
  *
- * What it emits is unchanged, and a link whose target is not http(s) is still
- * not a link at all.
+ * What it emits was unchanged by that, and a link whose target is not http(s)
+ * is still not a link at all. Two things were added since, for pages (#129):
+ * `[[...]]` and `#12` are links into this workspace, read by the index's own
+ * grammar, and the inside of `**...**` is read by these rules too, so that a
+ * link written in bold is drawn where the index has it.
+ *
+ * Where the drawing and the index still part, it is at code spans that the
+ * index sees and these rules do not: a span of two or more backticks holding
+ * a single one, and a span that crosses a blank line or a list item's line —
+ * the index reads code across the whole body, this one block or line at a
+ * time. A `#12` inside an external link's label or address is indexed and
+ * drawn as part of that link, and a `[[...]]` holding a backtick is never
+ * drawn as a link (see `wikiLinkAt`). `markdown.test.ts` names each of these.
  */
 /**
  * Exported for the test beside this, and only for it.
@@ -83,7 +156,12 @@ const hrefAt = (text: string, from: number): string | undefined => {
  * on a tree whose shape is mostly about headings and lists, which is not what
  * was wrong.
  */
-export const inline = (text: string, key: string): ReactNode[] => {
+export const inline = (
+  text: string,
+  key: string,
+  /** Keywords known to have no document: their `[[…]]` is drawn as a red link. */
+  missing?: ReadonlySet<string>,
+): ReactNode[] => {
   const nodes: ReactNode[] = []
   const nextTick = seeker(text, '`')
   const nextStar = seeker(text, '*')
@@ -124,9 +202,57 @@ export const inline = (text: string, key: string): ReactNode[] => {
       const star = nextStar(at + 2)
       if (star > at + 2 && text[star + 1] === '*') {
         flush()
-        nodes.push(<strong key={`${key}-${index}`}>{text.slice(at + 2, star)}</strong>)
+        // What is inside is read with the same rules, so `**[[Design]]**` is a
+        // link as the index has it. It holds no `*`, so this goes one deep.
+        nodes.push(
+          <strong key={`${key}-${index}`}>
+            {inline(text.slice(at + 2, star), `${key}-${index}`, missing)}
+          </strong>,
+        )
         index += 1
         at = star + 2
+        continue
+      }
+    }
+
+    // [[target|label]], before [label](href) — which would otherwise take the
+    // first `[` as the start of a label.
+    if (char === '[') {
+      const link = wikiLinkAt(text, at)
+      if (link) {
+        flush()
+        nodes.push(
+          <Link
+            key={`${key}-${index}`}
+            href={pageHref({ by: 'title', title: link.target })}
+            className={missing?.has(link.keyword) ? 'wiki missing' : 'wiki'}
+            data-keyword={link.keyword}
+          >
+            {link.label}
+          </Link>,
+        )
+        index += 1
+        at = link.end
+        continue
+      }
+    }
+
+    if (char === '#') {
+      const issue = issueAt(text, at)
+      if (issue) {
+        flush()
+        nodes.push(
+          <Link
+            key={`${key}-${index}`}
+            href={pageHref({ by: 'issue', issueNumber: issue.issueNumber })}
+            className="issue"
+            data-keyword={issueKeyword(issue.issueNumber)}
+          >
+            {text.slice(at, issue.end)}
+          </Link>,
+        )
+        index += 1
+        at = issue.end
         continue
       }
     }
@@ -161,30 +287,95 @@ export const inline = (text: string, key: string): ReactNode[] => {
   return nodes
 }
 
-export const Markdown = ({ text }: { text: string }) => {
-  const blocks = text.split(/\n{2,}/)
+/**
+ * A fence opens a block when it starts a line, after at most three spaces, and
+ * the block ends at a fence of the same character at least as long with
+ * nothing after it — the rule the index reads code by (`wikitext.ts`), so that
+ * what is drawn as code here is what was left out of the index there. An
+ * unclosed fence runs to the end of the body, in both.
+ */
+const FENCE = /^ {0,3}(`{3,}|~{3,})/
+
+type Block = { kind: 'code'; code: string } | { kind: 'text'; text: string }
+
+/**
+ * The body as blocks: fenced code, and between fences, text cut at blank lines.
+ *
+ * Fences are found before blank lines are, because a code block may hold a
+ * blank line — cut there first, its second half was a paragraph, and the
+ * `[[...]]` written in it as an example became a link the index never had.
+ */
+const blocksOf = (text: string): Block[] => {
+  const blocks: Block[] = []
+  let prose: string[] = []
+  let code: string[] = []
+  let open: { char: string; length: number } | undefined
+
+  const endProse = () => {
+    if (prose.length === 0) return
+    for (const part of prose.join('\n').split(/\n{2,}/)) blocks.push({ kind: 'text', text: part })
+    prose = []
+  }
+
+  for (const line of text.split('\n')) {
+    const fence = FENCE.exec(line)
+    if (open) {
+      if (
+        fence &&
+        fence[1]![0] === open.char &&
+        fence[1]!.length >= open.length &&
+        line.slice(fence[0].length).trim() === ''
+      ) {
+        blocks.push({ kind: 'code', code: code.join('\n') })
+        open = undefined
+        code = []
+      } else {
+        code.push(line)
+      }
+      continue
+    }
+    if (fence) {
+      endProse()
+      open = { char: fence[1]![0]!, length: fence[1]!.length }
+      continue
+    }
+    prose.push(line)
+  }
+  if (open) blocks.push({ kind: 'code', code: code.join('\n') })
+  endProse()
+  return blocks
+}
+
+export const Markdown = ({
+  text,
+  missing,
+}: {
+  text: string
+  /** Keywords known to have no document, drawn as red links. Nothing is asked per link. */
+  missing?: ReadonlySet<string>
+}) => {
+  const blocks = blocksOf(text)
   return (
     <div className="prose">
-      {blocks.map((block, i) => {
+      {blocks.map((entry, i) => {
+        if (entry.kind === 'code') return <pre key={i}>{entry.code}</pre>
+        const block = entry.text
         const heading = /^(#{1,4})\s+(.*)$/.exec(block)
         if (heading) {
           const level = heading[1]?.length ?? 1
           const Tag = (['h2', 'h3', 'h4', 'h5'][level - 1] ?? 'h5') as 'h2'
-          return <Tag key={i}>{inline(heading[2] ?? '', `h${i}`)}</Tag>
-        }
-        if (block.startsWith('```')) {
-          return <pre key={i}>{block.replace(/^```[^\n]*\n?/, '').replace(/```$/, '')}</pre>
+          return <Tag key={i}>{inline(heading[2] ?? '', `h${i}`, missing)}</Tag>
         }
         if (/^[-*]\s+/m.test(block)) {
           return (
             <ul key={i}>
               {block.split('\n').map((line, j) => (
-                <li key={j}>{inline(line.replace(/^[-*]\s+/, ''), `l${i}-${j}`)}</li>
+                <li key={j}>{inline(line.replace(/^[-*]\s+/, ''), `l${i}-${j}`, missing)}</li>
               ))}
             </ul>
           )
         }
-        return <p key={i}>{inline(block, `p${i}`)}</p>
+        return <p key={i}>{inline(block, `p${i}`, missing)}</p>
       })}
     </div>
   )
