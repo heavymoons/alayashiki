@@ -1,0 +1,132 @@
+import { describe, expect, it } from 'vitest'
+
+import {
+  backlinkKeyword,
+  historyHref,
+  keywordHref,
+  pageArguments,
+  pageHref,
+  readAddress,
+  refusalOf,
+  type PageAddress,
+} from './pages'
+
+/** A link as the browser follows it: parsed against an origin, then read back. */
+const follow = (href: string) => {
+  const url = new URL(href, 'https://example.com')
+  return { pathname: url.pathname, address: readAddress(url.searchParams) }
+}
+
+describe('naming a page in a URL', () => {
+  it('carries every title there is, and gives it back unchanged', () => {
+    for (const title of [
+      'Home',
+      '.',
+      '..',
+      '../..',
+      '/',
+      'a/b',
+      '?',
+      '#12 is not a document title, but a title may hold #',
+      '100% & more = less + 1',
+      ' leading and trailing ',
+      'ログイン修正',
+      'emoji 🦊',
+      '[[x]]',
+    ]) {
+      const href = pageHref({ by: 'title', title })
+      const { pathname, address } = follow(href)
+      // The path never changes, which is what keeps `.` and `..` from being
+      // normalised into somewhere else.
+      expect(pathname, title).toBe('/page')
+      expect(address, title).toEqual({ by: 'title', title })
+    }
+  })
+
+  it('carries an issue number and a page id', () => {
+    expect(follow(pageHref({ by: 'issue', issueNumber: 12 })).address).toEqual({
+      by: 'issue',
+      issueNumber: 12,
+    })
+    expect(follow(pageHref({ by: 'id', pageId: 'p-1/2' })).address).toEqual({
+      by: 'id',
+      pageId: 'p-1/2',
+    })
+  })
+
+  it('opens a history by id only', () => {
+    const url = new URL(historyHref('abc def'), 'https://example.com')
+    expect(url.pathname).toBe('/page/history')
+    expect(url.searchParams.get('id')).toBe('abc def')
+    expect([...url.searchParams.keys()]).toEqual(['id'])
+  })
+
+  it('reads an issue as the index reads #12', () => {
+    const read = (issue: string) => readAddress(new URLSearchParams({ issue }))
+    expect(read('012')).toEqual({ by: 'issue', issueNumber: 12 })
+    expect(read('0').by).toBe('none')
+    expect(read('1234567890').by).toBe('none')
+    expect(read('-1').by).toBe('none')
+    expect(read('1.5').by).toBe('none')
+    expect(read('').by).toBe('none')
+  })
+
+  it('names exactly one page', () => {
+    expect(readAddress(new URLSearchParams('')).by).toBe('none')
+    expect(readAddress(new URLSearchParams('title=a&id=b')).by).toBe('none')
+    expect(readAddress(new URLSearchParams('title=')).by).toBe('none')
+    expect(readAddress(new URLSearchParams('id=')).by).toBe('none')
+  })
+
+  it('asks the server with the same name', () => {
+    const cases: [PageAddress, unknown][] = [
+      [{ by: 'title', title: '..' }, { title: '..' }],
+      [{ by: 'issue', issueNumber: 3 }, { issueNumber: 3 }],
+      [{ by: 'id', pageId: 'p' }, { pageId: 'p' }],
+    ]
+    for (const [address, args] of cases) expect(pageArguments(address)).toEqual(args)
+  })
+})
+
+describe('the keyword a page is linked by', () => {
+  it('is the normalised title for a document', () => {
+    expect(backlinkKeyword({ type: 'document', title: '  Design ' })).toBe('design')
+    expect(backlinkKeyword({ type: 'document', title: 'ＤＥＳＩＧＮ' })).toBe('design')
+    expect(backlinkKeyword({ type: 'document', title: '..' })).toBe('..')
+  })
+
+  it('is #number for an issue, whatever its title', () => {
+    expect(backlinkKeyword({ type: 'issue', title: 'ログイン修正', issueNumber: 12 })).toBe('#12')
+  })
+
+  it('falls back to the title for an issue with no number', () => {
+    expect(backlinkKeyword({ type: 'issue', title: 'X', issueNumber: null })).toBe('x')
+  })
+
+  it('leads back to the page it names', () => {
+    expect(follow(keywordHref('#12')).address).toEqual({ by: 'issue', issueNumber: 12 })
+    expect(follow(keywordHref('design')).address).toEqual({ by: 'title', title: 'design' })
+    expect(follow(keywordHref('repo:github.com/o/r')).address).toEqual({
+      by: 'title',
+      title: 'repo:github.com/o/r',
+    })
+  })
+})
+
+describe('a refusal', () => {
+  it('is read by its code', () => {
+    expect(refusalOf('gone: this page has been deleted')).toEqual({
+      code: 'gone',
+      detail: 'this page has been deleted',
+    })
+    expect(refusalOf('notFound: no document is titled "x: y"')).toEqual({
+      code: 'notFound',
+      detail: 'no document is titled "x: y"',
+    })
+  })
+
+  it('is something else when it starts with no code', () => {
+    expect(refusalOf('Network error: oops')).toEqual({ code: null, detail: 'Network error: oops' })
+    expect(refusalOf('no colon at all').code).toBeNull()
+  })
+})
