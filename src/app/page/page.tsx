@@ -1,0 +1,367 @@
+'use client'
+
+import Link from 'next/link'
+import { useSearchParams } from 'next/navigation'
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react'
+
+import type { Schema } from '@/../amplify/data/resource'
+import { issueKeyword, normalizeName } from '@/../amplify/shared/keys'
+import { Chrome } from '@/lib/chrome'
+import { client } from '@/lib/client'
+import { formatMoment } from '@/lib/dates'
+import { useLocale, useT } from '@/lib/locale'
+import { Markdown } from '@/lib/markdown'
+import { ListFooter, PageRows, type PageSummary } from '@/lib/page-list'
+import {
+  backlinkKeyword,
+  historyHref,
+  keywordHref,
+  pageArguments,
+  readAddress,
+  refusalOf,
+  type PageAddress,
+  type RefusalCode,
+} from '@/lib/pages'
+import { unwrap, useListing } from '@/lib/use-listing'
+import { useViewer } from '@/lib/viewer'
+
+type View = NonNullable<Schema['readPage']['returnType']>
+type Comment = NonNullable<Schema['PageComment']['type']>
+type HistoryEntry = NonNullable<Schema['PageHistoryEntry']['type']>
+
+type Failure = { code: RefusalCode | null; detail: string; pageId?: string }
+
+/** Who wrote something: the agent if one did, or the member's id, shortened. */
+const byline = (actorId: string, agent?: string | null) =>
+  agent ? `${agent} (${actorId.slice(0, 8)})` : actorId.slice(0, 8)
+
+/**
+ * How many pages of `wanted` keywords are read to colour a page's links.
+ *
+ * Asking per link would be a `readPage` for every `[[...]]` on the page (#129
+ * §2-3). The wanted list is read instead, as far as this, and a keyword not
+ * found in it is drawn as an ordinary link: red is said only when it is known.
+ */
+const WANTED_PAGES = 10
+
+/** How many pages of history are read for the hidden comments before saying "the rest is there". */
+const HIDDEN_PAGES = 20
+
+export default function PageScreen() {
+  // `useSearchParams` suspends while the page is prerendered; the screen is
+  // drawn in the browser, where the query is known.
+  return (
+    <Suspense fallback={null}>
+      <PageBody />
+    </Suspense>
+  )
+}
+
+const PageBody = () => {
+  const viewer = useViewer()
+  const t = useT()
+  const locale = useLocale()
+  const params = useSearchParams()
+  const query = params.toString()
+  const address = useMemo(() => readAddress(new URLSearchParams(query)), [query])
+
+  const [view, setView] = useState<View | null>(null)
+  const [failure, setFailure] = useState<Failure | null>(null)
+  const [comments, setComments] = useState<Comment[]>([])
+  const [commentsCursor, setCommentsCursor] = useState<string | null>(null)
+  const [missing, setMissing] = useState<ReadonlySet<string>>(new Set())
+  const [hidden, setHidden] = useState<{ loading: boolean; items: HistoryEntry[]; partial: boolean } | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const backlinks = useListing<PageSummary>('backlinks')
+  const { reload: reloadBacklinks } = backlinks
+  /** Moved on by every address opened; an answer about an earlier one is dropped. */
+  const opened = useRef(0)
+
+  useEffect(() => {
+    if (!viewer || address.by === 'none') return
+    const token = (opened.current += 1)
+    const current = () => opened.current === token
+    setView(null)
+    setFailure(null)
+    setComments([])
+    setCommentsCursor(null)
+    setMissing(new Set())
+    setHidden(null)
+    setError(null)
+
+    const linking = (keyword: string) =>
+      void reloadBacklinks(async (cursor) => {
+        const data = unwrap(
+          'pagesLinking',
+          await client.queries.pagesLinking({ keyword, limit: 25, ...(cursor ? { cursor } : {}) }),
+        )
+        return { items: data.pages as PageSummary[], cursor: data.cursor }
+      })
+
+    void (async () => {
+      const { data, errors } = await client.queries.readPage(pageArguments(address))
+      if (!current()) return
+      if (errors?.length || !data) {
+        const message = errors?.[0]?.message ?? 'readPage answered nothing'
+        const refusal = refusalOf(message)
+        if (refusal.code !== 'notFound' && refusal.code !== 'gone') console.error('readPage failed', errors)
+        setFailure(refusal)
+        // What links a page nobody has written is the way into writing it.
+        if (refusal.code === 'notFound' && address.by === 'title') linking(normalizeName(address.title))
+        if (refusal.code === 'notFound' && address.by === 'issue') linking(issueKeyword(address.issueNumber))
+        if (refusal.code === 'gone') {
+          // Its history is reached by id: by id it is, and by number the
+          // history answers with the id.
+          const pageId = address.by === 'id' ? address.pageId : await pageIdOf(address)
+          if (current() && pageId) setFailure({ ...refusal, pageId })
+        }
+        return
+      }
+      setView(data)
+      setComments(data.activeComments.filter((comment): comment is Comment => Boolean(comment)))
+      setCommentsCursor(data.commentsCursor ?? null)
+      linking(backlinkKeyword(data))
+      const links = new Set(data.keywords.filter((keyword): keyword is string => Boolean(keyword)))
+      const unwritten = await wantedAmong(links)
+      if (current()) setMissing(unwritten)
+    })()
+  }, [viewer, address, reloadBacklinks])
+
+  /** The active comments after those already shown. */
+  const moreComments = async () => {
+    if (!view || !commentsCursor) return
+    const { data, errors } = await client.queries.readPage({ pageId: view.pageId, commentsCursor })
+    if (errors?.length || !data) {
+      console.error('reading more comments failed', errors)
+      setError(errors?.[0]?.message ?? 'readPage failed')
+      return
+    }
+    setComments((before) => [
+      ...before,
+      ...data.activeComments.filter((comment): comment is Comment => Boolean(comment)),
+    ])
+    setCommentsCursor(data.commentsCursor ?? null)
+  }
+
+  /**
+   * The hidden comments, read when somebody opens them. They are in the history
+   * and nowhere else, so the history is read until as many have been found as
+   * the page says it has.
+   */
+  const openHidden = async () => {
+    if (!view || hidden) return
+    setHidden({ loading: true, items: [], partial: false })
+    const found: HistoryEntry[] = []
+    let cursor: string | null = null
+    let partial = false
+    try {
+      for (let read = 0; ; read += 1) {
+        if (read === HIDDEN_PAGES) {
+          partial = true
+          break
+        }
+        const history: { entries: (HistoryEntry | null | undefined)[]; cursor?: string | null } = unwrap(
+          'pageHistory',
+          await client.queries.pageHistory({ pageId: view.pageId, limit: 100, ...(cursor ? { cursor } : {}) }),
+        )
+        for (const entry of history.entries) {
+          if (entry?.entry === 'comment' && entry.status === 'inactive') found.push(entry)
+        }
+        cursor = history.cursor ?? null
+        if (!cursor || found.length >= view.hiddenCommentCount) break
+      }
+    } catch (cause) {
+      partial = true
+      setError(cause instanceof Error ? cause.message : 'pageHistory failed')
+    }
+    setHidden({ loading: false, items: found, partial })
+  }
+
+  if (!viewer) {
+    return (
+      <main className="shell">
+        <p>{t('common.notMember')}</p>
+        <Link href="/">{t('common.back')}</Link>
+      </main>
+    )
+  }
+
+  if (address.by === 'none') {
+    return (
+      <Chrome title={t('nav.pages')} wide>
+        <p className="error">{address.reason}</p>
+        <Link href="/pages">{t('nav.pages')}</Link>
+      </Chrome>
+    )
+  }
+
+  if (failure) {
+    const asked = describe(address)
+    return (
+      <Chrome title={asked} wide>
+        {failure.code === 'gone' ? (
+          <>
+            <p>{t('page.gone')}</p>
+            {failure.pageId ? <Link href={historyHref(failure.pageId)}>{t('page.openHistory')}</Link> : null}
+          </>
+        ) : failure.code === 'notFound' ? (
+          <p>
+            {t(
+              address.by === 'title'
+                ? 'page.notFoundTitle'
+                : address.by === 'issue'
+                  ? 'page.notFoundIssue'
+                  : 'page.notFoundId',
+            )}
+          </p>
+        ) : (
+          <p className="error">{failure.detail}</p>
+        )}
+        {failure.code === 'notFound' && address.by !== 'id' ? (
+          <section>
+            <h2>{t('page.backlinks')}</h2>
+            <PageRows pages={backlinks.items} />
+            <ListFooter listing={backlinks} />
+          </section>
+        ) : null}
+      </Chrome>
+    )
+  }
+
+  if (!view) {
+    return (
+      <Chrome title={describe(address)} wide>
+        <p className="hint">{t('common.loading')}</p>
+      </Chrome>
+    )
+  }
+
+  const heading = view.type === 'issue' && view.issueNumber ? `#${view.issueNumber} ${view.title}` : view.title
+  const keywords = view.keywords.filter((keyword): keyword is string => Boolean(keyword))
+
+  return (
+    <Chrome title={heading} wide>
+      <div className="row wrap hint">
+        <span className="badge">{view.type}</span>
+        <span className={`badge ${view.status}`}>{view.status}</span>
+        <time>{formatMoment(view.updatedAt, locale)}</time>
+        {view.lastEditedByActorId ? <span>{byline(view.lastEditedByActorId)}</span> : null}
+        <Link href={historyHref(view.pageId)}>{t('page.history')}</Link>
+      </div>
+      {view.indexed ? null : <p className="hint">{t('page.notIndexed')}</p>}
+
+      <Markdown text={view.content} missing={missing} />
+
+      {keywords.length > 0 ? (
+        <section>
+          <h2>{t('page.links')}</h2>
+          <ul className="tags">
+            {keywords.map((keyword) => (
+              <li key={keyword}>
+                <Link href={keywordHref(keyword)} className={missing.has(keyword) ? 'wiki missing' : 'wiki'}>
+                  {keyword}
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
+      <section className="comments">
+        <h2>{t('page.comments')}</h2>
+        {comments.length === 0 ? <p className="hint">{t('page.noComments')}</p> : null}
+        <ul className="notes">
+          {comments.map((comment) => (
+            <li key={comment.commentSk}>
+              <div className="row wrap hint">
+                <time>{formatMoment(comment.createdAt, locale)}</time>
+                <span>{byline(comment.createdByActorId, comment.createdByAgent)}</span>
+              </div>
+              <Markdown text={comment.body} missing={missing} />
+            </li>
+          ))}
+        </ul>
+        {commentsCursor ? (
+          <button type="button" onClick={() => void moreComments()}>
+            {t('page.moreComments')}
+          </button>
+        ) : null}
+        {view.hiddenCommentCount > 0 ? (
+          <details
+            className="hidden-comments"
+            onToggle={(event) => {
+              if ((event.currentTarget as HTMLDetailsElement).open) void openHidden()
+            }}
+          >
+            <summary>
+              {view.hiddenCommentCount} {t('page.hiddenComments')}
+            </summary>
+            {hidden?.loading ? <p className="hint">{t('common.loading')}</p> : null}
+            <ul className="notes">
+              {(hidden?.items ?? []).map((comment) => (
+                <li key={comment.commentSk ?? comment.at}>
+                  <div className="row wrap hint">
+                    <time>{formatMoment(comment.at, locale)}</time>
+                    <span>{byline(comment.createdByActorId, comment.createdByAgent)}</span>
+                    <span className="badge">{t('history.hidden')}</span>
+                  </div>
+                  <Markdown text={comment.body ?? ''} missing={missing} />
+                </li>
+              ))}
+            </ul>
+            {hidden?.partial ? (
+              <p className="hint">
+                {t('page.hiddenPartial')} <Link href={historyHref(view.pageId)}>{t('page.history')}</Link>
+              </p>
+            ) : null}
+          </details>
+        ) : null}
+      </section>
+
+      <section>
+        <h2>{t('page.backlinks')}</h2>
+        <PageRows pages={backlinks.items} />
+        <ListFooter listing={backlinks} />
+      </section>
+
+      {error ? <p className="error">{error}</p> : null}
+    </Chrome>
+  )
+}
+
+/** What the reader asked for, as a heading while there is no page to name. */
+const describe = (address: PageAddress): string =>
+  address.by === 'title' ? address.title : address.by === 'issue' ? `#${address.issueNumber}` : address.pageId
+
+/** A deleted page's id, from its history: what a number or a title no longer gives. */
+const pageIdOf = async (address: PageAddress): Promise<string | undefined> => {
+  const { data, errors } = await client.queries.pageHistory({ ...pageArguments(address), limit: 1 })
+  if (errors?.length) {
+    console.error('pageHistory for a deleted page failed', errors)
+    return undefined
+  }
+  return data?.pageId
+}
+
+/** Which of `links` are known to have no document, from the `wanted` list. */
+const wantedAmong = async (links: ReadonlySet<string>): Promise<ReadonlySet<string>> => {
+  const found = new Set<string>()
+  // `#12` is an issue, never a document: it is not a red link whatever the list says.
+  const sought = [...links].filter((keyword) => !keyword.startsWith('#'))
+  if (sought.length === 0) return found
+  let cursor: string | null = null
+  for (let read = 0; read < WANTED_PAGES; read += 1) {
+    const { data, errors }: Awaited<ReturnType<typeof client.queries.listKeywords>> =
+      await client.queries.listKeywords({ which: 'wanted', limit: 100, ...(cursor ? { cursor } : {}) })
+    if (errors?.length || !data) {
+      console.error('listKeywords wanted failed', errors)
+      break
+    }
+    for (const entry of data.keywords) {
+      if (entry && !entry.hasDocument && links.has(entry.keyword)) found.add(entry.keyword)
+    }
+    cursor = data.cursor ?? null
+    if (!cursor || found.size === sought.length) break
+  }
+  return found
+}

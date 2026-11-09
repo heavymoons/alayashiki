@@ -1,0 +1,282 @@
+'use client'
+
+import Link from 'next/link'
+import { useSearchParams } from 'next/navigation'
+import { Suspense, useEffect, useRef, useState } from 'react'
+
+import type { Schema } from '@/../amplify/data/resource'
+import { Chrome } from '@/lib/chrome'
+import { client } from '@/lib/client'
+import { formatMoment } from '@/lib/dates'
+import { diffLines, type LineDiff } from '@/lib/diff'
+import { useLocale, useT } from '@/lib/locale'
+import { Markdown } from '@/lib/markdown'
+import { ListFooter } from '@/lib/page-list'
+import { pageHref } from '@/lib/pages'
+import { unwrap, useListing } from '@/lib/use-listing'
+import { useViewer } from '@/lib/viewer'
+
+type Entry = NonNullable<Schema['PageHistoryEntry']['type']>
+
+/** The body of one version, as `readPage` answered it for that revision. */
+type Version = { revisionId: string; content: string; at?: string | null }
+
+type Comparison = { from: Version; to: Version; diff: LineDiff }
+
+const byline = (actorId: string, agent?: string | null) =>
+  agent ? `${agent} (${actorId.slice(0, 8)})` : actorId.slice(0, 8)
+
+export default function HistoryScreen() {
+  return (
+    <Suspense fallback={null}>
+      <HistoryBody />
+    </Suspense>
+  )
+}
+
+/**
+ * Everything that happened to one page, newest first: its versions, its
+ * comments (hidden ones included) and its status changes, as one list.
+ *
+ * Named by `pageId` only. A title follows the name to whatever page holds it
+ * now — and once a document is deleted, none does — so a history reached by
+ * title could open another page's, or nothing.
+ */
+const HistoryBody = () => {
+  const viewer = useViewer()
+  const t = useT()
+  const locale = useLocale()
+  const params = useSearchParams()
+  const pageId = params.get('id') ?? ''
+
+  const history = useListing<Entry>('history')
+  const { reload } = history
+  const [viewing, setViewing] = useState<Version | null>(null)
+  const [from, setFrom] = useState<string | null>(null)
+  const [to, setTo] = useState<string | null>(null)
+  const [comparison, setComparison] = useState<Comparison | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  /** Bodies already read, by revision: a version does not change, so it is read once. */
+  const bodies = useRef(new Map<string, string>())
+
+  useEffect(() => {
+    if (!viewer || pageId === '') return
+    bodies.current = new Map()
+    setViewing(null)
+    setFrom(null)
+    setTo(null)
+    setComparison(null)
+    void reload(async (cursor) => {
+      const data = unwrap(
+        'pageHistory',
+        await client.queries.pageHistory({
+          pageId,
+          newestFirst: true,
+          limit: 50,
+          ...(cursor ? { cursor } : {}),
+        }),
+      )
+      return {
+        items: data.entries.filter((entry): entry is Entry => Boolean(entry)),
+        cursor: data.cursor,
+      }
+    })
+  }, [viewer, pageId, reload])
+
+  const body = async (revisionId: string): Promise<string> => {
+    const known = bodies.current.get(revisionId)
+    if (known !== undefined) return known
+    const data = unwrap('readPage', await client.queries.readPage({ pageId, revisionId }))
+    bodies.current.set(revisionId, data.content)
+    return data.content
+  }
+
+  const open = async (entry: Entry) => {
+    if (!entry.revisionId) return
+    setError(null)
+    setBusy(true)
+    try {
+      setViewing({ revisionId: entry.revisionId, content: await body(entry.revisionId), at: entry.at })
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'readPage failed')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const compare = async () => {
+    if (!from || !to) return
+    setError(null)
+    setBusy(true)
+    try {
+      const [before, after] = await Promise.all([body(from), body(to)])
+      setComparison({
+        from: { revisionId: from, content: before },
+        to: { revisionId: to, content: after },
+        diff: diffLines(before, after),
+      })
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'readPage failed')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (!viewer) {
+    return (
+      <main className="shell">
+        <p>{t('common.notMember')}</p>
+        <Link href="/">{t('common.back')}</Link>
+      </main>
+    )
+  }
+
+  if (pageId === '') {
+    return (
+      <Chrome title={t('page.history')} wide>
+        <p className="error">name the page: ?id=</p>
+      </Chrome>
+    )
+  }
+
+  const entries = history.items
+  const revisions = entries.filter((entry) => entry.entry === 'revision')
+  // The newest version's title is what the page is called, or was when it went.
+  const title = revisions[0]?.title ?? pageId
+
+  return (
+    <Chrome title={`${t('page.history')}: ${title}`} wide>
+      <div className="row wrap">
+        <Link href={pageHref({ by: 'id', pageId })}>{t('history.toPage')}</Link>
+      </div>
+
+      <div className="row wrap">
+        <button type="button" disabled={!from || !to || from === to || busy} onClick={() => void compare()}>
+          {t('history.compare')}
+        </button>
+        <span className="hint">{t('history.pick')}</span>
+      </div>
+
+      {comparison ? (
+        <section className="detail">
+          <div className="bar">
+            <h2>{t('history.compare')}</h2>
+            <button type="button" onClick={() => setComparison(null)}>
+              {t('common.close')}
+            </button>
+          </div>
+          <DiffView comparison={comparison} />
+        </section>
+      ) : null}
+
+      {viewing ? (
+        <section className="detail">
+          <div className="bar">
+            <h2>
+              {t('history.revision')} {viewing.at ? formatMoment(viewing.at, locale) : viewing.revisionId}
+            </h2>
+            <button type="button" onClick={() => setViewing(null)}>
+              {t('common.close')}
+            </button>
+          </div>
+          <Markdown text={viewing.content} />
+        </section>
+      ) : null}
+
+      {error ? <p className="error">{error}</p> : null}
+
+      <ul className="notes history">
+        {entries.map((entry, i) => (
+          <li key={`${entry.entry}-${entry.revisionId ?? entry.commentSk ?? ''}-${entry.at}-${i}`}>
+            <div className="row wrap hint">
+              <span className="badge">
+                {t(
+                  entry.entry === 'revision'
+                    ? 'history.revision'
+                    : entry.entry === 'comment'
+                      ? 'history.comment'
+                      : 'history.event',
+                )}
+              </span>
+              <time>{formatMoment(entry.at, locale)}</time>
+              <span>{byline(entry.createdByActorId, entry.createdByAgent)}</span>
+            </div>
+            {entry.entry === 'revision' && entry.revisionId ? (
+              <div className="row wrap">
+                <span>
+                  {entry.title} <span className="hint">({entry.type}, {entry.contentBytes ?? 0} bytes)</span>
+                </span>
+                <button type="button" disabled={busy} onClick={() => void open(entry)}>
+                  {t('history.open')}
+                </button>
+                <label className="pick">
+                  <input
+                    type="radio"
+                    name="from"
+                    checked={from === entry.revisionId}
+                    onChange={() => setFrom(entry.revisionId ?? null)}
+                  />
+                  {t('history.from')}
+                </label>
+                <label className="pick">
+                  <input
+                    type="radio"
+                    name="to"
+                    checked={to === entry.revisionId}
+                    onChange={() => setTo(entry.revisionId ?? null)}
+                  />
+                  {t('history.to')}
+                </label>
+              </div>
+            ) : null}
+            {entry.entry === 'comment' ? (
+              <>
+                {entry.status === 'inactive' ? <span className="badge">{t('history.hidden')}</span> : null}
+                <Markdown text={entry.body ?? ''} />
+              </>
+            ) : null}
+            {entry.entry === 'event' ? (
+              <p>
+                {entry.fromStatus} → {entry.toStatus}
+              </p>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+      <ListFooter listing={history} />
+    </Chrome>
+  )
+}
+
+/**
+ * A comparison: the changed lines when the diff could be worked out, and the
+ * two versions side by side when it was over budget (`diff.ts`).
+ */
+const DiffView = ({ comparison }: { comparison: Comparison }) => {
+  const t = useT()
+  const { diff } = comparison
+  if (diff.kind === 'tooLarge') {
+    return (
+      <>
+        <p className="hint">{t('history.tooLarge')}</p>
+        <div className="side-by-side">
+          <pre>{comparison.from.content}</pre>
+          <pre>{comparison.to.content}</pre>
+        </div>
+      </>
+    )
+  }
+  if (diff.lines.every((line) => line.op === 'same')) return <p className="hint">{t('history.same')}</p>
+  return (
+    <pre className="diff">
+      {diff.lines.map((line, i) => (
+        <span key={i} className={line.op}>
+          {line.op === 'added' ? '+ ' : line.op === 'removed' ? '- ' : '  '}
+          {line.text}
+          {'\n'}
+        </span>
+      ))}
+    </pre>
+  )
+}
