@@ -227,6 +227,86 @@ describe.skipIf(!available)('creating and editing', () => {
     expect((lost.reason as InstanceType<Pages['PageRefusal']>).code).toBe('conflict')
   })
 
+  it('writes neither the revision nor the comment an edit carries when another edit wins in the transaction', async () => {
+    const created = await pages.createPage(direct, {
+      type: 'document',
+      title: unique('Summarised race'),
+      content: 'start',
+      ...who,
+    })
+    // The edit with a comment has read the page and passed the read-time
+    // check; another edit commits before its transaction is sent, so only the
+    // condition stands between the comment and a revision that never landed.
+    let winner: { revisionId: string } | undefined
+    proxy.onRequest = async (event) => {
+      if (event.operation !== 'TransactWriteItems' || isCatchUp(event)) return
+      proxy.onRequest = undefined
+      winner = await pages.editPage(direct, {
+        pageId: created.pageId,
+        expectedRevisionId: created.revisionId,
+        content: 'theirs',
+        ...who,
+      })
+    }
+    const lost = await refusal(
+      pages.editPage(slow, {
+        pageId: created.pageId,
+        expectedRevisionId: created.revisionId,
+        content: 'mine',
+        comment: 'my summary of mine',
+        ...who,
+      }),
+    )
+    expect((lost as InstanceType<Pages['PageRefusal']>).code).toBe('conflict')
+
+    const page = await pageRow(created.pageId)
+    expect(page.currentRevisionId).toBe(winner!.revisionId)
+    expect(page.commentCount).toBe(0)
+    expect(page.activeCommentCount).toBe(0)
+    expect(await reads.readTimeline(direct, created.pageId)).toEqual([])
+  })
+
+  it('counts the comment an edit carries with the revision, in one transaction', async () => {
+    const created = await pages.createPage(direct, {
+      type: 'document',
+      title: unique('Summarised'),
+      content: 'start',
+      comment: 'first draft',
+      ...who,
+    })
+    // Every request that wrote the thread, and which tables each one named.
+    const writes: string[][] = []
+    proxy.onRequest = (event) => {
+      const tables = event.transactTables ?? []
+      if (event.operation === 'TransactWriteItems' && tables.includes(tableName('Comment', suffix))) {
+        writes.push([...tables].sort())
+      }
+      if (event.table === tableName('Comment', suffix)) writes.push([event.operation])
+    }
+    const edited = await pages.editPage(slow, {
+      pageId: created.pageId,
+      expectedRevisionId: created.revisionId,
+      content: 'second',
+      comment: 'second draft',
+      ...who,
+    })
+    expect(writes).toEqual([
+      [tableName('Comment', suffix), tableName('Page', suffix), tableName('PageRevision', suffix)].sort(),
+    ])
+
+    const page = await pageRow(created.pageId)
+    expect(page.currentRevisionId).toBe(edited.revisionId)
+    expect(page.commentCount).toBe(2)
+    expect(page.activeCommentCount).toBe(2)
+    const timeline = await reads.readTimeline(direct, created.pageId)
+    expect(timeline.map((row) => [row.commentSk, row.body, row.postedWithRevisionId, row.kind, row.status])).toEqual([
+      [created.commentSk, 'first draft', created.revisionId, 'comment', 'active'],
+      [edited.commentSk, 'second draft', edited.revisionId, 'comment', 'active'],
+    ])
+    // At the revision's own time, so the history puts them side by side.
+    expect(timeline[1]!.createdAt).toBe(edited.updatedAt)
+  })
+
   it('lets only one of two documents with the same title be created', async () => {
     const title = unique('Twin')
     const results = await Promise.allSettled([

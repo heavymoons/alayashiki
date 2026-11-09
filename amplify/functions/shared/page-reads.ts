@@ -343,6 +343,7 @@ export type HistoryEntry =
       body: string
       status?: PageStatus
       resolvedRevisionId?: string
+      postedWithRevisionId?: string
       hiddenAt?: string
       hiddenByActorId?: string
       restoredAt?: string
@@ -384,6 +385,7 @@ const historyEntry = (item: Item, from: 'revisions' | 'comments'): HistoryEntry 
     body: String(item.body ?? ''),
     ...pick('status'),
     ...pick('resolvedRevisionId'),
+    ...pick('postedWithRevisionId'),
     ...pick('hiddenAt'),
     ...pick('hiddenByActorId'),
     ...pick('restoredAt'),

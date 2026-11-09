@@ -5,6 +5,7 @@ import {
   COLLISION_ATTEMPTS,
   IMPORT_CHECK_FRESH_MS,
   KEYWORD_BATCH_ACTIONS,
+  MAX_COMMENT_BYTES,
   MAX_KEYWORDS_PER_PAGE,
   MAX_PAGE_CONTENT_BYTES,
   MAX_TRANSACT_ACTIONS,
@@ -26,6 +27,7 @@ import {
   statusSteps,
   validateContent,
   validateTitle,
+  validateWriteComment,
 } from './pages'
 import type { Action, PageRow, Step } from './pages'
 
@@ -312,6 +314,135 @@ describe('titles', () => {
 
   it('still takes a title that only looks like a heading, on one line', () => {
     expect(validateTitle('document', '## not a heading here')).toBe('## not a heading here')
+  })
+})
+
+/**
+ * A page write that carries a comment (#131): the revision and the comment are
+ * one transaction, which may name the page row only once.
+ */
+describe('a comment carried by a page write', () => {
+  const comment = { commentId: 'c-new', body: 'what changed, and why' }
+  const pageUpdate = (steps: readonly Step[]) => steps.find((step) => step.role === 'page')!.action.Update!
+  const commentPut = (steps: readonly Step[]) => {
+    const found = steps.filter((step) => step.role === 'comment')
+    expect(found).toHaveLength(1)
+    return (found[0]!.action.Put as { Item: Record<string, unknown> }).Item
+  }
+  const edit = (over: Partial<Parameters<typeof editSteps>[0]> = {}) =>
+    editSteps({
+      page: page(),
+      expectedRevisionId: 'rev-1',
+      revisionId: 'rev-2',
+      type: 'document',
+      title: 'Old',
+      normalizedTitle: 'old',
+      content: 'x',
+      contentBytes: 1,
+      keywords: [],
+      comment,
+      who,
+      now,
+      ...over,
+    })
+  const create = (type: 'document' | 'issue') =>
+    createSteps({
+      pageId: 'page-1',
+      revisionId: 'rev-1',
+      type,
+      title: 'A title',
+      normalizedTitle: 'a title',
+      ...(type === 'issue' ? { issueNumber: 12 } : {}),
+      content: 'x',
+      contentBytes: 1,
+      keywords: [],
+      comment,
+      who,
+      now,
+    })
+
+  describe('what it may be', () => {
+    it('is none when it is left out, empty or only whitespace, and says nothing about it', () => {
+      expect(validateWriteComment(undefined)).toBeUndefined()
+      expect(validateWriteComment(null)).toBeUndefined()
+      expect(validateWriteComment('')).toBeUndefined()
+      expect(validateWriteComment(' \n\t　')).toBeUndefined()
+    })
+
+    it('is kept as written, exactly at the limit', () => {
+      const atLimit = '字'.repeat(Math.floor(MAX_COMMENT_BYTES / 3)) + 'a'.repeat(MAX_COMMENT_BYTES % 3)
+      expect(Buffer.byteLength(atLimit, 'utf8')).toBe(MAX_COMMENT_BYTES)
+      expect(validateWriteComment(atLimit)).toBe(atLimit)
+      expect(validateWriteComment('  padded  ')).toBe('  padded  ')
+    })
+
+    it('is refused as invalid one byte past it', () => {
+      const over = 'a'.repeat(MAX_COMMENT_BYTES + 1)
+      expect(() => validateWriteComment(over)).toThrow(PageRefusal)
+      try {
+        validateWriteComment(over)
+      } catch (error) {
+        expect((error as PageRefusal).code).toBe('invalid')
+        expect((error as PageRefusal).message).toContain(String(MAX_COMMENT_BYTES))
+      }
+    })
+  })
+
+  it('adds one action to a create and one to an edit, so the most an edit can be is eight', () => {
+    expect(actionsOf(create('document'))).toBe(5)
+    expect(actionsOf(create('issue'))).toBe(4)
+    expect(actionsOf(edit())).toBe(3)
+    expect(actionsOf(edit({ title: 'New', normalizedTitle: 'new', status: 'inactive' }))).toBe(8)
+  })
+
+  it('counts the comment in the edit\'s own update of the page, which is still its only one', () => {
+    const steps = edit()
+    expect(steps.filter((step) => step.role === 'page')).toHaveLength(1)
+    const update = pageUpdate(steps)
+    expect(update.UpdateExpression).toMatch(/ADD commentCount :one, activeCommentCount :one, writeCount :one$/)
+    // Held as any edit is: a conflict refuses the comment with the revision.
+    expect(update.ConditionExpression).toContain('currentRevisionId = :expected')
+    expect(pageUpdate(edit({ comment: undefined })).UpdateExpression).not.toContain('commentCount')
+  })
+
+  it('is born counted on a page created with it', () => {
+    const item = (create('document')[0]!.action.Put as { Item: Record<string, unknown> }).Item
+    expect(item.commentCount).toBe(1)
+    expect(item.activeCommentCount).toBe(1)
+  })
+
+  it('is an active comment, posted with the revision written beside it, at that revision\'s time', () => {
+    for (const [steps, revisionId] of [
+      [edit(), 'rev-2'],
+      [create('document'), 'rev-1'],
+    ] as const) {
+      const item = commentPut(steps)
+      expect(item).toMatchObject({
+        commentId: 'c-new',
+        commentSk: `${now}#c-new`,
+        kind: 'comment',
+        status: 'active',
+        body: comment.body,
+        postedWithRevisionId: revisionId,
+        createdAt: now,
+      })
+      expect(item.activeCommentPk).toBeDefined()
+    }
+  })
+
+  it('beside a status change is a second row of the thread, under a key of its own', () => {
+    const steps = edit({ status: 'inactive' })
+    const rows = steps
+      .filter((step) => step.role === 'event' || step.role === 'comment')
+      .map((step) => (step.action.Put as { Item: Record<string, unknown> }).Item)
+    expect(rows.map((row) => row.kind).sort()).toEqual(['comment', 'event'])
+    expect(new Set(rows.map((row) => row.commentSk)).size).toBe(2)
+    expect(new Set(rows.map((row) => row.commentId)).size).toBe(2)
+  })
+
+  it('leaves a comment posted on its own without a revision to name', () => {
+    const steps = commentSteps({ page: page(), commentId: 'c', body: 'x', who, now })
+    expect(commentPut(steps)).not.toHaveProperty('postedWithRevisionId')
   })
 })
 
