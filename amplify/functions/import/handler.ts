@@ -797,6 +797,7 @@ const commentRow = (page: ArchivePage, comment: ArchiveComment, owner: string): 
     body: comment.body,
     status: comment.status,
     resolvedRevisionId: comment.resolvedRevisionId,
+    postedWithRevisionId: comment.postedWithRevisionId,
     hiddenByActorId: comment.hiddenByActorId ? owner : undefined,
     hiddenAt: comment.hiddenAt,
     restoredByActorId: comment.restoredByActorId ? owner : undefined,

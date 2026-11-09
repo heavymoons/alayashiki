@@ -152,6 +152,8 @@ export type ArchiveComment = {
   /** A comment's; an event has none. */
   status?: string
   resolvedRevisionId?: string
+  /** The revision a page write posted this comment with (#131). */
+  postedWithRevisionId?: string
   hiddenAt?: string
   hiddenByActorId?: string
   restoredAt?: string
@@ -404,6 +406,7 @@ export const pageShapeProblems = (value: unknown): string[] => {
     // Which index a comment is in is built from its status, and an event has none.
     comment.oneOf('status', COMMENT_STATUSES, !isEvent)
     comment.id('resolvedRevisionId', false)
+    comment.id('postedWithRevisionId', false)
     comment.time('hiddenAt', false)
     comment.id('hiddenByActorId', false)
     comment.time('restoredAt', false)
@@ -501,6 +504,8 @@ export const workspaceShapeProblems = (value: unknown): string[] => {
  * 3. Every comment or event that names a `resolvedRevisionId` names one of its
  *    revisions. A revision that committed after the page was read would be
  *    named by a comment read after it, and the archive would point at nothing.
+ *    A `postedWithRevisionId` is held to the same: the comment and its
+ *    revision were one transaction, so an archive with one has the other.
  * 4. `commentCount` and `activeCommentCount` are the comments it holds, and the
  *    ones among them still active.
  * 5. Where it has events, the latest says the page moved to the status it has.
@@ -578,6 +583,12 @@ export const pageProblems = (page: ArchivePage): string[] => {
       problems.push(
         `comment ${comment.commentId} names resolvedRevisionId ${comment.resolvedRevisionId}, which is not one of` +
           ' its revisions',
+      )
+    }
+    if (comment.postedWithRevisionId !== undefined && !byId.has(comment.postedWithRevisionId)) {
+      problems.push(
+        `comment ${comment.commentId} names postedWithRevisionId ${comment.postedWithRevisionId}, which is not` +
+          ' one of its revisions',
       )
     }
     if (comment.kind === 'comment') {
