@@ -3525,6 +3525,8 @@ const schema = a
       status: a.string().required(),
       title: a.string().required(),
       issueNumber: a.integer(),
+      /** The keywords its current body links, `[[...]]` and `#12` alike. */
+      keywords: a.string().array().required(),
       snippet: a.string(),
       contentBytes: a.integer().required(),
       currentRevisionId: a.string().required(),

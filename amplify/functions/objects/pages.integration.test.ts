@@ -178,6 +178,9 @@ describe.skipIf(!available)('every revision can be found and opened (#123 §8-2)
     const first = (await query('pageHistory', { pageId: one.pageId, limit: 1 })) as { cursor?: string }
     expect(first.cursor).toBeDefined()
     await expect(query('pageHistory', { pageId: two.pageId, cursor: first.cursor })).rejects.toThrow(/different page/)
+    // A refusal, said as one: the word before the colon is what a caller
+    // branches on, and without it this read as a failure of the service.
+    expect(await refusedWith(query('pageHistory', { pageId: two.pageId, cursor: first.cursor }))).toBe('invalid')
   })
 })
 
@@ -482,6 +485,11 @@ describe.skipIf(!available)('pagesLinking and listKeywords', () => {
 
     const active = (await query('pagesLinking', { keyword, activeOnly: true })) as unknown as Listed
     expect(active.pages.map((page) => page.pageId)).toEqual([linking.pageId])
+    // A listing says what each page links, which is how the hook tells the
+    // changes about this repository from the rest without opening each one.
+    expect((active.pages[0] as unknown as { keywords: string[] }).keywords.sort()).toEqual(
+      [keyword, `#${issue.issueNumber}`].sort(),
+    )
 
     const references = (await query('pagesLinking', { keyword: `#0${issue.issueNumber}` })) as unknown as Listed
     expect(references.pages.map((page) => page.pageId)).toEqual([linking.pageId])
@@ -650,6 +658,9 @@ describe.skipIf(!available)('a discussion larger than one answer', () => {
     const other = await create(unique('another page'))
     await expect(query('readPage', { pageId: other.pageId, commentsCursor: opened.commentsCursor })).rejects.toThrow(
       /different page/,
+    )
+    expect(await refusedWith(query('readPage', { pageId: other.pageId, commentsCursor: opened.commentsCursor }))).toBe(
+      'invalid',
     )
   })
 
