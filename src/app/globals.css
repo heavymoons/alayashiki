@@ -549,3 +549,120 @@ button[aria-pressed='true'] {
   color: var(--paper);
   border-color: var(--ink);
 }
+
+/*
+ * Pages (#129).
+ */
+
+/* A link to a page nobody has written yet — red, as a wiki draws one (#117 §3).
+   Said only where it is known: the wanted list, never one lookup per link. */
+a.wiki.missing,
+button.link.missing {
+  color: var(--alert);
+  text-decoration-style: dashed;
+}
+
+.pages .title {
+  color: var(--ink);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.badge {
+  font-size: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 0 0.5rem;
+  color: var(--quiet);
+  white-space: nowrap;
+}
+
+.badge.inactive,
+.badge.gone {
+  border-style: dashed;
+}
+
+.aside {
+  margin-left: auto;
+}
+
+.prose {
+  overflow-wrap: anywhere;
+}
+
+.hidden-comments > summary {
+  cursor: pointer;
+  color: var(--quiet);
+  font-size: 0.9rem;
+}
+
+.pick {
+  flex-direction: row;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.85rem;
+}
+
+.pick input {
+  width: auto;
+}
+
+.diff {
+  margin: 0;
+  padding: 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow-x: auto;
+  font-size: 0.85rem;
+}
+
+.diff .added {
+  background: color-mix(in srgb, #2e9d4f 18%, transparent);
+}
+
+.diff .removed {
+  background: color-mix(in srgb, var(--alert) 16%, transparent);
+}
+
+/* Two versions too far apart to diff: one beside the other, or one above the
+   other on a phone. Each scrolls within itself rather than widening the page. */
+.side-by-side {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.5rem;
+}
+
+.side-by-side pre {
+  margin: 0;
+  min-width: 0;
+  max-height: 32rem;
+  overflow: auto;
+  padding: 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 0.8rem;
+}
+
+@media (max-width: 44rem) {
+  .side-by-side {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Six sections and the menu in the bar: on the narrowest phones the icons draw
+   closer together rather than pushing the menu off the edge. */
+@media (max-width: 26rem) {
+  .chrome nav {
+    gap: 0;
+  }
+
+  .tab {
+    padding: 0.4rem 0.35rem;
+  }
+}
+
+.row .grow {
+  flex: 1;
+  min-width: 0;
+}
