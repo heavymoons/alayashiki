@@ -76,11 +76,17 @@ const PageBody = () => {
   const { reload: reloadBacklinks } = backlinks
   /** Moved on by every address opened; an answer about an earlier one is dropped. */
   const opened = useRef(0)
+  /**
+   * The comments cursor being read, if one is. A second press with the same
+   * cursor would append the same comments twice.
+   */
+  const commentsInFlight = useRef<string | null>(null)
 
   useEffect(() => {
     if (!viewer || address.by === 'none') return
     const token = (opened.current += 1)
     const current = () => opened.current === token
+    commentsInFlight.current = null
     setView(null)
     setFailure(null)
     setComments([])
@@ -129,18 +135,28 @@ const PageBody = () => {
 
   /** The active comments after those already shown. */
   const moreComments = async () => {
-    if (!view || !commentsCursor) return
-    const { data, errors } = await client.queries.readPage({ pageId: view.pageId, commentsCursor })
-    if (errors?.length || !data) {
-      console.error('reading more comments failed', errors)
-      setError(errors?.[0]?.message ?? 'readPage failed')
-      return
+    if (!view || !commentsCursor || commentsInFlight.current === commentsCursor) return
+    // Following a link in the body reuses this component for the next page, so
+    // an answer that arrives after it is about a page no longer shown.
+    const token = opened.current
+    const current = () => opened.current === token
+    commentsInFlight.current = commentsCursor
+    try {
+      const { data, errors } = await client.queries.readPage({ pageId: view.pageId, commentsCursor })
+      if (!current()) return
+      if (errors?.length || !data) {
+        console.error('reading more comments failed', errors)
+        setError(errors?.[0]?.message ?? 'readPage failed')
+        return
+      }
+      setComments((before) => [
+        ...before,
+        ...data.activeComments.filter((comment): comment is Comment => Boolean(comment)),
+      ])
+      setCommentsCursor(data.commentsCursor ?? null)
+    } finally {
+      if (current()) commentsInFlight.current = null
     }
-    setComments((before) => [
-      ...before,
-      ...data.activeComments.filter((comment): comment is Comment => Boolean(comment)),
-    ])
-    setCommentsCursor(data.commentsCursor ?? null)
   }
 
   /**
@@ -150,6 +166,8 @@ const PageBody = () => {
    */
   const openHidden = async () => {
     if (!view || hidden) return
+    const token = opened.current
+    const current = () => opened.current === token
     setHidden({ loading: true, items: [], partial: false })
     const found: HistoryEntry[] = []
     let cursor: string | null = null
@@ -164,6 +182,8 @@ const PageBody = () => {
           'pageHistory',
           await client.queries.pageHistory({ pageId: view.pageId, limit: 100, ...(cursor ? { cursor } : {}) }),
         )
+        // Another page was opened while this one's history was being read.
+        if (!current()) return
         for (const entry of history.entries) {
           if (entry?.entry === 'comment' && entry.status === 'inactive') found.push(entry)
         }
@@ -171,6 +191,8 @@ const PageBody = () => {
         if (!cursor || found.length >= view.hiddenCommentCount) break
       }
     } catch (cause) {
+      if (!current()) return
+      console.error('reading hidden comments failed', cause)
       partial = true
       setError(cause instanceof Error ? cause.message : 'pageHistory failed')
     }

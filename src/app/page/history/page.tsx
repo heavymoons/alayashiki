@@ -59,10 +59,19 @@ const HistoryBody = () => {
   const [error, setError] = useState<string | null>(null)
   /** Bodies already read, by revision: a version does not change, so it is read once. */
   const bodies = useRef(new Map<string, string>())
+  /**
+   * The page whose history is on screen. The screen is reused when the id in
+   * the query changes, so a version or a comparison read for the previous one
+   * is dropped rather than shown under the next.
+   */
+  const shownPage = useRef(pageId)
 
   useEffect(() => {
     if (!viewer || pageId === '') return
+    shownPage.current = pageId
     bodies.current = new Map()
+    setBusy(false)
+    setError(null)
     setViewing(null)
     setFrom(null)
     setTo(null)
@@ -94,32 +103,38 @@ const HistoryBody = () => {
 
   const open = async (entry: Entry) => {
     if (!entry.revisionId) return
+    const current = () => shownPage.current === pageId
     setError(null)
     setBusy(true)
     try {
-      setViewing({ revisionId: entry.revisionId, content: await body(entry.revisionId), at: entry.at })
+      const content = await body(entry.revisionId)
+      if (current()) setViewing({ revisionId: entry.revisionId, content, at: entry.at })
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'readPage failed')
+      console.error('reading a version failed', cause)
+      if (current()) setError(cause instanceof Error ? cause.message : 'readPage failed')
     } finally {
-      setBusy(false)
+      if (current()) setBusy(false)
     }
   }
 
   const compare = async () => {
     if (!from || !to) return
+    const current = () => shownPage.current === pageId
     setError(null)
     setBusy(true)
     try {
       const [before, after] = await Promise.all([body(from), body(to)])
+      if (!current()) return
       setComparison({
         from: { revisionId: from, content: before },
         to: { revisionId: to, content: after },
         diff: diffLines(before, after),
       })
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'readPage failed')
+      console.error('comparing versions failed', cause)
+      if (current()) setError(cause instanceof Error ? cause.message : 'readPage failed')
     } finally {
-      setBusy(false)
+      if (current()) setBusy(false)
     }
   }
 
