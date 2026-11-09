@@ -48,6 +48,8 @@ const HistoryBody = () => {
   const locale = useLocale()
   const params = useSearchParams()
   const pageId = params.get('id') ?? ''
+  /** A revision whose change to open with, as a comment posted with it links here. */
+  const asked = params.get('revision')
 
   const history = useListing<Entry>('history')
   const { reload } = history
@@ -86,12 +88,17 @@ const HistoryBody = () => {
           ...(cursor ? { cursor } : {}),
         }),
       )
-      return {
-        items: data.entries.filter((entry): entry is Entry => Boolean(entry)),
-        cursor: data.cursor,
+      const items = data.entries.filter((entry): entry is Entry => Boolean(entry))
+      // Opened to show one revision's change: once the first page of the
+      // history is read, it says what came before that revision if it is near
+      // the top, which is where a comment's link usually points.
+      if (!cursor && asked) {
+        const revision = items.find((entry) => entry.entry === 'revision' && entry.revisionId === asked)
+        void showChange(asked, revision?.parentRevisionId ?? null, revision?.at)
       }
+      return { items, cursor: data.cursor }
     })
-  }, [viewer, pageId, reload])
+  }, [viewer, pageId, asked, reload])
 
   const body = async (revisionId: string): Promise<string> => {
     const known = bodies.current.get(revisionId)
@@ -101,14 +108,13 @@ const HistoryBody = () => {
     return data.content
   }
 
-  const open = async (entry: Entry) => {
-    if (!entry.revisionId) return
+  const open = async (revisionId: string, at?: string | null) => {
     const current = () => shownPage.current === pageId
     setError(null)
     setBusy(true)
     try {
-      const content = await body(entry.revisionId)
-      if (current()) setViewing({ revisionId: entry.revisionId, content, at: entry.at })
+      const content = await body(revisionId)
+      if (current()) setViewing({ revisionId, content, at })
     } catch (cause) {
       console.error('reading a version failed', cause)
       if (current()) setError(cause instanceof Error ? cause.message : 'readPage failed')
@@ -117,8 +123,7 @@ const HistoryBody = () => {
     }
   }
 
-  const compare = async () => {
-    if (!from || !to) return
+  const compare = async (from: string, to: string) => {
     const current = () => shownPage.current === pageId
     setError(null)
     setBusy(true)
@@ -136,6 +141,16 @@ const HistoryBody = () => {
     } finally {
       if (current()) setBusy(false)
     }
+  }
+
+  /**
+   * What one revision changed: compared with the one before it, or the
+   * revision itself when there is none — the page's first, or one whose parent
+   * is further down the history than has been read.
+   */
+  const showChange = async (revisionId: string, parentRevisionId: string | null, at?: string | null) => {
+    if (parentRevisionId) await compare(parentRevisionId, revisionId)
+    else await open(revisionId, at)
   }
 
   if (!viewer) {
@@ -167,7 +182,13 @@ const HistoryBody = () => {
       </div>
 
       <div className="row wrap">
-        <button type="button" disabled={!from || !to || from === to || busy} onClick={() => void compare()}>
+        <button
+          type="button"
+          disabled={!from || !to || from === to || busy}
+          onClick={() => {
+            if (from && to) void compare(from, to)
+          }}
+        >
           {t('history.compare')}
         </button>
         <span className="hint">{t('history.pick')}</span>
@@ -222,7 +243,7 @@ const HistoryBody = () => {
                 <span>
                   {entry.title} <span className="hint">({entry.type}, {entry.contentBytes ?? 0} bytes)</span>
                 </span>
-                <button type="button" disabled={busy} onClick={() => void open(entry)}>
+                <button type="button" disabled={busy} onClick={() => void open(entry.revisionId!, entry.at)}>
                   {t('history.open')}
                 </button>
                 <label className="pick">
@@ -249,6 +270,15 @@ const HistoryBody = () => {
               <>
                 {entry.status === 'inactive' ? <span className="badge">{t('history.hidden')}</span> : null}
                 <Markdown text={entry.body ?? ''} />
+                {entry.postedWithRevisionId ? (
+                  <PostedWith
+                    revisionId={entry.postedWithRevisionId}
+                    revision={revisions.find((revision) => revision.revisionId === entry.postedWithRevisionId)}
+                    busy={busy}
+                    onOpen={(revisionId, at) => void open(revisionId, at)}
+                    onChange={(revisionId, parent, at) => void showChange(revisionId, parent, at)}
+                  />
+                ) : null}
               </>
             ) : null}
             {entry.entry === 'event' ? (
@@ -261,6 +291,44 @@ const HistoryBody = () => {
       </ul>
       <ListFooter listing={history} />
     </Chrome>
+  )
+}
+
+/**
+ * The revision a comment was posted with (#131): open it, or see what it
+ * changed. The change needs the revision before it, which is only known once
+ * that revision's own row has been read; until then the version alone is shown.
+ */
+const PostedWith = ({
+  revisionId,
+  revision,
+  busy,
+  onOpen,
+  onChange,
+}: {
+  revisionId: string
+  revision: Entry | undefined
+  busy: boolean
+  onOpen: (revisionId: string, at?: string | null) => void
+  onChange: (revisionId: string, parentRevisionId: string | null, at?: string | null) => void
+}) => {
+  const t = useT()
+  return (
+    <div className="row wrap hint">
+      <span>{t('history.postedWith')}</span>
+      <button type="button" disabled={busy} onClick={() => onOpen(revisionId, revision?.at)}>
+        {t('history.openPosted')}
+      </button>
+      {revision?.parentRevisionId ? (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => onChange(revisionId, revision.parentRevisionId ?? null, revision.at)}
+        >
+          {t('history.showChange')}
+        </button>
+      ) : null}
+    </div>
   )
 }
 
