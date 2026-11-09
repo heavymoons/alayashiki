@@ -20,29 +20,21 @@ import { tools } from './tools'
 const described = tools.map((tool) => `${tool.description} ${JSON.stringify(tool.inputSchema)}`).join('\n')
 
 const MOVED: { rule: string; phrase: string }[] = [
-  { rule: 'when to call get_updates', phrase: 'when you start a piece of work' },
-  { rule: 'read in full only what touches your work', phrase: 'read in full only what touches' },
-  { rule: 'when to call record_finding', phrase: 'when a phase ends' },
-  { rule: 'when to call record_progress', phrase: 'when you finish a meaningful step' },
-  { rule: 'capture before the message, not after', phrase: 'about to tell someone what is left' },
-  { rule: 'the inbox is not private', phrase: 'read the whole inbox' },
-  { rule: 'claim a task before starting it', phrase: 'claim before you begin' },
-  { rule: 'a task nobody offered is not yours', phrase: 'silence is not an invitation' },
-  { rule: 'ask rather than guess whether a task is done', phrase: 'block_task instead and ask' },
-  { rule: 'the subject is what retires a finding', phrase: 'retires the previous version' },
-  { rule: 'open a finding with a standalone paragraph', phrase: 'paragraph that stands on its own' },
-  { rule: 'split a finding that has outgrown one sitting', phrase: 'split it by a narrower anchor' },
-  { rule: 'how widely a finding holds', phrase: 'How widely this holds' },
-  { rule: 'a copy names where it was first recorded', phrase: 'FIRST recorded' },
-  { rule: 'ask suggest_tags rather than inventing a name', phrase: 'raw material' },
-  { rule: 'what you wrote yourself is a note', phrase: 'is a note, not a file' },
-  { rule: 'claim only what a row says is available', phrase: 'claim_task only what says available' },
-  // What this rule says changed with `decided`: capture is no longer the wrong
-  // place to say what would finish a line, it is the first place. What is still
-  // true — and still only said here — is what happens to a line that arrives
-  // without that: it lands in inbox and waits for somebody.
-  { rule: 'an undecided line decides nothing', phrase: 'decided nothing about' },
-  { rule: 'prefer deciding to leaving it in inbox', phrase: 'that call is the one nobody makes' },
+  { rule: 'read a page before writing it', phrase: 'Read it with read_page first' },
+  { rule: 'a taken title names the page to edit instead', phrase: 'the refusal names that page and its' },
+  { rule: 'who is doing an issue is in its body', phrase: 'Who is doing an issue is written in its' },
+  { rule: 'a comment can close or reopen the page in the same write', phrase: 'the same write closes the page' },
+  { rule: 'a page status is not a comment status', phrase: 'a comment\'s status is set_comment_status' },
+  { rule: 'a hidden comment comes back the same way', phrase: 'by setting it back to' },
+  { rule: 'closing is not deleting', phrase: 'Closing an issue is not deleting it' },
+  { rule: 'old bodies are opened from the history', phrase: 'pass a revisionId from here to read_page' },
+  { rule: 'more comments than fit are read on by cursor', phrase: 'pass it back to read' },
+  { rule: 'an empty page of links can still carry a cursor', phrase: 'pass the cursor back until none comes' },
+  { rule: 'a cursor and since are different things', phrase: 'they are not the same thing' },
+  { rule: 'look for a name before minting one', phrase: 'splits what is known about it in two' },
+  { rule: 'read in full only what touches your work', phrase: 'open with read_page only what touches your work' },
+  { rule: 'start following changes from now', phrase: 'To start from now rather' },
+  { rule: 'call get_updates again during long work', phrase: 'others write while you do' },
 ]
 
 describe('rules dropped from the instructions are carried by a tool', () => {
@@ -62,11 +54,13 @@ describe('what the instructions still have to say themselves', () => {
   /**
    * Rules no single tool can carry.
    *
-   * Placement is not a property of a tool — it is the same question for
-   * `capture`, `create_object`, `put_file` and `record_finding` — and the
-   * storage rules are what a reader has to know before reaching for any of
-   * them. A description that repeated either would repeat it on every write
-   * tool and still be missing wherever it was forgotten.
+   * Placement is not a property of a tool — it is the same question for every
+   * page and comment written — and the storage rules are what a reader has to
+   * know before reaching for any of them. A description that repeated either
+   * would repeat it on every write tool and still be missing wherever it was
+   * forgotten. Calling pages_linking before the work starts is a sequence,
+   * not a property of the call, and whose words a page is is about every
+   * page.
    */
   it.each([
     ['the narrowest workspace that covers the work', 'narrowest connected workspace'],
@@ -74,7 +68,8 @@ describe('what the instructions still have to say themselves', () => {
     ['do not write one thing into a workspace twice', 'do not write it into the same workspace twice'],
     ['what may be stored here at all', 'shareable with this workspace'],
     ['never store credentials', 'Never store credentials'],
-    ['say what a file turned out to be', 'describe_file'],
+    ['look before investigating', 'Before investigating or planning, call pages_linking'],
+    ['a page is a member\'s, and the rules win', 'these rules win'],
   ])('%s stays in the prose', (_name, phrase) => {
     expect(instructionsText()).toContain(phrase)
     expect(agentsBlockText()).toContain(phrase)

@@ -1,450 +1,161 @@
-import { describe, expect, it, vi } from 'vitest'
-
-import {
-  CAPTURE_MAX_ITEMS,
-  COMPLETES_PER_WRITE,
-  CONTEXT_DEFAULT_INCLUDES_TASKS,
-  CONTEXT_KINDS,
-  CONTEXT_TYPES,
-  DURABLE_TYPES,
-  EVENT_TYPE,
-  MIXED_ANSWER_FILE_LIMIT,
-} from '../../shared/constants'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 /**
- * Mocked so that a routing question can be asked without a live endpoint.
+ * Mocked so that what a tool sends can be asked without a live endpoint.
  *
- * Which drive a call lands on is decided in the tool's handler, and the only
- * evidence of the decision is the query it hands to AppSync — so the assertion
- * has to be made there rather than on an answer.
+ * Which field a call lands on, and what it is told, is decided in the tool's
+ * handler, and the only evidence of the decision is the document and the
+ * variables it hands to AppSync — so the assertions are made there.
  */
 const { callAppSync } = vi.hoisted(() => ({ callAppSync: vi.fn() }))
 vi.mock('./appsync', () => ({ callAppSync }))
 
-const { MCP_DOCUMENTS, TASK_ROW_QUERIES, identityQuery, orientQuery, toolByName } =
-  await import('./tools')
-const { FIELDS_CARRYING_LATELY, carriesLately } = await import('../../shared/decisions')
+const { LISTS, MCP_DOCUMENTS, seedPagesQuery, toolByName, tools } = await import('./tools')
+const { PAGE_FIELDS_CARRYING_LATELY, carriesLately } = await import('../../shared/decisions')
+const { DERIVED_LISTS, PAGE_FIELDS } = await import('../objects/page-resolvers')
 
-/**
- * What a tool's description promises, against what the code does.
- *
- * A description is the only thing an agent has to go on — it never sees the
- * resolver — so one that is a release behind the behaviour is worse than a
- * vague one: it is read as a fact about what will come back. The place that is
- * about to happen is the default `find_context` answers with, which is being
- * held back for hooks installed before tasks were answerable and will change
- * when that ends.
- */
-const findContext = toolByName.get('find_context')
-
-const describedKinds = () => {
-  const schema = findContext?.inputSchema as {
-    properties?: { kinds?: { description?: string } }
-  }
-  return schema.properties?.kinds?.description ?? ''
-}
-
-describe('find_context describes the answer it actually gives', () => {
-  it('is a tool with a kinds argument at all', () => {
-    expect(findContext).toBeDefined()
-    expect(describedKinds()).not.toBe('')
-  })
-
-  it('says which of the two defaults is in force', () => {
-    // Tied to the constant rather than to the words, so flipping one without
-    // the other fails here instead of misleading whoever reads the tool list.
-    if (CONTEXT_DEFAULT_INCLUDES_TASKS) {
-      expect(describedKinds()).toContain('Defaults to both')
-    } else {
-      expect(describedKinds()).toContain('notes alone')
-      expect(describedKinds()).not.toContain('Defaults to both')
-    }
-  })
-
-  it('tells an agent the form that works whichever default is in force', () => {
-    // Naming both kinds is the one call that means the same thing before and
-    // after the transition, so it is what the description leads with.
-    expect(findContext?.description).toContain('kinds: ["note","task"]')
-  })
-
-  it('says that files come back only when they are asked for', () => {
-    // The description is the only place an agent learns that naming nothing
-    // leaves the files out; the resolver's default is invisible to it.
-    expect(findContext?.description).toContain('answered only when kinds names them')
-    expect(findContext?.description).toContain('kinds: ["file"]')
-  })
-
-  it('says how many files a mixed page carries, from the constant that decides it', () => {
-    // Written from the number rather than beside it: an agent told five and
-    // handed three would take the answer for the whole of what is there.
-    expect(findContext?.description).toContain(`at most ${MIXED_ANSWER_FILE_LIMIT} of them`)
-    expect(findContext?.description).toContain('drops the rest')
-  })
-
-  it('says that naming no types filters on none of them', () => {
-    const schema = findContext?.inputSchema as {
-      properties?: { types?: { description?: string; items?: { enum?: string[] } } }
-    }
-    // The one thing an agent cannot find out any other way, and the thing the
-    // whole "a call that finds nothing costs one call" rule rests on: an empty
-    // answer means an empty anchor only if an untyped note would have come back.
-    expect(findContext?.description).toContain('Omit types and nothing is filtered out by type')
-    expect(schema.properties?.types?.description).toContain('nothing is filtered by type')
-    // Generated from the constant, so a type the vocabulary gains is one this
-    // can be narrowed to without anybody widening a list written out by hand —
-    // which is how `suggest_tags` came to recommend types nothing could ask for.
-    expect(schema.properties?.types?.items?.enum).toEqual([...CONTEXT_TYPES])
-  })
-
-  it('offers every kind the resolver can answer about', () => {
-    const schema = findContext?.inputSchema as {
-      properties?: { kinds?: { items?: { enum?: string[] } } }
-    }
-    // Generated from the constant, so a kind added there is offered here
-    // without anybody remembering to widen a list written out by hand.
-    expect(schema.properties?.kinds?.items?.enum).toEqual([...CONTEXT_KINDS])
-  })
-
-  it('asks for the fields only a file carries', async () => {
-    callAppSync.mockClear()
-    callAppSync.mockResolvedValue({ items: [] })
-    await findContext!.handler({ anchors: ['repo:x'], kinds: ['file'] }, ctx, 0)
-
-    // Asserted on the query, because a field missing from the selection comes
-    // back absent rather than as an error: the agent would be told nothing
-    // about the bytes and have no way to tell that from a file with none.
-    const query = String(callAppSync.mock.calls[0]?.[0])
-    for (const field of ['mimeType', 'sizeBytes', 'retention', 'bytesExpireAt']) {
-      expect(query).toContain(field)
-    }
-  })
-
-  it('holds anchors to what the merge can keep a head for', () => {
-    const schema = findContext?.inputSchema as { properties?: { anchors?: { maxItems?: number } } }
-    expect(schema.properties?.anchors?.maxItems).toBe(5)
-  })
-})
-
-/**
- * The two drives behind one listing tool, and the argument only one of them has.
- *
- * `unheld` is answered by hydrating a tag-driven page and reading who each task
- * is addressed to. The status drive hydrates elsewhere and never looks, so a
- * call that passed it there would come back looking filtered and not be — with
- * somebody else's work in it, offered to a caller that asked for nothing held.
- */
-const listTasks = toolByName.get('list_tasks')
 const ctx = { actorId: 'member-1', agent: 'test' }
 
-describe('list_tasks refuses what a drive cannot answer', () => {
-  it('says so rather than silently listing tasks other people hold', async () => {
-    await expect(listTasks!.handler({ status: 'next', unheld: true }, ctx, 0)).rejects.toThrow(
-      /unheld needs tags/,
-    )
+/** One call each tool can make that the resolver would accept, by name. */
+const CALLS: Record<string, Record<string, unknown>> = {
+  read_page: { title: 'Home' },
+  write_page: { title: 'a new page', content: 'body' },
+  comment_on_page: { issueNumber: 12, body: 'progress' },
+  set_page_status: { issueNumber: 12, status: 'inactive' },
+  set_comment_status: { pageId: 'p-1', commentSks: ['c-1'], status: 'inactive' },
+  delete_page: { pageId: 'p-1', expectedRevisionId: 'r-1' },
+  page_history: { pageId: 'p-1' },
+  list_pages: { list: 'open_issues' },
+  pages_linking: { keyword: 'repo:github.com/acme/b' },
+  list_keywords: {},
+  get_updates: { since: '!cursor' },
+}
+
+/** Which field each tool is (#127 §1). `seedPages` is not one: `initialize` calls it. */
+const FIELD: Record<string, string> = {
+  read_page: 'readPage',
+  write_page: 'writePage',
+  comment_on_page: 'commentOnPage',
+  set_page_status: 'setPageStatus',
+  set_comment_status: 'setCommentStatus',
+  delete_page: 'deletePage',
+  page_history: 'pageHistory',
+  list_pages: 'listDerivedPages',
+  pages_linking: 'pagesLinking',
+  list_keywords: 'listKeywords',
+  get_updates: 'listPageChanges',
+}
+
+const sent = async (name: string, askForLately?: boolean) => {
+  callAppSync.mockClear()
+  callAppSync.mockResolvedValue({})
+  await toolByName.get(name)!.handler(CALLS[name]!, ctx, 0, askForLately)
+  return callAppSync.mock.calls[0] as [string, Record<string, unknown>]
+}
+
+beforeEach(() => {
+  callAppSync.mockReset()
+})
+
+describe('the tools an agent is offered', () => {
+  it('are the eleven page tools, and nothing else', () => {
+    // The old tools and these are never offered side by side (Requirements R1):
+    // two ways to write the same thing is how half of it ends up in each.
+    expect(tools.map((tool) => tool.name).sort()).toEqual(Object.keys(FIELD).sort())
   })
 
-  it('still refuses a call that names neither a drive nor a status', async () => {
-    await expect(listTasks!.handler({}, ctx, 0)).rejects.toThrow(/give tags, or mine/)
+  it('are one for each page field but seeding, which is not anybody\'s call to make', () => {
+    expect(Object.values(FIELD).sort()).toEqual(PAGE_FIELDS.filter((field) => field !== 'seedPages').sort())
+    expect(seedPagesQuery).toContain('seedPages(')
   })
 
-  it('offers unheld in its schema, so the continuation orient names can be made', () => {
-    const schema = listTasks?.inputSchema as { properties?: Record<string, unknown> }
-    expect(schema.properties?.unheld).toBeDefined()
+  it.each(Object.entries(FIELD))('%s sends %s', async (name, field) => {
+    const [document] = await sent(name)
+    expect(document).toContain(`${field}(`)
+  })
+
+  it.each([
+    ['read_page', true],
+    ['page_history', true],
+    ['list_pages', true],
+    ['pages_linking', true],
+    ['list_keywords', true],
+    ['get_updates', true],
+    ['write_page', false],
+    ['comment_on_page', false],
+    ['set_page_status', false],
+    ['set_comment_status', false],
+    ['delete_page', false],
+  ])('%s is read-only: %s', (name, readOnly) => {
+    expect(toolByName.get(name)!.readOnly).toBe(readOnly)
+  })
+
+  it.each(Object.keys(FIELD))('%s says who is asking, and a write says which agent', async (name) => {
+    const [, variables] = await sent(name)
+    expect(variables.actorId).toBe('member-1')
+    if (!toolByName.get(name)!.readOnly) expect(variables.agent).toBe('test')
   })
 
   /**
-   * `finished` belongs to the tag drive even when the caller named no tag.
+   * Every argument the schema offers is one the document declares.
    *
-   * It is a tag the server builds — `finishedBy:` carries a member id the
-   * caller is never told — so a call that gave only `finished` used to fall
-   * through to the status drive and be refused for naming no status. The
-   * refusal was about the wrong thing, and the tag was unreachable by the
-   * agents it exists for.
+   * A variable the operation does not declare is dropped without a word — the
+   * agent passes it, the resolver never sees it, and the call does something
+   * other than what was asked. Held over every tool rather than the ones
+   * somebody remembered.
    */
-  it('takes finished as a drive of its own, not as a call that named nothing', async () => {
-    callAppSync.mockClear()
-    callAppSync.mockResolvedValue({ listTasksByTag: { items: [], cursor: null } })
-
-    await listTasks!.handler({ finished: true }, ctx, 0)
-
-    expect(callAppSync).toHaveBeenCalledTimes(1)
-    const [query, variables] = callAppSync.mock.calls[0] as [string, Record<string, unknown>]
-    expect(query).toContain('listTasksByTag')
-    // Carried through rather than dropped on the way: the resolver is what
-    // turns it into a tag, and it cannot do that from an argument it never got.
-    expect(variables).toMatchObject({ finished: true, actorId: ctx.actorId })
-  })
-
-  it('says finished is one of the drives when a call names none of them', async () => {
-    await expect(listTasks!.handler({}, ctx, 0)).rejects.toThrow(/finished: true/)
-  })
-
-  it('offers finished in its schema, and says what mine cannot answer', () => {
-    const schema = listTasks?.inputSchema as {
-      properties?: { finished?: { description?: string } }
-    }
-    expect(schema.properties?.finished).toBeDefined()
-    expect(schema.properties?.finished?.description).toContain('Cannot be combined with mine')
+  it.each(tools.map((tool) => [tool.name, tool] as const))('%s declares every argument it offers', (_name, tool) => {
+    const document = MCP_DOCUMENTS[FIELD[tool.name]!]!
+    const properties = Object.keys((tool.inputSchema as { properties: Record<string, unknown> }).properties)
+    for (const property of properties) expect(document).toContain(`$${property}:`)
   })
 })
 
 /**
- * What the reply to a phase ending tells an agent to do with it.
+ * How a page is named.
  *
- * The open tasks come back whether or not anybody asks; what makes them close
- * the loop is the one line saying which call finishes one, and the one line
- * saying where the rest of them are. Neither is inferable from a field name.
+ * Exactly one of `pageId`, `title` or `issueNumber`, and the schema cannot say
+ * "exactly one" without a top-level `oneOf`, which several clients refuse. So
+ * it offers all three, requires none, and the description says the rule the
+ * resolver enforces.
  */
-describe('the writes that end a phase say what to do with what came back', () => {
-  const enders = ['record_finding', 'record_progress'] as const
+describe('naming a page', () => {
+  const naming = ['read_page', 'comment_on_page', 'set_page_status', 'set_comment_status', 'delete_page', 'page_history']
 
-  it('says the closing happens in this very call', () => {
-    for (const name of enders) {
-      const description = toolByName.get(name)?.description ?? ''
-      expect(description).toContain('name it in completes in this very call')
+  it.each(naming)('%s offers all three names and requires none of them', (name) => {
+    const schema = toolByName.get(name)!.inputSchema as { properties: Record<string, unknown>; required?: string[] }
+    for (const ref of ['pageId', 'title', 'issueNumber']) {
+      expect(schema.properties).toHaveProperty(ref)
+      expect(schema.required ?? []).not.toContain(ref)
     }
+    expect(JSON.stringify(schema)).not.toContain('oneOf')
   })
 
-  /*
-   * The point of the whole argument, as a property of the words.
-   *
-   * These descriptions used to say "close it with complete_task", and in six
-   * weeks nothing ever did: by the time the sentence is read the work is over
-   * and a separate call does not get made. Offering both calls would put that
-   * choice back, and the one that loses is the one that needs another turn — so
-   * `complete_task` is deliberately absent from these two, the same way
-   * `claim_task` is.
-   */
-  it('does not send a finished phase off to make a second call', () => {
-    for (const name of enders) {
-      expect(toolByName.get(name)?.description).not.toContain('complete_task')
-    }
+  it.each(naming)('%s says it takes exactly one of them', (name) => {
+    expect(toolByName.get(name)!.description).toContain('exactly one of pageId, title (a document) or issueNumber')
   })
 
-  it('offers completes, capped at what a reply can name', () => {
-    for (const name of enders) {
-      const schema = toolByName.get(name)?.inputSchema as {
-        properties?: { completes?: { maxItems?: number; description?: string } }
-      }
-      // From the constant, so the cap an agent is told and the cap the resolver
-      // enforces cannot come apart — a caller that batches to the number it
-      // read gets the whole batch refused.
-      expect(schema.properties?.completes?.maxItems).toBe(COMPLETES_PER_WRITE)
-      // The one thing an agent cannot work out for itself: there is no evidence
-      // field, and told to say what came of the task it would conclude it
-      // cannot and reach for complete_task instead.
-      expect(schema.properties?.completes?.description).toContain('filled in for you')
-      // And what it means when one comes back unclosed, since the write did
-      // happen and a caller that reads this as a failure writes it again.
-      expect(schema.properties?.completes?.description).toContain('notCompleted')
-    }
-  })
-
-  /*
-   * A retirement that failed, which is not the same shape of problem as a task
-   * that would not close.
-   *
-   * Two findings both claiming to be current about one subject is the thing
-   * findings exist to prevent, and a caller cannot deduce it: it never saw the
-   * candidates, so the names in `supersededObjectIds` say nothing about one
-   * that is missing. It also has a repair the caller can perform now rather
-   * than waiting for the next finding, and an agent that is not told that waits.
-   */
-  it('says what it could not retire, and how to retire it by hand', () => {
-    const description = toolByName.get('record_finding')?.description ?? ''
-    expect(description).toContain('notSuperseded')
-    expect(description).toContain('update_object')
-    expect(description).toContain('status:current')
-    // Asserted on the selection as well: a field nobody asked for comes back
-    // absent, which reads exactly like a retirement that went through.
-    expect(MCP_DOCUMENTS['recordFinding'] ?? '').toContain('notSuperseded { objectId reason }')
-  })
-
-  it('asks for what each closing did, on both documents', () => {
-    // Asserted on the query: a field left out of the selection comes back
-    // absent rather than as an error, so the agent would be told nothing about
-    // a task it asked to have closed and could not tell that from success.
-    for (const field of ['recordProgress', 'recordFinding']) {
-      const document = MCP_DOCUMENTS[field] ?? ''
-      expect(document, field).toContain('$completes: [String]')
-      expect(document, field).toContain('completed')
-      expect(document, field).toContain('notCompleted { objectId reason }')
-    }
-  })
-
-  it('names the call that reaches the ones left out', () => {
-    for (const name of enders) {
-      const description = toolByName.get(name)?.description ?? ''
-      // The whole sentence, not the tool name: `record_finding` already
-      // mentions `find_context` for another reason entirely, and a test that
-      // looked anywhere in the text would pass without this line ever being
-      // written.
-      expect(description).toContain('call find_context with the same anchors')
-      expect(description).toContain('moreOpenTasks')
-    }
-  })
-
-  it('does not push a finished phase towards taking on more', () => {
-    // This is the end of a piece of work. An agent told here to claim
-    // something takes another task rather than closing the one it just did,
-    // which is the failure this whole reply exists to fix.
-    for (const name of enders) {
-      expect(toolByName.get(name)?.description).not.toContain('claim_task')
-    }
-  })
-
-  it('offers record_finding every type it accepts, and sends the event type next door', () => {
-    const schema = toolByName.get('record_finding')?.inputSchema as {
-      properties?: { type?: { enum?: string[] } }
-    }
-    // Generated from the constant, so the schema and the resolver's own
-    // `validateFinding` cannot come to disagree about what a finding may be.
-    expect(schema.properties?.type?.enum).toEqual([...DURABLE_TYPES])
-    expect(schema.properties?.type?.enum).not.toContain(EVENT_TYPE)
-    // And said in words as well, because `suggest_tags` recommends `progress`:
-    // an agent that followed the recommendation needs to be told where it goes
-    // rather than left to read a refusal off an enum.
-    const description = toolByName.get('record_finding')?.description ?? ''
-    expect(description).toContain(`type:${EVENT_TYPE}`)
-    expect(description).toContain('record_progress')
-  })
-
-  it('lets record_progress be told what the step was about', () => {
-    const schema = toolByName.get('record_progress')?.inputSchema as {
-      properties?: { anchors?: { maxItems?: number } }
-      required?: string[]
-    }
-    expect(schema.properties?.anchors).toBeDefined()
-    // `project` stays required: it is the log's identity, not a description of
-    // the work, and a call carrying only anchors names no object to append to.
-    expect(schema.required).toContain('project')
+  it('names an edit by pageId or issueNumber, and title is always the title it will have', () => {
+    const schema = toolByName.get('write_page')!.inputSchema as { properties: Record<string, unknown> }
+    expect(schema.properties).toHaveProperty('pageId')
+    expect(schema.properties).toHaveProperty('issueNumber')
+    expect(toolByName.get('write_page')!.description).toContain('title is always the title the page will have')
   })
 })
 
 /**
- * The two doors that can write a due date, and what they promise about it.
+ * The news, and the two lists that have to agree about it.
  *
- * `update_object` stopped taking one, so these two are the whole of what an
- * agent can reach — and a description is all an agent has to go on. One still
- * saying "ISO 8601" is not vague, it is wrong: it asks for the shape the
- * resolver now refuses, and a tool called on that description fails every time.
- */
-describe('what an agent is told a due date is', () => {
-  const doors = ['create_object', 'clarify_task'] as const
-
-  const dueAtDescription = (name: string) => {
-    const schema = toolByName.get(name)?.inputSchema as {
-      properties?: { dueAt?: { description?: string } }
-    }
-    return schema.properties?.dueAt?.description ?? ''
-  }
-
-  it('says a calendar day, at both of them', () => {
-    for (const name of doors) {
-      expect(dueAtDescription(name)).toContain('YYYY-MM-DD')
-    }
-  })
-
-  it('no longer asks for an instant at either', () => {
-    for (const name of doors) {
-      expect(dueAtDescription(name)).not.toContain('ISO 8601')
-    }
-  })
-
-  it('is the whole list: nothing else offers a dueAt to write', () => {
-    // If a third door appears, this fails rather than leaving it undescribed.
-    const offering = [...toolByName.values()]
-      .filter((tool) => {
-        const schema = tool.inputSchema as { properties?: Record<string, unknown> }
-        return Boolean(schema.properties?.dueAt)
-      })
-      .map((tool) => tool.name)
-      .sort()
-    expect(offering).toEqual([...doors].sort())
-  })
-})
-
-describe('complete_task can name what came of the task', () => {
-  it('offers evidence in its schema', () => {
-    const schema = toolByName.get('complete_task')?.inputSchema as {
-      properties?: Record<string, unknown>
-    }
-    expect(schema.properties?.evidence).toBeDefined()
-  })
-
-  it('says what to point it at, rather than leaving an id field unexplained', () => {
-    expect(toolByName.get('complete_task')?.description).toContain('evidence')
-  })
-})
-
-/**
- * What every listing of tasks asks the server for.
- *
- * The resolver answers `holders` and `availability` on every `TaskRow` it
- * builds, and a query that does not select them throws that away — the agent
- * gets rows with an empty `holders` and no way to tell "nobody is holding this"
- * from "this listing did not look for a holder". That is the reading a missing
- * field would have, and it is the one that makes an agent claim what somebody
- * else is already working on.
- *
- * Held over the query strings rather than over one of them, because that gap
- * appeared by wiring `orient` and leaving the two `list_tasks` drives behind.
- * Whatever answers with `TaskRow`s next is caught by the same test the moment
- * it is registered.
- */
-describe('every listing that returns tasks asks who holds them', () => {
-  /** Each `items { ... }` selection in a query, which is where a row is named. */
-  const selections = (query: string) =>
-    [...query.matchAll(/items\s*\{([^{}]*)\}/g)].map((match) => match[1]!)
-
-  it('covers the three queries that answer with task rows', () => {
-    // Named rather than counted so that dropping one from the record is a
-    // failure here rather than a silent hole in the coverage below.
-    expect(Object.keys(TASK_ROW_QUERIES).sort()).toEqual([
-      'listTasksByStatus',
-      'listTasksByTag',
-      'orient',
-    ])
-  })
-
-  for (const [name, query] of Object.entries(TASK_ROW_QUERIES)) {
-    it(`selects holders and availability in every row ${name} returns`, () => {
-      const rows = selections(query)
-      // orient answers with four lists of them, and all four are read by a
-      // session deciding what to take.
-      expect(rows.length).toBeGreaterThan(0)
-      for (const row of rows) {
-        expect(row).toContain('holders')
-        expect(row).toContain('availability')
-        // The same reading a missing field would get, for the same reason: an
-        // absent `untouchedForDays` is read as "touched today", which is the
-        // opposite of what a stale task is. Whichever list it is dropped from
-        // is the one where a month-old row looks fresh.
-        expect(row).toContain('untouchedForDays')
-      }
-    })
-  }
-})
-
-/**
- * What has happened here lately, and whether it survives the trip to the agent.
- *
- * A resolver that returns more does not reach anybody: these documents name
- * their fields, so a block assembled and never selected is four database reads
- * spent to fill a hole in a response nobody sees. And the reverse is worse
- * still — a document asking for it from a field that does not carry it is a
- * GraphQL error on a write that succeeded.
- *
- * Two lists with no compiler between them, held together here, over every
- * document rather than over the ones somebody thought to check.
+ * An answer carries the block only if its document asked for it, and the
+ * resolver's list of which fields assemble one lives in `decisions.ts`. A
+ * document that asks where the resolver sends nothing is harmless; one that
+ * does not ask where it does is four reads for nobody.
  */
 describe('the documents ask for the news exactly where the resolver sends it', () => {
   const asks = (document: string) => /\blately\s*\{/.test(document)
 
   it('has a document recorded for every field that carries it', () => {
-    for (const field of FIELDS_CARRYING_LATELY) {
-      expect(Object.keys(MCP_DOCUMENTS)).toContain(field)
-    }
+    for (const field of PAGE_FIELDS_CARRYING_LATELY) expect(Object.keys(MCP_DOCUMENTS)).toContain(field)
   })
 
   for (const [field, document] of Object.entries(MCP_DOCUMENTS)) {
@@ -453,32 +164,27 @@ describe('the documents ask for the news exactly where the resolver sends it', (
     })
   }
 
-  it('asks for the objectId on every row, which is what reads one back', () => {
-    for (const field of FIELDS_CARRYING_LATELY) {
+  it('asks for the pageId on every row, which is what opens one', () => {
+    for (const field of PAGE_FIELDS_CARRYING_LATELY) {
       const rows = /recent\s*\{([^{}]*)\}/.exec(MCP_DOCUMENTS[field]!)?.[1] ?? ''
-      // A row without it sends a reader to the tags for a route back, where a
-      // retired finding points at whatever replaced it — and the reader ends
-      // up with the version that was superseded.
-      expect(rows).toContain('objectId')
+      expect(rows).toContain('pageId')
     }
   })
 
-  it('asks for the line that says what to do with a row', () => {
-    for (const field of FIELDS_CARRYING_LATELY) {
+  it('asks for the line that says what to do with a row, and for the keywords in use', () => {
+    for (const field of PAGE_FIELDS_CARRYING_LATELY) {
       expect(MCP_DOCUMENTS[field]).toContain('readWith')
+      expect(MCP_DOCUMENTS[field]).toMatch(/vocabulary\s*\{\s*keyword count\s*\}/)
     }
   })
 
   /**
-   * And every one of them can say there is no time for it.
-   *
-   * A document that declares no `$withLately` cannot carry the batch's
-   * decision, and AppSync refuses a variable an operation does not declare — so
-   * the failure would be a write refused outright rather than a block quietly
-   * assembled. Held over all of them, because it is the same one line in each.
+   * And every one of them can say there is no time for it. AppSync refuses a
+   * variable an operation does not declare, so a document without it would be
+   * a write refused outright rather than a block quietly assembled.
    */
   it('declares the argument the batch says no in', () => {
-    for (const field of FIELDS_CARRYING_LATELY) {
+    for (const field of PAGE_FIELDS_CARRYING_LATELY) {
       expect(MCP_DOCUMENTS[field]).toContain('$withLately: Boolean')
       expect(MCP_DOCUMENTS[field]).toContain('withLately: $withLately')
     }
@@ -492,375 +198,74 @@ describe('the documents ask for the news exactly where the resolver sends it', (
   })
 })
 
-/**
- * The same, said in the names an agent actually types.
- *
- * The list above is by resolver field, which is what the server decides on. An
- * agent never sees one. This is the half that says `get_updates` is untouched —
- * a feed does not need a feed on it — and that nothing about a file answers
- * with anything the caller did not ask for.
- */
+/** The same, said in the names an agent actually types. */
 describe('which tools an agent sees it on', () => {
-  const documentFor = async (name: string, args: Record<string, unknown>) => {
-    callAppSync.mockClear()
-    callAppSync.mockResolvedValue({})
-    await toolByName.get(name)!.handler(args, ctx, 0)
-    return String(callAppSync.mock.calls[0]?.[0])
-  }
+  const carrying = ['write_page', 'comment_on_page', 'set_page_status', 'set_comment_status', 'pages_linking']
+  const notCarrying = Object.keys(FIELD).filter((name) => !carrying.includes(name))
 
-  it.each([
-    ['create_object', { kind: 'note', title: 't' }],
-    ['update_object', { objectId: 'o-1', expectedRevisionId: 'r-1' }],
-    ['capture', { items: ['one'] }],
-    ['record_progress', { project: 'p', summary: 's' }],
-    ['record_finding', { anchors: ['repo:x'], type: 'research', title: 't', content: 'c', holds: 'here', subject: 's' }],
-    ['claim_task', { objectId: 'o-1' }],
-    ['complete_task', { objectId: 'o-1' }],
-    ['block_task', { objectId: 'o-1' }],
-    ['clarify_task', { objectId: 'o-1', status: 'next', criteria: 'done when green' }],
-    ['find_context', { anchors: ['repo:x'] }],
-  ])('%s carries it', async (name, args) => {
-    expect(await documentFor(name, args)).toContain('lately {')
+  it.each(carrying)('%s carries it', async (name) => {
+    const [document] = await sent(name)
+    expect(document).toContain('lately {')
   })
 
-  it.each([
-    // The feed. Attaching a digest to a digest is the one case where this is
-    // strictly noise, and it is the tool the whole block exists to stand in for.
-    ['get_updates', {}],
-    // `orient` already is this answer, in a fuller form. And its document is
-    // shared with the session instructions, which read no block — so carrying
-    // one there cost four reads and a possible deadline's wait on every
-    // connection, for a value nothing looked at.
-    ['orient', {}],
-    ['get_object', { objectId: 'o-1' }],
-    ['list_objects', { kind: 'note' }],
-    ['list_directory', { parentObjectId: 'd-1' }],
-    ['list_tasks', { status: 'inbox' }],
-    ['review_vocabulary', {}],
-    ['delete_object', { objectId: 'o-1', expectedRevisionId: 'r-1' }],
-    ['retag', { from: 'topic:a', to: 'topic:b' }],
-    ['create_node', { kind: 'directory', parentObjectId: 'd-1', title: 't' }],
-    ['rename_node', { objectId: 'o-1', expectedRevisionId: 'r-1', title: 't' }],
-    ['move_node', { objectId: 'o-1', expectedRevisionId: 'r-1', newParentObjectId: 'd-2' }],
-    ['delete_node', { objectId: 'o-1', expectedRevisionId: 'r-1' }],
-    ['get_download_url', { objectId: 'o-1' }],
-  ])('%s does not', async (name, args) => {
-    expect(await documentFor(name, args)).not.toContain('lately {')
+  it.each(notCarrying)('%s does not', async (name) => {
+    const [document] = await sent(name)
+    expect(document).not.toContain('lately {')
   })
 
   /**
    * And every one of them sends the document without it when told there is no
-   * time.
-   *
-   * This is what the whole-invocation budget actually does: not "assemble and
-   * discard", but *do not ask*, so the resolver's selection gate skips the
-   * reads. A tool that ignored the flag would keep the reads and the waiting,
-   * and nothing about its answer would look different.
+   * time — in the variables, because that is what reaches the resolver. The
+   * document is unchanged: this says "no time", not "ask for less".
    */
-  it.each([
-    ['create_object', { kind: 'note', title: 't' }],
-    ['update_object', { objectId: 'o-1', expectedRevisionId: 'r-1' }],
-    ['capture', { items: ['one'] }],
-    ['record_progress', { project: 'p', summary: 's' }],
-    ['record_finding', { anchors: ['repo:x'], type: 'research', title: 't', content: 'c', holds: 'here', subject: 's' }],
-    ['claim_task', { objectId: 'o-1' }],
-    ['complete_task', { objectId: 'o-1' }],
-    ['block_task', { objectId: 'o-1' }],
-    ['clarify_task', { objectId: 'o-1', status: 'next', criteria: 'done when green' }],
-    ['find_context', { anchors: ['repo:x'] }],
-  ])('%s says so in an argument when there is no time', async (name, args) => {
-    callAppSync.mockClear()
-    callAppSync.mockResolvedValue({})
-    await toolByName.get(name)!.handler(args, ctx, 0, false)
-    const [document, variables] = callAppSync.mock.calls[0] as [string, Record<string, unknown>]
-
-    // In the variables, because that is what reaches the resolver. Taking the
-    // selection out instead removes the field from the answer and changes
-    // nothing about what the resolver does — the payload the `@function`
-    // transformer builds has no `info` for a selection to travel in.
+  it.each(carrying)('%s says so in an argument when there is no time', async (name) => {
+    const [document, variables] = await sent(name, false)
     expect(variables.withLately).toBe(false)
-    // The document is unchanged: this says "no time", not "ask for less".
     expect(document).toContain('lately {')
-    expect(document).toContain('$withLately: Boolean')
   })
 
-  it.each([
-    ['create_object', { kind: 'note', title: 't' }],
-    ['record_finding', { anchors: ['repo:x'], type: 'research', title: 't', content: 'c', holds: 'here', subject: 's' }],
-    ['find_context', { anchors: ['repo:x'] }],
-  ])('%s sends nothing at all when there is no reason to hurry', async (name, args) => {
-    // Absent rather than `true`. The resolver's rule is that only an explicit
-    // false declines, and sending nothing keeps every caller that has not been
-    // taught about this on the served side of it.
-    callAppSync.mockClear()
-    callAppSync.mockResolvedValue({})
-    await toolByName.get(name)!.handler(args, ctx, 0, true)
-    const [, variables] = callAppSync.mock.calls[0] as [string, Record<string, unknown>]
+  it.each(carrying)('%s sends nothing at all when there is no reason to hurry', async (name) => {
+    // Absent rather than `true`: only an explicit false declines, and sending
+    // nothing keeps every caller that has not been taught about this served.
+    const [, variables] = await sent(name, true)
     expect(variables).not.toHaveProperty('withLately')
   })
 })
 
-/**
- * The two places the workspace's own identity is selected.
- *
- * `readWorkspaceIdentity` and `orient` return the same type and are assembled
- * by two different Lambdas, and each is asked for by its own query. A field
- * present in the resolver and absent from a selection does not fail: the answer
- * arrives, valid, without it — so the only place this can be caught is here.
- */
-const selectionOf = (query: string, opening: string): Set<string> => {
-  const start = query.indexOf(opening)
-  if (start < 0) return new Set()
-  const open = query.indexOf('{', start)
-  let depth = 0
-  let end = open
-  for (; end < query.length; end += 1) {
-    if (query[end] === '{') depth += 1
-    else if (query[end] === '}') {
-      depth -= 1
-      if (depth === 0) break
-    }
-  }
-  // Nested blocks keep the name that introduced them and lose their body, so
-  // `members { count complete }` reads as `members` at this level.
-  const flat = query.slice(open + 1, end).replace(/\{[^{}]*\}/g, ' ')
-  return new Set(flat.split(/\s+/).filter(Boolean))
-}
-
-/**
- * The other caller of the same document.
- *
- * `connectionInstructions` declines the identity because it has one. A session
- * that calls `orient` later has nothing newer than what it was handed at
- * connect time, and re-reading `orient` is how it notices the workspace being
- * described or renamed without reconnecting. So this caller sends nothing, and
- * the resolver's rule — only an explicit `false` declines — hands it one.
- */
-describe('calling orient directly', () => {
-  it('says nothing about the identity, and is given one', async () => {
-    callAppSync.mockClear()
-    callAppSync.mockResolvedValue({})
-    await toolByName.get('orient')!.handler({ limit: 5 }, ctx, 0, true)
-    const [, variables] = callAppSync.mock.calls[0] as [string, Record<string, unknown>]
-
-    // Absent rather than `true`: sending nothing is what keeps every caller
-    // that has not been taught about this on the served side of the gate.
-    expect(variables).not.toHaveProperty('withIdentity')
+describe('list_pages offers the lists the resolver keeps', () => {
+  it('names the same four, so the enum cannot offer one the resolver refuses', () => {
+    expect([...LISTS]).toEqual([...DERIVED_LISTS])
+    const schema = toolByName.get('list_pages')!.inputSchema as { properties: { list: { enum: string[] } } }
+    expect(schema.properties.list.enum).toEqual([...DERIVED_LISTS])
   })
 })
 
-describe('both identity selections ask for the member count', () => {
+/**
+ * What each description has to say (#127 §1).
+ *
+ * The description is all an agent has to go on — it never sees the resolver —
+ * so the parts of the work that belong to one tool are said there, where they
+ * are read in the moment the tool is about to be called.
+ */
+describe('what each tool tells an agent', () => {
   it.each([
-    ['the identity query, which is what initialize renders', identityQuery, 'readWorkspaceIdentity'],
-    ['the nested one in orient, which a long session re-reads', orientQuery, 'identity {'],
-  ])('%s', (_name, query, opening) => {
-    const selected = selectionOf(query, opening)
-    // The block was found at all — a rename here would otherwise make every
-    // assertion below pass against an empty set.
-    expect(selected.has('workspaceRef')).toBe(true)
-    expect(selected.has('members')).toBe(true)
+    ['read_page', ['revisionId', 'commentsCursor', 'page_history', 'currentRevisionId']],
+    ['write_page', ['expectedRevisionId', 'Read it with read_page first', 'nameTaken:', 'resolvesComments', 'written in its', '[[keyword]]']],
+    ['comment_on_page', ['never conflict', 'closes the page (inactive) or reopens it (active)']],
+    ['set_page_status', ['without a comment', 'set_comment_status']],
+    ['set_comment_status', ['not of the page', 'back to active', 'page_history']],
+    ['delete_page', ['page_history', 'read_page with a revisionId']],
+    ['page_history', ['one list in time order', 'read_page', 'hidden ones included']],
+    ['list_pages', ['open_issues', 'recent', 'ancient', 'longest', 'prefix', 'since']],
+    ['pages_linking', ['before you start', 'repo:github.com/<owner>/<name>', 'cursor']],
+    ['list_keywords', ['vocabulary', 'wanted']],
+    ['get_updates', ['since', 'deleted: true', 'list_pages({list: "recent", limit: 1})']],
+  ])('%s says what it is for', (name, phrases) => {
+    const description = toolByName.get(name)!.description
+    for (const phrase of phrases) expect(description).toContain(phrase)
   })
 
-  it.each([
-    ['the identity query', identityQuery],
-    ['the nested one in orient', orientQuery],
-  ])('%s asks for both halves of it, since a floor read as a total is the failure', (_name, query) => {
-    // `count` without `complete` is the specific way this goes wrong: the
-    // number arrives, and nothing says whether it finished counting.
-    expect(query).toContain('members { count complete }')
-  })
-})
-
-/**
- * The route an agent has into the history.
- *
- * Two tools and one argument: `list_revisions` says which versions exist, and
- * `get_object` with one of those ids reads what it said. Neither does anything
- * itself — each hands a document to AppSync — so the only evidence that the
- * revision travels is the variables the call was made with, which is where this
- * looks. `delete_object` and `delete_node` have promised readable revisions
- * since before there was a way to read one, so what they name is held here too:
- * a description that points at a tool is worth more than one that points at
- * nothing, and worth nothing if the tool is renamed out from under it.
- */
-describe('reading a revision back', () => {
-  const callWith = async (name: string, args: Record<string, unknown>) => {
-    callAppSync.mockClear()
-    callAppSync.mockResolvedValue({})
-    await toolByName.get(name)!.handler(args, ctx, 0)
-    return callAppSync.mock.calls[0] as [string, Record<string, unknown>]
-  }
-
-  it('offers both tools, and neither of them writes', () => {
-    for (const name of ['list_revisions', 'get_object']) {
-      expect(toolByName.get(name)?.readOnly).toBe(true)
-    }
-  })
-
-  it('carries the revision an agent names through to the resolver', async () => {
-    const [document, variables] = await callWith('get_object', {
-      objectId: 'o-1',
-      revisionId: 'r-7',
-    })
-    expect(document).toContain('$revisionId: String')
-    expect(document).toContain('revisionId: $revisionId')
-    expect(variables.revisionId).toBe('r-7')
-  })
-
-  it('asks for what says the body is gone rather than empty', async () => {
-    const [document] = await callWith('get_object', { objectId: 'o-1' })
-    // Without these in the selection the answer arrives valid and silent: an
-    // empty body, and nothing saying it was destroyed or that the object it
-    // belongs to has been deleted.
-    expect(document).toContain('redactedAt')
-    expect(document).toContain('deletedAt')
-  })
-
-  it('lists the history without the bodies, which is what get_object is for', async () => {
-    const [document] = await callWith('list_revisions', { objectId: 'o-1' })
-    expect(document).toContain('listRevisions(')
-    expect(document).toContain('revisionId')
-    // `contentBytes` is in the listing; a body is not.
-    expect(document).not.toMatch(/\bcontent\b/)
-  })
-
-  it('names those tools where deletion promises the revisions stay readable', () => {
-    for (const name of ['delete_object', 'delete_node']) {
-      const description = toolByName.get(name)?.description ?? ''
-      expect(description).toContain('revisions remain readable')
-      expect(description).toContain('list_revisions')
-      expect(description).toContain('revisionId')
-    }
-  })
-})
-
-/**
- * What `capture` promises about the two shapes a line can arrive in.
- *
- * The description is the whole of what decides whether `decided` is ever used:
- * an agent that reads "capture decides nothing" will keep putting lines in
- * inbox, which is the state every task in the real workspace was stuck in.
- */
-describe('capture says it can reach next', () => {
-  const capture = toolByName.get('capture')
-  const schema = () =>
-    capture?.inputSchema as {
-      properties?: {
-        items?: unknown
-        decided?: { items?: { properties?: Record<string, unknown>; required?: string[] } }
-      }
-      required?: string[]
-    }
-
-  it('offers both halves, and requires neither on its own', () => {
-    expect(schema().properties?.items).toBeDefined()
-    expect(schema().properties?.decided).toBeDefined()
-    // A call carrying only decided lines is as complete as one carrying only
-    // items, so requiring `items` would make the new half reachable only by
-    // sending an empty list beside it.
-    expect(schema().required).toBeUndefined()
-  })
-
-  it('asks a decided entry for the line and the criteria together', () => {
-    const entry = schema().properties?.decided?.items
-    expect(Object.keys(entry?.properties ?? {}).sort()).toEqual(['criteria', 'forAgent', 'line'])
-    // `forAgent` is the one that is optional: an offer without criteria is
-    // exactly what the rule about offered tasks refuses, so the pair that must
-    // travel together is required together.
-    expect(entry?.required).toEqual(['line', 'criteria'])
-  })
-
-  it('says where a decided line lands, and that taking it is what next means', () => {
-    expect(capture?.description).toContain('land in next')
-    expect(capture?.description).toContain('forAgent')
-  })
-
-  it('sends a date or a "not now" to the tool that takes them', () => {
-    // `decided` is next and only next. An agent that reads this as the place to
-    // schedule something gets a refusal from a resolver that never saw a date.
-    expect(capture?.description).toContain("clarify_task's job")
-  })
-
-  it('states the line cap from the constant, and that the mix lowers it', () => {
-    // "At most 20 lines" was true of a batch that offered nothing and is a
-    // promise the resolver now breaks for one that does, so the sentence has
-    // to say what moves it.
-    expect(capture?.description).toContain(`at most ${CAPTURE_MAX_ITEMS} lines in all`)
-    expect(capture?.description).toContain('fewer again for every line offered to agents')
-  })
-
-  it('tells an agent what happens to a line it sent both ways', () => {
-    const decided = schema().properties?.decided as { description?: string }
-    expect(decided.description).toContain('written once, as the decided one')
-  })
-
-  it('carries both halves through to the resolver', async () => {
-    callAppSync.mockClear()
-    callAppSync.mockResolvedValue({ items: [] })
-    await capture!.handler(
-      { items: ['undecided'], decided: [{ line: 'decided', criteria: 'green', forAgent: true }] },
-      ctx,
-      0,
-    )
-    const document = String(callAppSync.mock.calls[0]?.[0])
-    expect(document).toContain('$decided: [CapturedDecisionInput]')
-    expect(document).toContain('decided: $decided')
-    expect(callAppSync.mock.calls[0]?.[1]).toMatchObject({
-      items: ['undecided'],
-      decided: [{ line: 'decided', criteria: 'green', forAgent: true }],
-    })
-  })
-})
-
-/**
- * The limit, said in the description rather than discovered as a missing row.
- *
- * `byKindTitle`'s sort key is the normalised title, so `begins_with` is all the
- * index can be asked: the middle of a title does not match and no body is read
- * at all. An agent that reads "search" and infers full text does not get an
- * error — it gets an empty page, and concludes the workspace holds nothing
- * about the thing it was looking for. This repository has twice shipped a
- * description that promised more than the code did; the wording is the whole
- * safeguard, so it is held here.
- */
-describe('search_titles says what it cannot find', () => {
-  const searchTitles = toolByName.get('search_titles')
-  const described = () => searchTitles?.description ?? ''
-
-  it('is a tool at all, and a read-only one', () => {
-    expect(searchTitles).toBeDefined()
-    expect(searchTitles?.readOnly).toBe(true)
-  })
-
-  it('is not called search, which would promise full text in the one word always read', () => {
-    expect(searchTitles?.name).toBe('search_titles')
-  })
-
-  it('says the match is from the start of a title', () => {
-    expect(described()).toContain('the start of a title')
-  })
-
-  it('says the middle of a title is not matched', () => {
-    expect(described()).toMatch(/middle of a title is not matched/)
-  })
-
-  it('says no body text is searched, here or anywhere', () => {
-    expect(described()).toMatch(/no body text\s+is searched at all/)
-    // And what that means for an empty answer, which is the inference an agent
-    // actually makes: nothing starts with those characters, not nothing is here.
-    expect(described()).toMatch(/empty answer/)
-  })
-
-  it('sends a caller looking for work on a subject to find_context instead', () => {
-    expect(described()).toContain('find_context')
-  })
-
-  it('offers a prefix and refuses to treat an empty one as everything', () => {
-    const schema = searchTitles?.inputSchema as {
-      required?: string[]
-      properties?: Record<string, unknown>
-    }
-    expect(schema.required).toEqual(['prefix'])
-    expect(described()).toMatch(/blank, or only\s+whitespace, is refused/)
+  it('tells every tool\'s reader how a refusal reads', () => {
+    for (const tool of tools) expect(tool.description).toContain('the word before the colon')
   })
 })

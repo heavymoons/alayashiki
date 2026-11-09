@@ -36,7 +36,7 @@ describe('the MCP surface never reaches purge', () => {
 
   it('has tools to check, so the absence above means something', () => {
     expect(tools.length).toBeGreaterThan(0)
-    expect(tools.some((tool) => tool.name === 'put_file')).toBe(true)
+    expect(tools.some((tool) => tool.name === 'delete_page')).toBe(true)
   })
 
   it('sends no request naming the mutation, from either module', () => {

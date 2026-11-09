@@ -1759,50 +1759,6 @@ export const normalizeProjectScope = (scope: readonly string[]): string[] => {
   return projects
 }
 
-/**
- * What has happened here lately, and the words in use, as it rides on an answer.
- *
- * ==== which answers carry it ====
- *
- * The ones an agent already calls in the course of working: the writes that
- * record something, and `find_context`.
- *
- * Three are deliberately outside it, for three different reasons. `get_updates`
- * *is* the feed, and a feed does not need a feed on it. `get_object`, a listing
- * and anything to do with files are calls where the caller named exactly what it
- * wanted, and giving it more is the fault the file rules were written to stop.
- *
- * And `orient` is out because it already *is* this answer. It returns what has
- * changed recently and the vocabulary in use, in a fuller form — twenty-five
- * tags a namespace against eight — so attaching a smaller copy of its own reply
- * to it says everything twice and reads the vocabulary from the database twice
- * to do it. Worse, `orient`'s document is not the `orient` tool's alone: the MCP
- * handler builds every session's instructions from it, and that path reads no
- * block at all — so carrying one there meant four reads and up to a deadline's
- * wait on every `initialize`, for a value nothing looked at.
- *
- * `find_context` stays. It answers about anchors, which is a different question
- * from what has been happening here.
- *
- * Named by resolver field rather than by tool, because the resolver is what
- * assembles it. The tool layer's job is to ask for it in its selection, and the
- * test that ties the two together reads this list.
- */
-export const FIELDS_CARRYING_LATELY = [
-  'blockTask',
-  'capture',
-  'claimTask',
-  'clarifyTask',
-  'completeTask',
-  'createObject',
-  'findContext',
-  'recordFinding',
-  'recordProgress',
-  'updateObject',
-] as const
-
-export const carriesLately = (fieldName: string): boolean =>
-  (FIELDS_CARRYING_LATELY as readonly string[]).includes(fieldName)
 
 const asRecord = (value: unknown): Record<string, unknown> | undefined =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -2081,16 +2037,20 @@ export const withoutLately = (value: unknown): Record<string, unknown> | undefin
 }
 
 /**
- * The page fields that carry the news (#123 §2), apart from the object ones.
+ * The fields that carry the news (#123 §2): what has happened here lately, and
+ * the keywords in use, riding on an answer an agent was already going to read.
  *
- * A list of its own rather than more names in `FIELDS_CARRYING_LATELY`,
- * because the block is a different block: its rows are pages, read back with
- * `read_page` by `pageId`, and its vocabulary is keywords, where the other's
- * rows are objects read with `get_object` and its vocabulary is tags. Every
- * gate in front of it is the same — who the caller is, `withLately`, the
- * deadline, the byte cap, and the MCP layer dropping it when a payload cannot
- * carry it — and only what is packed differs. When the tools move onto these
- * fields (stage 2b), the object list goes, and this one is what is left.
+ * Page fields only. The object fields carried a block of their own until the
+ * MCP tools moved onto pages (#127 §7-5); since then nothing but the web UI
+ * reaches them, and a person at a screen is never sent one
+ * (`latelyReachesCaller`), so assembling it there would be reads nobody reads.
+ * Every gate in front of it — who the caller is, `withLately`, the deadline,
+ * the byte cap, and the MCP layer dropping it when a payload cannot carry it —
+ * is the one the object block had.
+ *
+ * Named by resolver field rather than by tool, because the resolver is what
+ * assembles it. The tool layer's job is to ask for it in its selection, and the
+ * test that ties the two together reads this list.
  *
  * The writes an agent makes while working, and `pagesLinking`, which is the
  * search an agent makes before working, as `findContext` was. Deleting is out,
@@ -2106,7 +2066,7 @@ export const PAGE_FIELDS_CARRYING_LATELY = [
   'writePage',
 ] as const
 
-export const carriesPageLately = (fieldName: string): boolean =>
+export const carriesLately = (fieldName: string): boolean =>
   (PAGE_FIELDS_CARRYING_LATELY as readonly string[]).includes(fieldName)
 
 /** One page in the news: what changed, and the id that opens it. */

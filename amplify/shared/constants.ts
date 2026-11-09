@@ -153,44 +153,48 @@ export const MAX_PENDING_PAGE_SIZE = 60
 export const MAX_INSTRUCTIONS_BYTES = 16_384
 
 /**
- * The three parts of that payload with a floor under them, and one line's cap.
+ * The parts of that payload with a floor under them, and one line's cap.
  *
  * `identity` and `rules` are never cut: which workspace this is, and what is
  * unsafe to store in it. They fit because the description above is bounded and
- * the rules are fixed text — 2,560 + 5,514 + 5,120 is 13,194, comfortably
- * inside the ceiling, so `context` gets what is left and gives it back first.
+ * the rules are fixed text. Beside them are the open issues — `OPEN_ISSUES_SHOWN`
+ * rows at `MAX_ISSUE_LINE_BYTES`, and a continuation — and `Home`, at most
+ * `MAX_HOME_BYTES`: 2,560 + the rules + about 2,700 + about 4,400 stays inside
+ * the ceiling, and when it does not, `Home` is shortened first and issue rows
+ * go after it (#127 §3).
  *
  * The rules' floor moves when a rule is added to them, and only then: it is
  * what the fixed text actually comes to plus a line's headroom, which is what
  * makes the test that measures it worth failing. Read it as a budget somebody
  * has to spend deliberately rather than as room to grow into.
  *
- * It was 4,835 until two rules were added to the task section: that deciding
- * what a task is belongs to the moment it is written, and that closing one is
- * part of the report rather than a call after it. Both had to be said there,
- * because the mechanisms they describe exist to be reached without a second
- * call and an instruction block that does not mention them is an argument
- * nobody passes — which is the failure the whole change is about.
- *
- * It moved again, from 5,120 to 5,514, for the other half of that change: that
- * a task left in the inbox for thirty days is put away by itself, and that a
- * waiting task can name the event it waits for rather than inventing a member
- * to hold it. The first is a thing that happens to an agent's work whether or
- * not it is told, which makes not telling it the worse option; the second is an
- * argument that exists and, unmentioned here, would go the way `completes`
- * went. The largest purpose now renders at 5,310, so this is that plus one
- * line's headroom and not two — the slack is what decides whether the test
- * that measures this is worth failing.
+ * It was 5,514 for the object model's rules, whose task section alone was seven
+ * lines. The page model's rules (#127 §4) are shorter — the largest purpose
+ * renders at 4,462 — and the floor came down with them, to that plus the same
+ * line's headroom (204) the old one carried, rather than leaving the
+ * difference as room to grow into.
  *
  * A continuation line is exempt from the row cap and has its own. It carries a
  * sealed cursor, which is four hundred bytes or so and is worth nothing cut in
  * half — and it is the only way back to the rows that were not printed.
  */
 export const MAX_IDENTITY_BYTES = 2560
-export const MAX_RULES_BYTES = 5514
-export const MAX_OWED_BYTES = 5120
-export const MAX_OWED_LINE_BYTES = 200
-export const MAX_OWED_CONTINUATION_BYTES = 600
+export const MAX_RULES_BYTES = 4666
+export const MAX_ISSUE_LINE_BYTES = 200
+export const MAX_ISSUE_CONTINUATION_BYTES = 600
+
+/** How many open issues `initialize` and the hook list before they offer the rest by cursor. */
+export const OPEN_ISSUES_SHOWN = 10
+
+/**
+ * How much of `Home`'s body `initialize` carries.
+ *
+ * Home is meant to be short — it says so itself, because it is sent on every
+ * connection — and four kibibytes is a page of conventions with room to spare.
+ * Past it the body is cut and the reader is told to read the rest with
+ * `read_page`, rather than the rest of the instructions paying for it.
+ */
+export const MAX_HOME_BYTES = 4096
 
 /** `Bootstrap` is a deployment singleton, older than any workspace. */
 export const BOOTSTRAP_PK = 'bootstrap'
@@ -279,30 +283,8 @@ export const MAX_ANCHOR_SOURCE_CHARS = 4096
  */
 export const MAX_SUGGEST_CANDIDATES = MAX_TAGS_PER_OBJECT
 
-/**
- * How many of those namespace lookups are in flight at once.
- *
- * The count above bounds the total; this bounds the burst. The resolver these
- * land on is shared and has twenty reserved invocations, so one `suggest_tags`
- * firing forty at once is one member's single call taking the whole of it —
- * everybody else's writes queue behind a tag lookup. Four keeps the fan-out a
- * fraction of what is there rather than the whole of it, and forty lookups at
- * four deep is ten round trips, which is well inside the budget.
- */
-export const MAX_SUGGEST_LOOKUPS_IN_FLIGHT = 4
-
 /** Single PUT only in the first slice. The cap is what makes deferring multipart safe. */
 export const MAX_ARTIFACT_BYTES = 100 * 1024 * 1024
-
-/**
- * The largest file whose bytes are put in front of a model rather than linked.
- *
- * The MCP endpoint is a Function URL with no `InvokeMode` set, so it answers
- * BUFFERED and its response may not exceed 6MB. Base64 turns three megabytes
- * into four, and what is left over is room for the JSON around it — the
- * metadata, the envelope, and the rest of a batch.
- */
-export const MAX_VIEWABLE_IMAGE_BYTES = 3 * 1024 * 1024
 
 /**
  * How much of one response the bytes of images may take up in total.
@@ -355,17 +337,6 @@ export const MAX_RESPONSE_PAYLOAD_BYTES = 5_500_000
  * deliverable is itself unbounded and set by whoever sent the request.
  */
 export const MAX_REQUEST_ID_BYTES = 256
-
-/**
- * The largest picture, in pixels, shown inline.
- *
- * The byte cap does not bound this and cannot: compression ratio is unbounded,
- * so three megabytes of PNG may declare a header of any size it likes and a
- * reader that believes it allocates four bytes per pixel before discovering
- * otherwise. Thirty-two mebipixels covers 8K (33.2 million) and everything
- * below it, and holds that allocation to around 134MB.
- */
-export const MAX_VIEWABLE_PIXELS = 32 * 1024 * 1024
 
 /** The ancestor walk fails closed rather than reading unboundedly inside a Lambda. */
 export const MAX_ANCESTOR_HOPS = 64
@@ -453,9 +424,6 @@ export const LATELY_ROWS_READ = 25
  * looking further, which is the honest thing and costs nothing.
  */
 export const LATELY_MAX_PAGES = 4
-
-/** How many tags of one namespace the block names before it stops naming them. */
-export const LATELY_TAGS_PER_NAMESPACE = 8
 
 /**
  * How many keywords the page block names, most recently linked first.

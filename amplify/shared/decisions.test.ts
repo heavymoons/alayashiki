@@ -8,7 +8,6 @@ import {
   MAX_WORKSPACE_DESCRIPTION_BYTES,
 } from './constants'
 import {
-  FIELDS_CARRYING_LATELY,
   LATELY_READ_WITH,
   latelyAffordable,
   latelyDeadline,
@@ -21,7 +20,6 @@ import {
   packPageLately,
   pageBelongsInLately,
   PAGE_FIELDS_CARRYING_LATELY,
-  carriesPageLately,
   withoutLately,
   descriptionBytes,
   descriptionOversize,
@@ -1911,78 +1909,6 @@ describe('an edit to a task body that is not a clarification', () => {
   })
 })
 
-/**
- * Which answers carry the news, and which are left alone.
- *
- * A list rather than a rule, because there is no rule: it is a judgement about
- * where an agent is already reading, and the two ends of it are what a test can
- * hold. `get_updates` is the one that would look like an oversight — it is a
- * feed, and a feed does not need a feed on it. The file tools are the one that
- * would be a regression: files come back when they are asked for and not
- * otherwise, and this would be a brand-new way past that.
- */
-describe('the answers that carry what has happened lately', () => {
-  it('names them, so adding one is a change to this list rather than to eleven files', () => {
-    expect([...FIELDS_CARRYING_LATELY]).toEqual([
-      'blockTask',
-      'capture',
-      'claimTask',
-      'clarifyTask',
-      'completeTask',
-      'createObject',
-      'findContext',
-      'recordFinding',
-      'recordProgress',
-      'updateObject',
-    ])
-  })
-
-  it.each([...FIELDS_CARRYING_LATELY])('%s carries it', (field) => {
-    expect(carriesLately(field)).toBe(true)
-  })
-
-  it.each([
-    // The feed itself. Attaching a digest to a digest is the one case where
-    // this would be strictly noise.
-    ['listChanges'],
-    // And `orient`, which already *is* this answer in a fuller form — recent
-    // activity and the vocabulary in use, twenty-five tags a namespace against
-    // eight. Attaching a smaller copy of its own reply to it read the
-    // vocabulary from the database twice. Worse, its document is not the
-    // `orient` tool's alone: session instructions are built from the same one
-    // and read no block at all, so every connection paid four reads for a
-    // value nothing looked at.
-    ['orient'],
-    // Asked for one thing by id, and answered with one thing.
-    ['readObject'],
-    ['listObjectsByKind'],
-    ['listDirectory'],
-    ['listTasks'],
-    ['listTasksByTag'],
-    ['listTags'],
-    ['listRevisions'],
-    ['reviewVocabulary'],
-    // Files. Every one of these would be a route past "answered only when
-    // asked for", which is not a property of `find_context` but of the store.
-    ['putFile'],
-    ['describeFile'],
-    ['initiateUpload'],
-    ['completeUpload'],
-    ['getDownloadUrl'],
-    ['createNode'],
-    ['renameNode'],
-    ['moveNode'],
-    ['deleteNode'],
-    ['purgeObject'],
-    // A write, but not one anybody reads an answer to.
-    ['deleteObject'],
-    ['retag'],
-    ['saveGuide'],
-  ])('%s does not', (field) => {
-    expect(carriesLately(field)).toBe(false)
-  })
-})
-
 describe('what belongs in the recent list', () => {
   const row = (over: Record<string, unknown>) => ({ kind: 'note', ...over })
 
@@ -2660,10 +2586,9 @@ describe('the key a row of the title index is merged on', () => {
 /**
  * The page fields that carry the news, and the block they carry.
  *
- * A list of its own beside `FIELDS_CARRYING_LATELY`, because the block is a
- * different one — rows that are pages and a vocabulary of keywords — behind
- * the same gates. The two lists must not overlap: a field in both would be
- * handed whichever block the router asked first.
+ * The only list there is now. The object fields carried a block of their own
+ * until the MCP tools moved onto pages (#127 §7-5), and since then only the
+ * web UI reaches them — which is never sent one.
  */
 describe('the page fields that carry what has happened lately', () => {
   it('names them', () => {
@@ -2676,16 +2601,36 @@ describe('the page fields that carry what has happened lately', () => {
     ])
   })
 
-  it('shares no field with the object list', () => {
-    for (const field of PAGE_FIELDS_CARRYING_LATELY) expect(carriesLately(field)).toBe(false)
+  it.each([...PAGE_FIELDS_CARRYING_LATELY])('%s carries it', (field) => {
+    expect(carriesLately(field)).toBe(true)
   })
 
   it.each([['readPage'], ['pageHistory'], ['listDerivedPages'], ['listKeywords'], ['listPageChanges'], ['deletePage'], ['seedPages']])(
     '%s does not',
     (field) => {
-      expect(carriesPageLately(field)).toBe(false)
+      expect(carriesLately(field)).toBe(false)
     },
   )
+
+  it.each([
+    // The object fields, which carried a block of their own until the tools
+    // moved onto pages. Only the web UI reaches them now, and it is never sent
+    // one, so assembling one there would be four reads for nobody.
+    ['createObject'],
+    ['updateObject'],
+    ['recordFinding'],
+    ['recordProgress'],
+    ['capture'],
+    ['claimTask'],
+    ['completeTask'],
+    ['blockTask'],
+    ['clarifyTask'],
+    ['findContext'],
+    ['orient'],
+    ['listChanges'],
+  ])('%s, an object field, no longer does', (field) => {
+    expect(carriesLately(field)).toBe(false)
+  })
 
   it('leaves a deleted page out: it is not there to open', () => {
     expect(pageBelongsInLately({ deletedAt: '2026-10-29T00:00:00.000Z' })).toBe(false)

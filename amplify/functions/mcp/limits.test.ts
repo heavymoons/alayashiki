@@ -7,7 +7,7 @@ import {
   MAX_RESPONSE_PAYLOAD_BYTES,
   VIEW_RESPONSE_BUDGET_BYTES,
 } from '../../shared/constants'
-import { answerWithinBody, bufferedJson, payloadBytes, payloadCost, readCapped } from './limits'
+import { answerWithinBody, bufferedJson, payloadBytes, payloadCost } from './limits'
 
 const text = (id: unknown, characters: number) => ({
   jsonrpc: '2.0',
@@ -323,69 +323,5 @@ describe('an id nobody could answer with', () => {
     )
     expect(answers).toHaveLength(20)
     expect(returned(answers)).toBeLessThanOrEqual(INVOKE_PAYLOAD_LIMIT_BYTES)
-  })
-})
-
-/** Emits `count` chunks of `size` bytes, and records how many were asked for. */
-const chunked = (count: number, size: number) => {
-  const produced = { chunks: 0 }
-  const stream = new ReadableStream<Uint8Array>({
-    pull(controller) {
-      if (produced.chunks >= count) {
-        controller.close()
-        return
-      }
-      produced.chunks += 1
-      controller.enqueue(new Uint8Array(size).fill(0x61))
-    },
-  })
-  return { stream, produced }
-}
-
-describe('reading a body without allocating past a limit', () => {
-  it('returns the whole thing when it is under the limit', async () => {
-    const { stream } = chunked(4, 100)
-    expect((await readCapped(stream, 1000)).length).toBe(400)
-  })
-
-  it('returns exactly the limit when the body is exactly the limit', async () => {
-    const { stream } = chunked(4, 100)
-    expect((await readCapped(stream, 400)).length).toBe(400)
-  })
-
-  it('stops at the limit rather than draining what would not fit', async () => {
-    // The reported shape: little on the wire, a great deal after decoding. The
-    // stream would give up 64MiB in 16KiB chunks; nothing may allocate that to
-    // find out how big it was.
-    const chunk = 16 * 1024
-    const { stream, produced } = chunked(4096, chunk)
-    const bytes = await readCapped(stream, 1024 * 1024)
-
-    // At most the limit plus the one chunk that crossed it.
-    expect(bytes.length).toBeGreaterThan(1024 * 1024)
-    expect(bytes.length).toBeLessThanOrEqual(1024 * 1024 + chunk)
-    // And the rest was never asked for.
-    expect(produced.chunks).toBeLessThanOrEqual(1024 * 1024 / chunk + 1)
-  })
-
-  it('keeps the bytes in the order they arrived', async () => {
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(new Uint8Array([1, 2]))
-        controller.enqueue(new Uint8Array([3]))
-        controller.enqueue(new Uint8Array([4, 5]))
-        controller.close()
-      },
-    })
-    expect([...(await readCapped(stream, 100))]).toEqual([1, 2, 3, 4, 5])
-  })
-
-  it('answers an empty body with no bytes', async () => {
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.close()
-      },
-    })
-    expect((await readCapped(stream, 100)).length).toBe(0)
   })
 })

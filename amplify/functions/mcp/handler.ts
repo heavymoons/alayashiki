@@ -5,11 +5,12 @@ import {
   LATELY_DEADLINE_MS,
   MCP_CALL_RESERVE_MS,
   MCP_REPLY_RESERVE_MS,
+  OPEN_ISSUES_SHOWN,
   WORKSPACE_ID,
 } from '../../shared/constants'
 import { utf8ByteLength } from '../../shared/content'
 import { renderInstructions } from '../../shared/guidance'
-import type { ContextSection, OwedSection, WorkspaceIdentity } from '../../shared/guidance'
+import type { HomePart, IssuesPart, WorkspaceIdentity } from '../../shared/guidance'
 import {
   RATE_LIMIT_PER_MINUTE,
   rateWindowOf,
@@ -21,7 +22,7 @@ import { latelyAffordable, withoutLately } from '../../shared/decisions'
 import { callAppSync } from './appsync'
 import { toolContent } from './content'
 import { answerWithinBody, bufferedJson, payloadCost } from './limits'
-import { identityQuery, orientQuery, toolByName, tools } from './tools'
+import { homeQuery, identityQuery, openIssuesQuery, seedPagesQuery, toolByName, tools } from './tools'
 import type { ToolContext } from './tools'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
@@ -44,11 +45,10 @@ const MAX_BATCH = 20
  * warm container holding the old answer would hand stale instructions to
  * sessions that connected long after the change — not "effective on the next
  * connection" but effective whenever a container happens to recycle. This is
- * one query beside the orientation one already made here, once per session.
+ * one query beside the issues and Home read here, once per session.
  *
  * A change still cannot reach a session that already holds its instructions;
- * `orient` returns the same identity, so a long one can notice without
- * reconnecting.
+ * it reaches the next one.
  */
 const identityFor = async (caller: ToolContext): Promise<WorkspaceIdentity | undefined> => {
   try {
@@ -125,188 +125,68 @@ const authenticate = async (authorization: string | undefined): Promise<Caller |
   }
 }
 
-type OwedRow = {
-  objectId: string
-  title: string
-  status: string
-  dueAt?: string | null
-  /** Days since the last write. See `untouchedForDays`; it is not days in this status. */
-  untouchedForDays?: number | null
-}
-type OwedList = { items: OwedRow[]; hasMore: boolean; cursor?: string | null }
+/** Why a read failed, as one string for a log line and for the instructions. */
+const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
-type OrientationPayload = {
-  orient: {
-    workspaceGuide?: { objectId: string; title: string } | null
-    personalGuide?: { objectId: string; title: string } | null
-    identity?: WorkspaceIdentity | null
-    myTasks?: OwedList | null
-    agentQueue?: OwedList | null
-    inbox?: OwedList | null
-    waiting?: OwedList | null
-    myRecent: { title: string; tags: string[]; updatedAt: string }[]
-    recentElsewhere: { title: string; tags: string[]; updatedAt: string }[]
-    vocabulary: { namespace: string; tags: { tag: string; count: number }[] }[]
+/**
+ * Puts the seed pages in place, and never stops a connection over them.
+ *
+ * Called on every `initialize`, first, so that the `Home` read after it finds
+ * the page on a workspace's first connection (#123 §4). Once seeding has
+ * finished it is one read of the `seeds` row. A failure is logged and passed
+ * over: a session with the shipped rules and no Home is worse off than one with
+ * both, and far better off than one that cannot connect.
+ */
+const seed = async (caller: ToolContext): Promise<void> => {
+  try {
+    const { seedPages } = await callAppSync<{
+      seedPages: { complete: boolean; failed: { title?: string | null; reason: string }[] }
+    }>(seedPagesQuery, { actorId: caller.actorId, agent: caller.agent })
+    if (seedPages.failed.length > 0) {
+      // The resolver logs each failure itself; this says which connection met it.
+      console.error(
+        JSON.stringify({ event: 'mcp.seed_incomplete', failed: seedPages.failed.length, complete: seedPages.complete }),
+      )
+    }
+  } catch (error) {
+    console.error(JSON.stringify({ event: 'mcp.seed_failed', message: messageOf(error) }))
+  }
+}
+
+type IssueSummary = { issueNumber?: number | null; title: string; updatedAt: string }
+
+/** The open issues, newest activity first, or why they could not be read. */
+const openIssuesFor = async (caller: ToolContext): Promise<IssuesPart> => {
+  try {
+    const { listDerivedPages } = await callAppSync<{
+      listDerivedPages: { pages: IssueSummary[]; cursor?: string | null }
+    }>(openIssuesQuery, { list: 'open_issues', limit: OPEN_ISSUES_SHOWN, actorId: caller.actorId })
+    return { rows: listDerivedPages.pages, cursor: listDerivedPages.cursor }
+  } catch (error) {
+    console.error(JSON.stringify({ event: 'mcp.issues_failed', message: messageOf(error) }))
+    return { failed: messageOf(error) }
   }
 }
 
 /**
- * One owed list as a section, or nothing at all.
+ * `Home`'s body, or that there is none, or why it could not be read.
  *
- * The condition is rows *or* a way to reach them, and not rows alone. A
- * tag-driven list walks a bounded number of index pages and then stops: four
- * pages of tasks somebody else already holds come back with no rows, `hasMore`
- * true, and a cursor pointing past them. Gating the section on the row count
- * throws that cursor away, and the offer behind it is then unreachable from
- * this session for good — the same fault as a heading dropped because its page
- * of findings happened to be all superseded.
- *
- * Nothing is printed only when there is neither a row nor a continuation, which
- * is the one case where "there is none of this" is a true thing to say.
+ * None is an answer, not a failure: the person running the workspace may have
+ * deleted it, and the resolver says so as `notFound:`. Anything else is a read
+ * that did not happen, and is said as one.
  */
-const owedSection = (
-  heading: string,
-  list: OwedList | null | undefined,
-  continuation: (cursor?: string | null) => string,
-): OwedSection | undefined => {
-  const items = list?.items ?? []
-  const more = list?.hasMore ? continuation(list.cursor) : undefined
-  if (items.length === 0 && !more) return undefined
-  return { heading, lines: items.map(owedLine), continuation: more }
-}
-
-/**
- * One owed row: its state, the id that opens it, and what it is.
- *
- * The id comes before the title because a row is cut from the right when it is
- * over its budget, and the id is the actionable half — a title with no id names
- * something the reader cannot open, claim or finish.
- */
-const owedLine = (row: OwedRow): string =>
-  `- [${row.status}] ${row.objectId} — ${row.title}${row.dueAt ? ` (due ${row.dueAt})` : ''}` +
-  // Only where it says something. On a row touched today it is noise, and on
-  // every row it would cost the budget a dozen characters a line to repeat
-  // "untouched 0d" — the rows that are cut when the budget runs out are the
-  // ones at the end of the longest list, so a number printed where it means
-  // nothing is paid for by a row nobody sees.
-  (row.untouchedForDays && row.untouchedForDays > 0
-    ? ` (untouched ${row.untouchedForDays}d)`
-    : '')
-
-/**
- * What is owed, and what is going on, as two sets of sections.
- *
- * Two, because they are treated differently once they are rendered: what is
- * owed is why the session was told anything at all, and what is going on is
- * what makes room for it. They are read in one query all the same — the whole
- * point of `orient` is that it costs one call.
- *
- * A failure here must not stop a session: an agent with the shipped rules and
- * no local conventions is worse off than one with both, and far better off than
- * one that cannot connect. It costs the two sections below and nothing above
- * them, which is why the workspace's own identity is read separately.
- */
-const orientationParts = async (
-  caller: ToolContext,
-): Promise<{ owed: OwedSection[]; context: ContextSection[] }> => {
+const homeFor = async (caller: ToolContext): Promise<HomePart> => {
   try {
-    const { orient } = await callAppSync<OrientationPayload>(orientQuery, {
-      limit: 10,
+    const { readPage } = await callAppSync<{ readPage: { content: string } }>(homeQuery, {
+      title: 'Home',
       actorId: caller.actorId,
-      // Not the identity: `identityFor` read it a moment ago and that is what
-      // gets rendered. Asking for it again costs a strongly consistent walk of
-      // the `Member` partition whose answer this function never reads.
-      withIdentity: false,
     })
-
-    // Three lists, in the order a reader should act on them: what is already
-    // yours, what is anyone's to take, and what nobody has decided about.
-    const owed = [
-      owedSection(
-        'Addressed to you',
-        orient.myTasks,
-        () => '- … more: list_tasks({mine: true, status: "next"}) or "waiting"',
-      ),
-      owedSection(
-        // The one heading that invites a claim. Everything else here is owed
-        // by somebody already, or is not decided enough to be owed at all.
-        'Offered to agents — claim_task one of these before starting it',
-        orient.agentQueue,
-        // With the cursor, because without it the call named here starts at the
-        // top and re-offers the rows just printed.
-        (cursor) =>
-          `- … more: list_tasks({tags: ["context:agent"], status: "next", unheld: true${
-            cursor ? `, cursor: "${cursor}"` : ''
-          }})`,
-      ),
-      owedSection(
-        'Waiting to be sorted — longest first',
-        orient.inbox,
-        () => '- … more: list_tasks({status: "inbox"})',
-      ),
-      owedSection(
-        // Said as what it is: a count of days since anybody wrote to the task,
-        // which is the only such number this system can answer. Nothing checks
-        // whether what each one waits for has happened — there is no credential
-        // to check with and the rules forbid keeping one — so the number is the
-        // whole of the prompt, and whoever reads it decides.
-        'Waiting on something — days since each was last touched',
-        orient.waiting,
-        () => '- … more: list_tasks({status: "waiting"})',
-      ),
-    ].filter((section): section is OwedSection => section !== undefined)
-
-    const list = (rows: { title: string; tags: string[]; updatedAt: string }[]) =>
-      rows.map((row) => `- ${row.title} [${row.tags.filter((t) => !t.startsWith('userId:')).join(' ')}]`)
-
-    const context: ContextSection[] = []
-    for (const [label, guide] of [
-      ['Workspace guide', orient.workspaceGuide],
-      ['Your guide', orient.personalGuide],
-    ] as const) {
-      if (!guide) continue
-      // Its name and its id, not its body. Two guides at four thousand
-      // characters each is half the payload spent on text this session may
-      // never need, and a guide is one `get_object` away from whoever does.
-      context.push({ heading: `${label}: ${guide.title}`, lines: [`get_object: ${guide.objectId}`] })
-    }
-    if (orient.myRecent.length > 0) {
-      context.push({ heading: 'What you worked on recently', lines: list(orient.myRecent) })
-    }
-    if (orient.recentElsewhere.length > 0) {
-      context.push({ heading: 'What others changed recently', lines: list(orient.recentElsewhere) })
-    }
-    if (orient.vocabulary.length > 0) {
-      context.push({
-        heading: 'Tags in use — prefer these over new ones',
-        lines: orient.vocabulary.map(
-          (group) => `- ${group.namespace}: ${group.tags.map((t) => `${t.tag} (${t.count})`).join(', ')}`,
-        ),
-      })
-    }
-    return { owed, context }
+    return { content: readPage.content }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    console.error(JSON.stringify({ event: 'orientation.failed', message }))
-    // Still connect: an agent with the shipped rules and no local conventions
-    // is far better off than one that cannot connect at all. But say so in the
-    // instructions rather than only in the logs — silence here looks exactly
-    // like a workspace that has no conventions yet, which is why this went
-    // unnoticed from the first slice until somebody called `orient` directly.
-    //
-    // It is said here, in the part this call was responsible for. The identity
-    // above it came from a different query and is still true.
-    return {
-      owed: [],
-      context: [
-        {
-          lines: [
-            `Its guides, recent activity, tag vocabulary and open tasks could not be read: ${message}`,
-            'Work without them, and tell whoever runs this workspace.',
-          ],
-        },
-      ],
-    }
+    const message = messageOf(error)
+    if (message.startsWith('notFound:')) return { missing: true }
+    console.error(JSON.stringify({ event: 'mcp.home_failed', message }))
+    return { failed: message }
   }
 }
 
@@ -314,35 +194,22 @@ const orientationParts = async (
  * Everything a connecting session is told, and what this deployment calls
  * itself.
  *
- * One function so that the order of the two queries is one fact in one place.
- * `identityFor` is awaited first and rendered first; `orientationParts` catches
- * its own failures, so the workspace's ref, label, readers and scope reach the
- * session whether or not the second query answered. Merging them into a single
- * query would trade that away for one round trip.
+ * Seeding first, and awaited, because the `Home` read depends on it; then the
+ * three reads side by side, each catching its own failure so that the others
+ * still reach the session. `renderInstructions` puts them in their order —
+ * identity, open issues, rules, Home — and says in one line whatever could not
+ * be read.
  *
- * Two queries, but the identity is assembled once: the first has it, so the
- * second says `withIdentity: false` and the resolver skips the workspace row
- * and the member count rather than counting a number this function discards.
- * That is why the order above is load-bearing in a second way — the caller
- * that declines is the one that already asked.
- *
- * Exported so a test can drive both halves through the boundary they actually
- * cross — the AppSync call — rather than re-assembling them itself and proving
- * only that the assembly it wrote works.
+ * Exported so a test can drive all of it through the boundary it actually
+ * crosses — the AppSync call — rather than re-assembling the parts itself and
+ * proving only that the assembly it wrote works.
  */
 export const connectionInstructions = async (
   caller: ToolContext,
 ): Promise<{ identity: WorkspaceIdentity | undefined; instructions: string }> => {
-  const identity = await identityFor(caller)
-  const oriented = await orientationParts(caller)
-  return {
-    identity,
-    instructions: renderInstructions({
-      identity,
-      owed: oriented.owed,
-      context: oriented.context,
-    }),
-  }
+  await seed(caller)
+  const [identity, issues, home] = await Promise.all([identityFor(caller), openIssuesFor(caller), homeFor(caller)])
+  return { identity, instructions: renderInstructions({ identity, issues, home }) }
 }
 
 /**
@@ -438,7 +305,7 @@ const deliverable = (id: unknown, value: unknown, ceilingRemaining: number) => {
   // Asked before anything is measured, and that order is the whole of the cost
   // question. `payloadCost` stringifies twice by design, so measuring here as
   // well as in the batch is four passes over an answer that may be megabytes —
-  // and the megabyte answers are `view_file` and `get_object`, which carry no
+  // and the megabyte answers are `read_page` and `page_history`, which carry no
   // block and have nothing to give up. They are measured once, as they were
   // before this existed. Only an answer that really could be lightened pays for
   // the second look, and those are bounded by the block's own cap.
