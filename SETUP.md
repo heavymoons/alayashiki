@@ -113,13 +113,14 @@ here that is not reversible. "Serving from your own domain" below is the whole o
    for you — see "Knowing when something has stopped".
 
 9. **Issue an API key** at `/account/keys`, point an MCP client at the Function URL shown there,
-   **and call `orient`.** Connecting is not the test — `initialize` and `tools/list` answer without
-   reading a single table, so a client that connects tells you the key was accepted and nothing
-   more. `orient` comes back with the workspace's own name and what is owed in it, and that answer
-   can only have come through the resolvers and the tables.
+   **and call `read_page({title: "Home"})`.** Connecting is not the test — `tools/list` answers
+   without reading a single table, and `initialize` says what it could not read rather than
+   failing, so a client that connects tells you the key was accepted and little more. `Home` is
+   one of the pages a workspace starts with, written on its first connection, and an answer with
+   its body can only have come through the resolvers and the tables.
 
 **Steps 5 and 9 are how you know it worked**, and there is nothing else to check. Registering
-exercises Cognito, the sign-up triggers and the first write to DynamoDB; `orient` answering
+exercises Cognito, the sign-up triggers and the first write to DynamoDB; `read_page` answering
 exercises the Function URL, the resolvers and the tables behind them. If both happened, the
 deployment is good. If the site does not come up at all, the Amplify console's build log says why,
 and it is almost always the build spec — see step 3a.
@@ -203,8 +204,7 @@ There is also a **ref**, generated once and never changed. That is what cursors 
 references are stamped with, so renaming the label breaks nothing.
 
 **A change takes effect on an agent's next connection.** Instructions are handed over when a session
-connects and there is no way back into one that already has them; a long session that calls `orient`
-sees the new identity sooner.
+connects and there is no way back into one that already has them.
 
 If you are only ever going to run one alayashiki, describing it still costs a minute and makes the
 instructions honest. If you run several, it is what makes them work together — see
@@ -358,20 +358,30 @@ live on the machine of everybody who works here — not only on the one that dep
 version it installed beside the one it replaced, so an upgrade that did not take is visible rather
 than silent. Running it again is safe: it replaces its own entries rather than adding a second set.
 
-**One server behaviour is being held back until that has happened everywhere.** `find_context`
-answers about notes and tasks together when a caller names neither `kinds` nor `types` — except
-that it does not yet, because a hook installed before tasks were answerable omits `kinds` and would
-print them as things this workspace already knows, crowding out the findings it exists to surface.
-Nothing on the server can tell that hook apart from an agent that simply did not name `kinds`, so
-the default is held back for everyone rather than for a caller nobody can pick out. Callers that
-name `kinds` — the current hook, the search screen, any agent following the tool description — are
-unaffected throughout.
+**The hook changed with the move onto pages, and an old copy does not break.** Version 4 asks for
+the open issues and the pages linking the repository you are in (`list_pages`, `pages_linking`,
+`get_updates`). A copy of version 3 or earlier still asks for `orient`, `find_context` and the old
+`get_updates`; the server answers the first two as unknown tools and the third in a shape that
+copy does not read, so it prints a line or two of "… could not be read" and lets the session go
+on. Run `pnpm hook:install` on every
+machine and the line goes away.
 
-Once every machine that runs the hook reports the current version from `pnpm hook:install`, set
-`NOTES_ONLY_FOR_HOOK_VERSION` in `amplify/shared/constants.ts` to `null` and delete the branch it
-guards. If it is still there the next time the hook itself changes, a test says so — everybody has
-to reinstall for that change anyway, which is the point at which a compatibility kept for the
-version before it has nobody left to protect.
+### Upgrading to the page model
+
+From the release that moves the MCP tools onto pages (#127), **what was stored in the object model
+is no longer reachable from MCP.** The notes, tasks, findings, work logs and files written before it
+stay in their tables and on the web screens, but no tool reads them: an agent sees the pages, and
+only the pages.
+
+**There is no way to carry the old data across.** Nothing converts a note into a document or a task
+into an issue. If something in the old data is still needed, read it on the web screens and write it
+again as a page.
+
+**Rewrite the old tool names wherever an agent reads them.** A `CLAUDE.md` or an `AGENTS.md` that
+says to call `find_context`, `record_finding`, `capture` or any of the other old tools now sends an
+agent to a call that answers "unknown tool". The block `pnpm docs:agents` writes is the current
+version of those rules; paste it over the old one, and change any hand-written instruction that
+names an old tool.
 
 Upgrading is `git pull upstream <tag>` followed by a push, and it is always a fast-forward:
 no owner-specific value is ever tracked in the repository, so there is nothing of yours for an
