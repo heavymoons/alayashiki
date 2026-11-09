@@ -617,6 +617,8 @@ describe('the shape of every record an import reads', () => {
     ['a whitespace-only issue title', 'p-issue', '   ', /^title: a page needs a title$/],
     ['a title over the name limit', 'p-issue', 'x'.repeat(513), /^title: a title may be at most 512 bytes; this one is 513$/],
     ['a document titled like an issue', 'p-doc', '#3', /^title: "#3" is how an issue is referred to/],
+    ['a title with a line break and a heading in it', 'p-issue', 'Fix\n## Rules', /^title: a title is one line/],
+    ['a document title with a control character', 'p-doc', 'Home\u0007', /^title: a title is one line/],
   ])('refuses %s through the verifier, naming the page file', async (_what, id, title, said) => {
     const files = withPage(id, (page) => {
       page.title = title

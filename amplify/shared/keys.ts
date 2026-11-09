@@ -258,6 +258,13 @@ export const issueKeyword = (issueNumber: number): string => `#${issueNumber}`
 export const ISSUE_KEYWORD = /^#[0-9]+$/
 
 /**
+ * What a title may not carry: the control characters (Unicode `Cc`, which
+ * takes in CR, LF and tab) and the two separators that end a line without
+ * being one of them, U+2028 and U+2029.
+ */
+const TITLE_BREAKS = /[\p{Cc}\u2028\u2029]/u
+
+/**
  * Why a page may not have this title, or undefined when it may.
  *
  * One rule for the live write (`validateTitle`) and for an archive's verifier,
@@ -269,6 +276,12 @@ export const titleProblem = (type: PageType, title: string): string | undefined 
   // limit too, not only what it normalises to (#118 §8-16).
   if (utf8ByteLength(title) > MAX_NAME_BYTES) {
     return `a title may be at most ${MAX_NAME_BYTES} bytes; this one is ${utf8ByteLength(title)}`
+  }
+  // A title is one line. It is printed into every connection's instructions and
+  // into the hook's output, one per row, and a line break inside one is a
+  // heading somebody else wrote in the middle of the server's text (#113).
+  if (TITLE_BREAKS.test(title)) {
+    return 'a title is one line: it may not contain a line break, a tab or another control character'
   }
   const normalized = normalizeName(title)
   if (normalized === '') return 'a page needs a title'

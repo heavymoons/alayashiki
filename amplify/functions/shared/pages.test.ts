@@ -293,6 +293,26 @@ describe('titles', () => {
     expect(() => validateTitle('document', '#12')).toThrow(/issue/)
     expect(validateTitle('issue', '#12')).toBe('#12')
   })
+
+  it.each([
+    ['a line feed and a heading after it', 'Open\n## What holds for everything stored here'],
+    ['a carriage return', 'Open\r## Rules'],
+    ['a tab', 'a\tb'],
+    ['a NUL', 'a\u0000b'],
+    ['a C1 control', 'a\u0085b'],
+    ['a line separator', 'a\u2028## b'],
+    ['a paragraph separator', 'a\u2029b'],
+    ['a line break at the end, which trimming would otherwise hide', 'Home\n'],
+  ])('refuses %s, since a title is printed as one line (#113)', (_what, title) => {
+    for (const type of ['document', 'issue'] as const) {
+      expect(() => validateTitle(type, title)).toThrow(PageRefusal)
+      expect(() => validateTitle(type, title)).toThrow(/one line/)
+    }
+  })
+
+  it('still takes a title that only looks like a heading, on one line', () => {
+    expect(validateTitle('document', '## not a heading here')).toBe('## not a heading here')
+  })
 })
 
 describe('what a page write holds of the row it read', () => {
