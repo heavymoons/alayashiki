@@ -21,17 +21,15 @@ const caller = { actorId: 'member-1', agent: 'test', keyId: 'key-1', token: 'tok
 
 const content = '日本語の本文です。マルチバイト文字は一文字が三バイトになります。'
 const args = {
-  anchors: ['repo:example'],
-  type: 'review',
+  type: 'document',
   title: '日本語のタイトル',
   content,
-  holds: 'here',
-  subject: 'subject',
+  resolvesComments: ['c-1'],
 }
 
 const call = () =>
   dispatch(
-    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'record_finding', arguments: args } },
+    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'write_page', arguments: args } },
     caller,
     'req-1',
     0,
@@ -54,7 +52,7 @@ describe('mcp.tool log carries argumentBytes', () => {
   it('counts the UTF-8 bytes of string arguments and leaves the values out', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {})
     callAppSync.mockResolvedValue({
-      recordFinding: { objectId: 'note-1', revisionId: 'rev-1', updatedAt: 'now' },
+      writePage: { pageId: 'page-1', revisionId: 'rev-1', updatedAt: 'now', indexed: true, created: true },
     })
 
     await call()
@@ -64,7 +62,7 @@ describe('mcp.tool log carries argumentBytes', () => {
     expect(entry.status).toBe('ok')
     expect(entry.argumentBytes.content).toBe(Buffer.byteLength(content))
     expect(entry.argumentBytes.title).toBe(Buffer.byteLength(args.title))
-    expect(entry.argumentBytes).not.toHaveProperty('anchors')
+    expect(entry.argumentBytes).not.toHaveProperty('resolvesComments')
     expect(line).not.toContain(content)
   })
 

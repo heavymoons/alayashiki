@@ -1,25 +1,28 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import {
-  CAPTURE_MAX_TITLE_LENGTH,
+  MAX_HOME_BYTES,
   MAX_IDENTITY_BYTES,
   MAX_INSTRUCTIONS_BYTES,
-  MAX_OWED_BYTES,
-  MAX_OWED_CONTINUATION_BYTES,
-  MAX_OWED_LINE_BYTES,
+  MAX_ISSUE_CONTINUATION_BYTES,
+  MAX_ISSUE_LINE_BYTES,
+  MAX_NAME_BYTES,
+  MAX_PAGE_CONTENT_BYTES,
+  MAX_RULES_BYTES,
   MAX_WORKSPACE_DESCRIPTION_BYTES,
+  OPEN_ISSUES_SHOWN,
 } from './constants'
 import { MAX_PROJECT_SCOPE, descriptionBytes, validateWorkspaceDescription } from './decisions'
-import { renderInstructions } from './guidance'
+import { HOME_DELIMITER, renderInstructions } from './guidance'
 
 /**
  * What the largest input anybody may legitimately supply renders to.
  *
  * A budget written as a number is a wish. This builds the payload from the
  * limits every other part of the system enforces — a description at exactly
- * `MAX_WORKSPACE_DESCRIPTION_BYTES`, five owed rows per list with titles at the
- * cap, continuation lines carrying real cursors, guides and vocabulary — and
- * runs it through the renderer that a session actually gets.
+ * `MAX_WORKSPACE_DESCRIPTION_BYTES`, ten open issues with titles at the name
+ * limit, a continuation carrying a real cursor, and a Home as long as a page
+ * may be — and runs it through the renderer that a session actually gets.
  *
  * In Japanese and with emoji, because both are where a byte budget written as a
  * character count comes apart: a kanji is three bytes and an emoji is a
@@ -50,70 +53,43 @@ const IDENTITY = {
   describedAt: '2026-08-30T00:00:00.000Z',
 }
 
-/** A title as long as `capture` will take, in the script that costs most. */
-const LONG_TITLE = `${'漢'.repeat(CAPTURE_MAX_TITLE_LENGTH - 1)}🌸`
+/** A title as long as a page title may be, in the script that costs most. */
+const LONG_TITLE = `${'漢'.repeat(Math.floor(MAX_NAME_BYTES / 3) - 2)}🌸`
 
 /** A sealed cursor is base64 of a whole `ExclusiveStartKey`: a few hundred bytes. */
 const CURSOR = `!${'QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo'.repeat(12)}`
 
-const owedRows = (prefix: string) =>
-  Array.from({ length: 5 }, (_, i) => `- [next] ${prefix}-${i} — ${LONG_TITLE} (due 2026-12-31)`)
+const ISSUES = {
+  rows: Array.from({ length: OPEN_ISSUES_SHOWN }, (_, i) => ({
+    issueNumber: 100_000_000 + i,
+    title: LONG_TITLE,
+    updatedAt: '2026-08-30T00:00:00.000Z',
+  })),
+  cursor: CURSOR,
+}
 
-const OWED = [
-  {
-    heading: 'Addressed to you',
-    lines: owedRows('mine'),
-    continuation: '- … more: list_tasks({mine: true, status: "next"}) or "waiting"',
-  },
-  {
-    heading: 'Offered to agents — claim_task one of these before starting it',
-    lines: owedRows('free'),
-    continuation: `- … more: list_tasks({tags: ["context:agent"], status: "next", unheld: true, cursor: "${CURSOR}"})`,
-  },
-  {
-    heading: 'Waiting to be sorted — longest first',
-    lines: owedRows('inbox'),
-    continuation: '- … more: list_tasks({status: "inbox"})',
-  },
-]
+/** A Home as long as any page may be. */
+const HOME = { content: `# 規約\n\n${'長い本文🌸'.repeat(Math.floor(MAX_PAGE_CONTENT_BYTES / bytes('長い本文🌸')) - 1)}` }
 
-/** Guides at their cap, plus two full pages of recent rows and a vocabulary. */
-const CONTEXT = [
-  { heading: `Workspace guide: ${LONG_TITLE}`, lines: ['get_object: guide-workspace'] },
-  { heading: `Your guide: ${LONG_TITLE}`, lines: ['get_object: guide-member-1'] },
-  {
-    heading: 'What you worked on recently',
-    lines: Array.from({ length: 15 }, (_, i) => `- ${LONG_TITLE} [repo:example.com/acme/b topic:予算 ${i}]`),
-  },
-  {
-    heading: 'What others changed recently',
-    lines: Array.from({ length: 15 }, (_, i) => `- ${LONG_TITLE} [repo:example.com/acme/b topic:予算 ${i}]`),
-  },
-  {
-    heading: 'Tags in use — prefer these over new ones',
-    lines: Array.from({ length: 12 }, (_, n) =>
-      `- ns${n}: ${Array.from({ length: 25 }, (_, i) => `ns${n}:とても長いタグの名前${i} (${i})`).join(', ')}`,
-    ),
-  },
-]
+const NOW = new Date('2026-09-02T00:00:00.000Z')
 
 const identityBlockOf = (rendered: string) => rendered.split('\n\n## ')[0]!
 
 describe('the largest payload anybody may legitimately produce', () => {
-  const rendered = renderInstructions({ identity: IDENTITY, owed: OWED, context: CONTEXT })
+  const rendered = renderInstructions({ identity: IDENTITY, issues: ISSUES, home: HOME, now: NOW })
 
   it('is built from an input the rest of the system would actually accept', () => {
     // Otherwise this proves a budget against a workspace that could not exist.
     expect(descriptionBytes(IDENTITY)).toBeLessThanOrEqual(MAX_WORKSPACE_DESCRIPTION_BYTES)
-    // And near it. A fixture that quietly shrank would keep passing while
-    // proving the budget against a description nobody would ever write.
     expect(descriptionBytes(IDENTITY)).toBeGreaterThan(MAX_WORKSPACE_DESCRIPTION_BYTES - 80)
     expect(() =>
       validateWorkspaceDescription({ label: LABEL, purpose: 'project', projectScope: SCOPE }),
     ).not.toThrow()
+    expect(bytes(LONG_TITLE)).toBeLessThanOrEqual(MAX_NAME_BYTES)
+    expect(bytes(LONG_TITLE)).toBeGreaterThan(MAX_NAME_BYTES - 8)
+    expect(bytes(HOME.content)).toBeLessThanOrEqual(MAX_PAGE_CONTENT_BYTES)
     // And from something big enough to be worth asking about.
-    expect(bytes([...OWED.flatMap((s) => s.lines), ...CONTEXT.flatMap((s) => s.lines)].join('\n')))
-      .toBeGreaterThan(MAX_INSTRUCTIONS_BYTES)
+    expect(bytes(HOME.content)).toBeGreaterThan(MAX_INSTRUCTIONS_BYTES)
   })
 
   it('fits what a client will carry', () => {
@@ -135,36 +111,49 @@ describe('the largest payload anybody may legitimately produce', () => {
     expect(rendered).toContain('narrowest connected workspace')
   })
 
-  it('keeps every continuation line, cursor intact', () => {
-    // What went is reachable only through these, so they outlive the rows.
-    for (const section of OWED) expect(rendered).toContain(section.continuation)
+  it('keeps every issue it was handed, and the continuation with its cursor intact', () => {
+    for (const row of ISSUES.rows) expect(rendered).toContain(`#${row.issueNumber} `)
+    expect(rendered).toContain(`cursor: "${CURSOR}"`)
   })
 
-  it('cuts a long row without splitting a character', () => {
-    const row = rendered.split('\n').find((line) => line.startsWith('- [next]'))!
-    expect(bytes(row)).toBeLessThanOrEqual(MAX_OWED_LINE_BYTES)
-    expect(row.endsWith('…')).toBe(true)
+  it('cuts a long row without splitting a character, and keeps when it moved', () => {
+    const row = rendered.split('\n').find((line) => line.startsWith('- #100000000 '))!
+    expect(bytes(row)).toBeLessThanOrEqual(MAX_ISSUE_LINE_BYTES)
+    expect(row).toContain('…')
+    expect(row.endsWith('(updated 3d ago)')).toBe(true)
     // A surrogate half survives `Buffer.byteLength` and shows up here.
     expect(row).not.toContain('�')
     expect(Buffer.from(row, 'utf8').toString('utf8')).toBe(row)
   })
 
-  it('gives back context rather than anything above it', () => {
-    // The tail of context is what pays for the rest: the vocabulary first, then
-    // recent activity. The guides are the last of it to go.
-    expect(rendered).not.toContain('Tags in use')
+  it('cuts Home at its budget, behind the line that says whose it is, and says how to read the rest', () => {
+    const home = rendered.slice(rendered.indexOf('## Home'))
+    expect(home).toContain(HOME_DELIMITER)
+    expect(home.indexOf(HOME_DELIMITER)).toBeLessThan(home.indexOf('# 規約'))
+    expect(bytes(home)).toBeLessThanOrEqual(MAX_HOME_BYTES + 400)
+    expect(home).toContain('read_page({title: "Home"})')
+    expect(home).not.toContain('�')
   })
 })
 
 describe('the caps that make that arithmetic hold', () => {
   it('leaves a continuation line room for a real cursor', () => {
-    expect(MAX_OWED_CONTINUATION_BYTES).toBeGreaterThan(bytes(CURSOR))
+    expect(MAX_ISSUE_CONTINUATION_BYTES).toBeGreaterThan(bytes(CURSOR))
   })
 
   it('bounds a description tightly enough for the identity block it renders to', () => {
     // The gap is the fixed text around it: the heading, the ref, the readers
     // line and the sentence about what a purpose is not.
     expect(MAX_WORKSPACE_DESCRIPTION_BYTES).toBeLessThan(MAX_IDENTITY_BYTES)
+  })
+
+  it('fits every part at its cap inside the ceiling, so nothing has to give way today', () => {
+    // A heading and a sentence beside each part, generously.
+    const around = 600
+    const issues = OPEN_ISSUES_SHOWN * (MAX_ISSUE_LINE_BYTES + 1) + MAX_ISSUE_CONTINUATION_BYTES
+    expect(MAX_IDENTITY_BYTES + MAX_RULES_BYTES + issues + MAX_HOME_BYTES + around * 3).toBeLessThanOrEqual(
+      MAX_INSTRUCTIONS_BYTES,
+    )
   })
 })
 
@@ -182,7 +171,7 @@ describe('a workspace whose description is over the limit', () => {
     ...IDENTITY,
     projectScope: Array.from({ length: MAX_PROJECT_SCOPE }, (_, i) => `${i}-${'長'.repeat(60)}`),
   }
-  const rendered = renderInstructions({ identity: OVERSIZE, owed: OWED, context: CONTEXT })
+  const rendered = renderInstructions({ identity: OVERSIZE, issues: ISSUES, home: HOME, now: NOW })
   const identity = identityBlockOf(rendered)
 
   it('is the state this is about', () => {
@@ -201,14 +190,11 @@ describe('a workspace whose description is over the limit', () => {
   })
 
   it('closes what the scope would have decided, rather than only noting it', () => {
-    // Display alone leaves an agent to carry on placing things by a scope it
-    // cannot read.
     expect(identity).toContain('do not decide from its scope')
     expect(identity).toContain('/admin/settings')
   })
 
   it('does not reuse the wording for a workspace nobody has described', () => {
-    // That one says to treat this as the only workspace you are connected to.
     expect(identity).not.toContain('the only one you are connected to')
     expect(identity).not.toContain('has not been described yet')
   })
@@ -220,50 +206,48 @@ describe('a workspace whose description is over the limit', () => {
 })
 
 /**
- * More rows than the arithmetic was sized for.
+ * What gives way when the whole does not fit.
  *
- * Five per list fits inside `MAX_OWED_BYTES` with room to spare, which is how
- * the budget was chosen — so the trimming below never runs on what `orient`
- * sends today. It runs the day somebody widens a list, and what it must not do
- * then is take the continuation lines with the rows: those are the only route
- * back to what was dropped.
+ * At today's caps it always fits — the test above holds that — so the order is
+ * exercised under a ceiling made smaller than the parts, which is the day
+ * somebody widens one of them. Home goes first, then issue rows from the end,
+ * and neither the continuation nor identity and rules go at all.
  */
-describe('an owed list longer than the budget holds', () => {
-  const many = (prefix: string) =>
-    Array.from({ length: 30 }, (_, i) => `- [next] ${prefix}-${i} — ${LONG_TITLE}`)
-  const OVERLONG = OWED.map((section, i) => ({ ...section, lines: many(`s${i}`) }))
-  const rendered = renderInstructions({ identity: IDENTITY, owed: OVERLONG, context: CONTEXT })
-  const owedBlock = rendered.split('## What is owed here')[1]!.split('\n\n## ')[0]!
+describe('a payload larger than the ceiling', () => {
+  const renderUnder = async (ceiling: number) => {
+    vi.resetModules()
+    vi.doMock('./constants', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('./constants')>()),
+      MAX_INSTRUCTIONS_BYTES: ceiling,
+    }))
+    const { renderInstructions: render } = await import('./guidance')
+    const rendered = render({ identity: IDENTITY, issues: ISSUES, home: HOME, now: NOW })
+    vi.doUnmock('./constants')
+    vi.resetModules()
+    return rendered
+  }
 
-  it('is the state this is about', () => {
-    expect(bytes(OVERLONG.flatMap((s) => s.lines).join('\n'))).toBeGreaterThan(MAX_OWED_BYTES)
+  it('shortens Home before it drops an issue', async () => {
+    const whole = renderInstructions({ identity: IDENTITY, issues: ISSUES, home: HOME, now: NOW })
+    const rendered = await renderUnder(bytes(whole) - 1_000)
+    expect(bytes(rendered)).toBeLessThanOrEqual(bytes(whole) - 1_000)
+    for (const row of ISSUES.rows) expect(rendered).toContain(`#${row.issueNumber} `)
+    expect(rendered).toContain('read_page({title: "Home"})')
   })
 
-  it('trims the rows to the budget', () => {
-    expect(bytes(`## What is owed here${owedBlock}`)).toBeLessThanOrEqual(MAX_OWED_BYTES)
-  })
-
-  it('keeps every continuation line, and every heading that owns one', () => {
-    for (const section of OVERLONG) {
-      expect(rendered).toContain(section.continuation)
-      expect(rendered).toContain(section.heading)
-    }
-  })
-
-  it('keeps the head of every list rather than emptying the last one', () => {
-    // Each list is already in the order that puts its most valuable row first,
-    // so the tail is what goes — and a turn each, so no list disappears while
-    // another keeps everything.
-    for (const section of [0, 1, 2]) {
-      expect(rendered).toContain(`s${section}-0`)
-      expect(rendered).not.toContain(`s${section}-29`)
-    }
-  })
-
-  it('still keeps identity and rules whole', () => {
-    const identity = identityBlockOf(rendered)
-    for (const project of SCOPE) expect(identity).toContain(project)
+  it('then drops issue rows from the end, and keeps the continuation, identity and rules', async () => {
+    const whole = renderInstructions({ identity: IDENTITY, issues: ISSUES, home: HOME, now: NOW })
+    // Less than whole minus all of Home's body: Home has nothing left to give.
+    const ceiling = bytes(whole) - MAX_HOME_BYTES - 600
+    const rendered = await renderUnder(ceiling)
+    expect(bytes(rendered)).toBeLessThanOrEqual(ceiling)
+    expect(rendered).toContain(`#${ISSUES.rows[0]!.issueNumber} `)
+    expect(rendered).not.toContain(`#${ISSUES.rows[OPEN_ISSUES_SHOWN - 1]!.issueNumber} `)
+    expect(rendered).toContain(`cursor: "${CURSOR}"`)
+    for (const project of SCOPE) expect(rendered).toContain(project)
     expect(rendered).toContain('Never store credentials')
-    expect(bytes(rendered)).toBeLessThanOrEqual(MAX_INSTRUCTIONS_BYTES)
+    // Home is still named, and still says where the rest is.
+    expect(rendered).toContain(HOME_DELIMITER)
+    expect(rendered).toContain('read_page({title: "Home"})')
   })
 })

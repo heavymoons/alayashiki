@@ -127,7 +127,7 @@ export const readPage = async (
   if (opened.kind === 'ours') {
     const k = opened.k as { pageId?: unknown; commentSk?: unknown }
     if (k.pageId !== pageId || typeof k.commentSk !== 'string') {
-      throw new Error("this cursor is for a different page's comments; pass back the one this page gave you")
+      throw new PageRefusal('invalid', "this cursor is for a different page's comments; pass back the one this page gave you")
     }
     after = k.commentSk
   }
@@ -435,7 +435,7 @@ export const pageHistory = async (
   if (opened.kind === 'ours') {
     const k = opened.k as { pageId?: unknown; positions?: unknown }
     if (k.pageId !== args.pageId) {
-      throw new Error('this cursor is for the history of a different page; pass back the one this page gave you')
+      throw new PageRefusal('invalid', 'this cursor is for the history of a different page; pass back the one this page gave you')
     }
     from = k.positions as AnchorPositions
   }

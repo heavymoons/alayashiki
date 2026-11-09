@@ -147,27 +147,31 @@ afterAll(async () => {
   await dropTables(client, suffix)
 })
 
-/** One `create_object` request, as a client sends it. */
-const request = (id: number) => ({
+/** One `write_page` request, as a client sends it. Each a page of its own, so none of them collides. */
+let batches = 0
+const request = (id: number, batch: number) => ({
   jsonrpc: '2.0',
   id,
   method: 'tools/call',
   params: {
-    name: 'create_object',
-    arguments: { kind: 'note', title: `written in a batch, number ${id}`, content: 'body' },
+    name: 'write_page',
+    arguments: { title: `written in batch ${batch}, number ${id}`, content: 'body' },
   },
 })
 
 const run = async (count: number, msLeft: () => number) => {
   const reads: DdbEvent[] = []
+  const batch = (batches += 1)
   proxy.onRequest = (event) => {
+    // The page block's two reads: the feed index, and the keyword vocabulary.
     if (event.operation === 'Query' && event.index === 'byWorkspaceUpdated') reads.push(event)
+    if (event.operation === 'Query' && event.table === tableName('KeywordStat', suffix)) reads.push(event)
   }
   const response = await mcp(
     {
       requestContext: { http: { method: 'POST' } },
       headers: { authorization: 'Bearer alk_test' },
-      body: JSON.stringify(Array.from({ length: count }, (_unused, index) => request(index + 1))),
+      body: JSON.stringify(Array.from({ length: count }, (_unused, index) => request(index + 1, batch))),
     },
     { getRemainingTimeInMillis: msLeft },
   )
@@ -181,7 +185,13 @@ describe.skipIf(!available)("the batch's decision reaches the database", () => {
 
     // Every write answered. That is the half the timeout would have taken.
     expect(answers).toHaveLength(20)
-    for (const answer of answers) expect(answer).not.toHaveProperty('error')
+    for (const answer of answers) {
+      expect(answer).not.toHaveProperty('error')
+      expect(answer).not.toHaveProperty('result.isError')
+      expect(String((answer as { result?: { content?: { text?: string }[] } }).result?.content?.[0]?.text)).not.toContain(
+        '"lately"',
+      )
+    }
     // And not one read for the news. This is the assertion that the earlier
     // shape could not make: unselecting the field left every one of these in
     // place while the answer looked exactly like this.
@@ -191,6 +201,7 @@ describe.skipIf(!available)("the batch's decision reaches the database", () => {
   it('reads for it when the batch can afford it', async () => {
     const { reads, answers } = await run(2, () => 30_000)
     expect(answers).toHaveLength(2)
+    for (const answer of answers) expect(answer).not.toHaveProperty('result.isError')
     // The guard is not a permanent brake: two calls in thirty seconds are
     // affordable, and the block is what the whole feature is for.
     expect(reads.length).toBeGreaterThan(0)

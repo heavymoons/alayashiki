@@ -294,6 +294,34 @@ User Pool が呼ぶ関数は data 参照を持たない形で auth スタック�
 これは設計そのものとも一致します。書き込みは data API を通り、トリガーは MCP ハンドラと同じく
 その API のクライアントである、という形です。
 
+## MCP の面
+
+エージェントは [amplify/functions/mcp/](amplify/functions/mcp/) から alayashiki に届き、#127 から先は
+ページのツールだけが出ています。`read_page`、`write_page`、`comment_on_page`、`set_page_status`、
+`set_comment_status`、`delete_page`、`page_history`、`list_pages`、`pages_linking`、`list_keywords`、
+`get_updates` の11個です。どれも [page-resolvers.ts](amplify/functions/objects/page-resolvers.ts) の
+GraphQL フィールド1つに対応し、[tools.ts](amplify/functions/mcp/tools.ts) の手書きの文書で送られ、
+`MCP_DOCUMENTS` にそのフィールド名で登録されています。`seedPages` はフィールドですがツールではなく、
+`initialize` が呼びます。
+
+- **オブジェクトの resolver は残っています。** 呼ぶのは Web の画面だけです。MCP からはもうオブジェクトの
+  テーブルを読まず、オブジェクトのフィールドは `lately` を組み立てません（画面には送らないため）。
+- **`lately` が付くのは5つのフィールド**、[decisions.ts](amplify/shared/decisions.ts) の
+  `PAGE_FIELDS_CARRYING_LATELY` です。作業中にエージェントがするページの書き込み4つと、`pagesLinking`。
+  `tools.test.ts` が `MCP_DOCUMENTS` を歩いて、この一覧と、それを選ぶ文書とを揃えます。
+- **`initialize`** は最初に `seedPages` を呼び、その答えがどうでも先へ進みます（ログは
+  `mcp.seed_failed`）。次に、自己紹介、開いている issue、`Home` を並べて読みます。instructions は
+  自己紹介、開いている issue、[guidance.ts](amplify/shared/guidance.ts) の規則、メンバーが書いたと示す
+  区切りの行の後ろの `Home` の本文の順で、`MAX_INSTRUCTIONS_BYTES` に収めます。読めなかったものは、
+  その節が1行でそう書きます。
+- **メンバーが書いた文字列を1行で出すとき**——instructions の issue のタイトル、フックのタイトルと
+  snippet——は [content.ts](amplify/shared/content.ts) の `oneLine` を通します。フックは単独で
+  インストールされるので、その写しを持っています（#113）。タイトル自体も1行です。`titleProblem` が
+  制御文字を拒否し、live の書き込みにも import にも効きます。
+
+`amplify/functions/mcp/pages.integration.test.ts` は、すべてのツールを JSON-RPC の要求から DynamoDB
+Local まで通して戻します。AppSync の代わりに、各文書が選んだものだけを残す中継を置いています。
+
 ## スキーマ変更の代償
 
 pull して install すれば、起動中の sandbox が再デプロイします。
@@ -477,8 +505,8 @@ archive は残ります。archive は、新しい deployment へ読み戻せる�
 期日はもともと瞬間でした。`new Date("2026-09-02")` は UTC の0時なので、タスク画面は
 `2026-09-02T00:00:00.000Z` を保存していました——東京では露見せず、カリフォルニアでは**9月1日**に
 見えます。いまは `YYYY-MM-DD` で、**形と、その日が実在すること**の両方を、期日を書ける3つの入口
-すべてで検証します。`createObject` / `updateObject` / `clarifyTask`——MCP の `create_object` と
-`clarify_task`、ブラウザのタスク画面です。
+すべてで検証します。`createObject` / `updateObject` / `clarifyTask`——ツールがページに移るまでは MCP の
+`create_object` と `clarify_task`、そしてブラウザのタスク画面です。
 
 順序は上と同じ形で、こちらのほうが短くなります。ここでは「無いこと」を根拠に動くものが無いからです。
 

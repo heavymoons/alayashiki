@@ -40,3 +40,30 @@ export const clampBytes = (text: string, budget: number): string => {
   }
   return `${kept}\u2026`
 }
+
+/**
+ * What breaks a line, or hides what follows it: the control characters
+ * (Unicode `Cc`, CR, LF and tab among them) and the two separators that end a
+ * line without being one of them.
+ */
+const LINE_BREAKING = /[\p{Cc}\u2028\u2029]+/gu
+
+/**
+ * A string a member wrote, made safe to print as one line of text the server
+ * wrote around it (#113).
+ *
+ * Every control character and line separator becomes a space, runs of space
+ * become one, and the result is cut to `budget` bytes. Folded onto one line, a
+ * title can no longer start a line of its own — so it cannot be a heading, a
+ * list item or a rule in somebody else's instructions; whatever it says, it
+ * says inside the row the server put it in.
+ *
+ * The one function for every such string: the instructions' issue rows, and —
+ * as a copy in `scripts/alayashiki-hook.mjs`, which is installed on its own and
+ * can import nothing — the hook's rows and snippets. The hook's tests hold that
+ * copy to the same inputs as this one's.
+ */
+export const oneLine = (text: string, budget?: number): string => {
+  const flat = text.replace(LINE_BREAKING, ' ').replace(/\s+/g, ' ').trim()
+  return budget === undefined ? flat : clampBytes(flat, budget)
+}

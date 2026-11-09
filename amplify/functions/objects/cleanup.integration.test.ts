@@ -80,22 +80,6 @@ const identity = { sub: member }
 const call = (typeName: string, fieldName: string, args: Record<string, unknown>) =>
   handler({ typeName, fieldName, arguments: args, identity })
 
-/**
- * The same call made by an agent rather than by a person at a screen.
- *
- * The block of recent activity and vocabulary is answered only to a caller
- * whose one window on the workspace is this answer — an agent, reaching the API
- * under an IAM identity no browser can obtain. The two tests below are about
- * what that block may name, so they have to be made by somebody who gets one.
- */
-const asAgent = (fieldName: string, args: Record<string, unknown>) =>
-  handler({
-    typeName: 'Mutation',
-    fieldName,
-    arguments: { ...args, actorId: member },
-    identity: { userArn: 'arn:aws:sts::111122223333:assumed-role/alayashiki-mcp/session' },
-  })
-
 type Written = { objectId: string; revisionId: string }
 
 const create = (title: string, tags: string[]) =>
@@ -630,35 +614,6 @@ describe.skipIf(!available)('what a reader is told while a job is open', () => {
     for (const subject of subjects) expect(named).not.toContain(subject)
   })
 
-  /**
-   * The newest route to this table, and the one nobody asks for.
-   *
-   * The block a write answers with carries the vocabulary unasked, to every
-   * agent, on every write. A tag that leaked through it would be handed out by
-   * the widest reader this table has — and for a purge job it is the string
-   * itself that is being destroyed, so the leak would be the thing the purge
-   * exists to prevent, arriving through a door opened after it.
-   */
-  it('leaves the tags out of the block a write answers with', async () => {
-    const subjects = manySubjects('lately')
-    await create('a tag nothing is destroying', ['topic:lately-survivor'])
-    await stalled('withheld', subjects)
-
-    const answer = (await asAgent('createObject', {
-      kind: 'note',
-      title: 'a write while a job is open',
-      content: 'body',
-    })) as unknown as { objectId: string; lately?: { vocabulary?: { tags: { tag: string }[] }[] } }
-
-    const named = (answer.lately?.vocabulary ?? []).flatMap((group) =>
-      group.tags.map((entry) => entry.tag),
-    )
-    // The block really is answering with a vocabulary here — otherwise every
-    // assertion below would hold against an answer that named nothing at all.
-    expect(named).toContain('topic:lately-survivor')
-    for (const subject of subjects) expect(named).not.toContain(subject)
-  })
-
   it('leaves the tags and their pairs out of reviewVocabulary', async () => {
     const subjects = manySubjects('reviewing')
     await stalled('withheld', subjects)
@@ -820,33 +775,6 @@ describe.skipIf(!available)('what a reader is told while a job is open', () => {
     }
     expect(oriented.vocabulary).toEqual([])
     expect(oriented.inbox).toBeDefined()
-
-    await done()
-  })
-
-  it('drops the vocabulary out of a write\'s block rather than naming part of it', async () => {
-    // The same choice `orient` and `listTags` make, on the route that reaches
-    // furthest. What must not happen beside it is the write losing its answer:
-    // the news is optional and the revision id is not.
-    const done = await crowd()
-
-    const answer = (await asAgent('createObject', {
-      kind: 'note',
-      title: 'a write while the list is too long to read',
-      content: 'body',
-    })) as unknown as {
-      objectId: string
-      revisionId: string
-      lately?: { recent: unknown[]; vocabulary?: unknown }
-    }
-
-    expect(answer.objectId).toBeDefined()
-    expect(answer.revisionId).toBeDefined()
-    // Absent, not empty: half a list is what this refuses to send.
-    expect(answer.lately?.vocabulary).toBeUndefined()
-    // And the other half is unaffected — this is one part of an answer giving
-    // way, not the answer.
-    expect(answer.lately?.recent.length).toBeGreaterThan(0)
 
     await done()
   })

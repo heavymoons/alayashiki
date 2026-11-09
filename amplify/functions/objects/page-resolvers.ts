@@ -216,6 +216,9 @@ const summary = (page: Item) => ({
   status: String(page.status),
   title: String(page.title),
   issueNumber: issueNumberOf(page),
+  // What the page links, so a reader of a listing or of the feed can tell
+  // which of these are about the work in front of it without opening each.
+  keywords: Array.isArray(page.keywords) ? page.keywords.map(String) : [],
   snippet: text(page, 'snippet'),
   contentBytes: Number(page.contentBytes ?? 0),
   currentRevisionId: String(page.currentRevisionId),

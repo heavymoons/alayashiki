@@ -56,29 +56,30 @@ const caller = { keyId: 'key-1', token: 'alk_x', actorId: 'member-1', agent: 'te
 
 /** One row of news, made of whatever the test needs it to be made of. */
 const lately = (filler: string) => ({
-  readWith: 'read one in full with get_object',
+  readWith: 'read one in full with read_page',
+  cutShort: false,
   recent: [
     {
-      objectId: 'object-1',
-      kind: 'note',
+      pageId: 'page-1',
+      type: 'document',
       title: 'what somebody else wrote',
+      status: 'active',
       snippet: filler,
-      tags: ['topic:x'],
       updatedAt: '2026-09-10T00:00:00.000Z',
     },
   ],
-  vocabulary: [{ namespace: 'topic', tags: [{ tag: 'topic:x', count: 3 }] }],
+  vocabulary: [{ keyword: 'topic:x', count: 3 }],
 })
 
 /**
  * What a tool actually hands back, which is not what this file used to pretend.
  *
  * `callAppSync` returns `payload.data`, and a tool returns that unchanged — so
- * the value is `{ createObject: { objectId, revisionId, lately } }`, with the
- * block **inside** the root field rather than beside it. The earlier fixture
- * here was `{ objectId, revisionId, lately }`, which is a shape production
- * never writes, and every assertion below passed against it while the rule it
- * was checking found nothing to drop on a single real answer.
+ * the value is `{ writePage: { pageId, revisionId, lately } }`, with the block
+ * **inside** the root field rather than beside it. An earlier fixture here was
+ * flat, which is a shape production never writes, and every assertion below
+ * passed against it while the rule it was checking found nothing to drop on a
+ * single real answer.
  *
  * That is the eleventh time in this repository's recent history that a test has
  * agreed with the code by being handed the shape the code was looking for. The
@@ -87,10 +88,12 @@ const lately = (filler: string) => ({
  * function that builds it — here, `callAppSync`'s own return.
  */
 const written = (filler: string) => ({
-  createObject: {
-    objectId: 'object-9',
+  writePage: {
+    pageId: 'page-9',
     revisionId: 'revision-9',
     updatedAt: '2026-09-10T00:00:01.000Z',
+    indexed: true,
+    created: true,
     lately: lately(filler),
   },
 })
@@ -100,7 +103,7 @@ const written = (filler: string) => ({
  *
  * Written as "the single key" rather than as the name of one, because that is
  * the property the shape actually has — a document here names one root field —
- * and naming `createObject` would have let the `get_object` case below quietly
+ * and naming `writePage` would have let the `read_page` case below quietly
  * read the wrapper instead of the answer.
  */
 const root = (value: Record<string, unknown>) => {
@@ -121,27 +124,27 @@ const answered = (response: unknown): Record<string, unknown> => {
   return JSON.parse(String(result?.content?.[0]?.text)) as Record<string, unknown>
 }
 
-const createObject = { kind: 'note', title: 't', content: 'c' }
+const writePage = { title: 't', content: 'c' }
 
 describe('the block comes off before the confirmation of a write does', () => {
   it('is there when the payload has room for it', async () => {
     callAppSync.mockResolvedValue(written('an ordinary snippet'))
-    const response = await dispatch(call(1, 'create_object', createObject), caller, 'r-1', 0, 1_000_000)
+    const response = await dispatch(call(1, 'write_page', writePage), caller, 'r-1', 0, 1_000_000)
     expect(root(answered(response))).toHaveProperty('lately')
-    expect(root(answered(response)).objectId).toBe('object-9')
+    expect(root(answered(response)).pageId).toBe('page-9')
   })
 
   it('comes off, and the revision id stays, when it does not', async () => {
     callAppSync.mockResolvedValue(written('x'.repeat(20_000)))
-    const full = await dispatch(call(1, 'create_object', createObject), caller, 'r-1', 0, 10 ** 9)
+    const full = await dispatch(call(1, 'write_page', writePage), caller, 'r-1', 0, 10 ** 9)
     const room = payloadCost(full) - 1
 
-    const response = await dispatch(call(1, 'create_object', createObject), caller, 'r-1', 0, room)
+    const response = await dispatch(call(1, 'write_page', writePage), caller, 'r-1', 0, room)
     const value = root(answered(response))
     expect(value).not.toHaveProperty('lately')
     // The half that mattered. This is a write that happened; the caller cannot
     // be left without the token that names it.
-    expect(value).toMatchObject({ objectId: 'object-9', revisionId: 'revision-9' })
+    expect(value).toMatchObject({ pageId: 'page-9', revisionId: 'revision-9' })
     expect(payloadCost(response)).toBeLessThanOrEqual(room)
   })
 
@@ -157,7 +160,7 @@ describe('the block comes off before the confirmation of a write does', () => {
    */
   it('measures the payload rather than the body, for content made of quotes and newlines', async () => {
     callAppSync.mockResolvedValue(written('"\n'.repeat(10_000)))
-    const full = await dispatch(call(1, 'create_object', createObject), caller, 'r-1', 0, 10 ** 9)
+    const full = await dispatch(call(1, 'write_page', writePage), caller, 'r-1', 0, 10 ** 9)
 
     const body = Buffer.byteLength(JSON.stringify(full), 'utf8')
     const payload = payloadCost(full)
@@ -165,14 +168,14 @@ describe('the block comes off before the confirmation of a write does', () => {
     expect(payload).toBeGreaterThan(body * 1.2)
 
     // Room by the body's reckoning, and not by the payload's.
-    const response = await dispatch(call(1, 'create_object', createObject), caller, 'r-1', 0, body)
+    const response = await dispatch(call(1, 'write_page', writePage), caller, 'r-1', 0, body)
     expect(root(answered(response))).not.toHaveProperty('lately')
-    expect(root(answered(response)).objectId).toBe('object-9')
+    expect(root(answered(response)).pageId).toBe('page-9')
   })
 
   it('leaves an answer that never carried one exactly as it was', async () => {
-    callAppSync.mockResolvedValue({ readObject: { objectId: 'object-9', content: 'z'.repeat(1_000) } })
-    const response = await dispatch(call(1, 'get_object', { objectId: 'object-9' }), caller, 'r-1', 0, 10)
+    callAppSync.mockResolvedValue({ readPage: { pageId: 'page-9', content: 'z'.repeat(1_000) } })
+    const response = await dispatch(call(1, 'read_page', { pageId: 'page-9' }), caller, 'r-1', 0, 10)
     // Nothing to give way, so nothing does: this is an answer that is large on
     // its own, which is a different problem with an answer of its own below.
     expect(root(answered(response)).content).toHaveLength(1_000)
@@ -194,16 +197,16 @@ describe('across a batch, the news is what gives way', () => {
     // the caller asked for — so by the time the write is answered the room is
     // nearly gone.
     callAppSync.mockImplementation(async (query: string) => {
-      if (String(query).includes('readObject')) {
+      if (String(query).includes('readPage(')) {
         return {
-          readObject: { objectId: 'object-1', content: 'z'.repeat(MAX_RESPONSE_PAYLOAD_BYTES - 400_000) },
+          readPage: { pageId: 'page-1', content: 'z'.repeat(MAX_RESPONSE_PAYLOAD_BYTES - 400_000) },
         }
       }
       return written('"\n'.repeat(fillerBytes))
     })
 
     return answerWithinBody(
-      [call(1, 'get_object', { objectId: 'object-1' }), call(2, 'create_object', createObject)],
+      [call(1, 'read_page', { pageId: 'page-1' }), call(2, 'write_page', writePage)],
       (request, budgetRemaining, ceilingRemaining) =>
         dispatch(request, caller, 'r-1', budgetRemaining, ceilingRemaining),
     )
@@ -214,7 +217,7 @@ describe('across a batch, the news is what gives way', () => {
     expect(responses).toHaveLength(2)
 
     const write = root(answered(responses[1]))
-    expect(write).toMatchObject({ objectId: 'object-9', revisionId: 'revision-9' })
+    expect(write).toMatchObject({ pageId: 'page-9', revisionId: 'revision-9' })
     expect(write).not.toHaveProperty('lately')
     // Not a refusal. That is the outcome this whole mechanism exists to avoid.
     expect(responses[1]).not.toHaveProperty('error')
@@ -225,12 +228,12 @@ describe('across a batch, the news is what gives way', () => {
 
   it('keeps the block when what came before it left room', async () => {
     callAppSync.mockImplementation(async (query: string) => {
-      if (String(query).includes('readObject')) return { readObject: { objectId: 'object-1', content: 'small' } }
+      if (String(query).includes('readPage(')) return { readPage: { pageId: 'page-1', content: 'small' } }
       return written('an ordinary snippet')
     })
 
     const responses = await answerWithinBody(
-      [call(1, 'get_object', { objectId: 'object-1' }), call(2, 'create_object', createObject)],
+      [call(1, 'read_page', { pageId: 'page-1' }), call(2, 'write_page', writePage)],
       (request, budgetRemaining, ceilingRemaining) =>
         dispatch(request, caller, 'r-1', budgetRemaining, ceilingRemaining),
     )
@@ -246,16 +249,16 @@ describe('across a batch, the news is what gives way', () => {
    */
   it('still refuses an answer that does not fit even without one', async () => {
     callAppSync.mockImplementation(async (query: string) => {
-      if (String(query).includes('readObject')) {
+      if (String(query).includes('readPage(')) {
         return {
-          readObject: { objectId: 'object-1', content: 'z'.repeat(MAX_RESPONSE_PAYLOAD_BYTES - 400_000) },
+          readPage: { pageId: 'page-1', content: 'z'.repeat(MAX_RESPONSE_PAYLOAD_BYTES - 400_000) },
         }
       }
-      return { readObject: { objectId: 'object-2', content: 'z'.repeat(MAX_RESPONSE_PAYLOAD_BYTES - 400_000) } }
+      return { readPage: { pageId: 'page-2', content: 'z'.repeat(MAX_RESPONSE_PAYLOAD_BYTES - 400_000) } }
     })
 
     const responses = await answerWithinBody(
-      [call(1, 'get_object', { objectId: 'object-1' }), call(2, 'get_object', { objectId: 'object-2' })],
+      [call(1, 'read_page', { pageId: 'page-1' }), call(2, 'read_page', { pageId: 'page-2' })],
       (request, budgetRemaining, ceilingRemaining) =>
         dispatch(request, caller, 'r-1', budgetRemaining, ceilingRemaining),
     )
@@ -302,7 +305,7 @@ describe('a batch stops asking for the news before the waiting spends it', () =>
     })
 
     const requests = Array.from({ length: count }, (_unused, index) =>
-      call(index + 1, 'create_object', createObject),
+      call(index + 1, 'write_page', writePage),
     )
     const response = await handler(
       {
@@ -323,7 +326,7 @@ describe('a batch stops asking for the news before the waiting spends it', () =>
     // never returns loses every confirmation in it, not the last one.
     expect(answers).toHaveLength(20)
     for (const answer of answers) {
-      expect(root(answered(answer))).toMatchObject({ objectId: 'object-9' })
+      expect(root(answered(answer))).toMatchObject({ pageId: 'page-9' })
     }
 
     // Some asked, and then it stopped asking. Both halves matter: never asking

@@ -28,13 +28,7 @@ import {
   FINDING_INDEX_COMPLETE_PHASE,
   GUIDE_CHARACTER_CAP,
   LATELY_DEADLINE_MS,
-  LATELY_MAX_BYTES,
-  LATELY_MAX_PAGES,
   LATELY_RESOLVER_RESERVE_MS,
-  LATELY_ROWS_READ,
-  LATELY_ROWS_SHOWN,
-  LATELY_SNIPPET_BYTES,
-  LATELY_TAGS_PER_NAMESPACE,
   MAX_ANCESTOR_HOPS,
   MAX_CONTEXT_ANCHORS,
   MAX_DRIVE_PAGES,
@@ -122,12 +116,9 @@ import {
   attributedActor,
   attributedAgent,
   SUBJECT_PREFIX,
-  belongsInLately,
   carriesLately,
-  carriesPageLately,
   latelyDeadline,
   latelyReachesCaller,
-  packLately,
   wantsLately,
   findingIndexFits,
   findingKeyId,
@@ -138,7 +129,7 @@ import {
   transactionBudgetRefusal,
   validateFinding,
 } from '../../shared/decisions'
-import type { FindingKey, Lately, LatelyNamespace, LatelyRow } from '../../shared/decisions'
+import type { FindingKey, LatelyNamespace } from '../../shared/decisions'
 import {
   addressedTo,
   captureDecided,
@@ -4324,104 +4315,6 @@ const openTasksAfterWrite = async (
   }
 }
 
-/**
- * What has happened here lately, for the answers that carry it.
- *
- * The most recently touched notes and tasks, and the tags in use. Nothing about
- * this call decides what goes in it: there is no cursor, no per-key mark of
- * what was last sent, and no attempt to leave out what the caller wrote itself.
- * Several agents share one API key, so a mark on the key would have them eating
- * each other's news, and only the receiver knows what it has already seen.
- *
- * The caller's own write is therefore not excluded — and is not promised to be
- * here either. `byWorkspaceUpdated` is a global secondary index, so the row
- * this very request wrote may not have reached it yet. Those two are different
- * claims and the tests hold them apart.
- *
- * More rows are read than are shown, because the filter runs after the read:
- * that index carries files, directories and tombstones beside the notes. And
- * more than one page of them, for the same reason taken seriously — a
- * workspace where somebody had just dropped thirty files answered with an empty
- * `recent`, which a reader cannot tell from a workspace where nothing has
- * happened. Those are opposite facts, and telling one of them is the whole
- * point.
- *
- * Bounded rather than "read until five are found": the tail of that index is
- * unbounded and this runs after a write has already committed. When the pages
- * run out with fewer than five in hand, that is said — `cutShort` — rather than
- * answered with a short list that means something else.
- */
-const latelyRows = async (): Promise<{ rows: LatelyRow[]; cutShort: boolean }> => {
-  const rows: LatelyRow[] = []
-  let startKey: Record<string, unknown> | undefined
-
-  for (let page = 0; page < LATELY_MAX_PAGES; page += 1) {
-    const { Items, LastEvaluatedKey } = await client.send(
-      new QueryCommand({
-        TableName: table('OBJECT_TABLE'),
-        IndexName: 'byWorkspaceUpdated',
-        KeyConditionExpression: 'wsUpdatedPk = :pk',
-        ExpressionAttributeValues: { ':pk': wsUpdatedPk(WORKSPACE_ID) },
-        ScanIndexForward: false,
-        Limit: LATELY_ROWS_READ,
-        ExclusiveStartKey: startKey,
-      }),
-    )
-    for (const item of Items ?? []) {
-      if (!belongsInLately(item)) continue
-      rows.push({
-        objectId: String(item.objectId),
-        kind: String(item.kind),
-        title: String(item.title),
-        snippet: item.snippet ? String(item.snippet) : undefined,
-        tags: (item.tags ?? []) as string[],
-        updatedAt: String(item.updatedAt),
-      })
-    }
-    startKey = LastEvaluatedKey as Record<string, unknown> | undefined
-    // Enough in hand, or the index really is that short. Neither is being cut
-    // off: the second is the one case where a short list means what it looks
-    // like it means.
-    if (rows.length >= LATELY_ROWS_SHOWN || !startKey) return { rows, cutShort: false }
-  }
-
-  return { rows, cutShort: rows.length < LATELY_ROWS_SHOWN }
-}
-
-/**
- * The block, or nothing, and never a throw.
- *
- * Every caller runs this *after* its own work has committed, so a failure here
- * has to cost the news and nothing else — the same contract
- * `openTasksAfterWrite` keeps, and for the same reason: a caller handed an
- * error for a write that happened writes it again.
- */
-const latelyBlock = async (where: string): Promise<Lately | undefined> => {
-  try {
-    const [recent, vocabulary] = await Promise.all([
-      latelyRows(),
-      vocabularyInUse(LATELY_TAGS_PER_NAMESPACE),
-    ])
-    return packLately({
-      rows: recent.rows,
-      cutShort: recent.cutShort,
-      vocabulary,
-      shown: LATELY_ROWS_SHOWN,
-      snippetBytes: LATELY_SNIPPET_BYTES,
-      cap: LATELY_MAX_BYTES,
-    })
-  } catch (error) {
-    console.error(
-      JSON.stringify({
-        event: 'lately.failed',
-        where,
-        message: error instanceof Error ? error.message : String(error),
-      }),
-    )
-    return undefined
-  }
-}
-
 /** What the race answers with when the clock won it. Not a value the work can return. */
 const LATE = Symbol('lately.deadline')
 
@@ -4446,8 +4339,8 @@ const LATE = Symbol('lately.deadline')
 const latelyFor = async <Block>(
   where: string,
   ms: number,
-  /** Which block: the object one, or the page one for the page fields. */
-  block: (where: string) => Promise<Block | undefined> = latelyBlock as never,
+  /** What to assemble: the page block, for the page fields that carry it. */
+  block: (where: string) => Promise<Block | undefined>,
 ): Promise<{ lately?: Block }> => {
   let timer: ReturnType<typeof setTimeout> | undefined
   const deadline = new Promise<typeof LATE>((resolve) => {
@@ -7190,12 +7083,12 @@ const route = async (event: ResolverEvent<never>): Promise<unknown> => {
 /**
  * The resolver, plus the news, for the fields that carry it.
  *
- * Here rather than inside each of the eleven, for two reasons. One door means
- * the list in `decisions.ts` is what decides, rather than eleven separate acts
- * of remembering — the shape this repository keeps getting wrong. And it means
- * the block is assembled only for a call that arrived as one of these fields:
- * `createObject` is also reached from inside `putFile`, `saveGuide` and the
- * work log, and none of those should pay four reads for news nobody asked for.
+ * Here rather than inside each of the five, because one door means the list in
+ * `decisions.ts` is what decides, rather than five separate acts of
+ * remembering — the shape this repository keeps getting wrong. The page fields
+ * are the only ones that carry it: the object fields carried one until the MCP
+ * tools moved onto pages (#127 §7-5), and since then only the web UI reaches
+ * them, which is never sent the block.
  *
  * After the work, always. Whatever this adds must not be able to take away the
  * answer it is added to, and the only way to hold to that is to have nothing to
@@ -7213,8 +7106,7 @@ export const handler = async (
   context?: { getRemainingTimeInMillis?: () => number },
 ) => {
   const answer = await route(event)
-  const pages = carriesPageLately(event.fieldName)
-  if (!carriesLately(event.fieldName) && !pages) return answer
+  if (!carriesLately(event.fieldName)) return answer
   // Not for a person at a screen. They have `/search`, the notes and tasks
   // screens and `/files` — this information presented properly, whenever they
   // want it — so the block is a field their page never renders and the reads
@@ -7240,8 +7132,6 @@ export const handler = async (
   if (ms <= 0) return answer
   return {
     ...(answer as Record<string, unknown>),
-    ...(await (pages
-      ? latelyFor(event.fieldName, ms, (where) => pageLatelyBlock(client, where))
-      : latelyFor(event.fieldName, ms))),
+    ...(await latelyFor(event.fieldName, ms, (where) => pageLatelyBlock(client, where))),
   }
 }

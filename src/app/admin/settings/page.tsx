@@ -272,8 +272,8 @@ await load()
           </form>
           {saved ? (
             <p className="hint">
-              Saved. Agents already connected keep what they were told until they reconnect; a long
-              session notices sooner if it calls orient.
+              Saved. Agents already connected keep what they were told until they reconnect; the
+              next connection is told the new description.
             </p>
           ) : null}
         </section>

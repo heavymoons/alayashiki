@@ -314,6 +314,36 @@ the user pool invokes belongs in the auth stack without data references.
 This is also what the design asks for on its own terms: writes go through the data API, and a
 trigger is a client of it in the same way the MCP handler will be.
 
+## The MCP surface
+
+An agent reaches alayashiki through [amplify/functions/mcp/](amplify/functions/mcp/), and since
+#127 it is offered the page tools and nothing else: `read_page`, `write_page`, `comment_on_page`,
+`set_page_status`, `set_comment_status`, `delete_page`, `page_history`, `list_pages`,
+`pages_linking`, `list_keywords` and `get_updates`. Each is one GraphQL field in
+[page-resolvers.ts](amplify/functions/objects/page-resolvers.ts), sent as a hand-written document
+from [tools.ts](amplify/functions/mcp/tools.ts) and registered in `MCP_DOCUMENTS` under that field's
+name. `seedPages` is a field and not a tool: `initialize` calls it.
+
+- **The object resolvers are still there**, and only the web UI calls them. Nothing in MCP reads the
+  object tables any more, and the object fields no longer assemble a `lately` block — the web UI is
+  never sent one.
+- **`lately` rides on five fields**, `PAGE_FIELDS_CARRYING_LATELY` in
+  [decisions.ts](amplify/shared/decisions.ts): the four page writes an agent makes while working,
+  and `pagesLinking`. `tools.test.ts` walks `MCP_DOCUMENTS` and holds that list and the documents
+  that select the block together.
+- **`initialize`** calls `seedPages` first and goes on whatever it answers (`mcp.seed_failed` in
+  the log), then reads the identity, the open issues and `Home` side by side. The instructions are
+  the identity, the open issues, the rules from [guidance.ts](amplify/shared/guidance.ts), and
+  `Home`'s body behind a line saying members wrote it, in that order and inside
+  `MAX_INSTRUCTIONS_BYTES`. A read that fails costs its own section, which says so in one line.
+- **Member-written strings printed as one line** — issue titles in the instructions, titles and
+  snippets in the hook — go through `oneLine` in [content.ts](amplify/shared/content.ts), and the
+  hook carries a copy of it because it is installed on its own (#113). Titles themselves are one
+  line: `titleProblem` refuses control characters, for the live writers and for an import alike.
+
+`amplify/functions/mcp/pages.integration.test.ts` drives every tool from a JSON-RPC request to
+DynamoDB Local and back, through a stand-in for AppSync that keeps only what each document selected.
+
 ## Changing the schema, and what it costs
 
 Pull, install, and the running sandbox redeploys:
@@ -510,8 +540,8 @@ part that cannot be enforced by code, which is why it is written down here.
 A due date used to be an instant. `new Date("2026-09-02")` is midnight UTC, so the task screen stored
 `2026-09-02T00:00:00.000Z` — which in Tokyo never showed and in California read as **September 1st**.
 It is a `YYYY-MM-DD` now, checked for the shape *and* for the day existing, at every door that can
-write one: `createObject`, `updateObject` and `clarifyTask`, which is `create_object` and
-`clarify_task` from MCP and the task screen from the browser.
+write one: `createObject`, `updateObject` and `clarifyTask`, which were `create_object` and
+`clarify_task` from MCP until the tools moved onto pages, and are the task screen from the browser.
 
 The order is the same shape as the one above, and shorter, because nothing here acts on an absence.
 

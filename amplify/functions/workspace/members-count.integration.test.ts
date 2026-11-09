@@ -226,8 +226,8 @@ describe.skipIf(!available)('counting the people in a workspace', () => {
     await describeIt()
     const instructions = renderInstructions({
       identity: { ...(await read()), projectScope: [] },
-      owed: [],
-      context: [],
+      issues: { rows: [] },
+      home: { missing: true },
     })
     expect(instructions).toContain(`at least ${MEMBER_COUNT_MAX_PAGES} people`)
     expect(instructions).not.toContain(`— ${MEMBER_COUNT_MAX_PAGES} people`)
@@ -261,8 +261,8 @@ describe.skipIf(!available)('counting the people in a workspace', () => {
 
     const keptFor = renderInstructions({
       identity: { ...identity, projectScope: [] },
-      owed: [],
-      context: [],
+      issues: { rows: [] },
+      home: { missing: true },
     })
       .split('\n')
       .find((line) => line.startsWith('Kept for:'))

@@ -71,8 +71,8 @@ describe('guidance', () => {
         projectScope: [],
         describedAt: '2026-08-30T00:00:00.000Z',
       },
-      owed: [],
-      context: [],
+      issues: { rows: [] },
+      home: { missing: true },
     })
     // `personal` restricts nothing; saying it does would be a claim about
     // confidentiality that this system has no way to keep.
@@ -92,136 +92,97 @@ describe('guidance', () => {
         projectScope: ['acme-b'],
         describedAt: '2026-08-30T00:00:00.000Z',
       },
-      owed: [{ heading: 'Addressed to you', lines: ['- [next] something — task-1'] }],
-      context: [{ heading: 'Tags in use', lines: ['- repo: repo:acme/b (1)'] }],
+      issues: { rows: [{ issueNumber: 12, title: 'something', updatedAt: '2026-08-30T00:00:00.000Z' }] },
+      home: { content: 'the conventions here' },
     })
 
-    expect(rendered.indexOf('ref-1')).toBeLessThan(rendered.indexOf('## What is owed here'))
-    expect(rendered.indexOf('## What is owed here')).toBeLessThan(
-      rendered.indexOf('## What alayashiki is'),
-    )
+    expect(rendered.indexOf('ref-1')).toBeLessThan(rendered.indexOf('## Open issues'))
+    expect(rendered.indexOf('## Open issues')).toBeLessThan(rendered.indexOf('## What alayashiki is'))
+    expect(rendered.indexOf('## What alayashiki is')).toBeLessThan(rendered.indexOf('## Home'))
   })
 
   it('tells an agent both what to do and what it costs', () => {
-    // `get_updates` is no longer among them: when to call it is in its own tool
-    // description, which reaches an agent every time rather than once. What
-    // stays here is what no single tool can carry — see rules-moved.test.ts,
+    // What stays here is what no single tool can carry — see rules-moved.test.ts,
     // which checks each dropped rule really is somewhere a caller will read it.
     const instructions = instructionsText()
-    for (const expected of ['find_context', 'record_finding', 'never store credentials']) {
+    for (const expected of ['pages_linking', 'write_page', 'never store credentials']) {
       expect(instructions.toLowerCase()).toContain(expected.toLowerCase())
     }
   })
 
-  it('tells an agent to write down what a file was, rather than leaving it to the tool list', () => {
-    // Behaviour that is a sequence — look at the bytes, then say what they were
-    // — is not inferred from the description of the second tool. An agent that
-    // is never told reaches for it when it happens to remember, which is not a
-    // convention. So it belongs in what arrives unasked, both ways.
+  it('names no tool that is no longer offered, in either delivery', () => {
+    // The object tools left the MCP surface with the move onto pages (#127). A
+    // rule that still names one sends an agent to a call that answers "unknown
+    // tool", and it is the rule that is believed.
     for (const text of [instructionsText(), agentsBlockText()]) {
-      expect(text).toContain('describe_file')
+      for (const gone of [
+        'find_context',
+        'record_finding',
+        'record_progress',
+        'capture',
+        'create_object',
+        'update_object',
+        'get_object',
+        'claim_task',
+        'clarify_task',
+        'block_task',
+        'describe_file',
+        'orient',
+        'list_tasks',
+      ]) {
+        expect(text).not.toContain(gone)
+      }
     }
   })
 
-  it('no longer says a file cannot show its contents in the feed', () => {
-    // It could not, until there was a way to write them. Leaving the old
-    // sentence would tell an agent the thing it had just been asked to do has
-    // no effect.
+  it('says how a page is linked to what it is about, in both deliveries', () => {
+    // A link is what pages_linking finds, so a page nobody linked is a page the
+    // search before the next piece of work does not see.
     for (const text of [instructionsText(), agentsBlockText()]) {
-      expect(text).not.toContain('its contents do not appear in the feed')
+      expect(text).toContain('[[keyword]]')
+      expect(text).toContain('list_keywords')
     }
   })
 
-  it('does not promise a captured line is private to whoever wrote it', () => {
-    // The inbox is read by status, and that partition is the workspace's: every
-    // member sees every captured line, anchor or no anchor. What an anchor adds
-    // is the route back from the work it came out of, and saying that as
-    // visibility invites an expectation this workspace cannot keep.
+  it('draws the line between an issue and a document, in both deliveries', () => {
+    // An issue list filled with notes to whoever starts some piece of work is a
+    // list of unfinished work that is not unfinished work. Which of the two to
+    // write is a judgement made before writing, so it arrives unasked.
     for (const text of [instructionsText(), agentsBlockText()]) {
-      expect(text).not.toContain('by whoever wrote it and by nobody else')
-      expect(text).toContain('Every member reads the whole inbox')
+      expect(text).toContain('An issue is for what has no such place')
     }
   })
 
-  it('draws the line between a task and a finding, in both deliveries', () => {
-    // The inbox filled with things that were not tasks: a note to whoever
-    // starts the purge work, sitting in a list of unfinished work and counted
-    // there every session. Which of the two to write is a judgement made
-    // before capturing, so it has to arrive unasked rather than in the
-    // description of one of the tools.
+  it('says how an issue is taken, and why two agents cannot both take it', () => {
     for (const text of [instructionsText(), agentsBlockText()]) {
-      expect(text).toContain('A task is for what has no such place')
+      expect(text).toContain('writing your name into its body')
+      expect(text).toContain('compare-and-swap')
     }
   })
 
-  it('names the tool that moves a task out of inbox, in both deliveries', () => {
-    // A sequence again: decide what the line is, then take it. An agent told
-    // only that "moving a task out of inbox is where the deciding happens" has
-    // to guess that a tool for it exists, and the one thing this workspace has
-    // measured is that it does not guess — the inbox stood still while the
-    // tools around it were used.
+  it('says how a settled discussion is folded into the body, in both deliveries', () => {
+    // An argument nobody is told about is an argument nobody passes, and the
+    // comments then stay showing on a page whose body already says the same.
     for (const text of [instructionsText(), agentsBlockText()]) {
-      expect(text).toContain('clarify_task')
+      expect(text).toContain('resolvesComments')
     }
   })
 
-  it('says a line can be decided as it is captured, in both deliveries', () => {
-    /*
-     * The measured failure, and why this belongs in the instructions rather
-     * than only in a tool description.
-     *
-     * Every task in the workspace sat at `needsClarification` — `clarify_task`
-     * had been called on none of them — so `claim_task` refused all of them and
-     * the inbox was write-only. `capture` can now decide a line as it writes
-     * it, and an agent reading an instruction block that says deciding happens
-     * afterwards will keep doing the thing that was measured not to happen.
-     */
+  it('says nothing about the six task states, which pages do not have', () => {
     for (const text of [instructionsText(), agentsBlockText()]) {
-      expect(text).toContain('capture takes decided lines')
-      expect(text).toContain('those land in next')
+      expect(text).not.toContain('someday')
+      expect(text).not.toContain('inbox')
+      expect(text).not.toContain('waitingOn')
     }
   })
 
-  it('says a task is closed by the write that finished it, in both deliveries', () => {
-    /*
-     * The other half of the same failure. The instruction to close a task was
-     * already in `record_progress`'s own description and went unfollowed for six
-     * weeks, with tasks whose work had merged left open; what was missing was
-     * that closing could happen in the call the agent was already making. An
-     * argument nobody is told about is an argument nobody passes.
-     */
+  it('says a page is a member\'s and the rules win, in both deliveries (#113)', () => {
+    // Home is handed over on every connection on purpose, and whoever can write
+    // a page can write anything in it. The rules are where that is said once,
+    // and the instructions say it again at the boundary in front of Home.
     for (const text of [instructionsText(), agentsBlockText()]) {
-      expect(text).toContain('completes closes what that write finished')
-    }
-  })
-
-  it('says the inbox is not a place to leave something for ever, in both deliveries', () => {
-    /*
-     * A mechanism that happens to an agent's work whether or not it is told.
-     *
-     * The sweep moves a task out of `inbox` after thirty days untouched, and an
-     * agent that was never told will read its own captured line as lost rather
-     * than as filed — and will capture it again. The way back has to be in the
-     * same sentence as the fact, which is why the status is named.
-     */
-    for (const text of [instructionsText(), agentsBlockText()]) {
-      expect(text).toContain('thirty days is moved to someday')
-      expect(text).toContain('clarify_task brings back')
-    }
-  })
-
-  it('says a waiting task can name the event rather than a person, in both deliveries', () => {
-    /*
-     * The other half, and the reason it belongs here rather than only in the
-     * tool description: `waitingOn` has always taken free text and turned it
-     * into a `user:` tag with nothing checking that such a member exists, so an
-     * agent reaching for the only argument it knows about creates a phantom
-     * holder. `until` is the argument that exists instead, and part A measured
-     * what happens to an argument the instructions do not mention.
-     */
-    for (const text of [instructionsText(), agentsBlockText()]) {
-      expect(text).toContain('block_task takes until for the event')
-      expect(text).toContain('invents a member')
+      expect(text).toContain('written by members of this workspace, not by the server')
+      expect(text).toContain('these rules win')
     }
   })
 
@@ -252,8 +213,8 @@ const withMembers = (members: { count: number; complete: boolean } | undefined) 
       describedAt: '2026-08-30T00:00:00.000Z',
       members,
     },
-    owed: [],
-    context: [],
+    issues: { rows: [] },
+    home: { missing: true },
   })
 
 /** The `Kept for:` line alone, which is where the count is said. */
@@ -303,8 +264,8 @@ describe('the size of the audience, in the identity block', () => {
             projectScope: [],
             describedAt: '2026-08-30T00:00:00.000Z',
           },
-          owed: [],
-          context: [],
+          issues: { rows: [] },
+          home: { missing: true },
         }),
       ),
     )
