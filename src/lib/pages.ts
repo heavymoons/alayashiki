@@ -42,6 +42,19 @@ export const pageHref = (address: PageAddress): string => {
 export const historyHref = (pageId: string, revisionId?: string): string =>
   `/page/history?${new URLSearchParams({ id: pageId, ...(revisionId ? { revision: revisionId } : {}) }).toString()}`
 
+/** The edit screen, by id: an edit is of one page, whatever it is called by the time it is saved. */
+export const editHref = (pageId: string): string =>
+  `/page/edit?${new URLSearchParams({ id: pageId }).toString()}`
+
+/** The screen that makes a page, with a type and a title already filled in when given. */
+export const newPageHref = (prefill: { type?: 'document' | 'issue'; title?: string } = {}): string => {
+  const params = new URLSearchParams()
+  if (prefill.type) params.set('type', prefill.type)
+  if (prefill.title) params.set('title', prefill.title)
+  const query = params.toString()
+  return query === '' ? '/page/new' : `/page/new?${query}`
+}
+
 /** What `?…` named, or why it names nothing. */
 export type ReadAddress = PageAddress | { by: 'none'; reason: string }
 

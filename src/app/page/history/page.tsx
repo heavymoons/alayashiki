@@ -9,6 +9,7 @@ import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { formatMoment } from '@/lib/dates'
 import { diffLines, type LineDiff } from '@/lib/diff'
+import { DiffView } from '@/lib/diff-view'
 import { useLocale, useT } from '@/lib/locale'
 import { Markdown } from '@/lib/markdown'
 import { ListFooter } from '@/lib/page-list'
@@ -215,7 +216,7 @@ const HistoryBody = () => {
               {t('common.close')}
             </button>
           </div>
-          <DiffView comparison={comparison} />
+          <DiffView before={comparison.from.content} after={comparison.to.content} diff={comparison.diff} />
         </section>
       ) : null}
 
@@ -338,37 +339,5 @@ const PostedWith = ({
         {t('history.showChange')}
       </button>
     </div>
-  )
-}
-
-/**
- * A comparison: the changed lines when the diff could be worked out, and the
- * two versions side by side when it was over budget (`diff.ts`).
- */
-const DiffView = ({ comparison }: { comparison: Comparison }) => {
-  const t = useT()
-  const { diff } = comparison
-  if (diff.kind === 'tooLarge') {
-    return (
-      <>
-        <p className="hint">{t('history.tooLarge')}</p>
-        <div className="side-by-side">
-          <pre>{comparison.from.content}</pre>
-          <pre>{comparison.to.content}</pre>
-        </div>
-      </>
-    )
-  }
-  if (diff.lines.every((line) => line.op === 'same')) return <p className="hint">{t('history.same')}</p>
-  return (
-    <pre className="diff">
-      {diff.lines.map((line, i) => (
-        <span key={i} className={line.op}>
-          {line.op === 'added' ? '+ ' : line.op === 'removed' ? '- ' : '  '}
-          {line.text}
-          {'\n'}
-        </span>
-      ))}
-    </pre>
   )
 }
