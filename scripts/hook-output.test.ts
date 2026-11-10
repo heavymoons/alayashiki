@@ -13,10 +13,12 @@ import {
   realpathSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { oneLine } from '../amplify/shared/content'
@@ -165,7 +167,7 @@ const answer = (tool: string, args: Record<string, unknown>) => {
  * this process: `execFileSync` would hold the event loop while the hook waited
  * on a server that could only answer once the loop was free.
  */
-type Where = { home?: string; tmp?: string; env?: Record<string, string> }
+type Where = { home?: string; tmp?: string; env?: Record<string, string>; preload?: string }
 
 const run = (mode: string, session = 'hook-output-test', where: Where = {}): Promise<string> =>
   new Promise((resolve, reject) => {
@@ -174,9 +176,10 @@ const run = (mode: string, session = 'hook-output-test', where: Where = {}): Pro
     // under would decide where every case below keeps its cursors.
     delete env.XDG_STATE_HOME
     Object.assign(env, where.env)
-    const child = spawn(process.execPath, [new URL('./alayashiki-hook.mjs', import.meta.url).pathname, mode], {
-      env,
-    })
+    // A preload only for the cases that pretend to be another platform.
+    const preload = where.preload ? ['--import', pathToFileURL(where.preload).href] : []
+    const script = new URL('./alayashiki-hook.mjs', import.meta.url).pathname
+    const child = spawn(process.execPath, [...preload, script, mode], { env })
     let out = ''
     child.stdout.on('data', (chunk) => (out += chunk))
     child.on('error', reject)
@@ -611,6 +614,137 @@ describe('where the hook keeps its state', () => {
     await runAs('xdg-link', 'prompt', undefined, { ...where, env: { XDG_STATE_HOME: link } })
     const kept = join(realpathSync(real), 'alayashiki-hook', hashed(urlOf(), 'xdg-link'))
     expect(readFileSync(kept, 'utf8')).toBe('!since-latest')
+  })
+})
+
+/**
+ * A platform this machine is not, as far as the hook can tell.
+ *
+ * There is no Windows runner, so the hook is started with a preload that makes
+ * `process.platform` say `win32` and takes `process.getuid` away. `O_NOFOLLOW`
+ * cannot be taken away the same way: `fs.constants` is a non-writable,
+ * non-configurable property of `fs`, and `O_NOFOLLOW` a non-configurable one of
+ * it, so neither can be deleted or replaced. Instead a module hook answers the
+ * hook's own `import … from 'node:fs'` with `node:fs` re-exported beside a copy
+ * of `constants` that lacks it — which is what the hook would see on Windows.
+ *
+ * What this cannot make Windows is everything under Node: paths stay POSIX,
+ * `homedir()` still reads HOME rather than USERPROFILE, links are POSIX links
+ * rather than junctions, and rename is the POSIX one.
+ */
+const simulate = (as: 'win32' | 'no-getuid') => {
+  const dir = mkdtempSync(join(tmpdir(), 'hook-sim-'))
+  const preload = join(dir, 'preload.mjs')
+  if (as === 'no-getuid') {
+    writeFileSync(preload, 'delete process.getuid\n')
+    return preload
+  }
+  // The hook's own imports of node:fs, and nothing else's: the module that
+  // stands in imports the real one, and must get it.
+  writeFileSync(
+    join(dir, 'loader.mjs'),
+    `const FS = 'alayashiki-sim:fs'
+const SOURCE = \`import fs from 'node:fs'
+export * from 'node:fs'
+const { O_NOFOLLOW, ...rest } = fs.constants
+export const constants = Object.freeze(rest)
+export default fs
+\`
+export const resolve = (specifier, context, next) =>
+  (specifier === 'node:fs' || specifier === 'fs') && context.parentURL?.endsWith('/alayashiki-hook.mjs')
+    ? { url: FS, shortCircuit: true }
+    : next(specifier, context)
+export const load = (url, context, next) =>
+  url === FS ? { format: 'module', shortCircuit: true, source: SOURCE } : next(url, context)
+`,
+  )
+  writeFileSync(
+    preload,
+    `import { register } from 'node:module'
+Object.defineProperty(process, 'platform', { value: 'win32' })
+delete process.getuid
+register(new URL('./loader.mjs', import.meta.url))
+`,
+  )
+  return preload
+}
+
+describe('on Windows, as far as a preload can make it', () => {
+  it('is what the hook sees: win32, no getuid, no O_NOFOLLOW', () => {
+    // A file of the hook's name, so the module hook answers its import too.
+    const probe = join(mkdtempSync(join(tmpdir(), 'hook-probe-')), 'alayashiki-hook.mjs')
+    writeFileSync(
+      probe,
+      `import { constants } from 'node:fs'
+process.stdout.write(JSON.stringify([process.platform, typeof process.getuid, 'O_NOFOLLOW' in constants]))
+`,
+    )
+    const seen = execFileSync(process.execPath, ['--import', pathToFileURL(simulate('win32')).href, probe], {
+      encoding: 'utf8',
+    })
+    expect(JSON.parse(seen)).toEqual(['win32', 'undefined', false])
+  })
+
+  it('keeps a cursor: no cursor first, then the changes at the next prompt', async () => {
+    const where = { ...fresh(), preload: simulate('win32') }
+    const first = await runAs('win-cursor', 'prompt', undefined, where)
+    expect(first).toContain('(no cursor yet, so this is the latest few)')
+    expect(readFileSync(join(stateOf(where.home), hashed(urlOf(), 'win-cursor')), 'utf8')).toBe('!since-latest')
+    const next = await runAs('win-cursor', 'prompt', undefined, where)
+    expect(next).toContain('written after the cursor')
+  })
+
+  it('refuses a state directory that is a link, writes nothing where it points, and uses a real one', async () => {
+    const where = { ...fresh(), preload: simulate('win32') }
+    const decoy = mkdtempSync(join(tmpdir(), 'hook-decoy-'))
+    mkdirSync(join(where.home, '.local', 'state'), { recursive: true })
+    symlinkSync(decoy, stateOf(where.home))
+    const out = await runAs('win-state-link', 'prompt', undefined, where)
+    expect(out).toContain('### acme-b: changes cannot be tracked (no writable cursor)')
+    expect(readdirSync(decoy)).toEqual([])
+
+    // Refused for being a link, not for being on Windows.
+    unlinkSync(stateOf(where.home))
+    const real = await runAs('win-state-link', 'prompt', undefined, where)
+    expect(real).toContain('(no cursor yet, so this is the latest few)')
+    expect(readdirSync(stateOf(where.home))).toEqual([hashed(urlOf(), 'win-state-link')])
+  })
+
+  it('reads no cursor through a link, and replaces the link rather than writing through it', async () => {
+    const where = { ...fresh(), preload: simulate('win32') }
+    const dir = stateOf(where.home)
+    mkdirSync(dir, { recursive: true })
+    const decoys = mkdtempSync(join(tmpdir(), 'hook-decoy-'))
+    const cursorDecoy = join(decoys, 'cursor')
+    const markerDecoy = join(decoys, 'marker')
+    writeFileSync(cursorDecoy, '!decoy-since')
+    writeFileSync(markerDecoy, 'decoy')
+    const name = hashed(urlOf(), 'win-file-links')
+    symlinkSync(cursorDecoy, join(dir, name))
+    symlinkSync(markerDecoy, join(dir, `${name}.unreachable`))
+
+    const failed = await runAs('win-file-links', 'prompt', (b) => b.failing.add('list_pages:recent:50'), where)
+    expect(failed).toContain('recent changes could not be read')
+
+    const first = await runAs('win-file-links', 'prompt', undefined, where)
+    expect(first).toContain('(no cursor yet, so this is the latest few)')
+    await runAs('win-file-links', 'prompt', undefined, where)
+    const sinces = callsOf('win-file-links')
+      .filter((c) => c.tool === 'get_updates')
+      .map((c) => c.args.since)
+    expect(sinces).toEqual(['!since-latest'])
+    expect(lstatSync(join(dir, name)).isSymbolicLink()).toBe(false)
+    expect(readFileSync(cursorDecoy, 'utf8')).toBe('!decoy-since')
+    expect(readFileSync(markerDecoy, 'utf8')).toBe('decoy')
+  })
+})
+
+describe('elsewhere without getuid', () => {
+  it('keeps no state, and says changes cannot be tracked', async () => {
+    const where = { ...fresh(), preload: simulate('no-getuid') }
+    const out = await runAs('no-getuid', 'prompt', undefined, where)
+    expect(out).toContain('### acme-b: changes cannot be tracked (no writable cursor)')
+    expect(existsSync(stateOf(where.home))).toBe(false)
   })
 })
 

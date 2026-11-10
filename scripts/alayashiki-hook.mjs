@@ -25,14 +25,22 @@
  *
  * What it remembers between runs — where each session's feed was last read,
  * and whether it has already been told a workspace is down — lives in
- * `${XDG_STATE_HOME:-~/.local/state}/alayashiki-hook`, not in the temporary
- * directory (#115). On a host whose `/tmp` is shared, anybody could make
+ * `$XDG_STATE_HOME/alayashiki-hook` when that is an absolute path, and in
+ * `~/.local/state/alayashiki-hook` otherwise, not in the temporary directory
+ * (#115). On a host whose `/tmp` is shared, anybody could make
  * `/tmp/alayashiki-hook` before you did, and then own the directory your
  * cursors were written into: swap one for a symlink to `~/.bashrc` and the
  * next cursor is written over it; list the directory and every workspace URL
  * and session id is readable. Under your home it is yours; even there it is
  * checked before it is used, and the files in it are neither written nor read
  * through a link.
+ *
+ * On Windows the same rule puts it under the user's profile, whose ACL admits
+ * that user, SYSTEM and Administrators and nobody else — which is what the
+ * owner and mode checks establish elsewhere, so there they are left to the
+ * ACL and only the links are refused. (The temporary directory there was per
+ * user too, so #115 never applied to it; what Windows lacks is `getuid` and
+ * `O_NOFOLLOW`, and without this branch it would keep no cursor at all.)
  */
 import { execFileSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
@@ -74,6 +82,12 @@ const STATE = join(
   isAbsolute(process.env.XDG_STATE_HOME ?? '') ? process.env.XDG_STATE_HOME : join(homedir(), '.local', 'state'),
   'alayashiki-hook',
 )
+
+/**
+ * Windows has neither `getuid` nor `O_NOFOLLOW`, and does not need them for
+ * this: see `ensureStateDir` and `readOwn`.
+ */
+const WINDOWS = process.platform === 'win32'
 
 const mode = process.argv[2] === 'start' ? 'start' : 'prompt'
 
@@ -271,14 +285,34 @@ const repoAnchor = (cwd) => {
  * it was reached through may pass through a link that is changed between the
  * check and the use. Joining the original path again would undo the check.
  *
- * Where the checks cannot be made — no `getuid` to compare owners with, no
- * `O_NOFOLLOW` to read without following — nothing is kept at all, rather
- * than kept unchecked.
+ * On Windows only the links are checked: the directory must be one, and not a
+ * link — a junction included, which `lstat` reports as one — before and after
+ * it is resolved. Who may reach it is the profile's ACL, which admits only
+ * this user, SYSTEM and Administrators; there is no `getuid` to compare an
+ * owner with, and the POSIX mode bits Node reports there say nothing about
+ * the ACL.
+ *
+ * Anywhere else that the checks cannot be made — no `getuid` to compare
+ * owners with, no `O_NOFOLLOW` to read without following — nothing is kept at
+ * all, rather than kept unchecked.
  */
 let stateDir
 const ensureStateDir = () => {
   if (stateDir !== undefined) return stateDir
   stateDir = null
+  if (WINDOWS) {
+    try {
+      mkdirSync(STATE, { recursive: true })
+      const entry = lstatSync(STATE)
+      if (!entry.isDirectory() || entry.isSymbolicLink()) return stateDir
+      const real = realpathSync(STATE)
+      if (!lstatSync(real).isDirectory()) return stateDir
+      stateDir = real
+    } catch {
+      // No state, so no cursor: the prompt says changes cannot be tracked.
+    }
+    return stateDir
+  }
   if (typeof process.getuid !== 'function' || constants.O_NOFOLLOW === undefined) return stateDir
   try {
     const uid = process.getuid()
@@ -326,13 +360,25 @@ const statePath = (workspace, suffix = '') => {
  *
  * Opened without following a link, and judged by the descriptor rather than
  * by the name, so what is read is what was judged.
+ *
+ * Windows has no `O_NOFOLLOW`, so there the name is judged first — a regular
+ * file, not a link — and the descriptor opened after it is judged again. A
+ * link swapped in between those two steps would need somebody able to write
+ * into this user's profile, which is somebody who already has the account.
  */
 const readOwn = (path) => {
   let fd
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
-    const stat = fstatSync(fd)
-    if (!stat.isFile() || stat.uid !== process.getuid()) return undefined
+    if (WINDOWS) {
+      const entry = lstatSync(path)
+      if (!entry.isFile() || entry.isSymbolicLink()) return undefined
+      fd = openSync(path, 'r')
+      if (!fstatSync(fd).isFile()) return undefined
+    } else {
+      fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+      const stat = fstatSync(fd)
+      if (!stat.isFile() || stat.uid !== process.getuid()) return undefined
+    }
     return readFileSync(fd, 'utf8')
   } catch {
     return undefined
@@ -353,7 +399,8 @@ const readOwn = (path) => {
  * Created exclusively, so it cannot be a link somebody left; renamed over the
  * target, which replaces whatever entry is there — a link included — rather
  * than writing through it. Two hooks writing at once leave one whole cursor,
- * the later one, never half of each.
+ * the later one, never half of each. The same on Windows, where Node's rename
+ * replaces an existing file too.
  */
 const writeOwn = (path, content) => {
   const temporary = join(dirname(path), `.${randomBytes(16).toString('hex')}.tmp`)
