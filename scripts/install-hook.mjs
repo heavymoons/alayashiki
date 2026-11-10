@@ -45,11 +45,21 @@ const versionOf = (path) => {
 
 const shipped = versionOf(source)
 
+/**
+ * Whether any copy replaced here kept its state in the temporary directory:
+ * every version before 5, and one too old to say which it is.
+ */
+let movedState = false
+
 /** What was there before, so an upgrade that did not take is visible. */
 const replacing = (script) => {
   const before = versionOf(script)
+  if (before !== 'none' && !(Number(before) >= 5)) movedState = true
   return before === shipped ? `version ${shipped}` : `version ${shipped}, replacing ${before}`
 }
+
+/** Where the hook keeps its state from version 5, worked out the way the hook works it out. */
+const stateDir = join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'alayashiki-hook')
 
 /** Claude Code: hooks live in the same settings file as everything else. */
 const claude = () => {
@@ -138,4 +148,12 @@ if (installed.length === 0) {
   console.log('Neither ~/.claude nor ~/.codex is here, so there was nothing to install into.')
 } else {
   for (const line of installed) console.log(`installed — ${line}`)
+  // Said because the first prompt after this looks different, and an
+  // unexplained difference reads as a fault. The old directory is left alone:
+  // it is the one somebody else may have made, so nothing in it is carried over.
+  if (movedState) {
+    console.log(
+      `state moved — the hook now keeps its state in ${stateDir}, not the temporary directory; a session already running starts from "no cursor yet" at its next prompt and then follows changes as before`,
+    )
+  }
 }

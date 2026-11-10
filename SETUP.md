@@ -366,6 +366,14 @@ copy does not read, so it prints a line or two of "… could not be read" and le
 on. Run `pnpm hook:install` on every
 machine and the line goes away.
 
+**Version 5 moved the hook's state out of the temporary directory** (#115), into
+`${XDG_STATE_HOME:-~/.local/state}/alayashiki-hook`, because a `/tmp` shared with other users let
+any of them make that directory first and own what the hook wrote into it. Nothing is carried over
+from the old `alayashiki-hook` under the temporary directory — it is the one somebody else may have
+made — and nothing is deleted from it either. So a session already running when you reinstall
+starts from "no cursor yet" at its next prompt, and from the prompt after that follows changes as
+before. `pnpm hook:install` says the same when it replaces a version below 5.
+
 ### Upgrading to the page model
 
 From the release that moves the MCP tools onto pages (#127), **what was stored in the object model
