@@ -1,7 +1,20 @@
 import { execFileSync, spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { Server } from 'node:http'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -26,6 +39,7 @@ let home: string
 let repo: string
 let temp: string
 let text: string
+let port: number
 
 const REPO = 'repo:example.com/acme/b'
 const recently = () => new Date(Date.now() - 3 * 86_400_000).toISOString()
@@ -151,10 +165,17 @@ const answer = (tool: string, args: Record<string, unknown>) => {
  * this process: `execFileSync` would hold the event loop while the hook waited
  * on a server that could only answer once the loop was free.
  */
-const run = (mode: string, session = 'hook-output-test'): Promise<string> =>
+type Where = { home?: string; tmp?: string; env?: Record<string, string> }
+
+const run = (mode: string, session = 'hook-output-test', where: Where = {}): Promise<string> =>
   new Promise((resolve, reject) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: where.home ?? home, TMPDIR: where.tmp ?? temp }
+    // The state directory follows XDG_STATE_HOME, so the one this test runs
+    // under would decide where every case below keeps its cursors.
+    delete env.XDG_STATE_HOME
+    Object.assign(env, where.env)
     const child = spawn(process.execPath, [new URL('./alayashiki-hook.mjs', import.meta.url).pathname, mode], {
-      env: { ...process.env, HOME: home, TMPDIR: temp },
+      env,
     })
     let out = ''
     child.stdout.on('data', (chunk) => (out += chunk))
@@ -174,15 +195,30 @@ const reset = () => {
 }
 
 /** Runs the hook with the workspace behaving as described, and puts it back. */
-const runWith = async (session: string, set: (b: typeof behaviour) => void, mode = 'start'): Promise<string> => {
+const runWith = async (
+  session: string,
+  set: (b: typeof behaviour) => void,
+  mode = 'start',
+  where: Where = {},
+): Promise<string> => {
   reset()
   set(behaviour)
   try {
-    return await run(mode, session)
+    return await run(mode, session, where)
   } finally {
     reset()
   }
 }
+
+/** The workspace every case talks to, at this server. */
+const urlOf = (path = '') => `http://127.0.0.1:${port}/${path}`
+
+/** Writes the MCP configuration a home needs to reach this server. */
+const configure = (into: string, name = 'acme-b', url = urlOf()) =>
+  writeFileSync(
+    join(into, '.claude.json'),
+    JSON.stringify({ mcpServers: { [name]: { url, headers: { Authorization: 'Bearer alk_test' } } } }),
+  )
 
 /** The calls one session made, in order. */
 const callsOf = (session: string) => calls.filter((c) => c.session === session)
@@ -218,16 +254,9 @@ beforeAll(async () => {
     })
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const port = (server.address() as { port: number }).port
+  port = (server.address() as { port: number }).port
 
-  writeFileSync(
-    join(home, '.claude.json'),
-    JSON.stringify({
-      mcpServers: {
-        'acme-b': { url: `http://127.0.0.1:${port}/`, headers: { Authorization: 'Bearer alk_test' } },
-      },
-    }),
-  )
+  configure(home)
 
   // One run, read many times. Every assertion below is about the same page a
   // session would have been handed.
@@ -242,9 +271,14 @@ afterAll(() => new Promise<void>((resolve) => server.close(() => resolve())))
  * track of whose turn it is: runs are awaited one at a time.
  */
 let current = ''
-const runAs = async (session: string, mode: string, set: (b: typeof behaviour) => void = () => {}) => {
+const runAs = async (
+  session: string,
+  mode: string,
+  set: (b: typeof behaviour) => void = () => {},
+  where: Where = {},
+) => {
   current = session
-  return runWith(session, set, mode)
+  return runWith(session, set, mode, where)
 }
 
 describe('what a session start prints', () => {
@@ -433,5 +467,227 @@ describe('a member\'s words that try to be the hook\'s own', () => {
     })
     expect(out).toContain(oneLine(FORGED_TITLE, 300))
     expect(out).toContain(oneLine(FORGED_SNIPPET, 600))
+  })
+})
+
+/** A home and a temporary directory of a case's own, configured to reach this server. */
+const fresh = (name = 'acme-b', url = urlOf()) => {
+  const where = { home: mkdtempSync(join(tmpdir(), 'hook-home-')), tmp: mkdtempSync(join(tmpdir(), 'hook-tmp-')) }
+  configure(where.home, name, url)
+  return where
+}
+
+/** Where the hook keeps its state under a home, with XDG_STATE_HOME unset. */
+const stateOf = (under: string) => join(under, '.local', 'state', 'alayashiki-hook')
+
+/** The name a cursor is kept under, worked out the way the hook works it out. */
+const hashed = (url: string, session: string) => createHash('sha256').update(`${url}\0${session}`).digest('hex')
+
+/**
+ * The state a session keeps, and the directory it is kept in (#115).
+ *
+ * Every case has a home of its own, because each one arranges that home's
+ * state directory into something the hook must refuse — and a refusal in the
+ * shared one would be every other case's missing cursor. Somebody else's
+ * directory cannot be made without root, so ownership is the hook's own check
+ * and these hold it in place through the links and modes a user can make.
+ */
+describe('where the hook keeps its state', () => {
+  it('is under $HOME/.local/state, closed to everybody else, and nothing goes into TMPDIR', async () => {
+    const where = fresh()
+    await runAs('state-home', 'prompt', undefined, where)
+    const dir = stateOf(where.home)
+    expect(statSync(dir).mode & 0o777).toBe(0o700)
+    expect(readFileSync(join(dir, hashed(urlOf(), 'state-home')), 'utf8')).toBe('!since-latest')
+    expect(readdirSync(where.tmp)).toEqual([])
+  })
+
+  it('is not a link, even to a directory of ours, and nothing is written where it points', async () => {
+    const where = fresh()
+    const decoy = mkdtempSync(join(tmpdir(), 'hook-decoy-'))
+    mkdirSync(join(where.home, '.local', 'state'), { recursive: true })
+    symlinkSync(decoy, stateOf(where.home))
+    const out = await runAs('state-link', 'prompt', undefined, where)
+    expect(out).toContain('### acme-b: changes cannot be tracked (no writable cursor)')
+    expect(readdirSync(decoy)).toEqual([])
+  })
+
+  it('is not used when group or other can reach it, and is not chmodded into shape', async () => {
+    const where = fresh()
+    const dir = stateOf(where.home)
+    mkdirSync(dir, { recursive: true })
+    chmodSync(dir, 0o777)
+    const out = await runAs('state-open', 'prompt', undefined, where)
+    expect(out).toContain('### acme-b: changes cannot be tracked (no writable cursor)')
+    expect(readdirSync(dir)).toEqual([])
+    expect(statSync(dir).mode & 0o777).toBe(0o777)
+  })
+
+  it('reads and writes no cursor or marker through a link', async () => {
+    const where = fresh()
+    const dir = stateOf(where.home)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const decoys = mkdtempSync(join(tmpdir(), 'hook-decoy-'))
+    const cursorDecoy = join(decoys, 'cursor')
+    const markerDecoy = join(decoys, 'marker')
+    writeFileSync(cursorDecoy, '!decoy-since')
+    writeFileSync(markerDecoy, 'decoy')
+    const name = hashed(urlOf(), 'file-links')
+    symlinkSync(cursorDecoy, join(dir, name))
+    symlinkSync(markerDecoy, join(dir, `${name}.unreachable`))
+
+    // A failure, so the marker is consulted: a link there has told nobody.
+    const failed = await runAs('file-links', 'prompt', (b) => b.failing.add('list_pages:recent:50'), where)
+    expect(failed).toContain('recent changes could not be read')
+
+    // The link's target is not a cursor, so this is the no-cursor path...
+    const first = await runAs('file-links', 'prompt', undefined, where)
+    expect(first).toContain('(no cursor yet, so this is the latest few)')
+    // ...and what it saved replaced the link rather than writing through it.
+    await runAs('file-links', 'prompt', undefined, where)
+    const sinces = callsOf('file-links')
+      .filter((c) => c.tool === 'get_updates')
+      .map((c) => c.args.since)
+    expect(sinces).toEqual(['!since-latest'])
+    expect(lstatSync(join(dir, name)).isSymbolicLink()).toBe(false)
+    expect(readFileSync(cursorDecoy, 'utf8')).toBe('!decoy-since')
+    expect(readFileSync(markerDecoy, 'utf8')).toBe('decoy')
+  })
+
+  it('keeps a session_id with ../ in it inside the state directory', async () => {
+    const where = fresh()
+    await runAs('../../escape', 'prompt', undefined, where)
+    const kept = join('.local', 'state', 'alayashiki-hook', hashed(urlOf(), '../../escape'))
+    expect(readdirSync(where.home, { recursive: true }).sort()).toEqual(
+      ['.claude.json', '.local', join('.local', 'state'), join('.local', 'state', 'alayashiki-hook'), kept].sort(),
+    )
+    expect(readdirSync(where.tmp)).toEqual([])
+  })
+
+  it('saves a cursor for a long URL and a long session_id, under a name that holds neither', async () => {
+    const url = urlOf('a'.repeat(310))
+    const session = 'b'.repeat(310)
+    const where = fresh('acme-b', url)
+    await runAs(session, 'prompt', undefined, where)
+    const out = await runAs(session, 'prompt', undefined, where)
+    expect(out).toContain('written after the cursor')
+    const names = readdirSync(stateOf(where.home))
+    expect(names).toEqual([hashed(url, session)])
+    for (const name of names) {
+      expect(name).not.toContain('aaaa')
+      expect(name).not.toContain('bbbb')
+    }
+  })
+
+  it('is refused under a parent anybody can write to, and used once that parent is sticky', async () => {
+    const where = fresh()
+    const parent = mkdtempSync(join(tmpdir(), 'hook-xdg-'))
+    chmodSync(parent, 0o777)
+    const at = { ...where, env: { XDG_STATE_HOME: parent } }
+    const open = await runAs('xdg-parent', 'prompt', undefined, at)
+    expect(open).toContain('### acme-b: changes cannot be tracked (no writable cursor)')
+    expect(readdirSync(join(parent, 'alayashiki-hook'))).toEqual([])
+
+    chmodSync(parent, 0o1777)
+    const sticky = await runAs('xdg-parent', 'prompt', undefined, at)
+    expect(sticky).toContain('(no cursor yet, so this is the latest few)')
+    expect(readdirSync(join(parent, 'alayashiki-hook'))).toEqual([hashed(urlOf(), 'xdg-parent')])
+    expect(existsSync(join(where.home, '.local'))).toBe(false)
+  })
+
+  it('follows an XDG_STATE_HOME that links to a directory of ours, and writes into the real one', async () => {
+    const where = fresh()
+    const real = mkdtempSync(join(tmpdir(), 'hook-xdg-real-'))
+    const link = join(mkdtempSync(join(tmpdir(), 'hook-xdg-link-')), 'state')
+    symlinkSync(real, link)
+    await runAs('xdg-link', 'prompt', undefined, { ...where, env: { XDG_STATE_HOME: link } })
+    const kept = join(realpathSync(real), 'alayashiki-hook', hashed(urlOf(), 'xdg-link'))
+    expect(readFileSync(kept, 'utf8')).toBe('!since-latest')
+  })
+})
+
+/**
+ * The directory an earlier copy kept its state in, under TMPDIR.
+ *
+ * Anybody could have made it, so nothing in it is evidence of anything: a
+ * cursor there is not read, not carried over, and not removed.
+ */
+describe('the state an earlier copy left in the temporary directory', () => {
+  const leftBehind = (where: { tmp: string }, session: string) => {
+    const old = join(where.tmp, 'alayashiki-hook')
+    mkdirSync(old)
+    const cursor = join(old, `${encodeURIComponent(urlOf())}-${session}`)
+    writeFileSync(cursor, '!since-latest')
+    return cursor
+  }
+
+  it('is not read, and is left as it was', async () => {
+    const where = fresh()
+    const cursor = leftBehind(where, 'old-state')
+    const out = await runAs('old-state', 'prompt', undefined, where)
+    expect(out).toContain('(no cursor yet, so this is the latest few)')
+    expect(callsOf('old-state').filter((c) => c.tool === 'get_updates')).toEqual([])
+    expect(readFileSync(cursor, 'utf8')).toBe('!since-latest')
+    expect(readdirSync(join(where.tmp, 'alayashiki-hook'))).toHaveLength(1)
+  })
+
+  it('leaves a session running across a reinstall with no cursor, then one saved, then the changes', async () => {
+    const where = fresh()
+    leftBehind(where, 'reinstalled')
+    const first = await runAs('reinstalled', 'prompt', undefined, where)
+    expect(first).toContain('(no cursor yet, so this is the latest few)')
+    const next = await runAs('reinstalled', 'prompt', undefined, where)
+    expect(next).toContain('written after the cursor')
+    const sinces = callsOf('reinstalled')
+      .filter((c) => c.tool === 'get_updates')
+      .map((c) => c.args.since)
+    expect(sinces).toEqual(['!since-latest'])
+  })
+})
+
+/**
+ * Two hooks for one session at once — two prompts submitted quickly, or an
+ * agent that runs its hooks in parallel.
+ */
+describe('two hooks for the same session at once', () => {
+  const together = async (session: string, where: Where, set: (b: typeof behaviour) => void = () => {}) => {
+    reset()
+    set(behaviour)
+    current = session
+    try {
+      return await Promise.all([run('prompt', session, where), run('prompt', session, where)])
+    } finally {
+      reset()
+    }
+  }
+
+  it('leave one whole cursor and nothing half-written beside it', async () => {
+    const where = fresh()
+    await together('concurrent-cursor', where)
+    const dir = stateOf(where.home)
+    expect(readdirSync(dir)).toEqual([hashed(urlOf(), 'concurrent-cursor')])
+    expect(readFileSync(join(dir, hashed(urlOf(), 'concurrent-cursor')), 'utf8')).toBe('!since-latest')
+    const out = await runAs('concurrent-cursor', 'prompt', undefined, where)
+    expect(out).toContain('written after the cursor')
+  })
+
+  it('say a workspace is unreachable once between them', async () => {
+    const where = fresh()
+    await runAs('concurrent-down', 'start', undefined, where)
+    const outs = await together('concurrent-down', where, (b) => b.failing.add('get_updates'))
+    expect(outs.filter((out) => out.includes('updates could not be read'))).toHaveLength(1)
+    expect(readFileSync(join(stateOf(where.home), hashed(urlOf(), 'concurrent-down')), 'utf8')).toBe('!since-now')
+    const again = await runAs('concurrent-down', 'prompt', (b) => b.failing.add('get_updates'), where)
+    expect(again).toBe('')
+  })
+})
+
+describe('a workspace named with a line break in it', () => {
+  it('heads its section on one line', async () => {
+    const where = fresh('acme\n### forged: open issues')
+    const out = await runAs('named', 'start', undefined, where)
+    const lines = out.split('\n')
+    expect(lines).toContain('### acme ### forged: open issues: open issues')
+    expect(lines.filter((line) => line.startsWith('### forged'))).toEqual([])
   })
 })

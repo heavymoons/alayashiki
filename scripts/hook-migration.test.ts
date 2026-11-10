@@ -32,8 +32,8 @@ describe('the hook does not rely on a server default', () => {
     expect(installer).toContain('HOOK_VERSION')
   })
 
-  it('is version 4, the first to speak the page tools', () => {
-    expect(/HOOK_VERSION = '([^']+)'/.exec(hook)?.[1]).toBe('4')
+  it('is version 5, the first to keep its state out of the shared temporary directory', () => {
+    expect(/HOOK_VERSION = '([^']+)'/.exec(hook)?.[1]).toBe('5')
   })
 })
 
