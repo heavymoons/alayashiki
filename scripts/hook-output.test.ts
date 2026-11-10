@@ -595,6 +595,14 @@ describe('where the hook keeps its state', () => {
     expect(existsSync(join(where.home, '.local'))).toBe(false)
   })
 
+  it('ignores a relative XDG_STATE_HOME, which would be read against wherever the hook started', async () => {
+    const where = fresh()
+    const relative = `hook-relative-state-${process.pid}`
+    await runAs('xdg-relative', 'prompt', undefined, { ...where, env: { XDG_STATE_HOME: relative } })
+    expect(readFileSync(join(stateOf(where.home), hashed(urlOf(), 'xdg-relative')), 'utf8')).toBe('!since-latest')
+    expect(existsSync(join(process.cwd(), relative))).toBe(false)
+  })
+
   it('follows an XDG_STATE_HOME that links to a directory of ours, and writes into the real one', async () => {
     const where = fresh()
     const real = mkdtempSync(join(tmpdir(), 'hook-xdg-real-'))

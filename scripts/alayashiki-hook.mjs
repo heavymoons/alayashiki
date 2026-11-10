@@ -50,7 +50,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 
 /**
  * Bumped whenever this file starts depending on something the server does, or
@@ -68,7 +68,12 @@ const TIMEOUT_MS = 5000
  * Where this hook's state is meant to be — a path, not yet a place to write.
  * `ensureStateDir` decides whether it may be used, and what it is really called.
  */
-const STATE = join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'alayashiki-hook')
+const STATE = join(
+  // A relative XDG_STATE_HOME is to be ignored (XDG Base Directory): it would
+  // be read against whatever directory the hook happens to start in.
+  isAbsolute(process.env.XDG_STATE_HOME ?? '') ? process.env.XDG_STATE_HOME : join(homedir(), '.local', 'state'),
+  'alayashiki-hook',
+)
 
 const mode = process.argv[2] === 'start' ? 'start' : 'prompt'
 
