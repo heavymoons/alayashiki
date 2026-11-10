@@ -8,6 +8,7 @@ import { client } from '@/lib/client'
 import { ListFooter, PageRows, type PageSummary } from '@/lib/page-list'
 import { useT } from '@/lib/locale'
 import type { MessageKey } from '@/lib/i18n'
+import { newPageHref } from '@/lib/pages'
 import { unwrap, useListing, type Fetcher } from '@/lib/use-listing'
 import { useViewer } from '@/lib/viewer'
 
@@ -87,6 +88,11 @@ export default function Pages() {
 
   return (
     <Chrome title={t('nav.pages')} wide>
+      <div className="row wrap">
+        <Link href={newPageHref({ type: 'document' })}>{t('edit.newDocument')}</Link>
+        <Link href={newPageHref({ type: 'issue' })}>{t('edit.newIssue')}</Link>
+      </div>
+
       <div className="row wrap" role="tablist">
         {TABS.map((tab) => (
           <button
