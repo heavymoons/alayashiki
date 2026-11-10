@@ -22,6 +22,7 @@ import { Chrome } from '@/lib/chrome'
 import { client, fetchViewer } from '@/lib/client'
 import { useT } from '@/lib/locale'
 import { pageHref } from '@/lib/pages'
+import { safeNext } from '@/lib/return-to'
 import type { Viewer } from '@/lib/client'
 
 type Mode = 'signIn' | 'signUp'
@@ -185,6 +186,23 @@ export default function Home() {
   }
 
   /**
+   * After signing in, by either way: where the gate said they were going, or
+   * this screen.
+   *
+   * Who is signed in, and therefore which language, is resolved in the root
+   * layout on the server. Crossing this boundary changes both answers, and
+   * client state cannot reach a layout that has already rendered — without
+   * the refresh the page holds the anonymous viewer and the language the
+   * request's headers asked for until something forces a full load. Going on
+   * to `next` is that full load, so it is `location.assign` and not a push.
+   */
+  const arrive = () => {
+    const next = safeNext(new URLSearchParams(window.location.search).get('next'), window.location.origin)
+    if (next) window.location.assign(next)
+    else router.refresh()
+  }
+
+  /**
    * `USER_AUTH` lets the client name the factor it wants. The password is never
    * collected on this path — the browser proves possession of a key bound to
    * this origin, and a phished copy of it is worth nothing anywhere else.
@@ -198,14 +216,7 @@ export default function Home() {
         options: { authFlowType: 'USER_AUTH', preferredChallenge: 'WEB_AUTHN' },
       })
       await loadViewer()
-      /*
-       * Who is signed in, and therefore which language, is resolved in the root
-       * layout on the server. Crossing this boundary changes both answers, and
-       * client state cannot reach a layout that has already rendered — without
-       * this the page holds the anonymous viewer and the language the request's
-       * headers asked for until something forces a full load.
-       */
-      router.refresh()
+      arrive()
     } catch (cause) {
       const name = cause instanceof Error ? cause.name : ''
       if (name === 'UserNotConfirmedException') {
@@ -256,14 +267,7 @@ export default function Home() {
       await signIn({ username: email, password })
       setPassword('')
       await loadViewer()
-      /*
-       * Who is signed in, and therefore which language, is resolved in the root
-       * layout on the server. Crossing this boundary changes both answers, and
-       * client state cannot reach a layout that has already rendered — without
-       * this the page holds the anonymous viewer and the language the request's
-       * headers asked for until something forces a full load.
-       */
-      router.refresh()
+      arrive()
     } catch (cause) {
       const name = cause instanceof Error ? cause.name : ''
       if (name === 'UserNotConfirmedException') {

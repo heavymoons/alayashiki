@@ -3,6 +3,7 @@ import { NextResponse } from 'next/server'
 import type { NextRequest } from 'next/server'
 
 import { runWithAmplifyServerContext } from '@/lib/amplify-server'
+import { nextParam } from '@/lib/return-to'
 
 /**
  * Everything but the front door needs a session.
@@ -32,8 +33,9 @@ export async function middleware(request: NextRequest) {
   if (signedIn) return NextResponse.next()
 
   const home = new URL('/', request.url)
-  // Where they were going, so signing in can finish the journey.
-  home.searchParams.set('next', request.nextUrl.pathname)
+  // Where they were going, so signing in can finish the journey — the query
+  // too, because a page is named in it (`return-to.ts`).
+  home.searchParams.set('next', nextParam(request.nextUrl.pathname, request.nextUrl.search))
   return NextResponse.redirect(home)
 }
 
