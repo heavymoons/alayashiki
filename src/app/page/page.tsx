@@ -81,6 +81,11 @@ const PageBody = () => {
   /** A write from this screen is in flight: a status, a comment, hiding one. */
   const [acting, setActing] = useState(false)
   const [commentText, setCommentText] = useState('')
+  /**
+   * Moved on by every keystroke in the comment box. Comparing the text instead
+   * would wipe the same words deleted and typed again while a post was out.
+   */
+  const commentEdits = useRef(0)
   const backlinks = useListing<PageSummary>('backlinks')
   const { reload: reloadBacklinks } = backlinks
   /** Moved on by every address opened; an answer about an earlier one is dropped. */
@@ -199,11 +204,12 @@ const PageBody = () => {
     if (!view || commentText.trim() === '') return
     const { pageId } = view
     const body = commentText
+    const edits = commentEdits.current
     const posted = await act('commentOnPage', () =>
       client.mutations.commentOnPage({ pageId, body, ...(status ? { status } : {}) }),
     )
     // Only what was sent is cleared: anything typed while it was on its way stays.
-    if (posted) setCommentText((now) => (now === body ? '' : now))
+    if (posted && commentEdits.current === edits) setCommentText('')
   }
 
   /** The active comments after those already shown. */
@@ -462,7 +468,14 @@ const PageBody = () => {
         >
           <label>
             {t('page.newComment')}
-            <textarea rows={4} value={commentText} onChange={(event) => setCommentText(event.target.value)} />
+            <textarea
+              rows={4}
+              value={commentText}
+              onChange={(event) => {
+                commentEdits.current += 1
+                setCommentText(event.target.value)
+              }}
+            />
           </label>
           <p className="hint">
             <span className={commentBytes > MAX_COMMENT_BYTES ? 'count over' : 'count'}>
