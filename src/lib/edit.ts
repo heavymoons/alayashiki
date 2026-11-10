@@ -341,24 +341,26 @@ export type Restored = {
  * simply continues; over an older one it is a conflict, worked out from the
  * version it was written over — kept for exactly this — rather than from the
  * latest, which would make every change of theirs look like an undo of mine.
+ *
+ * **The same revision is not the same page.** Closing and reopening
+ * (`setPageStatus`) changes the status without writing a revision, so a
+ * draft written over an open issue that somebody has since closed still
+ * names the latest revision. Taking the latest fields as the base there would
+ * make the draft's untouched `active` look like a change of mine, and the
+ * save would reopen the issue. So it continues only when every field is also
+ * what it was written over; otherwise the change of theirs goes through the
+ * conflict like any other.
  */
 export const restoreDraft = (stored: StoredDraft, latest: { revisionId: string; fields: Fields }): Restored => {
-  if (stored.openedRevisionId === latest.revisionId || stored.openedRevisionId === null) {
-    return {
-      base: latest.fields,
-      baseRevisionId: latest.revisionId,
-      draft: stored.draft,
-      summary: stored.summary,
-      resolves: stored.resolves,
-      conflict: null,
-    }
-  }
+  const unchanged =
+    stored.openedRevisionId === latest.revisionId &&
+    FIELDS.every((field) => latest.fields[field] === stored.base[field])
   return {
     base: stored.base,
-    baseRevisionId: stored.openedRevisionId,
+    baseRevisionId: stored.openedRevisionId ?? latest.revisionId,
     draft: stored.draft,
     summary: stored.summary,
     resolves: stored.resolves,
-    conflict: conflictOf(stored.base, latest.fields, stored.draft),
+    conflict: unchanged ? null : conflictOf(stored.base, latest.fields, stored.draft),
   }
 }

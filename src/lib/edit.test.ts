@@ -267,4 +267,27 @@ describe('a draft kept across leaving', () => {
     const kinds = Object.fromEntries((restored.conflict ?? []).map((one) => [one.field, one.kind]))
     expect(kinds).toEqual({ content: 'mine', title: 'theirs', type: 'none', status: 'none' })
   })
+
+  // A close writes no revision, so the draft still names the latest one.
+  it('does not reopen an issue somebody closed over the same revision', () => {
+    const issue: Fields = { ...opened, type: 'issue', status: 'active' }
+    const overOpen: StoredDraft = { ...stored, base: issue, draft: { ...issue, content: 'mine' } }
+    const closed = { ...issue, status: 'inactive' as const }
+    const restored = restoreDraft(overOpen, { revisionId: 'r1', fields: closed })
+    const kinds = Object.fromEntries((restored.conflict ?? []).map((one) => [one.field, one.kind]))
+    expect(kinds).toEqual({ content: 'mine', title: 'none', type: 'none', status: 'theirs' })
+
+    const rebased = rebase(restored.conflict ?? [], {})
+    if (!rebased.ready) throw new Error('nothing should wait for a choice')
+    expect(rebased.draft.status).toBe('inactive')
+    const args = editArguments({
+      pageId: 'p1',
+      expectedRevisionId: 'r1',
+      opened: closed,
+      draft: rebased.draft,
+      summary: '',
+      resolves: [],
+    })
+    expect(args).toEqual({ pageId: 'p1', expectedRevisionId: 'r1', content: 'mine' })
+  })
 })
