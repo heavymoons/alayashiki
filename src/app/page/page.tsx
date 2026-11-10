@@ -202,7 +202,8 @@ const PageBody = () => {
     const posted = await act('commentOnPage', () =>
       client.mutations.commentOnPage({ pageId, body, ...(status ? { status } : {}) }),
     )
-    if (posted) setCommentText('')
+    // Only what was sent is cleared: anything typed while it was on its way stays.
+    if (posted) setCommentText((now) => (now === body ? '' : now))
   }
 
   /** The active comments after those already shown. */
