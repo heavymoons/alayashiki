@@ -289,6 +289,9 @@ const readPage = async (deps: PageResolverDeps, event: PageEvent<ReadArgs>) => {
     keywords: Array.isArray(page.keywords) ? page.keywords.map(String) : [],
     currentRevisionId: String(page.currentRevisionId),
     revisionId: asked ?? String(page.currentRevisionId),
+    // Whichever revision this body is, current included: the row was read
+    // for the body, so it costs nothing.
+    parentRevisionId: text(opened.revision, 'parentRevisionId'),
     // What the revision itself recorded, when it is not the current one: a
     // page renamed since was called something else then.
     revisionTitle: revision ? text(revision, 'title') : undefined,

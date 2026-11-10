@@ -135,7 +135,32 @@ describe.skipIf(!available)('every revision can be found and opened (#123 §8-2)
       const opened = await query('readPage', { title, revisionId })
       expect({ revisionId, content: opened.content }).toEqual({ revisionId, content: bodies[index] })
       expect(opened.currentRevisionId).toBe(ids[ids.length - 1])
+      // What it was written over, current or not: how a revision's change is
+      // opened without finding its row in the history first (#131).
+      expect(opened.parentRevisionId ?? null).toBe(index === 0 ? null : ids[index - 1])
     }
+  })
+
+  it('says what a revision was written over even when the history buries it under comments (#131)', async () => {
+    const created = await create(unique('buried'), 'before')
+    const edited = (await mutate('writePage', {
+      pageId: created.pageId,
+      expectedRevisionId: created.revisionId,
+      content: 'after',
+      comment: 'what changed',
+    })) as unknown as Written
+    for (let index = 0; index < 55; index += 1) {
+      await mutate('commentOnPage', { pageId: created.pageId, body: `later ${index}` })
+    }
+
+    // The screen's first page of the history, newest first, no longer reaches the edit…
+    const first = (await query('pageHistory', { pageId: created.pageId, newestFirst: true, limit: 50 })) as unknown as {
+      entries: { entry: string; revisionId?: string }[]
+    }
+    expect(first.entries.some((entry) => entry.revisionId === edited.revisionId)).toBe(false)
+    // …and the revision itself still says what it changed.
+    const opened = await query('readPage', { pageId: created.pageId, revisionId: edited.revisionId })
+    expect(opened).toMatchObject({ content: 'after', parentRevisionId: created.revisionId })
   })
 
   it('pages through a long history with no row twice and none missed', async () => {

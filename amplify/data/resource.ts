@@ -3397,6 +3397,12 @@ const schema = a
       currentRevisionId: a.string().required(),
       /** The revision whose body this is: the current one unless another was asked for. */
       revisionId: a.string().required(),
+      /**
+       * The revision this one was written over, current or not. Absent on a
+       * page's first. Read from the revision itself, so what one revision
+       * changed opens without finding its row in the history first.
+       */
+      parentRevisionId: a.string(),
       /** What an older revision recorded about itself. Absent when the body is the current one. */
       revisionTitle: a.string(),
       revisionType: a.string(),
