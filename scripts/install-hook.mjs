@@ -22,7 +22,7 @@
  */
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const source = join(dirname(fileURLToPath(import.meta.url)), 'alayashiki-hook.mjs')
@@ -58,8 +58,15 @@ const replacing = (script) => {
   return before === shipped ? `version ${shipped}` : `version ${shipped}, replacing ${before}`
 }
 
-/** Where the hook keeps its state from version 5, worked out the way the hook works it out. */
-const stateDir = join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'alayashiki-hook')
+/**
+ * Where the hook keeps its state from version 5. This must be the rule the
+ * hook's `STATE` follows — a relative XDG_STATE_HOME ignored — or this names a
+ * place the hook does not use.
+ */
+const stateDir = join(
+  isAbsolute(process.env.XDG_STATE_HOME ?? '') ? process.env.XDG_STATE_HOME : join(homedir(), '.local', 'state'),
+  'alayashiki-hook',
+)
 
 /** Claude Code: hooks live in the same settings file as everything else. */
 const claude = () => {

@@ -367,8 +367,13 @@ on. Run `pnpm hook:install` on every
 machine and the line goes away.
 
 **Version 5 moved the hook's state out of the temporary directory** (#115), into
-`${XDG_STATE_HOME:-~/.local/state}/alayashiki-hook`, because a `/tmp` shared with other users let
-any of them make that directory first and own what the hook wrote into it. Nothing is carried over
+`$XDG_STATE_HOME/alayashiki-hook` when `XDG_STATE_HOME` is an absolute path and
+`~/.local/state/alayashiki-hook` otherwise, because a `/tmp` shared with other users let
+any of them make that directory first and own what the hook wrote into it. On Windows the same rule
+puts it under your user profile (`%USERPROFILE%\.local\state\alayashiki-hook` unless
+`XDG_STATE_HOME` says otherwise), and there the hook relies on the profile's ACL — which admits
+only you, SYSTEM and Administrators — rather than checking owners and modes, and still refuses a
+link or junction in place of the directory or of a file in it. Nothing is carried over
 from the old `alayashiki-hook` under the temporary directory — it is the one somebody else may have
 made — and nothing is deleted from it either. So a session already running when you reinstall
 starts from "no cursor yet" at its next prompt, and from the prompt after that follows changes as
