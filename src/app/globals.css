@@ -666,3 +666,45 @@ button.link.missing {
   flex: 1;
   min-width: 0;
 }
+
+/*
+ * Writing pages (#129 1b).
+ */
+
+/* A byte count past its limit, and Home past what the instructions carry. The
+   second is a warning only — it is still saved — so it is coloured, not refused. */
+.count.over,
+.warn {
+  color: var(--alert);
+}
+
+.conflict {
+  border-left: 3px solid var(--alert);
+  padding-left: 0.75rem;
+}
+
+.conflict pre.value {
+  margin: 0;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.85rem;
+}
+
+.check {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 0.5rem;
+  color: var(--ink);
+}
+
+.check input {
+  width: auto;
+  margin-top: 0.3rem;
+}
+
+.check .prose {
+  min-width: 0;
+}

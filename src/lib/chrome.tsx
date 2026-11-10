@@ -1,10 +1,10 @@
 'use client'
 
-import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import { type ReactNode, useEffect, useRef } from 'react'
 
 import type { MessageKey } from './i18n'
+import { GuardedLink as Link } from './leave-guard'
 import { useT } from './locale'
 import { useViewer } from './viewer'
 
@@ -20,6 +20,9 @@ import { useViewer } from './viewer'
  * is a guess, and drop away only when the window is too narrow for both. What
  * belongs to you and what belongs to administrators go behind a menu — they are
  * opened rarely and would otherwise crowd out what is used daily.
+ *
+ * Every link here asks before leaving an unsaved edit (`leave-guard.tsx`): the
+ * header is how somebody in the middle of one goes anywhere else.
  */
 const Icon = ({ path }: { path: string }) => (
   <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">

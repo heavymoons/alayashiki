@@ -27,6 +27,18 @@ export type PageStatus = 'active' | 'inactive'
 /** What the edit screen lets a person change. */
 export type Fields = { content: string; title: string; type: PageType; status: PageStatus }
 
+/**
+ * A page as the server answered it, as fields. A type or status this screen
+ * does not know is read as the default rather than refused, so the page can
+ * still be edited; sending it back happens only if somebody changes it.
+ */
+export const fieldsOf = (page: { content: string; title: string; type: string; status: string }): Fields => ({
+  content: page.content,
+  title: page.title,
+  type: page.type === 'issue' ? 'issue' : 'document',
+  status: page.status === 'inactive' ? 'inactive' : 'active',
+})
+
 /** The fields `draft` differs from `opened` in, with the draft's values. */
 export const changedFields = (opened: Fields, draft: Fields): Partial<Fields> => {
   const changed: Partial<Fields> = {}
@@ -277,6 +289,16 @@ export const decodeDraft = (raw: string | null): StoredDraft | null => {
  * off. A draft that cannot be kept is the old behaviour, not a broken screen,
  * so each of these logs and carries on.
  */
+
+/** This tab's `sessionStorage`, when it can be reached at all. */
+export const sessionDrafts = (): DraftStorage | undefined => {
+  try {
+    return typeof window === 'undefined' ? undefined : window.sessionStorage
+  } catch (cause) {
+    console.error('sessionStorage is not reachable', cause)
+    return undefined
+  }
+}
 
 export const loadDraft = (storage: DraftStorage | undefined, key: string): StoredDraft | null => {
   try {
