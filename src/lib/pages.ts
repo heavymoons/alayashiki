@@ -35,9 +35,12 @@ export const pageHref = (address: PageAddress): string => {
 /**
  * A page's history, by id only: a title would follow the name to whatever page
  * holds it now, and a deleted page holds none.
+ *
+ * With `revisionId`, the history opens on what that revision changed — the
+ * way a comment posted with a write leads to the write it describes.
  */
-export const historyHref = (pageId: string): string =>
-  `/page/history?${new URLSearchParams({ id: pageId }).toString()}`
+export const historyHref = (pageId: string, revisionId?: string): string =>
+  `/page/history?${new URLSearchParams({ id: pageId, ...(revisionId ? { revision: revisionId } : {}) }).toString()}`
 
 /** What `?…` named, or why it names nothing. */
 export type ReadAddress = PageAddress | { by: 'none'; reason: string }

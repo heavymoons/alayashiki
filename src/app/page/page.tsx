@@ -298,6 +298,9 @@ const PageBody = () => {
               <div className="row wrap hint">
                 <time>{formatMoment(comment.createdAt, locale)}</time>
                 <span>{byline(comment.createdByActorId, comment.createdByAgent)}</span>
+                {comment.postedWithRevisionId ? (
+                  <Link href={historyHref(view.pageId, comment.postedWithRevisionId)}>{t('page.postedChange')}</Link>
+                ) : null}
               </div>
               <Markdown text={comment.body} missing={missing} />
             </li>
@@ -326,6 +329,11 @@ const PageBody = () => {
                     <time>{formatMoment(comment.at, locale)}</time>
                     <span>{byline(comment.createdByActorId, comment.createdByAgent)}</span>
                     <span className="badge">{t('history.hidden')}</span>
+                    {comment.postedWithRevisionId ? (
+                      <Link href={historyHref(view.pageId, comment.postedWithRevisionId)}>
+                        {t('page.postedChange')}
+                      </Link>
+                    ) : null}
                   </div>
                   <Markdown text={comment.body ?? ''} missing={missing} />
                 </li>

@@ -14,6 +14,8 @@ const { LISTS, MCP_DOCUMENTS, seedPagesQuery, toolByName, tools } = await import
 const { PAGE_FIELDS_CARRYING_LATELY, carriesLately } = await import('../../shared/decisions')
 const { DERIVED_LISTS, PAGE_FIELDS } = await import('../objects/page-resolvers')
 
+const { MAX_COMMENT_BYTES } = await import('../../shared/constants')
+
 const ctx = { actorId: 'member-1', agent: 'test' }
 
 /** One call each tool can make that the resolver would accept, by name. */
@@ -140,6 +142,49 @@ describe('naming a page', () => {
     expect(schema.properties).toHaveProperty('pageId')
     expect(schema.properties).toHaveProperty('issueNumber')
     expect(toolByName.get('write_page')!.description).toContain('title is always the title the page will have')
+  })
+})
+
+/**
+ * A summary of the write, posted beside it (#131).
+ *
+ * Offered on write_page itself rather than in the rules, whose budget has no
+ * room for it: the description is read at the moment the write is made, which
+ * is the moment the summary is.
+ */
+describe('a comment carried by write_page', () => {
+  const schema = () =>
+    toolByName.get('write_page')!.inputSchema as {
+      properties: Record<string, { type?: string; description?: string }>
+      required?: string[]
+    }
+
+  it('is an optional string, held to the limit a comment has anywhere', () => {
+    expect(schema().properties.comment?.type).toBe('string')
+    expect(schema().required ?? []).not.toContain('comment')
+    expect(schema().properties.comment?.description).toContain(String(MAX_COMMENT_BYTES))
+  })
+
+  it('is said in the description, with what to write in it and that empty posts nothing', () => {
+    expect(toolByName.get('write_page')!.description).toContain(
+      'With comment, the same write posts it as a comment on the page — say what changed and why; it is' +
+        ' left out when empty.',
+    )
+  })
+
+  it('reaches the resolver, and the answer names the comment it posted', async () => {
+    callAppSync.mockClear()
+    callAppSync.mockResolvedValue({})
+    await toolByName.get('write_page')!.handler({ title: 'a page', content: 'b', comment: 'why' }, ctx, 0)
+    const [document, variables] = callAppSync.mock.calls[0] as [string, Record<string, unknown>]
+    expect(variables.comment).toBe('why')
+    expect(document).toContain('comment: $comment')
+    expect(document).toMatch(/created commentId commentSk/)
+  })
+
+  it('is read back with the revision it was posted with, from read_page and page_history', () => {
+    expect(MCP_DOCUMENTS.readPage).toMatch(/activeComments \{[^}]*postedWithRevisionId/)
+    expect(MCP_DOCUMENTS.pageHistory).toContain('postedWithRevisionId')
   })
 })
 

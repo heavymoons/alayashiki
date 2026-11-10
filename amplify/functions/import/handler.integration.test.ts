@@ -67,7 +67,11 @@ beforeAll(async () => {
   const resolved = await commentOn(source, bug.pageId, 'try turning it off and on')
   const restored = await commentOn(source, bug.pageId, 'hidden by mistake')
   await commentOn(source, bug.pageId, 'still open')
-  bug = await editPage(source, bug, { content: 'it breaks; restart fixes it', resolvesComments: [resolved] })
+  bug = await editPage(source, bug, {
+    content: 'it breaks; restart fixes it',
+    resolvesComments: [resolved],
+    comment: 'restart fixes it, so the body says so',
+  })
   await setCommentStatus(source, bug.pageId, [restored], 'inactive')
   await setCommentStatus(source, bug.pageId, [restored], 'active')
   await setStatus(source, bug.pageId, 'inactive')
@@ -142,6 +146,15 @@ describe.skipIf(!available)('a workspace carried from one deployment to another'
       { name: 'issue', value: 6 },
       { name: 'seeds', completedAt: expect.any(String) },
     ])
+    // The comment posted with an edit names that edit's revision (#131), and
+    // the second archive is held to the same by the comparison file for file.
+    expect(pageOf(first, made.bug!.pageId).comments).toContainEqual(
+      expect.objectContaining({
+        body: 'restart fixes it, so the body says so',
+        postedWithRevisionId: made.bug!.revisionId,
+        status: 'active',
+      }),
+    )
     // The page whose rows were behind: the keyword the catch-up never reached
     // is carried without a time.
     expect(pageOf(first, made.lagged!.pageId).keywords).toEqual([

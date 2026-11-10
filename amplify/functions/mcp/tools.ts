@@ -97,18 +97,19 @@ const readPageDocument = `query ReadPage(${REF_VARIABLES}, $revisionId: String, 
     pageId type status title issueNumber keywords currentRevisionId revisionId
     revisionTitle revisionType revisionCreatedAt revisionCreatedByActorId
     content contentBytes createdAt updatedAt createdByActorId lastEditedByActorId deletedAt
-    activeComments { commentId commentSk body createdAt createdByActorId createdByAgent }
+    activeComments { commentId commentSk body createdAt createdByActorId createdByAgent postedWithRevisionId }
     commentsCursor hiddenCommentCount hiddenCommentsReadWith indexed
   }
 }`
 
 const writePageDocument = `mutation WritePage($pageId: String, $issueNumber: Int, $expectedRevisionId: String,
   $type: String, $title: String, $content: String, $status: String, $resolvesComments: [String],
-  $actorId: String, $agent: String, $withLately: Boolean) {
+  $comment: String, $actorId: String, $agent: String, $withLately: Boolean) {
   writePage(pageId: $pageId, issueNumber: $issueNumber, expectedRevisionId: $expectedRevisionId,
     type: $type, title: $title, content: $content, status: $status,
-    resolvesComments: $resolvesComments, actorId: $actorId, agent: $agent, withLately: $withLately) {
-    pageId revisionId updatedAt issueNumber indexed created
+    resolvesComments: $resolvesComments, comment: $comment, actorId: $actorId, agent: $agent,
+    withLately: $withLately) {
+    pageId revisionId updatedAt issueNumber indexed created commentId commentSk
     commentsHidden commentsAlreadyHidden commentsNotHidden { commentSk reason }
     ${PAGE_LATELY}
   }
@@ -155,7 +156,7 @@ const pageHistoryDocument = `query PageHistory(${REF_VARIABLES}, $newestFirst: B
     pageId
     entries {
       entry at createdByActorId createdByAgent revisionId parentRevisionId title type contentBytes
-      commentId commentSk body status resolvedRevisionId hiddenAt hiddenByActorId
+      commentId commentSk body status resolvedRevisionId postedWithRevisionId hiddenAt hiddenByActorId
       restoredAt restoredByActorId fromStatus toStatus
     }
     cursor
@@ -335,7 +336,9 @@ export const tools: Tool[] = [
       'body, under the compare-and-swap, so two agents cannot both take it. When an edit takes a ' +
       'discussion in, name those comments in resolvesComments: they are hidden once the edit has ' +
       'committed, each recording the revision that took it in, and one that could not be hidden is ' +
-      'reported without undoing the edit. A title is one line. Link what the page is about with ' +
+      'reported without undoing the edit. With comment, the same write posts it as a comment on ' +
+      'the page — say what changed and why; it is left out when empty. A title is one line. Link ' +
+      'what the page is about with ' +
       `[[keyword]] in its body; that is what pages_linking finds. A body may be at most ` +
       `${MAX_PAGE_CONTENT_BYTES} bytes of UTF-8. ` +
       REFUSALS +
@@ -357,6 +360,11 @@ export const tools: Tool[] = [
           type: 'array',
           items: { type: 'string' },
           description: 'An edit only: the commentSk of each comment this revision took in, to hide them.',
+        },
+        comment: {
+          type: 'string',
+          description:
+            `Posted as a comment in the same write: what changed and why. At most ${MAX_COMMENT_BYTES} bytes of UTF-8.`,
         },
       },
     },

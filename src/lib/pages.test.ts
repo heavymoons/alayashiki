@@ -61,6 +61,13 @@ describe('naming a page in a URL', () => {
     expect([...url.searchParams.keys()]).toEqual(['id'])
   })
 
+  it('opens a history on one revision\'s change, still by id', () => {
+    const url = new URL(historyHref('abc def', 'rev 1'), 'https://example.com')
+    expect(url.pathname).toBe('/page/history')
+    expect(url.searchParams.get('id')).toBe('abc def')
+    expect(url.searchParams.get('revision')).toBe('rev 1')
+  })
+
   it('reads an issue as the index reads #12', () => {
     const read = (issue: string) => readAddress(new URLSearchParams({ issue }))
     expect(read('012')).toEqual({ by: 'issue', issueNumber: 12 })

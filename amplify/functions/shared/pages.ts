@@ -3,13 +3,14 @@
  * tallies after that.
  *
  * The key design is #118 and this is that design, written down once. Each
- * write is one `TransactWriteItems` of two to seven actions — the page, its
- * revision or comment, the names it takes or gives up, and whether those titles
- * now have a document — sent only after asking whether an import holds the
- * workspace, and then, in the same request, the keyword rows are brought up to the
- * revision that committed (§3.2). They are not in the transaction because a
- * hundred of them do not fit beside the page, and they do not need to be:
- * the posting list answers "what might be relevant" and never "may I".
+ * write is one `TransactWriteItems` of two to eight actions — the page, its
+ * revision, its comment or both, the names it takes or gives up, and whether
+ * those titles now have a document — sent only after asking whether an import
+ * holds the workspace, and then, in the same request, the keyword rows are
+ * brought up to the revision that committed (§3.2). They are not in the
+ * transaction because a hundred of them do not fit beside the page, and they
+ * do not need to be: the posting list answers "what might be relevant" and
+ * never "may I".
  *
  * **Nothing here is reachable through a tool yet.** The old surface and this
  * one may not be exposed side by side (Requirements R1), so stage 1 is the
@@ -110,7 +111,7 @@ export type Step = { role: Role; action: Action }
 /**
  * The transaction, checked against the limit it is actually held to.
  *
- * The page writes are two to seven actions and could not reach the limit; the
+ * The page writes are two to eight actions and could not reach the limit; the
  * catch-up batches are sized to meet it exactly. Counting the assembled list is
  * the count that cannot be out of step with what is sent, and refusing in
  * words beats DynamoDB's `Member must have length less than or equal to 100`.
@@ -363,6 +364,32 @@ export const validateContent = (content: string): { keywords: string[]; contentB
   return { keywords, contentBytes }
 }
 
+/** A comment body held to its limit, whichever write carries it. */
+const checkCommentBytes = (body: string): void => {
+  const bytes = utf8ByteLength(body)
+  if (bytes > MAX_COMMENT_BYTES) {
+    throw new PageRefusal(
+      'invalid',
+      `a comment may be at most ${MAX_COMMENT_BYTES} bytes; this one is ${bytes}`,
+    )
+  }
+}
+
+/**
+ * The comment a page write carries, or none (#131).
+ *
+ * Blank is none rather than a refusal: the field is a summary of the write
+ * offered beside the body, and a form or an agent that left it empty meant to
+ * say nothing, not to ask for an error. One with something in it is held to
+ * the limit a comment has anywhere, before anything is written — an edit is
+ * not half-done because its comment was too long.
+ */
+export const validateWriteComment = (comment: string | null | undefined): string | undefined => {
+  if (comment === null || comment === undefined || comment.trim() === '') return undefined
+  checkCommentBytes(comment)
+  return comment
+}
+
 // ---------------------------------------------------------------------------
 // The actions
 // ---------------------------------------------------------------------------
@@ -530,6 +557,50 @@ const LIVE = 'attribute_not_exists(deletedAt) AND attribute_not_exists(purgeStat
  */
 const COUNT_WRITE = 'writeCount :one'
 
+/**
+ * A comment, as its row is put: active, and in the index a page opens from.
+ *
+ * Shared by `commentOnPage` and by a page write that carries a comment, so the
+ * two cannot drift into rows a reader tells apart. `postedWithRevisionId` is
+ * the revision written in the same transaction, when there is one: the
+ * comment's time is that revision's too, but which of the two the history
+ * lists first is the merge's to decide, so the link is recorded rather than
+ * left to be inferred from the times (#131 §2-2).
+ */
+const commentStep = (args: {
+  pageId: string
+  commentId: string
+  body: string
+  postedWithRevisionId?: string
+  who: Who
+  now: string
+}): Step => ({
+  role: 'comment',
+  action: {
+    Put: {
+      TableName: table('COMMENT_TABLE'),
+      Item: {
+        workspacePageId: workspacePageId(WORKSPACE_ID, args.pageId),
+        commentSk: commentSk(args.now, args.commentId),
+        commentId: args.commentId,
+        workspaceId: WORKSPACE_ID,
+        pageId: args.pageId,
+        kind: 'comment',
+        body: args.body,
+        status: 'active',
+        activeCommentPk: activeCommentPk(WORKSPACE_ID, args.pageId),
+        ...(args.postedWithRevisionId ? { postedWithRevisionId: args.postedWithRevisionId } : {}),
+        ...attribution(args.who, args.now, args.commentId),
+        __typename: 'Comment',
+      },
+      ConditionExpression: 'attribute_not_exists(commentSk)',
+    },
+  },
+})
+
+/** What a page write carries to say what it changed, posted beside the revision (#131). */
+export type WriteComment = { commentId: string; body: string }
+
 export const createSteps = (args: {
   pageId: string
   revisionId: string
@@ -540,6 +611,8 @@ export const createSteps = (args: {
   content: string
   contentBytes: number
   keywords: readonly string[]
+  /** Posted with the page, in the same transaction, saying what it is for. */
+  comment?: WriteComment
   who: Who
   now: string
 }): Step[] => {
@@ -563,8 +636,10 @@ export const createSteps = (args: {
             snippet: snippetOf(args.content),
             contentBytes: args.contentBytes,
             keywords: [...args.keywords],
-            commentCount: 0,
-            activeCommentCount: 0,
+            // A page created with a comment is born with it: the Put is the
+            // page's one action here, so the comment's count is its first value.
+            commentCount: args.comment ? 1 : 0,
+            activeCommentCount: args.comment ? 1 : 0,
             createdByActorId: args.who.actorId,
             lastEditedByActorId: args.who.actorId,
             createdAt: now,
@@ -598,6 +673,17 @@ export const createSteps = (args: {
       now,
     }),
     ...(args.type === 'document' ? [keywordDocumentStep(args.normalizedTitle, true)] : []),
+    ...(args.comment
+      ? [
+          commentStep({
+            pageId,
+            ...args.comment,
+            postedWithRevisionId: args.revisionId,
+            who: args.who,
+            now,
+          }),
+        ]
+      : []),
   ]
 }
 
@@ -631,6 +717,8 @@ export const editSteps = (args: {
   content: string
   contentBytes: number
   keywords: readonly string[]
+  /** Posted with the revision, in the same transaction, saying what changed and why. */
+  comment?: WriteComment
   who: Who
   now: string
 }): Step[] => {
@@ -726,7 +814,13 @@ export const editSteps = (args: {
         Update: {
           TableName: table('PAGE_TABLE'),
           Key: pageKey(pageId),
-          UpdateExpression: `SET ${set.join(', ')} ADD ${COUNT_WRITE}`,
+          // A comment carried with the edit is counted here rather than by an
+          // update of its own: one transaction may name the page row once, as
+          // a comment that closes shares the status change's (`statusUpdate`).
+          UpdateExpression:
+            `SET ${set.join(', ')} ADD ` +
+            (args.comment ? 'commentCount :one, activeCommentCount :one, ' : '') +
+            COUNT_WRITE,
           ConditionExpression: condition,
           ExpressionAttributeNames: names,
           ExpressionAttributeValues: values,
@@ -747,6 +841,11 @@ export const editSteps = (args: {
       : []),
     ...(statusChanged
       ? [eventStep({ pageId, from: page.status, to: status, who: args.who, now })]
+      : []),
+    // Beside the event when the edit also closes: two rows of the thread, each
+    // under its own id, so the same time does not make them one key.
+    ...(args.comment
+      ? [commentStep({ pageId, ...args.comment, postedWithRevisionId: args.revisionId, who: args.who, now })]
       : []),
   ]
 }
@@ -828,30 +927,8 @@ export const commentSteps = (args: {
   // in between would make the comment wrong about it (#118 §8-14).
   const held = args.to !== undefined && status === undefined
   const names = status?.names ?? (held ? { '#status': 'status' } : undefined)
-  const sk = commentSk(now, args.commentId)
   return [
-    {
-      role: 'comment',
-      action: {
-        Put: {
-          TableName: table('COMMENT_TABLE'),
-          Item: {
-            workspacePageId: workspacePageId(WORKSPACE_ID, page.pageId),
-            commentSk: sk,
-            commentId: args.commentId,
-            workspaceId: WORKSPACE_ID,
-            pageId: page.pageId,
-            kind: 'comment',
-            body: args.body,
-            status: 'active',
-            activeCommentPk: activeCommentPk(WORKSPACE_ID, page.pageId),
-            ...attribution(args.who, now, args.commentId),
-            __typename: 'Comment',
-          },
-          ConditionExpression: 'attribute_not_exists(commentSk)',
-        },
-      },
-    },
+    commentStep({ pageId: page.pageId, commentId: args.commentId, body: args.body, who: args.who, now }),
     {
       role: 'page',
       action: {
@@ -1551,7 +1628,14 @@ export type WriteResult = {
   updatedAt: string
   /** False when the keyword rows were left for the sweep. The page is written either way. */
   indexed: boolean
+  /** The comment the write carried, when it carried one. */
+  commentId?: string
+  commentSk?: string
 }
+
+/** What a write that posted a comment says about it: the names `setCommentStatus` takes. */
+const postedComment = (comment: WriteComment | undefined, now: string) =>
+  comment ? { commentId: comment.commentId, commentSk: commentSk(now, comment.commentId) } : {}
 
 /**
  * What a write does after its transaction: the catch-up, then the index keys
@@ -1595,15 +1679,17 @@ const writablePage = async (client: DynamoDBDocumentClient, pageId: string): Pro
 
 export const createPage = async (
   client: DynamoDBDocumentClient,
-  args: { type: PageType; title: string; content: string } & Who & { now?: string },
+  args: { type: PageType; title: string; content: string; comment?: string | null } & Who & { now?: string },
 ): Promise<WriteResult & { issueNumber?: number }> => {
   const now = args.now ?? new Date().toISOString()
   const normalizedTitle = validateTitle(args.type, args.title)
   const { keywords, contentBytes } = validateContent(args.content)
+  const body = validateWriteComment(args.comment)
   const gate = importGate(client)
   const issueNumber = args.type === 'issue' ? await nextIssueNumber(client, gate) : undefined
   const pageId = newId()
   const revisionId = newId()
+  const comment = body !== undefined ? { commentId: newId(), body } : undefined
 
   await sendSteps(
     client,
@@ -1618,6 +1704,7 @@ export const createPage = async (
       content: args.content,
       contentBytes,
       keywords,
+      ...(comment ? { comment } : {}),
       who: args,
       now,
     }),
@@ -1638,6 +1725,7 @@ export const createPage = async (
     updatedAt: now,
     indexed,
     ...(issueNumber !== undefined ? { issueNumber } : {}),
+    ...postedComment(comment, now),
   }
 }
 
@@ -1667,7 +1755,10 @@ const loadContent = async (
  * move in the same transaction. Closing in the same call adds the timeline
  * event, and holds the status it read (see `editSteps`).
  *
- * A body left out is the current one, so a rename need not resend it.
+ * A body left out is the current one, so a rename need not resend it. A
+ * comment with it is posted in the same transaction (#131): both commit or
+ * neither does, so a conflict leaves no comment about a revision that was
+ * never written.
  */
 export const editPage = async (
   client: DynamoDBDocumentClient,
@@ -1678,9 +1769,12 @@ export const editPage = async (
     title?: string
     type?: PageType
     status?: PageStatus
+    comment?: string | null
     now?: string
   } & Who,
 ): Promise<WriteResult & { issueNumber?: number }> => {
+  // Measured before anything is read or drawn, as the body is on create.
+  const body = validateWriteComment(args.comment)
   // An issue keeps its number for good, through any number of conversions; a
   // page becomes an issue for the first time with a new one — drawn once, and
   // kept if the write has to be sent again.
@@ -1702,6 +1796,7 @@ export const editPage = async (
     if (type === 'issue' && page.issueNumber === undefined) drawn ??= await nextIssueNumber(client, gate)
     const newIssueNumber = type === 'issue' && page.issueNumber === undefined ? drawn : undefined
     const revisionId = newId()
+    const comment = body !== undefined ? { commentId: newId(), body } : undefined
 
     await sendSteps(
       client,
@@ -1718,6 +1813,7 @@ export const editPage = async (
         content,
         contentBytes,
         keywords,
+        ...(comment ? { comment } : {}),
         who: args,
         now,
       }),
@@ -1749,7 +1845,7 @@ export const editPage = async (
       oldDocument === newDocument
         ? []
         : [...(oldDocument !== undefined ? [oldDocument] : []), ...(newDocument !== undefined ? [newDocument] : [])]
-    return { page, revisionId, now, newIssueNumber, titles }
+    return { page, revisionId, now, newIssueNumber, titles, comment }
   })
 
   const indexed = await afterWrite(client, gate, written.page.pageId, written.now, written.titles)
@@ -1759,6 +1855,7 @@ export const editPage = async (
     updatedAt: written.now,
     indexed,
     ...(written.newIssueNumber !== undefined ? { issueNumber: written.newIssueNumber } : {}),
+    ...postedComment(written.comment, written.now),
   }
 }
 
@@ -1811,13 +1908,7 @@ export const addComment = async (
   args: { pageId: string; body: string; status?: PageStatus; now?: string } & Who,
 ): Promise<{ commentId: string; commentSk: string; updatedAt: string }> => {
   if (args.body.trim() === '') throw new PageRefusal('invalid', 'a comment needs a body')
-  const bytes = utf8ByteLength(args.body)
-  if (bytes > MAX_COMMENT_BYTES) {
-    throw new PageRefusal(
-      'invalid',
-      `a comment may be at most ${MAX_COMMENT_BYTES} bytes; this one is ${bytes}`,
-    )
-  }
+  checkCommentBytes(args.body)
 
   const gate = importGate(client)
   return retryingBehind('comment', async () => {

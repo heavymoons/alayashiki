@@ -214,7 +214,14 @@ export const createPage = async (d: Deployment, title: string, content: string, 
 export const editPage = async (
   d: Deployment,
   page: Written,
-  args: { content?: string; title?: string; type?: string; status?: string; resolvesComments?: string[] },
+  args: {
+    content?: string
+    title?: string
+    type?: string
+    status?: string
+    resolvesComments?: string[]
+    comment?: string
+  },
 ) => {
   const written = (await d.call('writePage', {
     pageId: page.pageId,

@@ -352,6 +352,23 @@ describe('verifyArchive', () => {
     })
   })
 
+  it('names a comment posted with a revision the archive does not have', async () => {
+    const files = withPage('p-doc', (page) => {
+      page.comments[1]!.postedWithRevisionId = 'r-elsewhere'
+    })
+    expect(await problemsOf(files)).toContainEqual({
+      path: pagePath('p-doc'),
+      problem: 'comment c2 names postedWithRevisionId r-elsewhere, which is not one of its revisions',
+    })
+  })
+
+  it('takes a comment posted with one of its revisions', async () => {
+    const files = withPage('p-doc', (page) => {
+      page.comments[1]!.postedWithRevisionId = 'r2'
+    })
+    expect(await problemsOf(files)).toEqual([])
+  })
+
   it('names comment counts that are not the comments it holds', async () => {
     const files = withPage('p-doc', (page) => {
       page.commentCount = 3
@@ -562,6 +579,7 @@ describe('the shape of every record an import reads', () => {
     ['comment status missing', comment, drop('status'), /^comment c2: status is missing$/],
     ['comment status unknown', comment, set('status', 'resolved'), /^comment c2: status is "resolved", not one of active, inactive$/],
     ['comment resolvedRevisionId a number', comment, set('resolvedRevisionId', 2), /^comment c2: resolvedRevisionId is 2,/],
+    ['comment postedWithRevisionId a number', comment, set('postedWithRevisionId', 2), /^comment c2: postedWithRevisionId is 2,/],
     ['comment hiddenAt not a time', comment, set('hiddenAt', 'earlier'), /^comment c2: hiddenAt is "earlier", not an ISO 8601 time$/],
     ['comment hiddenByActorId empty', comment, set('hiddenByActorId', ''), /^comment c2: hiddenByActorId is "",/],
     ['comment restoredAt not a time', comment, set('restoredAt', 5), /^comment c2: restoredAt is 5, not an ISO 8601 time$/],

@@ -324,6 +324,46 @@ describe.skipIf(!available)('what #123 §8-2 asks to be shown, through the tools
   })
 })
 
+describe.skipIf(!available)('a summary posted with the write (#131), through the tools', () => {
+  it('posts it as a comment on the page, named by the answer, and read back with its revision', async () => {
+    const page = await tool<Written & { commentId?: string | null }>('write_page', { title: unique('summarised') })
+    expect(page.commentId ?? null).toBeNull()
+
+    const edit = await tool<Written & { commentId: string; commentSk: string }>('write_page', {
+      pageId: page.pageId,
+      expectedRevisionId: page.revisionId,
+      content: 'rewritten',
+      comment: 'rewrote it: the first version was a placeholder',
+    })
+    expect(edit.commentId).toBeTruthy()
+    expect(edit.commentSk).toContain(edit.commentId)
+
+    const opened = await tool<Opened & { activeComments: { commentSk: string; postedWithRevisionId?: string }[] }>(
+      'read_page',
+      { pageId: page.pageId },
+    )
+    expect(opened.activeComments).toEqual([
+      expect.objectContaining({ commentSk: edit.commentSk, postedWithRevisionId: edit.revisionId }),
+    ])
+    const history = await tool<{ entries: { commentSk?: string; postedWithRevisionId?: string }[] }>('page_history', {
+      pageId: page.pageId,
+    })
+    expect(history.entries.find((entry) => entry.commentSk === edit.commentSk)?.postedWithRevisionId).toBe(
+      edit.revisionId,
+    )
+
+    // A blank one is no comment, and no refusal.
+    const quiet = await tool<Written & { commentId?: string | null }>('write_page', {
+      pageId: page.pageId,
+      expectedRevisionId: edit.revisionId,
+      content: 'again',
+      comment: '   ',
+    })
+    expect(quiet.commentId ?? null).toBeNull()
+    expect((await tool<Opened>('read_page', { pageId: page.pageId })).activeComments).toHaveLength(1)
+  })
+})
+
 describe.skipIf(!available)('initialize, against a workspace that has never been connected to', () => {
   it('seeds the pages, and hands over Home behind the line that says whose it is', async () => {
     const response = (await dispatch(

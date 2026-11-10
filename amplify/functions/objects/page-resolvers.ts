@@ -236,6 +236,7 @@ const commentView = (comment: Item) => ({
   createdAt: String(comment.createdAt),
   createdByActorId: String(comment.createdByActorId),
   createdByAgent: text(comment, 'createdByAgent'),
+  postedWithRevisionId: text(comment, 'postedWithRevisionId'),
 })
 
 // ---------------------------------------------------------------------------
@@ -288,6 +289,9 @@ const readPage = async (deps: PageResolverDeps, event: PageEvent<ReadArgs>) => {
     keywords: Array.isArray(page.keywords) ? page.keywords.map(String) : [],
     currentRevisionId: String(page.currentRevisionId),
     revisionId: asked ?? String(page.currentRevisionId),
+    // Whichever revision this body is, current included: the row was read
+    // for the body, so it costs nothing.
+    parentRevisionId: text(opened.revision, 'parentRevisionId'),
     // What the revision itself recorded, when it is not the current one: a
     // page renamed since was called something else then.
     revisionTitle: revision ? text(revision, 'title') : undefined,
@@ -324,6 +328,7 @@ type WriteArgs = {
   content?: string | null
   status?: string | null
   resolvesComments?: string[] | null
+  comment?: string | null
 }
 
 /**
@@ -368,6 +373,10 @@ const takenRefusal = async (
  * committed and outside its transaction (#117 §1.0, #118 §8), each recording
  * the revision that took it in. A comment that could not be hidden does not
  * undo the edit, which has happened: it is reported, and stays showing.
+ *
+ * `comment` is posted in the write's own transaction, create or edit (#131).
+ * It is not among what `resolvesComments` can name — its key is not known
+ * until the write answers — so the hiding after the commit never reaches it.
  */
 const writePage = async (deps: PageResolverDeps, event: PageEvent<WriteArgs>) => {
   const { client } = deps
@@ -392,6 +401,7 @@ const writePage = async (deps: PageResolverDeps, event: PageEvent<WriteArgs>) =>
         type,
         title: args.title,
         content: args.content ?? '',
+        comment: args.comment ?? null,
         ...who,
       })
       return { ...created, created: true }
@@ -411,6 +421,7 @@ const writePage = async (deps: PageResolverDeps, event: PageEvent<WriteArgs>) =>
     ...(args.title ? { title: args.title } : {}),
     ...(args.type ? { type: pageType(args.type, 'document') } : {}),
     ...(args.status ? { status: pageStatus(args.status) } : {}),
+    comment: args.comment ?? null,
     ...who,
   })
 

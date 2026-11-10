@@ -655,6 +655,7 @@ const archivePageOf = (row: Record<string, unknown>, rows: Record<Stage, Record<
       body: optional(comment.body),
       status: optional(comment.status),
       resolvedRevisionId: optional(comment.resolvedRevisionId),
+      postedWithRevisionId: optional(comment.postedWithRevisionId),
       hiddenAt: optional(comment.hiddenAt),
       hiddenByActorId: optional(comment.hiddenByActorId),
       restoredAt: optional(comment.restoredAt),

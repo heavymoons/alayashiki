@@ -1297,6 +1297,8 @@ const schema = a
         status: a.enum([...PAGE_STATUSES]),
         /** The revision that took the discussion in, when hiding it said so. */
         resolvedRevisionId: a.string(),
+        /** The revision written in the same transaction, when the comment came with a page write. */
+        postedWithRevisionId: a.string(),
         hiddenByActorId: a.string(),
         hiddenAt: a.string(),
         /** Who last showed a hidden comment again, and when. Kept if it is hidden again; the times say which came last. */
@@ -3379,6 +3381,8 @@ const schema = a
       createdAt: a.string().required(),
       createdByActorId: a.string().required(),
       createdByAgent: a.string(),
+      /** The revision this comment was posted with, by `writePage`'s `comment`. Absent for one posted on its own. */
+      postedWithRevisionId: a.string(),
     }),
 
     /** A page opened: its body, its active comments, and how many are hidden. */
@@ -3393,6 +3397,12 @@ const schema = a
       currentRevisionId: a.string().required(),
       /** The revision whose body this is: the current one unless another was asked for. */
       revisionId: a.string().required(),
+      /**
+       * The revision this one was written over, current or not. Absent on a
+       * page's first. Read from the revision itself, so what one revision
+       * changed opens without finding its row in the history first.
+       */
+      parentRevisionId: a.string(),
       /** What an older revision recorded about itself. Absent when the body is the current one. */
       revisionTitle: a.string(),
       revisionType: a.string(),
@@ -3433,6 +3443,9 @@ const schema = a
       /** False when the keyword rows were left for the reconcile sweep. The page is written either way. */
       indexed: a.boolean().required(),
       created: a.boolean().required(),
+      /** The comment the write posted, when `comment` had something in it. */
+      commentId: a.string(),
+      commentSk: a.string(),
       /** Present when the write named `resolvesComments`. */
       commentsHidden: a.string().array(),
       commentsAlreadyHidden: a.string().array(),
@@ -3496,6 +3509,8 @@ const schema = a
       body: a.string(),
       status: a.string(),
       resolvedRevisionId: a.string(),
+      /** The revision a comment was posted with, by `writePage`'s `comment`. */
+      postedWithRevisionId: a.string(),
       /** Who last hid the comment, and when. */
       hiddenAt: a.string(),
       hiddenByActorId: a.string(),
@@ -3647,6 +3662,11 @@ const schema = a
         status: a.string(),
         /** An edit only: the comments it took in, by `commentSk`, hidden once it has committed. */
         resolvesComments: a.string().array(),
+        /**
+         * Posted as a comment on the page in the same transaction as the
+         * revision — what changed, and why. Blank or left out posts none.
+         */
+        comment: a.string(),
         actorId: a.string(),
         agent: a.string(),
         /** False when the caller has no time for the `lately` block. Absent means it does. */

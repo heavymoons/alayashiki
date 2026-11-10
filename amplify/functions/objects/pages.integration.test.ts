@@ -135,7 +135,32 @@ describe.skipIf(!available)('every revision can be found and opened (#123 §8-2)
       const opened = await query('readPage', { title, revisionId })
       expect({ revisionId, content: opened.content }).toEqual({ revisionId, content: bodies[index] })
       expect(opened.currentRevisionId).toBe(ids[ids.length - 1])
+      // What it was written over, current or not: how a revision's change is
+      // opened without finding its row in the history first (#131).
+      expect(opened.parentRevisionId ?? null).toBe(index === 0 ? null : ids[index - 1])
     }
+  })
+
+  it('says what a revision was written over even when the history buries it under comments (#131)', async () => {
+    const created = await create(unique('buried'), 'before')
+    const edited = (await mutate('writePage', {
+      pageId: created.pageId,
+      expectedRevisionId: created.revisionId,
+      content: 'after',
+      comment: 'what changed',
+    })) as unknown as Written
+    for (let index = 0; index < 55; index += 1) {
+      await mutate('commentOnPage', { pageId: created.pageId, body: `later ${index}` })
+    }
+
+    // The screen's first page of the history, newest first, no longer reaches the edit…
+    const first = (await query('pageHistory', { pageId: created.pageId, newestFirst: true, limit: 50 })) as unknown as {
+      entries: { entry: string; revisionId?: string }[]
+    }
+    expect(first.entries.some((entry) => entry.revisionId === edited.revisionId)).toBe(false)
+    // …and the revision itself still says what it changed.
+    const opened = await query('readPage', { pageId: created.pageId, revisionId: edited.revisionId })
+    expect(opened).toMatchObject({ content: 'after', parentRevisionId: created.revisionId })
   })
 
   it('pages through a long history with no row twice and none missed', async () => {
@@ -376,6 +401,194 @@ describe.skipIf(!available)('writePage', () => {
     expect(await refusedWith(mutate('writePage', { title: unique('closed'), status: 'inactive' }))).toBe('invalid')
     expect(await refusedWith(mutate('writePage', { title: unique('typed'), type: 'note' }))).toBe('invalid')
     expect(await refusedWith(mutate('writePage', { title: '#12' }))).toBe('invalid')
+  })
+})
+
+/**
+ * A comment carried by the write itself (#131): one transaction with the
+ * revision, so the two are there together or not at all, and the comment
+ * names the revision it came with.
+ */
+describe.skipIf(!available)('writePage with a comment', () => {
+  type WithComment = Written & {
+    commentId?: string | null
+    commentSk?: string | null
+    created: boolean
+    updatedAt: string
+  }
+  type Thread = {
+    entries: { entry: string; commentSk?: string; body?: string; status?: string; postedWithRevisionId?: string | null }[]
+  }
+  type OpenedWith = Opened & { activeComments: { commentSk: string; body: string; postedWithRevisionId?: string | null }[] }
+  const counts = async (pageId: string) => {
+    const { Item } = await db.send(
+      new GetCommand({
+        TableName: tableName('Page', suffix),
+        Key: { workspaceId: WORKSPACE_ID, pageId },
+        ConsistentRead: true,
+      }),
+    )
+    return {
+      commentCount: Item?.commentCount,
+      activeCommentCount: Item?.activeCommentCount,
+      currentRevisionId: Item?.currentRevisionId,
+    }
+  }
+  const thread = async (pageId: string) => ((await query('pageHistory', { pageId })) as unknown as Thread).entries
+
+  it('posts the comment with the revision, counts it, and names the revision on every read', async () => {
+    const page = await create(unique('summarised'))
+    const edit = (await mutate('writePage', {
+      pageId: page.pageId,
+      expectedRevisionId: page.revisionId,
+      content: 'second',
+      comment: 'rewrote the body: it said the wrong thing',
+    })) as unknown as WithComment
+    expect(edit.commentId).toBeTruthy()
+    expect(edit.commentSk).toBe(`${edit.updatedAt}#${edit.commentId}`)
+    expect(await counts(page.pageId)).toEqual({
+      commentCount: 1,
+      activeCommentCount: 1,
+      currentRevisionId: edit.revisionId,
+    })
+
+    const opened = (await query('readPage', { pageId: page.pageId })) as unknown as OpenedWith
+    expect(opened.activeComments).toEqual([
+      expect.objectContaining({
+        commentSk: edit.commentSk,
+        body: 'rewrote the body: it said the wrong thing',
+        postedWithRevisionId: edit.revisionId,
+      }),
+    ])
+    expect((await thread(page.pageId)).find((entry) => entry.commentSk === edit.commentSk)).toMatchObject({
+      entry: 'comment',
+      status: 'active',
+      postedWithRevisionId: edit.revisionId,
+    })
+  })
+
+  it('posts none for a comment left empty or blank, and refuses one too long with nothing written', async () => {
+    const page = await create(unique('quiet'))
+    let current = page.revisionId
+    for (const comment of ['', '  \n ', null]) {
+      const edit = (await mutate('writePage', {
+        pageId: page.pageId,
+        expectedRevisionId: current,
+        content: `edit ${String(comment)}`,
+        comment,
+      })) as unknown as WithComment
+      expect(edit.commentId ?? null).toBeNull()
+      expect(edit.commentSk ?? null).toBeNull()
+      current = edit.revisionId
+    }
+    expect(await counts(page.pageId)).toMatchObject({ commentCount: 0, activeCommentCount: 0 })
+
+    const atLimit = (await mutate('writePage', {
+      pageId: page.pageId,
+      expectedRevisionId: current,
+      content: 'at the limit',
+      comment: 'a'.repeat(MAX_COMMENT_BYTES),
+    })) as unknown as WithComment
+    expect(atLimit.commentId).toBeTruthy()
+    current = atLimit.revisionId
+
+    expect(
+      await refusedWith(
+        mutate('writePage', {
+          pageId: page.pageId,
+          expectedRevisionId: current,
+          content: 'one byte too many',
+          comment: 'a'.repeat(MAX_COMMENT_BYTES + 1),
+        }),
+      ),
+    ).toBe('invalid')
+    expect(
+      await refusedWith(mutate('writePage', { title: unique('too long'), comment: 'a'.repeat(MAX_COMMENT_BYTES + 1) })),
+    ).toBe('invalid')
+    expect(await counts(page.pageId)).toEqual({ commentCount: 1, activeCommentCount: 1, currentRevisionId: current })
+  })
+
+  it('writes neither the revision nor the comment when the edit conflicts', async () => {
+    const page = await create(unique('raced'))
+    const theirs = (await mutate('writePage', {
+      pageId: page.pageId,
+      expectedRevisionId: page.revisionId,
+      content: 'theirs',
+    })) as unknown as Written
+    expect(
+      await refusedWith(
+        mutate('writePage', {
+          pageId: page.pageId,
+          expectedRevisionId: page.revisionId,
+          content: 'mine',
+          comment: 'my summary',
+        }),
+      ),
+    ).toBe('conflict')
+    expect(await counts(page.pageId)).toEqual({
+      commentCount: 0,
+      activeCommentCount: 0,
+      currentRevisionId: theirs.revisionId,
+    })
+    expect((await thread(page.pageId)).filter((entry) => entry.entry !== 'revision')).toEqual([])
+  })
+
+  it('leaves an event and a comment, side by side, when the edit also closes', async () => {
+    const issue = await create(unique('closing with a summary'), 'x', 'issue')
+    const edit = (await mutate('writePage', {
+      pageId: issue.pageId,
+      expectedRevisionId: issue.revisionId,
+      content: 'done',
+      status: 'inactive',
+      comment: 'fixed, and closed',
+    })) as unknown as WithComment
+    const rows = (await thread(issue.pageId)).filter((entry) => entry.entry !== 'revision')
+    expect(rows.map((row) => row.entry).sort()).toEqual(['comment', 'event'])
+    expect(new Set(rows.map((row) => row.commentSk)).size).toBe(2)
+    expect(rows.find((row) => row.entry === 'comment')).toMatchObject({
+      commentSk: edit.commentSk,
+      body: 'fixed, and closed',
+      postedWithRevisionId: edit.revisionId,
+    })
+    expect(await query('readPage', { pageId: issue.pageId })).toMatchObject({ status: 'inactive' })
+    expect(await counts(issue.pageId)).toMatchObject({ commentCount: 1, activeCommentCount: 1 })
+  })
+
+  it('creates a page with its first comment, counted from the start', async () => {
+    const created = (await mutate('writePage', {
+      title: unique('born with a comment'),
+      content: 'new',
+      type: 'issue',
+      comment: 'opened because the build broke',
+    })) as unknown as WithComment
+    expect(created.created).toBe(true)
+    expect(await counts(created.pageId)).toEqual({
+      commentCount: 1,
+      activeCommentCount: 1,
+      currentRevisionId: created.revisionId,
+    })
+    const opened = (await query('readPage', { pageId: created.pageId })) as unknown as OpenedWith
+    expect(opened.activeComments).toEqual([
+      expect.objectContaining({ commentSk: created.commentSk, postedWithRevisionId: created.revisionId }),
+    ])
+  })
+
+  it('hides what resolvesComments names and leaves the comment it posts showing', async () => {
+    const page = await create(unique('folded'))
+    const settled = (await mutate('commentOnPage', { pageId: page.pageId, body: 'use X' })) as { commentSk: string }
+    const edit = (await mutate('writePage', {
+      pageId: page.pageId,
+      expectedRevisionId: page.revisionId,
+      content: 'uses X',
+      resolvesComments: [settled.commentSk],
+      comment: 'took in the discussion about X',
+    })) as unknown as WithComment & { commentsHidden: string[] }
+    expect(edit.commentsHidden).toEqual([settled.commentSk])
+
+    const opened = (await query('readPage', { pageId: page.pageId })) as unknown as OpenedWith
+    expect(opened.activeComments.map((comment) => comment.commentSk)).toEqual([edit.commentSk])
+    expect(opened.hiddenCommentCount).toBe(1)
+    expect(await counts(page.pageId)).toMatchObject({ commentCount: 2, activeCommentCount: 1 })
   })
 })
 
