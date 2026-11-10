@@ -118,6 +118,8 @@ const STRINGS = {
     'edit.draftFound': 'There is a draft here that was never saved.',
     'edit.restore': 'Restore it',
     'edit.discard': 'Discard it',
+    'edit.draftNotKept':
+      'This browser is not keeping your draft, so going back or forward will lose it. Copy it somewhere before you leave.',
     'edit.conflict':
       'Somebody else saved this page after you opened it. Your draft is kept. Here is what they changed; save again over their version.',
     'edit.conflictTheirs': 'Only they changed this. Theirs stays.',
@@ -257,6 +259,8 @@ const STRINGS = {
     'edit.draftFound': '保存していない下書きがあります。',
     'edit.restore': '戻す',
     'edit.discard': '捨てる',
+    'edit.draftNotKept':
+      'このブラウザでは下書きを残せていません。戻る・進むで離れると失われます。離れる前に、どこかへ写しておいてください。',
     'edit.conflict':
       'あなたが開いた後に、ほかの人がこのページを保存しました。下書きは残っています。相手が変えたものを確かめ、最新版に対して保存し直してください。',
     'edit.conflictTheirs': '相手だけが変えました。相手の値が残ります。',

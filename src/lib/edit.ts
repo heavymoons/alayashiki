@@ -287,7 +287,9 @@ export const decodeDraft = (raw: string | null): StoredDraft | null => {
 /*
  * Storage can refuse: private windows, a full quota, a browser that turns it
  * off. A draft that cannot be kept is the old behaviour, not a broken screen,
- * so each of these logs and carries on.
+ * so each of these logs and carries on — but keeping one answers whether it
+ * did, because back and forward lose everything when it did not, and the
+ * person typing is the one who has to know that.
  */
 
 /** This tab's `sessionStorage`, when it can be reached at all. */
@@ -309,11 +311,15 @@ export const loadDraft = (storage: DraftStorage | undefined, key: string): Store
   }
 }
 
-export const storeDraft = (storage: DraftStorage | undefined, key: string, draft: StoredDraft): void => {
+/** Whether the draft is now kept. No storage at all is not keeping it. */
+export const storeDraft = (storage: DraftStorage | undefined, key: string, draft: StoredDraft): boolean => {
+  if (!storage) return false
   try {
-    storage?.setItem(key, JSON.stringify(draft))
+    storage.setItem(key, JSON.stringify(draft))
+    return true
   } catch (cause) {
     console.error('keeping the draft failed', cause)
+    return false
   }
 }
 

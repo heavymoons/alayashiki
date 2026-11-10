@@ -223,7 +223,7 @@ describe('a draft kept across leaving', () => {
 
   it('comes back as it was stored, with the revision it was written over', () => {
     const storage = memory()
-    storeDraft(storage, 'k', stored)
+    expect(storeDraft(storage, 'k', stored)).toBe(true)
     expect(loadDraft(storage, 'k')).toEqual(stored)
     dropDraft(storage, 'k')
     expect(loadDraft(storage, 'k')).toBeNull()
@@ -251,6 +251,19 @@ describe('a draft kept across leaving', () => {
     expect(() => storeDraft(broken, 'k', stored)).not.toThrow()
     expect(() => dropDraft(broken, 'k')).not.toThrow()
     expect(loadDraft(undefined, 'k')).toBeNull()
+  })
+
+  // Back and forward lose a draft that was not kept, so the screen has to know.
+  it('says when it could not keep the draft', () => {
+    const full: DraftStorage = {
+      getItem: () => null,
+      setItem: () => {
+        throw new Error('quota')
+      },
+      removeItem: () => undefined,
+    }
+    expect(storeDraft(full, 'k', stored)).toBe(false)
+    expect(storeDraft(undefined, 'k', stored)).toBe(false)
   })
 
   it('continues over the same version', () => {

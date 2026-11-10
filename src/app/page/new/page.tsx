@@ -60,6 +60,8 @@ const NewPageBody = () => {
   const [error, setError] = useState<string | null>(null)
   /** The page that already has the title, when creating was refused for it. */
   const [taken, setTaken] = useState<{ title: string; pageId: string | null } | null>(null)
+  /** The last attempt to keep the draft failed: back and forward would lose it. */
+  const [unkept, setUnkept] = useState(false)
   const opened = useRef(0)
 
   const check = base && draft ? checkDraft({ base, draft, summary, creating: true }) : null
@@ -95,9 +97,10 @@ const NewPageBody = () => {
     if (!base || !draft || offer) return
     if (!checkDraft({ base, draft, summary, creating: true }).dirty) {
       dropDraft(sessionDrafts(), key)
+      setUnkept(false)
       return
     }
-    storeDraft(sessionDrafts(), key, {
+    const kept = storeDraft(sessionDrafts(), key, {
       openedRevisionId: null,
       base,
       draft,
@@ -105,6 +108,7 @@ const NewPageBody = () => {
       resolves: [],
       savedAt: new Date().toISOString(),
     })
+    setUnkept(!kept)
   }, [base, draft, summary, offer, key])
 
   const restore = () => {
@@ -209,6 +213,7 @@ const NewPageBody = () => {
             ) : null}
           </p>
         ) : null}
+        {check.dirty && unkept ? <p className="error">{t('edit.draftNotKept')}</p> : null}
         {error ? <p className="error">{error}</p> : null}
         <button type="submit" disabled={busy || !check.canSave || Boolean(offer)}>
           {busy ? t('edit.saving') : t('edit.create')}

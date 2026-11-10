@@ -103,6 +103,8 @@ const EditBody = () => {
   const [confirmingDelete, setConfirmingDelete] = useState(false)
   /** Saved, but some comments it named could not be hidden: shown before leaving. */
   const [notHidden, setNotHidden] = useState<NotHidden[] | null>(null)
+  /** The last attempt to keep the draft failed: back and forward would lose it. */
+  const [unkept, setUnkept] = useState(false)
   /** Moved on by every page opened; an answer about an earlier one is dropped. */
   const opened = useRef(0)
 
@@ -173,9 +175,10 @@ const EditBody = () => {
     const dirty = checkDraft({ base: editing.base, draft: editing.draft, summary: editing.summary, creating: false }).dirty
     if (!dirty) {
       dropDraft(sessionDrafts(), key)
+      setUnkept(false)
       return
     }
-    storeDraft(sessionDrafts(), key, {
+    const kept = storeDraft(sessionDrafts(), key, {
       openedRevisionId: editing.baseRevisionId,
       base: editing.base,
       draft: editing.draft,
@@ -183,6 +186,7 @@ const EditBody = () => {
       resolves: editing.resolves,
       savedAt: new Date().toISOString(),
     })
+    setUnkept(!kept)
   }, [editing, offer, notHidden, key])
 
   const restore = () => {
@@ -544,6 +548,7 @@ const EditBody = () => {
         ) : null}
 
         {check.changed.length === 0 && !conflict ? <p className="hint">{t('edit.nothingChanged')}</p> : null}
+        {check.dirty && unkept ? <p className="error">{t('edit.draftNotKept')}</p> : null}
         {error ? <p className="error">{error}</p> : null}
         {conflict ? null : (
           <button type="submit" disabled={busy || !check.canSave || Boolean(offer)}>
