@@ -20,12 +20,18 @@ export const nextParam = (pathname: string, search: string): string =>
   `${pathname}${search === '' || search === '?' ? '' : search.startsWith('?') ? search : `?${search}`}`
 
 /**
- * `raw` as a place on this site to go to, or null when it is not one.
+ * `raw` as a place on this site to go to, absolute, or null when it is not one.
  *
  * Accepted only when it starts with one `/`: `//host` and `/\host` are read by
  * browsers as another host with this one's scheme, and anything else — `https:`,
  * `javascript:`, a bare word — is not a path. Parsing it against this origin and
  * comparing the origin catches whatever spelling of another host is left.
+ *
+ * **The answer is the absolute URL whose origin was compared**, not its path.
+ * Parsing normalises: `/..//evil.example` and `/%2e%2e//evil.example` resolve
+ * to the path `//evil.example` on this site, and that path handed back to
+ * `location.assign` is read again, relative, as another host. An absolute URL
+ * is not read again, so what was checked is where the browser goes.
  */
 export const safeNext = (raw: string | null | undefined, origin: string): string | null => {
   if (!raw || !raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\')) return null
@@ -37,5 +43,5 @@ export const safeNext = (raw: string | null | undefined, origin: string): string
     return null
   }
   if (url.origin !== new URL(origin).origin) return null
-  return `${url.pathname}${url.search}${url.hash}`
+  return url.href
 }

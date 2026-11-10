@@ -17,16 +17,33 @@ describe('what the gate puts in next', () => {
   it('round-trips through the front door', () => {
     const home = new URL('/', ORIGIN)
     home.searchParams.set('next', nextParam('/page', '?title=a%26b&x=1'))
-    expect(safeNext(home.searchParams.get('next'), ORIGIN)).toBe('/page?title=a%26b&x=1')
+    expect(safeNext(home.searchParams.get('next'), ORIGIN)).toBe(`${ORIGIN}/page?title=a%26b&x=1`)
   })
 })
 
 describe('where signing in may return to', () => {
   it('accepts a path on this site, with its query', () => {
-    expect(safeNext('/page/edit?id=x', ORIGIN)).toBe('/page/edit?id=x')
-    expect(safeNext('/pages', ORIGIN)).toBe('/pages')
-    expect(safeNext('/page?id=x#c', ORIGIN)).toBe('/page?id=x#c')
+    expect(safeNext('/page/edit?id=x', ORIGIN)).toBe(`${ORIGIN}/page/edit?id=x`)
+    expect(safeNext('/pages', ORIGIN)).toBe(`${ORIGIN}/pages`)
+    expect(safeNext('/page?id=x#c', ORIGIN)).toBe(`${ORIGIN}/page?id=x#c`)
   })
+
+  it('answers with a URL on this site, its path and query kept', () => {
+    const url = new URL(safeNext('/page/edit?id=x', ORIGIN) ?? '')
+    expect(url.origin).toBe(ORIGIN)
+    expect(url.pathname).toBe('/page/edit')
+    expect(url.search).toBe('?id=x')
+  })
+
+  // The path these normalise to is `//evil.example`, which is another host
+  // when read again relative to the page — so what comes back must not be.
+  it.each([['/..//evil.example'], ['/%2e%2e//evil.example']])(
+    'leads nowhere off this site from %s',
+    (raw) => {
+      const next = safeNext(raw, ORIGIN)
+      if (next !== null) expect(new URL(next, ORIGIN).origin).toBe(ORIGIN)
+    },
+  )
 
   it.each([
     ['another site', 'https://evil.example/'],
