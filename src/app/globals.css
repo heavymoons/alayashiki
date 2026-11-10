@@ -683,6 +683,24 @@ button.link.missing {
   padding-left: 0.75rem;
 }
 
+/*
+ * A draft the browser is not keeping is lost on back or forward, so the
+ * warning has to be in sight wherever the person is typing. The header holds
+ * the top of the window, so this holds the bottom: sticky, as the last thing
+ * on the screen, and opaque, since the editor scrolls underneath it.
+ */
+.unkept {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  margin: 1rem 0 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--alert);
+  border-left-width: 3px;
+  background: var(--paper);
+  color: var(--alert);
+}
+
 .conflict pre.value {
   margin: 0;
   padding: 0.25rem 0.5rem;

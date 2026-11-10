@@ -230,12 +230,18 @@ const NewPageBody = () => {
             ) : null}
           </p>
         ) : null}
-        {check.dirty && unkept ? <p className="error">{t('edit.draftNotKept')}</p> : null}
         {error ? <p className="error">{error}</p> : null}
         <button type="submit" disabled={busy || !check.canSave || Boolean(offer)}>
           {busy ? t('edit.saving') : t('edit.create')}
         </button>
       </form>
+
+      {/* Last in the screen, so it can stay at the bottom of the window while there is anything above it. */}
+      {check.dirty && unkept ? (
+        <p className="unkept" role="alert">
+          {t('edit.draftNotKept')}
+        </p>
+      ) : null}
     </Chrome>
   )
 }

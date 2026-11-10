@@ -571,7 +571,6 @@ const EditBody = () => {
         ) : null}
 
         {check.changed.length === 0 && !conflict ? <p className="hint">{t('edit.nothingChanged')}</p> : null}
-        {check.dirty && unkept ? <p className="error">{t('edit.draftNotKept')}</p> : null}
         {error ? <p className="error">{error}</p> : null}
         {conflict ? null : (
           <button type="submit" disabled={busy || !check.canSave || Boolean(offer)}>
@@ -599,6 +598,13 @@ const EditBody = () => {
           </button>
         )}
       </section>
+
+      {/* Last in the screen, so it can stay at the bottom of the window while there is anything above it. */}
+      {check.dirty && unkept ? (
+        <p className="unkept" role="alert">
+          {t('edit.draftNotKept')}
+        </p>
+      ) : null}
     </Chrome>
   )
 }
