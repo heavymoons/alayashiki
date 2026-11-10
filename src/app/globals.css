@@ -666,3 +666,63 @@ button.link.missing {
   flex: 1;
   min-width: 0;
 }
+
+/*
+ * Writing pages (#129 1b).
+ */
+
+/* A byte count past its limit, and Home past what the instructions carry. The
+   second is a warning only — it is still saved — so it is coloured, not refused. */
+.count.over,
+.warn {
+  color: var(--alert);
+}
+
+.conflict {
+  border-left: 3px solid var(--alert);
+  padding-left: 0.75rem;
+}
+
+/*
+ * A draft the browser is not keeping is lost on back or forward, so the
+ * warning has to be in sight wherever the person is typing. The header holds
+ * the top of the window, so this holds the bottom: sticky, as the last thing
+ * on the screen, and opaque, since the editor scrolls underneath it.
+ */
+.unkept {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  margin: 1rem 0 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--alert);
+  border-left-width: 3px;
+  background: var(--paper);
+  color: var(--alert);
+}
+
+.conflict pre.value {
+  margin: 0;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.85rem;
+}
+
+.check {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 0.5rem;
+  color: var(--ink);
+}
+
+.check input {
+  width: auto;
+  margin-top: 0.3rem;
+}
+
+.check .prose {
+  min-width: 0;
+}

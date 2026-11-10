@@ -9,10 +9,11 @@
  * against every member, running on this app's own origin. A note is text.
  */
 
-import Link from 'next/link'
 import type { ReactNode } from 'react'
 
 import { issueKeyword, normalizeName } from '../../amplify/shared/keys'
+// A link in a preview leaves the edit it previews: it asks first, as the header does.
+import { GuardedLink as Link } from './leave-guard'
 import { pageHref } from './pages'
 
 /**

@@ -1,0 +1,674 @@
+'use client'
+
+import { useRouter, useSearchParams } from 'next/navigation'
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react'
+
+import type { Schema } from '@/../amplify/data/resource'
+import { Chrome } from '@/lib/chrome'
+import { client } from '@/lib/client'
+import { DiffView } from '@/lib/diff-view'
+import {
+  checkDraft,
+  conflictOf,
+  draftKey,
+  dropDraft,
+  editArguments,
+  fieldsOf,
+  loadDraft,
+  sessionDrafts,
+  rebase,
+  restoreDraft,
+  storeDraft,
+  type Choice,
+  type EditArguments,
+  type Field,
+  type FieldConflict,
+  type Fields,
+  type StoredDraft,
+} from '@/lib/edit'
+import type { MessageKey } from '@/lib/i18n'
+import { GuardedLink, useLeaveGuard } from '@/lib/leave-guard'
+import { useT } from '@/lib/locale'
+import { Markdown } from '@/lib/markdown'
+import { PageEditor } from '@/lib/page-editor'
+import { historyHref, pageHref, refusalOf } from '@/lib/pages'
+import { useViewer } from '@/lib/viewer'
+
+type View = NonNullable<Schema['readPage']['returnType']>
+type Comment = NonNullable<Schema['PageComment']['type']>
+type NotHidden = { commentSk: string; reason: string }
+
+/** How many reads of a page's comments are made to list the ones an edit may hide. */
+const COMMENT_PAGES = 10
+
+/** Somebody saved first: the version they saved, and what each field came to. */
+type Conflict = {
+  latestRevisionId: string
+  latest: Fields
+  fields: FieldConflict[]
+  choices: Partial<Record<Field, Choice>>
+}
+
+/** Where the screen's own state stands. One value, so a save and a restore replace it whole. */
+type Editing = {
+  base: Fields
+  baseRevisionId: string
+  draft: Fields
+  summary: string
+  resolves: string[]
+  conflict: Conflict | null
+}
+
+
+const FIELD_LABEL: Record<Field, MessageKey> = {
+  content: 'edit.fieldBody',
+  title: 'edit.fieldTitle',
+  type: 'edit.fieldType',
+  status: 'edit.fieldStatus',
+}
+
+export default function EditScreen() {
+  return (
+    <Suspense fallback={null}>
+      <EditBody />
+    </Suspense>
+  )
+}
+
+/**
+ * One page, edited (#129 §1b).
+ *
+ * Its own route rather than a mode of `/page`: the read screen's generation
+ * checks and comment paging stay out of the editor's state, and an edit can be
+ * opened again by its URL — which is where signing in after a session ran out
+ * returns to.
+ */
+const EditBody = () => {
+  const viewer = useViewer()
+  const t = useT()
+  const router = useRouter()
+  const params = useSearchParams()
+  const pageId = params.get('id') ?? ''
+  const key = useMemo(() => draftKey({ pageId }), [pageId])
+
+  const [view, setView] = useState<View | null>(null)
+  const [failure, setFailure] = useState<{ code: string | null; detail: string } | null>(null)
+  const [editing, setEditing] = useState<Editing | null>(null)
+  /** A draft found in storage and not yet restored or discarded. Nothing is stored over it meanwhile. */
+  const [offer, setOffer] = useState<StoredDraft | null>(null)
+  const [comments, setComments] = useState<Comment[]>([])
+  const [commentsPartial, setCommentsPartial] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [confirmingDelete, setConfirmingDelete] = useState(false)
+  /** Saved, but some comments it named could not be hidden: shown before leaving. */
+  const [notHidden, setNotHidden] = useState<NotHidden[] | null>(null)
+  /** The last attempt to keep the draft failed: back and forward would lose it. */
+  const [unkept, setUnkept] = useState(false)
+  /** Moved on by "load again" after the first read failed, so the page is opened afresh. */
+  const [loads, setLoads] = useState(0)
+  /** Moved on by every page opened; an answer about an earlier one is dropped. */
+  const opened = useRef(0)
+
+  const check = editing
+    ? checkDraft({ base: editing.base, draft: editing.draft, summary: editing.summary, creating: false })
+    : null
+  const release = useLeaveGuard(Boolean(check?.dirty) && notHidden === null)
+
+  useEffect(() => {
+    if (!viewer || pageId === '') return
+    const token = (opened.current += 1)
+    const current = () => opened.current === token
+    setView(null)
+    setFailure(null)
+    setEditing(null)
+    setOffer(null)
+    setComments([])
+    setCommentsPartial(false)
+    setBusy(false)
+    setError(null)
+    setConfirmingDelete(false)
+    setNotHidden(null)
+
+    void (async () => {
+      let first: Awaited<ReturnType<typeof client.queries.readPage>>
+      try {
+        first = await client.queries.readPage({ pageId })
+      } catch (cause) {
+        // Amplify throws, rather than answering errors, when the network or the session fails.
+        console.error('readPage threw', cause)
+        if (current()) setFailure({ code: null, detail: cause instanceof Error ? cause.message : 'readPage failed' })
+        return
+      }
+      const { data, errors } = first
+      if (!current()) return
+      if (errors?.length || !data) {
+        const message = errors?.[0]?.message ?? 'readPage answered nothing'
+        const refusal = refusalOf(message)
+        if (refusal.code !== 'notFound' && refusal.code !== 'gone') console.error('readPage failed', errors)
+        setFailure(refusal)
+        return
+      }
+      const fields = fieldsOf(data)
+      setView(data)
+      setEditing({
+        base: fields,
+        baseRevisionId: data.currentRevisionId,
+        draft: fields,
+        summary: '',
+        resolves: [],
+        conflict: null,
+      })
+      setOffer(loadDraft(sessionDrafts(), key))
+
+      // Every open comment, so that any of them can be marked as taken in.
+      const found = data.activeComments.filter((comment): comment is Comment => Boolean(comment))
+      let cursor = data.commentsCursor ?? null
+      // The page is open by now, so a failure here leaves the list short, said
+      // as partial, rather than taking the editor away.
+      try {
+        for (let read = 0; cursor && read < COMMENT_PAGES; read += 1) {
+          const more = await client.queries.readPage({ pageId, commentsCursor: cursor })
+          if (!current()) return
+          if (more.errors?.length || !more.data) {
+            console.error('reading more comments failed', more.errors)
+            break
+          }
+          found.push(...more.data.activeComments.filter((comment): comment is Comment => Boolean(comment)))
+          cursor = more.data.commentsCursor ?? null
+        }
+      } catch (cause) {
+        console.error('reading more comments threw', cause)
+        if (!current()) return
+      }
+      setComments(found)
+      setCommentsPartial(Boolean(cursor))
+    })()
+  }, [viewer, pageId, key, loads])
+
+  // The draft, kept as it is typed, so back and forward lose nothing. Not while
+  // a stored one is on offer: that would overwrite what is being offered.
+  useEffect(() => {
+    if (!editing || offer || notHidden) return
+    const dirty = checkDraft({ base: editing.base, draft: editing.draft, summary: editing.summary, creating: false }).dirty
+    if (!dirty) {
+      dropDraft(sessionDrafts(), key)
+      setUnkept(false)
+      return
+    }
+    const kept = storeDraft(sessionDrafts(), key, {
+      openedRevisionId: editing.baseRevisionId,
+      base: editing.base,
+      draft: editing.draft,
+      summary: editing.summary,
+      resolves: editing.resolves,
+      savedAt: new Date().toISOString(),
+    })
+    setUnkept(!kept)
+  }, [editing, offer, notHidden, key])
+
+  const restore = () => {
+    if (!offer || !view) return
+    const restored = restoreDraft(offer, { revisionId: view.currentRevisionId, fields: fieldsOf(view) })
+    setEditing({
+      base: restored.base,
+      baseRevisionId: restored.baseRevisionId,
+      draft: restored.draft,
+      summary: restored.summary,
+      resolves: restored.resolves,
+      // A draft over an older version is the conflict a refused save would be.
+      conflict: restored.conflict
+        ? {
+            latestRevisionId: view.currentRevisionId,
+            latest: fieldsOf(view),
+            fields: restored.conflict,
+            choices: {},
+          }
+        : null,
+    })
+    setOffer(null)
+  }
+
+  const discard = () => {
+    dropDraft(sessionDrafts(), key)
+    setOffer(null)
+  }
+
+  /**
+   * Sends one edit. `base` and `draft` are what it was worked out from, so a
+   * refusal can lay out the conflict against exactly those.
+   */
+  const send = async (args: EditArguments, base: Fields, draft: Fields) => {
+    const token = opened.current
+    const current = () => opened.current === token
+    setBusy(true)
+    setError(null)
+    try {
+      const { data, errors } = await client.mutations.writePage(args)
+      if (!current()) return
+      if (errors?.length || !data) {
+        const message = errors?.[0]?.message ?? 'writePage answered nothing'
+        const refusal = refusalOf(message)
+        if (refusal.code !== 'conflict') {
+          console.error('writePage failed', errors)
+          setError(message)
+          return
+        }
+        // Somebody saved first. Their version is read, and the draft stays.
+        const latest = await client.queries.readPage({ pageId })
+        if (!current()) return
+        if (latest.errors?.length || !latest.data) {
+          console.error('reading the latest version after a conflict failed', latest.errors)
+          setError(latest.errors?.[0]?.message ?? message)
+          return
+        }
+        const theirs = fieldsOf(latest.data)
+        setView(latest.data)
+        setEditing((before) =>
+          before
+            ? {
+                ...before,
+                base,
+                draft,
+                conflict: {
+                  latestRevisionId: latest.data!.currentRevisionId,
+                  latest: theirs,
+                  fields: conflictOf(base, theirs, draft),
+                  choices: {},
+                },
+              }
+            : before,
+        )
+        return
+      }
+      // Saved. The question and the kept draft go first, so the way out asks nothing.
+      release()
+      dropDraft(sessionDrafts(), key)
+      const failed = (data.commentsNotHidden ?? []).filter((one): one is NotHidden => Boolean(one))
+      if (failed.length > 0) {
+        setNotHidden(failed)
+        return
+      }
+      router.push(pageHref({ by: 'id', pageId }))
+    } catch (cause) {
+      console.error('writePage threw', cause)
+      if (current()) setError(cause instanceof Error ? cause.message : 'writePage failed')
+    } finally {
+      if (current()) setBusy(false)
+    }
+  }
+
+  /** What is hidden with the save: only comments still listed, so nothing unseen is named. */
+  const resolvesOf = (state: Editing) =>
+    state.resolves.filter((sk) => comments.some((comment) => comment.commentSk === sk))
+
+  const save = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (!editing || busy || !check?.canSave || editing.conflict) return
+    const args = editArguments({
+      pageId,
+      expectedRevisionId: editing.baseRevisionId,
+      opened: editing.base,
+      draft: editing.draft,
+      summary: editing.summary,
+      resolves: resolvesOf(editing),
+    })
+    if (args) void send(args, editing.base, editing.draft)
+  }
+
+  /**
+   * The draft written over the latest version, as the choices say, and saved
+   * against it. The screen moves onto the latest version first, so if this
+   * conflicts too, the next conflict is worked out from there.
+   */
+  const saveAgainstLatest = () => {
+    if (!editing?.conflict || busy) return
+    const { conflict } = editing
+    const rebased = rebase(conflict.fields, conflict.choices)
+    if (!rebased.ready) return
+    const next: Editing = {
+      ...editing,
+      base: conflict.latest,
+      baseRevisionId: conflict.latestRevisionId,
+      draft: rebased.draft,
+      conflict: null,
+    }
+    setEditing(next)
+    const args = editArguments({
+      pageId,
+      expectedRevisionId: next.baseRevisionId,
+      opened: next.base,
+      draft: next.draft,
+      summary: next.summary,
+      resolves: resolvesOf(next),
+    })
+    const valid = checkDraft({ base: next.base, draft: next.draft, summary: next.summary, creating: false })
+    if (args && valid.canSave) void send(args, next.base, next.draft)
+  }
+
+  const remove = async () => {
+    if (!editing || busy) return
+    const token = opened.current
+    const current = () => opened.current === token
+    setBusy(true)
+    setError(null)
+    try {
+      const { data, errors } = await client.mutations.deletePage({
+        pageId,
+        expectedRevisionId: editing.baseRevisionId,
+      })
+      if (!current()) return
+      if (errors?.length || !data) {
+        console.error('deletePage failed', errors)
+        setError(errors?.[0]?.message ?? 'deletePage answered nothing')
+        setConfirmingDelete(false)
+        return
+      }
+      release()
+      dropDraft(sessionDrafts(), key)
+      // A deleted page is read through its history, by the id it kept.
+      router.push(historyHref(pageId))
+    } catch (cause) {
+      console.error('deletePage threw', cause)
+      if (current()) setError(cause instanceof Error ? cause.message : 'deletePage failed')
+    } finally {
+      if (current()) setBusy(false)
+    }
+  }
+
+  if (!viewer) {
+    return (
+      <main className="shell">
+        <p>{t('common.notMember')}</p>
+        <GuardedLink href="/">{t('common.back')}</GuardedLink>
+      </main>
+    )
+  }
+
+  if (pageId === '') {
+    return (
+      <Chrome title={t('edit.title')} wide>
+        <p className="error">name the page: ?id=</p>
+      </Chrome>
+    )
+  }
+
+  if (failure) {
+    return (
+      <Chrome title={t('edit.title')} wide>
+        {failure.code === 'gone' ? (
+          <>
+            <p>{t('page.gone')}</p>
+            <GuardedLink href={historyHref(pageId)}>{t('page.openHistory')}</GuardedLink>
+          </>
+        ) : failure.code === 'notFound' ? (
+          <p>{t('page.notFoundId')}</p>
+        ) : (
+          <>
+            <p className="error">{failure.detail}</p>
+            <button type="button" onClick={() => setLoads((count) => count + 1)}>
+              {t('common.retry')}
+            </button>
+          </>
+        )}
+      </Chrome>
+    )
+  }
+
+  if (!view || !editing || !check) {
+    return (
+      <Chrome title={t('edit.title')} wide>
+        <p className="hint">{t('common.loading')}</p>
+      </Chrome>
+    )
+  }
+
+  if (notHidden) {
+    return (
+      <Chrome title={`${t('edit.title')}: ${editing.draft.title}`} wide>
+        <p>{t('edit.notHidden')}</p>
+        <ul className="notes">
+          {notHidden.map((one) => (
+            <li key={one.commentSk}>
+              <code>{one.commentSk}</code>
+              <p className="error">{one.reason}</p>
+            </li>
+          ))}
+        </ul>
+        <GuardedLink href={pageHref({ by: 'id', pageId })}>{t('edit.openPage')}</GuardedLink>
+      </Chrome>
+    )
+  }
+
+  const { conflict } = editing
+  const rebased = conflict ? rebase(conflict.fields, conflict.choices) : null
+  const leftToSend =
+    conflict && rebased?.ready
+      ? editArguments({
+          pageId,
+          expectedRevisionId: conflict.latestRevisionId,
+          opened: conflict.latest,
+          draft: rebased.draft,
+          summary: editing.summary,
+          resolves: [],
+        })
+      : null
+  const update = (patch: Partial<Editing>) => setEditing((before) => (before ? { ...before, ...patch } : before))
+  // Typing on while a conflict is up changes what "mine" is, so the conflict is
+  // worked out again from the same two versions; the choices made stay.
+  const updateDraft = (draft: Fields) =>
+    setEditing((before) =>
+      before
+        ? {
+            ...before,
+            draft,
+            conflict: before.conflict
+              ? { ...before.conflict, fields: conflictOf(before.base, before.conflict.latest, draft) }
+              : null,
+          }
+        : before,
+    )
+
+  return (
+    <Chrome title={`${t('edit.title')}: ${view.title}`} wide>
+      <div className="row wrap">
+        <GuardedLink href={pageHref({ by: 'id', pageId })}>{t('history.toPage')}</GuardedLink>
+        <GuardedLink href={historyHref(pageId)}>{t('page.history')}</GuardedLink>
+      </div>
+
+      {offer ? (
+        <section className="detail">
+          <p>{t('edit.draftFound')}</p>
+          <div className="row wrap">
+            <button type="button" onClick={restore}>
+              {t('edit.restore')}
+            </button>
+            <button type="button" onClick={discard}>
+              {t('edit.discard')}
+            </button>
+          </div>
+        </section>
+      ) : null}
+
+      {conflict ? (
+        <section className="detail conflict">
+          <p>{t('edit.conflict')}</p>
+          {conflict.fields
+            .filter((one) => one.kind !== 'none')
+            .map((one) => (
+              <ConflictField
+                key={one.field}
+                conflict={one}
+                choice={conflict.choices[one.field]}
+                onChoose={(choice) =>
+                  update({ conflict: { ...conflict, choices: { ...conflict.choices, [one.field]: choice } } })
+                }
+              />
+            ))}
+          {rebased && !rebased.ready ? <p className="hint">{t('edit.chooseFirst')}</p> : null}
+          {rebased?.ready && !leftToSend ? (
+            <>
+              <p className="hint">{t('edit.nothingLeft')}</p>
+              <button
+                type="button"
+                onClick={() =>
+                  update({
+                    base: conflict.latest,
+                    baseRevisionId: conflict.latestRevisionId,
+                    draft: rebased.draft,
+                    conflict: null,
+                  })
+                }
+              >
+                {t('edit.continueLatest')}
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              disabled={busy || !rebased?.ready || check.contentOver || check.summaryOver || check.titleProblem !== undefined}
+              onClick={saveAgainstLatest}
+            >
+              {busy ? t('edit.saving') : t('edit.saveAgainst')}
+            </button>
+          )}
+        </section>
+      ) : null}
+
+      <form onSubmit={save}>
+        <PageEditor
+          draft={editing.draft}
+          onDraft={updateDraft}
+          summary={editing.summary}
+          onSummary={(summary) => update({ summary })}
+          check={check}
+          showStatus
+          disabled={busy || Boolean(offer)}
+        />
+
+        {comments.length > 0 ? (
+          <fieldset className="notes">
+            <legend>{t('edit.resolves')}</legend>
+            {comments.map((comment) => (
+              <label key={comment.commentSk} className="check">
+                <input
+                  type="checkbox"
+                  disabled={busy || Boolean(offer)}
+                  checked={editing.resolves.includes(comment.commentSk)}
+                  onChange={(event) =>
+                    update({
+                      resolves: event.target.checked
+                        ? [...editing.resolves, comment.commentSk]
+                        : editing.resolves.filter((sk) => sk !== comment.commentSk),
+                    })
+                  }
+                />
+                <Markdown text={comment.body} />
+              </label>
+            ))}
+            {commentsPartial ? <p className="hint">{t('edit.resolvesPartial')}</p> : null}
+          </fieldset>
+        ) : null}
+
+        {check.changed.length === 0 && !conflict ? <p className="hint">{t('edit.nothingChanged')}</p> : null}
+        {error ? <p className="error">{error}</p> : null}
+        {conflict ? null : (
+          <button type="submit" disabled={busy || !check.canSave || Boolean(offer)}>
+            {busy ? t('edit.saving') : t('common.save')}
+          </button>
+        )}
+      </form>
+
+      <section className="detail">
+        {confirmingDelete ? (
+          <>
+            <p>{t('edit.deleteWarning')}</p>
+            <div className="row wrap">
+              <button type="button" disabled={busy} onClick={() => void remove()}>
+                {t('edit.deleteReally')}
+              </button>
+              <button type="button" disabled={busy} onClick={() => setConfirmingDelete(false)}>
+                {t('common.cancel')}
+              </button>
+            </div>
+          </>
+        ) : (
+          <button type="button" disabled={busy} onClick={() => setConfirmingDelete(true)}>
+            {t('edit.delete')}
+          </button>
+        )}
+      </section>
+
+      {/* Last in the screen, so it can stay at the bottom of the window while there is anything above it. */}
+      {check.dirty && unkept ? (
+        <p className="unkept" role="alert">
+          {t('edit.draftNotKept')}
+        </p>
+      ) : null}
+    </Chrome>
+  )
+}
+
+const KIND_LABEL: Record<FieldConflict['kind'], MessageKey | null> = {
+  none: null,
+  theirs: 'edit.conflictTheirs',
+  mine: 'edit.conflictMine',
+  same: 'edit.conflictSame',
+  both: 'edit.conflictBoth',
+}
+
+/**
+ * One field of a conflict: what the other side changed it from and to, and,
+ * when both changed it, this side's value and the choice between the two.
+ */
+const ConflictField = ({
+  conflict,
+  choice,
+  onChoose,
+}: {
+  conflict: FieldConflict
+  choice: Choice | undefined
+  onChoose: (choice: Choice) => void
+}) => {
+  const t = useT()
+  const label = KIND_LABEL[conflict.kind]
+  const theirsChanged = conflict.kind === 'theirs' || conflict.kind === 'both' || conflict.kind === 'same'
+  return (
+    <div>
+      <h3>{t(FIELD_LABEL[conflict.field])}</h3>
+      {label ? <p className="hint">{t(label)}</p> : null}
+      {theirsChanged ? (
+        <>
+          <p className="hint">{t('edit.theirs')}</p>
+          {conflict.field === 'content' ? (
+            <DiffView before={conflict.opened} after={conflict.latest} />
+          ) : (
+            <pre className="value">
+              {conflict.opened} → {conflict.latest}
+            </pre>
+          )}
+        </>
+      ) : null}
+      {conflict.kind === 'both' ? (
+        <>
+          <p className="hint">{t('edit.mine')}</p>
+          {conflict.field === 'content' ? (
+            <DiffView before={conflict.opened} after={conflict.mine} />
+          ) : (
+            <pre className="value">
+              {conflict.opened} → {conflict.mine}
+            </pre>
+          )}
+          <div className="row wrap">
+            <button type="button" aria-pressed={choice === 'mine'} onClick={() => onChoose('mine')}>
+              {t('edit.keepMine')}
+            </button>
+            <button type="button" aria-pressed={choice === 'theirs'} onClick={() => onChoose('theirs')}>
+              {t('edit.takeTheirs')}
+            </button>
+          </div>
+        </>
+      ) : null}
+    </div>
+  )
+}

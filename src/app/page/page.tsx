@@ -5,6 +5,8 @@ import { useSearchParams } from 'next/navigation'
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react'
 
 import type { Schema } from '@/../amplify/data/resource'
+import { MAX_COMMENT_BYTES } from '@/../amplify/shared/constants'
+import { utf8ByteLength } from '@/../amplify/shared/content'
 import { issueKeyword, normalizeName } from '@/../amplify/shared/keys'
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
@@ -14,8 +16,10 @@ import { Markdown } from '@/lib/markdown'
 import { ListFooter, PageRows, type PageSummary } from '@/lib/page-list'
 import {
   backlinkKeyword,
+  editHref,
   historyHref,
   keywordHref,
+  newPageHref,
   pageArguments,
   readAddress,
   refusalOf,
@@ -72,6 +76,16 @@ const PageBody = () => {
   const [missing, setMissing] = useState<ReadonlySet<string>>(new Set())
   const [hidden, setHidden] = useState<{ loading: boolean; items: HistoryEntry[]; partial: boolean } | null>(null)
   const [error, setError] = useState<string | null>(null)
+  /** Moved on after a write here, so the page is read again: the server does not send it back. */
+  const [reloads, setReloads] = useState(0)
+  /** A write from this screen is in flight: a status, a comment, hiding one. */
+  const [acting, setActing] = useState(false)
+  const [commentText, setCommentText] = useState('')
+  /**
+   * Moved on by every keystroke in the comment box. Comparing the text instead
+   * would wipe the same words deleted and typed again while a post was out.
+   */
+  const commentEdits = useRef(0)
   const backlinks = useListing<PageSummary>('backlinks')
   const { reload: reloadBacklinks } = backlinks
   /** Moved on by every address opened; an answer about an earlier one is dropped. */
@@ -94,6 +108,7 @@ const PageBody = () => {
     setMissing(new Set())
     setHidden(null)
     setError(null)
+    setActing(false)
 
     const linking = (keyword: string) =>
       void reloadBacklinks(async (cursor) => {
@@ -131,7 +146,71 @@ const PageBody = () => {
       const unwritten = await wantedAmong(links)
       if (current()) setMissing(unwritten)
     })()
-  }, [viewer, address, reloadBacklinks])
+  }, [viewer, address, reloadBacklinks, reloads])
+
+  // A comment half written about one page is not about the next one opened.
+  useEffect(() => setCommentText(''), [address])
+
+  /**
+   * One write from this screen, then the page read again. Started for the page
+   * on screen: if another is opened meanwhile, the answer is dropped, and the
+   * other page is not read again for it.
+   */
+  const act = async (
+    what: string,
+    run: () => Promise<{ errors?: readonly { message: string }[] | null }>,
+  ): Promise<boolean> => {
+    const token = opened.current
+    const current = () => opened.current === token
+    setActing(true)
+    setError(null)
+    let done = false
+    try {
+      const { errors } = await run()
+      if (!current()) return false
+      if (errors?.length) {
+        console.error(`${what} failed`, errors)
+        setError(errors[0]?.message ?? `${what} failed`)
+      } else {
+        done = true
+      }
+    } catch (cause) {
+      console.error(`${what} threw`, cause)
+      if (current()) setError(cause instanceof Error ? cause.message : `${what} failed`)
+    }
+    if (!current()) return false
+    setActing(false)
+    if (done) setReloads((count) => count + 1)
+    return done
+  }
+
+  const setStatus = (status: 'active' | 'inactive') => {
+    if (!view) return
+    const { pageId } = view
+    void act('setPageStatus', () => client.mutations.setPageStatus({ pageId, status }))
+  }
+
+  /** Hides a comment, or shows a hidden one again: one at a time, by its key. */
+  const setCommentShown = (commentSk: string, status: 'active' | 'inactive') => {
+    if (!view) return
+    const { pageId } = view
+    void act('setCommentStatus', () =>
+      client.mutations.setCommentStatus({ pageId, commentSks: [commentSk], status }),
+    )
+  }
+
+  /** A comment, and with it — for an issue — closing or reopening it. */
+  const postComment = async (status?: 'active' | 'inactive') => {
+    if (!view || commentText.trim() === '') return
+    const { pageId } = view
+    const body = commentText
+    const edits = commentEdits.current
+    const posted = await act('commentOnPage', () =>
+      client.mutations.commentOnPage({ pageId, body, ...(status ? { status } : {}) }),
+    )
+    // Only what was sent is cleared: anything typed while it was on its way stays.
+    if (posted && commentEdits.current === edits) setCommentText('')
+  }
 
   /** The active comments after those already shown. */
   const moreComments = async () => {
@@ -227,15 +306,21 @@ const PageBody = () => {
             {failure.pageId ? <Link href={historyHref(failure.pageId)}>{t('page.openHistory')}</Link> : null}
           </>
         ) : failure.code === 'notFound' ? (
-          <p>
-            {t(
-              address.by === 'title'
-                ? 'page.notFoundTitle'
-                : address.by === 'issue'
-                  ? 'page.notFoundIssue'
-                  : 'page.notFoundId',
-            )}
-          </p>
+          <>
+            <p>
+              {t(
+                address.by === 'title'
+                  ? 'page.notFoundTitle'
+                  : address.by === 'issue'
+                    ? 'page.notFoundIssue'
+                    : 'page.notFoundId',
+              )}
+            </p>
+            {/* An issue's number is the server's to give, so only a title can be made. */}
+            {address.by === 'title' ? (
+              <Link href={newPageHref({ type: 'document', title: address.title })}>{t('page.create')}</Link>
+            ) : null}
+          </>
         ) : (
           <p className="error">{failure.detail}</p>
         )}
@@ -260,6 +345,8 @@ const PageBody = () => {
 
   const heading = view.type === 'issue' && view.issueNumber ? `#${view.issueNumber} ${view.title}` : view.title
   const keywords = view.keywords.filter((keyword): keyword is string => Boolean(keyword))
+  const commentBytes = utf8ByteLength(commentText)
+  const canComment = !acting && commentText.trim() !== '' && commentBytes <= MAX_COMMENT_BYTES
 
   return (
     <Chrome title={heading} wide>
@@ -269,6 +356,14 @@ const PageBody = () => {
         <time>{formatMoment(view.updatedAt, locale)}</time>
         {view.lastEditedByActorId ? <span>{byline(view.lastEditedByActorId)}</span> : null}
         <Link href={historyHref(view.pageId)}>{t('page.history')}</Link>
+        <Link href={editHref(view.pageId)}>{t('page.edit')}</Link>
+        <button
+          type="button"
+          disabled={acting}
+          onClick={() => setStatus(view.status === 'inactive' ? 'active' : 'inactive')}
+        >
+          {t(view.status === 'inactive' ? 'page.reopen' : 'page.close')}
+        </button>
       </div>
       {view.indexed ? null : <p className="hint">{t('page.notIndexed')}</p>}
 
@@ -301,6 +396,14 @@ const PageBody = () => {
                 {comment.postedWithRevisionId ? (
                   <Link href={historyHref(view.pageId, comment.postedWithRevisionId)}>{t('page.postedChange')}</Link>
                 ) : null}
+                <button
+                  type="button"
+                  className="link"
+                  disabled={acting}
+                  onClick={() => setCommentShown(comment.commentSk, 'inactive')}
+                >
+                  {t('page.hide')}
+                </button>
               </div>
               <Markdown text={comment.body} missing={missing} />
             </li>
@@ -334,6 +437,16 @@ const PageBody = () => {
                         {t('page.postedChange')}
                       </Link>
                     ) : null}
+                    {comment.commentSk ? (
+                      <button
+                        type="button"
+                        className="link"
+                        disabled={acting}
+                        onClick={() => setCommentShown(comment.commentSk!, 'active')}
+                      >
+                        {t('page.restore')}
+                      </button>
+                    ) : null}
                   </div>
                   <Markdown text={comment.body ?? ''} missing={missing} />
                 </li>
@@ -346,6 +459,44 @@ const PageBody = () => {
             ) : null}
           </details>
         ) : null}
+
+        <form
+          onSubmit={(event) => {
+            event.preventDefault()
+            void postComment()
+          }}
+        >
+          <label>
+            {t('page.newComment')}
+            <textarea
+              rows={4}
+              value={commentText}
+              onChange={(event) => {
+                commentEdits.current += 1
+                setCommentText(event.target.value)
+              }}
+            />
+          </label>
+          <p className="hint">
+            <span className={commentBytes > MAX_COMMENT_BYTES ? 'count over' : 'count'}>
+              {commentBytes} / {MAX_COMMENT_BYTES} {t('edit.bytes')}
+            </span>
+          </p>
+          <div className="row wrap">
+            <button type="submit" disabled={!canComment}>
+              {t('page.comment')}
+            </button>
+            {view.type === 'issue' ? (
+              <button
+                type="button"
+                disabled={!canComment}
+                onClick={() => void postComment(view.status === 'inactive' ? 'active' : 'inactive')}
+              >
+                {t(view.status === 'inactive' ? 'page.commentReopen' : 'page.commentClose')}
+              </button>
+            ) : null}
+          </div>
+        </form>
       </section>
 
       <section>

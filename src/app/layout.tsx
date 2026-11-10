@@ -1,6 +1,7 @@
 import type { Metadata } from 'next'
 import type { ReactNode } from 'react'
 
+import { LeaveGuardProvider } from '@/lib/leave-guard'
 import { localeOnServer } from '@/lib/locale-server'
 import { LocaleProvider } from '@/lib/locale'
 import { viewerOnServer } from '@/lib/viewer-server'
@@ -32,7 +33,9 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
     <html lang={locale}>
       <body>
         <ViewerProvider viewer={viewer}>
-          <LocaleProvider locale={locale}>{children}</LocaleProvider>
+          <LocaleProvider locale={locale}>
+            <LeaveGuardProvider>{children}</LeaveGuardProvider>
+          </LocaleProvider>
         </ViewerProvider>
       </body>
     </html>

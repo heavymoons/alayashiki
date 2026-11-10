@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest'
 
 import {
   backlinkKeyword,
+  editHref,
   historyHref,
   keywordHref,
+  newPageHref,
   pageArguments,
   pageHref,
   readAddress,
@@ -135,5 +137,23 @@ describe('a refusal', () => {
   it('is something else when it starts with no code', () => {
     expect(refusalOf('Network error: oops')).toEqual({ code: null, detail: 'Network error: oops' })
     expect(refusalOf('no colon at all').code).toBeNull()
+  })
+})
+
+describe('the write screens', () => {
+  it('edit a page by its id', () => {
+    const url = new URL(editHref('a/b c'), 'https://example.com')
+    expect(url.pathname).toBe('/page/edit')
+    expect(url.searchParams.get('id')).toBe('a/b c')
+  })
+
+  it('make a page with what was given, any title included', () => {
+    expect(newPageHref()).toBe('/page/new')
+    for (const title of ['.', '..', 'a&b=c', 'Design|設計']) {
+      const url = new URL(newPageHref({ type: 'document', title }), 'https://example.com')
+      expect(url.pathname).toBe('/page/new')
+      expect(url.searchParams.get('type')).toBe('document')
+      expect(url.searchParams.get('title')).toBe(title)
+    }
   })
 })
