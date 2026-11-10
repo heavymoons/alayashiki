@@ -105,6 +105,8 @@ const EditBody = () => {
   const [notHidden, setNotHidden] = useState<NotHidden[] | null>(null)
   /** The last attempt to keep the draft failed: back and forward would lose it. */
   const [unkept, setUnkept] = useState(false)
+  /** Moved on by "load again" after the first read failed, so the page is opened afresh. */
+  const [loads, setLoads] = useState(0)
   /** Moved on by every page opened; an answer about an earlier one is dropped. */
   const opened = useRef(0)
 
@@ -129,7 +131,16 @@ const EditBody = () => {
     setNotHidden(null)
 
     void (async () => {
-      const { data, errors } = await client.queries.readPage({ pageId })
+      let first: Awaited<ReturnType<typeof client.queries.readPage>>
+      try {
+        first = await client.queries.readPage({ pageId })
+      } catch (cause) {
+        // Amplify throws, rather than answering errors, when the network or the session fails.
+        console.error('readPage threw', cause)
+        if (current()) setFailure({ code: null, detail: cause instanceof Error ? cause.message : 'readPage failed' })
+        return
+      }
+      const { data, errors } = first
       if (!current()) return
       if (errors?.length || !data) {
         const message = errors?.[0]?.message ?? 'readPage answered nothing'
@@ -153,20 +164,27 @@ const EditBody = () => {
       // Every open comment, so that any of them can be marked as taken in.
       const found = data.activeComments.filter((comment): comment is Comment => Boolean(comment))
       let cursor = data.commentsCursor ?? null
-      for (let read = 0; cursor && read < COMMENT_PAGES; read += 1) {
-        const more = await client.queries.readPage({ pageId, commentsCursor: cursor })
-        if (!current()) return
-        if (more.errors?.length || !more.data) {
-          console.error('reading more comments failed', more.errors)
-          break
+      // The page is open by now, so a failure here leaves the list short, said
+      // as partial, rather than taking the editor away.
+      try {
+        for (let read = 0; cursor && read < COMMENT_PAGES; read += 1) {
+          const more = await client.queries.readPage({ pageId, commentsCursor: cursor })
+          if (!current()) return
+          if (more.errors?.length || !more.data) {
+            console.error('reading more comments failed', more.errors)
+            break
+          }
+          found.push(...more.data.activeComments.filter((comment): comment is Comment => Boolean(comment)))
+          cursor = more.data.commentsCursor ?? null
         }
-        found.push(...more.data.activeComments.filter((comment): comment is Comment => Boolean(comment)))
-        cursor = more.data.commentsCursor ?? null
+      } catch (cause) {
+        console.error('reading more comments threw', cause)
+        if (!current()) return
       }
       setComments(found)
       setCommentsPartial(Boolean(cursor))
     })()
-  }, [viewer, pageId, key])
+  }, [viewer, pageId, key, loads])
 
   // The draft, kept as it is typed, so back and forward lose nothing. Not while
   // a stored one is on offer: that would overwrite what is being offered.
@@ -386,7 +404,12 @@ const EditBody = () => {
         ) : failure.code === 'notFound' ? (
           <p>{t('page.notFoundId')}</p>
         ) : (
-          <p className="error">{failure.detail}</p>
+          <>
+            <p className="error">{failure.detail}</p>
+            <button type="button" onClick={() => setLoads((count) => count + 1)}>
+              {t('common.retry')}
+            </button>
+          </>
         )}
       </Chrome>
     )

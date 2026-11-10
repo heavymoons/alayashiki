@@ -62,6 +62,8 @@ const NewPageBody = () => {
   const [taken, setTaken] = useState<{ title: string; pageId: string | null } | null>(null)
   /** The last attempt to keep the draft failed: back and forward would lose it. */
   const [unkept, setUnkept] = useState(false)
+  /** The template could not be read, so the page starts empty instead of from it. */
+  const [templateUnread, setTemplateUnread] = useState(false)
   const opened = useRef(0)
 
   const check = base && draft ? checkDraft({ base, draft, summary, creating: true }) : null
@@ -78,15 +80,29 @@ const NewPageBody = () => {
     setBusy(false)
     setError(null)
     setTaken(null)
+    setTemplateUnread(false)
 
     void (async () => {
-      const { data, errors } = await client.queries.readPage({ title: TEMPLATE[asked] })
-      if (!current()) return
-      if (errors?.length && refusalOf(errors[0]?.message ?? '').code !== 'notFound') {
-        // Starting empty is the fallback either way; only an unexpected failure is worth a log.
-        console.error('reading the template failed', errors)
+      // Starting empty is the fallback either way. A template that is not there
+      // is the workspace's choice; one that could not be read is said, so an
+      // empty body is not mistaken for what the template holds.
+      let content = ''
+      try {
+        const { data, errors } = await client.queries.readPage({ title: TEMPLATE[asked] })
+        if (!current()) return
+        if (errors?.length && refusalOf(errors[0]?.message ?? '').code !== 'notFound') {
+          console.error('reading the template failed', errors)
+          setTemplateUnread(true)
+        } else {
+          content = data?.content ?? ''
+        }
+      } catch (cause) {
+        // Amplify throws, rather than answering errors, when the network or the session fails.
+        console.error('reading the template threw', cause)
+        if (!current()) return
+        setTemplateUnread(true)
       }
-      const start: Fields = { content: data?.content ?? '', title: askedTitle, type: asked, status: 'active' }
+      const start: Fields = { content, title: askedTitle, type: asked, status: 'active' }
       setBase(start)
       setDraft(start)
       setOffer(loadDraft(sessionDrafts(), key))
@@ -181,6 +197,7 @@ const NewPageBody = () => {
 
   return (
     <Chrome title={heading} wide>
+      {templateUnread ? <p className="hint">{t('edit.templateUnread')}</p> : null}
       {offer ? (
         <section className="detail">
           <p>{t('edit.draftFound')}</p>
