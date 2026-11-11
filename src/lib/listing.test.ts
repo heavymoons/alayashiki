@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { canLoadMore, empty, isCurrent, settle, type Answer, type Shown } from './listing'
+import { canLoadMore, empty, errorAfter, isCurrent, settle, type Answer, type Shown } from './listing'
 
 /*
  * The screen's half of paging one list — the notes, one tab of tasks, a
@@ -273,6 +273,42 @@ describe('whether a failure is one to report', () => {
         const folded = settle(shown, answer, startedUnder, current) !== shown
         expect(folded).toBe(isCurrent(startedUnder, current))
       }
+    }
+  })
+})
+
+describe('the error a list shows after a request settles', () => {
+  const failed = (message: string) => ({ ok: false, message }) as const
+  const worked = { ok: true } as const
+
+  it('clears a failed More once More works, for the list on screen (#142 review)', () => {
+    // More fails, then is tried again and brings the page in: the error from
+    // the first attempt must not stand over the rows the second one added.
+    const afterFailure = errorAfter(null, failed('network down'), 3, 3)
+    expect(afterFailure).toBe('network down')
+    expect(errorAfter(afterFailure, worked, 3, 3)).toBeNull()
+  })
+
+  it('reports a failure of the list on screen', () => {
+    expect(errorAfter(null, failed('boom'), 1, 1)).toBe('boom')
+    expect(errorAfter('older', failed('newer'), 1, 1)).toBe('newer')
+  })
+
+  it('leaves the error alone for an answer about a list a reload has replaced', () => {
+    // A late success must not clear the error the newer reload reported, and
+    // a late failure must not put one over the newer reload's rows.
+    expect(errorAfter('the reload failed', worked, 1, 2)).toBe('the reload failed')
+    expect(errorAfter(null, failed('stale More'), 1, 2)).toBeNull()
+  })
+
+  it('decides whether to act by the same question settle asks', () => {
+    for (const [startedUnder, current] of [
+      [1, 1],
+      [1, 2],
+      [2, 1],
+    ] as const) {
+      const touched = errorAfter('kept', worked, startedUnder, current) !== 'kept'
+      expect(touched).toBe(isCurrent(startedUnder, current))
     }
   })
 })

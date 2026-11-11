@@ -2,7 +2,7 @@
 
 import { useCallback, useRef, useState } from 'react'
 
-import { canLoadMore, empty, isCurrent, settle, type Answer, type Page, type Shown } from './listing'
+import { canLoadMore, empty, errorAfter, settle, type Answer, type Page, type Shown } from './listing'
 
 /**
  * One paged list on a screen, with the rules `listing.ts` holds: a reload
@@ -44,9 +44,9 @@ export const useListing = <T,>(what: string) => {
         apply({ kind: 'reset', page }, started)
       } catch (cause) {
         console.error(`loading ${what} failed`, cause)
-        if (isCurrent(started, generation.current)) {
-          setError(cause instanceof Error ? cause.message : `loading ${what} failed`)
-        }
+        const message = cause instanceof Error ? cause.message : `loading ${what} failed`
+        const current = generation.current
+        setError((before) => errorAfter(before, { ok: false, message }, started, current))
         apply({ kind: 'reload-failed' }, started)
       } finally {
         if (generation.current === started) setReloading(false)
@@ -67,11 +67,15 @@ export const useListing = <T,>(what: string) => {
     try {
       const page = await fetcher(cursor)
       apply({ kind: 'append', page }, started)
+      // A page that arrived clears what a failed *More* before it left — but
+      // only for the list it belongs to; a reload begun since owns the error.
+      const current = generation.current
+      setError((before) => errorAfter(before, { ok: true }, started, current))
     } catch (cause) {
       console.error(`loading more ${what} failed`, cause)
-      if (isCurrent(started, generation.current)) {
-        setError(cause instanceof Error ? cause.message : `loading more ${what} failed`)
-      }
+      const message = cause instanceof Error ? cause.message : `loading more ${what} failed`
+      const current = generation.current
+      setError((before) => errorAfter(before, { ok: false, message }, started, current))
     } finally {
       paging.current = null
       setFetchingMore(false)
