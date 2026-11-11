@@ -16,6 +16,7 @@ import { ListFooter } from '@/lib/page-list'
 import { pageHref } from '@/lib/pages'
 import { unwrap, useListing } from '@/lib/use-listing'
 import { useViewer } from '@/lib/viewer'
+import { Byline } from '@/lib/byline-view'
 
 type Entry = NonNullable<Schema['PageHistoryEntry']['type']>
 
@@ -24,8 +25,6 @@ type Version = { revisionId: string; content: string; at?: string | null }
 
 type Comparison = { from: Version; to: Version; diff: LineDiff }
 
-const byline = (actorId: string, agent?: string | null) =>
-  agent ? `${agent} (${actorId.slice(0, 8)})` : actorId.slice(0, 8)
 
 export default function HistoryScreen() {
   return (
@@ -250,7 +249,7 @@ const HistoryBody = () => {
                 )}
               </span>
               <time>{formatMoment(entry.at, locale)}</time>
-              <span>{byline(entry.createdByActorId, entry.createdByAgent)}</span>
+              <Byline actorId={entry.createdByActorId} agent={entry.createdByAgent} />
             </div>
             {entry.entry === 'revision' && entry.revisionId ? (
               <div className="row wrap">

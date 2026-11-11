@@ -28,6 +28,7 @@ import {
 } from '@/lib/pages'
 import { unwrap, useListing } from '@/lib/use-listing'
 import { useViewer } from '@/lib/viewer'
+import { Byline } from '@/lib/byline-view'
 
 type View = NonNullable<Schema['readPage']['returnType']>
 type Comment = NonNullable<Schema['PageComment']['type']>
@@ -36,8 +37,6 @@ type HistoryEntry = NonNullable<Schema['PageHistoryEntry']['type']>
 type Failure = { code: RefusalCode | null; detail: string; pageId?: string }
 
 /** Who wrote something: the agent if one did, or the member's id, shortened. */
-const byline = (actorId: string, agent?: string | null) =>
-  agent ? `${agent} (${actorId.slice(0, 8)})` : actorId.slice(0, 8)
 
 /**
  * How many pages of `wanted` keywords are read to colour a page's links.
@@ -354,7 +353,7 @@ const PageBody = () => {
         <span className="badge">{view.type}</span>
         <span className={`badge ${view.status}`}>{view.status}</span>
         <time>{formatMoment(view.updatedAt, locale)}</time>
-        {view.lastEditedByActorId ? <span>{byline(view.lastEditedByActorId)}</span> : null}
+        {view.lastEditedByActorId ? <Byline actorId={view.lastEditedByActorId} /> : null}
         <Link href={historyHref(view.pageId)}>{t('page.history')}</Link>
         <Link href={editHref(view.pageId)}>{t('page.edit')}</Link>
         <button
@@ -392,7 +391,7 @@ const PageBody = () => {
             <li key={comment.commentSk}>
               <div className="row wrap hint">
                 <time>{formatMoment(comment.createdAt, locale)}</time>
-                <span>{byline(comment.createdByActorId, comment.createdByAgent)}</span>
+                <Byline actorId={comment.createdByActorId} agent={comment.createdByAgent} />
                 {comment.postedWithRevisionId ? (
                   <Link href={historyHref(view.pageId, comment.postedWithRevisionId)}>{t('page.postedChange')}</Link>
                 ) : null}
@@ -430,7 +429,7 @@ const PageBody = () => {
                 <li key={comment.commentSk ?? comment.at}>
                   <div className="row wrap hint">
                     <time>{formatMoment(comment.at, locale)}</time>
-                    <span>{byline(comment.createdByActorId, comment.createdByAgent)}</span>
+                    <Byline actorId={comment.createdByActorId} agent={comment.createdByAgent} />
                     <span className="badge">{t('history.hidden')}</span>
                     {comment.postedWithRevisionId ? (
                       <Link href={historyHref(view.pageId, comment.postedWithRevisionId)}>
