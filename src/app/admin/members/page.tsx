@@ -14,6 +14,15 @@ import {
   type ListingAnswer,
   type MemberListing,
 } from '@/lib/member-listing'
+import {
+  canApprove,
+  cancelConfirm,
+  noConfirming,
+  pendingDisplay,
+  resetConfirm,
+  startConfirm,
+  type Confirming,
+} from '@/lib/pending-approval'
 import { useViewer } from '@/lib/viewer'
 
 type MemberRow = {
@@ -36,6 +45,8 @@ export default function Members() {
   const [listing, setListing] = useState<Shown>(() => emptyListing())
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  /** The waiting row asking "approve this unverified address?", at most one. */
+  const [confirming, setConfirming] = useState<Confirming>(noConfirming)
   /** A reload is in flight, whichever path began it: the viewer effect, an action or a retry. */
   const [reloading, setReloading] = useState(false)
   const [fetchingMore, setFetchingMore] = useState({ members: false, pending: false })
@@ -66,6 +77,7 @@ await reload()
    */
   const reload = async () => {
     const started = (generation.current += 1)
+    setConfirming(resetConfirm())
     setReloading(true)
     try {
       const [members, pending] = await Promise.all([
@@ -164,6 +176,7 @@ await reload()
       // come back as it now is, from the first page of both lists.
       await reload()
     } finally {
+      setConfirming(resetConfirm())
       setBusy(false)
     }
   }
@@ -196,25 +209,63 @@ await reload()
     <Chrome title={t('nav.members')} wide>
       <section>
         <h2>Waiting for approval</h2>
+        {pending.items.length > 0 ? (
+          <div className="warn" role="note">
+            <p>{t('members.warnLead')}</p>
+            <ul>
+              <li>{t('members.warnAnyone')}</li>
+              <li>{t('members.warnConfirm')}</li>
+              <li>{t('members.warnAccess')}</li>
+            </ul>
+          </div>
+        ) : null}
         {pending.items.length === 0 ? (
           <p className="hint">Nobody is waiting.</p>
         ) : (
           <ul className="rows">
-            {pending.items.map((person) => (
-              <li key={person.username}>
-                <span>{person.email || person.username}</span>
-                <span className="hint">
-                  {person.requestedAt ? formatMoment(person.requestedAt, locale) : ''}
-                </span>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => act(() => client.mutations.approveMember({ username: person.username }))}
-                >
-                  Approve
-                </button>
-              </li>
-            ))}
+            {pending.items.map((person) => {
+              const { address } = pendingDisplay(person)
+              return (
+                <li key={person.username}>
+                  <span>{address}</span>
+                  <span className="badge">{t('members.unverified')}</span>
+                  <span className="hint">
+                    {person.requestedAt ? formatMoment(person.requestedAt, locale) : ''}
+                  </span>
+                  {canApprove(confirming, person.username) ? (
+                    <>
+                      <span className="warn">
+                        {t('members.confirmAsk').replace('{address}', address)}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          act(() => client.mutations.approveMember({ username: person.username }))
+                        }
+                      >
+                        {t('members.approve')}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setConfirming(cancelConfirm())}
+                      >
+                        {t('members.approveCancel')}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setConfirming(startConfirm(person.username))}
+                    >
+                      {t('members.approve')}
+                    </button>
+                  )}
+                </li>
+              )
+            })}
           </ul>
         )}
         {pending.cursor && !listing.stale ? (
@@ -230,10 +281,7 @@ await reload()
             More waiting
           </button>
         ) : null}
-        <p className="hint">
-          Until approved, an account holds no token and reaches nothing. No mail is sent — approval
-          happens here.
-        </p>
+        <p className="hint">{t('members.pendingHint')}</p>
       </section>
 
       <section>
