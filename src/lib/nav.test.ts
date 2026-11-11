@@ -24,8 +24,8 @@ describe('currentSection', () => {
     expect(at('/keywords')).toBe('pages')
   })
 
-  it('is neither for the screens from before the wiki and for the account screen', () => {
-    expect(at('/notes')).toBeNull()
+  it('is neither for the front screen and for the account screen', () => {
+    expect(at('/account')).toBeNull()
     expect(at('/')).toBeNull()
     expect(at('/pagesx')).toBeNull()
   })

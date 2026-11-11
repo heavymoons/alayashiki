@@ -21,6 +21,6 @@ export const currentSection = (path: string, params: URLSearchParams): NavSectio
     const title = params.get('title')
     if (title !== null && normalizeName(title) === normalizeName(HOME_TITLE)) return 'home'
   }
-  // The screens from before the wiki are in no section: they are not in the bar.
+  // Everything else — the account and admin screens — is in no section.
   return PAGES_PATHS.some((prefix) => path === prefix || path.startsWith(`${prefix}/`)) ? 'pages' : null
 }
