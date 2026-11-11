@@ -13,11 +13,13 @@ import { useViewer } from '@/lib/viewer'
 type Scope = 'workspace' | 'personal'
 
 /**
- * The two guides.
+ * The two guides, as they were kept before the wiki.
  *
- * They are what a session is told about this workspace before anyone asks —
- * the server reads them at connection and puts them in front of every agent —
- * so this page is where conventions are actually set, not a settings screen.
+ * They used to be what a session was told about this workspace at connection.
+ * Since the MCP surface became the page tools (#123), what a session is given
+ * is the `Home` page instead, and nothing reads these any more. They stay
+ * readable and editable until the tables from before the wiki go (#117 §10),
+ * and this screen says so rather than describing the delivery that stopped.
  */
 export default function Guides() {
   const viewer = useViewer()
@@ -89,8 +91,8 @@ await load()
     <Chrome title="Guides" wide>
       <LegacyNotice kind="guides" />
       <p className="lede">
-        Every session that connects is given these before it does anything. Describe conventions —
-        where things live, how titles are formed, what a research note contains — not content.
+        These are the guides kept before the wiki. No session is given them any more: what an agent
+        reads when it connects is the Home page. Saving here changes only this stored copy.
       </p>
 
       <nav className="row">
@@ -108,8 +110,8 @@ await load()
 
       <p className="hint">
         {scope === 'workspace'
-          ? 'Conventions everyone relies on. Anyone can edit it, and the revision history says who did.'
-          : 'How you work — your projects, your habits. “Personal” is scope and authorship, not privacy: everyone can read it.'}
+          ? 'The workspace guide, as it was kept before the wiki.'
+          : 'Your personal guide, as it was kept before the wiki. Everyone in the workspace can read it.'}
       </p>
 
       <form onSubmit={save}>
@@ -124,9 +126,8 @@ await load()
 
       {truncated ? (
         <p className="hint">
-          A guide is capped at what a session can afford to carry, and one of these is longer than
-          that. Everything past the cap is stored but not delivered — shorten it, or move the detail
-          into a note the guide points at.
+          One of these is longer than the cap guides used to be delivered under. Nothing is
+          delivered from here now, so this only says the stored text is long.
         </p>
       ) : null}
 
