@@ -14,13 +14,14 @@ import { SEED_PAGES } from './index'
  * rather than in a workspace, where it fails quietly into a log.
  */
 describe('the seed pages', () => {
-  it('are the five #117 §5.1 names, Home first', () => {
+  it('are the five #117 §5.1 names and the table-of-contents guide (#169), Home first', () => {
     expect(SEED_PAGES.map((page) => page.title)).toEqual([
       'Home',
       '規約',
       'サーバが決めていること',
       'Template:issue',
       'Template:主題',
+      '目次の育て方',
     ])
   })
 
@@ -29,6 +30,9 @@ describe('the seed pages', () => {
     // (#123 §3); what does not fit is cut. Kept under 4 KiB so it arrives whole.
     const home = SEED_PAGES.find((page) => page.title === 'Home')!
     expect(utf8ByteLength(home.content)).toBeLessThan(4 * 1024)
+    // And under the 3 KB the guide gives as the point to review it at (#169):
+    // a seed that starts past its own threshold tells the reader to fix it.
+    expect(utf8ByteLength(home.content)).toBeLessThan(3 * 1024)
   })
 
   it('have bodies the page rules accept', () => {
@@ -57,7 +61,26 @@ describe('the seed pages', () => {
     }
   })
 
-  it('lead from Home to the other four', () => {
+  /**
+   * Home is a table of contents, and every entry in it is a page that exists
+   * (#169): no category is listed before there is something in it.
+   */
+  it('list in Home’s contents only pages that are there', () => {
+    const home = SEED_PAGES.find((page) => page.title === 'Home')!
+    const contents = home.content.split('## 目次')[1]!.split('\n## ')[0]!
+    const titles = new Set(SEED_PAGES.map((page) => normalizeName(page.title)))
+    const listed = extractKeywords(contents)
+    expect(listed.length).toBeGreaterThan(0)
+    expect(listed.filter((keyword) => !titles.has(keyword))).toEqual([])
+  })
+
+  it('keep the guide inside the page rules and well short of the size it asks pages to stay under', () => {
+    const guide = SEED_PAGES.find((page) => page.title === '目次の育て方')!
+    expect(utf8ByteLength(guide.content)).toBeLessThan(30 * 1024)
+    expect(guide.content).toContain('[[Template:主題]]')
+  })
+
+  it('lead from Home to all the others', () => {
     const home = SEED_PAGES.find((page) => page.title === 'Home')!
     const linked = new Set(extractKeywords(home.content))
     for (const page of SEED_PAGES.slice(1)) expect(linked).toContain(normalizeName(page.title))

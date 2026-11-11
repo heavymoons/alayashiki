@@ -22,6 +22,8 @@ const db = DynamoDBDocumentClient.from(localClient())
 const stamp = Date.now()
 const resumed = `sdr${stamp}`
 const userFirst = `sdu${stamp}`
+const earlier = `sde${stamp}`
+const fresh = `sdf${stamp}`
 
 type Answer = Record<string, unknown>
 type Handler = (event: unknown) => Promise<Answer>
@@ -62,7 +64,7 @@ const use = (suffix: string) => {
 
 beforeAll(async () => {
   if (!available) return
-  for (const suffix of [resumed, userFirst]) {
+  for (const suffix of [resumed, userFirst, earlier, fresh]) {
     await createTables(localClient(), suffix)
     await db.send(
       new PutCommand({
@@ -83,7 +85,7 @@ afterEach(() => {
 afterAll(async () => {
   if (!available) return
   await proxy.close()
-  for (const suffix of [resumed, userFirst]) await dropTables(localClient(), suffix)
+  for (const suffix of [resumed, userFirst, earlier, fresh]) await dropTables(localClient(), suffix)
 })
 
 describe.skipIf(!available)('seeding the pages a workspace starts with', () => {
@@ -134,5 +136,46 @@ describe.skipIf(!available)('seeding the pages a workspace starts with', () => {
       content: 'our own home page',
       currentRevisionId: theirs.revisionId,
     })
+  })
+
+  /**
+   * Home as a table of contents (#169): every page it lists is there, and the
+   * guide to growing it can be found from Home the way an agent finds anything,
+   * by the pages linking its title.
+   */
+  it('gives a new workspace a contents page whose every entry is a page that exists', async () => {
+    use(fresh)
+    expect(await seed()).toMatchObject({ complete: true, created: titles, failed: [] })
+    const home = (await call('Query', 'readPage', { title: 'Home' })) as { pageId: string; keywords: string[] }
+    for (const keyword of home.keywords) {
+      expect(await call('Query', 'readPage', { title: keyword }), keyword).toMatchObject({ type: 'document' })
+    }
+    const linking = (await call('Query', 'pagesLinking', { keyword: '目次の育て方' })) as { pages: { pageId: string }[] }
+    expect(linking.pages.map((page) => page.pageId)).toContain(home.pageId)
+  })
+
+  /**
+   * A workspace that finished seeding before the guide existed gets nothing
+   * new, and its Home is not touched: seeding never writes over a workspace's
+   * own pages, and adopting the guide is that workspace's decision (#169).
+   */
+  it('adds nothing to a workspace that finished seeding before, and leaves its Home as it was', async () => {
+    use(earlier)
+    const theirs = (await call('Mutation', 'writePage', { title: 'Home', content: 'the home from an earlier seeding' })) as {
+      revisionId: string
+    }
+    await db.send(
+      new PutCommand({
+        TableName: tableName('Sequence', earlier),
+        Item: { workspaceId: WORKSPACE_ID, name: SEED_SEQUENCE, completedAt: '2026-11-10T00:00:00.000Z' },
+      }),
+    )
+
+    expect(await seed()).toMatchObject({ complete: true, created: [], failed: [] })
+    expect(await call('Query', 'readPage', { title: 'Home' })).toMatchObject({
+      content: 'the home from an earlier seeding',
+      currentRevisionId: theirs.revisionId,
+    })
+    await expect(call('Query', 'readPage', { title: '目次の育て方' })).rejects.toThrow(/^notFound:/)
   })
 })

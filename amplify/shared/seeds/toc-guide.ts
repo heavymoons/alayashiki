@@ -1,0 +1,72 @@
+/**
+ * `目次の育て方` — Home を目次に保ち、索引ページをツリー状に育て、ときどき構造を見直す手順（#169）。
+ *
+ * A seed page's first revision. After it is written the page belongs to the
+ * workspace like any other, and nothing here is read again. Only a deployment
+ * seeded after it existed gets it: seeding never writes into a workspace that
+ * has finished seeding, and never over a page somebody already has.
+ *
+ * The shape follows what the sources in #169 suggest, as guidance rather than a
+ * guarantee: a small always-delivered layer that only points onward (context
+ * engineering), records consolidated into one page per subject and the index
+ * repaired as it is used (agent memory), links between related subjects
+ * (A-MEM), and a shallow structure built around what people come to do,
+ * reviewed as it is used (SharePoint information architecture). The numbers in
+ * it are rules of thumb, said as such, because fixed write rules did worse
+ * than guidance about the purpose.
+ */
+export const TOC_GUIDE = `Home をこの workspace の目次に保ち、ページが増えるのに合わせて索引ページを育て、ときどき使われ方に合わせて構造を見直すための手順です。手順は規約なので、合わなければこのページを書き換えてかまいません。数字はどれも目安です。
+
+## 形
+
+- **Home → 索引ページ → 主題の document**、の2段を基本にします。索引の下にさらに索引を置くのは、1段までにします。
+  - なぜ: Home は毎回配られるので、短いほど速く、誤りも広がりにくい。段が深いと、辿る回数が増えます。
+- **索引ページ**のタイトルは \`索引:<分野>\` にします。本文は、1行に1つ \`[[主題]] — 何が書いてあるか\` を並べます。分野は、ここへ来る人が何をしに来るかで分けます。
+- **空の分類は作りません。** 索引ページは、同じ分野の document が3つほどになってから作ります。それまでは、Home の目次に直接1行足すか、キーワードで引ければ十分です。
+  - なぜ: 中身のない分類は、どこに書くかを迷わせるだけです。
+- **主題のページどうしは「関連」でつなぎます。** 索引のツリーとは別に、関係のある主題へ \`[[...]]\` を張ります。
+  - なぜ: いくつものページにまたがる問いは、横のリンクで辿れると速く答えられます。
+- 作業の記録や、一度きりのメモは、索引に入れなくてかまいません。キーワード（\`pages_linking\`）で引ければ足ります。
+
+## ページを足すとき
+
+1. 同じ主題のページがないか探します（タイトルの前方一致、\`pages_linking\`）。あれば、新しく作らずにそれを書き換えます。
+2. document を作ります（[[Template:主題]]）。出典と確かめた日を添え、まだ確かめていないことは、そうと書きます。今の状態（設定値や件数など）は書き写さず、確かめ方を書きます。
+3. 合う索引ページがあれば、そこに1行足します。無ければ、上の目安で索引ページを作り、Home の目次に1行足します。
+4. 関係のある主題のページに、「関連」の1行を足します。
+
+## 見直すとき
+
+使っていて、次のどれかに気づいたら見直します。
+
+- 探したのに辿り着けなかった（あとで、あるページだと分かった）
+- 同じ主題のページが2つある
+- 書いてあることが、今と合わなくなっていた
+- Home の目次が10行を超えた、または Home が 3KB を超えた（4KB を超えると、配られるときに切られます）
+- 1つの索引ページが30行を超えた
+- 新しいページを、どの索引に入れればよいか決められなかった
+
+手がかりになる一覧: \`list_keywords\` の \`wanted\`（リンク先の無いキーワード）、\`list_pages\` の \`ancient\`（長く誰も触っていない）と \`longest\`（大きい）。
+
+## 見直しの決まり
+
+- **動かし、消しません。** 索引の行を移す、索引を分ける、まとめる。ページそのものは消しません。
+- **改名したら、古い名前を残します。** 古いタイトルのページを、本文が \`→ [[新しい名前]]\` だけのリダイレクトにします。リンクは追従しないので、\`pages_linking\` で古い名前にリンクしているページを見て、必要なら直します。
+- **2つを1つにまとめるときは、片方を残し、もう片方をリダイレクトにして inactive にします。** どちらの履歴も残ります。
+- **直すのは目次と索引の行、それと「関連」の行です。** ほかの人が書いた文章は、見直しのついでに書き換えません。中身に問題があれば、コメントで知らせます。
+- **読んだ版に対して書きます。** \`read_page\` の \`currentRevisionId\` を \`expectedRevisionId\` に渡し、拒否されたら読み直して、相手の変更を残したうえで書き直します。
+- **1つの変更で、1つのことを動かします。** 何をなぜ動かしたかを、要約（\`write_page\` の \`comment\`）に残します。
+
+## 効いているかを確かめる
+
+見直しのたびに、次を測ってこのページにコメントで残し、前回と比べます。取り入れる前に一度測って、基準にします。
+
+1. よくある質問を2〜3個、新しいセッションで Home から辿り、根拠のページに着くまでのツールの呼び出し回数と、着けなかった数
+2. \`list_keywords\` の \`wanted\` の件数
+3. 最近の主題の document を10件ほど選び、どの索引からもリンクされていないものの数（タイトルで \`pages_linking\` を呼んで確かめる）
+4. 同じ主題のページの組の数
+5. \`ancient\` の上位で、今と合わなくなっていたものの数
+6. Home のバイト数
+
+効いていなければ、このページの手順のほうを書き換えます。
+`

@@ -360,6 +360,22 @@ copy does not read, so it prints a line or two of "… could not be read" and le
 on. Run `pnpm hook:install` on every
 machine and the line goes away.
 
+**A new seed page reaches only a workspace seeded after it** ([#169](https://github.com/heavymoons/alayashiki/issues/169)).
+Seeding puts the starting pages in place once, and never writes into a workspace that has finished
+it, nor over a page somebody already has — so an upgrade never rewrites your `Home`. A workspace
+started before `目次の育て方` existed (the guide to keeping `Home` a short table of contents and
+growing index pages under it) does not get it, nor the `Home` that lists it. To take it up, by hand
+or by asking an agent:
+
+1. Create a document titled `目次の育て方` with the body of `amplify/shared/seeds/toc-guide.ts`, and
+   change it to suit the workspace if you like.
+2. Read `Home`, and add one line pointing at it in whatever list `Home` keeps — writing against the
+   revision you read, so a change somebody else made in between is not lost.
+
+Nothing else depends on it. The template change that came with it (`Template:主題` asking for a
+source, the date it was checked and whether it was confirmed) is the same: take it up by editing
+your own `Template:主題`, or leave it.
+
 ### Upgrading to the page model
 
 From the release that moves the MCP tools onto pages (#127), **what was stored in the object model
