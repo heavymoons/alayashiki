@@ -262,7 +262,7 @@ export const MCP_DOCUMENTS: Record<string, string> = {
  * import of it: that module brings the whole page library with it, and this
  * Lambda sends documents and nothing else. `tools.test.ts` holds the two equal.
  */
-export const LISTS = ['open_issues', 'recent', 'ancient', 'longest'] as const
+export const LISTS = ['open_issues', 'closed_issues', 'recent', 'ancient', 'longest'] as const
 
 /**
  * The three ways a page is named, on every tool that acts on one that exists.
@@ -492,7 +492,8 @@ export const tools: Tool[] = [
     description:
       'One of the lists this wiki keeps, or the titles that begin with a prefix — never bodies. ' +
       'list is one of: open_issues (the open issues, newest activity first — what there is to take ' +
-      'on), recent (every change, newest first, deletions included), ancient (the active pages ' +
+      'on), closed_issues (the closed issues, newest activity first — what was done and decided), ' +
+      'recent (every change, newest first, deletions included), ancient (the active pages ' +
       'nobody has touched longest, documents by default — issues for the ones left open and ' +
       'forgotten), longest (the largest pages first, the ones to split). Or pass prefix instead of ' +
       'list: titles beginning with it, documents by default. type chooses between document and ' +

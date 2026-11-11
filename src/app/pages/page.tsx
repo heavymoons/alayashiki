@@ -19,11 +19,12 @@ import { useViewer } from '@/lib/viewer'
  * `listDerivedPages` call, so what a person sees is what an agent asking the
  * same question is told.
  */
-type List = 'open_issues' | 'recent' | 'ancient' | 'longest' | 'prefix'
+type List = 'open_issues' | 'closed_issues' | 'recent' | 'ancient' | 'longest' | 'prefix'
 type PageType = 'document' | 'issue'
 
 const TABS: { list: List; label: MessageKey }[] = [
   { list: 'open_issues', label: 'pages.openIssues' },
+  { list: 'closed_issues', label: 'pages.closedIssues' },
   { list: 'recent', label: 'pages.recent' },
   { list: 'ancient', label: 'pages.ancient' },
   { list: 'longest', label: 'pages.longest' },

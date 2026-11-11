@@ -3773,7 +3773,7 @@ const schema = a
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),
 
-    /** `open_issues`, `recent`, `ancient` or `longest` — or, with `prefix` instead, titles beginning with it. */
+    /** `open_issues`, `closed_issues`, `recent`, `ancient` or `longest` — or, with `prefix` instead, titles beginning with it. */
     listDerivedPages: a
       .query()
       .arguments({

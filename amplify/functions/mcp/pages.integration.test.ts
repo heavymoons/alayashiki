@@ -193,6 +193,9 @@ describe.skipIf(!available)('every tool, on its ordinary path', () => {
     expect((await tool<Listed>('list_pages', { list: 'open_issues' })).pages.map((page) => page.pageId)).not.toContain(
       issue.pageId,
     )
+    expect((await tool<Listed>('list_pages', { list: 'closed_issues' })).pages.map((page) => page.pageId)).toContain(
+      issue.pageId,
+    )
     expect(await tool<{ changed: boolean }>('set_page_status', { issueNumber: issue.issueNumber, status: 'active' })).toMatchObject({
       changed: true,
     })
