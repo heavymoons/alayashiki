@@ -36,11 +36,17 @@ AWS SDK のバージョンは通常のアプリより重要です。Amplify の�
 pnpm install
 pnpm test     # ユニットテスト
 pnpm lint     # eslint と tsc --noEmit
-pnpm build    # Web UI の static export
+pnpm build    # next build。Amplify Hosting が配信する、サーバーで描画する Web UI
 ```
 
 `pnpm test` と `pnpm lint` は AWS を必要としません。純粋な部分（index キーの形、正規化、inline 保存の
 境界）と、backend 定義の型を検証します。
+
+`pnpm build` は `next build` で、作るのは `.next` にあるサーバー用のビルドです。静的なファイルの集まりでは
+なく、[amplify.yml](amplify.yml) がそれを Amplify Hosting に渡して動かします。`pnpm build` と `pnpm lint` は
+`amplify_outputs.json` を読みます。sandbox が書き出しますが、無いときは [CI](#ci) と同じように
+[.github/ci/outputs.json](.github/ci/outputs.json) をその場所にコピーします。Web UI のサーバー側がしてよい
+ことは [README](README.ja.md#構成) にあります。呼び出した人自身のトークンで、誰が尋ねているかを読むことだけです。
 
 ## データベースを必要とするテスト
 
