@@ -51,6 +51,17 @@ ddbSend.mockImplementation(async (command: { input?: { TableName?: string } }) =
 
 const { dispatch, handler } = await import('./handler')
 const { answerWithinBody, payloadCost } = await import('./limits')
+const { toolContent } = await import('./content')
+const {
+  LATELY_MISSING_NO_TIME,
+  LATELY_MISSING_NOT_READ,
+  LATELY_MISSING_READ_WITH,
+  LATELY_MISSING_SIZE,
+  withoutLately,
+} = await import('../../shared/decisions')
+
+/** What an agent is handed where the block should have been (#150). */
+const missing = (reason: string) => ({ missing: reason, readWith: LATELY_MISSING_READ_WITH })
 
 const caller = { keyId: 'key-1', token: 'alk_x', actorId: 'member-1', agent: 'test' }
 
@@ -141,7 +152,9 @@ describe('the block comes off before the confirmation of a write does', () => {
 
     const response = await dispatch(call(1, 'write_page', writePage), caller, 'r-1', 0, room)
     const value = root(answered(response))
-    expect(value).not.toHaveProperty('lately')
+    // Not the block, and not silence either (#150): the agent is told it was
+    // dropped and where the same news is, so it does not read a quiet workspace.
+    expect(value.lately).toEqual(missing(LATELY_MISSING_SIZE))
     // The half that mattered. This is a write that happened; the caller cannot
     // be left without the token that names it.
     expect(value).toMatchObject({ pageId: 'page-9', revisionId: 'revision-9' })
@@ -169,16 +182,87 @@ describe('the block comes off before the confirmation of a write does', () => {
 
     // Room by the body's reckoning, and not by the payload's.
     const response = await dispatch(call(1, 'write_page', writePage), caller, 'r-1', 0, body)
-    expect(root(answered(response))).not.toHaveProperty('lately')
+    expect(root(answered(response)).lately).toEqual(missing(LATELY_MISSING_SIZE))
     expect(root(answered(response)).pageId).toBe('page-9')
   })
 
   it('leaves an answer that never carried one exactly as it was', async () => {
-    callAppSync.mockResolvedValue({ readPage: { pageId: 'page-9', content: 'z'.repeat(1_000) } })
+    const value = { readPage: { pageId: 'page-9', content: 'z'.repeat(1_000) } }
+    callAppSync.mockResolvedValue(value)
     const response = await dispatch(call(1, 'read_page', { pageId: 'page-9' }), caller, 'r-1', 0, 10)
     // Nothing to give way, so nothing does: this is an answer that is large on
     // its own, which is a different problem with an answer of its own below.
     expect(root(answered(response)).content).toHaveLength(1_000)
+    // And no note about a block it was never going to carry (#150): byte for
+    // byte what it was before there was such a note.
+    expect(JSON.stringify(response)).toBe(
+      JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: toolContent(value) } }),
+    )
+  })
+
+  /**
+   * The note costs bytes too, and the confirmation still comes first.
+   *
+   * Room for the answer without the block and not a byte more: the note does
+   * not fit, so it is left off — logged, not sent — and the write's
+   * confirmation goes out as it did before there was a note.
+   */
+  it('leaves the note off too when the note itself would not fit', async () => {
+    const value = written('x'.repeat(20_000))
+    callAppSync.mockResolvedValue(value)
+    const trimmed = { jsonrpc: '2.0', id: 1, result: { content: toolContent(withoutLately(value)) } }
+    const room = payloadCost(trimmed)
+
+    const response = await dispatch(call(1, 'write_page', writePage), caller, 'r-1', 0, room)
+    const answer = root(answered(response))
+    expect(answer).not.toHaveProperty('lately')
+    expect(answer).toMatchObject({ pageId: 'page-9', revisionId: 'revision-9' })
+    expect(payloadCost(response)).toBeLessThanOrEqual(room)
+  })
+})
+
+/**
+ * A block the resolver did not send is said to be missing, not left as a null
+ * an agent reads as "nothing new" (#150).
+ *
+ * The MCP layer knows one reason for certain — it did not ask, because the
+ * batch had no time — and cannot tell the resolver's others apart, so the note
+ * says which of those two it is and no more.
+ */
+describe('a block that did not arrive is said to be missing', () => {
+  const nulled = () => ({
+    writePage: { pageId: 'page-9', revisionId: 'revision-9', created: true, lately: null },
+  })
+
+  it('says the server did not send it, when the resolver answered null', async () => {
+    callAppSync.mockResolvedValue(nulled())
+    const response = await dispatch(call(1, 'write_page', writePage), caller, 'r-1', 0, 1_000_000)
+    const value = root(answered(response))
+    expect(value.lately).toEqual(missing(LATELY_MISSING_NOT_READ))
+    expect(value).toMatchObject({ pageId: 'page-9', revisionId: 'revision-9' })
+  })
+
+  it('says there was no time, when this batch did not ask for it', async () => {
+    callAppSync.mockResolvedValue(nulled())
+    const response = await dispatch(
+      call(1, 'write_page', writePage),
+      caller,
+      'r-1',
+      0,
+      1_000_000,
+      false,
+    )
+    expect(root(answered(response)).lately).toEqual(missing(LATELY_MISSING_NO_TIME))
+  })
+
+  it('sends the answer as it came when the note would not fit', async () => {
+    const value = nulled()
+    callAppSync.mockResolvedValue(value)
+    const plain = { jsonrpc: '2.0', id: 1, result: { content: toolContent(value) } }
+    const room = payloadCost(plain)
+
+    const response = await dispatch(call(1, 'write_page', writePage), caller, 'r-1', 0, room)
+    expect(JSON.stringify(response)).toBe(JSON.stringify(plain))
   })
 })
 
@@ -208,7 +292,7 @@ describe('across a batch, the news is what gives way', () => {
     return answerWithinBody(
       [call(1, 'read_page', { pageId: 'page-1' }), call(2, 'write_page', writePage)],
       (request, budgetRemaining, ceilingRemaining) =>
-        dispatch(request, caller, 'r-1', budgetRemaining, ceilingRemaining),
+        dispatch(request, caller, 'r-1', budgetRemaining, ceilingRemaining, true, false),
     )
   }
 
@@ -218,6 +302,8 @@ describe('across a batch, the news is what gives way', () => {
 
     const write = root(answered(responses[1]))
     expect(write).toMatchObject({ pageId: 'page-9', revisionId: 'revision-9' })
+    // In a batch the block comes off with no note in its place: a note would be
+    // room the answers after it may need (#150).
     expect(write).not.toHaveProperty('lately')
     // Not a refusal. That is the outcome this whole mechanism exists to avoid.
     expect(responses[1]).not.toHaveProperty('error')
@@ -235,7 +321,7 @@ describe('across a batch, the news is what gives way', () => {
     const responses = await answerWithinBody(
       [call(1, 'read_page', { pageId: 'page-1' }), call(2, 'write_page', writePage)],
       (request, budgetRemaining, ceilingRemaining) =>
-        dispatch(request, caller, 'r-1', budgetRemaining, ceilingRemaining),
+        dispatch(request, caller, 'r-1', budgetRemaining, ceilingRemaining, true, false),
     )
     expect(root(answered(responses[1]))).toHaveProperty('lately')
   })
@@ -260,7 +346,7 @@ describe('across a batch, the news is what gives way', () => {
     const responses = await answerWithinBody(
       [call(1, 'read_page', { pageId: 'page-1' }), call(2, 'read_page', { pageId: 'page-2' })],
       (request, budgetRemaining, ceilingRemaining) =>
-        dispatch(request, caller, 'r-1', budgetRemaining, ceilingRemaining),
+        dispatch(request, caller, 'r-1', budgetRemaining, ceilingRemaining, true, false),
     )
     expect(responses[1]).toMatchObject({ id: 2, error: { code: -32000 } })
   })
@@ -349,5 +435,50 @@ describe('a batch stops asking for the news before the waiting spends it', () =>
   it('does not ask at all when the invocation is nearly over', async () => {
     const { documents } = await runBatch(20, 4_000)
     expect(documents.every((d) => d === 'without')).toBe(true)
+  })
+})
+
+/**
+ * Through the endpoint itself: a request sent alone is told when the news did
+ * not come, and the requests of a batch are not (#150).
+ *
+ * In a batch a note would be room a later answer may need to confirm a write
+ * that already ran, and the later answers' sizes cannot be known in advance —
+ * so a batch is answered as it was before, and that silence is the stated
+ * limit of this change.
+ */
+describe('only a request sent alone is told the news is missing', () => {
+  const nulled = () => ({
+    writePage: { pageId: 'page-9', revisionId: 'revision-9', created: true, lately: null },
+  })
+  const send = async (body: unknown, msLeft = 30_000) => {
+    callAppSync.mockResolvedValue(nulled())
+    const response = await handler(
+      {
+        requestContext: { http: { method: 'POST' } },
+        headers: { authorization: 'Bearer alk_test' },
+        body: JSON.stringify(body),
+      },
+      { getRemainingTimeInMillis: () => msLeft },
+    )
+    return JSON.parse(String((response as { body?: string }).body)) as unknown
+  }
+
+  it('notes it on a single call', async () => {
+    const answer = await send(call(1, 'write_page', writePage))
+    expect(root(answered(answer)).lately).toEqual(missing(LATELY_MISSING_NOT_READ))
+  })
+
+  it('notes that there was no time, on a single call made late in the invocation', async () => {
+    const answer = await send(call(1, 'write_page', writePage), 1_000)
+    expect(root(answered(answer)).lately).toEqual(missing(LATELY_MISSING_NO_TIME))
+  })
+
+  it('adds nothing to the answers of a batch, and confirms every write', async () => {
+    const answers = (await send([call(1, 'write_page', writePage), call(2, 'write_page', writePage)])) as unknown[]
+    expect(answers).toHaveLength(2)
+    for (const answer of answers) {
+      expect(root(answered(answer))).toMatchObject({ pageId: 'page-9', revisionId: 'revision-9', lately: null })
+    }
   })
 })

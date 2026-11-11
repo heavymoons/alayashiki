@@ -21,6 +21,9 @@ import {
   pageBelongsInLately,
   PAGE_FIELDS_CARRYING_LATELY,
   withoutLately,
+  withLatelyMissing,
+  LATELY_MISSING_NOT_READ,
+  LATELY_MISSING_READ_WITH,
   descriptionBytes,
   descriptionOversize,
   scopeUnshowable,
@@ -2286,6 +2289,54 @@ describe('dropping the block from an answer', () => {
     ['a string', 'plain'],
   ])('says there is nothing to drop for %s', (_name, value) => {
     expect(withoutLately(value)).toBeUndefined()
+  })
+})
+
+/**
+ * Saying the block is missing, rather than leaving its absence to be read as a
+ * quiet workspace (#150).
+ *
+ * In the root field, which is where a real answer has it — the lesson
+ * `withoutLately` paid for — and only in a root field that carries one, so an
+ * answer that never had a block is never handed a note about it.
+ */
+describe('noting a block that did not arrive', () => {
+  const note = { missing: LATELY_MISSING_NOT_READ, readWith: LATELY_MISSING_READ_WITH }
+
+  it.each([
+    ['left null by the resolver', { writePage: { pageId: 'p-1', revisionId: 'r-1', lately: null } }],
+    ['absent, as after it was taken off', { writePage: { pageId: 'p-1', revisionId: 'r-1' } }],
+  ])('puts the note where the block would be when it was %s', (_name, value) => {
+    expect(withLatelyMissing(value, LATELY_MISSING_NOT_READ)).toEqual({
+      writePage: { pageId: 'p-1', revisionId: 'r-1', lately: note },
+    })
+  })
+
+  it.each(PAGE_FIELDS_CARRYING_LATELY.map((field) => [field]))(
+    'notes it on %s, whichever carrying field it is',
+    (field) => {
+      expect(withLatelyMissing({ [field]: { pageId: 'p-1' } }, LATELY_MISSING_NOT_READ)).toEqual({
+        [field]: { pageId: 'p-1', lately: note },
+      })
+    },
+  )
+
+  it.each([
+    ['a block that did arrive', { writePage: { pageId: 'p-1', lately: { readWith: 'x', recent: [] } } }],
+    ['a field that never carries one', { readPage: { pageId: 'p-1', content: 'c' } }],
+    ['the same with a null of its own', { readPage: { pageId: 'p-1', lately: null } }],
+    ['a flat record, which names no field', { pageId: 'p-1', lately: null }],
+    ['a carrying field the resolver left null', { writePage: null }],
+    ['a list', [1, 2, 3]],
+    ['nothing at all', null],
+  ])('has nothing to note for %s', (_name, value) => {
+    expect(withLatelyMissing(value, LATELY_MISSING_NOT_READ)).toBeUndefined()
+  })
+
+  it('does not touch the answer it was given', () => {
+    const value = { writePage: { pageId: 'p-1', lately: null } }
+    withLatelyMissing(value, LATELY_MISSING_NOT_READ)
+    expect(value).toEqual({ writePage: { pageId: 'p-1', lately: null } })
   })
 })
 
