@@ -24,8 +24,7 @@ remote MCP 経由）。公開面はありません。全ページがログイン
 デプロイ済みで、実際に使っています。workspace は wiki です（[#117](https://github.com/heavymoons/alayashiki/issues/117)）。
 document か issue のページを `[[keyword]]` でつなぎ、それぞれに版の履歴とコメントのスレッドがあります。
 それに sign-up のブートストラップ、Web UI、エージェントが繋ぐ MCP。wiki の前にあったノート・タスク・
-ファイルツリーは、Web UI と API から外しました（[#159](https://github.com/heavymoons/alayashiki/issues/159)）。
-そのテーブルは、データを移し終えるまでスキーマに残っています。
+ファイルツリーは、テーブルごと外しました（[#159](https://github.com/heavymoons/alayashiki/issues/159)）。
 
 **動かし方は決まっています**（[#2](https://github.com/heavymoons/alayashiki/issues/2)）。自分のアカウントに
 このリポジトリの写しを置き、Amplify にそれを指させる。**インストーラはありませんし、作る予定もありません**
@@ -36,7 +35,7 @@ document か issue のページを `[[keyword]]` でつなぎ、それぞれに�
 ```text
 amplify/
   auth/          Cognito と、bootstrap を予約・確定する2つのトリガー
-  data/          スキーマ: 27 model とその index。生成operationは持たない
+  data/          スキーマ: 14 model とその index。生成operationは持たない
   shared/        index キーの生成関数とデプロイ定数。全 Lambda が共有する
 src/app/         Web UI。Amplify Hosting がサーバーで描画する Next.js アプリ
 src/middleware.ts  セッションの無いリクエストをサインインの画面へ送る

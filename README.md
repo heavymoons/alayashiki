@@ -25,9 +25,8 @@ Deployed and in use. The workspace is a wiki
 ([#117](https://github.com/heavymoons/alayashiki/issues/117)): pages that are documents or issues,
 linked by `[[keyword]]`, each with its revisions and a thread of comments; the sign-up bootstrap;
 the web UI; and the MCP surface an agent connects to. The notes, tasks and file tree that came
-before it are gone from the web UI and the API
-([#159](https://github.com/heavymoons/alayashiki/issues/159)); their tables are still in the
-schema until their data has been moved.
+before it are gone, tables and all
+([#159](https://github.com/heavymoons/alayashiki/issues/159)).
 
 **How to run it is decided** ([#2](https://github.com/heavymoons/alayashiki/issues/2)): a copy of
 this repository in an account of your own, with Amplify pointed at it. There is no installer and
@@ -38,7 +37,7 @@ none is planned — [SETUP.md](SETUP.md) is the whole of it.
 ```text
 amplify/
   auth/          Cognito, and the two triggers that claim and complete the bootstrap
-  data/          the schema: twenty-seven models, their indexes, no generated operations
+  data/          the schema: fourteen models, their indexes, no generated operations
   shared/        index key builders and deployment constants, shared by every Lambda
 src/app/         the web UI, a Next.js app that Amplify Hosting renders on the server
 src/middleware.ts  sends a request with no session to the sign-in page

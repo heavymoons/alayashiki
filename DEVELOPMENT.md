@@ -367,6 +367,13 @@ place, but one index change is processed at a time and a large backfill takes a 
 first slice is still being built, treat sandbox data as disposable and recreate it after any change
 to a key's shape.
 
+**Removing a model deletes its table, rows and all**, on a branch as in a sandbox: a model's table is
+a `Custom::AmplifyDynamoDBTable` whose removal policy is `DESTROY` when it has no deletion protection.
+That is how the thirteen tables of the model from before the wiki went
+([#159](https://github.com/heavymoons/alayashiki/issues/159)) — after their data had been moved,
+and in a change of its own, so that the template diff of that change could be read as exactly
+those thirteen tables and nothing else.
+
 **The tables carry no deletion protection, and the bucket outlives the app.** The two are set
 differently on purpose. `defineStorage` is given `keepOnDelete`, so deleting the app leaves the file
 bytes and any archive under `exports/` behind — the archive being the one thing that reads back into
@@ -584,7 +591,7 @@ hold and its archive intact.
 | --- | --- |
 | **Carried** | Every page, deleted ones included, with its whole revision history and bodies; every comment and event, hidden ones included; when each page started linking each keyword; the name rows; the issue counter and whether seeding finished; the audit record; what the workspace calls itself — label, purpose, project scope |
 | **Rebuilt** | Every index key; a page's snippet, size, cached keywords and comment counts; the posting list (`PageKeyword`), from each page's current revision; the keyword tallies (`KeywordStat`) — all by the import itself |
-| **Not carried** | The model before the wiki (`Object` and its facets, their revisions and bytes); members and the record of who belonged; API keys; the bootstrap; the workspace's `ref`, `treeVersion` and admin count; every other piece of operating state |
+| **Not carried** | The model before the wiki, whose tables are gone (#159); members and the record of who belonged; API keys; the bootstrap; the workspace's `ref`, `treeVersion` and admin count; every other piece of operating state |
 
 **The archive is a logical form rather than the rows as DynamoDB holds them**, which is the whole of
 the second line. No index key is written into it: `wsUpdatedSk`, `typeStatusPk`, `keywordPk` and the
