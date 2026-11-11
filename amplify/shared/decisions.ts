@@ -526,6 +526,58 @@ export const validateLocale = (value: string): Locale => {
   return value as Locale
 }
 
+/** The longest display name, in characters (code points, so an emoji is one). */
+export const MAX_DISPLAY_NAME_LENGTH = 64
+/** And in UTF-8 bytes, which is what a row and a byline actually carry. */
+export const MAX_DISPLAY_NAME_BYTES = 128
+
+/**
+ * What is wrong with a display name, as a kind rather than a sentence, or
+ * undefined when nothing is (#157).
+ *
+ * The server refuses with `validateDisplayName`'s English and the account
+ * screen says the same kind in the reader's language, from one check, so the
+ * two can never disagree — the way `titleIssue` serves a page title (#155).
+ */
+export type DisplayNameIssue =
+  | { kind: 'lineBreak' }
+  | { kind: 'tooLong'; length: number; max: number }
+  | { kind: 'tooManyBytes'; bytes: number; max: number }
+
+export const displayNameIssue = (value: string): DisplayNameIssue | undefined => {
+  // A name is printed on one line of every byline. Checked before trimming, as
+  // a label is, so a line break at either end is refused rather than quietly
+  // dropped — the person sees what they typed was not what would be kept.
+  if (breaksLine(value)) return { kind: 'lineBreak' }
+  const name = value.trim()
+  const length = [...name].length
+  if (length > MAX_DISPLAY_NAME_LENGTH) return { kind: 'tooLong', length, max: MAX_DISPLAY_NAME_LENGTH }
+  const bytes = utf8ByteLength(name)
+  if (bytes > MAX_DISPLAY_NAME_BYTES) return { kind: 'tooManyBytes', bytes, max: MAX_DISPLAY_NAME_BYTES }
+  return undefined
+}
+
+/**
+ * A display name as it is stored: trimmed, or undefined when nothing is left,
+ * which means the name is removed rather than kept as an empty string.
+ */
+export const validateDisplayName = (value: string): string | undefined => {
+  const issue = displayNameIssue(value)
+  if (issue?.kind === 'lineBreak') {
+    throw new Error(
+      'invalid display name: it is one line, and may not contain a line break, a tab or another control character',
+    )
+  }
+  if (issue?.kind === 'tooLong') {
+    throw new Error(`invalid display name: at most ${issue.max} characters; got ${issue.length}`)
+  }
+  if (issue?.kind === 'tooManyBytes') {
+    throw new Error(`invalid display name: at most ${issue.max} bytes of UTF-8; got ${issue.bytes}`)
+  }
+  const name = value.trim()
+  return name === '' ? undefined : name
+}
+
 type AcceptLanguageRange = {
   /** Lowercased, so `JA-jp` compares equal to `ja-JP`. */
   raw: string

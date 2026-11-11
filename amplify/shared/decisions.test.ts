@@ -22,11 +22,13 @@ import {
   membersContradictPurpose,
   attributedActor,
   attributedAgent,
+  displayNameIssue,
   localeFromAcceptLanguage,
   normalizeProjectScope,
   openCursor,
   scopeFromForm,
   sealCursor,
+  validateDisplayName,
   validateLocale,
   validateWorkspaceDescription,
 } from './decisions'
@@ -285,6 +287,54 @@ describe('validateLocale', () => {
 
   it('refuses an empty string', () => {
     expect(() => validateLocale('')).toThrow(/must be one of/)
+  })
+})
+
+describe('validateDisplayName', () => {
+  it('trims what it keeps', () => {
+    expect(validateDisplayName('  Ishinao  ')).toBe('Ishinao')
+    expect(validateDisplayName('石野 直')).toBe('石野 直')
+  })
+
+  it('takes an empty name, or one of only spaces, as removing it', () => {
+    expect(validateDisplayName('')).toBeUndefined()
+    expect(validateDisplayName('   ')).toBeUndefined()
+    expect(validateDisplayName('　')).toBeUndefined()
+  })
+
+  it('refuses a line break or another control character, at either end too', () => {
+    expect(() => validateDisplayName('a\nb')).toThrow(/invalid display name: it is one line/)
+    expect(() => validateDisplayName('name\n')).toThrow(/one line/)
+    expect(() => validateDisplayName('\tname')).toThrow(/one line/)
+    expect(() => validateDisplayName('a b')).toThrow(/one line/)
+    expect(() => validateDisplayName('a\u0000b')).toThrow(/one line/)
+    expect(displayNameIssue('a\rb')).toEqual({ kind: 'lineBreak' })
+  })
+
+  it('allows 64 characters and refuses 65', () => {
+    expect(validateDisplayName('a'.repeat(64))).toBe('a'.repeat(64))
+    expect(() => validateDisplayName('a'.repeat(65))).toThrow(/at most 64 characters; got 65/)
+    // Counted after trimming.
+    expect(validateDisplayName(` ${'a'.repeat(64)} `)).toBe('a'.repeat(64))
+  })
+
+  it('counts an emoji as one character, not two UTF-16 units', () => {
+    // 32 emoji are 64 UTF-16 units but 32 characters, and 128 bytes.
+    const emoji = '😀'.repeat(32)
+    expect(validateDisplayName(emoji)).toBe(emoji)
+    expect(displayNameIssue('😀'.repeat(33))).toEqual({ kind: 'tooManyBytes', bytes: 132, max: 128 })
+  })
+
+  it('allows 128 bytes of UTF-8 and refuses 129, whatever the character count', () => {
+    // あ is 3 bytes: 42 of them are 126 bytes, plus "ab" is 128.
+    expect(validateDisplayName(`${'あ'.repeat(42)}ab`)).toBe(`${'あ'.repeat(42)}ab`)
+    expect(() => validateDisplayName(`${'あ'.repeat(42)}abc`)).toThrow(/at most 128 bytes of UTF-8; got 129/)
+    // 43 characters, well under 64, are still 129 bytes.
+    expect(displayNameIssue('あ'.repeat(43))).toEqual({ kind: 'tooManyBytes', bytes: 129, max: 128 })
+  })
+
+  it('reports the character limit before the byte limit', () => {
+    expect(displayNameIssue('あ'.repeat(65))).toEqual({ kind: 'tooLong', length: 65, max: 64 })
   })
 })
 

@@ -822,6 +822,20 @@ const schema = a
     }),
 
     /**
+     * One member as a byline names them (#157): the id and, when they chose
+     * one, the name. Nothing else about a member is anybody else's to read.
+     */
+    MemberName: a.customType({
+      memberId: a.string().required(),
+      displayName: a.string(),
+    }),
+
+    /** Every member's name, banned members included, in one answer. */
+    MemberNames: a.customType({
+      names: a.ref('MemberName').array().required(),
+    }),
+
+    /**
      * Who the caller is, resolved from the `Member` row rather than the token.
      *
      * Every authenticated path needs this answer, and a GraphQL schema needs a
@@ -847,6 +861,33 @@ const schema = a
       .arguments({ locale: a.string().required() })
       .returns(a.string())
       .handler(a.handler.function(preferences))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * The name the reader goes by, on their own row (#157).
+     *
+     * As `setMyLocale`: no argument names whose row, and the write is
+     * conditioned on an active membership. Trimmed; one line; at most 64
+     * characters and 128 bytes. Empty removes the name. Returns what was
+     * stored, or null when the name was removed.
+     */
+    setMyDisplayName: a
+      .mutation()
+      .arguments({ displayName: a.string().required() })
+      .returns(a.string())
+      .handler(a.handler.function(preferences))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Every member's id and display name, for saying who wrote something
+     * (#157). Any active member may read it — the one thing about other
+     * members that is not an administrator's alone. No address, role or
+     * status; banned members included, since what they wrote is still there.
+     */
+    listMemberNames: a
+      .query()
+      .returns(a.ref('MemberNames'))
+      .handler(a.handler.function(viewer))
       .authorization((allow) => [allow.authenticated()]),
 
     /**

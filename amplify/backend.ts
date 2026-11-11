@@ -712,12 +712,19 @@ importLambda.addToRolePolicy(
   new PolicyStatement({ actions: ['s3:PutObject', 's3:GetObject'], resources: [bucket.arnForObjects('files/*')] }),
 )
 
-// The viewer query reads one row and writes nothing.
+/*
+ * The viewer reads and writes nothing else. `getViewer` reads one row by key;
+ * `listMemberNames` (#157) queries the workspace's partition of the same table
+ * for two attributes. `grantReadData` already carries `dynamodb:Query` on the
+ * table, so the second needed no new permission — what widened is what the
+ * resolver lets a member ask, not what the function may read.
+ */
 backend.viewer.addEnvironment('MEMBER_TABLE', tables['Member']!.tableName)
 tables['Member']!.grantReadData(backend.viewer.resources.lambda)
 
 /*
- * Preferences writes one attribute on the caller's own row and reads nothing.
+ * Preferences writes its attributes — the language, and the display name
+ * (#157) — on the caller's own row and reads nothing.
  *
  * `UpdateItem` alone, rather than `grantReadWriteData`: the membership check is
  * a condition on the write, so there is nothing to read, and a `PutItem` or a
