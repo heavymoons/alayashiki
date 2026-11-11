@@ -1674,8 +1674,16 @@ const schema = a
       action: a.string().required(),
     }),
 
+    /**
+     * One page of the membership changes, newest first, and the cursor to the
+     * next.
+     *
+     * The absence of a cursor is the only end, as on `MemberPage`: a page that
+     * carries one may be followed by an empty page.
+     */
     MembershipEventList: a.customType({
       items: a.ref('MembershipEventEntry').array().required(),
+      cursor: a.string(),
     }),
 
     /**
@@ -2591,9 +2599,10 @@ const schema = a
       .handler(a.handler.function(members))
       .authorization((allow) => [allow.authenticated()]),
 
+    /** Every membership change, newest first, a page at a time. Admin-only, as `listMembers` is. */
     listMembershipEvents: a
       .query()
-      .arguments({ limit: a.integer() })
+      .arguments({ limit: a.integer(), cursor: a.string() })
       .returns(a.ref('MembershipEventList'))
       .handler(a.handler.function(members))
       .authorization((allow) => [allow.authenticated()]),

@@ -1,6 +1,7 @@
-import { DeleteCommand, DynamoDBDocumentClient, ScanCommand } from '@aws-sdk/lib-dynamodb'
+import { DeleteCommand, DynamoDBDocumentClient, PutCommand, ScanCommand } from '@aws-sdk/lib-dynamodb'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { WORKSPACE_ID } from '../../shared/constants'
 import { sealCursor } from '../../shared/decisions'
 import { startDdbProxy } from '../../testing/ddb'
 import type { DdbProxy } from '../../testing/ddb'
@@ -8,13 +9,16 @@ import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from
 import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
 
 /**
- * Listing the members and the sign-ups waiting for approval, a page at a time.
+ * Listing the members, the sign-ups waiting for approval and the membership
+ * changes, a page at a time.
  *
  * Before this file both lists were read in one call that stopped where the
  * first page stopped and said nothing about it: members past DynamoDB's first
  * page and sign-ups past Cognito's sixtieth were not on the screen, and
  * somebody who is not on the screen is somebody an administrator cannot let in
- * or shut out.
+ * or shut out. The membership changes stopped the same way, and a record of who
+ * let whom in that stops partway cannot tell "this did not happen" from "this is
+ * not on the screen".
  *
  * Every member is built the way `membership.integration.test.ts` builds one —
  * the bootstrap's first administrator, an approval consumed by
@@ -77,6 +81,7 @@ let proxy: DdbProxy
 const founder = 'founder-sub'
 const suffix = `listing${Date.now()}`
 const memberTable = tableName('Member', suffix)
+const eventTable = tableName('MembershipEvent', suffix)
 
 type Page = { items: Record<string, unknown>[]; cursor?: string }
 
@@ -162,6 +167,45 @@ const watchMemberQueries = (cap?: number) => {
     sentLimits.push(Number(body.Limit))
     return cap === undefined ? undefined : { ...body, Limit: cap }
   }
+}
+
+/** What `listMembershipEvents` asked DynamoDB for, capping the page at `cap` if given. */
+const watchEventQueries = (cap?: number) => {
+  proxy.rewriteRequest = (event, body) => {
+    if (event.operation !== 'Query' || event.table !== eventTable) return undefined
+    sentLimits.push(Number(body.Limit))
+    return cap === undefined ? undefined : { ...body, Limit: cap }
+  }
+}
+
+/**
+ * Membership changes written straight into the table, one a minute apart, the
+ * key shaped as `membershipEvent` in the handler shapes it. Returned newest
+ * first, which is the order the listing promises.
+ */
+const recordEvents = async (count: number): Promise<string[]> => {
+  const written: string[] = []
+  for (let index = 0; index < count; index += 1) {
+    const occurredAt = new Date(Date.UTC(2026, 8, 1, 0, index)).toISOString()
+    const target = `target-${index}`
+    await db.send(
+      new PutCommand({
+        TableName: eventTable,
+        Item: {
+          workspaceId: WORKSPACE_ID,
+          eventSk: `${occurredAt}#${target}`,
+          eventId: target,
+          occurredAt,
+          actorId: founder,
+          targetMemberId: target,
+          action: 'approve',
+          __typename: 'MembershipEvent',
+        },
+      }),
+    )
+    written.push(target)
+  }
+  return written.reverse()
 }
 
 /** A sign-up as Cognito reports one. */
@@ -351,16 +395,80 @@ describe.skipIf(!available)('listPendingSignUps, one Cognito request per call', 
   })
 })
 
+describe.skipIf(!available)('listMembershipEvents, followed to the end', () => {
+  it('ends on an empty page when the rows are an exact multiple of the page, newest first, losing none', async () => {
+    // Four changes, two to a page. The second page stops exactly on the oldest
+    // row and still carries `LastEvaluatedKey`; only the third, empty, page
+    // comes back without a cursor.
+    const newestFirst = await recordEvents(4)
+
+    const pages = await walk('listMembershipEvents', { limit: 2 })
+
+    expect(pages.map((page) => page.items.length)).toEqual([2, 2, 0])
+    expect(pages.map((page) => Boolean(page.cursor))).toEqual([true, true, false])
+    expect(ids(pages, 'targetMemberId')).toEqual(newestFirst)
+  })
+
+  it('ends on a short page when the rows are not a multiple of the page, newest first, losing none', async () => {
+    const newestFirst = await recordEvents(5)
+
+    const pages = await walk('listMembershipEvents', { limit: 2 })
+
+    expect(pages.map((page) => page.items.length)).toEqual([2, 2, 1])
+    expect(ids(pages, 'targetMemberId')).toEqual(newestFirst)
+    expect(pages[0]!.items[0]).toEqual({
+      occurredAt: '2026-09-01T00:04:00.000Z',
+      actorId: founder,
+      targetMemberId: 'target-4',
+      action: 'approve',
+    })
+  })
+
+  it('keeps going past a page shorter than it asked for, when that page has a cursor', async () => {
+    // The proxy caps the page at two while the handler asks for three, standing
+    // in for DynamoDB stopping a page at a megabyte.
+    const newestFirst = await recordEvents(5)
+    watchEventQueries(2)
+
+    const pages = await walk('listMembershipEvents', { limit: 3 })
+
+    expect(sentLimits).toEqual(pages.map(() => 3))
+    expect(pages.map((page) => page.items.length)).toEqual([2, 2, 1])
+    expect(ids(pages, 'targetMemberId')).toEqual(newestFirst)
+  })
+
+  it('lists what approval, a role change and a ban write, each exactly once', async () => {
+    await admit('m-1')
+    await call('setMemberRole', { memberId: 'm-1', role: 'admin' }, { sub: founder })
+    await call('banMember', { memberId: 'm-1' }, { sub: founder })
+
+    const pages = await walk('listMembershipEvents', { limit: 1 })
+
+    const seen = pages.flatMap((page) => page.items.map((item) => `${item.action}:${item.targetMemberId}`))
+    expect(seen).toHaveLength(3)
+    expect([...seen].sort()).toEqual(['approve:m-1', 'ban:m-1', 'promote:m-1'].sort())
+  })
+
+  it('asks for the default page when given no limit, and clamps a larger one rather than refusing it', async () => {
+    watchEventQueries()
+    await list('listMembershipEvents', {}, { sub: founder })
+    await list('listMembershipEvents', { limit: 5000 }, { sub: founder })
+    expect(sentLimits).toEqual([50, 100])
+  })
+})
+
 describe.skipIf(!available)('a cursor the listing did not issue', () => {
   /** A real cursor from each listing, as a caller would hold it. */
-  const cursors = async (): Promise<{ members: string; pending: string }> => {
+  const cursors = async (): Promise<{ members: string; pending: string; events: string }> => {
+    // The approval writes the membership event the third cursor stops on.
     await admit('m-1')
     const members = (await list('listMembers', { limit: 1 }, { sub: founder })).cursor
     cognito.listUsers = () => ({ Users: [signUp('u-1')], PaginationToken: 'token-1' })
     const pending = (await list('listPendingSignUps', { limit: 1 }, { sub: founder })).cursor
-    if (!members || !pending) throw new Error('both listings should have handed out a cursor')
+    const events = (await list('listMembershipEvents', { limit: 1 }, { sub: founder })).cursor
+    if (!members || !pending || !events) throw new Error('every listing should have handed out a cursor')
     cognito.sent.length = 0
-    return { members, pending }
+    return { members, pending, events }
   }
 
   it('refuses the sign-ups’ cursor on the members, and the members’ cursor on the sign-ups', async () => {
@@ -376,7 +484,27 @@ describe.skipIf(!available)('a cursor the listing did not issue', () => {
     expect(listUsersCalls()).toEqual([])
   })
 
-  it('refuses a cursor sealed by a different deployment, on both listings', async () => {
+  it('refuses the members’ and the sign-ups’ cursors on the membership events, and theirs on both', async () => {
+    const issued = await cursors()
+    watchEventQueries()
+
+    for (const cursor of [issued.members, issued.pending]) {
+      expect(
+        await refusal(list('listMembershipEvents', { cursor }, { sub: founder })),
+      ).toContain('belongs to a different listing')
+    }
+    // Refused before DynamoDB was asked anything.
+    expect(sentLimits).toEqual([])
+    expect(
+      await refusal(list('listMembers', { cursor: issued.events }, { sub: founder })),
+    ).toContain('belongs to a different listing')
+    expect(
+      await refusal(list('listPendingSignUps', { cursor: issued.events }, { sub: founder })),
+    ).toContain('belongs to a different listing')
+    expect(listUsersCalls()).toEqual([])
+  })
+
+  it('refuses a cursor sealed by a different deployment, on every listing', async () => {
     cognito.listUsers = () => ({ Users: [] })
     const elsewhere = 'a-different-deployment'
 
@@ -398,10 +526,23 @@ describe.skipIf(!available)('a cursor the listing did not issue', () => {
         ),
       ),
     ).toContain('different alayashiki')
+    expect(
+      await refusal(
+        list(
+          'listMembershipEvents',
+          {
+            cursor: sealCursor(elsewhere, {
+              eventKey: { workspaceId: 'ws-default', eventSk: '2026-09-01T00:00:00.000Z#e-1' },
+            }),
+          },
+          { sub: founder },
+        ),
+      ),
+    ).toContain('different alayashiki')
     expect(listUsersCalls()).toEqual([])
   })
 
-  it('refuses an unsealed cursor on both listings, rather than starting again from the first page', async () => {
+  it('refuses an unsealed cursor on every listing, rather than starting again from the first page', async () => {
     cognito.listUsers = () => ({ Users: [signUp('u-1')] })
     // The two shapes an unsealed cursor has had: a base64'd `LastEvaluatedKey`,
     // and a token passed through bare.
@@ -416,18 +557,21 @@ describe.skipIf(!available)('a cursor the listing did not issue', () => {
       expect(await refusal(list('listPendingSignUps', { cursor }, { sub: founder }))).toContain(
         'was not issued by listPendingSignUps',
       )
+      expect(await refusal(list('listMembershipEvents', { cursor }, { sub: founder }))).toContain(
+        'was not issued by listMembershipEvents',
+      )
     }
     expect(listUsersCalls()).toEqual([])
   })
 })
 
 describe.skipIf(!available)('who may list', () => {
-  const both = ['listMembers', 'listPendingSignUps'] as const
+  const all = ['listMembers', 'listPendingSignUps', 'listMembershipEvents'] as const
 
   it('refuses an ordinary member', async () => {
     cognito.listUsers = () => ({ Users: [] })
     await admit('plain')
-    for (const fieldName of both) {
+    for (const fieldName of all) {
       expect(await refusal(list(fieldName, {}, { sub: 'plain' }))).toContain('administrators')
     }
     expect(listUsersCalls()).toEqual([])
@@ -438,7 +582,7 @@ describe.skipIf(!available)('who may list', () => {
     await admit('gone')
     await call('setMemberRole', { memberId: 'gone', role: 'admin' }, { sub: founder })
     await call('banMember', { memberId: 'gone' }, { sub: founder })
-    for (const fieldName of both) {
+    for (const fieldName of all) {
       expect(await refusal(list(fieldName, {}, { sub: 'gone' }))).toContain('not an active member')
     }
     expect(listUsersCalls()).toEqual([])
@@ -449,7 +593,7 @@ describe.skipIf(!available)('who may list', () => {
     await admit('former')
     await call('setMemberRole', { memberId: 'former', role: 'admin' }, { sub: founder })
     await call('setMemberRole', { memberId: 'former', role: 'member' }, { sub: founder })
-    for (const fieldName of both) {
+    for (const fieldName of all) {
       expect(await refusal(list(fieldName, {}, { sub: 'former' }))).toContain('administrators')
     }
     expect(listUsersCalls()).toEqual([])
@@ -464,6 +608,9 @@ describe.skipIf(!available)('who may list', () => {
       expect(page.items.map((item) => item.memberId).sort()).toEqual([founder, 'second'].sort())
       const waiting = await list('listPendingSignUps', {}, { sub })
       expect(waiting.items.map((item) => item.username)).toEqual(['u-1'])
+      // The approval of `second` and the promotion of it.
+      const changes = await list('listMembershipEvents', {}, { sub })
+      expect(changes.items).toHaveLength(2)
     }
   })
 })

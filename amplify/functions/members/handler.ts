@@ -107,21 +107,22 @@ const workspaceRef = async (): Promise<string> => {
 }
 
 /**
- * Opens a cursor for one of the two listings here, refusing what that listing
- * did not issue.
+ * Opens a cursor for one of the listings here, refusing what that listing did
+ * not issue.
  *
  * **An unsealed cursor is refused, not restarted.** `openCursor` restarts on
  * one because older listings did hand out unsealed cursors, and a caller still
- * holding one has done nothing wrong. Neither of these listings ever issued
+ * holding one has done nothing wrong. None of these listings ever issued
  * one, so no honest caller can hold one — and restarting would be worse than
  * wrong here: the screen appends what comes back, so a restart would show the
  * first page a second time beneath itself.
  *
- * **The other listing's cursor is refused too**, told apart by the shape of
- * `k`: `{memberKey}` for the members, `{pendingToken}` for the sign-ups. Both
- * are sealed with the same ref, so the ref alone cannot tell them apart, and
- * either one handed to the wrong listing would otherwise reach DynamoDB or
- * Cognito as a position it never was.
+ * **Another listing's cursor is refused too**, told apart by the shape of
+ * `k`: `{memberKey}` for the members, `{pendingToken}` for the sign-ups,
+ * `{eventKey}` for the membership events. All are sealed with the same ref, so
+ * the ref alone cannot tell them apart, and any one handed to the wrong listing
+ * would otherwise reach DynamoDB or Cognito as a position it never was. Each
+ * listing reads only its own key out of `k` and refuses a `k` without it.
  */
 const openListingCursor = (
   ref: string,
@@ -576,18 +577,39 @@ const revokeKeysOf = async (memberId: string, now: string): Promise<number> => {
 
 type EventsArgs = { limit?: number | null }
 
-/** Without somewhere to show it, "who banned whom" is not visible as a product. */
-const listMembershipEvents = async (event: ResolverEvent<EventsArgs>) => {
+/**
+ * Every membership change, newest first, a page at a time.
+ *
+ * Without somewhere to show it, "who banned whom" is not visible as a product;
+ * and a record that stops partway without saying so cannot tell "this did not
+ * happen" from "this is not on the screen". So the page carries a cursor, sealed
+ * as `{eventKey}` so that neither of the other listings' cursors is read as a
+ * position here.
+ *
+ * **The end is the absence of a cursor and nothing else.** A page that stopped
+ * exactly on the oldest row still carries `LastEvaluatedKey`, and the page after
+ * it is empty — deciding the end from how many rows came back would drop the
+ * rows of every page that happened to come back short.
+ */
+const listMembershipEvents = async (event: ResolverEvent<PageArgs>) => {
   await requireAdmin(event)
   const limit = Math.min(event.arguments?.limit ?? 50, 100)
 
-  const { Items } = await db.send(
+  const ref = await workspaceRef()
+  const k = openListingCursor(ref, event.arguments?.cursor, 'listMembershipEvents')
+  const eventKey = k?.eventKey
+  if (k && (typeof eventKey !== 'object' || eventKey === null)) {
+    throw foreignCursor('listMembershipEvents')
+  }
+
+  const { Items, LastEvaluatedKey } = await db.send(
     new QueryCommand({
       TableName: table('MEMBERSHIP_EVENT_TABLE'),
       KeyConditionExpression: 'workspaceId = :ws',
       ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
       ScanIndexForward: false,
       Limit: limit,
+      ExclusiveStartKey: eventKey as Record<string, unknown> | undefined,
     }),
   )
 
@@ -598,6 +620,7 @@ const listMembershipEvents = async (event: ResolverEvent<EventsArgs>) => {
       targetMemberId: String(item.targetMemberId),
       action: String(item.action),
     })),
+    cursor: LastEvaluatedKey ? sealCursor(ref, { eventKey: LastEvaluatedKey }) : undefined,
   }
 }
 
@@ -607,7 +630,9 @@ const listMembershipEvents = async (event: ResolverEvent<EventsArgs>) => {
  * The same shape as `listMembershipEvents` above — the same `requireAdmin`, the
  * same newest-first query, the same `limit` ceiling — because it answers the
  * same kind of question and one screen asks both. A second idiom for that is
- * how two answers to one question drift apart.
+ * how two answers to one question drift apart. **Except the cursor, which is
+ * not yet carried here**: this list still stops at its first page without
+ * saying so, where `listMembershipEvents` now hands out a cursor to the next.
  *
  * **Read-only, and read-only at the grant.** The canon says the record of a
  * purge cannot itself be purged; this function holds `grantReadData` on the
@@ -652,7 +677,7 @@ export const handler = async (event: ResolverEvent<never>) => {
     case 'banMember':
       return banMember(event as unknown as ResolverEvent<BanArgs>)
     case 'listMembershipEvents':
-      return listMembershipEvents(event as unknown as ResolverEvent<EventsArgs>)
+      return listMembershipEvents(event as unknown as ResolverEvent<PageArgs>)
     case 'listAuditEvents':
       return listAuditEvents(event as unknown as ResolverEvent<EventsArgs>)
     default:
