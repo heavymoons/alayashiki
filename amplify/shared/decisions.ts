@@ -2076,6 +2076,68 @@ export const PAGE_FIELDS_CARRYING_LATELY = [
 export const carriesLately = (fieldName: string): boolean =>
   (PAGE_FIELDS_CARRYING_LATELY as readonly string[]).includes(fieldName)
 
+/**
+ * Why a block that should have arrived did not (#150). One sentence each,
+ * because the agent reading it needs to know only that the news was dropped and
+ * not that nothing happened — not the arithmetic that dropped it.
+ */
+export const LATELY_MISSING_NO_TIME = 'not read: this batch had no time left to wait for the news'
+export const LATELY_MISSING_SIZE =
+  'dropped: carrying it would have put the response over its size limit'
+/**
+ * The resolver's null, which is three things the MCP layer cannot tell apart:
+ * out of time, a read that failed, or nothing to report. Saying all three is
+ * the honest reply; picking one would be a guess dressed as a fact.
+ */
+export const LATELY_MISSING_NOT_READ =
+  'not sent: the server did not read it in time, could not read it, or had nothing to report'
+
+/** Where the same news is, for the agent that was told it did not get it. */
+export const LATELY_MISSING_READ_WITH =
+  'list_pages with list: recent lists the same pages, and list_keywords the vocabulary'
+
+/**
+ * The same answer with a note where the block should have been, so that a
+ * dropped block is not read as a quiet workspace (#150).
+ *
+ * The instructions say nothing sends the block twice, and an agent that took a
+ * missing one for "nothing new" has no reason to go and look. The block may
+ * still be dropped — #12 settled that it gives way before a write's
+ * confirmation does — but not silently.
+ *
+ * Root fields only, and only those that carry the block. `withoutLately` reads
+ * a flat record too, because there the block's presence is the evidence; here
+ * the evidence is its absence, and a flat record has no field name to say it
+ * should have had one. Keying off `carriesLately` is what keeps `read_page` and
+ * every other answer that never carried a block exactly as it was.
+ *
+ * Returns nothing when there is nothing to note: no carrying root field, or a
+ * block that did arrive.
+ */
+export const withLatelyMissing = (
+  value: unknown,
+  reason: string,
+): Record<string, unknown> | undefined => {
+  const record = asRecord(value)
+  if (!record) return undefined
+
+  let noted = false
+  const rest: Record<string, unknown> = {}
+  for (const [key, inner] of Object.entries(record)) {
+    const nested = asRecord(inner)
+    if (nested && carriesLately(key) && !carriesBlock(nested)) {
+      rest[key] = {
+        ...nested,
+        [LATELY_FIELD]: { missing: reason, readWith: LATELY_MISSING_READ_WITH },
+      }
+      noted = true
+      continue
+    }
+    rest[key] = inner
+  }
+  return noted ? rest : undefined
+}
+
 /** One page in the news: what changed, and the id that opens it. */
 export type PageLatelyRow = {
   pageId: string
