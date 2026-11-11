@@ -9,7 +9,7 @@ import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from
 import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
 
 /**
- * The member count, against a database, on the three paths that answer with it.
+ * The member count, against a database, on the paths that answer with it.
  *
  * Nothing stores this number: it is counted from the `Member` partition at the
  * moment somebody reads the workspace's identity. Every way that can go wrong
@@ -18,10 +18,10 @@ import { createTables, dropTables, tableEnvironment, tableName } from '../../tes
  * and none of them can be reached by handing a function a list. So the pages
  * are made small on the wire and the rows are real.
  *
- * Three paths because there are three. `readWorkspaceIdentity` and
- * `describeWorkspace` share `identityOf`; `orient` is a different Lambda that
- * assembles the same fields again from its own reads. They are asked the same
- * question here, about the same workspace, and held to the same answer.
+ * Two paths because there are two: `readWorkspaceIdentity` and
+ * `describeWorkspace`, which share `identityOf`. They are asked the same
+ * question here, about the same workspace, and held to the same answer. (A
+ * third, `orient`, went with the model from before the wiki, #159.)
  */
 const suffix = `mcount${Date.now()}`
 const available = await localAvailable()
@@ -30,7 +30,6 @@ const db = DynamoDBDocumentClient.from(client)
 
 type Handler = (event: unknown) => Promise<Record<string, unknown>>
 let workspace: Handler
-let objects: Handler
 let proxy: DdbProxy
 
 const admin = 'aaa-admin'
@@ -42,7 +41,7 @@ type Identity = { label?: string; purpose?: string; members?: MemberCount } & Re
 const asAdmin = (handler: Handler, typeName: string, fieldName: string, args = {}) =>
   handler({ typeName, fieldName, arguments: args, identity: { sub: admin } }) as Promise<Identity>
 
-/** The workspace's identity, by each of the three routes that carries one. */
+/** The workspace's identity, by each of the two routes that carries one. */
 const read = () => asAdmin(workspace, 'Query', 'readWorkspaceIdentity')
 const describeIt = () =>
   asAdmin(workspace, 'Mutation', 'describeWorkspace', {
@@ -50,35 +49,6 @@ const describeIt = () =>
     purpose: 'organization',
     projectScope: [],
   })
-const oriented = async (): Promise<Identity> =>
-  ((await asAdmin(objects, 'Query', 'orient')) as { identity: Identity }).identity
-
-/** `orient`, whichever way the caller asked about the identity. */
-const orientAsking = (args: Record<string, unknown>) =>
-  asAdmin(objects, 'Query', 'orient', args) as Promise<{ identity?: Identity | null }>
-
-/**
- * The counts sent while something runs, and nothing else the handler reads.
- *
- * `Select: 'COUNT'` rather than the table alone: `requireMember` resolves the
- * caller out of the same partition, and a hook that matched on `Member` would
- * count that too — so "no count was sent" would be answered by a read that has
- * nothing to do with counting.
- */
-const countsDuring = async (run: () => Promise<unknown>): Promise<number> => {
-  let counts = 0
-  proxy.onRequest = (event) => {
-    if (event.operation === 'Query' && event.table === memberTable && event.select === 'COUNT') {
-      counts += 1
-    }
-  }
-  try {
-    await run()
-  } finally {
-    proxy.onRequest = undefined
-  }
-  return counts
-}
 
 const put = (memberId: string, status: 'active' | 'banned', role = 'member') =>
   db.send(
@@ -134,7 +104,6 @@ beforeAll(async () => {
   // restoring it afterwards would send every request straight past the proxy.
   process.env.AWS_ENDPOINT_URL_DYNAMODB = proxy.endpoint
   ;({ handler: workspace } = (await import('./handler')) as never)
-  ;({ handler: objects } = (await import('../objects/handler')) as never)
 }, 180_000)
 
 afterAll(async () => {
@@ -270,56 +239,15 @@ describe.skipIf(!available)('counting the people in a workspace', () => {
     expect(keptFor).toBe('Kept for:     an organization (organization)')
   })
 
-  /*
-   * What the MCP connection declines, measured rather than asserted about.
-   *
-   * A connecting session reads `readWorkspaceIdentity` first and renders that,
-   * then calls `orient` for what is owed. Both counted the members, and the
-   * second number was walked — strongly consistent, up to twenty pages — and
-   * then thrown away, so every connection paid for the count twice.
-   *
-   * Both halves, because "zero" on its own would pass just as happily against
-   * a build that had stopped counting altogether.
-   */
-  it('sends no count when the caller says it already has the identity', async () => {
-    await put('bbb', 'active')
-
-    let answer: { identity?: Identity | null } | undefined
-    const counts = await countsDuring(async () => {
-      answer = await orientAsking({ withIdentity: false })
-    })
-
-    expect(counts).toBe(0)
-    expect(answer?.identity ?? undefined).toBeUndefined()
-  })
-
-  it('sends exactly one when nobody said otherwise', async () => {
-    await put('bbb', 'active')
-
-    let answer: { identity?: Identity | null } | undefined
-    const counts = await countsDuring(async () => {
-      answer = await orientAsking({})
-    })
-
-    // One walk, not none and not two. Absent means yes, so the web UI and every
-    // client that predates the argument keep the identity they had.
-    expect(counts).toBe(1)
-    expect(answer?.identity?.members).toEqual({ count: 2, complete: true })
-  })
-
-  it('answers the same on all three paths, which share no code between two of them', async () => {
+  it('answers the same on both paths', async () => {
     await put('bbb', 'active')
     await put('ccc', 'active')
     await put('ddd', 'banned')
 
     const fromRead = (await read()).members
     const fromDescribe = (await describeIt()).members
-    const fromOrient = (await oriented()).members
 
     expect(fromRead).toEqual({ count: 3, complete: true })
-    // `orient` is the one that gets forgotten: it is a different Lambda and it
-    // builds this block itself rather than through `identityOf`.
-    expect(fromOrient).toEqual(fromRead)
     expect(fromDescribe).toEqual(fromRead)
   })
 })

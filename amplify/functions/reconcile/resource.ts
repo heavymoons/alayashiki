@@ -3,18 +3,16 @@ import { defineFunction } from '@aws-amplify/backend'
 import { LOG_RETENTION } from '../../shared/logging'
 
 /**
- * Sweeps artifact versions nothing points at, and the ones whose time is up.
+ * Catches up the keyword rows a page's writer left behind, and checks the
+ * keyword tallies against their rows.
  *
- * Runs on a schedule rather than in a request: a copy that succeeded and a
- * transaction that then failed leaves bytes in `committed/`, where the
- * lifecycle rule for abandoned uploads deliberately cannot reach — and a retry
- * leaves another.
- *
- * Hourly rather than daily, since it took on the ephemeral deadlines. What it
- * can delete in a day is what it can delete in an hour times the hours, so the
- * frequency is throughput as much as latency: it is what makes a backlog
- * unlikely rather than merely recoverable. A run with nothing to do costs two
+ * Runs on a schedule rather than in a request, because what it finishes is
+ * what a request that died could not. A run with nothing to do costs two
  * queries and exits, which is what the ordinary hour looks like.
+ *
+ * The name is the one it was deployed under when it swept artifact bytes,
+ * before the wiki (#159): renaming a function replaces it, and nothing is
+ * gained by that.
  */
 export const reconcile = defineFunction({
   name: 'reconcile-artifacts',

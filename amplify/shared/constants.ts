@@ -8,30 +8,6 @@
  */
 export const WORKSPACE_ID = 'ws-default'
 
-/** The root directory is a real Object with a fixed id, created at bootstrap. */
-export const ROOT_OBJECT_ID = 'root'
-
-/**
- * The workspace guide: conventions everyone relies on.
- *
- * An ordinary note with a reserved id, so it inherits revisions, participation
- * and the audit trail — "who changed the conventions, and when" is answered by
- * machinery that already exists.
- */
-export const WORKSPACE_GUIDE_OBJECT_ID = 'guide-workspace'
-
-/**
- * Where light file sharing lands.
- *
- * A reserved directory, so handing a file to another agent needs no decision
- * about placement. The structured tree is for what a person has decided
- * belongs somewhere; this is for what is being passed along.
- */
-export const TEMP_DIRECTORY_OBJECT_ID = 'tmp'
-
-/** How large a file may be when its bytes travel inline rather than through a presigned PUT. */
-export const MAX_INLINE_FILE_BYTES = 1024 * 1024
-
 /**
  * How long ephemeral bytes are readable, and it is not negotiable.
  *
@@ -66,30 +42,6 @@ export const EPHEMERAL_RETENTION_DAYS = 7
  */
 export const RETENTIONS = ['ephemeral', 'permanent'] as const
 export type Retention = (typeof RETENTIONS)[number]
-
-/**
- * How long a reservation holds a key before its bytes may be collected.
- *
- * It bounds an upload: `initiateUpload` hands out a PUT URL good for 900
- * seconds, and the commit that follows it is one round trip. An hour is
- * generous on purpose — a window too tight would let collection take bytes a
- * slow but honest writer was still about to name, and there is nothing to gain
- * by cutting it fine.
- */
-export const RESERVATION_MS = 60 * 60 * 1000
-
-/** A member's own guide: how they work, not what others must do. */
-export const personalGuideObjectId = (memberId: string): string => `guide-${memberId}`
-
-/**
- * How much of a guide `orient` will hand back when it is asked directly.
- *
- * The instructions no longer carry a guide's body at all — they carry its title
- * and its id, because two guides at four thousand characters each is eight
- * thousand of a sixteen thousand byte payload, spent on text the session may
- * never need. An agent that wants one calls `get_object`.
- */
-export const GUIDE_CHARACTER_CAP = 4000
 
 /**
  * What a workspace's own description may come to, in UTF-8 bytes.
@@ -208,27 +160,6 @@ export const BOOTSTRAP_PK = 'bootstrap'
 export const BOOTSTRAP_EXPIRY_MS = 5 * 60 * 1000
 
 /**
- * Tasks with no due date sort under a sentinel rather than omitting `dueAt`.
- * Omitting it would drop the item out of `byStatusDue` entirely — sparse-index
- * behaviour arriving where it is not wanted — and an undated task still belongs
- * in the task list.
- *
- * A calendar day, like every other due date: a sentinel of a different shape
- * from the values around it is a second format to read.
- */
-export const DUE_AT_SENTINEL = '9999-12-31'
-
-/**
- * What the sentinel was while a due date was an instant.
- *
- * Only the migration reads it, and only to recognise the rows it has to
- * rewrite: an undated task written before this change carries this in its sort
- * key, and nothing else in the system would ever tell it apart from a task due
- * on the last day of the year 9999.
- */
-export const LEGACY_DUE_AT_SENTINEL = '9999-12-31T00:00:00.000Z'
-
-/**
  * Bodies larger than this go to S3. Measured in UTF-8 bytes, not characters:
  * Japanese runs three bytes per character, so 64KB is roughly 21,000 of them.
  *
@@ -237,54 +168,6 @@ export const LEGACY_DUE_AT_SENTINEL = '9999-12-31T00:00:00.000Z'
  * runs is broken by the time it does.
  */
 export const INLINE_CONTENT_LIMIT_BYTES = 64 * 1024
-
-/**
- * Total tags per Object, machine-maintained namespaces included. This is what
- * closes the transaction's action count: 47 actions in the ordinary case and 87
- * in the worst, against `TransactWriteItems`' limit of 100. One more than that
- * whenever the body went to S3, since its reservation is confirmed in the same
- * transaction.
- */
-export const MAX_TAGS_PER_OBJECT = 40
-
-/**
- * The longest string a tag may be derived from — a URL, a git remote, or anything
- * else handed to `suggest_tags`.
- *
- * Normalising one is linear, so this is not what stops a long string costing
- * time — it is what stops the work being unbounded at all, on a path a caller
- * reaches with any valid key and where nothing else says how long an anchor may
- * be. Browsers stop caring somewhere between two and eight thousand
- * characters; a URL past this is not a document anybody is anchoring work to.
- *
- * Linear is still unbounded, and the comparison against established names is
- * where that shows: one candidate is scored against every tag in its namespace,
- * up to two hundred of them, and each score builds the bigrams of both strings.
- * A single candidate of a hundred thousand characters took a second against a
- * namespace that size, and one of a million took **fourteen** — half the
- * invocation, spent on one argument.
- */
-export const MAX_ANCHOR_SOURCE_CHARS = 4096
-
-/**
- * How many things one `suggest_tags` may ask about.
- *
- * The limits in front of this endpoint count requests — so many per key per
- * minute, so many per batch — and none of them counts the queries a request
- * turns into. This tool looks up every namespace its candidates touch, one query
- * each, so the number of candidates *is* the fan-out: ten thousand of them,
- * ninety-nine kilobytes on the wire, became ten thousand simultaneous AppSync
- * requests against a resolver with twenty reserved. One valid key — a leaked
- * one, or an agent in a loop — is all that takes.
- *
- * Forty because the point of the call is tags somebody then writes, and
- * `MAX_TAGS_PER_OBJECT` is how many of those an object will hold. Asking about
- * more than can be written is not a use this needs to serve.
- */
-export const MAX_SUGGEST_CANDIDATES = MAX_TAGS_PER_OBJECT
-
-/** Single PUT only in the first slice. The cap is what makes deferring multipart safe. */
-export const MAX_ARTIFACT_BYTES = 100 * 1024 * 1024
 
 /**
  * How much of one response the bytes of images may take up in total.
@@ -338,43 +221,9 @@ export const MAX_RESPONSE_PAYLOAD_BYTES = 5_500_000
  */
 export const MAX_REQUEST_ID_BYTES = 256
 
-/** The ancestor walk fails closed rather than reading unboundedly inside a Lambda. */
-export const MAX_ANCESTOR_HOPS = 64
-
 /** One page of the driving index, and the cap on how many pages one request drives. */
 export const DRIVE_PAGE_SIZE = 100
 export const MAX_DRIVE_PAGES = 10
-
-/**
- * How many open tasks a write's reply names before it stops naming them.
- *
- * Few, because this is a reminder at the end of a phase and not a listing: an
- * agent that has just written a finding is about to move on, and three rows it
- * reads beats twenty it skips. Whether anything was left out is said in the
- * same reply, so a short list is never mistaken for a complete one.
- */
-export const OPEN_TASKS_SHOWN = 3
-
-/**
- * How many tasks one write may close on its way out.
- *
- * The same number as `OPEN_TASKS_SHOWN`, and tied to it rather than chosen
- * beside it, because this exists to close what that reply named: a caller
- * reading three open tasks and allowed to close two would have to make a second
- * call for the third, which is the second call this whole argument exists to
- * remove.
- *
- * It is a cap rather than a page because of where the work happens. Each
- * completion is its own transaction — a revision, the object, its status row
- * and its tag rows — behind about half a dozen reads, and all of it runs
- * *after* the log entry or the finding has already committed. So failing is no
- * longer available: a caller told the call failed writes the finding again.
- * What is left is to bound the tail, and three transactions is a tail the
- * objects Lambda can finish inside the seconds it has left and still answer.
- * A caller naming more than this is refused before anything is written, which
- * is the one moment refusing is still honest.
- */
-export const COMPLETES_PER_WRITE = OPEN_TASKS_SHOWN
 
 /**
  * What has happened here lately, carried on the answers agents already read.
@@ -390,15 +239,6 @@ export const COMPLETES_PER_WRITE = OPEN_TASKS_SHOWN
  * reason to call `get_object`, and `get_updates` is the tool for the rest.
  */
 export const LATELY_ROWS_SHOWN = 5
-
-/**
- * The kinds the block answers with.
- *
- * Notes and tasks: `byWorkspaceUpdated` carries files and directories beside
- * them, and a file that arrives unasked breaks the rule that files come back
- * only when a caller names them.
- */
-export const LATELY_KINDS = ['note', 'task'] as const
 
 /**
  * How many rows of `byWorkspaceUpdated` are read to find those five.
@@ -479,19 +319,6 @@ export const LATELY_RESOLVER_RESERVE_MS = 2_000
 export const MCP_CALL_RESERVE_MS = 1_000
 export const MCP_REPLY_RESERVE_MS = 1_000
 
-export const OBJECT_KINDS = ['note', 'task', 'file', 'directory'] as const
-export type ObjectKind = (typeof OBJECT_KINDS)[number]
-
-/**
- * What a title search reads when the caller does not say.
- *
- * `byKindTitle` holds all four kinds, so any of them can be asked for. These
- * two are what somebody looking for something they wrote means: a file is found
- * in the tree it was put in, and a directory is part of that tree rather than a
- * thing with a body to read.
- */
-export const TITLE_SEARCH_DEFAULT_KINDS: readonly ObjectKind[] = ['note', 'task']
-
 /**
  * What a task is waiting on, in GTD's terms.
  *
@@ -516,11 +343,6 @@ export const TASK_STATUSES = [
   'someday',
   'done',
 ] as const
-export type TaskStatus = (typeof TASK_STATUSES)[number]
-
-/** What a task is when nobody has said. Capture first, decide later. */
-export const DEFAULT_TASK_STATUS: TaskStatus = 'inbox'
-
 export const MEMBER_ROLES = ['admin', 'member'] as const
 export type MemberRole = (typeof MEMBER_ROLES)[number]
 
@@ -534,220 +356,6 @@ export const BOOTSTRAP_STATES = ['reserved', 'completed'] as const
 export type BootstrapState = (typeof BOOTSTRAP_STATES)[number]
 
 /**
- * What kind of act an object records.
- *
- * The canonical list, and it lives here rather than in `vocabulary.ts` — which
- * re-exports it, so every reader keeps the import it had — because the two
- * constants below have to be *derived* from it. `constants.ts` imports nothing,
- * and that is load-bearing: `vocabulary.ts` reaches `keys.ts`, which reaches
- * back here, so a `constants.ts` that imported the list would be a cycle whose
- * failure depends on which module a given entry point happens to load first.
- * The list written out twice is the other way, and it is the way this
- * repository has twice found a vocabulary drifting apart from itself.
- *
- * A recommendation to a writer rather than a constraint on one: `suggest_tags`
- * normalises towards these, and anything outside is kept as a plain tag rather
- * than rejected, because a vocabulary that refuses unfamiliar work is one
- * people route around.
- */
-export const TYPES = [
-  'decision',
-  'research',
-  'meeting',
-  'runbook',
-  'incident',
-  'plan',
-  'draft',
-  'review',
-  'summary',
-  'progress',
-  'note',
-] as const
-export type ObjectType = (typeof TYPES)[number]
-
-/**
- * The one type that records an event rather than a state.
- *
- * Named so that the rule it is the exception to can say why. A work log is
- * appended to and never revised — "what happened?" — while every other type
- * answers "what is true now?", and only the second is a thing a later record
- * can supersede.
- */
-export const EVENT_TYPE: ObjectType = 'progress'
-
-/**
- * The types `find_context` will filter on when a caller names any.
- *
- * The whole vocabulary rather than the durable part of it, and that is the
- * point: `suggest_tags` recommends all eleven, so a narrower list here is a
- * `type:runbook` an agent was told to write and then cannot ask for. Naming
- * none of them filters on none of them — see `matchesContext` — so this is what
- * a caller may *narrow* to, never what it is narrowed to by default.
- */
-export const CONTEXT_TYPES: readonly ObjectType[] = TYPES
-
-/**
- * The kinds of finding worth carrying into the next piece of work: everything
- * except the one event type.
- *
- * This is the retirement vocabulary. `findingKeysOf` turns these into
- * `FindingCurrent` rows, and a row is a claim that this is *the* current record
- * about an anchor, type and subject — so the next record about the same three
- * retires it. Every type here answers "what is true now?", where exactly one
- * record being current is the thing worth saying. `progress` is excluded
- * because a work log is a sequence of events: a log that retired the log before
- * it would erase the thread it exists to keep, and `record_progress` appends to
- * one object rather than writing a second.
- */
-export const DURABLE_TYPES: readonly ObjectType[] = TYPES.filter((type) => type !== EVENT_TYPE)
-
-/**
- * What `find_context` will answer about an anchor.
- *
- * Notes are the findings; tasks are what is still owed on the same subject, and
- * an agent that reads one without the other is told what was decided and not
- * what is left. Files are what somebody uploaded under the same tag and wrote
- * a description of, which is the only thing that says what a file is without
- * fetching it.
- *
- * A file is answered only to a caller that names it — see
- * `CONTEXT_DEFAULT_KINDS` — and it shares a page with the other two under
- * `MIXED_ANSWER_FILE_LIMIT`.
- */
-export const CONTEXT_KINDS = ['note', 'task', 'file'] as const
-export type ContextKind = (typeof CONTEXT_KINDS)[number]
-
-/**
- * What a caller that names neither `kinds` nor `types` is answered about, once
- * the mixed default is in force.
- *
- * Not `CONTEXT_KINDS`, which is everything answerable. The session hook's ten
- * lines are for the findings, and a workspace with many files would spend them
- * on files for every caller that named nothing — the same thing
- * `NOTES_ONLY_BELOW_HOOK_VERSION` is holding back, arriving by another route.
- * Files are asked for.
- */
-export const CONTEXT_DEFAULT_KINDS: readonly ContextKind[] = ['note', 'task']
-
-/**
- * How many files one page of a mixed answer may carry.
- *
- * Notes and tasks share the caller's `limit` and decide where the page ends;
- * files ride along beside them and never extend it. Past this the rest of the
- * files in that stretch are dropped and the cursor moves over them, because
- * one stream read at one position cannot both hold them back and keep the
- * findings' place — a caller that wants every file asks for
- * `kinds: ["file"]`, where files take the whole limit and none are lost.
- */
-export const MIXED_ANSWER_FILE_LIMIT = 5
-
-/**
- * The hook version below which a copy names no `kinds`, and must not be handed
- * tasks.
- *
- * `find_context` is meant to answer about notes and tasks together when a
- * caller names neither: asking an agent to opt in to tasks is asking it to know
- * they exist, which is why they went unused. It cannot start there, because of
- * how the session hook is distributed. `pnpm hook:install` writes a *copy* into
- * `~/.claude` and `~/.codex/hooks`, a `git pull` reaches neither, and the
- * copies live on the machines of everybody who works here rather than on the
- * one that deploys. A copy written before tasks were answerable — anything
- * below version 2 — names no `kinds`, would be handed tasks, and would print
- * them under a heading saying what this workspace already knows, pushing the
- * findings it exists to surface out of the ten lines it has.
- *
- * Nothing on the server can tell that copy from an agent that simply did not
- * name `kinds`: it sends no client identity, no `initialize`, nothing. So the
- * default is held back for everyone rather than for a caller nobody can pick
- * out. Callers that name `kinds` — every hook from version 2 on, the search
- * screen, any agent following the tool description — are unaffected throughout.
- *
- * **The value is a fact about the hook's own history, not about how far this
- * repository has moved on.** Version 2 was the first copy to name its kinds, so
- * this is 2 and stays 2 however many times the hook changes afterwards. An
- * earlier version of this constant was keyed to the shipped `HOOK_VERSION`, on
- * the reasoning that changing the hook forces everybody to reinstall. It does
- * not: changing the hook here does nothing at all to a copy on somebody else's
- * machine. It only makes that copy two versions old instead of one, and a v1
- * copy still calls `find_context` without `kinds` either way. **A release that
- * changes the hook is a reason the compatibility is still needed, not a reason
- * it has expired.**
- *
- * **How it ends.** A person confirms that every machine running the hook has
- * reinstalled it — `pnpm hook:install` prints the version it wrote beside the
- * one it replaced, which is how that is established rather than assumed — and
- * then sets this to `null`. No test can make that call, because no test can see
- * the other machines; the work is in the alayashiki inbox as `eee0cfa8`.
- */
-export const NOTES_ONLY_BELOW_HOOK_VERSION: number | null = 2
-
-/** Whether naming neither `kinds` nor `types` asks about tasks as well as notes. */
-export const CONTEXT_DEFAULT_INCLUDES_TASKS = NOTES_ONLY_BELOW_HOOK_VERSION === null
-
-/**
- * How many anchors one `find_context` may merge.
- *
- * Each anchor is a driving stream, and the merge needs a head from every one of
- * them before it can name the greatest — so the first page of the answer costs
- * one query per anchor whatever the caller does with the rest. Five is where
- * that stops being a rounding error against the page budget below it.
- */
-export const MAX_CONTEXT_ANCHORS = 5
-
-/**
- * How widely `record_finding` looks for what a new finding retires.
- *
- * Named here rather than left as a number at the call site because it is the
- * reach of the retirement rule, not a page size: a candidate outside it is one
- * that stays marked current beside its replacement.
- */
-export const FINDING_CANDIDATE_LIMIT = 50
-
-/**
- * The namespaces a finding may be anchored under.
- *
- * `record_finding` has always said this — "at least one anchor is required
- * (repo:, url: or project:)" — and never checked it. It has to be checked now,
- * because these are the tags `FindingCurrent` is partitioned by: a finding
- * anchored on something else would carry no index row for that anchor, and
- * would then be neither found nor retired by the next finding about it. An
- * unenforced sentence in an error message is exactly the kind of rule this
- * repository keeps discovering it only had at one door.
- */
-export const ANCHOR_NAMESPACES = ['repo:', 'url:', 'project:'] as const
-
-/**
- * How many `(anchor, type)` pairs one object may claim to be current under.
- *
- * The cap is a transaction budget rather than a taste: every pair is a
- * `FindingCurrent` row written in the same `TransactWriteItems` as the object,
- * its revision and up to forty tag rows, and `MAX_TRANSACT_ACTIONS` is a hard
- * hundred. The same number as `MAX_CONTEXT_ANCHORS` because it bounds the same
- * thing from the other side — what one finding costs to retire is one query per
- * anchor, and what it costs to write is one row per anchor.
- */
-export const MAX_FINDING_INDEX_ROWS = MAX_CONTEXT_ANCHORS
-
-export const ARTIFACT_STATES = ['pending', 'committed'] as const
-export type ArtifactState = (typeof ARTIFACT_STATES)[number]
-
-/**
- * What a row in `ObjectBlob` says about the bytes it names.
- *
- * `reserved` is written before anything reaches S3, which is what makes "no
- * bytes without a strongly consistent row naming them" a fact rather than a
- * hope. `live` is what the transaction that made those bytes matter leaves
- * behind. `reaping` is a claim: collection took the row, and any writer still
- * holding that reservation has already lost.
- *
- * The middle state exists because collection and commitment race. Without it a
- * collector that read a lapsed reservation could delete bytes a writer went
- * live with a millisecond later, and both would believe they had won.
- */
-export const BLOB_STATES = ['reserved', 'reaping', 'live'] as const
-export type BlobState = (typeof BLOB_STATES)[number]
-
-/**
  * What a cleanup job is the aftermath of.
  *
  * `vocabulary` follows an ordinary delete: the tag rows went with the object,
@@ -757,8 +365,6 @@ export type BlobState = (typeof BLOB_STATES)[number]
  * `CleanupJob`.
  */
 export const CLEANUP_KINDS = ['vocabulary', 'purge'] as const
-export type CleanupKind = (typeof CLEANUP_KINDS)[number]
-
 /**
  * Where a job has got to, in the order the phases run.
  *
@@ -770,101 +376,16 @@ export type CleanupKind = (typeof CLEANUP_KINDS)[number]
  * written today says where it would go.
  */
 export const CLEANUP_PHASES = ['vocabulary', 'bytes', 'revisions', 'verify'] as const
-export type CleanupPhase = (typeof CLEANUP_PHASES)[number]
-
 /**
- * How long a worker's claim on a job holds without being renewed.
- *
- * Long enough that an invocation working steadily is never overtaken, short
- * enough that a worker that died is not waited on for an hour. The holder is a
- * Lambda that may simply stop existing, which is why this is a lease with a
- * deadline rather than a lock somebody has to release.
- */
-export const CLEANUP_LEASE_MS = 5 * 60 * 1000
-
-/**
- * How many corrections share one transaction.
- *
- * Each costs one action and the marker that accounts for them costs one more,
- * so this is `MAX_TRANSACT_ACTIONS` minus that one, with room left rather than
- * spent to the last: an object at the tag limit owes 820 corrections, and the
- * arithmetic that decides how many go together should not be the thing that
- * fails first.
- */
-export const CLEANUP_CHUNK_ITEMS = 50
-
-/**
- * How long the request that deleted something spends finishing the job.
- *
- * The work was already being done in that request — worse, best-effort — so
- * this is not new latency; what is new is that running out of it costs nothing.
- * The job stays open and the scheduled sweep carries it on, which is the whole
- * reason it is a job.
- */
-export const CLEANUP_REQUEST_BUDGET_MS = 10 * 1000
-
-/** One page of the open jobs. Small because the list is a working set, not a history. */
-export const OPEN_CLEANUP_PAGE = 100
-
-/**
- * How many rows a purge's walks read at a time.
- *
- * Blobs and revisions both, because both are walks of one object's own
- * partition and neither has a reason to be a different size from the other. It
- * is not what bounds the work — the place is saved per row, not per page — so
- * this only decides how often the walk goes back to the database.
- */
-export const CLEANUP_WALK_PAGE = 100
-
-/**
- * How many versions of one key a purge asks for at a time.
- *
- * The listing is asked again from the key's start after every round, because
- * what came back has just been deleted, so a page here is a round of deletes
- * rather than a place. Five hundred matches the sweep next door, which walks
- * the same bucket for the same reason.
- */
-export const CLEANUP_VERSION_PAGE = 500
-
-/**
- * How many pages of open jobs one read will take.
- *
- * A thousand open jobs is a sweep that has been broken for a long time, and the
- * readers that consult this list say so rather than quietly answering from half
- * of it — `reviewVocabulary` reports itself incomplete, exactly as it does for
- * a vocabulary it could not read whole.
- */
-export const MAX_OPEN_CLEANUP_PAGES = 10
-
-/**
- * How long a request that writes objects may run.
+ * How long a request that writes pages may run.
  *
  * Named here rather than left in the function's own definition because
- * something else has to reason about it: a create commits its transaction and
- * then adds to the tallies outside it, so this is the longest an add can still
- * be on its way after the write that ordered it. Anything deciding that a
- * vocabulary row is dead has to outlast it.
+ * something else has to reason about it: a write commits its transaction and
+ * then catches up its keyword rows and tallies outside it, so this is the
+ * longest that catch-up can still be on its way after the write that ordered
+ * it. Anything deciding that a tally is wrong has to outlast it.
  */
 export const WRITE_REQUEST_TIMEOUT_SECONDS = 30
-
-/**
- * How long a vocabulary row at or below zero is left alone before it is taken.
- *
- * Twenty times the longest a writing request can live, and the multiplier is
- * where the honesty is: the bound that matters is one request's life, and the
- * rest is room for a write that was already on the wire when its Lambda was
- * killed, and for the clock skew between whoever stamped the row and whoever
- * reads the stamp.
- *
- * Why any window at all: a create adds to `TagStat` *after* its transaction, so
- * an add can arrive after the object it belongs to has been deleted and its
- * cleanup finished. The negative the cleanup left is what cancels that add when
- * it lands — delete the row instead and the add recreates it, and the
- * vocabulary names a tag whose only object is a tombstone. So the correction
- * leaves the row, readers hide anything not above zero, and the row itself goes
- * later, once nothing can still be on its way to it.
- */
-export const VOCABULARY_GRACE_MS = 20 * WRITE_REQUEST_TIMEOUT_SECONDS * 1000
 
 /**
  * How long an import waits, after taking the hold, before it reads or writes
@@ -1016,61 +537,8 @@ export type TransferPhase = (typeof TRANSFER_PHASES)[number]
  */
 export const TRANSFER_LEASE_MS = 20 * 60 * 1000
 
-/**
- * The phase row that says the backfill finished.
- *
- * It is read by anything that may only delete once every key laid down before
- * `ObjectBlob` existed has a row naming it. Two places name this string, and
- * they have to be the same string, which is why it is not written twice.
- */
-export const BACKFILL_COMPLETE_PHASE = 'complete'
-
-/**
- * The phase row that says the `FindingCurrent` backfill finished.
- *
- * Separate from the one above, and it has to be separate. That flag went up on
- * deployments that have never heard of this index, and `runBackfill` does
- * nothing at all once it is up — so a finding index sharing it would be claimed
- * complete by a run that never wrote a row. Two independent claims about two
- * relations, each raised by the pass that verified its own.
- */
-export const FINDING_INDEX_COMPLETE_PHASE = 'complete-finding-current'
-
-/**
- * The phase row that says every `dueAt` is a calendar day.
- *
- * A third campaign and a third flag, for the reason the second one has: a
- * deployment that finished either of the others has that flag up, and a run
- * that finds a flag up does nothing at all. It is also the one flag here that
- * a person may have to hold down deliberately — a value nobody can convert
- * without knowing what was meant is counted rather than guessed at, and until
- * somebody decides it this stays down.
- */
-export const DUE_DATE_COMPLETE_PHASE = 'complete-due-dates'
-
 /** What one `TransactWriteItems` will accept. AWS's number, not ours. */
 export const MAX_TRANSACT_ACTIONS = 100
-
-/**
- * What `Object.purgeState` says while a purge is outstanding.
- *
- * One value so far. The request writes it and nothing removes it: it is the
- * fence every write is conditioned against, and a fence that could be lifted
- * would let the writes it stopped arrive after the worker had finished looking
- * for them.
- */
-export const PURGE_STATE_REQUESTED = 'requested'
-
-/**
- * What a purged object is called afterwards.
- *
- * `Object.title` is required and so is `ObjectSummary.title`, so a purge cannot
- * simply drop it; making the field nullable would break the API's contract for
- * every reader rather than only for the handful of purged rows. A fixed string
- * says the same thing and says it in a way every existing caller can already
- * render.
- */
-export const PURGED_TITLE = '[purged]'
 
 /**
  * How many tally corrections share one transaction with the fence that guards
@@ -1089,214 +557,6 @@ export const PURGED_TITLE = '[purged]'
 export const TALLY_CHUNK_ITEMS = 24
 
 /**
- * How long after the fence goes up a purge may first be called finished.
- *
- * A calculated value and never an observed one, which is the whole reason it is
- * a constant rather than something the worker works out from what it can see.
- * `initiateUpload` hands out a presigned PUT good for its window and reserves
- * the key for `RESERVATION_MS`, so bytes can appear after every sweep that
- * looked for them; and neither an empty index nor a row that is not there is
- * evidence that nothing is coming. So the job records a moment, and the moment
- * is the fence plus the longest reservation plus room for a write that was
- * already on the wire and for the skew between whoever stamped it and whoever
- * reads the stamp.
- */
-export const PURGE_SETTLE_MS = RESERVATION_MS + VOCABULARY_GRACE_MS
-
-/**
- * How long a lapsed thing is left alone before its absence is acted on.
- *
- * One number for the daily sweep and for the purge gate, because they ask one
- * question. The sweep collects an upload's leftovers and the `committed/`
- * versions nothing names; the purge refuses to start until the backfill that
- * wrote those names has stood for this long. Both are decisions taken on an
- * absence, and an absence is only evidence once whatever should have written a
- * row has had time to — which is the same length of time in both cases, and a
- * day is several orders of magnitude clear of an index that lags by
- * milliseconds.
- */
-export const SWEEP_GRACE_MS = 24 * 60 * 60 * 1000
-
-/**
- * How long a task may sit in `inbox` untouched before the sweep puts it away.
- *
- * What this buys is the promise two lines of the shipped rules make: that every
- * member reads the whole inbox, and that a captured line is therefore not
- * private to whoever wrote it. On 2026-10-16 the inbox of the workspace this
- * repository deploys read past a hundred items with the cursor still
- * continuing. Nobody reads a hundred items at the start of a session, so what
- * the rules described had quietly stopped being something an agent could do —
- * and a rule nobody can follow is worse than no rule, because the lines behind
- * it are counted as read.
- *
- * Thirty days is measured against `Object.updatedAt` and not `createdAt`, which
- * is the whole of the judgement: a task somebody has been editing is a task
- * somebody is looking after, however long ago it was written down. What the
- * window therefore says is "nobody has touched this in a month", and that is a
- * statement about attention rather than about age.
- *
- * It is a move and not a deletion. `someday` is a state the six were chosen to
- * include — "not now, and not forgotten" — and `list_tasks({status:
- * "someday"})` is how it comes back. Nothing is destroyed, and the revision the
- * move writes says so in the task's own body.
- */
-export const INBOX_ABANDONED_MS = 30 * 24 * 60 * 60 * 1000
-
-/**
- * Who the hourly sweep is, when it writes a revision.
- *
- * Every revision records an actor, and until now every revision in this system
- * was written by a request somebody authenticated: `requireMember` resolves a
- * member row, and there is no member for a schedule. So the sweep signs its own
- * name rather than borrowing one — attributing a move to the person whose task
- * it is would put a decision in their history that they did not take, and
- * leaving the field empty would make it the one revision whose author cannot be
- * asked about.
- *
- * It carries a `:` on purpose. A member id is a Cognito subject, a v4 uuid, so
- * no member can ever be called this and no `user:` or `finishedBy:` tag can
- * ever be built out of it by accident.
- */
-export const SWEEP_ACTOR_ID = 'sweep:reconcile'
-
-/**
- * Whether this deployment will carry out a purge at all.
- *
- * **It is `true`, and what made it `true` is that the second half now exists.**
- * When this was `false` a request was all there was: it made the content
- * unreachable and wrote down a job, and nothing ran the job — the S3 versions
- * stayed in the bucket, every revision went on saying what it had said, and
- * that object's tags stayed withheld from the vocabulary for ever. Refusing
- * outright was the honest state to be in while that was so.
- *
- * **What is different.** `runCleanupJob` runs a `purge` job through all four
- * phases: the vocabulary correction, every version and delete marker of every
- * key the object ever named, the redaction of every revision, and a re-scan
- * after `notBefore` that has to come back empty before the relation is dropped
- * and the job closed. The hourly `reconcile` picks up whatever an invocation
- * did not finish, and the lease keeps it from walking into a worker still
- * going. So a request that commits now has something that finishes it.
- *
- * **What it does not turn off.** The other refusal — the backfill gate — is
- * about this deployment's *data* rather than its code, and it stands
- * unchanged: a file stored before `ObjectBlob` existed names no bytes, and a
- * purge of it would report success with every version still in the bucket.
- * That is why the two are separate switches and why each says which of them
- * answered. Turning this back to `false` is how a deployment that has not run
- * step 3 of the rollout, or that has found something wrong with the worker,
- * refuses purges without taking the code out.
- */
-export const PURGE_ENABLED: boolean = true
-
-/**
- * What a captured task costs before any of its tags: a revision, the object
- * and the task facet. Every tag is a further row on top of these three.
- */
-export const CAPTURE_ACTIONS_PER_ITEM = 3
-
-/**
- * How many lines one `capture` may ever carry.
- *
- * The bound is the transaction, not taste: with one routing tag a captured
- * task costs five actions — a revision, the object, its facet, that tag's row
- * and the `userId:` row — and `TransactWriteItems` allows a hundred. Twenty is
- * therefore exactly the limit at one tag, with nothing to spare, which is why a
- * test builds the real transaction rather than trusting this arithmetic to stay
- * true.
- */
-export const CAPTURE_MAX_ITEMS = 20
-
-/**
- * How many routing tags one `capture` may carry.
- *
- * Tags and lines are spent out of the same transaction, so this is where the
- * trade stops being worth making: a fourth anchor would leave room for twelve
- * lines instead of fourteen. A caller that needs more anchors than this is not
- * capturing a list — `create_object` writes one object and carries up to
- * `MAX_TAGS_PER_OBJECT` tags, and it is the call to reach for instead. Neither
- * `retag`, which renames a tag it is given a `from` for, nor `update_object`,
- * whose `tags` replace rather than extend, can add one afterwards.
- */
-export const CAPTURE_MAX_ROUTING_TAGS = 3
-
-/**
- * What one captured line costs, given what it arrives carrying.
- *
- * The three rows above, a row for every routing tag, and a row for the
- * `userId:` tag nobody passes. A line that arrives already decided and offered
- * to agents costs one more, for `context:agent` — which is why the budget below
- * cannot be a single price per line any more.
- */
-export const captureActionsPerItem = (args: {
-  routingTagCount: number
-  offered: boolean
-}): number =>
-  CAPTURE_ACTIONS_PER_ITEM + args.routingTagCount + 1 + (args.offered ? 1 : 0)
-
-/**
- * How many lines fit alongside the tags this particular batch will carry.
- *
- * Every tag is a row per item, so the answer falls as a caller adds anchors:
- * twenty lines with none or one, sixteen with two, fourteen with three. The
- * `userId:` tag is on every captured object and is counted here; a caller never
- * passes it and should not have to know it exists.
- *
- * `offeredCount` is what the mix costs. The lines offered to agents each carry
- * one tag the others do not, and that is a row rather than a rounding error —
- * so it comes off the transaction's budget before the budget is divided, which
- * is exact for any mix instead of true only for a batch that is all one kind.
- * Taken from the request rather than from the answer, so there is nothing
- * circular about it: how many of the lines said `forAgent` is known before a
- * single one of them is written.
- *
- * Floored at zero, because a caller may ask for more offers than the
- * transaction has room for at all, and "at most -3 lines" is not a thing to
- * say to anybody. The count is refused either way; only the sentence differs.
- */
-export const captureMaxItems = (routingTagCount: number, offeredCount = 0): number =>
-  Math.max(
-    0,
-    Math.min(
-      CAPTURE_MAX_ITEMS,
-      Math.floor(
-        (MAX_TRANSACT_ACTIONS - offeredCount) /
-          captureActionsPerItem({ routingTagCount, offered: false }),
-      ),
-    ),
-  )
-
-/**
- * The longest line `capture` will accept, in Unicode code points.
- *
- * Counted with `[...title].length` rather than `title.length`: UTF-16 units
- * would count an emoji as two and a kanji as one, and bytes would make the
- * limit depend on the language — 200 bytes is about 66 Japanese characters.
- * Code points are the closest cheap approximation of what a person sees.
- *
- * Generous for one line of text; it exists to catch a paste that went wrong,
- * not to make anyone count.
- */
-export const CAPTURE_MAX_TITLE_LENGTH = 200
-
-/**
- * The longest criteria a `capture` will take with a decided line, in code
- * points.
- *
- * Longer than a title because it is a sentence rather than a name, and far
- * shorter than a body because of where it is written. Every decided line's
- * criteria rides inline in the one transaction that writes the whole batch —
- * `capture` has no asynchronous step in which a body could be put in S3 the way
- * `writeRevision` does — so twenty of these share one `TransactWriteItems`,
- * which AWS caps at four megabytes. A thousand code points is at most three
- * kilobytes each and nowhere near that, while still being more room than
- * "what would make this finished" has ever needed.
- *
- * A caller with more to say than this is writing the task's body, not its
- * criteria: capture it, clarify it, and edit the body.
- */
-export const CAPTURE_MAX_CRITERIA_LENGTH = 1000
-
-/**
  * Who a workspace is shared with - its readers, not its subject matter.
  *
  * Not derivable from the project scope, though it is tempting to try: a
@@ -1307,18 +567,6 @@ export const CAPTURE_MAX_CRITERIA_LENGTH = 1000
  */
 export const WORKSPACE_PURPOSES = ['project', 'organization', 'personal'] as const
 export type WorkspacePurpose = (typeof WORKSPACE_PURPOSES)[number]
-
-/**
- * How widely a finding claims to hold - the breadth of the claim, not the
- * audience of a workspace.
- *
- * Related to `WORKSPACE_PURPOSES` but not the same vocabulary, and not a
- * one-to-one mapping: `anywhere` does not mean "belongs to a personal
- * workspace", it means true beyond any one organization, and the widest
- * workspace someone happens to be connected to is usually a personal one.
- */
-export const FINDING_HOLDS = ['here', 'organization', 'anywhere'] as const
-export type FindingHolds = (typeof FINDING_HOLDS)[number]
 
 /**
  * What a page is, and so what names it.
@@ -1435,11 +683,12 @@ export const KEYWORD_BATCH_ACTIONS = MAX_TRANSACT_ACTIONS - 1
  *
  * So it has to outlast the longest-lived thing that adds to a count, and that
  * is not a request: the reconcile sweep catches pages up too, and it runs for
- * up to 300 seconds. `VOCABULARY_GRACE_MS` is twenty requests' lives — twice
- * the sweep's — and is already this codebase's answer to "nothing can still be
- * on its way to a tally row", so it is the same number for the same reason.
+ * up to 300 seconds. Twenty requests' lives is twice the sweep's, and the
+ * multiplier is room for a write that was already on the wire when its Lambda
+ * was killed, and for the clock skew between whoever stamped the row and
+ * whoever reads the stamp.
  */
-export const KEYWORD_RECOUNT_GRACE_MS = VOCABULARY_GRACE_MS
+export const KEYWORD_RECOUNT_GRACE_MS = 20 * WRITE_REQUEST_TIMEOUT_SECONDS * 1000
 
 /** The `Sequence` row issue numbers are drawn from. */
 export const ISSUE_SEQUENCE = 'issue'
