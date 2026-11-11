@@ -12,13 +12,18 @@
  * per-page and per-name rules too, on what it has just read, before it writes
  * a file that would fail them.
  *
- * **Version 2 is pages, and only pages** (#124). The wiki replaced `Object` and
- * its facets (#117), and an archive carries what the deployment is: one file
- * per page under `pages/`, the name rows in `names.json`, the `Sequence` rows in
- * `sequence.json`, and as before `workspace.json` and `audit.json`. There are no
- * bytes: a page body lives in its revision item, and there is no bucket behind
- * it. Version 1 — the archive of objects, tasks and files — is refused by name,
- * because #117 §10 builds no way from that model to this one.
+ * **Version 3 is pages and the files on them** (#165). Version 2 (#124) was
+ * pages alone: one file per page under `pages/`, the name rows in `names.json`,
+ * the `Sequence` rows in `sequence.json`, and as before `workspace.json` and
+ * `audit.json`. Version 3 adds `files.json` — the `PageFile` rows whose bytes
+ * the export found, every one carried as `ready` — and each file's bytes under
+ * `files/{fileId}`, listed in the manifest like every other file, so the one
+ * rule that catches a changed byte catches it there too. A `pending` row whose
+ * bytes were never uploaded is not carried, and is counted in
+ * `counts.filesNotCarried` instead. A page body still lives in its revision
+ * item. Version 2 is still read, as an archive with no files; the export only
+ * writes 3. Version 1 — the archive of objects, tasks and files — is refused by
+ * name, because #117 §10 builds no way from that model to this one.
  *
  * **The JSON is the archive; the Markdown is a view of it.** An import reads
  * the JSON and never `markdown/`. The Markdown is still listed in the manifest
@@ -46,11 +51,21 @@ import {
 } from './constants'
 import type { PageType } from './constants'
 import { utf8ByteLength } from './content'
+import { contentTypeOf, fileNameProblem, fileSizeProblem, isFileId } from './files'
 import { documentName, issueName, normalizeName, titleProblem } from './keys'
 import { extractKeywords, keywordRefusal } from './wikitext'
 
 /** Bumped when a reader of version N could misread version N+1. An importer refuses one it does not know. */
-export const FORMAT_VERSION = 2
+export const FORMAT_VERSION = 3
+
+/** The version before files were carried (#124), still read as an archive with none. */
+export const PAGES_ONLY_FORMAT_VERSION = 2
+
+/** Every version this reader takes. The export writes only `FORMAT_VERSION`. */
+export const READABLE_FORMAT_VERSIONS: readonly number[] = [PAGES_ONLY_FORMAT_VERSION, FORMAT_VERSION]
+
+/** Whether an archive of this version carries `files.json` and the bytes it names. */
+export const carriesFiles = (formatVersion: unknown): boolean => formatVersion === FORMAT_VERSION
 
 /** The version every archive of objects, tasks and files was written in, before the wiki. */
 export const PRE_WIKI_FORMAT_VERSION = 1
@@ -102,6 +117,10 @@ export type ArchiveCounts = {
   names: number
   sequences: number
   auditEvents: number
+  /** Version 3 on: the files carried, each as a row in `files.json` and its bytes under `files/`. */
+  files?: number
+  /** Version 3 on: `pending` rows left out because the export found no bytes for them. */
+  filesNotCarried?: number
 }
 
 export type Manifest = {
@@ -207,6 +226,24 @@ export type ArchiveName = { name: string; pageId: string; createdAt: string }
 /** A `Sequence` row: `issue` with its `value`, `seeds` with its `completedAt`. */
 export type ArchiveSequence = { name: string; value?: number; completedAt?: string }
 
+/**
+ * A `PageFile` row, as the archive carries it (#165): always one whose bytes
+ * are in the archive, so always `ready` and the status is not written.
+ * `readyAt` is the source row's, and absent for a `pending` row the export
+ * found the bytes of — the archive does not invent a time it never saw.
+ */
+export type ArchivePageFile = {
+  fileId: string
+  pageId: string
+  name: string
+  contentType: string
+  sizeBytes: number
+  createdAt: string
+  readyAt?: string
+  createdByActorId: string
+  createdByAgent?: string
+}
+
 export type ArchiveAuditEvent = {
   eventId: string
   occurredAt: string
@@ -223,8 +260,16 @@ export const AUDIT_PATH = 'audit.json'
 export const NAMES_PATH = 'names.json'
 export const SEQUENCE_PATH = 'sequence.json'
 export const MARKDOWN_INDEX_PATH = 'markdown/index.md'
+export const FILES_PATH = 'files.json'
 export const pagePath = (pageId: string): string => `pages/${pageId}.json`
 const PAGE_FILE = /^pages\/([^/]+)\.json$/
+
+/** Where a carried file's bytes are in the archive: by id, as they are in the bucket. */
+export const fileBytesPath = (fileId: string): string => `files/${fileId}`
+const FILE_BYTES = /^files\/([^/]+)$/
+
+/** Whether a path is a file's bytes, which the import checks by size before the hold and by hash when it writes them. */
+export const isFileBytesPath = (path: string): boolean => FILE_BYTES.test(path)
 
 /** The page ids an archive lists, in the order an import walks them. */
 export const pageIdsOf = (files: readonly ArchiveFile[]): string[] =>
@@ -492,6 +537,60 @@ export const workspaceShapeProblems = (value: unknown): string[] => {
 }
 
 /**
+ * Every `files.json` row's fields, held to the rules a file is written under
+ * (#165).
+ *
+ * The same rules `requestFileUpload` applies, from `shared/files.ts`, because
+ * an import writes these rows as they are and the screen and `fileUrl` read
+ * them as rows a writer made: the id is a UUID — it is the whole of the
+ * bucket key — the name is one line and already trimmed, the type is a media
+ * type as `contentTypeOf` folds it, and the size is one a file may have.
+ */
+export const pageFileShapeProblems = (value: unknown): string[] => {
+  if (!Array.isArray(value)) return ['not a list']
+  const problems: string[] = []
+  value.forEach((entry, at) => {
+    if (!isRecord(entry)) {
+      problems.push(`row [${at}] is not a record`)
+      return
+    }
+    const label = `file ${typeof entry.fileId === 'string' ? entry.fileId : `[${at}]`}: `
+    const row = fieldsOf(entry, label, problems)
+    row.id('fileId')
+    if (typeof entry.fileId === 'string' && entry.fileId !== '' && !isFileId(entry.fileId)) {
+      problems.push(`${label}fileId is not a UUID, which is what names a file's bytes`)
+    }
+    row.id('pageId')
+    row.id('name')
+    if (typeof entry.name === 'string' && entry.name !== '') {
+      const problem = fileNameProblem(entry.name)
+      if (problem) problems.push(`${label}name: ${problem}`)
+      else if (entry.name !== entry.name.trim()) problems.push(`${label}name has space around it, which a writer trims`)
+    }
+    row.id('contentType')
+    if (typeof entry.contentType === 'string' && entry.contentType !== '') {
+      const type = contentTypeOf(entry.contentType)
+      if ('problem' in type) problems.push(`${label}contentType: ${type.problem}`)
+      else if (type.contentType !== entry.contentType) {
+        problems.push(`${label}contentType is ${JSON.stringify(entry.contentType)}, not as a writer stores it (${type.contentType})`)
+      }
+    }
+    if (entry.sizeBytes === undefined) problems.push(`${label}sizeBytes is missing`)
+    else if (typeof entry.sizeBytes !== 'number') {
+      problems.push(`${label}sizeBytes is ${JSON.stringify(entry.sizeBytes)}, not a number`)
+    } else {
+      const problem = fileSizeProblem(entry.sizeBytes)
+      if (problem) problems.push(`${label}${problem}`)
+    }
+    row.time('createdAt')
+    row.time('readyAt', false)
+    row.id('createdByActorId')
+    row.text('createdByAgent', false)
+  })
+  return problems
+}
+
+/**
  * Everything wrong with one page's record, as sentences.
  *
  * Run by the verifier on every page file, and by the export on every page it
@@ -749,6 +848,21 @@ export type VerifyResult = {
 }
 
 /**
+ * How a caller may have the verifier check a file's bytes.
+ *
+ * `sizeOf`, when given, answers the size of one file's bytes (`files/{fileId}`
+ * in a version-3 archive) without reading them, or `undefined` when they are
+ * not there; those files are then held to being present at the size the
+ * manifest says, and their SHA-256 is left to whoever reads them later. The
+ * import asks for this before it takes the hold, because it verifies the whole
+ * archive in one invocation and twenty-five MiB a file, hashed, is what would
+ * take that past fifteen minutes; it hashes each file's bytes against the
+ * manifest as it writes them instead. `pnpm export:verify` gives no `sizeOf`,
+ * and so hashes every byte.
+ */
+export type VerifyOptions = { sizeOf?: (path: string) => Promise<number | undefined> }
+
+/**
  * A path an archive may contain.
  *
  * Relative, forward-slashed, no empty or dot segments. A manifest naming
@@ -773,16 +887,22 @@ const parseJson = (data: Uint8Array): { ok: true; value: unknown } | { ok: false
 /** The files that are read for their meaning, besides the pages, and kept until the end. */
 const KEPT = new Set([WORKSPACE_PATH, AUDIT_PATH, NAMES_PATH, SEQUENCE_PATH])
 
+/** The same, in an archive that carries files. */
+const KEPT_WITH_FILES = new Set([...KEPT, FILES_PATH])
+
 /**
  * Everything wrong with an archive, listed rather than stopped at.
  *
  * What a sound archive is, rule by rule:
  *
- * 1. `manifest.json` is there, parses, and is version 2. Version 1 is refused
- *    with the reason (`PRE_WIKI_REFUSAL`) rather than as merely unknown.
+ * 1. `manifest.json` is there, parses, and is version 2 or 3. Version 1 is
+ *    refused with the reason (`PRE_WIKI_REFUSAL`) rather than as merely
+ *    unknown, and anything else as unknown.
  * 2. Every file the manifest lists is there, with the size and SHA-256 it says.
  *    That one rule is what catches a byte changed anywhere; everything below
  *    is about an archive whose files are intact and whose *meaning* is not.
+ *    A file's bytes are held to their size alone when the caller asks for that
+ *    (`VerifyOptions`), and only then.
  * 3. `workspace.json`, `audit.json`, `names.json` and `sequence.json` are
  *    listed, each page file holds the page its name says, and every record in
  *    them has each field an import reads, of the type it reads it as. The
@@ -796,6 +916,12 @@ const KEPT = new Set([WORKSPACE_PATH, AUDIT_PATH, NAMES_PATH, SEQUENCE_PATH])
  * 6. The sequences are ones this format knows, and the issue counter is not
  *    below any issue number (`sequenceProblems`).
  * 7. The counts in the manifest are the counts of what is there.
+ * 8. Version 3 only: `files.json` is listed, every row has the fields and
+ *    rules a file is written under (`pageFileShapeProblems`), no `fileId`
+ *    appears twice, every row's page is a page the archive carries, every
+ *    row's bytes are listed at `files/{fileId}` at the size the row declares,
+ *    and nothing is listed under `files/` that no row names. `counts.files`
+ *    and `counts.filesNotCarried` are there; a version-2 manifest has neither.
  *
  * Problems are collected rather than thrown, because the person reading the
  * answer is deciding whether to export again, and "the first thing wrong" does
@@ -805,7 +931,7 @@ const KEPT = new Set([WORKSPACE_PATH, AUDIT_PATH, NAMES_PATH, SEQUENCE_PATH])
  * only what the name check needs is kept: an archive is mostly page bodies, and
  * the import runs this inside a Lambda before it writes anything.
  */
-export const verifyArchive = async (read: ArchiveReader): Promise<VerifyResult> => {
+export const verifyArchive = async (read: ArchiveReader, options: VerifyOptions = {}): Promise<VerifyResult> => {
   const problems: VerifyProblem[] = []
   const report = (path: string, problem: string) => problems.push({ path, problem })
 
@@ -824,13 +950,16 @@ export const verifyArchive = async (read: ArchiveReader): Promise<VerifyResult> 
     report(MANIFEST_PATH, PRE_WIKI_REFUSAL)
     return { ok: false, problems, manifest }
   }
-  if (manifest.formatVersion !== FORMAT_VERSION) {
+  if (!READABLE_FORMAT_VERSIONS.includes(manifest.formatVersion)) {
     report(
       MANIFEST_PATH,
-      `formatVersion ${String(manifest.formatVersion)} is not one this reader knows (expected ${FORMAT_VERSION})`,
+      `formatVersion ${String(manifest.formatVersion)} is not one this reader knows` +
+        ` (it reads ${READABLE_FORMAT_VERSIONS.join(' and ')})`,
     )
     return { ok: false, problems, manifest }
   }
+  const withFiles = carriesFiles(manifest.formatVersion)
+  const kept = withFiles ? KEPT_WITH_FILES : KEPT
   if (!Array.isArray(manifest.files)) {
     report(MANIFEST_PATH, 'files is not a list')
     return { ok: false, problems, manifest }
@@ -852,7 +981,9 @@ export const verifyArchive = async (read: ArchiveReader): Promise<VerifyResult> 
   }
 
   const listed = new Set<string>()
-  const kept = new Map<string, unknown>()
+  const keptValues = new Map<string, unknown>()
+  /** The size of every file's bytes that was found as the manifest says, by its path. */
+  const bytes = new Map<string, number>()
   const facts: NameFacts[] = []
   const tally = { pages: 0, deletedPages: 0, revisions: 0, comments: 0, hiddenComments: 0, events: 0 }
   let highestIssue = 0
@@ -873,6 +1004,26 @@ export const verifyArchive = async (read: ArchiveReader): Promise<VerifyResult> 
     }
     listed.add(path)
 
+    // 2, for a file's bytes the caller would rather not read: there, at its size.
+    if (withFiles && options.sizeOf && isFileBytesPath(path)) {
+      const size = await options.sizeOf(path)
+      if (size === undefined) {
+        report(path, 'listed in the manifest but not in the archive')
+        continue
+      }
+      let sound = true
+      if (typeof entry.size !== 'number' || size !== entry.size) {
+        report(path, `size is ${size} bytes; the manifest says ${JSON.stringify(entry.size)}`)
+        sound = false
+      }
+      if (typeof entry.sha256 !== 'string' || !SHA256_HEX.test(entry.sha256)) {
+        report(path, `the manifest gives its sha256 as ${String(entry.sha256)}, which is not one`)
+        sound = false
+      }
+      if (sound) bytes.set(path, size)
+      continue
+    }
+
     // 2. Every listed file, whole.
     const data = await read(path)
     if (!data) {
@@ -891,9 +1042,13 @@ export const verifyArchive = async (read: ArchiveReader): Promise<VerifyResult> 
     }
     if (!sound) continue
 
-    if (KEPT.has(path)) {
+    if (kept.has(path)) {
       const value = readJson(path, data)
-      if (value !== undefined) kept.set(path, value)
+      if (value !== undefined) keptValues.set(path, value)
+      continue
+    }
+    if (withFiles && isFileBytesPath(path)) {
+      bytes.set(path, data.length)
       continue
     }
 
@@ -936,15 +1091,15 @@ export const verifyArchive = async (read: ArchiveReader): Promise<VerifyResult> 
   for (const required of [WORKSPACE_PATH, AUDIT_PATH, NAMES_PATH, SEQUENCE_PATH]) {
     if (!listed.has(required)) report(required, 'not listed in the manifest')
   }
-  if (kept.has(WORKSPACE_PATH)) {
-    for (const problem of workspaceShapeProblems(kept.get(WORKSPACE_PATH))) report(WORKSPACE_PATH, problem)
+  if (keptValues.has(WORKSPACE_PATH)) {
+    for (const problem of workspaceShapeProblems(keptValues.get(WORKSPACE_PATH))) report(WORKSPACE_PATH, problem)
   }
-  const audit = kept.get(AUDIT_PATH)
-  if (kept.has(AUDIT_PATH)) for (const problem of auditShapeProblems(audit)) report(AUDIT_PATH, problem)
+  const audit = keptValues.get(AUDIT_PATH)
+  if (keptValues.has(AUDIT_PATH)) for (const problem of auditShapeProblems(audit)) report(AUDIT_PATH, problem)
 
   // 5. The names.
-  const names = kept.get(NAMES_PATH)
-  if (kept.has(NAMES_PATH)) {
+  const names = keptValues.get(NAMES_PATH)
+  if (keptValues.has(NAMES_PATH)) {
     const shape = nameShapeProblems(names)
     if (shape.length > 0) {
       for (const problem of shape) report(NAMES_PATH, problem)
@@ -956,10 +1111,47 @@ export const verifyArchive = async (read: ArchiveReader): Promise<VerifyResult> 
   }
 
   // 6. The sequences.
-  const sequences = kept.get(SEQUENCE_PATH)
-  if (kept.has(SEQUENCE_PATH)) {
+  const sequences = keptValues.get(SEQUENCE_PATH)
+  if (keptValues.has(SEQUENCE_PATH)) {
     if (!Array.isArray(sequences)) report(SEQUENCE_PATH, 'not a list')
     else for (const problem of sequenceProblems(sequences as ArchiveSequence[], highestIssue)) report(SEQUENCE_PATH, problem)
+  }
+
+  // 8. The files, against the pages and the bytes.
+  let fileRows: unknown[] | undefined
+  if (withFiles) {
+    if (!listed.has(FILES_PATH)) report(FILES_PATH, 'not listed in the manifest')
+    const value = keptValues.get(FILES_PATH)
+    if (keptValues.has(FILES_PATH)) {
+      const shape = pageFileShapeProblems(value)
+      if (shape.length > 0) {
+        for (const problem of shape) report(FILES_PATH, problem)
+      } else {
+        fileRows = value as unknown[]
+        const pageIds = new Set(facts.map((page) => page.pageId))
+        const named = new Set<string>()
+        for (const row of value as ArchivePageFile[]) {
+          if (named.has(row.fileId)) {
+            report(FILES_PATH, `file ${row.fileId} appears twice`)
+            continue
+          }
+          named.add(row.fileId)
+          if (!pageIds.has(row.pageId)) {
+            report(FILES_PATH, `file ${row.fileId} belongs to page ${row.pageId}, which the archive does not carry`)
+          }
+          const path = fileBytesPath(row.fileId)
+          if (!listed.has(path)) {
+            report(path, `file ${row.fileId} is in ${FILES_PATH}, and its bytes are not listed in the manifest`)
+          } else if (bytes.has(path) && bytes.get(path) !== row.sizeBytes) {
+            report(path, `size is ${bytes.get(path)} bytes; ${FILES_PATH} says file ${row.fileId} is ${row.sizeBytes}`)
+          }
+        }
+        for (const path of listed) {
+          const fileId = FILE_BYTES.exec(path)?.[1]
+          if (fileId !== undefined && !named.has(fileId)) report(path, `listed in the manifest, and no row in ${FILES_PATH} names it`)
+        }
+      }
+    }
   }
 
   // 7. Counts that describe what is there.
@@ -972,6 +1164,19 @@ export const verifyArchive = async (read: ArchiveReader): Promise<VerifyResult> 
       names: Array.isArray(names) ? names.length : undefined,
       sequences: Array.isArray(sequences) ? sequences.length : undefined,
       auditEvents: Array.isArray(audit) ? audit.length : undefined,
+      files: fileRows?.length,
+    }
+    if (withFiles) {
+      if (!isCount(counts.files)) report(MANIFEST_PATH, `counts.files is ${String(counts.files)}, not a whole number from 0`)
+      if (!isCount(counts.filesNotCarried)) {
+        report(MANIFEST_PATH, `counts.filesNotCarried is ${String(counts.filesNotCarried)}, not a whole number from 0`)
+      }
+    } else {
+      for (const name of ['files', 'filesNotCarried']) {
+        if (counts[name] !== undefined) {
+          report(MANIFEST_PATH, `counts.${name} is there, and a version-${String(manifest.formatVersion)} archive carries no files`)
+        }
+      }
     }
     for (const [name, value] of Object.entries(actual)) {
       if (value === undefined) continue
