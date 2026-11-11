@@ -1,6 +1,7 @@
 import {
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   ListObjectVersionsCommand,
   PutObjectCommand,
   S3Client,
@@ -21,27 +22,34 @@ import type { PageStatus, PageType, TransferPhase } from '../../shared/constants
 import { utf8ByteLength } from '../../shared/content'
 import {
   AUDIT_PATH,
-  FORMAT_VERSION,
+  FILES_PATH,
   MANIFEST_PATH,
   NAMES_PATH,
   PRE_WIKI_FORMAT_VERSION,
   PRE_WIKI_REFUSAL,
+  READABLE_FORMAT_VERSIONS,
   SEQUENCE_PATH,
   WORKSPACE_PATH,
+  carriesFiles,
+  fileBytesPath,
   pageIdsOf,
   pagePath,
+  sha256Hex,
   verifyArchive,
 } from '../../shared/export-format'
 import type {
   ArchiveAuditEvent,
   ArchiveComment,
+  ArchiveFile,
   ArchiveName,
   ArchivePage,
+  ArchivePageFile,
   ArchiveRevision,
   ArchiveSequence,
   ArchiveWorkspace,
   Manifest,
 } from '../../shared/export-format'
+import { fileKey } from '../../shared/files'
 import { newId, snippetOf } from '../../shared/ids'
 import { keywordStatIndexKeys, rebuildKeywordStats } from '../../shared/keyword-stats'
 import type { KeywordStatFacts } from '../../shared/keyword-stats'
@@ -82,8 +90,9 @@ const s3 = new S3Client({})
  *
  * **What it writes: pages** (#124). Each page's revisions, comments and
  * keyword rows, then the page row; then the name rows, the keyword tallies and
- * the `Sequence` rows; then the audit record and what the workspace calls
- * itself. Every index key is built here from the same builders the writers
+ * the `Sequence` rows; then the files on the pages (#165), each one's bytes
+ * under `files/{fileId}` and then its `PageFile` row; then the audit record and
+ * what the workspace calls itself. Every index key is built here from the same builders the writers
  * use, and everything derived — a page's snippet, size and cached keywords, its
  * comment counts, the posting list and the whole of `KeywordStat` — is derived
  * here from what was written rather than copied.
@@ -104,6 +113,17 @@ const s3 = new S3Client({})
  * keyword rows go after the comments and are built from the current revision,
  * so the page row can say it is indexed at that revision (#124 §6-2: a page
  * whose index lagged where the archive came from is caught up here).
+ *
+ * **Why a file's bytes go before its row, and are hashed only then.** The row
+ * is what lists a file and what `fileUrl` serves, so it is written once its
+ * bytes are in place, and a `ready` row always has them. The bytes are checked
+ * against the manifest's SHA-256 as they are read to be written, rather than in
+ * the verification before the hold: that verification reads the whole archive
+ * in one invocation, and hashing every file there could take it past fifteen
+ * minutes, so there it only asks that each file's bytes be present at their
+ * size. A file whose bytes are already in the bucket — written by an earlier
+ * invocation that stopped before the row — is recognised by its size and hash
+ * and not written again.
  *
  * **What a restart reads to learn where it was.** The phase on the transfer
  * hold, never the archive — the archive is what the last step deletes.
@@ -130,6 +150,9 @@ const table = (variable: string): string => {
 }
 
 const bucket = (): string => table('ARTIFACT_BUCKET')
+
+/** Where a file's bytes go: the bucket the objects function serves them from, under `files/`. */
+const filesBucket = (): string => table('FILES_BUCKET')
 
 /**
  * The ids this accepts.
@@ -170,7 +193,7 @@ export type ImportResult = {
   complete: boolean
   importId: string
   phase: string
-  /** Where an unfinished import stopped: `settling`, `pages`, `names`, `keywords`, `sequence`, `finish` or `cleanup`. */
+  /** Where an unfinished import stopped: `settling`, `pages`, `names`, `keywords`, `sequence`, `files`, `finish` or `cleanup`. */
   step?: string
   /**
    * When the settling window closes, on a reply that stopped inside it. Nothing
@@ -194,6 +217,8 @@ type ImportCounts = {
   keywordStats: number
   sequences: number
   auditEvents: number
+  /** `PageFile` rows, each written after its bytes. */
+  files: number
 }
 
 const zeroCounts = (): ImportCounts => ({
@@ -205,6 +230,7 @@ const zeroCounts = (): ImportCounts => ({
   keywordStats: 0,
   sequences: 0,
   auditEvents: 0,
+  files: 0,
 })
 
 /**
@@ -481,6 +507,7 @@ const WORKSPACE_KEYED = [
   ['PageName', 'PAGE_NAME_TABLE'],
   ['KeywordStat', 'KEYWORD_STAT_TABLE'],
   ['Sequence', 'SEQUENCE_TABLE'],
+  ['PageFile', 'PAGE_FILE_TABLE'],
 ] as const
 
 /**
@@ -522,7 +549,10 @@ const anyRow = async (variable: string): Promise<Record<string, unknown> | undef
  * or a stale replica says nothing about that: a page written a moment ago is
  * exactly the row an eventually consistent read is entitled to miss.
  *
- * The seven page tables are the whole of it (#118 §8-21). `Sequence` among
+ * The seven page tables and `PageFile` are the whole of it (#118 §8-21,
+ * #165). A file row needs a page, so a deployment with one already has a page
+ * — but this import writes `PageFile` rows by key, and asking costs one read.
+ * `Sequence` among
  * them is what refuses a deployment whose seed pages have been put in place, or
  * that has drawn an issue number — an import goes in before `seedPages`, never
  * after. Nothing of the model from before the wiki is asked about: no path
@@ -570,6 +600,17 @@ const readArchive = async (importId: string, path: string): Promise<Buffer | und
   }
 }
 
+/** The size of one file of the archive, without reading it, or `undefined` when it is not there. */
+const archiveSize = async (importId: string, path: string): Promise<number | undefined> => {
+  try {
+    const head = await s3.send(new HeadObjectCommand({ Bucket: bucket(), Key: `${prefixOf(importId)}${path}` }))
+    return Number(head.ContentLength ?? 0)
+  } catch (error) {
+    if (isNotFound(error)) return undefined
+    throw error
+  }
+}
+
 const readArchiveJson = async <T>(importId: string, path: string): Promise<T | undefined> => {
   const data = await readArchive(importId, path)
   if (!data) return undefined
@@ -580,7 +621,7 @@ const readArchiveJson = async <T>(importId: string, path: string): Promise<T | u
   }
 }
 
-type Step = 'pages' | 'names' | 'keywords' | 'sequence' | 'finish'
+type Step = 'pages' | 'names' | 'keywords' | 'sequence' | 'files' | 'finish'
 
 type Progress = {
   importId: string
@@ -607,6 +648,12 @@ type Progress = {
   within?: { pageId: string; revisions: number; comments: number; keywords: number }
   /** The sort key of the last audit event written, for the same reason. */
   audit?: string
+  /**
+   * The archive's `formatVersion` when this import began, so an archive put
+   * back as another version is noticed rather than read as this one. Absent on
+   * a place saved by an earlier build.
+   */
+  formatVersion?: number
   counts: ImportCounts
 }
 
@@ -968,6 +1015,163 @@ const importPage = async (
 }
 
 // ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+/** The rows a version-3 archive carries in `files.json`; a version-2 archive carries none. */
+const fileRowsOf = async (importId: string, manifest: Manifest): Promise<ArchivePageFile[]> =>
+  carriesFiles(manifest.formatVersion) ? requireList<ArchivePageFile>(importId, FILES_PATH) : []
+
+/**
+ * The `PageFile` row, as `requestFileUpload` and `fileUrl` leave one that is
+ * ready: the archive's fields as they are, `ready`, and written by this
+ * deployment's owner like every other row an import writes.
+ */
+const pageFileRow = (row: ArchivePageFile, owner: string): Expected =>
+  compact({
+    workspaceId: WORKSPACE_ID,
+    fileId: row.fileId,
+    pageId: row.pageId,
+    name: row.name,
+    contentType: row.contentType,
+    sizeBytes: row.sizeBytes,
+    status: 'ready',
+    createdAt: row.createdAt,
+    readyAt: row.readyAt,
+    createdByActorId: owner,
+    createdByAgent: row.createdByAgent,
+  })
+
+/**
+ * What is at `files/{fileId}` in the bucket already: its size, and its SHA-256
+ * as S3 keeps it when the bytes were written with one.
+ *
+ * This function holds `ListBucket`, so a missing key answers 404.
+ */
+const bytesInPlace = async (fileId: string): Promise<{ size: number; sha256?: string } | undefined> => {
+  try {
+    const head = await s3.send(
+      new HeadObjectCommand({ Bucket: filesBucket(), Key: fileKey(fileId), ChecksumMode: 'ENABLED' }),
+    )
+    return { size: Number(head.ContentLength ?? 0), ...(head.ChecksumSHA256 ? { sha256: head.ChecksumSHA256 } : {}) }
+  } catch (error) {
+    if (isNotFound(error)) return undefined
+    throw error
+  }
+}
+
+/**
+ * Whether what is in place is these bytes: the same size, and the same SHA-256
+ * — the one S3 kept when there is one, and otherwise the bytes read and hashed.
+ */
+const sameBytesInPlace = async (
+  fileId: string,
+  found: { size: number; sha256?: string },
+  size: number,
+  base64: string,
+): Promise<boolean> => {
+  if (found.size !== size) return false
+  if (found.sha256 !== undefined) return found.sha256 === base64
+  const got = await s3.send(new GetObjectCommand({ Bucket: filesBucket(), Key: fileKey(fileId) }))
+  const data = (await got.Body?.transformToByteArray()) ?? new Uint8Array()
+  return Buffer.from(sha256Hex(data), 'hex').toString('base64') === base64
+}
+
+/**
+ * One file into the deployment: its bytes, checked against the manifest and
+ * put under `files/{fileId}` unless they are there already, then its row.
+ *
+ * **Checked here, against the manifest, because nothing before it hashed
+ * them.** The verification before the hold held these bytes to their size; a
+ * file put back, or changed, since then is caught by its SHA-256 now, before
+ * anything of it is written, and the import stops with its hold and its place
+ * where they are.
+ *
+ * **Written once.** `If-None-Match: *`, so bytes that appeared at the key
+ * between the look and the write — another invocation, or something nobody
+ * signed for — are never overwritten: they are looked at again, and taken as
+ * this import's only when they are the same bytes. Anything else at the key is
+ * somebody else's file on an id only this archive should name, and stops the
+ * run, as a row would.
+ */
+const importFile = async (
+  importId: string,
+  row: ArchivePageFile,
+  entry: ArchiveFile | undefined,
+  owner: string,
+): Promise<boolean> => {
+  const where = { importId, fileId: row.fileId, pageId: row.pageId }
+  const path = fileBytesPath(row.fileId)
+  if (!entry) {
+    // The verifier refuses this before the hold; reaching it means the
+    // manifest changed under a running import.
+    throw failure(`file ${row.fileId} is in ${FILES_PATH} and the manifest does not list ${path}`, where)
+  }
+  const data = await readArchive(importId, path)
+  if (!data) {
+    throw conflict(
+      `the archive's ${path} is not in the bucket any more. Put the archive back under ${prefixOf(importId)} and` +
+        ' invoke again',
+      where,
+    )
+  }
+  const sha256 = sha256Hex(data)
+  if (sha256 !== entry.sha256 || data.length !== entry.size || data.length !== row.sizeBytes) {
+    throw failure(
+      `file ${row.fileId}'s bytes at ${prefixOf(importId)}${path} are not the ones the archive was made with:` +
+        ` they are ${data.length} bytes with sha256 ${sha256}, and the manifest says ${entry.size} bytes with` +
+        ` sha256 ${entry.sha256}. Nothing of this file was written. Put back the archive as it was exported —` +
+        ' `pnpm export:verify` says whether a copy is — and invoke again',
+      { ...where, found: sha256, expected: entry.sha256, size: data.length },
+    )
+  }
+  const base64 = Buffer.from(sha256, 'hex').toString('base64')
+
+  const taken = (found: { size: number; sha256?: string }) =>
+    conflict(
+      `files/${row.fileId} is already in the bucket and is not this archive's bytes for it (${found.size} bytes` +
+        `${found.sha256 ? `, sha256 ${Buffer.from(found.sha256, 'base64').toString('hex')}` : ''}). Nothing here` +
+        ' overwrites a file; remove what does not belong and invoke again',
+      { ...where, foundSize: found.size },
+    )
+
+  const found = await bytesInPlace(row.fileId)
+  if (found) {
+    if (!(await sameBytesInPlace(row.fileId, found, data.length, base64))) throw taken(found)
+    console.log(JSON.stringify({ event: 'import.file_bytes_found', ...where, sizeBytes: data.length }))
+  } else {
+    try {
+      await s3.send(
+        new PutObjectCommand({
+          Bucket: filesBucket(),
+          Key: fileKey(row.fileId),
+          Body: data,
+          ContentType: row.contentType,
+          ChecksumSHA256: base64,
+          IfNoneMatch: '*',
+        }),
+      )
+      console.log(JSON.stringify({ event: 'import.file_bytes_written', ...where, sizeBytes: data.length, sha256 }))
+    } catch (error) {
+      if (!(errorName(error) === 'PreconditionFailed' || httpStatus(error) === 412)) throw error
+      const since = await bytesInPlace(row.fileId)
+      if (!since || !(await sameBytesInPlace(row.fileId, since, data.length, base64))) {
+        throw taken(since ?? { size: 0 })
+      }
+      console.log(JSON.stringify({ event: 'import.file_bytes_found', ...where, sizeBytes: data.length, raced: true }))
+    }
+  }
+
+  return putOnce({
+    variable: 'PAGE_FILE_TABLE',
+    key: { workspaceId: WORKSPACE_ID, fileId: row.fileId },
+    item: pageFileRow(row, owner),
+    what: `file ${row.fileId} on page ${row.pageId}`,
+    where,
+  })
+}
+
+// ---------------------------------------------------------------------------
 // Names, tallies, counters
 // ---------------------------------------------------------------------------
 
@@ -1065,13 +1269,14 @@ const keywordStatsOf = async (importId: string, manifest: Manifest): Promise<Key
   return rows
 }
 
-const freshProgress = (importId: string): Progress => ({
+const freshProgress = (importId: string, formatVersion: number): Progress => ({
   importId,
   startedAt: new Date().toISOString(),
   invocation: newId(),
   savedAt: new Date().toISOString(),
   step: 'pages',
   at: 0,
+  formatVersion,
   counts: zeroCounts(),
 })
 
@@ -1103,15 +1308,19 @@ const beginImport = async (
   if (manifest.formatVersion === PRE_WIKI_FORMAT_VERSION) {
     throw refuse(PRE_WIKI_REFUSAL, { reason: 'pre-wiki-format', importId, formatVersion: manifest.formatVersion })
   }
-  if (manifest.formatVersion !== FORMAT_VERSION) {
+  if (!READABLE_FORMAT_VERSIONS.includes(manifest.formatVersion)) {
     throw refuse(
       `the archive's formatVersion is ${String(manifest.formatVersion)}, which this deployment does not know` +
-        ` (it reads ${FORMAT_VERSION})`,
+        ` (it reads ${READABLE_FORMAT_VERSIONS.join(' and ')})`,
       { reason: 'unknown-format', importId, formatVersion: manifest.formatVersion },
     )
   }
 
-  const verified = await verifyArchive(async (path) => readArchive(importId, path))
+  // Every byte of every file but the files' own, which are held here to their
+  // size and hashed as they are written (see the header).
+  const verified = await verifyArchive(async (path) => readArchive(importId, path), {
+    sizeOf: (path) => archiveSize(importId, path),
+  })
   if (!verified.ok) {
     throw refuse(
       `the archive at ${prefixOf(importId)} does not verify, so nothing was written. ` +
@@ -1214,10 +1423,10 @@ const requireArchive = async (importId: string): Promise<Manifest> => {
       { reason: 'archive-missing', importId },
     )
   }
-  if (manifest.formatVersion !== FORMAT_VERSION) {
+  if (!READABLE_FORMAT_VERSIONS.includes(manifest.formatVersion)) {
     throw conflict(
-      `the archive at ${prefixOf(importId)} now reads formatVersion ${String(manifest.formatVersion)}, not the` +
-        ` ${FORMAT_VERSION} this import began with`,
+      `the archive at ${prefixOf(importId)} now reads formatVersion ${String(manifest.formatVersion)}, which` +
+        ` this deployment does not read (it reads ${READABLE_FORMAT_VERSIONS.join(' and ')})`,
       { reason: 'unknown-format', importId },
     )
   }
@@ -1277,7 +1486,7 @@ const finishSettling = async (
     )
   }
 
-  const progress = freshProgress(importId)
+  const progress = freshProgress(importId, manifest.formatVersion)
   progress.invocation = owner
   const etag = await saveProgress(progress, undefined)
   console.log(JSON.stringify({ event: 'import.started', importId, pages: pageIdsOf(manifest.files).length }))
@@ -1339,7 +1548,7 @@ const continueImport = async (
   // deployment itself, so a lost `progress.json` costs a walk from the start
   // rather than the import.
   console.log(JSON.stringify({ event: 'import.progress_rebuilt', importId }))
-  const fresh = freshProgress(importId)
+  const fresh = freshProgress(importId, manifest.formatVersion)
   fresh.invocation = owner
   return proceed({ progress: fresh, etag: undefined }, manifest, owner, deadline)
 }
@@ -1366,6 +1575,15 @@ const proceed = async (
   const { importId } = progress
   let etag = saved.etag
   let written = 0
+
+  if (progress.formatVersion !== undefined && progress.formatVersion !== manifest.formatVersion) {
+    throw conflict(
+      `the archive at ${prefixOf(importId)} now reads formatVersion ${String(manifest.formatVersion)}, not the` +
+        ` ${progress.formatVersion} this import began with. Put back the archive it began with and invoke again`,
+      { reason: 'format-changed', importId, began: progress.formatVersion, now: manifest.formatVersion },
+    )
+  }
+  progress.counts.files ??= 0
 
   const save = async () => {
     await assertStillImporting(importId, owner)
@@ -1468,6 +1686,20 @@ const proceed = async (
       'sequences',
     )
     if (!done) return suspended(progress, written)
+    if (!(await advance('files'))) return suspended(progress, written)
+  }
+
+  if (progress.step === 'files') {
+    // After the pages, so that every file's page is there to serve it from.
+    const rows = await fileRowsOf(importId, manifest)
+    const ownerId = await soleOwner()
+    const listed = new Map(manifest.files.map((entry) => [entry.path, entry]))
+    const done = await writeList(
+      rows,
+      (row) => importFile(importId, row, listed.get(fileBytesPath(row.fileId)), ownerId),
+      'files',
+    )
+    if (!done) return suspended(progress, written)
     if (!(await advance('finish'))) return suspended(progress, written)
   }
 
@@ -1476,7 +1708,7 @@ const proceed = async (
   await restoreWorkspace(progress, ownerId)
   // The last question, and the one that does not depend on having fenced every
   // writer: is this deployment the archive and nothing else?
-  await assertNothingOutsideArchive(progress, manifest)
+  await assertNothingOutsideArchive(progress, manifest, ownerId)
   await save()
 
   try {
@@ -1605,8 +1837,10 @@ const workspaceRows = async (variable: string, projection?: string): Promise<Rec
  *   issue number or a seeding that finished here is a row that differs.
  * - **`KeywordStat`**: exactly the keywords this import counted, each still at
  *   the `version` it was written with, which any live tally would have moved.
+ * - **`PageFile`**: exactly the archive's rows, as this import writes them. A
+ *   file requested while the import ran is a row the archive does not carry.
  */
-const assertNothingOutsideArchive = async (progress: Progress, manifest: Manifest): Promise<void> => {
+const assertNothingOutsideArchive = async (progress: Progress, manifest: Manifest, owner: string): Promise<void> => {
   const { importId } = progress
   const extra: string[] = []
 
@@ -1640,6 +1874,15 @@ const assertNothingOutsideArchive = async (progress: Progress, manifest: Manifes
   for (const row of await workspaceRows('KEYWORD_STAT_TABLE')) {
     const keyword = String(row.keyword)
     if (!keywords.has(keyword) || row.version !== 1) extra.push(`the tally for ${keyword}`)
+  }
+
+  const files = new Map((await fileRowsOf(importId, manifest)).map((row) => [row.fileId, pageFileRow(row, owner)]))
+  for (const row of await workspaceRows('PAGE_FILE_TABLE')) {
+    const fileId = String(row.fileId)
+    const expected = files.get(fileId)
+    if (!expected || rowStep(`file ${fileId}`, expected, row).do !== 'done') {
+      extra.push(`the file ${fileId}, on page ${String(row.pageId)}`)
+    }
   }
 
   if (extra.length === 0) return
