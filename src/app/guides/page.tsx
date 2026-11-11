@@ -4,6 +4,7 @@ import Link from 'next/link'
 import { useEffect, useState } from 'react'
 
 import { Chrome } from '@/lib/chrome'
+import { LegacyNotice } from '@/lib/legacy-notice'
 import { client } from '@/lib/client'
 import { useT } from '@/lib/locale'
 import { Markdown } from '@/lib/markdown'
@@ -86,6 +87,7 @@ await load()
 
   return (
     <Chrome title="Guides" wide>
+      <LegacyNotice kind="guides" />
       <p className="lede">
         Every session that connects is given these before it does anything. Describe conventions —
         where things live, how titles are formed, what a research note contains — not content.

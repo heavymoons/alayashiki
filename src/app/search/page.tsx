@@ -4,6 +4,7 @@ import Link from 'next/link'
 import { useEffect, useRef, useState } from 'react'
 
 import { Chrome } from '@/lib/chrome'
+import { LegacyNotice } from '@/lib/legacy-notice'
 import { client } from '@/lib/client'
 import { canLoadMore, empty, isCurrent, settle, type Answer, type Shown } from '@/lib/listing'
 import { Markdown } from '@/lib/markdown'
@@ -273,6 +274,7 @@ export default function Search() {
 
   return (
     <Chrome title={t('nav.search')} wide>
+      <LegacyNotice />
       <form
         onSubmit={(e) => {
           e.preventDefault()

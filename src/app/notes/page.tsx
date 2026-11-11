@@ -4,6 +4,7 @@ import Link from 'next/link'
 import { useEffect, useRef, useState } from 'react'
 
 import { Chrome } from '@/lib/chrome'
+import { LegacyNotice } from '@/lib/legacy-notice'
 import { Markdown } from '@/lib/markdown'
 import { client } from '@/lib/client'
 import { formatMoment } from '@/lib/dates'
@@ -284,6 +285,7 @@ await load()
 
   return (
     <Chrome title={t('nav.notes')} wide>
+      <LegacyNotice />
       <form onSubmit={save}>
         <label>
           Title

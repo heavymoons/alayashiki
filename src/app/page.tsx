@@ -327,7 +327,7 @@ export default function Home() {
       !servedFrom.endsWith(`.${relyingParty}`)
 
     return (
-      <Chrome title="Home">
+      <Chrome title={t('nav.accountScreen')}>
         {/* The workspace's own Home page, which every agent reads at the start
             of a session (#129). This screen is the account's, and stays so. */}
         {status.viewer ? (
