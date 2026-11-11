@@ -214,6 +214,12 @@ describe.skipIf(!available)('an export of a whole workspace', () => {
     const before = fx.fake.events.length
     const again = await fx.runExport({ mode: 'export', exportId: referenceId }, Date.now() + 60_000)
     expect(again).toMatchObject({ complete: true, phase: 'exported' })
+    // The same counts the finishing answer had, read back from the manifest,
+    // so a retry after a lost answer still says what the archive holds.
+    expect(again.counts).toEqual(
+      (JSON.parse(archiveOf(fx, referenceId).get('manifest.json')!.toString('utf8')) as { counts: unknown }).counts,
+    )
+    expect(again.filesNotCarried).toBeUndefined()
     expect(fx.fake.events.slice(before).filter((event) => event.operation !== 'head' && event.operation !== 'get')).toEqual([])
   })
 

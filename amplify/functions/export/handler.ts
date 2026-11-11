@@ -1128,6 +1128,68 @@ const beginHeld = async (
   return proceed({ progress, etag }, deadline, owner, acceptMissingFiles)
 }
 
+/**
+ * The answer to an export that has already finished, read back from the
+ * archive it wrote.
+ *
+ * The answer that finished it can be lost — a dropped connection, a client
+ * that timed out — and the way to recover is to invoke again with the same
+ * exportId. That second answer has to say what the first one said, above all
+ * which files the archive does not carry: an export completed with
+ * `acceptMissingFiles` that answers a retry with a bare `complete: true` reads
+ * as a whole backup, and the gap is found only when somebody restores from it.
+ *
+ * Read from the manifest and `files-not-carried.json`, not from the place file:
+ * those are what was delivered, the ones an import will read, and the place is
+ * only how this function got there.
+ */
+const finishedAnswer = async (exportId: string): Promise<ExportResult> => {
+  const manifest = await readArchiveJson<Manifest>(exportId, MANIFEST_PATH)
+  if (!manifest) {
+    throw failure(
+      `export ${exportId} is recorded as exported, but its manifest is not in the bucket; ` +
+        `invoke { mode: "delete", exportId: "${exportId}" } and export again`,
+      { exportId, reason: 'manifest-missing' },
+    )
+  }
+  const listed = manifest.files.some((file) => file.path === FILES_NOT_CARRIED_PATH)
+  const notCarried = listed
+    ? ((await readArchiveJson<ArchiveFileNotCarried[]>(exportId, FILES_NOT_CARRIED_PATH)) ?? [])
+    : []
+  if (listed && notCarried.length !== (manifest.counts.filesNotCarried ?? 0)) {
+    throw failure(
+      `export ${exportId}'s ${FILES_NOT_CARRIED_PATH} does not match its manifest; ` +
+        `invoke { mode: "delete", exportId: "${exportId}" } and export again`,
+      { exportId, reason: 'not-carried-mismatch' },
+    )
+  }
+  const missing = notCarried.filter(isMissingFile)
+  if (missing.length > 0) {
+    console.error(
+      JSON.stringify({ event: 'export.finished_incomplete', exportId, filesMissing: missing.length }),
+    )
+  }
+  return {
+    complete: true,
+    mode: 'export',
+    exportId,
+    phase: 'exported',
+    counts: manifest.counts,
+    ...(notCarried.length > 0 ? { filesNotCarried: notCarried } : {}),
+  }
+}
+
+/** A JSON file of this export's archive, or undefined when it is not there. */
+const readArchiveJson = async <T,>(exportId: string, path: string): Promise<T | undefined> => {
+  try {
+    const got = await s3.send(new GetObjectCommand({ Bucket: bucket(), Key: `${prefixOf(exportId)}${path}` }))
+    return JSON.parse((await got.Body?.transformToString('utf-8')) ?? '') as T
+  } catch (error) {
+    if (isNotFound(error)) return undefined
+    throw error
+  }
+}
+
 const continueExport = async (
   exportId: string,
   deadline: number,
@@ -1142,9 +1204,7 @@ const continueExport = async (
       { reason: 'not-held', exportId, hold },
     )
   }
-  if (hold.transferPhase === 'exported') {
-    return { complete: true, mode: 'export', exportId, phase: 'exported' }
-  }
+  if (hold.transferPhase === 'exported') return finishedAnswer(exportId)
   if (hold.transferPhase === 'deleting') {
     throw refuse(
       `export ${exportId} is being deleted; invoke { mode: "delete", exportId: "${exportId}" } to finish that`,

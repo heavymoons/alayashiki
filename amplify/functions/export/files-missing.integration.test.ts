@@ -207,6 +207,30 @@ describe.skipIf(!available)('a ready file whose bytes are missing', () => {
     )
   }, 240_000)
 
+  /**
+   * The answer that finished it can be lost — a dropped connection, a client
+   * that gave up — and the way back is to invoke again with the same id. That
+   * answer must still say the archive is incomplete, or the retry reads as a
+   * whole backup and the gap is found only at the restore.
+   */
+  it('says the same when the finished answer is lost and the export is invoked again', async () => {
+    const before = source.fake.events.length
+    // Without the flag, as a retry that only knows the id would send it.
+    const again = await source.runExport({ mode: 'export', exportId }, Date.now() + 60_000)
+    const manifest = json<Manifest>(archive, 'manifest.json')
+    expect(again).toMatchObject({ complete: true, phase: 'exported', exportId })
+    expect(again.counts).toEqual(manifest.counts)
+    expect(again.counts).toMatchObject({ filesMissing: 2, filesNotCarried: 3 })
+    expect(again.filesNotCarried).toEqual(json<ArchiveFileNotCarried[]>(archive, FILES_NOT_CARRIED_PATH))
+    expect((again.filesNotCarried ?? []).filter(isMissingFile).map((entry) => entry.name).sort()).toEqual([
+      'gone.png',
+      'odd.bin',
+    ])
+    // Read back, never written: the archive and the hold are as they were.
+    expect(source.fake.events.slice(before).filter((event) => event.operation !== 'get' && event.operation !== 'head')).toEqual([])
+    expect(await workspaceRow(source)).toMatchObject({ transferPhase: 'exported' })
+  }, 60_000)
+
   it('is INCOMPLETE to export:verify, exit 3, and passes with --accept-missing', () => {
     const strict = exportVerify(archive)
     expect(strict.status).toBe(3)
