@@ -12,93 +12,75 @@ import { useViewer } from '@/lib/viewer'
 
 type Scope = 'workspace' | 'personal'
 
+type Guide = { content: string; truncated: boolean }
+
 /**
- * The two guides, as they were kept before the wiki.
+ * The two guides, as they were kept before the wiki — to read, not to edit.
  *
  * They used to be what a session was told about this workspace at connection.
  * Since the MCP surface became the page tools (#123), what a session is given
- * is the `Home` page instead, and nothing reads these any more. They stay
- * readable and editable until the tables from before the wiki go (#117 §10),
- * and this screen says so rather than describing the delivery that stopped.
+ * is the `Home` page instead, and nothing reads these any more. They are kept
+ * until the tables from before the wiki go (#117 §10), and this screen only
+ * shows them (#148).
+ *
+ * It has no save. `orient` sends a guide cut at its cap, and before it has
+ * answered — or when it fails — the form would hold nothing at all, so a save
+ * from here could replace a stored guide with its beginning or with an empty
+ * one. Conventions are edited on the Home page now.
  */
 export default function Guides() {
   const viewer = useViewer()
   const t = useT()
   const [scope, setScope] = useState<Scope>('workspace')
-  const [content, setContent] = useState('')
-  const [saved, setSaved] = useState<Record<Scope, string>>({ workspace: '', personal: '' })
-  /**
-   * Which guides `orient` sent cut short. What it sends stops at the cap, so a
-   * save from this form would replace the whole guide with its beginning and
-   * lose the rest: a truncated guide is shown, never saved from here.
-   */
-  const [truncated, setTruncated] = useState<Record<Scope, boolean>>({ workspace: false, personal: false })
+  /** Null until `orient` has answered: nothing is drawn as a guide before then. */
+  const [guides, setGuides] = useState<Record<Scope, Guide> | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
 
   useEffect(() => {
     if (!viewer) return
+    let current = true
     void (async () => {
-await load()
-    })()
-  }, [viewer])
-
-  const load = async () => {
-    const { data, errors } = await client.queries.orient({ limit: 1 })
-    if (errors?.length) {
-      setError(errors[0]?.message ?? 'orient failed')
-      return
-    }
-    const next = {
-      workspace: data?.workspaceGuide?.content ?? '',
-      personal: data?.personalGuide?.content ?? '',
-    }
-    setSaved(next)
-    setContent(next[scope])
-    setTruncated({
-      workspace: Boolean(data?.workspaceGuide?.truncated),
-      personal: Boolean(data?.personalGuide?.truncated),
-    })
-  }
-
-  const show = (next: Scope) => {
-    setScope(next)
-    setContent(saved[next])
-    setError(null)
-  }
-
-  const save = async (event: React.FormEvent) => {
-    event.preventDefault()
-    // The button is disabled too; this holds if a form is submitted another way.
-    if (truncated[scope]) return
-    setError(null)
-    setBusy(true)
-    try {
-      const { errors } = await client.mutations.saveGuide({ scope, content })
-      if (errors?.length) {
-        setError(errors[0]?.message ?? 'saveGuide failed')
-        return
+      try {
+        const { data, errors } = await client.queries.orient({ limit: 1 })
+        if (!current) return
+        if (errors?.length) {
+          console.error('reading the old guides failed', errors)
+          setError(errors[0]?.message ?? 'orient failed')
+          return
+        }
+        setGuides({
+          workspace: {
+            content: data?.workspaceGuide?.content ?? '',
+            truncated: Boolean(data?.workspaceGuide?.truncated),
+          },
+          personal: {
+            content: data?.personalGuide?.content ?? '',
+            truncated: Boolean(data?.personalGuide?.truncated),
+          },
+        })
+      } catch (cause) {
+        console.error('reading the old guides failed', cause)
+        if (current) setError(cause instanceof Error ? cause.message : 'orient failed')
       }
-      await load()
-    } finally {
-      setBusy(false)
+    })()
+    return () => {
+      current = false
     }
-  }
+  }, [viewer])
 
   if (!viewer) {
     return (
       <main className="shell">
-        <p>
-          Your account exists but has not been admitted to this workspace yet. An administrator
-          approves it from the members screen; nothing here answers until then.
-        </p>
-        <Link href="/">Back</Link>
+        <p>{t('common.notMember')}</p>
+        <Link href="/">{t('common.back')}</Link>
       </main>
     )
   }
 
+  const shown = guides?.[scope]
+
   return (
-    <Chrome title="Guides" wide>
+    <Chrome title={t('guides.title')} wide>
       <LegacyNotice kind="guides" />
       <p className="lede">{t('guides.lede')}</p>
 
@@ -108,44 +90,31 @@ await load()
             key={which}
             type="button"
             className={which === scope ? undefined : 'link'}
-            onClick={() => show(which)}
+            onClick={() => setScope(which)}
           >
-            {which === 'workspace' ? 'Workspace' : 'Mine'}
+            {t(which === 'workspace' ? 'guides.workspace' : 'guides.personal')}
           </button>
         ))}
       </nav>
 
-      <p className="hint">
-        {t(scope === 'workspace' ? 'guides.workspaceHint' : 'guides.personalHint')}
-      </p>
-
-      <form onSubmit={save}>
-        <label>
-          Content
-          <textarea
-            rows={14}
-            value={content}
-            readOnly={truncated[scope]}
-            onChange={(e) => setContent(e.target.value)}
-          />
-        </label>
-        <button type="submit" disabled={busy || truncated[scope]}>
-          {busy ? '…' : t('common.save')}
-        </button>
-      </form>
-
-      {truncated[scope] ? (
-        <p className="warn" role="status">
-          {t('guides.truncated')}
-        </p>
-      ) : null}
+      <p className="hint">{t(scope === 'workspace' ? 'guides.workspaceHint' : 'guides.personalHint')}</p>
 
       {error ? <p className="error">{error}</p> : null}
 
-      <section className="detail">
-        <h2>Preview</h2>
-        <Markdown text={content} />
-      </section>
+      {shown ? (
+        <>
+          {shown.truncated ? (
+            <p className="warn" role="status">
+              {t('guides.truncated')}
+            </p>
+          ) : null}
+          <section className="detail">
+            {shown.content.trim() === '' ? <p className="hint">{t('guides.empty')}</p> : <Markdown text={shown.content} />}
+          </section>
+        </>
+      ) : error ? null : (
+        <p className="hint">{t('common.loading')}</p>
+      )}
     </Chrome>
   )
 }
