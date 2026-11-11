@@ -419,9 +419,27 @@ a new deployment. Protection on the tables would turn the replacement above into
 rather than lost rows, which is worth something; it would also make the teardown this repository
 documents — delete the app in the console — stop half way with a stack nobody can remove, and there
 is no reliable way here to apply it to a branch and not to a sandbox, where `pnpm sandbox:delete`
-needs the tables to go. So it is left off, and belongs with point-in-time recovery
-([#67](https://github.com/heavymoons/alayashiki/issues/67)), which is what would make a protected
-table restorable rather than merely undeletable.
+needs the tables to go. So it is left off.
+
+**Every table has point-in-time recovery** ([#85](https://github.com/heavymoons/alayashiki/issues/85)):
+`backend.ts` turns it on for every table the schema declares, so a model added later is covered
+too, and the table manager applies it in place — no key or index changes, nothing is replaced. It
+is what a wrong write or a wrong delete is undone with: any table can be restored to a second within
+the last 35 days. It is billed on the size of the tables, which for one person is cents a month.
+It does not replace the export: it lives in the same account, and goes with the tables when the
+app or the sandbox is deleted.
+
+**A restore makes a new table beside the old one**; it does not roll the live table back.
+
+```sh
+aws dynamodb restore-table-to-point-in-time \
+  --source-table-name <the table Amplify deployed for the model> \
+  --target-table-name <a new name> --restore-date-time <when>
+```
+
+Then read what you need out of the restored table and write it back into the live one, or compare
+the two. The app keeps reading the table Amplify deployed; nothing points at the restored one.
+Delete the restored table when you are done, since it is billed like any other.
 
 Two rules are worth keeping in mind while editing
 [amplify/data/resource.ts](amplify/data/resource.ts):

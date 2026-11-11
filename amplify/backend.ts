@@ -200,6 +200,26 @@ cfnUserPoolClient.explicitAuthFlows = [
 const tables = backend.data.resources.tables
 
 /**
+ * Point-in-time recovery on every table the schema declares (#85, #67).
+ *
+ * The rows are the workspace: pages, their revisions and threads, names, the
+ * issue counter, members, keys, audit. Nothing else kept them — no deletion
+ * protection, and the export is run by hand — so a wrong write or a wrong
+ * delete was for good. With this, any table can be restored to a second within
+ * the last 35 days, into a new table beside it. It is the cheap half of a
+ * backup: billed on the size of the table, which for one person is cents a
+ * month. The other half, a copy outside the account, is still the export.
+ *
+ * In place on an existing table: the table manager applies it with
+ * `updateContinuousBackups`, and it touches no key and no index, so nothing is
+ * replaced. Every table rather than a list, so a model added later is covered
+ * without anyone remembering to add it here.
+ */
+for (const table of Object.values(backend.data.resources.cfnResources.amplifyDynamoDbTables)) {
+  table.pointInTimeRecoveryEnabled = true
+}
+
+/**
  * Index reads need granting separately.
  *
  * `grantReadWriteData` covers the table's own ARN; a secondary index is a
