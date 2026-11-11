@@ -378,3 +378,28 @@ describe('what each tool tells an agent', () => {
     for (const tool of tools) expect(tool.description).toContain('the word before the colon')
   })
 })
+
+/**
+ * A bare `#12` is indexed as this wiki's issue 12, and records of work kept
+ * elsewhere were writing "PR #152" for GitHub's numbers — which filed them
+ * under whatever issue here had that number (#170). write_page is where the
+ * writer is when it matters, so it says how to write another tracker's number,
+ * and every way it offers has to be one the index really leaves alone.
+ */
+describe('another tracker’s number, as write_page tells it', () => {
+  it('is told: a bare #12 links this wiki’s issue, and how to write one from elsewhere', () => {
+    const description = toolByName.get('write_page')!.description
+    expect(description).toContain("A bare #12 is a link too, to this wiki's issue 12")
+    expect(description).toContain('owner/repo#12')
+  })
+
+  it('is true: each way it offers links nothing, and the bare number does', async () => {
+    const { extractKeywords } = await import('../../shared/wikitext')
+    expect(extractKeywords('reviewed PR #152')).toEqual(['#152'])
+    expect(
+      extractKeywords(
+        'reviewed heavymoons/alayashiki#152, https://github.com/heavymoons/alayashiki/pull/152 and `#152`',
+      ),
+    ).toEqual([])
+  })
+})
