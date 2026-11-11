@@ -344,6 +344,12 @@ pnpm install
 処理できる index 変更は1つで、大きな backfill には時間がかかります。第一slice の実装中は sandbox の
 データを使い捨てと考え、キーの形を変えたら作り直してください。
 
+**model を外すと、そのテーブルが行ごと消えます。** sandbox でもブランチでも同じです。model のテーブルは
+`Custom::AmplifyDynamoDBTable` で、削除保護が無ければ削除の設定は `DESTROY` です。wiki より前のモデルの
+13 のテーブルはこうして消しました（[#159](https://github.com/heavymoons/alayashiki/issues/159)）——
+データを移し終えたあとに、それだけの変更として。その変更のテンプレートの差分が、その13のテーブルだけ
+であることを読めるようにするためです。
+
 **テーブルには削除保護を付けず、バケットはアプリより長く残します。** 両者をあえて違う設定にしています。
 `defineStorage` に `keepOnDelete` を渡しているので、アプリを削除してもファイルのバイト列と `exports/` の
 archive は残ります。archive は、新しい deployment へ読み戻せる唯一のものです。テーブル側に削除保護を
@@ -550,7 +556,7 @@ request のぶんの余裕です——だけ待てば「もう走っている wr
 | --- | --- |
 | **移る** | 削除したものを含むすべてのページと、その本文を含む版の履歴の全部／隠したものを含むすべてのコメントと出来事／各ページが各キーワードにリンクし始めた時刻／名前の行／issue の採番と、種ページを置き終えたかどうか／監査記録／workspace が自分を何と呼んでいるか（label・purpose・扱うプロジェクト） |
 | **作り直す** | すべての index キー／ページの snippet・サイズ・キーワードの cache・コメント数／posting list（`PageKeyword`、各ページの現在の版から）／キーワードの集計（`KeywordStat`）——すべて import 自身が |
-| **移らない** | wiki 以前のモデル（`Object` とその facet、それらの版とバイト列）／メンバーと、誰が属していたかの記録／API key／bootstrap／workspace の `ref`・`treeVersion`・admin 数／その他すべての運用状態 |
+| **移らない** | wiki 以前のモデル（テーブルごと外しました、#159）／メンバーと、誰が属していたかの記録／API key／bootstrap／workspace の `ref`・`treeVersion`・admin 数／その他すべての運用状態 |
 
 **archive は、DynamoDB が持つ行そのものではなく論理形です。** 2行目はまるごとそのことです。index キーは
 archive に書きません。`wsUpdatedSk`・`typeStatusPk`・`keywordPk` などは、writer が使うのと同じキー生成関数から

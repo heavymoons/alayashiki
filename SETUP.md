@@ -363,8 +363,17 @@ into an issue. If something in the old data is still needed, read it and write i
 `/search` and `/guides` go, and so do the object fields of the API, the `artifacts` and
 `backfill-blobs` functions and the sweep's passes over the old bytes and tasks. **Read what you
 still need on those screens before you upgrade past it.** The tables stay in the schema, and their
-rows stay where they are, until a later release removes them; the bucket and its bytes under
-`committed/`, `content/`, `pending/` and `ephemeral/` stay too.
+rows stay where they are, until the next release; the bucket and its bytes under `committed/`,
+`content/`, `pending/` and `ephemeral/` stay too.
+
+**The release after that deletes the old tables, and it cannot be undone.** Thirteen models leave
+the schema — `Object`, `ObjectRevision`, `TaskFacet`, `FileFacet`, `Artifact`, `ObjectBlob`,
+`ObjectTag`, `FindingCurrent`, `TagPair`, `TagStat`, `BackfillState`, `SweepCursor` and
+`CleanupJob` — and deploying it deletes their tables with every row in them: they carry no deletion
+protection and no point-in-time recovery, and no export carries them. **Take out whatever you still
+want from them before you deploy it.** The other fourteen tables are not touched, and neither is
+the bucket: its bytes under `committed/`, `content/`, `pending/` and `ephemeral/` stay until
+somebody who has looked at them removes them.
 
 **Rewrite the old tool names wherever an agent reads them.** A `CLAUDE.md` or an `AGENTS.md` that
 says to call `find_context`, `record_finding`, `capture` or any of the other old tools now sends an

@@ -11,6 +11,7 @@ import { Topic } from 'aws-cdk-lib/aws-sns'
 import { EmailSubscription } from 'aws-cdk-lib/aws-sns-subscriptions'
 
 import { auth } from './auth/resource'
+import { KEYWORD_RECOUNT_PLACE } from './shared/constants'
 import { alarmEmail, relyingPartyId } from './shared/deployment'
 import { lifecycleRules } from './shared/lifecycle'
 import { postConfirmation } from './auth/post-confirmation/resource'
@@ -430,26 +431,6 @@ cfnBucket.versioningConfiguration = { status: 'Enabled' }
 cfnBucket.lifecycleConfiguration = { rules: lifecycleRules() }
 
 /**
- * The artifact row goes when its bytes do. Kept while the table is (#159):
- * a table property, and changing it would change the table.
- *
- * Epoch seconds in a Number, which is the only thing a TTL understands —
- * against a string, or against milliseconds, it is accepted and then silently
- * never fires. `expiresAt` beside it is an ISO string meaning something else
- * entirely (the hour a reservation has to commit in), which is why this is a
- * second attribute and not a reuse of that one.
- *
- * Permanent artifacts carry no such attribute and so are never swept. Nothing
- * reads this to decide whether bytes may be handed out: DynamoDB deletes within
- * a couple of days of the moment named, and "within a couple of days" is not a
- * deadline anybody can be told.
- */
-backend.data.resources.cfnResources.amplifyDynamoDbTables['Artifact']!.timeToLiveAttribute = {
-  attributeName: 'expiresAtEpoch',
-  enabled: true,
-}
-
-/**
  * The sweep's two passes, and nothing of the model from before the wiki.
  *
  * The first catches up keyword indexes a page's writer left behind:
@@ -482,7 +463,7 @@ backend.reconcile.resources.lambda.addToRolePolicy(
 
 /*
  * `GetItem` for the one look at the import hold the catch-up asks before
- * sending (#121). It never writes the row.
+ * sending (#121), and for where the keyword recount carries on from.
  */
 backend.reconcile.addEnvironment('WORKSPACE_TABLE', tables['Workspace']!.tableName)
 backend.reconcile.resources.lambda.addToRolePolicy(
@@ -491,10 +472,32 @@ backend.reconcile.resources.lambda.addToRolePolicy(
     resources: [tables['Workspace']!.tableArn],
   }),
 )
-
-// The place the keyword recount carries on from between runs.
-backend.reconcile.addEnvironment('SWEEP_CURSOR_TABLE', tables['SweepCursor']!.tableName)
-tables['SweepCursor']!.grantReadWriteData(backend.reconcile.resources.lambda)
+/*
+ * `UpdateItem` on that row for one attribute: where the keyword recount
+ * carries on from, `KEYWORD_RECOUNT_PLACE`, which the sweep sets when its share
+ * runs out and removes when it reaches the end (#159).
+ *
+ * The row also holds `adminCount` — what stops the last admin being removed —
+ * and the transfer hold an export or an import fences every writer with. The
+ * sweep must never write either, and an unconditioned `UpdateItem` here would
+ * let it write both. So the grant is the attribute-level pattern AWS documents
+ * for an `UpdateItem`-only statement: every attribute the request names must be
+ * the key or the place (the key has to be listed, or no request on the row is
+ * allowed at all), and `ReturnValues` may not be `ALL_OLD` or `ALL_NEW`, which
+ * would hand back the attributes it may not name. `StringEquals` rather than
+ * `IfExists` because an `UpdateItem` always carries `ReturnValues` (`NONE`
+ * when unset). No `PutItem` and no `DeleteItem`: either replaces the whole row.
+ */
+backend.reconcile.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:UpdateItem'],
+    resources: [tables['Workspace']!.tableArn],
+    conditions: {
+      'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['workspaceId', KEYWORD_RECOUNT_PLACE] },
+      StringEquals: { 'dynamodb:ReturnValues': ['NONE', 'UPDATED_OLD', 'UPDATED_NEW'] },
+    },
+  }),
+)
 
 /**
  * The export: reads every page of a personal workspace, writes it under

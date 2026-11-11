@@ -345,8 +345,15 @@ MCP のツールがページに移る版（#127）から、**オブジェクト�
 `/notes`、`/tasks`、`/files`、`/search`、`/guides` がなくなり、API のオブジェクトのフィールド、
 `artifacts` と `backfill-blobs` の関数、sweep のうち旧のバイト列とタスクを扱うパスもなくなります。
 **まだ要るものは、その版より先に上げる前に、それらの画面で読んでおいてください。** テーブルはスキーマに、
-その行もそのまま、後の版で外すまで残ります。バケットと、`committed/`、`content/`、`pending/`、
+その行もそのまま、次の版まで残ります。バケットと、`committed/`、`content/`、`pending/`、
 `ephemeral/` の下のバイト列も残ります。
+
+**その次の版で旧テーブルを消します。取り消しはできません。** 13 の model——`Object`、`ObjectRevision`、
+`TaskFacet`、`FileFacet`、`Artifact`、`ObjectBlob`、`ObjectTag`、`FindingCurrent`、`TagPair`、`TagStat`、
+`BackfillState`、`SweepCursor`、`CleanupJob`——をスキーマから外し、デプロイするとそのテーブルが行ごと
+消えます。削除保護も point-in-time recovery も無く、どの export もこれらを運びません。**まだ要るものは、
+デプロイする前に取り出してください。** 残りの14のテーブルには触れません。バケットにも触れません。
+`committed/`、`content/`、`pending/`、`ephemeral/` の下のバイト列は、中身を確かめた人が消すまで残ります。
 
 **エージェントが読む場所にある旧ツールの名前を書き換えてください。** `find_context`、
 `record_finding`、`capture` などの旧ツールを呼べと書いた `CLAUDE.md` や `AGENTS.md` は、エージェントを

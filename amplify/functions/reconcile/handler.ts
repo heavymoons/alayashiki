@@ -1,14 +1,12 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
-import {
-  DeleteCommand,
-  DynamoDBDocumentClient,
-  GetCommand,
-  PutCommand,
-  QueryCommand,
-  UpdateCommand,
-} from '@aws-sdk/lib-dynamodb'
+import { DynamoDBDocumentClient, GetCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
 
-import { KEYWORD_RECOUNT_GRACE_MS, WORKSPACE_ID, WRITE_REQUEST_TIMEOUT_SECONDS } from '../../shared/constants'
+import {
+  KEYWORD_RECOUNT_GRACE_MS,
+  KEYWORD_RECOUNT_PLACE,
+  WORKSPACE_ID,
+  WRITE_REQUEST_TIMEOUT_SECONDS,
+} from '../../shared/constants'
 import { isItemCollision, retryingCollisions } from '../shared/conflict'
 import { convergeKeywords, importGate, settleKeywordStat } from '../shared/pages'
 import { ISSUE_KEYWORD, indexPendingPk, keywordPk } from '../../shared/keys'
@@ -99,31 +97,6 @@ const table = (variable: string): string => {
   return name
 }
 
-/** Where a partition walk carries on from: the last key it finished, which is a key. */
-const readVocabularyCursor = async (sweep: string): Promise<string | undefined> => {
-  const { Item } = await db.send(
-    new GetCommand({
-      TableName: table('SWEEP_CURSOR_TABLE'),
-      Key: { sweep },
-      ConsistentRead: true,
-    }),
-  )
-  return Item?.keyMarker ? String(Item.keyMarker) : undefined
-}
-
-const saveVocabularyCursor = async (sweep: string, keyMarker: string): Promise<void> => {
-  await db.send(
-    new PutCommand({
-      TableName: table('SWEEP_CURSOR_TABLE'),
-      Item: { sweep, keyMarker, updatedAt: new Date().toISOString(), __typename: 'SweepCursor' },
-    }),
-  )
-}
-
-const clearVocabularyCursor = async (sweep: string): Promise<void> => {
-  await db.send(new DeleteCommand({ TableName: table('SWEEP_CURSOR_TABLE'), Key: { sweep } }))
-}
-
 /**
  * Pages whose keyword index never caught up with their current revision.
  *
@@ -204,8 +177,55 @@ export const collectPendingIndexes = async (
   return { indexed, rowsFailed, drained: true }
 }
 
-/** The place the keyword recount keeps between runs. */
-const KEYWORD_RECOUNT_SWEEP = 'keywordstat'
+/**
+ * Where the keyword recount carries on from (`KEYWORD_RECOUNT_PLACE`, on the
+ * `Workspace` row). Both writes name that attribute and nothing else, are
+ * conditioned on the row existing so neither can create one, and are never a
+ * `PutItem`: the row also holds `adminCount` and the transfer hold, which the
+ * sweep must never write — and `backend.ts` grants it no more than this.
+ */
+const readKeywordRecountPlace = async (): Promise<string | undefined> => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: table('WORKSPACE_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID },
+      ProjectionExpression: '#place',
+      ExpressionAttributeNames: { '#place': KEYWORD_RECOUNT_PLACE },
+      ConsistentRead: true,
+    }),
+  )
+  const place = Item?.[KEYWORD_RECOUNT_PLACE]
+  return typeof place === 'string' && place ? place : undefined
+}
+
+/** `SET` the place to `keyword`, or `REMOVE` it when there is none. */
+const writeKeywordRecountPlace = async (keyword: string | undefined): Promise<void> => {
+  try {
+    await retryingCollisions('keep the keyword recount place', isItemCollision, () =>
+      db.send(
+        new UpdateCommand({
+          TableName: table('WORKSPACE_TABLE'),
+          Key: { workspaceId: WORKSPACE_ID },
+          UpdateExpression: keyword === undefined ? 'REMOVE #place' : 'SET #place = :place',
+          ConditionExpression: 'attribute_exists(workspaceId)',
+          ExpressionAttributeNames: { '#place': KEYWORD_RECOUNT_PLACE },
+          ...(keyword === undefined ? {} : { ExpressionAttributeValues: { ':place': keyword } }),
+          // Said rather than left to the default: the grant requires it to be one
+          // that hands back nothing but what this names.
+          ReturnValues: 'NONE',
+        }),
+      ),
+    )
+  } catch (error) {
+    // No workspace row: nothing to keep the place on, and nothing to create.
+    // The tallies this run looked at are done; the next run starts from the top.
+    if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
+      console.error(JSON.stringify({ event: 'reconcile.keyword_place_unkept', keyword: keyword ?? null }))
+      return
+    }
+    throw error
+  }
+}
 
 /** How many `PageKeyword` rows name a keyword, counted on `byKeyword`. */
 const keywordRowCount = async (keyword: string): Promise<number> => {
@@ -263,6 +283,16 @@ const keywordRowCount = async (keyword: string): Promise<number> => {
  * shows fewer rows than there are, never a count that moved without
  * `version` moving.
  *
+ * **A run carries on where the last one stopped.** A run that runs out of time
+ * keeps the last keyword it finished in `KEYWORD_RECOUNT_PLACE` and says so —
+ * `drained: false`, `keywordsDrained` in `reconcile.finished`; the next run
+ * starts after it, and the one that reaches the end takes the place away, so
+ * the run after that starts from the top again. Without it, a vocabulary larger
+ * than one share would have every run start from the top and the keywords late
+ * in key order never looked at. The place is a key, not a row: a keyword
+ * deleted since is still a place to start after, and one added before it is
+ * reached the next time round.
+ *
  * Exported so a test can hand it a clock, a cutoff and a deadline of its own,
  * since the boundaries worth pinning are otherwise only reachable by waiting.
  */
@@ -276,7 +306,7 @@ export const recountKeywordStats = async (
   let corrected = 0
   let rowsFailed = 0
 
-  const from = await readVocabularyCursor(KEYWORD_RECOUNT_SWEEP)
+  const from = await readKeywordRecountPlace()
   let startKey: Record<string, unknown> | undefined = from
     ? { workspaceId: WORKSPACE_ID, keyword: from }
     : undefined
@@ -309,7 +339,7 @@ export const recountKeywordStats = async (
 
       // After the row, so a run with any budget at all advances by one.
       if (Date.now() >= deadline) {
-        await saveVocabularyCursor(KEYWORD_RECOUNT_SWEEP, keyword)
+        await writeKeywordRecountPlace(keyword)
         suspended = true
         break
       }
@@ -318,7 +348,7 @@ export const recountKeywordStats = async (
     startKey = suspended ? undefined : (page.LastEvaluatedKey as Record<string, unknown> | undefined)
   } while (startKey)
 
-  if (!suspended && from) await clearVocabularyCursor(KEYWORD_RECOUNT_SWEEP)
+  if (!suspended && from) await writeKeywordRecountPlace(undefined)
   return { examined, observed, corrected, rowsFailed, drained: !suspended }
 }
 
@@ -486,7 +516,7 @@ export const handler = async () => {
 
   // The keyword tallies, against their rows. After the catch-up pass, so the
   // rows it counts are as caught up as this run can make them; and with a
-  // cursor, so whatever it does not reach this hour it reaches the next.
+  // place kept, so whatever it does not reach this hour it reaches the next.
   const keywords = await runPass(
     'keywords',
     { examined: 0, observed: 0, corrected: 0, rowsFailed: 0, drained: false },
