@@ -58,9 +58,17 @@ arrive differently:
   door first, against DynamoDB: the API key's hash must name a key that is neither revoked nor
   expired, and its member must be active. A request that fails is refused there and reaches nothing
   else. Messages of the protocol itself, such as `ping` and `tools/list`, are answered at that
-  door without AppSync. A tool call goes on to AppSync under the function's own IAM role, naming
-  the member the key belongs to; the resolvers take that name only from this role, and decide as
-  they do for a person.
+  door without AppSync. A tool call goes on to AppSync signed with the function's own IAM role,
+  naming the key's member as `actorId`.
+
+Whose request it is, the resolvers take from the identity AppSync hands them
+(`attributedActor` in `amplify/shared/decisions.ts`). For a Cognito caller it is the token's subject,
+and any `actorId` argument is ignored. For an IAM-authorized caller, which has no subject, the
+`actorId` argument is taken as given; the resolver does not check which role signed. Which IAM
+principals can reach the API at all is decided by IAM: the schema grants the MCP function, and the
+two Cognito triggers for their own mutations, and any principal in the same AWS account allowed
+`appsync:GraphQL` on this API could sign such a call too. From there the resolver decides as it
+does for a person.
 
 ## Development
 

@@ -57,8 +57,16 @@ active であることと、その操作をしてよいことを確かめます�
   呼び出し側を確かめます。API キーのハッシュが、失効しておらず期限も切れていないキーを指すこと、
   そのキーの member が active であることです。満たさない要求はそこで拒み、ほかのどこにも届きません。
   `ping` や `tools/list` のようなプロトコルそのもののメッセージは、その入口で AppSync を使わずに答えます。
-  ツールの呼び出しは、関数自身の IAM role で AppSync へ進み、キーの持ち主の member を名指しします。
-  resolver はその名指しをこの role からだけ受け取り、人に対するのと同じように判断します。
+  ツールの呼び出しは、関数自身の IAM role で署名して AppSync へ進み、キーの持ち主の member を
+  `actorId` で名指しします。
+
+誰の要求かは、resolver が AppSync から渡される identity で決めます（`amplify/shared/decisions.ts` の
+`attributedActor`）。Cognito の呼び出し側ならトークンの subject で、`actorId` の引数は捨てます。IAM で
+認証された呼び出し側には subject が無いので、`actorId` の引数をそのまま受け取ります。どの role が署名したかは、
+resolver では確かめません。そもそもどの IAM principal が API に届けるかは IAM が決めます。スキーマが
+許しているのは MCP の関数と、自分の mutation だけを許された2つの Cognito トリガーです。同じ AWS アカウント
+の中で、この API への `appsync:GraphQL` を許された principal なら、同じような呼び出しに署名できます。
+その先は、resolver が人に対するのと同じように判断します。
 
 ## 開発
 
