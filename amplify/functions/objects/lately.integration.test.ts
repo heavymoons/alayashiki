@@ -1,5 +1,5 @@
 import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb'
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { LATELY_DEADLINE_MS, WORKSPACE_ID } from '../../shared/constants'
 import { withoutLately } from '../../shared/decisions'
@@ -165,19 +165,32 @@ describe.skipIf(!available)('a resolver near the end of its invocation', () => {
     proxy.onRequest = (event) => {
       if (pageIndexRead(event) || vocabularyRead(event)) reads.push(event)
     }
+    const logged = vi.spyOn(console, 'log')
     const answer = await call('writePage', { title: `written with the clock nearly out ${suffix}` }, { msLeft: 200 })
     proxy.onRequest = undefined
+    const lines = logged.mock.calls.map(([line]) => String(line))
+    logged.mockRestore()
 
     expect(answer).toMatchObject({ pageId: expect.any(String), revisionId: expect.any(String) })
     expect(answer.lately).toBeUndefined()
+    // Skipped, and said so in the log (#150): the agent is told the block did
+    // not come, and this is where the reason is kept.
+    const skipped = lines
+      .filter((line) => line.includes('"lately.no_time"'))
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+    expect(skipped).toEqual([expect.objectContaining({ where: 'writePage', msLeft: 200 })])
     // No deadline at all rather than a short one: the remaining time belongs to
     // the reply, and the write has already committed.
     expect(reads).toHaveLength(0)
   })
 
   it('still asks when there is plenty', async () => {
+    const logged = vi.spyOn(console, 'log')
     const answer = await call('writePage', { title: `written with time to spare ${suffix}` }, { msLeft: 30_000 })
+    const lines = logged.mock.calls.map(([line]) => String(line))
+    logged.mockRestore()
     expect(answer.lately).toBeDefined()
+    expect(lines.some((line) => line.includes('"lately.no_time"'))).toBe(false)
   })
 })
 
