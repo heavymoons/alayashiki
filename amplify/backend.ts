@@ -430,26 +430,6 @@ cfnBucket.versioningConfiguration = { status: 'Enabled' }
 cfnBucket.lifecycleConfiguration = { rules: lifecycleRules() }
 
 /**
- * The artifact row goes when its bytes do. Kept while the table is (#159):
- * a table property, and changing it would change the table.
- *
- * Epoch seconds in a Number, which is the only thing a TTL understands —
- * against a string, or against milliseconds, it is accepted and then silently
- * never fires. `expiresAt` beside it is an ISO string meaning something else
- * entirely (the hour a reservation has to commit in), which is why this is a
- * second attribute and not a reuse of that one.
- *
- * Permanent artifacts carry no such attribute and so are never swept. Nothing
- * reads this to decide whether bytes may be handed out: DynamoDB deletes within
- * a couple of days of the moment named, and "within a couple of days" is not a
- * deadline anybody can be told.
- */
-backend.data.resources.cfnResources.amplifyDynamoDbTables['Artifact']!.timeToLiveAttribute = {
-  attributeName: 'expiresAtEpoch',
-  enabled: true,
-}
-
-/**
  * The sweep's two passes, and nothing of the model from before the wiki.
  *
  * The first catches up keyword indexes a page's writer left behind:
@@ -491,10 +471,6 @@ backend.reconcile.resources.lambda.addToRolePolicy(
     resources: [tables['Workspace']!.tableArn],
   }),
 )
-
-// The place the keyword recount carries on from between runs.
-backend.reconcile.addEnvironment('SWEEP_CURSOR_TABLE', tables['SweepCursor']!.tableName)
-tables['SweepCursor']!.grantReadWriteData(backend.reconcile.resources.lambda)
 
 /**
  * The export: reads every page of a personal workspace, writes it under

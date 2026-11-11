@@ -109,9 +109,6 @@ const CLEARED: [string, string[]][] = [
   ['Approval', ['workspaceId', 'username']],
   ['Workspace', ['workspaceId']],
   ['Member', ['workspaceId', 'memberId']],
-  ['Object', ['workspaceId', 'objectId']],
-  ['ObjectRevision', ['workspaceObjectId', 'revisionId']],
-  ['FileFacet', ['workspaceId', 'objectId']],
   ['MembershipEvent', ['workspaceId', 'eventSk']],
   ['ApiKey', ['tokenHash']],
 ]

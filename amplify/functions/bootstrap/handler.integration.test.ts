@@ -95,15 +95,6 @@ describe.skipIf(!available)('the bootstrap claim', () => {
       }),
     )
     expect(admin.Item).toMatchObject({ role: 'admin', status: 'active' })
-
-    // And no root directory: the tree it was the top of is gone (#159).
-    const root = await db.send(
-      new GetCommand({
-        TableName: tableName('Object', suffix),
-        Key: { workspaceId: WORKSPACE_ID, objectId: 'root' },
-      }),
-    )
-    expect(root.Item).toBeUndefined()
   })
 
   it('closes the claim permanently once it has completed', async () => {

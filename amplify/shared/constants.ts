@@ -319,30 +319,6 @@ export const LATELY_RESOLVER_RESERVE_MS = 2_000
 export const MCP_CALL_RESERVE_MS = 1_000
 export const MCP_REPLY_RESERVE_MS = 1_000
 
-/**
- * What a task is waiting on, in GTD's terms.
- *
- * `byStatusDue` partitions on this, so each value is a list someone actually
- * opens: what has not been thought about yet, what can be done now, what is
- * waiting on somebody, what is not due yet, what is not now, and what is over.
- *
- * There is no `doing`. Who holds a task is said by addressing it to them —
- * `user:{memberId}` — which the tag mechanism already indexes; a state for it
- * would say the same thing twice, and the two would disagree.
- */
-export const TASK_STATUSES = [
-  /** Captured, not yet decided about. Where an agent puts what a person must judge. */
-  'inbox',
-  /** Actionable now. */
-  'next',
-  /** Waiting on someone's answer. Who, is the `user:` tag. */
-  'waiting',
-  /** Not until its date. Carries `dueAt`. */
-  'scheduled',
-  /** Not now, and not forgotten. Kept out of the ordinary lists. */
-  'someday',
-  'done',
-] as const
 export const MEMBER_ROLES = ['admin', 'member'] as const
 export type MemberRole = (typeof MEMBER_ROLES)[number]
 
@@ -355,27 +331,6 @@ export type MembershipAction = (typeof MEMBERSHIP_ACTIONS)[number]
 export const BOOTSTRAP_STATES = ['reserved', 'completed'] as const
 export type BootstrapState = (typeof BOOTSTRAP_STATES)[number]
 
-/**
- * What a cleanup job is the aftermath of.
- *
- * `vocabulary` follows an ordinary delete: the tag rows went with the object,
- * and the counts that were maintained from them have to come down. `purge`
- * follows a redaction and does the same first, then destroys bytes. One
- * vocabulary is two kinds of job and not two kinds of model — see the note on
- * `CleanupJob`.
- */
-export const CLEANUP_KINDS = ['vocabulary', 'purge'] as const
-/**
- * Where a job has got to, in the order the phases run.
- *
- * Every job starts in `vocabulary`, and a `vocabulary` job ends there — its row
- * is deleted, because a finished job is one with no row. The three after it
- * belong to purge: the bytes a strongly consistent relation names, the
- * revisions redacted a page at a time, and the re-scan that may not be reached
- * before `notBefore`. They are named here rather than added later so that a job
- * written today says where it would go.
- */
-export const CLEANUP_PHASES = ['vocabulary', 'bytes', 'revisions', 'verify'] as const
 /**
  * How long a request that writes pages may run.
  *
