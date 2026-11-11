@@ -205,10 +205,22 @@ const tables = backend.data.resources.tables
  * The rows are the workspace: pages, their revisions and threads, names, the
  * issue counter, members, keys, audit. Nothing else kept them — no deletion
  * protection, and the export is run by hand — so a wrong write or a wrong
- * delete was for good. With this, any table can be restored to a second within
- * the last 35 days, into a new table beside it. It is the cheap half of a
- * backup: billed on the size of the table, which for one person is cents a
- * month. The other half, a copy outside the account, is still the export.
+ * delete was for good. With this, a table can be restored, into a new table
+ * beside it, to a second within its recovery window: from when recovery was
+ * turned on for it (or 35 days ago, whichever is later) to a few minutes ago.
+ * `describe-continuous-backups` gives each table's earliest and latest restore
+ * time; right after this is first deployed, there is nothing earlier to go back to.
+ *
+ * It covers the tables and nothing else: the bytes of page files are in the
+ * bucket, which keeps its own versions. And the tables answer to each other —
+ * a page's row names its current revision, a name points at a page, the issue
+ * counter is above every number given out, a file row needs its bytes — so a
+ * restore is a recovery to plan across them, not rows to copy back one by one.
+ * DEVELOPMENT.md says how.
+ *
+ * It is the cheap half of a backup: billed on the size of the table, which for
+ * one person is cents a month. The other half, a copy outside the account, is
+ * still the export.
  *
  * In place on an existing table: the table manager applies it with
  * `updateContinuousBackups`, and it touches no key and no index, so nothing is
