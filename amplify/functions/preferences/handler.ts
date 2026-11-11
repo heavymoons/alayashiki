@@ -2,19 +2,21 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
 import { DynamoDBDocumentClient, UpdateCommand } from '@aws-sdk/lib-dynamodb'
 
 import { WORKSPACE_ID } from '../../shared/constants'
-import { validateLocale } from '../../shared/decisions'
+import { utf8ByteLength } from '../../shared/content'
+import { validateDisplayName, validateLocale } from '../../shared/decisions'
 
 const client = DynamoDBDocumentClient.from(new DynamoDBClient({}))
 
 /** The invocation payload Amplify's resolver sends; `identity` is a top-level field. */
 type ResolverEvent = {
   fieldName: string
-  arguments: { locale?: string | null }
+  arguments: { locale?: string | null; displayName?: string | null }
   identity?: { sub?: string } | null
 }
 
 /**
- * The reader's own choice of language.
+ * The reader's own preferences: their language, and the name others see them
+ * by (#157).
  *
  * The key is the Cognito subject, so there is no argument naming whose row to
  * write and no way to name somebody else's. That alone is not the boundary,
@@ -28,25 +30,39 @@ type ResolverEvent = {
  * not a `GetItem` before it. Reading first and writing after leaves a window
  * where a ban lands in between, and the write still succeeds.
  */
-export const handler = async (event: ResolverEvent): Promise<string> => {
+export const handler = async (event: ResolverEvent): Promise<string | null> => {
   const memberId = event.identity?.sub
   if (!memberId) {
-    console.error(JSON.stringify({ event: 'preferences.no-identity' }))
+    console.error(JSON.stringify({ event: 'preferences.no-identity', fieldName: event.fieldName }))
     throw new Error('unauthenticated')
   }
 
-  const locale = validateLocale(String(event.arguments.locale ?? ''))
+  switch (event.fieldName) {
+    case 'setMyLocale':
+      return setMyLocale(memberId, event)
+    case 'setMyDisplayName':
+      return setMyDisplayName(memberId, event)
+    default:
+      console.error(JSON.stringify({ event: 'preferences.unknown-field', fieldName: event.fieldName }))
+      throw new Error(`preferences cannot answer ${event.fieldName}`)
+  }
+}
 
+/** One conditioned `UpdateItem` on the caller's own row, refused unless the membership is active. */
+const updateOwnRow = async (
+  memberId: string,
+  update: { expression: string; names?: Record<string, string>; values?: Record<string, unknown> },
+): Promise<void> => {
   try {
     await client.send(
       new UpdateCommand({
         TableName: process.env.MEMBER_TABLE,
         Key: { workspaceId: WORKSPACE_ID, memberId },
-        UpdateExpression: 'SET #locale = :locale, updatedAt = :now',
+        UpdateExpression: update.expression,
         ConditionExpression: 'attribute_exists(memberId) AND #status = :active',
-        ExpressionAttributeNames: { '#locale': 'locale', '#status': 'status' },
+        ExpressionAttributeNames: { ...update.names, '#status': 'status' },
         ExpressionAttributeValues: {
-          ':locale': locale,
+          ...update.values,
           ':now': new Date().toISOString(),
           ':active': 'active',
         },
@@ -57,9 +73,71 @@ export const handler = async (event: ResolverEvent): Promise<string> => {
       console.error(JSON.stringify({ event: 'preferences.not-active', memberId }))
       throw new Error('not an active member of this workspace')
     }
+    console.error(
+      JSON.stringify({
+        event: 'preferences.write-failed',
+        memberId,
+        error: error instanceof Error ? error.name : String(error),
+      }),
+    )
+    throw error
+  }
+}
+
+const setMyLocale = async (memberId: string, event: ResolverEvent): Promise<string> => {
+  const locale = validateLocale(String(event.arguments.locale ?? ''))
+  await updateOwnRow(memberId, {
+    expression: 'SET #locale = :locale, updatedAt = :now',
+    names: { '#locale': 'locale' },
+    values: { ':locale': locale },
+  })
+  console.log(JSON.stringify({ event: 'preferences.locale-set', memberId, locale }))
+  return locale
+}
+
+/**
+ * The name other members see on what this one wrote (#157).
+ *
+ * Empty after trimming removes the attribute rather than storing `""`, so "no
+ * name" has one representation and every reader falls back the same way.
+ *
+ * **The name itself is never logged**, only its length: it is somebody's
+ * chosen name, personal data, and the log has no use for it that the row does
+ * not already serve.
+ */
+const setMyDisplayName = async (memberId: string, event: ResolverEvent): Promise<string | null> => {
+  let name: string | undefined
+  try {
+    name = validateDisplayName(String(event.arguments.displayName ?? ''))
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        event: 'preferences.display-name-invalid',
+        memberId,
+        // The message names the rule and a count, never the text.
+        reason: error instanceof Error ? error.message : String(error),
+      }),
+    )
     throw error
   }
 
-  console.log(JSON.stringify({ event: 'preferences.locale-set', memberId, locale }))
-  return locale
+  if (name === undefined) {
+    await updateOwnRow(memberId, { expression: 'REMOVE displayName SET updatedAt = :now' })
+    console.log(JSON.stringify({ event: 'preferences.display-name-removed', memberId }))
+    return null
+  }
+
+  await updateOwnRow(memberId, {
+    expression: 'SET displayName = :name, updatedAt = :now',
+    values: { ':name': name },
+  })
+  console.log(
+    JSON.stringify({
+      event: 'preferences.display-name-set',
+      memberId,
+      length: [...name].length,
+      bytes: utf8ByteLength(name),
+    }),
+  )
+  return name
 }

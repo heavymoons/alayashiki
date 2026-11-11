@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { byline } from './byline'
+import { byline, memberNameMap } from './byline'
 import { translate, type MessageKey } from './i18n'
 
 const ja = (key: MessageKey) => translate(key, 'ja')
@@ -45,5 +45,55 @@ describe('byline', () => {
   it('ignores a blank label, and keeps $ patterns in one as typed', () => {
     expect(byline(other, '   ', me, en).text).toBe('member 07744af8')
     expect(byline(other, "$&$'", me, en).text).toBe("$&$' (member 07744af8)")
+  })
+
+  describe('with the members’ display names', () => {
+    const third = 'b1c2d3e4-0000-0000-0000-000000000000'
+    const names = memberNameMap([
+      { memberId: me, displayName: 'Ishinao' },
+      { memberId: other, displayName: '佐藤' },
+      { memberId: third },
+    ])
+
+    it('names somebody else by the name they chose, and keeps the whole id to compare', () => {
+      expect(byline(other, null, me, ja, names)).toEqual({ text: '佐藤', title: other })
+    })
+
+    it('falls back to a member and an id for somebody with no name', () => {
+      expect(byline(third, null, me, en, names)).toEqual({ text: 'member b1c2d3e4', title: third })
+    })
+
+    it('keeps the reader as "you", whatever name they gave themselves', () => {
+      expect(byline(me, null, me, ja, names).text).toBe('あなた')
+      expect(byline(me, 'claude code', me, en, names).text).toBe('claude code (you)')
+    })
+
+    it('names the reader too when who is reading is not known', () => {
+      expect(byline(me, null, null, en, names).text).toBe('Ishinao')
+    })
+
+    it('still leads with an agent label', () => {
+      expect(byline(other, 'codex', me, ja, names).text).toBe('codex（佐藤）')
+      expect(byline(other, 'codex', me, en, names).text).toBe('codex (佐藤)')
+    })
+
+    it('keeps a name that looks like a placeholder as typed', () => {
+      const tricky = memberNameMap([{ memberId: other, displayName: '{who} {agent}' }])
+      expect(byline(other, null, me, en, tricky).text).toBe('{who} {agent}')
+      expect(byline(other, 'bot-{who}', me, en, tricky).text).toBe('bot-{who} ({who} {agent})')
+      expect(byline(other, 'x', me, en, memberNameMap([{ memberId: other, displayName: "$&$'" }])).text).toBe(
+        "x ($&$')",
+      )
+    })
+
+    it('leaves out a member whose name is blank or missing', () => {
+      const map = memberNameMap([
+        { memberId: other, displayName: '   ' },
+        { memberId: third, displayName: null },
+        { memberId: '', displayName: 'nobody' },
+      ])
+      expect(map.size).toBe(0)
+      expect(byline(other, null, me, en, map).text).toBe('member 07744af8')
+    })
   })
 })

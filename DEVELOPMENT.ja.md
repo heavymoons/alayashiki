@@ -407,6 +407,19 @@ archive は残ります。archive は、新しい deployment へ読み戻せる�
 - **各 index は自分のキーフィールドを持つ。** sparse index が項目を落とすのは*その index 自身の*キーが
   無いときだけなので、2つの index が1つのキーフィールドを共有すると正しく動きません
 
+**admin でないメンバーが `Member` の行についてできることは2つで、どちらも意図したものです**
+（[#157](https://github.com/heavymoons/alayashiki/issues/157)）。`setMyDisplayName`（preferences の
+関数、`setMyLocale` の隣）は、呼び出し元自身の `displayName` を書きます。キーは Cognito の subject で、
+有効なメンバーであることを書き込みの条件にします。前後の空白を除き、1行で、64文字以内・128バイト以内、
+空なら名前を消します。`listMemberNames`（viewer の関数、`getViewer` の隣）は、有効なメンバーなら誰にでも、
+全メンバーの `memberId` と `displayName` を返します。BAN されたメンバーも含めます（書いたものが履歴に
+残っているため）。メールアドレス・役割・状態は `ProjectionExpression` で読みもしません。カーソルは出さず、
+パーティション全体を1回で返します。封をしたカーソルには workspace の ref が要り、それは viewer に
+ほかの理由の無い `Workspace` への書き込みになるからです。どちらも新しい IAM 権限は要りませんでした。
+viewer は `Member` に `grantReadData`（`Query` を含む）を、preferences は `UpdateItem` を、もともと
+持っています。ほかのメンバーについてのそれ以外は、admin 用の `listMembers` のままです。名前は Web の
+画面のためのもので、MCP ではエージェントに今までどおり ID が届きます。
+
 ## workspace を持ち出して持ち帰る
 
 個人用の workspace は、自分のバケットへ書き出し、ただのファイルとして持ち出し、**何も入っていない**
