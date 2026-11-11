@@ -62,9 +62,9 @@ export default function Pages() {
   const [typed, setTyped] = useState('')
   /** The prefix last searched for. Until there is one, the prefix tab lists nothing. */
   const [prefix, setPrefix] = useState('')
-  const listing = useListing<PageSummary>('pages')
-  const { reload } = listing
   const waiting = list === 'prefix' && prefix === ''
+  const listing = useListing<PageSummary>('pages', waiting ? undefined : keyFor(list, type, prefix))
+  const { reload } = listing
 
   useEffect(() => {
     if (!viewer || waiting) return

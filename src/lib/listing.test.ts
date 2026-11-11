@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { begin, canLoadMore, empty, errorAfter, isCurrent, settle, type Answer, type Shown } from './listing'
+import { begin, canLoadMore, empty, errorAfter, isCurrent, matches, settle, viewOf, type Answer, type Shown } from './listing'
 
 /*
  * The screen's half of paging one list — the notes, one tab of tasks, a
@@ -359,5 +359,49 @@ describe('a reload of another list', () => {
       key: 'a',
       list: { items: r('a1', 'a2'), cursor: 'a-2' },
     })
+  })
+})
+
+describe('matches', () => {
+  it('is true for the key the rows were loaded for', () => {
+    expect(matches({ ...opened(), key: 'a' }, 'a')).toBe(true)
+  })
+
+  it('is true when the screen names no key', () => {
+    expect(matches({ ...opened(), key: 'a' }, undefined)).toBe(true)
+  })
+
+  it('is false for another key', () => {
+    expect(matches({ ...opened(), key: 'a' }, 'b')).toBe(false)
+  })
+
+  it('is false for a list never loaded for a key', () => {
+    expect(matches(empty<R>(), 'a')).toBe(false)
+  })
+})
+
+describe('viewOf', () => {
+  const state = { reloading: false, error: 'boom' as string | null, fetchingMore: false }
+
+  it('shows a list being loaded when the list is for another question', () => {
+    const view = viewOf({ ...opened(), key: 'a', stale: true }, 'b', state)
+    expect(view.items).toEqual([])
+    expect(view.reloading).toBe(true)
+    expect(view.ended).toBe(false)
+    expect(view.error).toBeNull()
+    expect(view.canMore).toBe(false)
+    expect(view.shown.stale).toBe(false)
+    expect(view.shown.list.cursor).toBeNull()
+  })
+
+  it('passes the real values through when the key matches', () => {
+    const shown = { ...opened(), key: 'a' }
+    const view = viewOf(shown, 'a', state)
+    expect(view.shown).toBe(shown)
+    expect(view.items).toEqual(r('a', 'b'))
+    expect(view.reloading).toBe(false)
+    expect(view.ended).toBe(false)
+    expect(view.error).toBe('boom')
+    expect(view.canMore).toBe(true)
   })
 })

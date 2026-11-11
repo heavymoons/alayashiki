@@ -24,8 +24,8 @@ export default function Keywords() {
   const t = useT()
   const [which, setWhich] = useState<Which>('vocabulary')
   const [chosen, setChosen] = useState<string | null>(null)
-  const keywords = useListing<Keyword>('keywords')
-  const linking = useListing<PageSummary>('pages linking')
+  const keywords = useListing<Keyword>('keywords', which)
+  const linking = useListing<PageSummary>('pages linking', chosen ?? undefined)
   const { reload } = keywords
   const { reload: reloadLinking } = linking
 

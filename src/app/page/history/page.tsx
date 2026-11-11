@@ -52,7 +52,7 @@ const HistoryBody = () => {
   /** A revision whose change to open with, as a comment posted with it links here. */
   const asked = params.get('revision')
 
-  const history = useListing<Entry>('history')
+  const history = useListing<Entry>('history', pageId === '' ? undefined : pageId)
   const { reload } = history
   const [viewing, setViewing] = useState<Version | null>(null)
   const [from, setFrom] = useState<string | null>(null)

@@ -2,7 +2,7 @@
 
 import { useCallback, useRef, useState } from 'react'
 
-import { begin, canLoadMore, empty, errorAfter, settle, type Answer, type Page, type Shown } from './listing'
+import { begin, canLoadMore, empty, errorAfter, settle, viewOf, type Answer, type Page, type Shown } from './listing'
 
 /**
  * One paged list on a screen, with the rules `listing.ts` holds: a reload
@@ -16,6 +16,11 @@ import { begin, canLoadMore, empty, errorAfter, settle, type Answer, type Page, 
  * than one with the same list: a reload for another key starts from nothing,
  * where one for the same key (or none) keeps the rows until the answer comes.
  *
+ * `expected` is the key of the question on screen now, the same one `reload` is
+ * given. The selection changes a render before the reload runs, so a list held
+ * for another key is drawn as a list being loaded (see `viewOf`), never as the
+ * answer to this one. A screen with one list gives none.
+ *
  * A fetcher answers one page or throws. It is handed to `reload` rather than
  * to the hook, and kept with the list it produced: a cursor continues the
  * query it came from, and *More* must not send it with whatever the screen
@@ -23,7 +28,7 @@ import { begin, canLoadMore, empty, errorAfter, settle, type Answer, type Page, 
  */
 export type Fetcher<T> = (cursor: string | null) => Promise<Page<T>>
 
-export const useListing = <T,>(what: string) => {
+export const useListing = <T,>(what: string, expected?: string) => {
   const [shown, setShown] = useState<Shown<T>>(() => empty())
   const [reloading, setReloading] = useState(false)
   const [fetchingMore, setFetchingMore] = useState(false)
@@ -94,13 +99,7 @@ export const useListing = <T,>(what: string) => {
   }
 
   return {
-    shown,
-    items: shown.list.items,
-    /** Empty and ended: a page can hold no rows and still have more after it. */
-    ended: shown.list.cursor === null,
-    reloading,
-    error,
-    canMore: canLoadMore(shown, { busy: false, reloading }) && !fetchingMore,
+    ...viewOf(shown, expected, { reloading, error, fetchingMore }),
     reload,
     loadMore,
     retry,

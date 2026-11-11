@@ -100,6 +100,51 @@ export const begin = <T>(shown: Shown<T>, key: string | undefined, started: numb
 }
 
 /**
+ * Whether what is shown answers the question on screen now.
+ *
+ * {@link begin} clears another question's rows, but only once the reload runs,
+ * and that is in an effect: the selection changes a render before it. For that
+ * render the new tab is chosen and the old list is still the one held, so the
+ * render asks this and shows nothing that fails it. No `expected` key (a screen
+ * with one list) always matches.
+ */
+export const matches = <T>(shown: Shown<T>, expected: string | undefined): boolean =>
+  expected === undefined || shown.key === expected
+
+/**
+ * What a screen draws from a list, given the question on screen now.
+ *
+ * When {@link matches} fails the list is about another question: it is drawn as
+ * a list being loaded (no rows, not ended so *none* is not claimed, reloading so
+ * the buttons wait, no error, no *More*, nothing stale). Otherwise the real
+ * values pass through.
+ */
+export const viewOf = <T>(
+  shown: Shown<T>,
+  expected: string | undefined,
+  state: { reloading: boolean; error: string | null; fetchingMore: boolean },
+) => {
+  if (!matches(shown, expected)) {
+    return {
+      shown: { ...empty<T>(), key: expected } as Shown<T>,
+      items: [] as T[],
+      ended: false,
+      reloading: true,
+      error: null as string | null,
+      canMore: false,
+    }
+  }
+  return {
+    shown,
+    items: shown.list.items,
+    ended: shown.list.cursor === null,
+    reloading: state.reloading,
+    error: state.error,
+    canMore: canLoadMore(shown, { busy: false, reloading: state.reloading }) && !state.fetchingMore,
+  }
+}
+
+/**
  * Whether an answer is about the list on screen: nothing has been reloaded since
  * the request it answers was made.
  *
