@@ -347,6 +347,19 @@ describe.skipIf(!available)('readPage', () => {
     expect(await refusedWith(query('readPage', { pageId: 'no-such-page' }))).toBe('notFound')
   })
 
+  it('says an empty pageId is empty, rather than talking about issue numbers', async () => {
+    // Seen against a sandbox (PR #128): `pageId: ""` came back as "an issue
+    // number is a whole number from 1", for a call that named no issue.
+    for (const pageId of ['', '   ']) {
+      const message = await query('readPage', { pageId }).then(
+        () => 'it was not refused',
+        (error: unknown) => String((error as Error).message),
+      )
+      expect(message).toMatch(/^invalid: pageId is empty/)
+      expect(message).not.toMatch(/issue number/)
+    }
+  })
+
   it('refuses a caller who is not a member', async () => {
     await expect(call('Query', 'readPage', { title: 'Home' }, { actor: 'stranger' })).rejects.toThrow(/not an active member/)
   })

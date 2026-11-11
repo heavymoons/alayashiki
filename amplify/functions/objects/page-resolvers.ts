@@ -151,7 +151,13 @@ const resolveRef = async (client: DynamoDBDocumentClient, ref: PageRef): Promise
   if (named.length !== 1) {
     throw invalid('name the page with exactly one of pageId, title (a document) or issueNumber (an issue)')
   }
-  if (ref.pageId) return ref.pageId
+  // An empty id names nothing, and is said to: falling through to the number
+  // below answered it with a sentence about issue numbers, which the caller
+  // had not passed (found calling read_page against a sandbox, PR #128).
+  if (ref.pageId !== null && ref.pageId !== undefined) {
+    if (ref.pageId.trim() === '') throw invalid('pageId is empty; pass the id of the page, or name it by title or issueNumber instead')
+    return ref.pageId
+  }
   if (ref.title !== null && ref.title !== undefined) {
     const pageId = await resolveDocument(client, ref.title)
     if (!pageId) throw new PageRefusal('notFound', `no document is titled "${ref.title}"`)
