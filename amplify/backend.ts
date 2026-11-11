@@ -2,7 +2,7 @@ import { defineBackend } from '@aws-amplify/backend'
 import { Duration, Stack } from 'aws-cdk-lib'
 import { Alarm, ComparisonOperator, TreatMissingData } from 'aws-cdk-lib/aws-cloudwatch'
 import { SnsAction } from 'aws-cdk-lib/aws-cloudwatch-actions'
-import { PolicyStatement } from 'aws-cdk-lib/aws-iam'
+import { Effect, Policy, PolicyStatement } from 'aws-cdk-lib/aws-iam'
 import { FunctionUrlAuthType } from 'aws-cdk-lib/aws-lambda'
 import type { IFunction } from 'aws-cdk-lib/aws-lambda'
 import { FilterPattern, MetricFilter } from 'aws-cdk-lib/aws-logs'
@@ -17,6 +17,7 @@ import { artifacts } from './functions/artifacts/resource'
 import { backfill } from './functions/backfill/resource'
 import { postConfirmation } from './auth/post-confirmation/resource'
 import { preSignUp } from './auth/pre-sign-up/resource'
+import { TRIGGER_MUTATIONS } from './auth/trigger-operations'
 import { data } from './data/resource'
 import { apiKeys } from './functions/api-keys/resource'
 import { bootstrap } from './functions/bootstrap/resource'
@@ -89,6 +90,39 @@ cfnUserPool.userAttributeUpdateSettings = undefined
  * principal rather than by auditing what it can reach.
  */
 backend.auth.resources.cfnResources.cfnIdentityPool.allowUnauthenticatedIdentities = false
+
+/**
+ * Each Cognito trigger may call the mutations it calls, and no others (#140).
+ *
+ * The schema's `allow.resource(trigger).to(['mutate'])` is kept: it is what
+ * hands a trigger the endpoint and the model introspection its data client is
+ * built from. The IAM policy it generates allows `appsync:GraphQL` on the whole
+ * `Mutation` type, and an IAM caller may name any `actorId`, so a trigger could
+ * write a page or describe the workspace as any member. An explicit deny on
+ * every field but its own takes that back, whatever Amplify generates: a deny
+ * outranks the allow, and it does not depend on how the allow was built.
+ *
+ * Created in the data stack, as Amplify's own grant is, because it names the
+ * API. A policy on the role in the auth stack would make auth depend on data,
+ * which already depends on auth.
+ */
+const scopeTrigger = (name: keyof typeof TRIGGER_MUTATIONS, lambda: IFunction) => {
+  const api = backend.data.resources.graphqlApi
+  const role = lambda.role
+  if (!role) throw new Error(`the ${name} trigger has no role to scope`)
+  new Policy(Stack.of(api), `${name}MutationScope`, {
+    roles: [role],
+    statements: [
+      new PolicyStatement({
+        effect: Effect.DENY,
+        actions: ['appsync:GraphQL'],
+        notResources: TRIGGER_MUTATIONS[name].map((field) => `${api.arn}/types/Mutation/fields/${field}`),
+      }),
+    ],
+  })
+}
+scopeTrigger('preSignUp', backend.preSignUp.resources.lambda)
+scopeTrigger('postConfirmation', backend.postConfirmation.resources.lambda)
 
 /**
  * No composition rules on passwords, and the shortest minimum Cognito accepts.
