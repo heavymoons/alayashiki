@@ -11,6 +11,7 @@ import { Topic } from 'aws-cdk-lib/aws-sns'
 import { EmailSubscription } from 'aws-cdk-lib/aws-sns-subscriptions'
 
 import { auth } from './auth/resource'
+import { KEYWORD_RECOUNT_PLACE } from './shared/constants'
 import { alarmEmail, relyingPartyId } from './shared/deployment'
 import { lifecycleRules } from './shared/lifecycle'
 import { postConfirmation } from './auth/post-confirmation/resource'
@@ -462,13 +463,39 @@ backend.reconcile.resources.lambda.addToRolePolicy(
 
 /*
  * `GetItem` for the one look at the import hold the catch-up asks before
- * sending (#121). It never writes the row.
+ * sending (#121), and for where the keyword recount carries on from.
  */
 backend.reconcile.addEnvironment('WORKSPACE_TABLE', tables['Workspace']!.tableName)
 backend.reconcile.resources.lambda.addToRolePolicy(
   new PolicyStatement({
     actions: ['dynamodb:GetItem'],
     resources: [tables['Workspace']!.tableArn],
+  }),
+)
+/*
+ * `UpdateItem` on that row for one attribute: where the keyword recount
+ * carries on from, `KEYWORD_RECOUNT_PLACE`, which the sweep sets when its share
+ * runs out and removes when it reaches the end (#159).
+ *
+ * The row also holds `adminCount` — what stops the last admin being removed —
+ * and the transfer hold an export or an import fences every writer with. The
+ * sweep must never write either, and an unconditioned `UpdateItem` here would
+ * let it write both. So the grant is the attribute-level pattern AWS documents
+ * for an `UpdateItem`-only statement: every attribute the request names must be
+ * the key or the place (the key has to be listed, or no request on the row is
+ * allowed at all), and `ReturnValues` may not be `ALL_OLD` or `ALL_NEW`, which
+ * would hand back the attributes it may not name. `StringEquals` rather than
+ * `IfExists` because an `UpdateItem` always carries `ReturnValues` (`NONE`
+ * when unset). No `PutItem` and no `DeleteItem`: either replaces the whole row.
+ */
+backend.reconcile.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:UpdateItem'],
+    resources: [tables['Workspace']!.tableArn],
+    conditions: {
+      'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['workspaceId', KEYWORD_RECOUNT_PLACE] },
+      StringEquals: { 'dynamodb:ReturnValues': ['NONE', 'UPDATED_OLD', 'UPDATED_NEW'] },
+    },
   }),
 )
 

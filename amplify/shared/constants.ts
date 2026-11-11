@@ -645,6 +645,25 @@ export const KEYWORD_BATCH_ACTIONS = MAX_TRANSACT_ACTIONS - 1
  */
 export const KEYWORD_RECOUNT_GRACE_MS = 20 * WRITE_REQUEST_TIMEOUT_SECONDS * 1000
 
+/**
+ * Where the keyword recount carries on from: the last keyword a run finished
+ * before its share ran out, or nothing once a run has reached the end.
+ *
+ * An attribute of the one `Workspace` row that the schema does not declare
+ * (#159). It used to be a `SweepCursor` row, and that table went with the
+ * model from before the wiki. No other table that stays has a row it could
+ * live in without being exported, imported or read as vocabulary, and this
+ * one is none of those: an export copies the description's five fields by
+ * name, an import sets those same five and nothing else, and an undeclared
+ * attribute is not part of the GraphQL type. An import that leaves a place
+ * behind costs nothing — it is a key to start after, not a row it needs.
+ *
+ * Named here rather than in the sweep because `backend.ts` names it too: the
+ * sweep's `UpdateItem` on that row is granted for this attribute and the key
+ * and nothing else.
+ */
+export const KEYWORD_RECOUNT_PLACE = 'keywordRecountAfter'
+
 /** The `Sequence` row issue numbers are drawn from. */
 export const ISSUE_SEQUENCE = 'issue'
 
