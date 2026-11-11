@@ -166,8 +166,8 @@ export const STRINGS = {
     'files.none': 'No files.',
     'files.unreadable': 'The files of this page could not be read just now.',
     'files.more': 'More files',
-    'files.notInExport':
-      'Files are not included in a workspace export or import archive. Keep your own copy of anything you cannot lose.',
+    'files.inExport':
+      'A workspace export carries files with their bytes, and an import brings them back. A file whose bytes were never uploaded is not carried.',
     'files.upload': 'Add a file',
     'files.uploading': 'Uploading…',
     'files.uploadFailed': 'The upload did not go through',
@@ -348,8 +348,8 @@ export const STRINGS = {
     'files.none': 'ファイルはありません。',
     'files.unreadable': 'このページのファイルを今は読み込めませんでした。',
     'files.more': 'ファイルをさらに表示',
-    'files.notInExport':
-      'ファイルはワークスペースのエクスポート・インポートのアーカイブに含まれません。失うと困るものは手元にも控えを残してください。',
+    'files.inExport':
+      'ワークスペースのエクスポートはファイルを中身ごと運び、インポートで元に戻せます。中身がアップロードされていないファイルは運ばれません。',
     'files.upload': 'ファイルを追加',
     'files.uploading': 'アップロード中…',
     'files.uploadFailed': 'アップロードできませんでした',

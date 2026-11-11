@@ -380,10 +380,10 @@ size; [functions/shared/files.ts](amplify/functions/shared/files.ts) holds the r
 - **Nothing deletes a file yet**, and no lifecycle rule reaches `files/`, so the bytes stay until
   somebody removes them by hand. Deleting a page keeps its files' rows and bytes; `fileUrl` refuses
   them as `gone:`.
-- **An archive does not carry files.** The export writes no `PageFile` row and no bytes, and the
-  import writes none, so a `[label](alayashiki-file:…)` in an imported page names nothing there. The
-  import's emptiness check does not ask about `PageFile`: a row there needs a page, and a page is
-  already what makes a deployment not empty.
+- **An archive carries files** (#165), each with its bytes, so a `[label](alayashiki-file:…)` in an
+  imported page names the same file there. A `pending` file whose bytes were never uploaded is not
+  carried — there is nothing to carry — and the manifest counts it as `filesNotCarried`; see
+  [Taking a workspace out, and bringing it back](#taking-a-workspace-out-and-bringing-it-back).
 
 `amplify/functions/objects/files.integration.test.ts` drives the round trip against DynamoDB Local
 and the fake bucket; `amplify/functions/shared/files.test.ts` reads the signed URLs offline.
@@ -504,18 +504,35 @@ its size and its SHA-256, then checks what the files mean: each page's revisions
 its current revision, its keywords are the ones its current body declares, every comment resolved by
 a revision names one the page carries, its comment counts are its comments, and its latest status
 change agrees with its status; the name rows are exactly the ones the pages call for; the `Sequence`
-rows are ones the format knows and the issue counter is not below any issue number; and the
-manifest's counts are what it actually found. The `progress.json` that a sync brings along is the
+rows are ones the format knows and the issue counter is not below any issue number; every row of
+`files.json` is a file a writer could have made, on a page the archive carries, appearing once, with
+its bytes listed at the size it declares — and nothing under `files/` that no row names; and the
+manifest's counts are what it actually found. The bytes of every file are hashed like everything
+else, so this is the check that says a copy's files are whole. The `progress.json` that a sync brings along is the
 export's own place-keeping, is listed in no manifest, and is read by neither side.
 
-**What an archive is.** Format version 2 carries pages and nothing of the model before them
-(#124): one file per page under `pages/` — the page, its whole revision chain with the bodies, its
-whole thread with events and hidden comments, and when it started linking each keyword — then
-`names.json` (the `PageName` rows), `sequence.json` (every `Sequence` row: the issue counter, gaps
-and all, and `seeds`, which says the seed pages were put in place), `workspace.json`, `audit.json`
-and Markdown under `markdown/` for a person to read. **A version-1 archive — objects, tasks and files
-— cannot be imported** into a deployment that keeps pages: there is no way from that model to this
-one. Take one with the old exporter before upgrading if you want to keep it as files.
+**What an archive is.** Format version 3 carries pages and the files on them, and nothing of the
+model before them (#124, #165): one file per page under `pages/` — the page, its whole revision
+chain with the bodies, its whole thread with events and hidden comments, and when it started linking
+each keyword — then `files.json` (the `PageFile` rows, in `fileId` order) with each file's bytes
+under `files/{fileId}`, `names.json` (the `PageName` rows), `sequence.json` (every `Sequence` row:
+the issue counter, gaps and all, and `seeds`, which says the seed pages were put in place),
+`workspace.json`, `audit.json` and Markdown under `markdown/` for a person to read. **Version 2 —
+pages without files — is still read**, as an archive with no files, so an archive taken before #165
+imports as it did; the export only writes version 3. **A version-1 archive — objects, tasks and
+files — cannot be imported** into a deployment that keeps pages: there is no way from that model to
+this one. Take one with the old exporter before upgrading if you want to keep it as files.
+
+**Which files are carried.** Every `PageFile` row is looked at, after the pages, one at a time. A
+`ready` file is carried with its bytes, read from `files/{fileId}`, hashed and written into the
+archive; bytes of another size than the row declares fail the export, because a ready row says they
+were seen at that size. A `pending` file whose bytes are there at the declared size — an upload
+nobody asked `fileUrl` about — is carried too, and in the archive it is `ready`; the source row is
+left as it was. A `pending` file with no bytes, which is an upload requested and never sent, is not
+carried and is counted in the manifest's `filesNotCarried`, as is a `ready` one whose bytes somebody
+removed from the bucket by hand. Every carried file is `ready` after an import, and its `readyAt` is
+the source's — absent for one that was still `pending` there. A file on a page created after the
+export read the pages fails the export, as names that disagree with the pages do: export again.
 
 **Writes are not stopped while an export reads, and it does not need them to be.** Each page is read
 as one state: the page row, then its revisions, comments and keyword rows, then the page row again.
@@ -582,16 +599,29 @@ document titles.
 
 **Two refusals, both asked twice.** An import needs **exactly one active member** — every actor in
 the archive is rewritten to it, so there has to be one to be — and **an empty deployment**: no row in
-any of the seven page tables. The ids come from the archive. Both are asked before the hold is taken, so that a
+any of the seven page tables or in `PageFile`. The ids come from the archive. Both are asked before the hold is taken, so that a
 refusal leaves nothing behind, and both are asked again after it, because between the first asking
 and the hold somebody could have signed up or written a page. A refusal on the second asking hands
 the hold back and **leaves the archive where it is**: refusing to start is not a reason to delete
 somebody's backup.
 
 Before any of that, the archive itself is verified — by the same `verifyArchive` that
-`pnpm export:verify` runs — and its `formatVersion` has to be 2; version 1 is refused with the reason.
-Both of those are asked before the hold is taken, so a refusal for either leaves the deployment
-untouched.
+`pnpm export:verify` runs — and its `formatVersion` has to be 2 or 3; version 1 is refused with the
+reason, and anything else as unknown. Both of those are asked before the hold is taken, so a refusal
+for either leaves the deployment untouched.
+
+**One difference from `export:verify`: a file's bytes are not hashed there.** The import verifies the
+whole archive in one invocation before it takes the hold, and hashing every file's bytes — up to
+25 MiB each — could take that past fifteen minutes, so there each file's bytes are only held to being
+present at the size the manifest says. Each file's bytes are then read and checked against the
+manifest's SHA-256 in the `files` step, after the `Sequence` rows and before the audit record, just
+before they are written; bytes that do not match stop the import there with "not the ones the archive
+was made with", with nothing of that file written and the hold kept — put the archive back as it was
+exported and invoke again. So the full check is still made twice: by `pnpm export:verify` before you
+upload, and by the import at the moment of writing. A file's bytes go to `files/{fileId}` with their
+SHA-256 and `If-None-Match: *`, and only then its row, as `ready` and written by the owner; bytes
+already at that key are taken as this import's only when their size and hash are the archive's, and
+anything else there stops the import rather than being overwritten.
 
 **There is no abort.** An export is abandoned with `delete`; an import has no equivalent, because
 releasing a hold is not what would make a half-restored deployment safe. If one cannot be finished,
@@ -618,17 +648,17 @@ invocation that ran out of budget inside it does not begin it again; the reply s
 back at.
 
 Waited or not, **the last question is asked of the deployment rather than inferred from it**: before
-the archive is deleted, the import looks for pages, names, counters or tallies the archive does not
-carry — or a restored page somebody has written to since — names what it finds, and stops with its
-hold and its archive intact.
+the archive is deleted, the import looks for pages, names, counters, tallies or file rows the archive
+does not carry — or a restored page somebody has written to since — names what it finds, and stops
+with its hold and its archive intact.
 
 ### What moves, and what does not
 
 | | |
 | --- | --- |
-| **Carried** | Every page, deleted ones included, with its whole revision history and bodies; every comment and event, hidden ones included; when each page started linking each keyword; the name rows; the issue counter and whether seeding finished; the audit record; what the workspace calls itself — label, purpose, project scope |
+| **Carried** | Every page, deleted ones included, with its whole revision history and bodies; every comment and event, hidden ones included; when each page started linking each keyword; every file on a page whose bytes are in the bucket, with those bytes, deleted pages' included; the name rows; the issue counter and whether seeding finished; the audit record; what the workspace calls itself — label, purpose, project scope |
 | **Rebuilt** | Every index key; a page's snippet, size, cached keywords and comment counts; the posting list (`PageKeyword`), from each page's current revision; the keyword tallies (`KeywordStat`) — all by the import itself |
-| **Not carried** | Page files — neither the `PageFile` rows nor the bytes under `files/`, so a file link in an imported page names nothing; the model before the wiki, whose tables are gone (#159); members and the record of who belonged; API keys; the bootstrap; the workspace's `ref`, `treeVersion` and admin count; every other piece of operating state |
+| **Not carried** | A file whose bytes were never uploaded (counted as `filesNotCarried`); the model before the wiki, whose tables are gone (#159); members and the record of who belonged; API keys; the bootstrap; the workspace's `ref`, `treeVersion` and admin count; every other piece of operating state |
 
 **The archive is a logical form rather than the rows as DynamoDB holds them**, which is the whole of
 the second line. No index key is written into it: `wsUpdatedSk`, `typeStatusPk`, `keywordPk` and the
@@ -648,13 +678,15 @@ must not claim to be.
 the archive can honestly say.
 
 - **Every actor becomes the owner.** Whoever created or last edited a page, wrote a revision or a
-  comment, or hid or showed one again, and whoever an audit event names, become this deployment's one
+  comment, hid or showed one again, or added a file, and whoever an audit event names, become this deployment's one
   member. The original ids stay in the manifest, with whatever the export could say about each — role,
   status, display name, email — and that is where they stay: there is nowhere in a new user pool for
   them to resolve to.
 - **A page whose keyword rows had not caught up is caught up.** The posting list is rebuilt from each
   page's current revision, and a keyword the source had not indexed yet is given the current revision's
   time, which is what the catch-up itself would have given it.
+- **Every file is ready.** A file that was still `pending` where it came from, with its bytes there,
+  arrives `ready`, without a `readyAt`.
 - **A tally is ordered by the links that are still there.** The live tally remembers when a keyword
   was last linked even after that link was removed; a rebuilt one has only the links there are, so it
   takes the latest of those.

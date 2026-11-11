@@ -627,8 +627,8 @@ export const tools: Tool[] = [
       'application/octet-stream when left out. The name is one line, at most ' +
       `${MAX_FILE_NAME_BYTES} bytes, and is what a download is saved as. read_page lists a page's files. ` +
       'Files cannot be deleted yet, not even by an administrator: never upload a secret, a credential, or ' +
-      'anything that may not stay here. Files are not included in a workspace export or import archive: ' +
-      'keep your own copy of anything you cannot lose. ' +
+      'anything that may not stay here. A workspace export carries a file with its bytes and an import brings ' +
+      'it back; a file whose bytes were never uploaded is not carried. ' +
       URLS_ARE_NOT_KEPT +
       NAME_ONE +
       REFUSALS +
