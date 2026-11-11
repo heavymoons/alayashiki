@@ -119,10 +119,15 @@ const workspaceRef = async (): Promise<string> => {
  *
  * **Another listing's cursor is refused too**, told apart by the shape of
  * `k`: `{memberKey}` for the members, `{pendingToken}` for the sign-ups,
- * `{eventKey}` for the membership events. All are sealed with the same ref, so
- * the ref alone cannot tell them apart, and any one handed to the wrong listing
- * would otherwise reach DynamoDB or Cognito as a position it never was. Each
- * listing reads only its own key out of `k` and refuses a `k` without it.
+ * `{eventKey}` for the membership events, `{auditKey}` for the destructions.
+ * All are sealed with the same ref, so the ref alone cannot tell them apart, and
+ * any one handed to the wrong listing would otherwise reach DynamoDB or Cognito
+ * as a position it never was. Each listing reads only its own key out of `k` and
+ * refuses a `k` without it. **The two event lists are told apart by the name
+ * alone**: both tables are keyed `(workspaceId, eventSk)`, so their
+ * `LastEvaluatedKey`s have the same shape, and a membership event's position
+ * would read as a well-formed position among the destructions. Only the name it
+ * is sealed under says which table it came from.
  */
 const openListingCursor = (
   ref: string,
@@ -575,15 +580,13 @@ const revokeKeysOf = async (memberId: string, now: string): Promise<number> => {
   return revoked
 }
 
-type EventsArgs = { limit?: number | null }
-
 /**
  * Every membership change, newest first, a page at a time.
  *
  * Without somewhere to show it, "who banned whom" is not visible as a product;
  * and a record that stops partway without saying so cannot tell "this did not
  * happen" from "this is not on the screen". So the page carries a cursor, sealed
- * as `{eventKey}` so that neither of the other listings' cursors is read as a
+ * as `{eventKey}` so that none of the other listings' cursors is read as a
  * position here.
  *
  * **The end is the absence of a cursor and nothing else.** A page that stopped
@@ -630,26 +633,40 @@ const listMembershipEvents = async (event: ResolverEvent<PageArgs>) => {
  * The same shape as `listMembershipEvents` above — the same `requireAdmin`, the
  * same newest-first query, the same `limit` ceiling — because it answers the
  * same kind of question and one screen asks both. A second idiom for that is
- * how two answers to one question drift apart. **Except the cursor, which is
- * not yet carried here**: this list still stops at its first page without
- * saying so, where `listMembershipEvents` now hands out a cursor to the next.
+ * how two answers to one question drift apart. The same cursor too, sealed as
+ * `{auditKey}` rather than `{eventKey}`: the two tables share a key shape, so
+ * the name is the only thing that keeps a membership event's position from being
+ * read as one here, or this one's there.
+ *
+ * **The end is the absence of a cursor and nothing else.** A page that stopped
+ * exactly on the oldest row still carries `LastEvaluatedKey`, and the page after
+ * it is empty — deciding the end from how many rows came back would drop the
+ * rows of every page that happened to come back short.
  *
  * **Read-only, and read-only at the grant.** The canon says the record of a
  * purge cannot itself be purged; this function holds `grantReadData` on the
  * table, so that is enforced by IAM rather than by nobody having written the
  * call that would delete a row.
  */
-const listAuditEvents = async (event: ResolverEvent<EventsArgs>) => {
+const listAuditEvents = async (event: ResolverEvent<PageArgs>) => {
   await requireAdmin(event)
   const limit = Math.min(event.arguments?.limit ?? 50, 100)
 
-  const { Items } = await db.send(
+  const ref = await workspaceRef()
+  const k = openListingCursor(ref, event.arguments?.cursor, 'listAuditEvents')
+  const auditKey = k?.auditKey
+  if (k && (typeof auditKey !== 'object' || auditKey === null)) {
+    throw foreignCursor('listAuditEvents')
+  }
+
+  const { Items, LastEvaluatedKey } = await db.send(
     new QueryCommand({
       TableName: table('AUDIT_EVENT_TABLE'),
       KeyConditionExpression: 'workspaceId = :ws',
       ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
       ScanIndexForward: false,
       Limit: limit,
+      ExclusiveStartKey: auditKey as Record<string, unknown> | undefined,
     }),
   )
 
@@ -661,6 +678,7 @@ const listAuditEvents = async (event: ResolverEvent<EventsArgs>) => {
       objectId: item.objectId ? String(item.objectId) : undefined,
       jobId: item.jobId ? String(item.jobId) : undefined,
     })),
+    cursor: LastEvaluatedKey ? sealCursor(ref, { auditKey: LastEvaluatedKey }) : undefined,
   }
 }
 
@@ -679,7 +697,7 @@ export const handler = async (event: ResolverEvent<never>) => {
     case 'listMembershipEvents':
       return listMembershipEvents(event as unknown as ResolverEvent<PageArgs>)
     case 'listAuditEvents':
-      return listAuditEvents(event as unknown as ResolverEvent<EventsArgs>)
+      return listAuditEvents(event as unknown as ResolverEvent<PageArgs>)
     default:
       throw new Error(`unsupported field ${event.fieldName}`)
   }

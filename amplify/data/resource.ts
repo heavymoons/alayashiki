@@ -1703,8 +1703,15 @@ const schema = a
       jobId: a.string(),
     }),
 
+    /**
+     * One page of the destructions, newest first, and the cursor to the next.
+     *
+     * The absence of a cursor is the only end, as on `MembershipEventList`: a
+     * page that carries one may be followed by an empty page.
+     */
     AuditEventList: a.customType({
       items: a.ref('AuditEventEntry').array().required(),
+      cursor: a.string(),
     }),
 
     /** One entry in an object's history. */
@@ -2608,7 +2615,7 @@ const schema = a
       .authorization((allow) => [allow.authenticated()]),
 
     /**
-     * What has been destroyed here, and by whom.
+     * What has been destroyed here, and by whom, newest first, a page at a time.
      *
      * Beside `listMembershipEvents` rather than with the object resolvers,
      * because it answers the same kind of question and an administration screen
@@ -2623,7 +2630,7 @@ const schema = a
      */
     listAuditEvents: a
       .query()
-      .arguments({ limit: a.integer() })
+      .arguments({ limit: a.integer(), cursor: a.string() })
       .returns(a.ref('AuditEventList'))
       .handler(a.handler.function(members))
       .authorization((allow) => [allow.authenticated()]),

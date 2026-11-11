@@ -9,8 +9,8 @@ import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from
 import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
 
 /**
- * Listing the members, the sign-ups waiting for approval and the membership
- * changes, a page at a time.
+ * Listing the members, the sign-ups waiting for approval, the membership
+ * changes and the destructions, a page at a time.
  *
  * Before this file both lists were read in one call that stopped where the
  * first page stopped and said nothing about it: members past DynamoDB's first
@@ -18,7 +18,12 @@ import { createTables, dropTables, tableEnvironment, tableName } from '../../tes
  * somebody who is not on the screen is somebody an administrator cannot let in
  * or shut out. The membership changes stopped the same way, and a record of who
  * let whom in that stops partway cannot tell "this did not happen" from "this is
- * not on the screen".
+ * not on the screen". So did the destructions, for the same reason.
+ *
+ * The two event lists are keyed alike, `(workspaceId, eventSk)`, so a position
+ * in one is a well-formed position in the other. Only the name each cursor is
+ * sealed under tells them apart, and the tests below hold each to refusing the
+ * other's.
  *
  * Every member is built the way `membership.integration.test.ts` builds one —
  * the bootstrap's first administrator, an approval consumed by
@@ -82,6 +87,7 @@ const founder = 'founder-sub'
 const suffix = `listing${Date.now()}`
 const memberTable = tableName('Member', suffix)
 const eventTable = tableName('MembershipEvent', suffix)
+const auditTable = tableName('AuditEvent', suffix)
 
 type Page = { items: Record<string, unknown>[]; cursor?: string }
 
@@ -142,6 +148,7 @@ const CLEARED: [string, string[]][] = [
   ['ObjectRevision', ['workspaceObjectId', 'revisionId']],
   ['FileFacet', ['workspaceId', 'objectId']],
   ['MembershipEvent', ['workspaceId', 'eventSk']],
+  ['AuditEvent', ['workspaceId', 'eventSk']],
   ['ApiKey', ['tokenHash']],
 ]
 
@@ -204,6 +211,45 @@ const recordEvents = async (count: number): Promise<string[]> => {
       }),
     )
     written.push(target)
+  }
+  return written.reverse()
+}
+
+/** What `listAuditEvents` asked DynamoDB for, capping the page at `cap` if given. */
+const watchAuditQueries = (cap?: number) => {
+  proxy.rewriteRequest = (event, body) => {
+    if (event.operation !== 'Query' || event.table !== auditTable) return undefined
+    sentLimits.push(Number(body.Limit))
+    return cap === undefined ? undefined : { ...body, Limit: cap }
+  }
+}
+
+/**
+ * Purges written straight into the table, one a minute apart, keyed as
+ * `purgeObject` keys them (`${occurredAt}#${objectId}`). Returned newest first,
+ * which is the order the listing promises.
+ */
+const recordPurges = async (count: number): Promise<string[]> => {
+  const written: string[] = []
+  for (let index = 0; index < count; index += 1) {
+    const occurredAt = new Date(Date.UTC(2026, 8, 1, 0, index)).toISOString()
+    const objectId = `object-${index}`
+    await db.send(
+      new PutCommand({
+        TableName: auditTable,
+        Item: {
+          workspaceId: WORKSPACE_ID,
+          eventSk: `${occurredAt}#${objectId}`,
+          eventId: objectId,
+          occurredAt,
+          actorId: founder,
+          action: 'purge',
+          objectId,
+          jobId: `job-${index}`,
+        },
+      }),
+    )
+    written.push(objectId)
   }
   return written.reverse()
 }
@@ -457,18 +503,121 @@ describe.skipIf(!available)('listMembershipEvents, followed to the end', () => {
   })
 })
 
+describe.skipIf(!available)('listAuditEvents, followed to the end', () => {
+  it('ends on an empty page when the rows are an exact multiple of the page, newest first, losing none', async () => {
+    const newestFirst = await recordPurges(4)
+
+    const pages = await walk('listAuditEvents', { limit: 2 })
+
+    expect(pages.map((page) => page.items.length)).toEqual([2, 2, 0])
+    expect(pages.map((page) => Boolean(page.cursor))).toEqual([true, true, false])
+    expect(ids(pages, 'objectId')).toEqual(newestFirst)
+  })
+
+  it('ends on a short page when the rows are not a multiple of the page, newest first, losing none', async () => {
+    const newestFirst = await recordPurges(5)
+
+    const pages = await walk('listAuditEvents', { limit: 2 })
+
+    expect(pages.map((page) => page.items.length)).toEqual([2, 2, 1])
+    expect(pages.map((page) => Boolean(page.cursor))).toEqual([true, true, false])
+    expect(ids(pages, 'objectId')).toEqual(newestFirst)
+    expect(pages[0]!.items[0]).toEqual({
+      occurredAt: '2026-09-01T00:04:00.000Z',
+      actorId: founder,
+      action: 'purge',
+      objectId: 'object-4',
+      jobId: 'job-4',
+    })
+  })
+
+  it('keeps going past a page shorter than it asked for, when that page has a cursor', async () => {
+    // The proxy caps the page at two while the handler asks for three, standing
+    // in for DynamoDB stopping a page at a megabyte.
+    const newestFirst = await recordPurges(5)
+    watchAuditQueries(2)
+
+    const pages = await walk('listAuditEvents', { limit: 3 })
+
+    expect(sentLimits).toEqual(pages.map(() => 3))
+    expect(pages.map((page) => page.items.length)).toEqual([2, 2, 1])
+    expect(ids(pages, 'objectId')).toEqual(newestFirst)
+  })
+
+  it('asks for the default page when given no limit, and clamps a larger one rather than refusing it', async () => {
+    watchAuditQueries()
+    await list('listAuditEvents', {}, { sub: founder })
+    await list('listAuditEvents', { limit: 5000 }, { sub: founder })
+    expect(sentLimits).toEqual([50, 100])
+  })
+})
+
+describe.skipIf(!available)('the two event lists, keyed alike', () => {
+  /**
+   * A real cursor from each event list. Both tables hold rows, so each cursor
+   * is a position that exists, in a table keyed exactly as the other is: what
+   * refuses it can only be the name it was sealed under.
+   */
+  const eventCursors = async (): Promise<{ events: string; audit: string }> => {
+    await recordEvents(2)
+    await recordPurges(2)
+    const events = (await list('listMembershipEvents', { limit: 1 }, { sub: founder })).cursor
+    const audit = (await list('listAuditEvents', { limit: 1 }, { sub: founder })).cursor
+    if (!events || !audit) throw new Error('both event lists should have handed out a cursor')
+    return { events, audit }
+  }
+
+  it('refuses the membership changes’ cursor on the destructions, before DynamoDB is asked', async () => {
+    const issued = await eventCursors()
+    watchAuditQueries()
+
+    expect(
+      await refusal(list('listAuditEvents', { cursor: issued.events }, { sub: founder })),
+    ).toContain('belongs to a different listing')
+    expect(sentLimits).toEqual([])
+  })
+
+  it('refuses the destructions’ cursor on the membership changes, before DynamoDB is asked', async () => {
+    const issued = await eventCursors()
+    watchEventQueries()
+
+    expect(
+      await refusal(list('listMembershipEvents', { cursor: issued.audit }, { sub: founder })),
+    ).toContain('belongs to a different listing')
+    expect(sentLimits).toEqual([])
+  })
+
+  it('still follows each list with its own cursor', async () => {
+    const issued = await eventCursors()
+
+    const changes = await list('listMembershipEvents', { limit: 1, cursor: issued.events }, { sub: founder })
+    expect(changes.items.map((item) => item.targetMemberId)).toEqual(['target-0'])
+    const destroyed = await list('listAuditEvents', { limit: 1, cursor: issued.audit }, { sub: founder })
+    expect(destroyed.items.map((item) => item.objectId)).toEqual(['object-0'])
+  })
+})
+
 describe.skipIf(!available)('a cursor the listing did not issue', () => {
   /** A real cursor from each listing, as a caller would hold it. */
-  const cursors = async (): Promise<{ members: string; pending: string; events: string }> => {
+  const cursors = async (): Promise<{
+    members: string
+    pending: string
+    events: string
+    audit: string
+  }> => {
     // The approval writes the membership event the third cursor stops on.
     await admit('m-1')
+    await recordPurges(1)
     const members = (await list('listMembers', { limit: 1 }, { sub: founder })).cursor
     cognito.listUsers = () => ({ Users: [signUp('u-1')], PaginationToken: 'token-1' })
     const pending = (await list('listPendingSignUps', { limit: 1 }, { sub: founder })).cursor
     const events = (await list('listMembershipEvents', { limit: 1 }, { sub: founder })).cursor
-    if (!members || !pending || !events) throw new Error('every listing should have handed out a cursor')
+    const audit = (await list('listAuditEvents', { limit: 1 }, { sub: founder })).cursor
+    if (!members || !pending || !events || !audit) {
+      throw new Error('every listing should have handed out a cursor')
+    }
     cognito.sent.length = 0
-    return { members, pending, events }
+    return { members, pending, events, audit }
   }
 
   it('refuses the sign-ups’ cursor on the members, and the members’ cursor on the sign-ups', async () => {
@@ -500,6 +649,26 @@ describe.skipIf(!available)('a cursor the listing did not issue', () => {
     ).toContain('belongs to a different listing')
     expect(
       await refusal(list('listPendingSignUps', { cursor: issued.events }, { sub: founder })),
+    ).toContain('belongs to a different listing')
+    expect(listUsersCalls()).toEqual([])
+  })
+
+  it('refuses the members’ and the sign-ups’ cursors on the destructions, and theirs on both', async () => {
+    const issued = await cursors()
+    watchAuditQueries()
+
+    for (const cursor of [issued.members, issued.pending]) {
+      expect(await refusal(list('listAuditEvents', { cursor }, { sub: founder }))).toContain(
+        'belongs to a different listing',
+      )
+    }
+    // Refused before DynamoDB was asked anything.
+    expect(sentLimits).toEqual([])
+    expect(
+      await refusal(list('listMembers', { cursor: issued.audit }, { sub: founder })),
+    ).toContain('belongs to a different listing')
+    expect(
+      await refusal(list('listPendingSignUps', { cursor: issued.audit }, { sub: founder })),
     ).toContain('belongs to a different listing')
     expect(listUsersCalls()).toEqual([])
   })
@@ -539,6 +708,19 @@ describe.skipIf(!available)('a cursor the listing did not issue', () => {
         ),
       ),
     ).toContain('different alayashiki')
+    expect(
+      await refusal(
+        list(
+          'listAuditEvents',
+          {
+            cursor: sealCursor(elsewhere, {
+              auditKey: { workspaceId: 'ws-default', eventSk: '2026-09-01T00:00:00.000Z#object-1' },
+            }),
+          },
+          { sub: founder },
+        ),
+      ),
+    ).toContain('different alayashiki')
     expect(listUsersCalls()).toEqual([])
   })
 
@@ -560,13 +742,16 @@ describe.skipIf(!available)('a cursor the listing did not issue', () => {
       expect(await refusal(list('listMembershipEvents', { cursor }, { sub: founder }))).toContain(
         'was not issued by listMembershipEvents',
       )
+      expect(await refusal(list('listAuditEvents', { cursor }, { sub: founder }))).toContain(
+        'was not issued by listAuditEvents',
+      )
     }
     expect(listUsersCalls()).toEqual([])
   })
 })
 
 describe.skipIf(!available)('who may list', () => {
-  const all = ['listMembers', 'listPendingSignUps', 'listMembershipEvents'] as const
+  const all = ['listMembers', 'listPendingSignUps', 'listMembershipEvents', 'listAuditEvents'] as const
 
   it('refuses an ordinary member', async () => {
     cognito.listUsers = () => ({ Users: [] })
@@ -612,5 +797,67 @@ describe.skipIf(!available)('who may list', () => {
       const changes = await list('listMembershipEvents', {}, { sub })
       expect(changes.items).toHaveLength(2)
     }
+  })
+})
+
+describe.skipIf(!available)('who may follow the destructions past the first page', () => {
+  /**
+   * A cursor an administrator was really handed. Holding one is not a
+   * permission: every page asks `requireAdmin` again, from `identity.sub` alone.
+   */
+  const handedToTheFounder = async (): Promise<string> => {
+    await recordPurges(2)
+    const { cursor } = await list('listAuditEvents', { limit: 1 }, { sub: founder })
+    if (!cursor) throw new Error('the first page should have handed out a cursor')
+    return cursor
+  }
+
+  it('refuses an ordinary member holding an administrator’s cursor', async () => {
+    const cursor = await handedToTheFounder()
+    await admit('plain')
+    expect(await refusal(list('listAuditEvents', { cursor }, { sub: 'plain' }))).toContain(
+      'administrators',
+    )
+  })
+
+  it('refuses a banned administrator holding a cursor', async () => {
+    const cursor = await handedToTheFounder()
+    await admit('gone')
+    await call('setMemberRole', { memberId: 'gone', role: 'admin' }, { sub: founder })
+    await call('banMember', { memberId: 'gone' }, { sub: founder })
+    expect(await refusal(list('listAuditEvents', { cursor }, { sub: 'gone' }))).toContain(
+      'not an active member',
+    )
+  })
+
+  it('refuses a demoted administrator holding a cursor', async () => {
+    const cursor = await handedToTheFounder()
+    await admit('former')
+    await call('setMemberRole', { memberId: 'former', role: 'admin' }, { sub: founder })
+    await call('setMemberRole', { memberId: 'former', role: 'member' }, { sub: founder })
+    expect(await refusal(list('listAuditEvents', { cursor }, { sub: 'former' }))).toContain(
+      'administrators',
+    )
+  })
+
+  it('refuses an IAM caller holding a cursor, even one naming an administrator as its actor', async () => {
+    // The MCP handler signs with IAM and carries no `sub`; an `actorId` argument
+    // is not something this listing falls back to.
+    const cursor = await handedToTheFounder()
+    expect(
+      await refusal(
+        list(
+          'listAuditEvents',
+          { cursor, actorId: founder },
+          { userArn: 'arn:aws:sts::1:assumed-role/mcp/x' },
+        ),
+      ),
+    ).toContain('unauthenticated')
+  })
+
+  it('lets the administrator read on', async () => {
+    const cursor = await handedToTheFounder()
+    const page = await list('listAuditEvents', { cursor, limit: 1 }, { sub: founder })
+    expect(page.items.map((item) => item.objectId)).toEqual(['object-0'])
   })
 })
