@@ -218,7 +218,20 @@ export const handler = async (
     cap: LATELY_DEADLINE_MS,
     reserve: LATELY_RESOLVER_RESERVE_MS,
   })
-  if (ms <= 0) return answer
+  if (ms <= 0) {
+    // Said here, because nothing else will say it: the MCP layer can only tell
+    // the agent the block did not come (#150), and without this line the log
+    // has no trace of why — the deadline and failed-read paths each leave one.
+    console.log(
+      JSON.stringify({
+        event: 'lately.no_time',
+        where: event.fieldName,
+        msLeft: context?.getRemainingTimeInMillis?.() ?? null,
+        reserve: LATELY_RESOLVER_RESERVE_MS,
+      }),
+    )
+    return answer
+  }
   return {
     ...(answer as Record<string, unknown>),
     ...(await latelyFor(event.fieldName, ms, (where) => pageLatelyBlock(client, where))),
