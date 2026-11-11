@@ -4,6 +4,7 @@ import { STRINGS } from './i18n'
 import {
   cancelConfirm,
   canApprove,
+  confirmText,
   noConfirming,
   pendingDisplay,
   resetConfirm,
@@ -79,5 +80,13 @@ describe('the members.* messages', () => {
   it('keep the {address} placeholder in the confirmation, in both languages', () => {
     expect(STRINGS.en['members.confirmAsk']).toContain('{address}')
     expect((STRINGS.ja as Record<string, string>)['members.confirmAsk']).toContain('{address}')
+  })
+})
+
+describe('the confirmation line', () => {
+  it('puts the address in as typed, even one holding replacement patterns', () => {
+    for (const address of ["x$&y@example.com", "x$`y@example.com", "x$'y@example.com", 'x$$y@example.com']) {
+      expect(confirmText('Approve {address}? It is unverified.', address)).toBe(`Approve ${address}? It is unverified.`)
+    }
   })
 })

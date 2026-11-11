@@ -15,6 +15,7 @@ import {
   type MemberListing,
 } from '@/lib/member-listing'
 import {
+  confirmText,
   canApprove,
   cancelConfirm,
   noConfirming,
@@ -235,7 +236,7 @@ await reload()
                   {canApprove(confirming, person.username) ? (
                     <>
                       <span className="warn">
-                        {t('members.confirmAsk').replace('{address}', address)}
+                        {confirmText(t('members.confirmAsk'), address)}
                       </span>
                       <button
                         type="button"

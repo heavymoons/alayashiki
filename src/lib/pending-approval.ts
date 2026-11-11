@@ -32,3 +32,14 @@ export const resetConfirm = (): Confirming => null
 /** Approving is only allowed for the row that is being confirmed. */
 export const canApprove = (current: Confirming, username: string): boolean =>
   current !== null && current === username
+
+/**
+ * The confirmation line with the address put in.
+ *
+ * By a function, not a replacement string: `String.replace` reads `$&`, `` $` ``
+ * and `$'` in a replacement string as patterns, and the address is whatever
+ * the person signing up typed — `$` is allowed in an address — so a string
+ * would let them rewrite the very warning about them.
+ */
+export const confirmText = (template: string, address: string): string =>
+  template.replace('{address}', () => address)
