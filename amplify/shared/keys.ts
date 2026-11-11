@@ -265,6 +265,14 @@ export const ISSUE_KEYWORD = /^#[0-9]+$/
 const TITLE_BREAKS = /[\p{Cc}\u2028\u2029]/u
 
 /**
+ * Whether a string a member or an admin typed would break a line, or hide what
+ * follows it, where it is printed. The one rule for a page title, the
+ * workspace label and the project names (#113); `oneLine` in content.ts folds
+ * the same set at render time.
+ */
+export const breaksLine = (text: string): boolean => TITLE_BREAKS.test(text)
+
+/**
  * Why a page may not have this title, or undefined when it may.
  *
  * One rule for the live write (`validateTitle`) and for an archive's verifier,
@@ -280,7 +288,7 @@ export const titleProblem = (type: PageType, title: string): string | undefined 
   // A title is one line. It is printed into every connection's instructions and
   // into the hook's output, one per row, and a line break inside one is a
   // heading somebody else wrote in the middle of the server's text (#113).
-  if (TITLE_BREAKS.test(title)) {
+  if (breaksLine(title)) {
     return 'a title is one line: it may not contain a line break, a tab or another control character'
   }
   const normalized = normalizeName(title)

@@ -27,7 +27,7 @@ import {
 } from './constants'
 import type { ContextKind, ObjectKind } from './constants'
 import { clampBytes, utf8ByteLength } from './content'
-import { finishedByTag, normalizeName } from './keys'
+import { breaksLine, finishedByTag, normalizeName } from './keys'
 import {
   TOPIC_NAMESPACE,
   isOverBroad,
@@ -1734,6 +1734,13 @@ export const normalizeProjectScope = (scope: readonly string[]): string[] => {
 
   const projects: string[] = []
   for (const raw of scope) {
+    // Checked before `normalizeTagValue` turns whitespace into `-`: a name is
+    // printed on the `Covers:` line, so a line break or other control
+    // character is refused rather than quietly turned into a hyphen (#113).
+    // An ordinary space still becomes `-`.
+    if (breaksLine(raw)) {
+      throw new Error('a project name is one line: it may not contain a line break, a tab or another control character')
+    }
     const trimmed = raw.trim()
     const bare = trimmed.startsWith('project:') ? trimmed.slice('project:'.length).trim() : trimmed
 
@@ -2424,7 +2431,6 @@ export const localeFromAcceptLanguage = (header: string | null | undefined): Loc
 }
 
 const MAX_LABEL_LENGTH = 64
-const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/
 
 /**
  * What an admin is allowed to say this workspace is.
@@ -2442,7 +2448,12 @@ export const validateWorkspaceDescription = (input: {
   if (label === '' || label.length > MAX_LABEL_LENGTH) {
     throw new Error(`a label is 1 to ${MAX_LABEL_LENGTH} characters`)
   }
-  if (CONTROL_CHARACTERS.test(label)) throw new Error('a label may not contain control characters')
+  // The label is printed on one line of every connection's instructions and in
+  // the client's own server list, so it is held to the rule a page title is
+  // (#113): U+0085, U+2028 and U+2029 end a line as well as CR and LF do.
+  if (breaksLine(label)) {
+    throw new Error('a label is one line: it may not contain a line break, a tab or another control character')
+  }
 
   if (!(WORKSPACE_PURPOSES as readonly string[]).includes(input.purpose)) {
     throw new Error(`purpose must be one of ${WORKSPACE_PURPOSES.join(', ')}`)

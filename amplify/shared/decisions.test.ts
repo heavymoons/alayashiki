@@ -1122,6 +1122,23 @@ describe('normalizeProjectScope', () => {
     expect(() => normalizeProjectScope(['acme', ''])).toThrow(/empty name/)
   })
 
+  it('still turns an ordinary space into a hyphen', () => {
+    expect(normalizeProjectScope(['Acme  B', 'project:my project'])).toEqual(['acme-b', 'my-project'])
+  })
+
+  // Refused rather than hyphenated: the name is printed on the `Covers:` line (#113).
+  it.each([
+    ['BEL', 'a\u0007b'],
+    ['NEL (U+0085)', 'a\u0085b'],
+    ['LINE SEPARATOR (U+2028)', 'a\u2028b'],
+    ['a line feed', 'a\nb'],
+    ['a tab', 'a\tb'],
+    ['a trailing carriage return', 'acme\r'],
+  ])('refuses a name with %s in it', (_what, name) => {
+    expect(() => normalizeProjectScope([name])).toThrow(/a project name is one line/)
+    expect(() => normalizeProjectScope([`project:${name}`])).toThrow(/a project name is one line/)
+  })
+
   it('accepts a name written either with or without the namespace', () => {
     expect(normalizeProjectScope(['project:Acme', 'acme'])).toEqual(['acme'])
   })
@@ -1305,7 +1322,31 @@ describe('validateWorkspaceDescription', () => {
   })
 
   it('refuses control characters in a label', () => {
-    expect(() => validateWorkspaceDescription({ ...ok, label: 'a\u0007b' })).toThrow(/control characters/)
+    expect(() => validateWorkspaceDescription({ ...ok, label: 'a\u0007b' })).toThrow(/control character/)
+  })
+
+  // A label is printed on one line of every connection's instructions (#113).
+  it.each([
+    ['a line feed', 'a\nb'],
+    ['a carriage return', 'a\rb'],
+    ['a tab', 'a\tb'],
+    ['NUL', 'a\u0000b'],
+    ['NEL (U+0085)', 'a\u0085b'],
+    ['LINE SEPARATOR (U+2028)', 'a\u2028b'],
+    ['PARAGRAPH SEPARATOR (U+2029)', 'a\u2029b'],
+  ])('refuses a label with %s in it', (_what, label) => {
+    expect(() => validateWorkspaceDescription({ ...ok, label })).toThrow(/a label is one line/)
+  })
+
+  it('accepts a heading-looking label that is one line, and a Japanese one', () => {
+    expect(validateWorkspaceDescription({ ...ok, label: '## looks like a heading' }).label).toBe('## looks like a heading')
+    expect(validateWorkspaceDescription({ ...ok, label: '株式会社アクメの共有ワークスペース' }).label).toBe(
+      '株式会社アクメの共有ワークスペース',
+    )
+  })
+
+  it('refuses a project name with a line break in it, through the whole description', () => {
+    expect(() => validateWorkspaceDescription({ ...ok, projectScope: ['a\u0085b'] })).toThrow(/a project name is one line/)
   })
 
   it('refuses a blank scope entry rather than widening to all work', () => {

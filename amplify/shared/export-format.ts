@@ -46,7 +46,7 @@ import {
 } from './constants'
 import type { PageType } from './constants'
 import { utf8ByteLength } from './content'
-import { documentName, issueName, normalizeName, titleProblem } from './keys'
+import { breaksLine, documentName, issueName, normalizeName, titleProblem } from './keys'
 import { extractKeywords, keywordRefusal } from './wikitext'
 
 /** Bumped when a reader of version N could misread version N+1. An importer refuses one it does not know. */
@@ -475,12 +475,21 @@ export const workspaceShapeProblems = (value: unknown): string[] => {
   const problems: string[] = []
   const workspace = fieldsOf(value, '', problems)
   workspace.text('label', false)
+  // The label and the project names are printed on one line each in every
+  // connection's instructions, so a line break is refused here as it is when
+  // an admin saves one (#113). Only the line rule: an archive from a deployment
+  // that allowed other labels must not be refused for reasons that are not this.
+  if (typeof value.label === 'string' && breaksLine(value.label)) {
+    problems.push('label: a label is one line: it may not contain a line break, a tab or another control character')
+  }
   workspace.text('purpose', false)
   workspace.id('describedBy', false)
   workspace.time('describedAt', false)
   if (value.projectScope !== undefined) {
     if (!Array.isArray(value.projectScope) || !value.projectScope.every((entry) => typeof entry === 'string')) {
       problems.push(`projectScope is ${JSON.stringify(value.projectScope)}, not a list of strings`)
+    } else if (value.projectScope.some((entry) => breaksLine(entry))) {
+      problems.push('projectScope: a project name is one line: it may not contain a line break, a tab or another control character')
     }
   }
   return problems
