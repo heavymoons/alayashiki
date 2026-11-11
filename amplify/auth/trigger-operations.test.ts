@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readdirSync, readFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -41,22 +41,28 @@ describe('the IAM a Cognito trigger is given for the data API', () => {
   let resources: Record<string, Resource>
 
   beforeAll(() => {
+    // The synthesised assets are tens of megabytes, so the directory goes as
+    // soon as the one template is read — whether the synth worked or not.
     const out = mkdtempSync(join(tmpdir(), 'alayashiki-synth-'))
-    execFileSync('npx', ['tsx', fileURLToPath(new URL('../backend.ts', import.meta.url))], {
-      env: {
-        ...process.env,
-        CDK_OUTDIR: out,
-        CDK_CONTEXT_JSON: JSON.stringify({
-          'amplify-backend-namespace': 'alayashiki',
-          'amplify-backend-name': 'main',
-          'amplify-backend-type': 'branch',
-        }),
-      },
-      stdio: 'ignore',
-    })
-    const data = readdirSync(out).find((file) => /data[0-9A-F]{8}\.nested\.template\.json$/.test(file))
-    if (!data) throw new Error('no data stack template was synthesised')
-    resources = (JSON.parse(readFileSync(join(out, data), 'utf8')) as { Resources: Record<string, Resource> }).Resources
+    try {
+      execFileSync('npx', ['tsx', fileURLToPath(new URL('../backend.ts', import.meta.url))], {
+        env: {
+          ...process.env,
+          CDK_OUTDIR: out,
+          CDK_CONTEXT_JSON: JSON.stringify({
+            'amplify-backend-namespace': 'alayashiki',
+            'amplify-backend-name': 'main',
+            'amplify-backend-type': 'branch',
+          }),
+        },
+        stdio: 'ignore',
+      })
+      const data = readdirSync(out).find((file) => /data[0-9A-F]{8}\.nested\.template\.json$/.test(file))
+      if (!data) throw new Error('no data stack template was synthesised')
+      resources = (JSON.parse(readFileSync(join(out, data), 'utf8')) as { Resources: Record<string, Resource> }).Resources
+    } finally {
+      rmSync(out, { recursive: true, force: true })
+    }
   }, 240_000)
 
   /** The role a policy is attached to, by the trigger's name in the reference CloudFormation makes for it. */
