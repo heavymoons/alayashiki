@@ -7,6 +7,7 @@ import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { formatMoment } from '@/lib/dates'
 import { useLocale, useT } from '@/lib/locale'
+import { unwrap, useListing } from '@/lib/use-listing'
 import { useViewer } from '@/lib/viewer'
 
 type EventRow = {
@@ -29,17 +30,32 @@ export default function Audit() {
   const viewer = useViewer()
   const t = useT()
   const locale = useLocale()
-  const [events, setEvents] = useState<EventRow[]>([])
+  /**
+   * The membership changes, a page at a time, by the rules every paged list on
+   * these screens follows (`listing.ts`): *More* appends, a reload replaces, and
+   * an answer to a list no longer on screen is dropped. The only reload here is
+   * the viewer changing, so there is no action to hold back; the hook still
+   * keeps a second click from asking for the same page twice.
+   */
+  const events = useListing<EventRow>('membership changes')
+  const { reload: reloadEvents } = events
   const [purges, setPurges] = useState<AuditRow[]>([])
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
     if (viewer?.role !== 'admin') return
-    void (async () => {
-        const { data, errors } = await client.queries.listMembershipEvents({ limit: 100 })
-        if (errors?.length) setError(errors[0]?.message ?? 'listMembershipEvents failed')
-        else setEvents((data?.items ?? []) as EventRow[])
+    void reloadEvents(async (cursor) => {
+      const data = unwrap(
+        'listMembershipEvents',
+        await client.queries.listMembershipEvents({ limit: 100, ...(cursor ? { cursor } : {}) }),
+      )
+      return { items: data.items as EventRow[], cursor: data.cursor }
+    })
+  }, [viewer, reloadEvents])
 
+  useEffect(() => {
+    if (viewer?.role !== 'admin') return
+    void (async () => {
         const destroyed = await client.queries.listAuditEvents({ limit: 100 })
         if (destroyed.errors?.length) {
           setError(destroyed.errors[0]?.message ?? 'listAuditEvents failed')
@@ -64,9 +80,14 @@ export default function Audit() {
         <h2>Membership</h2>
         <p className="lede">Every membership change, as it happened.</p>
 
-        {events.length === 0 ? <p className="hint">Nothing yet.</p> : null}
+        {events.reloading ? <p className="hint">{t('common.loading')}</p> : null}
+        {/* Empty is "nothing yet" only at the end: a page can hold no rows and
+            still have a cursor after it. */}
+        {events.items.length === 0 && events.ended && !events.reloading && !events.shown.stale ? (
+          <p className="hint">Nothing yet.</p>
+        ) : null}
         <ul className="rows">
-          {events.map((entry) => (
+          {events.items.map((entry) => (
             <li key={`${entry.occurredAt}-${entry.targetMemberId}`}>
               <span className="hint">{formatMoment(entry.occurredAt, locale)}</span>
               <span>
@@ -76,6 +97,25 @@ export default function Audit() {
             </li>
           ))}
         </ul>
+        {events.shown.list.cursor && !events.shown.stale ? (
+          /* While a cursor exists the list is not complete, and says so: a change
+             that is not shown must not read as one that did not happen. */
+          <p className="hint">
+            Older changes are not shown yet; this list is not complete.{' '}
+            <button type="button" disabled={!events.canMore} onClick={() => void events.loadMore()}>
+              {t('pages.more')}
+            </button>
+          </p>
+        ) : null}
+        {events.shown.stale ? (
+          <p className="hint">
+            {t('pages.stale')}{' '}
+            <button type="button" disabled={events.reloading} onClick={events.retry}>
+              {t('common.retry')}
+            </button>
+          </p>
+        ) : null}
+        {events.error ? <p className="error">{events.error}</p> : null}
       </section>
 
       <section>

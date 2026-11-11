@@ -89,6 +89,25 @@ export const isCurrent = (startedUnder: number, current: number): boolean =>
   startedUnder === current
 
 /**
+ * The error a list shows once a request it made has settled.
+ *
+ * A failure of the list on screen is reported; a success of it clears what an
+ * earlier failure left, so *More* that failed and then worked does not leave
+ * an error standing over the rows it brought in (#142 review). An answer about
+ * a list that is no longer on screen changes nothing, either way: the reload
+ * that replaced it owns the error now.
+ */
+export const errorAfter = (
+  previous: string | null,
+  outcome: { ok: true } | { ok: false; message: string },
+  startedUnder: number,
+  current: number,
+): string | null => {
+  if (!isCurrent(startedUnder, current)) return previous
+  return outcome.ok ? null : outcome.message
+}
+
+/**
  * Folds one answer into what is shown, or leaves it as it was.
  *
  * `startedUnder` is the generation the request carries — the counter a reload
