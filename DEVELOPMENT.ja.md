@@ -357,7 +357,8 @@ Local まで通して戻します。AppSync の代わりに、各文書が選ん
   手で消すまで残ります。ページを削除しても、そのファイルの行とバイト列は残り、`fileUrl` は `gone:` で断ります。
 - **archive はファイルを運びます**（#165）。中身ごと運ぶので、import したページの
   `[表示名](alayashiki-file:…)` は、その先でも同じファイルを指します。中身がアップロードされなかった
-  `pending` のファイルは運びません——運ぶものが無いからです——manifest の `filesNotCarried` に数えます。
+  `pending` のファイルは運びません——運ぶものが無いからです——`files-not-carried.json` に名前を残します。
+  中身が無くなった `ready` のファイルは、無いまま終えるよう言われない限り export を止めます。
   [workspace を持ち出して持ち帰る](#workspace-を持ち出して持ち帰る) を見てください。
 
 `amplify/functions/objects/files.integration.test.ts` が DynamoDB Local と偽のバケットで一巡を通し、
@@ -463,6 +464,12 @@ aws s3 sync s3://<bucket>/exports/<exportId>/ ./backup/
 pnpm export:verify ./backup
 ```
 
+終了コードは、健全で欠けの無い archive なら `0`、どこかがおかしければ `1`（問題をすべて挙げます）、
+ディレクトリを渡さなければ `2`、そして**健全だが欠けのある archive なら `3`** です。欠けのある archive とは、
+export が一部の `ready` のファイル無しで終えるよう言われたもの（後述）で、`INCOMPLETE` とそれぞれの
+ファイルを表示します。`pnpm export:verify ./backup --accept-missing` はそれを受け入れて `0` で終わります。
+アップロードされなかったファイルは情報として挙げるだけで、終了コードは変えません。
+
 **`export:verify` に AWS 認証情報は要りません。ネットワークにも出ません。**
 [amplify/shared/export-format.ts](amplify/shared/export-format.ts) の `verifyArchive` を、ディスク上の
 ファイルに対して走らせるだけです——**import が1行でも書く前に走らせるのと同じ関数**で、そこに意味が
@@ -473,7 +480,9 @@ SHA-256 を照合し、そのうえでファイルの意味を確かめます。
 合うこと。名前の行がページの求めるものと過不足なく一致すること。`Sequence` の行が形式の知っている
 ものだけで、issue の採番がどの issue 番号より小さくないこと。`files.json` の各行が writer の作りうる
 ファイルで、archive が運ぶページに付いていて、重複せず、宣言どおりの大きさで中身が manifest に載っている
-こと、そして `files/` の下にどの行も指さないものが無いこと。manifest の count が実際に見つけたものと
+こと、そして `files/` の下にどの行も指さないものが無いこと。`files-not-carried.json` の各行が、運んだ
+ファイルと重ならず、中身が manifest に載っておらず、archive が運ぶページに付いていて、status に合う理由を
+持っていること。manifest の count が実際に見つけたものと
 合うこと。ファイルの中身もほかのものと同じく SHA-256 を照合するので、複製のファイルが欠けていないことを
 言うのはこの検査です。sync でついてくる `progress.json` は export 自身の栞であり、どの manifest にも載っておらず、
 どちらの側も読みません。
@@ -481,7 +490,8 @@ SHA-256 を照合し、そのうえでファイルの意味を確かめます。
 **archive とは何か。** 形式の版 3 はページとそのファイルを運び、wiki 以前のモデルは何も運びません
 （#124、#165）。`pages/` の下にページごとに1ファイル——ページ、本文を含む版の鎖の全部、出来事と隠した
 コメントを含むスレッドの全部、各キーワードにリンクし始めた時刻——そして `files.json`（`PageFile` の行、
-`fileId` の順）と `files/{fileId}` の下の各ファイルの中身、`names.json`（`PageName` の行）、
+`fileId` の順）と `files/{fileId}` の下の各ファイルの中身、`files-not-carried.json`（使える中身が見つから
+なかった行と、その理由）、`names.json`（`PageName` の行）、
 `sequence.json`（`Sequence` の行すべて。欠番を含む issue の採番と、種ページを作り終えたことを言う
 `seeds`）、`workspace.json`、`audit.json`、人が読むための `markdown/` です。**版 2——ファイルの無い
 ページだけの archive——は今も読めます。** ファイルの無い archive として扱うので、#165 より前に取った
@@ -491,14 +501,39 @@ archive は今までどおり import できます。export が書くのは版 3 
 おいてください。
 
 **どのファイルを運ぶか。** ページの後に、`PageFile` の行を1つずつ見ます。`ready` のファイルは、
-`files/{fileId}` から中身を読み、SHA-256 を計算して archive に書きます。中身の大きさが行と違えば export を
-失敗させます。`ready` の行は、その大きさで中身を見たと言っているからです。`pending` でも、宣言どおりの
+`files/{fileId}` から中身を読み、SHA-256 を計算して archive に書きます。`pending` でも、宣言どおりの
 大きさの中身があれば——アップロードしたが `fileUrl` を誰も呼んでいないもの——運び、archive の中では
-`ready` です。元の行は変えません。中身の無い `pending`（アップロードを求めて送らなかったもの）は運ばず、
-manifest の `filesNotCarried` に数えます。誰かがバケットから手で中身を消した `ready` のファイルも同じです。
-import の後は、運んだファイルはすべて `ready` で、`readyAt` は元のものです（元で `pending` だったものには
-ありません）。ページを読み終えた後に作られたページに付いたファイルは、ページと食い違う名前と同じく
-export を失敗させます。export し直してください。
+`ready` です。元の行は変えません。import の後は、運んだファイルはすべて `ready` で、`readyAt` は元のもの
+です（元で `pending` だったものにはありません）。ページを読み終えた後に作られたページに付いたファイルは、
+ページと食い違う名前と同じく export を失敗させます。export し直してください。
+
+それ以外の行は運ばず、`files-not-carried.json` に `{ fileId, pageId, name, sizeBytes, status, reason, foundBytes? }`
+として名前を残します。
+
+- **中身の無い `pending`**（アップロードを求めて送らなかったもの）は理由 `never-uploaded`、大きさの違う
+  中身があるものは `size-mismatch` です。使えるファイルだったことが一度も無いので、情報として残すだけで
+  何も止めません。
+- **中身が無くなった**（`missing`）**か大きさの違う**（`size-mismatch`、`foundBytes` 付き）**`ready` の
+  ファイル**は、使えたファイルです。それを欠いた archive は、完全なバックアップに見えてそうではありません。
+  **既定では export は終わりません。** 全行を見終えたところで
+  `export failed: N file(s) marked ready have no usable bytes in the bucket` で失敗し、それぞれのファイルの
+  id・名前・大きさ・ページとその題名・理由を挙げ、ファイルごとに `export.file_missing` を1行ログに出します。
+  hold と export の栞は残り、manifest はありません。もう一度起動しても同じことを言います。そこからは、
+  中身を戻して export を `delete` し、export し直すか、欠けを記録してこの export を終えるかです。
+
+  ```sh
+  aws lambda invoke --function-name <Amplify が export-workspace に付けた関数名> \
+    --cli-read-timeout 0 \
+    --cli-binary-format raw-in-base64-out \
+    --payload '{"mode":"export","exportId":"<exportId>","acceptMissingFiles":true}' /dev/stdout
+  ```
+
+  `acceptMissingFiles` は export を始めるときにも渡せ、一度渡せばその export の終わりまで効きます。
+
+manifest はそれを数えます。`counts.filesNotCarried` は `files-not-carried.json` の全行、`counts.filesMissing`
+はそのうちの `ready` のもので、`acceptMissingFiles` を渡さない限り 0 です。終わった export の返り値は
+それらを `filesNotCarried` として挙げ、`export:verify` は `filesMissing` が 0 より大きい archive を
+**欠けがある**（終了コード `3`）と言います。
 
 **export が読んでいるあいだも書き込みは止めませんし、止める必要もありません。** 各ページは1つの状態と
 して読みます——ページの行、版・コメント・キーワードの行、そしてもう一度ページの行。ページへの書き込みは
@@ -573,16 +608,30 @@ aws lambda invoke --function-name <Amplify が import-workspace に付けた関�
 です——`formatVersion` は 2 か 3 である必要があり、版 1 は理由を添えて、それ以外は知らない版として
 拒みます。どちらも hold を取る前に訊くので、どちらで拒まれても deployment には何も起きません。
 
-**`export:verify` との違いが1つあります。ここではファイルの中身を hash しません。** import は hold を取る
-前に archive 全体を1回の呼び出しで検証するので、1つ 25 MiB までのファイルの中身をすべて hash すると
-15分を超えるおそれがあります。そこで、ここでは各ファイルの中身が manifest の言う大きさであることだけを
-確かめます。中身は、`Sequence` の行の後、監査記録の前の `files` の段で、書き込む直前に読み、manifest の
+**`export:verify` との違いが1つあります。ここではファイルの中身を hash しません。** 1つ 25 MiB までの
+ファイルの中身をすべて hash すると、1回の呼び出しで15分を超えるおそれがあります。そこで hold の前には、
+各ファイルの中身が manifest の言う大きさであることだけを確かめます。ファイルを1つずつ訊くのではなく
+`imports/<importId>/files/` を一覧して（`ListObjectsV2`、1ページ分の大きさをまとめて）確かめ、**この
+検査は途中から続けられます**。ページごとに栞——continuation token と、見つけたもの——を manifest の
+SHA-256 と一緒に `imports/<importId>/import-preflight.json` に保存し、時間が尽きた呼び出しは
+`{"complete": false, "phase": "checking", "step": "checking", "filesChecked": …, "filesToCheck": …}` と答えます。
+**何も hold せず、deployment には何も書きません。** もう一度起動すれば token の続きから進みます。hold を
+取るのは検査が終わってからです。無いファイルや大きさの違うファイルは、名前を挙げて——
+`files/<fileId> ("<name>" on page <pageId>): listed in the manifest but not in the archive`——やはり hold の
+前に拒みます。archive を直してもう一度起動すれば、検査は最初からやり直します。途中で archive を置き換えた
+ときも同じです。SHA-256 の違う manifest は別の archive だからです。栞のファイルは archive の隣にあり、
+cleanup がほかと一緒に消します。中身は、`Sequence` の行の後、監査記録の前の `files` の段で、書き込む直前に読み、manifest の
 SHA-256 と照らします。合わなければ「not the ones the archive was made with」で import をそこで止め、
 そのファイルは何も書かず、hold も持ったままです。export したときの archive を置き直して、もう一度起動して
 ください。つまり完全な検査は今も2回行います。アップロードする前の `pnpm export:verify` と、書き込む
 瞬間の import です。中身は SHA-256 と `If-None-Match: *` を付けて `files/{fileId}` に置き、その後に行を
 `ready`、owner が書いたものとして書きます。そのキーにすでにある中身は、大きさと hash が archive のもの
 と同じときだけこの import のものとみなし、それ以外は上書きせずに import を止めます。
+
+**運ばなかったファイルを記録した archive は、そのまま import します。** それらには何も書きません——書く
+中身が無いからです。hold の後の返り値にはすべて `filesNotCarried` として挙げ、import を始めたときと復元を
+終えたときに、ファイルごとに `import.file_not_carried` を1行ログに出します。その中の `ready` のものは、
+export したときに失うことを受け入れたファイルです。
 
 **abort はありません。** export は `delete` で捨てられますが、import に相当するものはありません。
 中途半端に復元された deployment を安全にするのは「hold を外すこと」ではないからです。途中で続けられなく
@@ -617,7 +666,7 @@ request のぶんの余裕です——だけ待てば「もう走っている wr
 | --- | --- |
 | **移る** | 削除したものを含むすべてのページと、その本文を含む版の履歴の全部／隠したものを含むすべてのコメントと出来事／各ページが各キーワードにリンクし始めた時刻／中身がバケットにあるページのファイルと、その中身（削除したページのものも）／名前の行／issue の採番と、種ページを置き終えたかどうか／監査記録／workspace が自分を何と呼んでいるか（label・purpose・扱うプロジェクト） |
 | **作り直す** | すべての index キー／ページの snippet・サイズ・キーワードの cache・コメント数／posting list（`PageKeyword`、各ページの現在の版から）／キーワードの集計（`KeywordStat`）——すべて import 自身が |
-| **移らない** | 中身がアップロードされなかったファイル（`filesNotCarried` に数える）／wiki 以前のモデル（テーブルごと外しました、#159）／メンバーと、誰が属していたかの記録／API key／bootstrap／workspace の `ref`・`treeVersion`・admin 数／その他すべての運用状態 |
+| **移らない** | 中身がアップロードされなかったファイルと、無いまま終えるよう言われた export で中身が無くなっていた `ready` のファイル（どちらも `files-not-carried.json` に名前を残す）／wiki 以前のモデル（テーブルごと外しました、#159）／メンバーと、誰が属していたかの記録／API key／bootstrap／workspace の `ref`・`treeVersion`・admin 数／その他すべての運用状態 |
 
 **archive は、DynamoDB が持つ行そのものではなく論理形です。** 2行目はまるごとそのことです。index キーは
 archive に書きません。`wsUpdatedSk`・`typeStatusPk`・`keywordPk` などは、writer が使うのと同じキー生成関数から

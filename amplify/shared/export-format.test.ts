@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   FORMAT_VERSION,
   PRE_WIKI_REFUSAL,
+  isMissingFile,
   READABLE_FORMAT_VERSIONS,
   markdownIndex,
   nameProblems,
@@ -14,7 +15,15 @@ import {
   sha256Hex,
   verifyArchive,
 } from './export-format'
-import type { ArchiveCounts, ArchiveName, ArchivePage, ArchivePageFile, ArchiveSequence, Manifest } from './export-format'
+import type {
+  ArchiveCounts,
+  ArchiveFileNotCarried,
+  ArchiveName,
+  ArchivePage,
+  ArchivePageFile,
+  ArchiveSequence,
+  Manifest,
+} from './export-format'
 
 type Files = Map<string, Buffer>
 
@@ -152,6 +161,7 @@ const counts = (pages: ArchivePage[], extra: Partial<ArchiveCounts> = {}): Archi
   auditEvents: 1,
   files: 1,
   filesNotCarried: 0,
+  filesMissing: 0,
   ...extra,
 })
 
@@ -159,13 +169,20 @@ const counts = (pages: ArchivePage[], extra: Partial<ArchiveCounts> = {}): Archi
 const build = (
   pages: ArchivePage[] = basePages(),
   change: (files: Files, manifest: Manifest) => void = () => undefined,
-  lists: { names?: ArchiveName[]; sequences?: ArchiveSequence[]; files?: ArchivePageFile[] } = {},
+  lists: {
+    names?: ArchiveName[]
+    sequences?: ArchiveSequence[]
+    files?: ArchivePageFile[]
+    notCarried?: ArchiveFileNotCarried[]
+  } = {},
 ): Files => {
   const files: Files = new Map()
   const names = lists.names ?? baseNames()
   const sequences = lists.sequences ?? baseSequences()
   const pageFiles = lists.files ?? baseFiles()
+  const notCarried = lists.notCarried ?? []
   files.set('files.json', Buffer.from(serialise(pageFiles)))
+  files.set('files-not-carried.json', Buffer.from(serialise(notCarried)))
   for (const file of pageFiles) {
     files.set(`files/${file.fileId}`, file.fileId === FILE_ID ? FILE_BYTES : Buffer.alloc(file.sizeBytes, 7))
   }
@@ -183,7 +200,13 @@ const build = (
     completedAt: '2026-10-06T00:00:00.000Z',
     source: { purpose: 'personal' },
     actors: [{ actorId: 'a', member: true }],
-    counts: counts(pages, { names: names.length, sequences: sequences.length, files: pageFiles.length }),
+    counts: counts(pages, {
+      names: names.length,
+      sequences: sequences.length,
+      files: pageFiles.length,
+      filesNotCarried: notCarried.length,
+      filesMissing: notCarried.filter((entry) => entry.status === 'ready').length,
+    }),
     files: [],
   }
   change(files, manifest)
@@ -502,10 +525,12 @@ describe('files, in version 3 (#165)', () => {
   const versionTwo = (change: (files: Files, manifest: Manifest) => void = () => undefined) =>
     build(undefined, (all, manifest) => {
       all.delete('files.json')
+      all.delete('files-not-carried.json')
       all.delete(`files/${FILE_ID}`)
       manifest.formatVersion = 2
       delete manifest.counts.files
       delete manifest.counts.filesNotCarried
+      delete manifest.counts.filesMissing
       change(all, manifest)
     })
 
@@ -630,6 +655,86 @@ describe('files, in version 3 (#165)', () => {
     expect(await problemsOf(files)).toEqual([
       expect.objectContaining({ path: `files/${FILE_ID}`, problem: expect.stringMatching(/^sha256 is .*; the manifest says/) }),
     ])
+  })
+
+  describe('files not carried', () => {
+    const MISSING_ID = '3d3d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f'
+    const NEVER_ID = '4e4d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f'
+    const gap = (change: Partial<ArchiveFileNotCarried> = {}): ArchiveFileNotCarried => ({
+      fileId: MISSING_ID,
+      pageId: 'p-doc',
+      name: 'gone.png',
+      sizeBytes: 40,
+      status: 'ready',
+      reason: 'missing',
+      ...change,
+    })
+    const never = gap({ fileId: NEVER_ID, name: 'never.bin', status: 'pending', reason: 'never-uploaded' })
+
+    it('passes an archive that records them, and hands them back, a ready one being a gap', async () => {
+      const result = await verify(build(undefined, undefined, { notCarried: [gap(), never] }))
+      expect(result.problems).toEqual([])
+      expect(result.ok).toBe(true)
+      expect(result.notCarried).toEqual([gap(), never])
+      expect(result.notCarried.filter(isMissingFile)).toEqual([gap()])
+    })
+
+    it('requires files-not-carried.json in version 3, and counts that are its rows', async () => {
+      const unlisted = build(undefined, (all) => {
+        all.delete('files-not-carried.json')
+      })
+      expect(await problemsOf(unlisted)).toContainEqual({ path: 'files-not-carried.json', problem: 'not listed in the manifest' })
+
+      const miscounted = build(
+        undefined,
+        (_all, manifest) => {
+          manifest.counts.filesMissing = 0
+          manifest.counts.filesNotCarried = 1
+        },
+        { notCarried: [gap(), never] },
+      )
+      expect(await problemsOf(miscounted)).toEqual([
+        { path: 'manifest.json', problem: 'counts.filesNotCarried is 1; the archive holds 2' },
+        { path: 'manifest.json', problem: 'counts.filesMissing is 0; the archive holds 1' },
+      ])
+    })
+
+    it('names a row whose status and reason do not go together, or whose fields are wrong', async () => {
+      const rows = [
+        gap({ reason: 'never-uploaded' }),
+        gap({ fileId: NEVER_ID, status: 'pending', reason: 'missing' }),
+        gap({ fileId: OTHER_ID, reason: 'size-mismatch' }),
+        gap({ fileId: '5f5d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f', foundBytes: 3 }),
+      ]
+      const problems = (await problemsOf(build(undefined, undefined, { notCarried: rows }))).filter(
+        (problem) => problem.path === 'files-not-carried.json',
+      )
+      expect(problems.map((problem) => problem.problem)).toEqual([
+        `file ${MISSING_ID}: is ready, and never-uploaded is only a pending file's reason`,
+        `file ${NEVER_ID}: is pending, and missing is only a ready file's reason (a pending one is never-uploaded)`,
+        `file ${OTHER_ID}: foundBytes is missing`,
+        'file 5f5d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f: has foundBytes, and only a size-mismatch found any',
+      ])
+    })
+
+    it('names one that is also carried, has bytes listed, appears twice, or is on a page not carried', async () => {
+      const files = build(undefined, undefined, {
+        notCarried: [gap({ fileId: FILE_ID }), gap(), gap(), gap({ fileId: NEVER_ID, pageId: 'p-later' })],
+      })
+      expect((await problemsOf(files)).filter((problem) => problem.path === 'files-not-carried.json')).toEqual([
+        { path: 'files-not-carried.json', problem: `file ${FILE_ID} is also in files.json, as carried` },
+        { path: 'files-not-carried.json', problem: `file ${FILE_ID} is said not to be carried, and its bytes are listed` },
+        { path: 'files-not-carried.json', problem: `file ${MISSING_ID} appears twice` },
+        {
+          path: 'files-not-carried.json',
+          problem: `file ${NEVER_ID} belongs to page p-later, which the archive does not carry`,
+        },
+      ])
+    })
+
+    it('says nothing of them for a version-2 archive', async () => {
+      expect((await verify(versionTwo())).notCarried).toEqual([])
+    })
   })
 
   describe('with sizeOf, as the import asks before its hold', () => {

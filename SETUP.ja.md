@@ -384,7 +384,9 @@ Amplify コンソールでアプリを削除します。バックエンドのス
 同じ archive は `import-workspace` で新しい deployment へ読み戻せます。**workspace が終わるのではなく、
 アカウントを移る**というのはこのことです。**新しい deployment への import は、種ページを置く
 （`seedPages`）より前に行ってください。** 種ページを置いた deployment は空ではなく、import は拒まれます。
-ページのファイルは中身ごと移ります（中身がアップロードされなかったものを除きます）。
+ページのファイルは中身ごと移ります（中身がアップロードされなかったものを除きます）。中身がバケットから
+無くなったファイルは、名前を挙げて export を止めます。無いまま終えるよう言えば（`acceptMissingFiles`）
+終わりますが、そのときは `pnpm export:verify` がその archive を欠けがあると言い、`3` で終わります。
 手順と、一緒には移らないもの——メンバー、API key——は
 [DEVELOPMENT.ja.md](DEVELOPMENT.ja.md#workspace-を持ち出して持ち帰る) にあります。
 

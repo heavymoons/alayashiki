@@ -679,13 +679,17 @@ importLambda.addToRolePolicy(
   }),
 )
 /*
- * Listing, for the two reasons the export has.
+ * Listing, for the two reasons the export has, and one of its own.
  *
  * `ListBucketVersions` over the prefix is how the last step finds every version
- * and delete marker of the archive to take out. `ListBucket` is not a listing
- * this makes at all: without it S3 answers a read of a key that is not there
- * with 403 rather than 404, and this asks that question — is the place there,
- * are the counted tallies — expecting "no" as an ordinary answer.
+ * and delete marker of the archive to take out. `ListBucket` is what makes S3
+ * answer a read of a key that is not there with 404 rather than 403, and this
+ * asks that question — is the place there, are the counted tallies — expecting
+ * "no" as an ordinary answer. It is also the `ListObjectsV2` over
+ * `imports/{id}/files/` that checks every file's bytes are there at their size
+ * before the hold (#165), a page of sizes at a time rather than a request per
+ * file. Left unconditioned as the export's is: a `GetObject` carries no prefix
+ * for the 404 to be conditioned on.
  */
 importLambda.addToRolePolicy(
   new PolicyStatement({

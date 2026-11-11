@@ -3,6 +3,7 @@ import {
   GetObjectCommand,
   HeadObjectCommand,
   ListObjectVersionsCommand,
+  ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3'
@@ -22,6 +23,7 @@ import type { PageStatus, PageType, TransferPhase } from '../../shared/constants
 import { utf8ByteLength } from '../../shared/content'
 import {
   AUDIT_PATH,
+  FILES_NOT_CARRIED_PATH,
   FILES_PATH,
   MANIFEST_PATH,
   NAMES_PATH,
@@ -32,6 +34,8 @@ import {
   WORKSPACE_PATH,
   carriesFiles,
   fileBytesPath,
+  isFileBytesPath,
+  isMissingFile,
   pageIdsOf,
   pagePath,
   sha256Hex,
@@ -41,6 +45,7 @@ import type {
   ArchiveAuditEvent,
   ArchiveComment,
   ArchiveFile,
+  ArchiveFileNotCarried,
   ArchiveName,
   ArchivePage,
   ArchivePageFile,
@@ -48,6 +53,7 @@ import type {
   ArchiveSequence,
   ArchiveWorkspace,
   Manifest,
+  VerifyProblem,
 } from '../../shared/export-format'
 import { fileKey } from '../../shared/files'
 import { newId, snippetOf } from '../../shared/ids'
@@ -118,12 +124,19 @@ const s3 = new S3Client({})
  * is what lists a file and what `fileUrl` serves, so it is written once its
  * bytes are in place, and a `ready` row always has them. The bytes are checked
  * against the manifest's SHA-256 as they are read to be written, rather than in
- * the verification before the hold: that verification reads the whole archive
- * in one invocation, and hashing every file there could take it past fifteen
- * minutes, so there it only asks that each file's bytes be present at their
- * size. A file whose bytes are already in the bucket — written by an earlier
- * invocation that stopped before the row — is recognised by its size and hash
- * and not written again.
+ * the verification before the hold: hashing every file there could take one
+ * invocation past fifteen minutes. Before the hold they are only held to being
+ * present at their size, by listing `imports/{id}/files/` rather than asking
+ * about each file — and that check is resumable (`checkFileBytes`), so an
+ * archive of many files is checked over as many invocations as it takes,
+ * without the hold, before anything is taken. A file whose bytes are already
+ * in the bucket — written by an earlier invocation that stopped before the
+ * row — is recognised by its size and hash and not written again.
+ *
+ * **Files the archive says it does not carry** (`files-not-carried.json`) are
+ * not written — there is nothing to write — and are listed in every answer of
+ * the import and in its log, a `ready` one among them being a gap the person
+ * accepted when they exported.
  *
  * **What a restart reads to learn where it was.** The phase on the transfer
  * hold, never the archive — the archive is what the last step deletes.
@@ -187,14 +200,28 @@ const PROGRESS = 'import-progress.json'
  */
 const KEYWORD_STATS = 'import-keyword-stats.json'
 
+/**
+ * How far the check of the files' bytes before the hold has got, kept beside
+ * the archive under a name the manifest does not list (`checkFileBytes`). The
+ * cleanup takes it out with everything else under the prefix.
+ */
+const PREFLIGHT = 'import-preflight.json'
+
 export type ImportEvent = { mode?: string; importId?: string }
 
 export type ImportResult = {
   complete: boolean
   importId: string
   phase: string
-  /** Where an unfinished import stopped: `settling`, `pages`, `names`, `keywords`, `sequence`, `files`, `finish` or `cleanup`. */
+  /**
+   * Where an unfinished import stopped: `checking` (before the hold: the files'
+   * bytes are being listed, and nothing is held), `settling`, `pages`, `names`,
+   * `keywords`, `sequence`, `files`, `finish` or `cleanup`.
+   */
   step?: string
+  /** On a reply from `checking`: how many of the manifest's files' bytes have been found at their size so far, of `filesToCheck`. */
+  filesChecked?: number
+  filesToCheck?: number
   /**
    * When the settling window closes, on a reply that stopped inside it. Nothing
    * has been read or written, the hold is kept, and invoking again after this
@@ -205,6 +232,12 @@ export type ImportResult = {
   counts?: ImportCounts
   versionsDeleted?: number
   released?: boolean
+  /**
+   * What the archive says it does not carry (`files-not-carried.json`), on
+   * every reply once the hold is taken. Nothing is written for any of them; a
+   * `ready` one is a file the export was told to finish without.
+   */
+  filesNotCarried?: ArchiveFileNotCarried[]
 }
 
 /** Rows written, each counted once however many invocations it took. */
@@ -600,17 +633,6 @@ const readArchive = async (importId: string, path: string): Promise<Buffer | und
   }
 }
 
-/** The size of one file of the archive, without reading it, or `undefined` when it is not there. */
-const archiveSize = async (importId: string, path: string): Promise<number | undefined> => {
-  try {
-    const head = await s3.send(new HeadObjectCommand({ Bucket: bucket(), Key: `${prefixOf(importId)}${path}` }))
-    return Number(head.ContentLength ?? 0)
-  } catch (error) {
-    if (isNotFound(error)) return undefined
-    throw error
-  }
-}
-
 const readArchiveJson = async <T>(importId: string, path: string): Promise<T | undefined> => {
   const data = await readArchive(importId, path)
   if (!data) return undefined
@@ -619,6 +641,250 @@ const readArchiveJson = async <T>(importId: string, path: string): Promise<T | u
   } catch (error) {
     throw failure(`${path} in the archive is not valid JSON: ${String(error)}`, { importId, path })
   }
+}
+
+// ---------------------------------------------------------------------------
+// The files' bytes, checked before the hold
+// ---------------------------------------------------------------------------
+
+/**
+ * Where the check of the files' bytes had got to, saved after every listing
+ * page.
+ *
+ * Tied to the archive by the manifest's SHA-256: an archive replaced between
+ * two invocations is a different archive, and the check begins again rather
+ * than trusting what it found in the old one. The `exportId` is there for a
+ * person reading the file.
+ */
+type Preflight = {
+  importId: string
+  manifestSha256: string
+  exportId: string
+  startedAt: string
+  /** Which invocation saved this, so two saves of the same place are never byte-identical. */
+  invocation: string
+  savedAt: string
+  /** What the next `ListObjectsV2` carries on from; absent before the first and after the last. */
+  continuationToken?: string
+  /** The last key the listing has answered with: every manifest file up to it has been compared. */
+  lastKey?: string
+  /** `ListObjectsV2` requests made, across invocations. */
+  listings: number
+  /** Manifest files found at their size so far. */
+  checked: number
+  problems: VerifyProblem[]
+  complete: boolean
+}
+
+type SavedPreflight = { preflight: Preflight; etag: string }
+
+const readPreflight = async (importId: string): Promise<SavedPreflight | undefined> => {
+  try {
+    const got = await s3.send(new GetObjectCommand({ Bucket: bucket(), Key: `${prefixOf(importId)}${PREFLIGHT}` }))
+    const text = (await got.Body?.transformToString('utf-8')) ?? ''
+    return { preflight: JSON.parse(text) as Preflight, etag: String(got.ETag) }
+  } catch (error) {
+    if (isNotFound(error)) return undefined
+    throw error
+  }
+}
+
+/** Saves the check's place against the ETag last seen, as `saveProgress` does: two checking at once, one stops. */
+const savePreflight = async (preflight: Preflight, etag: string | undefined): Promise<string> => {
+  preflight.savedAt = new Date().toISOString()
+  const body = JSON.stringify(preflight)
+  try {
+    const put = await s3.send(
+      new PutObjectCommand({
+        Bucket: bucket(),
+        Key: `${prefixOf(preflight.importId)}${PREFLIGHT}`,
+        Body: body,
+        ContentType: 'application/json',
+        ChecksumSHA256: createHash('sha256').update(body).digest('base64'),
+        ...(etag ? { IfMatch: etag } : { IfNoneMatch: '*' }),
+      }),
+    )
+    return String(put.ETag)
+  } catch (error) {
+    if (errorName(error) === 'PreconditionFailed' || httpStatus(error) === 412 || isNotFound(error)) {
+      throw conflict(
+        `another invocation saved import ${preflight.importId}'s check of the files first; this one stops, having` +
+          ' taken nothing. Invoke again once the other has returned',
+        { importId: preflight.importId, message: String(error) },
+      )
+    }
+    throw error
+  }
+}
+
+/** Keys in the order S3 lists them: by their UTF-8 bytes. */
+const byKey = (a: string, b: string): number => Buffer.compare(Buffer.from(a), Buffer.from(b))
+
+type Checked = { done: true; sizes: Map<string, number> } | { done: false; result: ImportResult }
+
+/**
+ * That every file's bytes the manifest lists are under the prefix at the size
+ * it says — asked before the hold, and resumable.
+ *
+ * **A listing, not a question per file.** `ListObjectsV2` over
+ * `imports/{id}/files/` answers a thousand sizes a request, where a
+ * `HeadObject` per file is a round trip each; and every listing page is
+ * compared with the manifest's files whose keys it covers, in the order S3
+ * lists keys, so a file the listing passed over without naming is a file that
+ * is not there. Hashing stays in the files step, as it was.
+ *
+ * **Resumable, and before anything is taken.** The place — the continuation
+ * token, the last key compared, and what was found — is saved under
+ * `imports/{id}/import-preflight.json` after every page, and the clock is read
+ * after the save, so every invocation moves by at least one page and one that
+ * runs out of time answers `{ complete: false, phase: "checking" }` with no
+ * hold taken. The next carries on from the token rather than from the top.
+ * Nothing about the deployment changes until the check is over; the place is
+ * beside the archive, and the import's cleanup takes it out with the rest.
+ *
+ * **A replaced archive is checked again.** The place names the manifest's
+ * SHA-256; a different one begins the check from the start. So does a check
+ * that finished with problems, because what is done about them is to put the
+ * archive right, and then it has to be looked at again.
+ */
+const checkFileBytes = async (
+  importId: string,
+  manifest: Manifest,
+  manifestData: Buffer,
+  owner: string,
+  deadline: number,
+): Promise<Checked> => {
+  const listed = new Map<string, number | undefined>()
+  for (const entry of Array.isArray(manifest.files) ? manifest.files : []) {
+    if (entry && typeof entry.path === 'string' && isFileBytesPath(entry.path)) {
+      listed.set(entry.path, typeof entry.size === 'number' ? entry.size : undefined)
+    }
+  }
+  // Nothing to list: a version-2 archive, or one with no files. Nothing is written either.
+  if (listed.size === 0) return { done: true, sizes: new Map() }
+
+  const prefix = `${prefixOf(importId)}files/`
+  const expected = [...listed.keys()].map((path) => ({ path, key: `${prefixOf(importId)}${path}` }))
+  expected.sort((a, b) => byKey(a.key, b.key))
+  const manifestSha256 = sha256Hex(manifestData)
+
+  const fresh = (): Preflight => ({
+    importId,
+    manifestSha256,
+    exportId: String(manifest.exportId),
+    startedAt: new Date().toISOString(),
+    invocation: owner,
+    savedAt: new Date().toISOString(),
+    listings: 0,
+    checked: 0,
+    problems: [],
+    complete: false,
+  })
+  const saved = await readPreflight(importId)
+  let etag = saved?.etag
+  let preflight: Preflight
+  if (!saved) {
+    preflight = fresh()
+  } else if (saved.preflight.manifestSha256 !== manifestSha256) {
+    console.log(
+      JSON.stringify({
+        event: 'import.check_restarted',
+        importId,
+        reason: 'archive-replaced',
+        was: saved.preflight.manifestSha256,
+        now: manifestSha256,
+      }),
+    )
+    preflight = fresh()
+  } else if (saved.preflight.complete && saved.preflight.problems.length > 0) {
+    console.log(JSON.stringify({ event: 'import.check_restarted', importId, reason: 'problems-last-time' }))
+    preflight = fresh()
+  } else {
+    preflight = { ...saved.preflight, invocation: owner }
+  }
+
+  const missing = (path: string) => preflight.problems.push({ path, problem: 'listed in the manifest but not in the archive' })
+
+  while (!preflight.complete) {
+    const page = await s3.send(
+      new ListObjectsV2Command({ Bucket: bucket(), Prefix: prefix, ContinuationToken: preflight.continuationToken }),
+    )
+    preflight.listings += 1
+    const sizes = new Map<string, number>()
+    for (const object of page.Contents ?? []) if (object.Key) sizes.set(object.Key, Number(object.Size ?? 0))
+    const keys = [...sizes.keys()].sort(byKey)
+    const last = page.IsTruncated ? keys.at(-1) : undefined
+    if (page.IsTruncated && (!page.NextContinuationToken || last === undefined)) {
+      throw conflict(`a listing of ${prefix} said there was more and gave nothing to carry on from`, { importId })
+    }
+    // The manifest's files this page covers: after the last key compared, and
+    // up to this page's last key — or to the end, on the last page.
+    for (const { path, key } of expected) {
+      if (preflight.lastKey !== undefined && byKey(key, preflight.lastKey) <= 0) continue
+      if (last !== undefined && byKey(key, last) > 0) break
+      const found = sizes.get(key)
+      const declared = listed.get(path)
+      if (found === undefined) missing(path)
+      else if (declared !== found) {
+        preflight.problems.push({ path, problem: `size is ${found} bytes; the manifest says ${JSON.stringify(declared)}` })
+      } else preflight.checked += 1
+    }
+    preflight.lastKey = last ?? preflight.lastKey
+    preflight.continuationToken = page.IsTruncated ? page.NextContinuationToken : undefined
+    preflight.complete = !page.IsTruncated
+    etag = await savePreflight(preflight, etag)
+    if (!preflight.complete && Date.now() >= deadline) {
+      console.log(
+        JSON.stringify({
+          event: 'import.check_suspended',
+          importId,
+          listings: preflight.listings,
+          checked: preflight.checked,
+          of: expected.length,
+        }),
+      )
+      return {
+        done: false,
+        result: {
+          complete: false,
+          importId,
+          phase: 'checking',
+          step: 'checking',
+          filesChecked: preflight.checked,
+          filesToCheck: expected.length,
+        },
+      }
+    }
+  }
+
+  if (preflight.problems.length > 0) {
+    // Named by the file as well as the path where files.json can say which it is.
+    const rows = new Map<string, ArchivePageFile>()
+    try {
+      const value = await readArchiveJson<ArchivePageFile[]>(importId, FILES_PATH)
+      for (const row of Array.isArray(value) ? value : []) {
+        if (row && typeof row.fileId === 'string') rows.set(fileBytesPath(row.fileId), row)
+      }
+    } catch (error) {
+      console.error(JSON.stringify({ event: 'import.check_names_unread', importId, message: String(error) }))
+    }
+    const described = preflight.problems.map(({ path, problem }) => {
+      const row = rows.get(path)
+      return `${path}${row ? ` (${JSON.stringify(row.name)} on page ${row.pageId})` : ''}: ${problem}`
+    })
+    for (const line of described) console.error(JSON.stringify({ event: 'import.file_bytes_refused', importId, problem: line }))
+    throw refuse(
+      `the archive at ${prefixOf(importId)} does not have every file's bytes the manifest lists, so nothing was` +
+        ` written and nothing is held: ${described.slice(0, 20).join('; ')}` +
+        `${described.length > 20 ? ` (and ${described.length - 20} more)` : ''}. Put the archive back as it was` +
+        ' exported — `pnpm export:verify` says whether a copy is — and invoke again; the check begins again',
+      { reason: 'archive-broken', importId, problems: preflight.problems.length },
+    )
+  }
+  console.log(
+    JSON.stringify({ event: 'import.checked', importId, files: expected.length, listings: preflight.listings }),
+  )
+  return { done: true, sizes: new Map([...listed].map(([path, size]) => [path, size ?? -1])) }
 }
 
 type Step = 'pages' | 'names' | 'keywords' | 'sequence' | 'files' | 'finish'
@@ -1018,6 +1284,23 @@ const importPage = async (
 // Files
 // ---------------------------------------------------------------------------
 
+/** What a version-3 archive says it does not carry, in `files-not-carried.json`; a version-2 archive says nothing. */
+const notCarriedOf = async (importId: string, manifest: Manifest): Promise<ArchiveFileNotCarried[]> =>
+  carriesFiles(manifest.formatVersion) ? requireList<ArchiveFileNotCarried>(importId, FILES_NOT_CARRIED_PATH) : []
+
+/**
+ * One log line per file the archive does not carry: an error for a `ready`
+ * one, which is a file this workspace had and will not have, and information
+ * for one never uploaded.
+ */
+const logNotCarried = (importId: string, notCarried: readonly ArchiveFileNotCarried[]): void => {
+  for (const entry of notCarried) {
+    const line = JSON.stringify({ event: 'import.file_not_carried', importId, ...entry })
+    if (isMissingFile(entry)) console.error(line)
+    else console.log(line)
+  }
+}
+
 /** The rows a version-3 archive carries in `files.json`; a version-2 archive carries none. */
 const fileRowsOf = async (importId: string, manifest: Manifest): Promise<ArchivePageFile[]> =>
   carriesFiles(manifest.formatVersion) ? requireList<ArchivePageFile>(importId, FILES_PATH) : []
@@ -1297,13 +1580,28 @@ const beginImport = async (
   const workspace = await readWorkspace()
   if (!workspace) throw refuse('this deployment has no Workspace row; bootstrap it before importing into it')
 
-  const manifest = await readArchiveJson<Manifest>(importId, MANIFEST_PATH)
-  if (!manifest) {
+  const manifestData = await readArchive(importId, MANIFEST_PATH)
+  if (!manifestData) {
     throw refuse(
       `there is no archive at ${prefixOf(importId)}${MANIFEST_PATH}. Copy the archive there with` +
         ' `aws s3 sync` and invoke again',
       { reason: 'no-archive', importId },
     )
+  }
+  let manifest: Manifest
+  try {
+    manifest = JSON.parse(manifestData.toString('utf8')) as Manifest
+  } catch (error) {
+    throw failure(`${MANIFEST_PATH} in the archive is not valid JSON: ${String(error)}`, {
+      importId,
+      path: MANIFEST_PATH,
+    })
+  }
+  if (!manifest || typeof manifest !== 'object') {
+    throw refuse(`${prefixOf(importId)}${MANIFEST_PATH} is not a manifest: ${JSON.stringify(manifest)}`, {
+      reason: 'no-archive',
+      importId,
+    })
   }
   if (manifest.formatVersion === PRE_WIKI_FORMAT_VERSION) {
     throw refuse(PRE_WIKI_REFUSAL, { reason: 'pre-wiki-format', importId, formatVersion: manifest.formatVersion })
@@ -1316,11 +1614,16 @@ const beginImport = async (
     )
   }
 
-  // Every byte of every file but the files' own, which are held here to their
-  // size and hashed as they are written (see the header).
-  const verified = await verifyArchive(async (path) => readArchive(importId, path), {
-    sizeOf: (path) => archiveSize(importId, path),
-  })
+  // The files' own bytes first, present at their size, over as many
+  // invocations as the listing takes; then every byte of every other file,
+  // with the manifest as it was read here. The files' bytes are hashed as they
+  // are written (see the header).
+  const checked = await checkFileBytes(importId, manifest, manifestData, owner, deadline)
+  if (!checked.done) return checked.result
+  const verified = await verifyArchive(
+    async (path) => (path === MANIFEST_PATH ? manifestData : readArchive(importId, path)),
+    { sizeOf: async (path) => checked.sizes.get(path) },
+  )
   if (!verified.ok) {
     throw refuse(
       `the archive at ${prefixOf(importId)} does not verify, so nothing was written. ` +
@@ -1490,6 +1793,7 @@ const finishSettling = async (
   progress.invocation = owner
   const etag = await saveProgress(progress, undefined)
   console.log(JSON.stringify({ event: 'import.started', importId, pages: pageIdsOf(manifest.files).length }))
+  logNotCarried(importId, await notCarriedOf(importId, manifest))
   return proceed({ progress, etag }, manifest, owner, deadline)
 }
 
@@ -1585,6 +1889,15 @@ const proceed = async (
   }
   progress.counts.files ??= 0
 
+  /*
+   * What the archive says it does not carry, on every answer from here on and
+   * in the log once the rows are all in: nothing is written for any of them,
+   * and the person reading the answer should not have to know to look.
+   */
+  const notCarried = await notCarriedOf(importId, manifest)
+  const withGaps = (result: ImportResult): ImportResult =>
+    notCarried.length > 0 ? { ...result, filesNotCarried: notCarried } : result
+
   const save = async () => {
     await assertStillImporting(importId, owner)
     etag = await saveProgress(progress, etag)
@@ -1606,12 +1919,12 @@ const proceed = async (
       if (done.wrote) written += 1
       // Not finished, and its place inside the page is saved: the next
       // invocation carries that page on rather than beginning it again.
-      if (!done.done) return suspended(progress, written)
+      if (!done.done) return withGaps(suspended(progress, written))
       progress.at += 1
       await save()
-      if (Date.now() >= deadline) return suspended(progress, written)
+      if (Date.now() >= deadline) return withGaps(suspended(progress, written))
     }
-    if (!(await advance('names'))) return suspended(progress, written)
+    if (!(await advance('names'))) return withGaps(suspended(progress, written))
   }
 
   /*
@@ -1649,8 +1962,8 @@ const proceed = async (
         }),
       'names',
     )
-    if (!done) return suspended(progress, written)
-    if (!(await advance('keywords'))) return suspended(progress, written)
+    if (!done) return withGaps(suspended(progress, written))
+    if (!(await advance('keywords'))) return withGaps(suspended(progress, written))
   }
 
   if (progress.step === 'keywords') {
@@ -1667,8 +1980,8 @@ const proceed = async (
         }),
       'keywordStats',
     )
-    if (!done) return suspended(progress, written)
-    if (!(await advance('sequence'))) return suspended(progress, written)
+    if (!done) return withGaps(suspended(progress, written))
+    if (!(await advance('sequence'))) return withGaps(suspended(progress, written))
   }
 
   if (progress.step === 'sequence') {
@@ -1685,8 +1998,8 @@ const proceed = async (
         }),
       'sequences',
     )
-    if (!done) return suspended(progress, written)
-    if (!(await advance('files'))) return suspended(progress, written)
+    if (!done) return withGaps(suspended(progress, written))
+    if (!(await advance('files'))) return withGaps(suspended(progress, written))
   }
 
   if (progress.step === 'files') {
@@ -1699,12 +2012,12 @@ const proceed = async (
       (row) => importFile(importId, row, listed.get(fileBytesPath(row.fileId)), ownerId),
       'files',
     )
-    if (!done) return suspended(progress, written)
-    if (!(await advance('finish'))) return suspended(progress, written)
+    if (!done) return withGaps(suspended(progress, written))
+    if (!(await advance('finish'))) return withGaps(suspended(progress, written))
   }
 
   const ownerId = await soleOwner()
-  if (!(await restoreAudit(progress, ownerId, deadline, save))) return suspended(progress, written)
+  if (!(await restoreAudit(progress, ownerId, deadline, save))) return withGaps(suspended(progress, written))
   await restoreWorkspace(progress, ownerId)
   // The last question, and the one that does not depend on having fenced every
   // writer: is this deployment the archive and nothing else?
@@ -1718,10 +2031,11 @@ const proceed = async (
     throw conflict(`import ${importId} left phase importing before its last step was recorded`, { importId })
   }
   console.log(JSON.stringify({ event: 'import.restored', importId, counts: progress.counts }))
+  logNotCarried(importId, notCarried)
   // Straight on into the cleanup, still under this invocation's lease: the
   // phase moved but the claim did not, so there is nothing to take again.
   const cleaned = await runCleanup(importId, owner, deadline)
-  return { ...cleaned, pagesWritten: written, counts: progress.counts }
+  return withGaps({ ...cleaned, pagesWritten: written, counts: progress.counts })
 }
 
 /**

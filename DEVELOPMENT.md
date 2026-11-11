@@ -382,7 +382,8 @@ size; [functions/shared/files.ts](amplify/functions/shared/files.ts) holds the r
   them as `gone:`.
 - **An archive carries files** (#165), each with its bytes, so a `[label](alayashiki-file:…)` in an
   imported page names the same file there. A `pending` file whose bytes were never uploaded is not
-  carried — there is nothing to carry — and the manifest counts it as `filesNotCarried`; see
+  carried — there is nothing to carry — and is named in `files-not-carried.json`. A `ready` file
+  whose bytes have gone stops the export unless it is told to finish without it; see
   [Taking a workspace out, and bringing it back](#taking-a-workspace-out-and-bringing-it-back).
 
 `amplify/functions/objects/files.integration.test.ts` drives the round trip against DynamoDB Local
@@ -496,6 +497,12 @@ aws s3 sync s3://<bucket>/exports/<exportId>/ ./backup/
 pnpm export:verify ./backup
 ```
 
+It exits `0` for an archive that is sound and complete, `1` for one with anything wrong (every
+problem is listed), `2` when it is not given a directory, and **`3` for one that is sound and
+incomplete**: its export was told to finish without some `ready` files (below), and it prints
+`INCOMPLETE` and each of them. `pnpm export:verify ./backup --accept-missing` accepts such an archive
+and exits `0`. Files that were never uploaded are listed as information and never change the code.
+
 **`export:verify` needs no AWS credentials and makes no network call.** It is `verifyArchive` in
 [amplify/shared/export-format.ts](amplify/shared/export-format.ts) run over files on a disk — the
 same function the import runs before it writes a single row, which is the whole point of it: a copy
@@ -506,8 +513,10 @@ a revision names one the page carries, its comment counts are its comments, and 
 change agrees with its status; the name rows are exactly the ones the pages call for; the `Sequence`
 rows are ones the format knows and the issue counter is not below any issue number; every row of
 `files.json` is a file a writer could have made, on a page the archive carries, appearing once, with
-its bytes listed at the size it declares — and nothing under `files/` that no row names; and the
-manifest's counts are what it actually found. The bytes of every file are hashed like everything
+its bytes listed at the size it declares — and nothing under `files/` that no row names; every row
+of `files-not-carried.json` names a file that is not also carried, has no bytes listed, and is on a
+page the archive carries, with a reason that goes with its status; and the manifest's counts are
+what it actually found. The bytes of every file are hashed like everything
 else, so this is the check that says a copy's files are whole. The `progress.json` that a sync brings along is the
 export's own place-keeping, is listed in no manifest, and is read by neither side.
 
@@ -515,7 +524,8 @@ export's own place-keeping, is listed in no manifest, and is read by neither sid
 model before them (#124, #165): one file per page under `pages/` — the page, its whole revision
 chain with the bodies, its whole thread with events and hidden comments, and when it started linking
 each keyword — then `files.json` (the `PageFile` rows, in `fileId` order) with each file's bytes
-under `files/{fileId}`, `names.json` (the `PageName` rows), `sequence.json` (every `Sequence` row:
+under `files/{fileId}`, `files-not-carried.json` (the rows the export found no usable bytes for, and
+why), `names.json` (the `PageName` rows), `sequence.json` (every `Sequence` row:
 the issue counter, gaps and all, and `seeds`, which says the seed pages were put in place),
 `workspace.json`, `audit.json` and Markdown under `markdown/` for a person to read. **Version 2 —
 pages without files — is still read**, as an archive with no files, so an archive taken before #165
@@ -525,14 +535,41 @@ this one. Take one with the old exporter before upgrading if you want to keep it
 
 **Which files are carried.** Every `PageFile` row is looked at, after the pages, one at a time. A
 `ready` file is carried with its bytes, read from `files/{fileId}`, hashed and written into the
-archive; bytes of another size than the row declares fail the export, because a ready row says they
-were seen at that size. A `pending` file whose bytes are there at the declared size — an upload
-nobody asked `fileUrl` about — is carried too, and in the archive it is `ready`; the source row is
-left as it was. A `pending` file with no bytes, which is an upload requested and never sent, is not
-carried and is counted in the manifest's `filesNotCarried`, as is a `ready` one whose bytes somebody
-removed from the bucket by hand. Every carried file is `ready` after an import, and its `readyAt` is
-the source's — absent for one that was still `pending` there. A file on a page created after the
-export read the pages fails the export, as names that disagree with the pages do: export again.
+archive. A `pending` file whose bytes are there at the declared size — an upload nobody asked
+`fileUrl` about — is carried too, and in the archive it is `ready`; the source row is left as it was.
+Every carried file is `ready` after an import, and its `readyAt` is the source's — absent for one
+that was still `pending` there. A file on a page created after the export read the pages fails the
+export, as names that disagree with the pages do: export again.
+
+Every other row is not carried, and is named in `files-not-carried.json` as
+`{ fileId, pageId, name, sizeBytes, status, reason, foundBytes? }`:
+
+- **A `pending` file with no bytes** — an upload requested and never sent — has reason
+  `never-uploaded`, and one whose bytes are of another size `size-mismatch`. It was never a usable
+  file, so it is information and stops nothing.
+- **A `ready` file whose bytes are gone** (`missing`) **or of another size** (`size-mismatch`, with
+  `foundBytes`) was a usable file, and an archive without it would look like a complete backup and not
+  be one. **By default the export does not finish.** Once every row has been looked at it fails with
+  `export failed: N file(s) marked ready have no usable bytes in the bucket`, naming each one — its
+  id, name, size, page and page title, and why — and logs one `export.file_missing` line per file.
+  The hold and the export's place are kept and there is no manifest, so invoking it again says the
+  same. From there, either put the bytes back, `delete` the export and export again; or finish this
+  one with the gap recorded:
+
+  ```sh
+  aws lambda invoke --function-name <the function Amplify deployed for export-workspace> \
+    --cli-read-timeout 0 \
+    --cli-binary-format raw-in-base64-out \
+    --payload '{"mode":"export","exportId":"<exportId>","acceptMissingFiles":true}' /dev/stdout
+  ```
+
+  `acceptMissingFiles` can also be given when the export is started, and once given it is kept for
+  the rest of that export.
+
+The manifest counts them: `counts.filesNotCarried` is every row of `files-not-carried.json`, and
+`counts.filesMissing` the `ready` ones among them — zero unless `acceptMissingFiles` was given. The
+finished export's reply lists them as `filesNotCarried`, and `export:verify` calls an archive with a
+`filesMissing` above zero **incomplete** (exit `3`).
 
 **Writes are not stopped while an export reads, and it does not need them to be.** Each page is read
 as one state: the page row, then its revisions, comments and keyword rows, then the page row again.
@@ -610,10 +647,21 @@ Before any of that, the archive itself is verified — by the same `verifyArchiv
 reason, and anything else as unknown. Both of those are asked before the hold is taken, so a refusal
 for either leaves the deployment untouched.
 
-**One difference from `export:verify`: a file's bytes are not hashed there.** The import verifies the
-whole archive in one invocation before it takes the hold, and hashing every file's bytes — up to
-25 MiB each — could take that past fifteen minutes, so there each file's bytes are only held to being
-present at the size the manifest says. Each file's bytes are then read and checked against the
+**One difference from `export:verify`: a file's bytes are not hashed there.** Hashing every file's
+bytes — up to 25 MiB each — could take one invocation past fifteen minutes, so before the hold each
+file's bytes are only held to being present at the size the manifest says. That is found by listing
+`imports/<importId>/files/` (`ListObjectsV2`, a page of sizes at a time) rather than asking about each
+file, and **the check is resumable**: its place — the continuation token, and what it has found — is
+kept in `imports/<importId>/import-preflight.json` after every page, together with the manifest's
+SHA-256, and an invocation that runs out of time answers
+`{"complete": false, "phase": "checking", "step": "checking", "filesChecked": …, "filesToCheck": …}`
+with **nothing held and nothing written** to the deployment. Invoke again and it carries on from the
+token. The hold is taken only once the check is over. A file that is not there, or not at its size,
+is refused by name — `files/<fileId> ("<name>" on page <pageId>): listed in the manifest but not in
+the archive` — still before the hold; put the archive right and invoke again, and the check begins
+again from the top. So does replacing the archive part-way: a manifest with another SHA-256 is
+another archive. The place file is beside the archive and the cleanup takes it out with the rest.
+Each file's bytes are then read and checked against the
 manifest's SHA-256 in the `files` step, after the `Sequence` rows and before the audit record, just
 before they are written; bytes that do not match stop the import there with "not the ones the archive
 was made with", with nothing of that file written and the hold kept — put the archive back as it was
@@ -622,6 +670,12 @@ upload, and by the import at the moment of writing. A file's bytes go to `files/
 SHA-256 and `If-None-Match: *`, and only then its row, as `ready` and written by the owner; bytes
 already at that key are taken as this import's only when their size and hash are the archive's, and
 anything else there stops the import rather than being overwritten.
+
+**An archive that records files it does not carry is imported as it is.** Nothing is written for
+any of them — there are no bytes to write — and every reply after the hold lists them as
+`filesNotCarried`, with one `import.file_not_carried` log line each when the import starts and when
+it finishes restoring; a `ready` one among them is a file the person accepted losing when they
+exported.
 
 **There is no abort.** An export is abandoned with `delete`; an import has no equivalent, because
 releasing a hold is not what would make a half-restored deployment safe. If one cannot be finished,
@@ -658,7 +712,7 @@ with its hold and its archive intact.
 | --- | --- |
 | **Carried** | Every page, deleted ones included, with its whole revision history and bodies; every comment and event, hidden ones included; when each page started linking each keyword; every file on a page whose bytes are in the bucket, with those bytes, deleted pages' included; the name rows; the issue counter and whether seeding finished; the audit record; what the workspace calls itself — label, purpose, project scope |
 | **Rebuilt** | Every index key; a page's snippet, size, cached keywords and comment counts; the posting list (`PageKeyword`), from each page's current revision; the keyword tallies (`KeywordStat`) — all by the import itself |
-| **Not carried** | A file whose bytes were never uploaded (counted as `filesNotCarried`); the model before the wiki, whose tables are gone (#159); members and the record of who belonged; API keys; the bootstrap; the workspace's `ref`, `treeVersion` and admin count; every other piece of operating state |
+| **Not carried** | A file whose bytes were never uploaded, and a `ready` one whose bytes were gone when the export was told to finish without it (both named in `files-not-carried.json`); the model before the wiki, whose tables are gone (#159); members and the record of who belonged; API keys; the bootstrap; the workspace's `ref`, `treeVersion` and admin count; every other piece of operating state |
 
 **The archive is a logical form rather than the rows as DynamoDB holds them**, which is the whole of
 the second line. No index key is written into it: `wsUpdatedSk`, `typeStatusPk`, `keywordPk` and the

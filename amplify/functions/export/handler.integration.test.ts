@@ -127,6 +127,7 @@ describe.skipIf(!available)('an export of a whole workspace', () => {
       auditEvents: 0,
       files: 0,
       filesNotCarried: 0,
+      filesMissing: 0,
     })
     expect(manifest.actors).toEqual([
       { actorId: OWNER, member: true, role: 'admin', status: 'active', displayName: 'Owner of export', email: 'export@example.com' },

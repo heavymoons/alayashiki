@@ -18,9 +18,13 @@
  * `audit.json`. Version 3 adds `files.json` — the `PageFile` rows whose bytes
  * the export found, every one carried as `ready` — and each file's bytes under
  * `files/{fileId}`, listed in the manifest like every other file, so the one
- * rule that catches a changed byte catches it there too. A `pending` row whose
- * bytes were never uploaded is not carried, and is counted in
- * `counts.filesNotCarried` instead. A page body still lives in its revision
+ * rule that catches a changed byte catches it there too. A row the export
+ * found no usable bytes for is not carried, and is named in
+ * `files-not-carried.json` with why (`ArchiveFileNotCarried`): a `pending` one
+ * that was never uploaded as information, and a `ready` one whose bytes were
+ * gone or of another size as a gap — an export only finishes with one of those
+ * when the person asked it to (`acceptMissingFiles`), and `export:verify`
+ * calls such an archive incomplete. A page body still lives in its revision
  * item. Version 2 is still read, as an archive with no files; the export only
  * writes 3. Version 1 — the archive of objects, tasks and files — is refused by
  * name, because #117 §10 builds no way from that model to this one.
@@ -119,8 +123,14 @@ export type ArchiveCounts = {
   auditEvents: number
   /** Version 3 on: the files carried, each as a row in `files.json` and its bytes under `files/`. */
   files?: number
-  /** Version 3 on: `pending` rows left out because the export found no bytes for them. */
+  /** Version 3 on: every row in `files-not-carried.json`, whatever the reason. */
   filesNotCarried?: number
+  /**
+   * Version 3 on: of those, the `ready` ones — files that had been usable and
+   * whose bytes the export did not find whole. Zero unless the export was told
+   * to finish without them (`acceptMissingFiles`).
+   */
+  filesMissing?: number
 }
 
 export type Manifest = {
@@ -244,6 +254,36 @@ export type ArchivePageFile = {
   createdByAgent?: string
 }
 
+/** Why a `PageFile` row is in `files-not-carried.json` rather than `files.json`. */
+export const NOT_CARRIED_REASONS = ['missing', 'size-mismatch', 'never-uploaded'] as const
+export type NotCarriedReason = (typeof NOT_CARRIED_REASONS)[number]
+
+/**
+ * A `PageFile` row the export found no usable bytes for, as the archive
+ * records it (#165): enough to say which file it was, and why it is not here.
+ *
+ * - `ready` and `missing`: the row said the bytes had been seen, and there
+ *   were none at `files/{fileId}`.
+ * - `size-mismatch`, either status: there were bytes, `foundBytes` of them,
+ *   and not the `sizeBytes` the row declares.
+ * - `pending` and `never-uploaded`: an upload was asked for and never sent.
+ *
+ * A `ready` entry is a gap in the backup, and is what makes an archive
+ * incomplete; a `pending` one was never a usable file, and is information.
+ */
+export type ArchiveFileNotCarried = {
+  fileId: string
+  pageId: string
+  name: string
+  sizeBytes: number
+  status: 'ready' | 'pending'
+  reason: NotCarriedReason
+  foundBytes?: number
+}
+
+/** Whether a file not carried is one the archive is incomplete without: one that had been `ready`. */
+export const isMissingFile = (entry: ArchiveFileNotCarried): boolean => entry.status === 'ready'
+
 export type ArchiveAuditEvent = {
   eventId: string
   occurredAt: string
@@ -261,6 +301,7 @@ export const NAMES_PATH = 'names.json'
 export const SEQUENCE_PATH = 'sequence.json'
 export const MARKDOWN_INDEX_PATH = 'markdown/index.md'
 export const FILES_PATH = 'files.json'
+export const FILES_NOT_CARRIED_PATH = 'files-not-carried.json'
 export const pagePath = (pageId: string): string => `pages/${pageId}.json`
 const PAGE_FILE = /^pages\/([^/]+)\.json$/
 
@@ -591,6 +632,45 @@ export const pageFileShapeProblems = (value: unknown): string[] => {
 }
 
 /**
+ * Every `files-not-carried.json` row's fields, and that its status and reason
+ * go together: `never-uploaded` is only ever a `pending` row's, `missing` only
+ * a `ready` one's, and `foundBytes` is there exactly when bytes of another
+ * size were.
+ */
+export const notCarriedShapeProblems = (value: unknown): string[] => {
+  if (!Array.isArray(value)) return ['not a list']
+  const problems: string[] = []
+  value.forEach((entry, at) => {
+    if (!isRecord(entry)) {
+      problems.push(`row [${at}] is not a record`)
+      return
+    }
+    const label = `file ${typeof entry.fileId === 'string' ? entry.fileId : `[${at}]`}: `
+    const row = fieldsOf(entry, label, problems)
+    row.id('fileId')
+    if (typeof entry.fileId === 'string' && entry.fileId !== '' && !isFileId(entry.fileId)) {
+      problems.push(`${label}fileId is not a UUID, which is what names a file's bytes`)
+    }
+    row.id('pageId')
+    row.id('name')
+    row.positive('sizeBytes')
+    row.oneOf('status', ['ready', 'pending'])
+    row.oneOf('reason', NOT_CARRIED_REASONS)
+    row.count('foundBytes', entry.reason === 'size-mismatch')
+    if (entry.reason === 'never-uploaded' && entry.status === 'ready') {
+      problems.push(`${label}is ready, and never-uploaded is only a pending file's reason`)
+    }
+    if (entry.reason === 'missing' && entry.status === 'pending') {
+      problems.push(`${label}is pending, and missing is only a ready file's reason (a pending one is never-uploaded)`)
+    }
+    if (entry.reason !== 'size-mismatch' && entry.foundBytes !== undefined) {
+      problems.push(`${label}has foundBytes, and only a size-mismatch found any`)
+    }
+  })
+  return problems
+}
+
+/**
  * Everything wrong with one page's record, as sentences.
  *
  * Run by the verifier on every page file, and by the export on every page it
@@ -845,6 +925,14 @@ export type VerifyResult = {
   ok: boolean
   problems: VerifyProblem[]
   manifest?: Manifest
+  /**
+   * What `files-not-carried.json` names, when it verified (#165). A sound
+   * archive with a `ready` entry here (`isMissingFile`) is still `ok` — it is
+   * exactly what the export said it was — and is **incomplete**: the caller
+   * decides what that means. `export:verify` exits 3 for it unless told
+   * `--accept-missing`; an import goes on and lists them.
+   */
+  notCarried: ArchiveFileNotCarried[]
 }
 
 /**
@@ -854,11 +942,12 @@ export type VerifyResult = {
  * in a version-3 archive) without reading them, or `undefined` when they are
  * not there; those files are then held to being present at the size the
  * manifest says, and their SHA-256 is left to whoever reads them later. The
- * import asks for this before it takes the hold, because it verifies the whole
- * archive in one invocation and twenty-five MiB a file, hashed, is what would
- * take that past fifteen minutes; it hashes each file's bytes against the
- * manifest as it writes them instead. `pnpm export:verify` gives no `sizeOf`,
- * and so hashes every byte.
+ * import asks for this before it takes the hold, because twenty-five MiB a
+ * file, hashed, is what would take one invocation past fifteen minutes; it
+ * finds the sizes by listing the archive's `files/`, over as many invocations
+ * as that takes, and answers `sizeOf` from what the listing found. It hashes
+ * each file's bytes against the manifest as it writes them instead.
+ * `pnpm export:verify` gives no `sizeOf`, and so hashes every byte.
  */
 export type VerifyOptions = { sizeOf?: (path: string) => Promise<number | undefined> }
 
@@ -888,7 +977,7 @@ const parseJson = (data: Uint8Array): { ok: true; value: unknown } | { ok: false
 const KEPT = new Set([WORKSPACE_PATH, AUDIT_PATH, NAMES_PATH, SEQUENCE_PATH])
 
 /** The same, in an archive that carries files. */
-const KEPT_WITH_FILES = new Set([...KEPT, FILES_PATH])
+const KEPT_WITH_FILES = new Set([...KEPT, FILES_PATH, FILES_NOT_CARRIED_PATH])
 
 /**
  * Everything wrong with an archive, listed rather than stopped at.
@@ -920,8 +1009,12 @@ const KEPT_WITH_FILES = new Set([...KEPT, FILES_PATH])
  *    rules a file is written under (`pageFileShapeProblems`), no `fileId`
  *    appears twice, every row's page is a page the archive carries, every
  *    row's bytes are listed at `files/{fileId}` at the size the row declares,
- *    and nothing is listed under `files/` that no row names. `counts.files`
- *    and `counts.filesNotCarried` are there; a version-2 manifest has neither.
+ *    and nothing is listed under `files/` that no row names. So is
+ *    `files-not-carried.json` (`notCarriedShapeProblems`): no file in it twice
+ *    or also in `files.json`, none with bytes listed, each on a page the
+ *    archive carries. `counts.files`, `counts.filesNotCarried` and
+ *    `counts.filesMissing` are there and are those rows; a version-2 manifest
+ *    has none of them.
  *
  * Problems are collected rather than thrown, because the person reading the
  * answer is deciding whether to export again, and "the first thing wrong" does
@@ -938,17 +1031,17 @@ export const verifyArchive = async (read: ArchiveReader, options: VerifyOptions 
   const manifestData = await read(MANIFEST_PATH)
   if (!manifestData) {
     report(MANIFEST_PATH, 'missing: an archive without its manifest is an export that did not finish')
-    return { ok: false, problems }
+    return { ok: false, problems, notCarried: [] }
   }
   const parsedManifest = parseJson(manifestData)
   if (!parsedManifest.ok || !isRecord(parsedManifest.value)) {
     report(MANIFEST_PATH, `not a JSON object${parsedManifest.ok ? '' : `: ${parsedManifest.error}`}`)
-    return { ok: false, problems }
+    return { ok: false, problems, notCarried: [] }
   }
   const manifest = parsedManifest.value as unknown as Manifest
   if (manifest.formatVersion === PRE_WIKI_FORMAT_VERSION) {
     report(MANIFEST_PATH, PRE_WIKI_REFUSAL)
-    return { ok: false, problems, manifest }
+    return { ok: false, problems, manifest, notCarried: [] }
   }
   if (!READABLE_FORMAT_VERSIONS.includes(manifest.formatVersion)) {
     report(
@@ -956,13 +1049,13 @@ export const verifyArchive = async (read: ArchiveReader, options: VerifyOptions 
       `formatVersion ${String(manifest.formatVersion)} is not one this reader knows` +
         ` (it reads ${READABLE_FORMAT_VERSIONS.join(' and ')})`,
     )
-    return { ok: false, problems, manifest }
+    return { ok: false, problems, manifest, notCarried: [] }
   }
   const withFiles = carriesFiles(manifest.formatVersion)
   const kept = withFiles ? KEPT_WITH_FILES : KEPT
   if (!Array.isArray(manifest.files)) {
     report(MANIFEST_PATH, 'files is not a list')
-    return { ok: false, problems, manifest }
+    return { ok: false, problems, manifest, notCarried: [] }
   }
   const header: string[] = []
   const fields = fieldsOf(manifest as unknown as Record<string, unknown>, '', header)
@@ -1119,6 +1212,7 @@ export const verifyArchive = async (read: ArchiveReader, options: VerifyOptions 
 
   // 8. The files, against the pages and the bytes.
   let fileRows: unknown[] | undefined
+  let notCarried: ArchiveFileNotCarried[] | undefined
   if (withFiles) {
     if (!listed.has(FILES_PATH)) report(FILES_PATH, 'not listed in the manifest')
     const value = keptValues.get(FILES_PATH)
@@ -1152,6 +1246,39 @@ export const verifyArchive = async (read: ArchiveReader, options: VerifyOptions 
         }
       }
     }
+
+    if (!listed.has(FILES_NOT_CARRIED_PATH)) report(FILES_NOT_CARRIED_PATH, 'not listed in the manifest')
+    const gaps = keptValues.get(FILES_NOT_CARRIED_PATH)
+    if (keptValues.has(FILES_NOT_CARRIED_PATH)) {
+      const shape = notCarriedShapeProblems(gaps)
+      if (shape.length > 0) {
+        for (const problem of shape) report(FILES_NOT_CARRIED_PATH, problem)
+      } else {
+        notCarried = gaps as ArchiveFileNotCarried[]
+        const pageIds = new Set(facts.map((page) => page.pageId))
+        const carried = new Set((fileRows as ArchivePageFile[] | undefined)?.map((row) => row.fileId) ?? [])
+        const named = new Set<string>()
+        for (const entry of notCarried) {
+          if (named.has(entry.fileId)) {
+            report(FILES_NOT_CARRIED_PATH, `file ${entry.fileId} appears twice`)
+            continue
+          }
+          named.add(entry.fileId)
+          if (carried.has(entry.fileId)) {
+            report(FILES_NOT_CARRIED_PATH, `file ${entry.fileId} is also in ${FILES_PATH}, as carried`)
+          }
+          if (listed.has(fileBytesPath(entry.fileId))) {
+            report(FILES_NOT_CARRIED_PATH, `file ${entry.fileId} is said not to be carried, and its bytes are listed`)
+          }
+          if (!pageIds.has(entry.pageId)) {
+            report(
+              FILES_NOT_CARRIED_PATH,
+              `file ${entry.fileId} belongs to page ${entry.pageId}, which the archive does not carry`,
+            )
+          }
+        }
+      }
+    }
   }
 
   // 7. Counts that describe what is there.
@@ -1165,14 +1292,15 @@ export const verifyArchive = async (read: ArchiveReader, options: VerifyOptions 
       sequences: Array.isArray(sequences) ? sequences.length : undefined,
       auditEvents: Array.isArray(audit) ? audit.length : undefined,
       files: fileRows?.length,
+      filesNotCarried: notCarried?.length,
+      filesMissing: notCarried?.filter(isMissingFile).length,
     }
     if (withFiles) {
-      if (!isCount(counts.files)) report(MANIFEST_PATH, `counts.files is ${String(counts.files)}, not a whole number from 0`)
-      if (!isCount(counts.filesNotCarried)) {
-        report(MANIFEST_PATH, `counts.filesNotCarried is ${String(counts.filesNotCarried)}, not a whole number from 0`)
+      for (const name of ['files', 'filesNotCarried', 'filesMissing']) {
+        if (!isCount(counts[name])) report(MANIFEST_PATH, `counts.${name} is ${String(counts[name])}, not a whole number from 0`)
       }
     } else {
-      for (const name of ['files', 'filesNotCarried']) {
+      for (const name of ['files', 'filesNotCarried', 'filesMissing']) {
         if (counts[name] !== undefined) {
           report(MANIFEST_PATH, `counts.${name} is there, and a version-${String(manifest.formatVersion)} archive carries no files`)
         }
@@ -1186,7 +1314,7 @@ export const verifyArchive = async (read: ArchiveReader, options: VerifyOptions 
     }
   }
 
-  return { ok: problems.length === 0, problems, manifest }
+  return { ok: problems.length === 0, problems, manifest, notCarried: notCarried ?? [] }
 }
 
 // ---------------------------------------------------------------------------

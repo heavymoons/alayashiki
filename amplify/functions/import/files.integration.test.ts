@@ -3,8 +3,8 @@ import { PutCommand } from '@aws-sdk/lib-dynamodb'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 
 import { WORKSPACE_ID } from '../../shared/constants'
-import { FILES_PATH, fileBytesPath, serialise } from '../../shared/export-format'
-import type { ArchivePageFile, Manifest } from '../../shared/export-format'
+import { FILES_NOT_CARRIED_PATH, FILES_PATH, fileBytesPath, serialise } from '../../shared/export-format'
+import type { ArchiveFileNotCarried, ArchivePageFile, Manifest } from '../../shared/export-format'
 import type { DdbEvent } from '../../testing/ddb'
 import { localAvailable } from '../../testing/local'
 import type { S3Event } from '../../testing/s3'
@@ -126,7 +126,18 @@ describe.skipIf(!available)('page files in an archive', () => {
     expect((await verifyFiles(first)).problems).toEqual([])
     const manifest = json<Manifest>(first, 'manifest.json')
     expect(manifest.formatVersion).toBe(3)
-    expect(manifest.counts).toMatchObject({ files: 4, filesNotCarried: 1 })
+    expect(manifest.counts).toMatchObject({ files: 4, filesNotCarried: 1, filesMissing: 0 })
+    // Named, as information: it was never a usable file.
+    expect(json<ArchiveFileNotCarried[]>(first, FILES_NOT_CARRIED_PATH)).toEqual([
+      {
+        fileId: made.neverSent!.fileId,
+        pageId: made.neverSent!.pageId,
+        name: 'never.bin',
+        sizeBytes: 900,
+        status: 'pending',
+        reason: 'never-uploaded',
+      },
+    ])
 
     const rows = rowsOf(first)
     const carried = [made.ready, made.pendingSent, made.japanese, made.onDeleted].map((file) => file!.fileId).sort()
@@ -186,7 +197,8 @@ describe.skipIf(!available)('page files in an archive', () => {
     }
     expect(normalise(rowsOf(second), OWNER)).toEqual(normalise(rowsOf(first), 'member-source'))
     // Nothing is left to be not carried: every row there is one that had its bytes.
-    expect(json<Manifest>(second, 'manifest.json').counts).toMatchObject({ files: 4, filesNotCarried: 0 })
+    expect(json<Manifest>(second, 'manifest.json').counts).toMatchObject({ files: 4, filesNotCarried: 0, filesMissing: 0 })
+    expect(json<ArchiveFileNotCarried[]>(second, FILES_NOT_CARRIED_PATH)).toEqual([])
   })
 
   it('carries on from where an export stopped inside the files, and writes each file once', async () => {
@@ -216,7 +228,7 @@ describe.skipIf(!available)('page files in an archive', () => {
     await deleteToCompletion(source, last.exportId)
   }, 240_000)
 
-  it('fails an export whose ready file has bytes of another size, and keeps the hold', async () => {
+  it('fails an export whose ready file has bytes of another size, naming it, and keeps the hold', async () => {
     const page = await createPage(source, 'Odd', 'one more')
     const odd = await uploadFile(source, page.pageId, 'odd.bin', bytesOf(17, 64))
     // Bytes nobody signed for, over the ones that were seen.
@@ -224,7 +236,10 @@ describe.skipIf(!available)('page files in an archive', () => {
       new PutObjectCommand({ Bucket: source.bucket, Key: `files/${odd.fileId}`, Body: bytesOf(17, 65) }),
     )
     const said = await failureOf(exportToCompletion(source))
-    expect(said).toMatch(new RegExp(`^export failed: file ${odd.fileId} is ready at 64 bytes, and its bytes in the bucket are 65`))
+    expect(said).toMatch(/^export failed: 1 file\(s\) marked ready have no usable bytes in the bucket/)
+    expect(said).toContain(
+      `file ${odd.fileId} "odd.bin" (64 bytes) on page ${page.pageId} "Odd": size mismatch: the bucket holds 65 bytes`,
+    )
     const hold = await workspaceRow(source)
     expect(hold).toMatchObject({ transferKind: 'export', transferPhase: 'exporting' })
     await deleteToCompletion(source, String(hold!.transferId))
@@ -238,11 +253,16 @@ describe.skipIf(!available)('page files in an archive', () => {
 describe.skipIf(!available)('an archive from before files', () => {
   it('imports a version-2 archive, with no files and everything else as a version-3 one restores', async () => {
     const v2 = new Map([...first].filter(([path]) => path !== FILES_PATH && !path.startsWith('files/')))
+    expect(v2.has(FILES_NOT_CARRIED_PATH)).toBe(true)
     const manifest = json<Manifest>(first, 'manifest.json')
     manifest.formatVersion = 2
     delete manifest.counts.files
     delete manifest.counts.filesNotCarried
-    manifest.files = manifest.files.filter((entry) => entry.path !== FILES_PATH && !entry.path.startsWith('files/'))
+    delete manifest.counts.filesMissing
+    v2.delete(FILES_NOT_CARRIED_PATH)
+    manifest.files = manifest.files.filter(
+      (entry) => entry.path !== FILES_PATH && entry.path !== FILES_NOT_CARRIED_PATH && !entry.path.startsWith('files/'),
+    )
     v2.set('manifest.json', Buffer.from(serialise(manifest)))
     expect((await verifyFiles(v2)).problems).toEqual([])
 
