@@ -158,9 +158,16 @@ if (installed.length === 0) {
   // Said because the first prompt after this looks different, and an
   // unexplained difference reads as a fault. The old directory is left alone:
   // it is the one somebody else may have made, so nothing in it is carried over.
-  if (movedState) {
+  //
+  // Per platform, because the hook checks the place differently on each, and
+  // what happens when the check fails is part of what changed.
+  if (movedState && process.platform === 'win32') {
     console.log(
-      `state moved — the hook now keeps its state in ${stateDir}, not the temporary directory; a session already running starts from "no cursor yet" at its next prompt and then follows changes as before`,
+      `state moved — the hook now keeps its state in ${stateDir} once its ACL is verified (only you, SYSTEM, Administrators and TrustedInstaller can change it), not the temporary directory; a session already running starts from "no cursor yet" at its next prompt and then follows changes as before; if the ACL cannot be verified (no PowerShell, or a location others can change), changes are not tracked and "no writable cursor" is shown`,
+    )
+  } else if (movedState) {
+    console.log(
+      `state moved — the hook now keeps its state in ${stateDir}, not the temporary directory, while it is yours and closed to others and every directory above it is yours or root's and sticky wherever others can write; a session already running starts from "no cursor yet" at its next prompt and then follows changes as before; if those checks fail, changes are not tracked and "no writable cursor" is shown`,
     )
   }
 }

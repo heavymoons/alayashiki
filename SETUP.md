@@ -373,13 +373,17 @@ any of them make that directory first and own what the hook wrote into it. The d
 directory above it are checked before use — owned by you or root, and sticky wherever others can
 write — and its files are never read or written through a link.
 
-**On Windows, version 5 keeps no state, so changes are not tracked there.** Every prompt prints
-"changes cannot be tracked (no writable cursor)" and the rest of the hook's output is unchanged.
-The checks above need an owner to compare and a way to open a file without following a link, and
-Windows offers neither to Node; its ACLs cannot be read without parsing `icacls`, and an
-`XDG_STATE_HOME` or a junction can lead to a directory other users can write. Rather than trust a
-location it cannot check, the hook keeps nothing. Version 4 did track changes on Windows, from
-`%LOCALAPPDATA%\Temp`; this is a deliberate loss.
+**On Windows the same location is checked against its ACL.** Node cannot read an ACL, so the hook
+asks PowerShell (`Get-Acl`, reading owners and rules as SIDs and access masks rather than parsing
+the translated output of `icacls`) about the state directory and every directory above it. It keeps
+state there only when each is owned by you, SYSTEM, Administrators or TrustedInstaller, nobody else
+can write into the state directory, and nobody else can delete, rename or take over an entry above
+it — creating a new one is allowed, as under a sticky directory, which is what `C:\` grants
+Authenticated Users. A link or junction in place of the directory, or of a file in it, is refused as
+elsewhere. Once verified, a `.verified` file holding the path is left in the directory, so later
+prompts do not start PowerShell again. If the ACL cannot be verified — no PowerShell, an error or
+timeout, or a location others can change, such as an `XDG_STATE_HOME` in a shared folder — nothing
+is kept, and every prompt prints "changes cannot be tracked (no writable cursor)".
 
 Nothing is carried over
 from the old `alayashiki-hook` under the temporary directory — it is the one somebody else may have
