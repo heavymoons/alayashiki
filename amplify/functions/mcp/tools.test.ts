@@ -31,6 +31,8 @@ const CALLS: Record<string, Record<string, unknown>> = {
   pages_linking: { keyword: 'repo:github.com/acme/b' },
   list_keywords: {},
   get_updates: { since: '!cursor' },
+  upload_file: { pageId: 'p-1', name: 'shot.png', contentType: 'image/png', sizeBytes: 10 },
+  file_url: { fileId: '00000000-0000-4000-8000-000000000000' },
 }
 
 /** Which field each tool is (#127 §1). `seedPages` is not one: `initialize` calls it. */
@@ -46,6 +48,8 @@ const FIELD: Record<string, string> = {
   pages_linking: 'pagesLinking',
   list_keywords: 'listKeywords',
   get_updates: 'listPageChanges',
+  upload_file: 'requestFileUpload',
+  file_url: 'fileUrl',
 }
 
 const sent = async (name: string, askForLately?: boolean) => {
@@ -60,7 +64,7 @@ beforeEach(() => {
 })
 
 describe('the tools an agent is offered', () => {
-  it('are the eleven page tools, and nothing else', () => {
+  it('are the eleven page tools and the two file tools, and nothing else', () => {
     // The old tools and these are never offered side by side (Requirements R1):
     // two ways to write the same thing is how half of it ends up in each.
     expect(tools.map((tool) => tool.name).sort()).toEqual(Object.keys(FIELD).sort())
@@ -83,6 +87,8 @@ describe('the tools an agent is offered', () => {
     ['pages_linking', true],
     ['list_keywords', true],
     ['get_updates', true],
+    ['file_url', true],
+    ['upload_file', false],
     ['write_page', false],
     ['comment_on_page', false],
     ['set_page_status', false],
@@ -122,7 +128,15 @@ describe('the tools an agent is offered', () => {
  * resolver enforces.
  */
 describe('naming a page', () => {
-  const naming = ['read_page', 'comment_on_page', 'set_page_status', 'set_comment_status', 'delete_page', 'page_history']
+  const naming = [
+    'read_page',
+    'comment_on_page',
+    'set_page_status',
+    'set_comment_status',
+    'delete_page',
+    'page_history',
+    'upload_file',
+  ]
 
   it.each(naming)('%s offers all three names and requires none of them', (name) => {
     const schema = toolByName.get(name)!.inputSchema as { properties: Record<string, unknown>; required?: string[] }
@@ -305,9 +319,45 @@ describe('what each tool tells an agent', () => {
     ['pages_linking', ['before you start', 'repo:github.com/<owner>/<name>', 'cursor']],
     ['list_keywords', ['vocabulary', 'wanted']],
     ['get_updates', ['since', 'deleted: true', 'list_pages({list: "recent", limit: 1})']],
+    [
+      'upload_file',
+      [
+        'HTTP PUT to uploadUrl',
+        'Content-Type, Content-Length and If-None-Match: *',
+        "curl --fail -X PUT -H 'Content-Type: <contentType>'",
+        '15 minutes',
+        'never store it, paste it into a page or a comment, or log it',
+        '[label](alayashiki-file:<fileId>)',
+        'Files cannot be deleted yet',
+        'never upload a secret',
+        'file_url',
+      ],
+    ],
+    [
+      'file_url',
+      [
+        '5 minutes',
+        'attachment',
+        'notFound:',
+        'invalid:',
+        'gone:',
+        'never store it, paste it into a page or a comment, or log it',
+        '[label](alayashiki-file:<fileId>)',
+      ],
+    ],
   ])('%s says what it is for', (name, phrases) => {
     const description = toolByName.get(name)!.description
     for (const phrase of phrases) expect(description).toContain(phrase)
+  })
+
+  it('never puts a real URL into a description, only placeholders', () => {
+    for (const tool of tools) expect(tool.description).not.toMatch(/https?:\/\//)
+  })
+
+  it('read_page lists the page\'s files, and never a URL for them', () => {
+    expect(MCP_DOCUMENTS.readPage).toMatch(/files \{[^}]*fileId[^}]*status[^}]*\}/)
+    expect(MCP_DOCUMENTS.readPage).toContain('moreFiles')
+    expect(/files \{([^}]*)\}/.exec(MCP_DOCUMENTS.readPage!)![1]).not.toMatch(/url/i)
   })
 
   it('tells every tool\'s reader how a refusal reads', () => {
