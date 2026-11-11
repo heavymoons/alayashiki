@@ -35,10 +35,40 @@ none is planned — [SETUP.md](SETUP.md) is the whole of it.
 ```text
 amplify/
   auth/          Cognito, and the two triggers that claim and complete the bootstrap
-  data/          the schema: twenty models, their indexes, no generated operations
+  data/          the schema: twenty-seven models, their indexes, no generated operations
   shared/        index key builders and deployment constants, shared by every Lambda
-src/app/         the web UI, a static export — the browser holds a Cognito token, never AWS credentials
+src/app/         the web UI, a Next.js app that Amplify Hosting renders on the server
+src/middleware.ts  sends a request with no session to the sign-in page
 ```
+
+**The web server reads who is asking; the data API decides what they may do.** On the server the
+web UI does two things, both with the caller's own Cognito token from their cookies: the middleware
+checks that there is a session, and the root layout asks the data API who the caller is
+(`getViewer`: their member row, role and language). It has no credentials of its own, fetches no
+other data and makes no access decision. The browser holds the Cognito tokens in cookies the page
+can read (not `httpOnly`), and never AWS credentials.
+
+**What an operation may do is decided in one place: the data API's resolvers.** Every data
+operation, from the web UI or from an agent, reaches the same AppSync API, and its resolver reads
+the caller's `Member` row and checks that they are active and allowed to do this. The two callers
+arrive differently:
+
+- **The web UI** calls AppSync directly from the browser with the person's Cognito token.
+- **The MCP endpoint** (`amplify/functions/mcp`, a Lambda Function URL) checks the caller at its
+  door first, against DynamoDB: the API key's hash must name a key that is neither revoked nor
+  expired, and its member must be active. A request that fails is refused there and reaches nothing
+  else. Messages of the protocol itself, such as `ping` and `tools/list`, are answered at that
+  door without AppSync. A tool call goes on to AppSync signed with the function's own IAM role,
+  naming the key's member as `actorId`.
+
+Whose request it is, the resolvers take from the identity AppSync hands them
+(`attributedActor` in `amplify/shared/decisions.ts`). For a Cognito caller it is the token's subject,
+and any `actorId` argument is ignored. For an IAM-authorized caller, which has no subject, the
+`actorId` argument is taken as given; the resolver does not check which role signed. Which IAM
+principals can reach the API at all is decided by IAM: the schema grants the MCP function queries and
+mutations, and the two Cognito triggers mutations — the kind, not particular fields — and any
+principal in the same AWS account allowed `appsync:GraphQL` on this API could sign such a call too.
+From there the resolver decides as it does for a person.
 
 ## Development
 
@@ -51,7 +81,7 @@ pnpm install
 pnpm test              # unit tests
 pnpm test:integration  # handlers against DynamoDB Local
 pnpm lint              # eslint and tsc --noEmit
-pnpm build             # static export
+pnpm build             # next build: the server-rendered web UI Amplify Hosting deploys
 pnpm sandbox           # an Amplify sandbox in your own AWS account
 ```
 

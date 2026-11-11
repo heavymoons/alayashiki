@@ -38,11 +38,18 @@ version is the one that ships. Functions pin `runtime: 22`.
 pnpm install
 pnpm test     # unit tests
 pnpm lint     # eslint and tsc --noEmit
-pnpm build    # static export of the web UI
+pnpm build    # next build: the web UI as Amplify Hosting serves it, rendered on the server
 ```
 
 `pnpm test` and `pnpm lint` need nothing from AWS. They cover the pure parts — index key shapes,
 normalization, the inline-storage boundary — and the backend definition's types.
+
+`pnpm build` is `next build`, and what it makes is a server build in `.next`, which
+[amplify.yml](amplify.yml) hands to Amplify Hosting to run — not a set of static files. It and
+`pnpm lint` read `amplify_outputs.json`: a sandbox writes one, and without one copy
+[.github/ci/outputs.json](.github/ci/outputs.json) into place as [CI](#ci) does. What the server
+side of the web UI may do is in the [README](README.md#layout): read who is asking, with their own
+token, and nothing more.
 
 ## Tests that need a database
 
