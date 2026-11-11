@@ -62,3 +62,25 @@ export const browserUploadHeaders = (
 /** The body text that links a file, for a reader to paste into a page. */
 export const fileLinkText = (name: string, fileId: string): string =>
   `[${name.replace(/[[\]\n]/g, ' ')}](${FILE_LINK_SCHEME}${fileId})`
+
+/**
+ * The files already listed, then those of the next page that are not among
+ * them, by `fileId`.
+ *
+ * A file can come twice: the list is read from an eventually consistent index
+ * while uploads go on, and a reader can press for more across a reload. Once
+ * is what the screen shows; where it first appeared is where it stays.
+ */
+export const appendFiles = <T extends { fileId: string }>(
+  before: readonly T[],
+  next: readonly (T | null | undefined)[],
+): T[] => {
+  const seen = new Set(before.map((file) => file.fileId))
+  const added: T[] = []
+  for (const file of next) {
+    if (!file || seen.has(file.fileId)) continue
+    seen.add(file.fileId)
+    added.push(file)
+  }
+  return added.length === 0 ? [...before] : [...before, ...added]
+}

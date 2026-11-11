@@ -2,7 +2,7 @@ import { isValidElement } from 'react'
 import type { ReactElement } from 'react'
 import { describe, expect, it } from 'vitest'
 
-import { browserUploadHeaders, fileLinkText, formatSize, linkTargetAt } from './file-links'
+import { appendFiles, browserUploadHeaders, fileLinkText, formatSize, linkTargetAt } from './file-links'
 import { FileLink } from './file-view'
 import { inline } from './markdown'
 
@@ -86,5 +86,28 @@ describe('what a reader is shown', () => {
       Record<string, unknown>
     >[]
     expect(link?.props).toEqual({ fileId: ID, label: 'x  1 .png' })
+  })
+})
+
+describe('the next page of files, appended', () => {
+  const file = (fileId: string, name = fileId) => ({ fileId, name })
+
+  it('goes after those already listed, in the order it came', () => {
+    expect(appendFiles([file('a'), file('b')], [file('c'), file('d')]).map((f) => f.fileId)).toEqual(['a', 'b', 'c', 'd'])
+  })
+
+  it('leaves out a file already listed, keeping it where it first appeared', () => {
+    const appended = appendFiles([file('a', 'first'), file('b')], [file('a', 'again'), file('c'), file('c')])
+    expect(appended).toEqual([file('a', 'first'), file('b'), file('c')])
+  })
+
+  it('skips the holes a list from the API can have', () => {
+    expect(appendFiles([file('a')], [null, undefined, file('b')]).map((f) => f.fileId)).toEqual(['a', 'b'])
+  })
+
+  it('does not change what it was given', () => {
+    const before = [file('a')]
+    appendFiles(before, [file('b')])
+    expect(before).toEqual([file('a')])
   })
 })

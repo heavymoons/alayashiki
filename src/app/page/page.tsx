@@ -387,7 +387,7 @@ const PageBody = () => {
       <PageFiles
         pageId={view.pageId}
         files={view.files}
-        moreFiles={view.moreFiles === true}
+        filesCursor={view.filesCursor}
         onChanged={() => setReloads((count) => count + 1)}
       />
 

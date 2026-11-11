@@ -1,7 +1,7 @@
 import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb'
 import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest'
 
-import { WORKSPACE_ID } from '../../shared/constants'
+import { PAGE_FILES_LISTED, WORKSPACE_ID } from '../../shared/constants'
 import { HOME_DELIMITER } from '../../shared/guidance'
 import { HOME } from '../../shared/seeds/home'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
@@ -279,6 +279,45 @@ describe.skipIf(!available)('the refusals an agent meets, with the code it branc
     const first = await tool<History>('page_history', { pageId: one.pageId, limit: 1 })
     expect(first.cursor).toBeTruthy()
     expect(await refusal('page_history', { pageId: two.pageId, cursor: first.cursor })).toBe('invalid')
+  })
+
+  it('pages a page\'s files with filesCursor, and refuses one from another page as invalid', async () => {
+    const page = await tool<Written>('write_page', { title: unique('many files') })
+    const other = await tool<Written>('write_page', { title: unique('no files') })
+    // Rows only: listing reads the rows, and the bytes are not what this crosses.
+    const total = PAGE_FILES_LISTED + 2
+    for (let index = 0; index < total; index += 1) {
+      await db.send(
+        new PutCommand({
+          TableName: tableName('PageFile', suffix),
+          Item: {
+            workspaceId: WORKSPACE_ID,
+            fileId: `0f8fad5b-d9cb-469f-a165-${String(index).padStart(12, '0')}`,
+            pageId: page.pageId,
+            name: `f${index}.bin`,
+            contentType: 'application/octet-stream',
+            sizeBytes: 1,
+            status: index % 3 === 0 ? 'pending' : 'ready',
+            createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString(),
+            createdByActorId: member,
+          },
+        }),
+      )
+    }
+    type Files = Opened & { files: { fileId: string; status: string }[]; filesCursor?: string }
+    const first = await tool<Files>('read_page', { pageId: page.pageId })
+    expect(first.files).toHaveLength(PAGE_FILES_LISTED)
+    expect(first.files[0]!.fileId).toMatch(new RegExp(`${String(total - 1).padStart(12, '0')}$`))
+    expect(first.filesCursor).toBeTruthy()
+    const second = await tool<Files>('read_page', { pageId: page.pageId, filesCursor: first.filesCursor })
+    expect(second.files.map((file) => [file.fileId.slice(-2), file.status])).toEqual([
+      ['01', 'ready'],
+      ['00', 'pending'],
+    ])
+    expect(second.filesCursor).toBeUndefined()
+    expect(second.content).toBe(first.content)
+    expect(await refusal('read_page', { pageId: other.pageId, filesCursor: first.filesCursor })).toBe('invalid')
+    expect(await refusal('read_page', { pageId: page.pageId, filesCursor: 'garbage' })).toBe('invalid')
   })
 })
 

@@ -750,8 +750,8 @@ export const DEFAULT_CONTENT_TYPE = 'application/octet-stream'
  * How many of a page's files `readPage` lists, newest first.
  *
  * A bound on the answer rather than on the page: a page may carry more, and
- * the answer says when it does (`moreFiles`). Fifty rows of at most a few
- * hundred bytes each is noise beside `PAGE_READ_BUDGET_BYTES`.
+ * the answer then carries `filesCursor`, which reads the rest. Fifty rows of
+ * at most a few hundred bytes each is noise beside `PAGE_READ_BUDGET_BYTES`.
  */
 export const PAGE_FILES_LISTED = 50
 

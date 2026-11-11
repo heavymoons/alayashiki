@@ -1155,12 +1155,13 @@ const schema = a
       indexed: a.boolean().required(),
       /**
        * The page's files, newest first, pending ones included, at most
-       * `PAGE_FILES_LISTED` (#163). Null when they could not be read; the page
+       * `PAGE_FILES_LISTED` (#163) — from just after the last one listed when
+       * `filesCursor` was passed. Null when they could not be read; the page
        * still opens.
        */
       files: a.ref('PageFileSummary').array(),
-      /** True when the page has more files than `files` lists. */
-      moreFiles: a.boolean(),
+      /** Where the rest of the files start; absent when every one has been listed. Bound to this page. */
+      filesCursor: a.string(),
     }),
 
     /** A comment `resolvesComments` named and could not hide, and why. The edit stands. */
@@ -1373,6 +1374,8 @@ const schema = a
         revisionId: a.string(),
         /** The `commentsCursor` an earlier read of this page answered with: its comments from there on. */
         commentsCursor: a.string(),
+        /** The `filesCursor` an earlier read of this page answered with: its files after the last one listed. */
+        filesCursor: a.string(),
         actorId: a.string(),
       })
       .returns(a.ref('PageView'))

@@ -308,7 +308,18 @@ describe('list_pages offers the lists the resolver keeps', () => {
  */
 describe('what each tool tells an agent', () => {
   it.each([
-    ['read_page', ['revisionId', 'commentsCursor', 'page_history', 'currentRevisionId']],
+    [
+      'read_page',
+      [
+        'revisionId',
+        'commentsCursor',
+        'page_history',
+        'currentRevisionId',
+        'filesCursor: pass it back to read the files after the last one returned',
+        'status pending',
+        "another page's is refused as invalid:",
+      ],
+    ],
     ['write_page', ['expectedRevisionId', 'Read it with read_page first', 'nameTaken:', 'resolvesComments', 'written in its', '[[keyword]]']],
     ['comment_on_page', ['never conflict', 'closes the page (inactive) or reopens it (active)']],
     ['set_page_status', ['without a comment', 'set_comment_status']],
@@ -330,6 +341,7 @@ describe('what each tool tells an agent', () => {
         '[label](alayashiki-file:<fileId>)',
         'Files cannot be deleted yet',
         'never upload a secret',
+        'not included in a workspace export or import archive',
         'file_url',
       ],
     ],
@@ -356,7 +368,9 @@ describe('what each tool tells an agent', () => {
 
   it('read_page lists the page\'s files, and never a URL for them', () => {
     expect(MCP_DOCUMENTS.readPage).toMatch(/files \{[^}]*fileId[^}]*status[^}]*\}/)
-    expect(MCP_DOCUMENTS.readPage).toContain('moreFiles')
+    expect(MCP_DOCUMENTS.readPage).toContain('filesCursor: $filesCursor')
+    expect(MCP_DOCUMENTS.readPage).toMatch(/\}\s*filesCursor\s/)
+    expect(MCP_DOCUMENTS.readPage).not.toContain('moreFiles')
     expect(/files \{([^}]*)\}/.exec(MCP_DOCUMENTS.readPage!)![1]).not.toMatch(/url/i)
   })
 

@@ -37,6 +37,7 @@ import {
   fileSizeProblem,
   isFileId,
 } from '../../shared/files'
+import { openCursor, sealCursor } from '../../shared/decisions'
 import { newId } from '../../shared/ids'
 import { PageRefusal, importGate } from './pages'
 
@@ -380,10 +381,68 @@ export const fileDownloadUrl = async (
   }
 }
 
+/** Where a page's file list goes on from: the last file returned. */
+export type FilesPosition = { createdAt: string; fileId: string }
+
 /**
- * A page's files, newest first, at most `PAGE_FILES_LISTED` of them, and
- * whether there are more. Pending ones included: a file whose bytes have not
- * been seen is still one somebody asked to add.
+ * The `filesCursor` that resumes a page's files after `last`, bound to the
+ * page as `commentsCursor` is: `{pageId, filesAfter}` under the workspace's
+ * seal. The shape is what tells it from the comments' `{pageId, commentSk}`
+ * and the history's `{pageId, positions}`, which are sealed the same way.
+ */
+export const sealFilesCursor = (workspaceRef: string, pageId: string, last: FilesPosition): string =>
+  sealCursor(workspaceRef, { pageId, filesAfter: { createdAt: last.createdAt, fileId: last.fileId } })
+
+/**
+ * Reads a `filesCursor` back for `pageId`, or nothing when there is none.
+ *
+ * Refused as `invalid:` when it is for another page's files, when it is some
+ * other listing's cursor, and when it is not sealed at all. **An unsealed one
+ * is refused rather than restarted**, unlike `commentsCursor`: comment cursors
+ * were handed out unsealed once and a caller may still hold one, but no files
+ * cursor ever was, so no honest caller holds one — and the screen appends what
+ * comes back, so a restart would list the newest files a second time beneath
+ * the oldest. One sealed by a different deployment is refused by `openCursor`,
+ * exactly as a comments cursor is.
+ */
+export const openFilesCursor = (
+  workspaceRef: string,
+  pageId: string,
+  cursor: string | null | undefined,
+): FilesPosition | undefined => {
+  const opened = openCursor(workspaceRef, cursor)
+  if (opened.kind === 'none') return undefined
+  const notOurs = invalid(
+    "this is not a filesCursor read_page gave; read the page without one to start from its newest file",
+  )
+  if (opened.kind === 'legacy' || typeof opened.k !== 'object' || opened.k === null) throw notOurs
+  const k = opened.k as { pageId?: unknown; filesAfter?: unknown }
+  const after = k.filesAfter as { createdAt?: unknown; fileId?: unknown } | undefined
+  if (
+    typeof after !== 'object' ||
+    after === null ||
+    typeof after.createdAt !== 'string' ||
+    typeof after.fileId !== 'string' ||
+    !isFileId(after.fileId)
+  ) {
+    throw notOurs
+  }
+  if (k.pageId !== pageId) {
+    throw invalid("this cursor is for a different page's files; pass back the one this page gave you")
+  }
+  return { createdAt: after.createdAt, fileId: after.fileId }
+}
+
+/**
+ * A page's files, newest first, at most `PAGE_FILES_LISTED` of them, from
+ * just after `after` when it is given, and where the next ones start when
+ * there are more. Pending ones included and counted: a file whose bytes have
+ * not been seen is still a row somebody asked to add.
+ *
+ * `next` is the last file returned, not the extra one read to learn there are
+ * more, so resuming from it loses nothing. `byPage` sorts by `createdAt`
+ * alone; the start key carries the table's key too, which is what places a
+ * resume among files created in the same millisecond.
  *
  * From `byPage`, which is eventually consistent — a file requested a moment
  * ago may not be listed yet.
@@ -391,7 +450,8 @@ export const fileDownloadUrl = async (
 export const listPageFiles = async (
   client: DynamoDBDocumentClient,
   pageId: string,
-): Promise<{ files: PageFileRow[]; more: boolean }> => {
+  after?: FilesPosition,
+): Promise<{ files: PageFileRow[]; next?: FilesPosition }> => {
   const { Items } = await client.send(
     new QueryCommand({
       TableName: table('PAGE_FILE_TABLE'),
@@ -400,8 +460,22 @@ export const listPageFiles = async (
       ExpressionAttributeValues: { ':pageId': pageId },
       ScanIndexForward: false,
       Limit: PAGE_FILES_LISTED + 1,
+      ...(after
+        ? {
+            ExclusiveStartKey: {
+              workspaceId: WORKSPACE_ID,
+              fileId: after.fileId,
+              pageId,
+              createdAt: after.createdAt,
+            },
+          }
+        : {}),
     }),
   )
   const rows = (Items ?? []).map(rowOf)
-  return { files: rows.slice(0, PAGE_FILES_LISTED), more: rows.length > PAGE_FILES_LISTED }
+  const files = rows.slice(0, PAGE_FILES_LISTED)
+  const last = files[files.length - 1]
+  return rows.length > PAGE_FILES_LISTED && last
+    ? { files, next: { createdAt: last.createdAt, fileId: last.fileId } }
+    : { files }
 }

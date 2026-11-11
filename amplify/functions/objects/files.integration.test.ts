@@ -2,7 +2,14 @@ import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import { DynamoDBDocumentClient, GetCommand, PutCommand, ScanCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-import { FILE_DOWNLOAD_URL_SECONDS, FILE_UPLOAD_URL_SECONDS, MAX_PAGE_FILE_BYTES, WORKSPACE_ID } from '../../shared/constants'
+import {
+  FILE_DOWNLOAD_URL_SECONDS,
+  FILE_UPLOAD_URL_SECONDS,
+  MAX_PAGE_FILE_BYTES,
+  PAGE_FILES_LISTED,
+  WORKSPACE_ID,
+} from '../../shared/constants'
+import { sealCursor } from '../../shared/decisions'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { startFakeS3 } from '../../testing/s3'
 import type { FakeS3 } from '../../testing/s3'
@@ -198,14 +205,14 @@ describe.skipIf(!available)('a file, from request to download', () => {
 
     const view = (await call('Query', 'readPage', { pageId: page.pageId })) as {
       files: Record<string, unknown>[]
-      moreFiles: boolean
+      filesCursor?: string
     }
     expect(view.files.map((file) => [file.fileId, file.status])).toEqual([
       [second.fileId, 'pending'],
       [first.fileId, 'ready'],
     ])
     expect(view.files[1]).toMatchObject({ name: 'first.bin', contentType: 'application/octet-stream', sizeBytes: 3 })
-    expect(view.moreFiles).toBe(false)
+    expect(view.filesCursor).toBeUndefined()
     expect(JSON.stringify(view.files)).not.toMatch(/https?:|X-Amz/i)
   })
 
@@ -213,6 +220,94 @@ describe.skipIf(!available)('a file, from request to download', () => {
     const page = await newPage()
     const view = (await call('Query', 'readPage', { pageId: page.pageId })) as { files: unknown[] }
     expect(view.files).toEqual([])
+  })
+})
+
+type FilesRead = {
+  content: string
+  files: { fileId: string; status: string; createdAt: string }[] | null
+  filesCursor?: string
+}
+
+describe.skipIf(!available)('more files than one read lists', () => {
+  const TOTAL = PAGE_FILES_LISTED + 3
+  /** Every fourth one is requested and never uploaded, and stays pending. */
+  const neverUploaded = (index: number) => index % 4 === 1
+  let pageId: string
+  const expected = new Map<string, string>()
+
+  beforeAll(async () => {
+    if (!available) return
+    pageId = (await newPage()).pageId
+    for (let index = 0; index < TOTAL; index += 1) {
+      const upload = await request({ pageId, name: `file-${index}.bin`, sizeBytes: 1 })
+      if (neverUploaded(index)) {
+        expected.set(upload.fileId, 'pending')
+        continue
+      }
+      expect((await put(upload, new Uint8Array([index]))).status).toBe(200)
+      await call('Query', 'fileUrl', { fileId: upload.fileId })
+      expect((await fileRow(upload.fileId))?.status).toBe('ready')
+      expected.set(upload.fileId, 'ready')
+    }
+  }, 120_000)
+
+  it('reaches every file exactly once, newest first, walking filesCursor until it is absent', async () => {
+    const seen: NonNullable<FilesRead['files']> = []
+    const sizes: number[] = []
+    let cursor: string | undefined
+    for (let read = 0; read < 5; read += 1) {
+      const view = (await call('Query', 'readPage', { pageId, ...(cursor ? { filesCursor: cursor } : {}) })) as unknown as FilesRead
+      // The body comes with every read, as it does with commentsCursor.
+      expect(view.content).toBe('body')
+      expect(view.files).not.toBeNull()
+      sizes.push(view.files!.length)
+      seen.push(...view.files!)
+      cursor = view.filesCursor
+      if (!cursor) break
+    }
+    expect(cursor).toBeUndefined()
+    expect(sizes).toEqual([PAGE_FILES_LISTED, TOTAL - PAGE_FILES_LISTED])
+    expect(new Set(seen.map((file) => file.fileId)).size).toBe(seen.length)
+    expect(seen).toHaveLength(TOTAL)
+    expect(new Map(seen.map((file) => [file.fileId, file.status]))).toEqual(expected)
+    expect([...expected.values()].filter((status) => status === 'pending').length).toBeGreaterThan(5)
+    for (let index = 1; index < seen.length; index += 1) {
+      expect(seen[index - 1]!.createdAt >= seen[index]!.createdAt).toBe(true)
+    }
+    expect(JSON.stringify(seen)).not.toMatch(/https?:|X-Amz/i)
+  })
+
+  it("refuses another page's filesCursor, another listing's cursor, and garbage, as invalid:", async () => {
+    const first = (await call('Query', 'readPage', { pageId })) as unknown as FilesRead
+    expect(first.filesCursor).toBeTruthy()
+    const other = await newPage()
+    expect(await refusedWith(call('Query', 'readPage', { pageId: other.pageId, filesCursor: first.filesCursor }))).toBe(
+      'invalid',
+    )
+
+    const { Item: workspace } = await db.send(
+      new GetCommand({ TableName: tableName('Workspace', suffix), Key: { workspaceId: WORKSPACE_ID }, ConsistentRead: true }),
+    )
+    const ref = String(workspace?.workspaceRef)
+    // A comments cursor of this very page, sealed the same way: another listing's position.
+    const commentsShaped = sealCursor(ref, { pageId, commentSk: '2026-01-01T00:00:00.000Z#c' })
+    const historyShaped = sealCursor(ref, { pageId, positions: {} })
+    const notAnId = sealCursor(ref, { pageId, filesAfter: { createdAt: '2026-01-01T00:00:00.000Z', fileId: 'x' } })
+    for (const filesCursor of ['garbage', 'eyJmb28iOjF9', '!not base64 json', commentsShaped, historyShaped, notAnId]) {
+      expect(await refusedWith(call('Query', 'readPage', { pageId, filesCursor }))).toBe('invalid')
+    }
+
+    // A files cursor handed to the comments is refused there in turn.
+    expect(await refusedWith(call('Query', 'readPage', { pageId, commentsCursor: first.filesCursor }))).toBe('invalid')
+
+    // One sealed by another deployment is refused as a comments cursor from one is.
+    await expect(
+      call('Query', 'readPage', {
+        pageId,
+        filesCursor: sealCursor('another-ref', { pageId, filesAfter: { createdAt: 'x', fileId: [...expected.keys()][0] } }),
+      }),
+    ).rejects.toThrow(/different alayashiki/)
   })
 })
 

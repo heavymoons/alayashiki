@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, it } from 'vitest'
 
 import { FILE_DOWNLOAD_URL_SECONDS, FILE_UPLOAD_URL_SECONDS } from '../../shared/constants'
+import { sealCursor } from '../../shared/decisions'
 
 /**
  * The URLs as S3 will read them, signed offline.
@@ -13,6 +14,8 @@ import { FILE_DOWNLOAD_URL_SECONDS, FILE_UPLOAD_URL_SECONDS } from '../../shared
 const ID = '0f8fad5b-d9cb-469f-a165-70867728950e'
 let signUpload: typeof import('./files').signUpload
 let signDownload: typeof import('./files').signDownload
+let sealFilesCursor: typeof import('./files').sealFilesCursor
+let openFilesCursor: typeof import('./files').openFilesCursor
 
 beforeAll(async () => {
   process.env.AWS_REGION = 'ap-northeast-1'
@@ -20,7 +23,7 @@ beforeAll(async () => {
   process.env.AWS_SECRET_ACCESS_KEY = 'secret'
   process.env.FILES_BUCKET = 'alayashiki-files-test'
   delete process.env.AWS_ENDPOINT_URL_S3
-  ;({ signUpload, signDownload } = await import('./files'))
+  ;({ signUpload, signDownload, sealFilesCursor, openFilesCursor } = await import('./files'))
 })
 
 describe('the upload URL', () => {
@@ -61,5 +64,50 @@ describe('the download URL', () => {
       `attachment; filename="__ _v2_.pdf"; filename*=UTF-8''%E5%A0%B1%E5%91%8A%20%22v2%22.pdf`,
     )
     expect(url.searchParams.get('X-Amz-SignedHeaders')).toBe('host')
+  })
+})
+
+describe('the files cursor', () => {
+  const REF = 'ref-files'
+  const PAGE = 'page-1'
+  const AT = { createdAt: '2026-11-11T00:00:00.000Z', fileId: ID }
+  const refusal = (cursor: string, pageId = PAGE): string => {
+    try {
+      openFilesCursor(REF, pageId, cursor)
+    } catch (error) {
+      return (error as { code?: string }).code ?? String((error as Error).message)
+    }
+    return 'accepted'
+  }
+
+  it('opens to the file it was sealed after, for the page it was sealed for', () => {
+    expect(openFilesCursor(REF, PAGE, sealFilesCursor(REF, PAGE, AT))).toEqual(AT)
+  })
+
+  it('is nothing when there is none', () => {
+    expect(openFilesCursor(REF, PAGE, undefined)).toBeUndefined()
+    expect(openFilesCursor(REF, PAGE, null)).toBeUndefined()
+    expect(openFilesCursor(REF, PAGE, '')).toBeUndefined()
+  })
+
+  it("is refused as invalid for another page's files", () => {
+    expect(refusal(sealFilesCursor(REF, PAGE, AT), 'page-2')).toBe('invalid')
+  })
+
+  it.each([
+    ['unsealed, which no files cursor ever was', 'garbage'],
+    ['a base64 key from before sealing', Buffer.from(JSON.stringify({ pageId: PAGE })).toString('base64')],
+    ['sealed, but not JSON inside', '!@@@'],
+    ["the comments' shape", sealCursor(REF, { pageId: PAGE, commentSk: 'x' })],
+    ["the history's shape", sealCursor(REF, { pageId: PAGE, positions: {} })],
+    ['a position whose file is not an id', sealCursor(REF, { pageId: PAGE, filesAfter: { createdAt: 'x', fileId: 'f' } })],
+    ['a position without a time', sealCursor(REF, { pageId: PAGE, filesAfter: { fileId: ID } })],
+    ['a bare string', sealCursor(REF, 'x')],
+  ])('is refused as invalid when %s', (_why, cursor) => {
+    expect(refusal(cursor)).toBe('invalid')
+  })
+
+  it('is refused when another deployment sealed it, as every cursor is', () => {
+    expect(() => openFilesCursor(REF, PAGE, sealFilesCursor('ref-other', PAGE, AT))).toThrow(/different alayashiki/)
   })
 })
