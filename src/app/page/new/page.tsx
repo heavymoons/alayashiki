@@ -21,11 +21,13 @@ import { GuardedLink, useLeaveGuard } from '@/lib/leave-guard'
 import { useT } from '@/lib/locale'
 import { PageEditor } from '@/lib/page-editor'
 import { pageHref, refusalOf } from '@/lib/pages'
+import { templateSkeleton } from '@/lib/template'
 import { useViewer } from '@/lib/viewer'
 
 /**
  * The page each type starts from (#129 §1b-2 5). Seeded pages, written by the
  * workspace like any other: when one is missing or empty, the new page is too.
+ * What a new page takes from one is the format in its box (`templateSkeleton`).
  */
 const TEMPLATE: Record<PageType, string> = {
   issue: 'Template:issue',
@@ -94,7 +96,8 @@ const NewPageBody = () => {
           console.error('reading the template failed', errors)
           setTemplateUnread(true)
         } else {
-          content = data?.content ?? ''
+          // What the template holds in its box, not the template page itself (#153).
+          content = templateSkeleton(data?.content ?? '')
         }
       } catch (cause) {
         // Amplify throws, rather than answering errors, when the network or the session fails.
