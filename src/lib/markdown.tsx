@@ -12,6 +12,8 @@
 import type { ReactNode } from 'react'
 
 import { issueKeyword, normalizeName } from '../../amplify/shared/keys'
+import { linkTargetAt } from './file-links'
+import { FileLink } from './file-view'
 // A link in a preview leaves the edit it previews: it asks first, as the header does.
 import { GuardedLink as Link } from './leave-guard'
 import { pageHref } from './pages'
@@ -33,28 +35,6 @@ const seeker = (text: string, char: string) => {
     while (found !== -1 && found < from) found = text.indexOf(char, found + 1)
     return found
   }
-}
-
-/**
- * The target of a link, or nothing when what follows is not one.
- *
- * The end of the target is the first `)` or the first space, and only the first
- * of those two makes a link — which is what the pattern this replaced required
- * of it, by needing a `)` immediately after characters that could be neither.
- * The scheme is checked against the two that are allowed rather than against a
- * list of the ones that are not.
- */
-const hrefAt = (text: string, from: number): string | undefined => {
-  let to = from
-  while (to < text.length) {
-    const char = text[to]!
-    if (char === ')') break
-    if (/\s/.test(char)) return undefined
-    to += 1
-  }
-  if (to >= text.length || to === from) return undefined
-  const href = text.slice(from, to)
-  return href.startsWith('https://') || href.startsWith('http://') ? href : undefined
 }
 
 /**
@@ -263,18 +243,29 @@ export const inline = (
     if (char === '[') {
       const close = nextClose(at + 1)
       if (close > at + 1 && text[close + 1] === '(') {
-        const href = hrefAt(text, close + 2)
-        if (href !== undefined) {
+        // The end of the target is the first `)` or the first space, and only
+        // the first of those two makes a link (`linkTargetAt`). The scheme is
+        // checked against the ones that are allowed rather than against a list
+        // of the ones that are not.
+        const target = linkTargetAt(text, close + 2)
+        if (target !== undefined) {
           flush()
           nodes.push(
-            // Only http(s) reaches here, which is what keeps `javascript:` from
-            // ever becoming a link.
-            <a key={`${key}-${index}`} href={href} rel="noreferrer noopener" target="_blank">
-              {text.slice(at + 1, close)}
-            </a>,
+            'fileId' in target ? (
+              // A file of this workspace (#163): a button that asks for a
+              // download URL when pressed. The body holds the id and never a
+              // URL, and none is put in the page before the press.
+              <FileLink key={`${key}-${index}`} fileId={target.fileId} label={text.slice(at + 1, close)} />
+            ) : (
+              // Only http(s) reaches here, which is what keeps `javascript:`
+              // from ever becoming a link.
+              <a key={`${key}-${index}`} href={target.href} rel="noreferrer noopener" target="_blank">
+                {text.slice(at + 1, close)}
+              </a>
+            ),
           )
           index += 1
-          at = close + 2 + href.length + 1
+          at = close + 2 + target.href.length + 1
           continue
         }
       }

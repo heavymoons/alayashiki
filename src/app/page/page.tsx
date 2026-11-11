@@ -29,6 +29,7 @@ import {
 import { unwrap, useListing } from '@/lib/use-listing'
 import { useViewer } from '@/lib/viewer'
 import { Byline } from '@/lib/byline-view'
+import { PageFiles } from '@/lib/page-files'
 
 type View = NonNullable<Schema['readPage']['returnType']>
 type Comment = NonNullable<Schema['PageComment']['type']>
@@ -382,6 +383,13 @@ const PageBody = () => {
           </ul>
         </section>
       ) : null}
+
+      <PageFiles
+        pageId={view.pageId}
+        files={view.files}
+        moreFiles={view.moreFiles === true}
+        onChanged={() => setReloads((count) => count + 1)}
+      />
 
       <section className="comments">
         <h2>{t('page.comments')}</h2>
