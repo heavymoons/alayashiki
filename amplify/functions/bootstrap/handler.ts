@@ -1,18 +1,7 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
 import { randomUUID } from 'node:crypto'
 import { DynamoDBDocumentClient, PutCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb'
-import { BOOTSTRAP_EXPIRY_MS, BOOTSTRAP_PK, ROOT_OBJECT_ID, WORKSPACE_ID } from '../../shared/constants'
-import {
-  actorPk,
-  actorSk,
-  kindTitlePk,
-  kindUpdatedPk,
-  kindUpdatedSk,
-  normalizeName,
-  workspaceObjectId,
-  wsUpdatedPk,
-  wsUpdatedSk,
-} from '../../shared/keys'
+import { BOOTSTRAP_EXPIRY_MS, BOOTSTRAP_PK, WORKSPACE_ID } from '../../shared/constants'
 
 const client = DynamoDBDocumentClient.from(new DynamoDBClient({}))
 
@@ -126,12 +115,12 @@ const claimBootstrap = async ({ userName }: ClaimArgs): Promise<{ outcome: strin
 }
 
 /**
- * One `TransactWriteItems`: the workspace, its first admin, the root directory
- * in full, and the `Bootstrap` row moving to `completed`.
+ * One `TransactWriteItems`: the workspace, its first admin, and the `Bootstrap`
+ * row moving to `completed`.
  *
- * The root is three rows, not one. A root whose `FileFacet` is missing passes
- * the parent `ConditionCheck` on its `Object` and then fails the child counter
- * update forever, so nothing could ever be created at the top of the tree.
+ * The root directory of the tree from before the wiki used to be written here
+ * too. Nothing reads it any more, so a deployment starts with no row of the old
+ * model at all (#159).
  */
 const completeBootstrap = async ({
   userName,
@@ -139,8 +128,6 @@ const completeBootstrap = async ({
   email,
 }: CompleteArgs): Promise<{ outcome: string }> => {
   const nowIso = new Date().toISOString()
-  const revisionId = `${ROOT_OBJECT_ID}-initial`
-  const rootTitle = 'root'
 
   try {
     await client.send(
@@ -155,6 +142,9 @@ const completeBootstrap = async ({
                 // an identity from its first row onwards.
                 workspaceRef: randomUUID(),
                 adminCount: 1,
+                // Nothing reads it since the tree went (#159), but the model
+                // still declares it required, and a row that disagreed with
+                // its own schema would be a surprise to whoever reads it next.
                 treeVersion: 0,
                 createdAt: nowIso,
                 __typename: 'Workspace',
@@ -177,64 +167,6 @@ const completeBootstrap = async ({
                 __typename: 'Member',
               },
               ConditionExpression: 'attribute_not_exists(memberId)',
-            },
-          },
-          {
-            Put: {
-              TableName: table('OBJECT_TABLE'),
-              Item: {
-                workspaceId: WORKSPACE_ID,
-                objectId: ROOT_OBJECT_ID,
-                kind: 'directory',
-                title: rootTitle,
-                normalizedTitle: normalizeName(rootTitle),
-                currentRevisionId: revisionId,
-                snippet: '',
-                createdByActorId: memberId,
-                lastEditedByActorId: memberId,
-                createdAt: nowIso,
-                updatedAt: nowIso,
-                wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
-                wsUpdatedSk: wsUpdatedSk(nowIso, ROOT_OBJECT_ID),
-                kindUpdatedPk: kindUpdatedPk(WORKSPACE_ID, 'directory'),
-                kindUpdatedSk: kindUpdatedSk(nowIso, ROOT_OBJECT_ID),
-                kindTitlePk: kindTitlePk(WORKSPACE_ID, 'directory'),
-                __typename: 'Object',
-              },
-              ConditionExpression: 'attribute_not_exists(objectId)',
-            },
-          },
-          {
-            Put: {
-              TableName: table('REVISION_TABLE'),
-              Item: {
-                workspaceObjectId: workspaceObjectId(WORKSPACE_ID, ROOT_OBJECT_ID),
-                revisionId,
-                workspaceId: WORKSPACE_ID,
-                objectId: ROOT_OBJECT_ID,
-                content: '',
-                createdByActorId: memberId,
-                createdAt: nowIso,
-                actorPk: actorPk(WORKSPACE_ID, memberId),
-                actorSk: actorSk(nowIso, revisionId),
-                __typename: 'ObjectRevision',
-              },
-              ConditionExpression: 'attribute_not_exists(revisionId)',
-            },
-          },
-          {
-            Put: {
-              TableName: table('FILE_FACET_TABLE'),
-              Item: {
-                workspaceId: WORKSPACE_ID,
-                objectId: ROOT_OBJECT_ID,
-                normalizedName: normalizeName(rootTitle),
-                childCount: 0,
-                // No `parentObjectId`, and no `parentNamePk/Sk`. Giving the root a
-                // parent key would list the root among its own children.
-                __typename: 'FileFacet',
-              },
-              ConditionExpression: 'attribute_not_exists(objectId)',
             },
           },
           {

@@ -331,9 +331,9 @@ An agent reaches alayashiki through [amplify/functions/mcp/](amplify/functions/m
 from [tools.ts](amplify/functions/mcp/tools.ts) and registered in `MCP_DOCUMENTS` under that field's
 name. `seedPages` is a field and not a tool: `initialize` calls it.
 
-- **The object resolvers are still there**, and only the web UI calls them. Nothing in MCP reads the
-  object tables any more, and the object fields no longer assemble a `lately` block — the web UI is
-  never sent one.
+- **The object resolvers are gone** ([#159](https://github.com/heavymoons/alayashiki/issues/159)).
+  The `objects` function answers the page fields and nothing else, and nothing in the API or the
+  web UI reads the tables of the model from before the wiki any more.
 - **`lately` rides on five fields**, `PAGE_FIELDS_CARRYING_LATELY` in
   [decisions.ts](amplify/shared/decisions.ts): the four page writes an agent makes while working,
   and `pagesLinking`. `tools.test.ts` walks `MCP_DOCUMENTS` and holds that list and the documents
@@ -391,226 +391,13 @@ Two rules are worth keeping in mind while editing
 - **Every index owns its own key fields.** A sparse index drops an item only when *that index's* keys
   are absent, so two indexes cannot share one key field and behave.
 
-## Rolling out the blob relations
-
-`ObjectBlob` holds one row per stretch of S3 bytes an object has ever named, and everything that
-deletes reads it. It arrived after bytes had already been written, so the rows have to catch up
-before anything is allowed to act on their absence. The order below is not a suggestion — each step
-is what makes the next one safe.
-
-1. **Deploy the writers that reserve before they write.** Every path that puts bytes —
-   `initiateUpload`, `completeUpload`, `putFile`, `storeBody` — writes a row naming the key first,
-   so from here on nothing new goes unnamed.
-2. **Wait, and this is the step nobody wants to take.** Two clocks have to run out: the longest a
-   Lambda started under the old code can still be running, and the reservation window the last old
-   `initiateUpload` handed out (`RESERVATION_MS`, an hour) plus the life of the presigned PUT it
-   returned. **Skipping it is what makes the backfill worthless.** The scan finishes, the flag goes
-   up, and an old writer still running at that moment puts bytes nothing names — behind a flag that
-   now says everything is named. The gap does not close by itself, because nothing afterwards ever
-   looks again.
-3. **Run the backfill by hand.** `backfill-blobs` carries no schedule, for exactly this reason: it
-   has to happen at a point somebody can name. It walks the revisions and the artifacts and writes
-   the missing rows, rebuilds `TagStat` and `TagPair` from the tag rows that are actually there, and
-   then re-scans. Only a re-scan finding nothing unnamed writes the `complete` flag. It keeps its
-   place, so invoke it again until it answers `complete: true`:
-
-   ```sh
-   aws lambda invoke --function-name <the function Amplify deployed for backfill-blobs> --cli-read-timeout 0 /dev/stdout
-   ```
-
-   If it ever answers with `missing` above zero, the flag will never go up: something the writing
-   passes should have covered was not. Delete the `BackfillState` rows and run it from the start
-   rather than pressing on.
-
-   **The same invocation carries a second repair, with a flag of its own.** `FindingCurrent` holds
-   one row per `(anchor, type, subject)` a finding is current under, and `record_finding` reads it
-   to decide what a new finding retires — strongly consistent, off the base table's own partitions,
-   because the search it replaces answered from one eventually consistent page per anchor and lost a
-   predecessor the moment fifty newer findings about something else sat on top of it. The findings
-   written before this existed have no rows, so a pass walks the objects and writes them. Its flag
-   is **`complete-finding-current`**, not `complete`: this deployment may have raised `complete`
-   years ago, and a run that finds that flag up does nothing at all. The top-level `complete: true`
-   is the conjunction of all three — the due-date migration below is the third — so "invoke it
-   until it says complete" is still the whole instruction; `blobs`, `findings` and `dates` beside
-   it say which repair is still going.
-
-   **The vocabulary passes are also the repair for the drift that came before them.** Counts were
-   maintained best-effort by every write, so they are short wherever one of those failed, and a row
-   that fell to zero was never removed. Deletion no longer works that way — it records what it owes
-   in the same transaction and a worker carries it out — but nothing retroactively corrects what
-   drifted while it did. These passes are the correction, and they are re-runnable for exactly that
-   reason: delete the `BackfillState` rows and invoke it again, which recounts every tag from the
-   `ObjectTag` rows that are actually there and drops the rows whose carriers are gone.
-
-   **Check that no cleanup job is open before running them.** They write counts as absolute values,
-   and a half-applied `vocabulary` job applies the rest of its decrements afterwards — which would
-   take a shared tag below what its objects say. The `CleanupJob` partition answers that question
-   strongly consistently, and `reconcile-artifacts` empties it within the hour.
-4. **The sweep for ownerless versions opens itself, a day later.** `reconcile-artifacts` reads the
-   flag on every run, and acts on it only once the flag has stood for the same grace period it
-   applies to bytes. The backfill verifies against the base table and raises the flag the moment
-   that agrees, while the rows it wrote seconds earlier may not be in the index the sweep asks —
-   and those rows name exactly the keys nothing else does. With the flag settled, a `committed/`
-   version more than a day old with no `Artifact` row and nothing in `ObjectBlob` naming its key is
-   deleted. Those are the bytes a `putFile` left behind when it wrote them and then died before its
-   transaction, and no purge could ever have collected them: a purge starts from an object, and
-   these belong to none.
-5. **Then purge, which is gated twice.** The request reads this flag: `purgeObject` refuses until
-   the backfill has finished *and* settled for the same grace period the sweep waits out, because a
-   file stored before `ObjectBlob` existed names no bytes and a purge of it would report success
-   while leaving every version in the bucket. The second gate is `PURGE_ENABLED` in
-   [amplify/shared/constants.ts](amplify/shared/constants.ts), and **it is `true`**: the worker
-   landed with it. A request now makes the content unreachable and writes down a job, and the hourly
-   `reconcile` carries that job through its four phases — the vocabulary correction, every S3
-   version and delete marker of every key the object ever named, the redaction of every revision,
-   and a re-scan afterwards that has to come back empty before the relation is dropped and the job
-   closed. A deployment that has not reached step 3, or that has reason to distrust the worker,
-   turns that constant back to `false` rather than removing the code; without a worker a request
-   commits and there is no second half — the content is unreachable, the job never closes, the bytes
-   stay, and that object's tags stay withheld from the vocabulary. The two refusals say which of
-   them answered, in the message and in the log's `reason` (`not-enabled`, `backfill-unsettled`).
-
-   **Where a person asks for one.** On the file, at `/files`: open it, and whoever placed it — or an
-   admin — is offered *Destroy the content…* beneath its history, behind a confirmation that says
-   what goes and what stays. There is no other route and there is not meant to be one. `purgeObject`
-   reads `identity.sub` and takes no `actorId` argument, so an IAM-signed call carries nobody and is
-   refused; purge appears in no MCP tool list.
-
-   **Which refusal you are looking at.** Five are distinguishable, the screen gives each its own
-   words rather than one message five times, and **none of them destroys anything** — each is refused before the transaction or by
-   it as a whole, so a refusal is a request that did not happen rather than a purge that half did:
-
-   - `purge is not enabled in this deployment` — the constant above is `false`. Deploy a worker and
-     turn it back on. Logged as `reason: not-enabled`.
-   - `purge cannot run until the ObjectBlob backfill has finished and settled` — step 3 has not
-     finished here, or it finished less than `SWEEP_GRACE_MS` ago. Invoke `backfill-blobs` until it
-     answers `complete: true`, then leave it a day. Logged as `reason: backfill-unsettled`.
-   - `this file changed while the purge was being prepared` — somebody wrote to the file between the
-     read and the transaction, and the request holds itself to the version it read the tags from.
-     Asking again is the whole fix.
-   - `a purge is for whoever placed this file, or for an administrator` — neither axis matched.
-     Logged as `reason: not-creator-or-admin`, beside `no-subject` for an agent's call and
-     `not-a-member` for an account that is not active.
-   - `purge is held by a workspace transfer: <kind> <transferId> (phase <phase>)` — an export or an
-     import holds the `Workspace` row (`transferKind`, `transferId`, `transferSince`,
-     `transferPhase`), because its archive under `exports/` or `imports/` is a copy of the content
-     that no purge would reach. The hold is a condition in the purge's own transaction — on the
-     `treeVersion` update for a live file, on a `ConditionCheck` for a tombstone, first in both — so
-     it cannot be passed by a hold taken a moment after the purge looked. Asking again does not help:
-     for an export, invoke its `delete` for that `transferId`, which removes the archive and releases
-     the hold; for an import, let it run to completion, which does the same. When the tree also
-     moved, this is the one reported, because it is the one that lasts. Logged as
-     `reason: transfer-held` with the `transferId`, kind and phase.
-
-   The first two and the last are the deployment's answer and are the same for every file; the two
-   between are about this file and this caller. Reading them as one message is how a workspace concludes it cannot
-   purge anything when what actually happened was that one person could not purge one file.
-
-**What a caller sees that they did not before.** Three refusals are new, and each says what to do:
-
-- `an anchor has to name where the work is: repo: url: project: — topic:x does not`. `record_finding`
-  has promised those three namespaces in its own error message since it was written and never
-  checked them; they are what `FindingCurrent` is partitioned by, so a finding anchored anywhere
-  else would carry no row for that anchor and would be neither found nor retired.
-- `at most 5 anchors: 7 distinct ones were given`. The cap `find_context` has always read under,
-  now applied to writing too — retirement costs one exact read and one row per anchor. Anchors are
-  deduplicated first, so a repetition costs nobody a place.
-- `a finding may be current under at most 5 anchor and type pairs`. This bounds **growth**, not
-  size: a note that is already past it — the old rules had no cap, and two `type:` tags reach the
-  same place — can still be edited, retagged and, above all, shrunk. Only a write that would leave
-  it claiming more than it claims now is refused.
-
-**A finding too large to index is left alone, and says so.** A note the old rules allowed — twenty
-anchors and four durable types — would be eighty index rows, and indexing it would make its own
-delete a hundred and ten actions and its retirement a hundred and eleven, against DynamoDB's hard
-hundred. Every way out would then be a write of that size, the trim included. So the pass refuses to
-index it, logs `backfill.finding_blocked` with the object and the count, and the re-scan logs
-`backfill.finding_blocks_flag` and **will not raise the flag while one exists**. That is what keeps
-those notes workable: the flag being down keeps `record_finding` on the search, which can still
-retire them, and their own writes stay cheap because there are no rows to maintain. Trim them to
-five pairs, delete the `BackfillState` rows, and run it again.
-
-**`record_finding` is gated the same way, and fails soft rather than refusing.** Until
-`complete-finding-current` has stood for `SWEEP_GRACE_MS`, a retirement is decided the way it was
-before — the fifty-row search — because an exact read of a table that has no rows yet would retire
-nothing at all, silently and confidently. Afterwards it is decided by intersecting the index
-partitions. The rows themselves are written from the moment this code is deployed, by the same
-transaction that writes the tags, which is what makes the order of the two halves safe.
-
-Steps 3, 4 and 5 are gated on the flag rather than on a deploy, so shipping the sweep before running
-the backfill changes nothing until the backfill says so. Step 5 is gated on the flag *and* on the
-constant, and the constant is the only one of the two a person moves. The wait in step 2 is the only
-part that cannot be enforced by code, which is why it is written down here.
-
-## Making every due date a day
-
-A due date used to be an instant. `new Date("2026-09-02")` is midnight UTC, so the task screen stored
-`2026-09-02T00:00:00.000Z` — which in Tokyo never showed and in California read as **September 1st**.
-It is a `YYYY-MM-DD` now, checked for the shape *and* for the day existing, at every door that can
-write one: `createObject`, `updateObject` and `clarifyTask`, which were `create_object` and
-`clarify_task` from MCP until the tools moved onto pages, and are the task screen from the browser.
-
-The order is the same shape as the one above, and shorter, because nothing here acts on an absence.
-
-1. **Deploy first.** From then on the three doors refuse anything that is not a day, so nothing new
-   arrives in the old form. Both forms read and sort correctly while the table holds a mixture:
-   `statusDueSk` puts the date in front and the two spellings differ only after the ten characters
-   that decide which day it is, so a listing read half way through the migration is still in date
-   order. **A save also converts the date it carries through** — most saves are given no date at
-   all and put back whatever they read, so a writer that read a row before the migration and
-   commits after it would otherwise store the instant again, with the flag already up and nothing
-   saying so. `storedDueAt` asks `readLegacyDueAt`, the same question the migration asks, at the
-   one place a facet is built; what it will not decide it writes back untouched, so those rows stay
-   counted.
-2. **Then run the backfill**, which is the same Lambda and the same instruction — invoke it until it
-   answers `complete: true`. Its own answer is `dates` beside `blobs` and `findings`, and its flag is
-   **`complete-due-dates`**. It converts the date and the sort key in one conditional write per row,
-   yields to any row a live writer has moved under it, and writes nothing at all the second time.
-
-**What it will not convert is the point of it.** Only exact midnight UTC becomes a day, because that
-is the form the web UI wrote and its day is not in question. The description said "ISO 8601", so
-`2026-09-02T23:00:00-08:00` could be stored too — normalised that is the 3rd, read as a wall-clock day
-it is the 2nd, and nothing recorded which was meant. Guessing would move somebody's deadline by a day
-without saying so. So every other value is **counted, not dropped and not rewritten**, and each is
-named in the log with what is wrong with it:
-
-- `backfill.due_date_unconvertible` with `form: offset` — an instant carrying an offset.
-- `form: non-midnight` — an instant at some other time of day.
-- `form: impossible` — the right shape and not a day, such as `2026-02-30`.
-- `form: unreadable` — never a date at all.
-- `form: unreadable-key` — a `statusDueSk` that does not even end in the object's own id, so there is
-  no date in it to replace. **The key is never split on `#`**: `dueAt` was unvalidated, so the value
-  in front may contain one, and what follows it is recognised from the right instead.
-
-**`statusDueSk` has had two shapes, and the migration reads both.** From the first commit until
-`b29c06c` (2026-08-30) it was `{dueAt}#{objectId}`; that commit added `{createdAt}` and the capture
-position in the middle and left the rows already written alone — *"Existing rows keep the old key
-until next written."* A row untouched since then still carries two elements. The longer shape is
-tried first, and a converted row keeps the number of elements it had: both order by the date in
-front, which is the only thing the index is read for.
-
-The re-scan that decides the flag logs its own event, `backfill.due_date_unmigrated`, with a `fault`
-rather than a `form`. Four of those faults are the `form:` values above, still there after a pass;
-two are only ever its own:
-
-- `fault: key-disagrees` — the date in the key is not the date in `dueAt`. Nothing writes that today;
-  a row this refuses to convert and refuses to re-key keeps it.
-- `fault: midnight` — a value that *could* have been converted and was not, which means the pass
-  stopped before it on the key. Unlike the others it does not name something undecidable, so it is
-  the one to look at first: a row counted for it is a bug or a key nobody could read, not somebody's
-  ambiguous deadline.
-
-**One of those left is enough to keep the flag down**, and that is deliberate: the flag says every due
-date in this workspace is a day. Read the log, decide what each one meant, edit those tasks, then
-delete the `BackfillState` rows and run it again.
-
 ## Taking a workspace out, and bringing it back
 
 A personal workspace can be written out into its own bucket, carried away as ordinary files, and read
 back into a deployment that has nothing in it. `export-workspace` and `import-workspace` are the two
-halves, and neither carries a schedule, for the reason `backfill-blobs` has none: each one puts a
-**transfer hold** on the `Workspace` row for as long as its archive is in the bucket, and a hold is a
-decision somebody makes at a moment they can name.
+halves, and neither carries a schedule: each one puts a **transfer hold** on the `Workspace` row for
+as long as its archive is in the bucket, and a hold is a decision somebody makes at a moment they can
+name.
 
 Both are invoked by hand, and both are invoked **until they answer `complete: true`**. A run works to
 a budget under Lambda's fifteen minutes, stops at the next unit — a page, or part of a long one —
@@ -619,8 +406,8 @@ when it is spent, and answers
 run is not an error and leaves nothing to clean up.
 
 **Which function to invoke.** Amplify gives each function a physical name of its own, so the names in
-this repository are what to look *for* rather than what to type — the same `<the function Amplify
-deployed for …>` the backfill above is invoked by:
+this repository are what to look *for* rather than what to type, which is what `<the function Amplify
+deployed for …>` stands for below:
 
 ```sh
 aws lambda list-functions --query 'Functions[].FunctionName' --output text \
@@ -694,20 +481,15 @@ with "writes keep landing", and it is run again later. A page created, renamed o
 passed shows up as names that disagree with the pages, and that fails the export too. Either way the
 archive it had begun is never finished as if it were sound: invoke `delete` and export again.
 
-**Two things are refused, each before anything has been taken or written.**
-
-- **The purpose has to be `personal`.** An archive is one person's copy of a workspace, taken home,
-  and a shared workspace's content is not one member's to carry out.
-- **No purge may be open.** The hold is taken *before* the open cleanup jobs are read, and a purge's
-  own transaction is conditioned on that hold being absent, so whichever commits first the other sees
-  it: a purge that got in first is an open job this read finds, and one that comes after is refused.
-  An archive of something a purge is halfway through destroying would be the one copy that purge
-  never reaches.
+**One thing is refused before anything has been taken or written: the purpose has to be
+`personal`.** An archive is one person's copy of a workspace, taken home, and a shared workspace's
+content is not one member's to carry out. (An export also used to be refused while a purge of the
+model from before the wiki was open; that purge is gone, #159.)
 
 ### Taking the archive out of the bucket
 
-The hold stays up after `exported`, and while it is up no purge can run. Releasing it is a mode of
-its own, invoked the same way until it answers `complete: true`:
+The hold stays up after `exported`. Releasing it is a mode of its own, invoked the same way until it
+answers `complete: true`:
 
 ```sh
 aws lambda invoke --function-name <the function Amplify deployed for export-workspace> \
@@ -718,18 +500,14 @@ aws lambda invoke --function-name <the function Amplify deployed for export-work
 
 **`aws s3 rm` does not do this.** The bucket has versioning on — a presigned PUT can be replayed
 while its window is open, so a key alone does not identify bytes — and a plain delete leaves every
-byte of the archive as a noncurrent version under a delete marker. A purge afterwards would destroy
-every copy of a file's content except the one sitting in that archive, and would report success.
+byte of the archive as a noncurrent version under a delete marker, where nothing would ever look
+for it — and a purge of pages, when there is one (#86), would destroy every copy but that one.
 `delete` lists versions *and* delete markers and removes each by its version id, and only a listing
 that comes back empty releases the hold. It is restartable at every point, because the phase on the
 hold is what says where it had got to and not the archive.
 
-**That an archive in the bucket keeps purge out is the price of the design, not an oversight.** There
-is no way to write a copy of the workspace into the bucket and still promise that a purge destroys
-every copy, so the promise is the one that is kept: while `exports/` or `imports/` holds an archive,
-`purgeObject` refuses with `transfer-held` and says which transfer and which phase. The operating
-rule that falls out of it is short — **once the archive is on your disk and verifies, delete it from
-the bucket.** An archive left there is a workspace that cannot destroy anything.
+**Once the archive is on your disk and verifies, delete it from the bucket.** An archive left there is
+a copy of the workspace nobody is looking after, and it keeps the workspace held.
 
 ### Reading an archive back in
 
@@ -760,8 +538,7 @@ document titles.
 
 **Two refusals, both asked twice.** An import needs **exactly one active member** — every actor in
 the archive is rewritten to it, so there has to be one to be — and **an empty deployment**: no row in
-any of the seven page tables, and nothing in `Object` but the root directory while the old tables are
-still there. The ids come from the archive. Both are asked before the hold is taken, so that a
+any of the seven page tables. The ids come from the archive. Both are asked before the hold is taken, so that a
 refusal leaves nothing behind, and both are asked again after it, because between the first asking
 and the hold somebody could have signed up or written a page. A refusal on the second asking hands
 the hold back and **leaves the archive where it is**: refusing to start is not a reason to delete
@@ -807,7 +584,7 @@ hold and its archive intact.
 | --- | --- |
 | **Carried** | Every page, deleted ones included, with its whole revision history and bodies; every comment and event, hidden ones included; when each page started linking each keyword; the name rows; the issue counter and whether seeding finished; the audit record; what the workspace calls itself — label, purpose, project scope |
 | **Rebuilt** | Every index key; a page's snippet, size, cached keywords and comment counts; the posting list (`PageKeyword`), from each page's current revision; the keyword tallies (`KeywordStat`) — all by the import itself |
-| **Not carried** | The model before the wiki (`Object` and its facets, their revisions and bytes); members and the record of who belonged; API keys; the bootstrap; the workspace's `ref`, `treeVersion` and admin count; open cleanup jobs and every other piece of operating state |
+| **Not carried** | The model before the wiki (`Object` and its facets, their revisions and bytes); members and the record of who belonged; API keys; the bootstrap; the workspace's `ref`, `treeVersion` and admin count; every other piece of operating state |
 
 **The archive is a logical form rather than the rows as DynamoDB holds them**, which is the whole of
 the second line. No index key is written into it: `wsUpdatedSk`, `typeStatusPk`, `keywordPk` and the

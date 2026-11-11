@@ -44,7 +44,7 @@ import type {
   MarkdownEntry,
 } from '../../shared/export-format'
 import { newId } from '../../shared/ids'
-import { cleanupOpenPk, workspacePageId } from '../../shared/keys'
+import { workspacePageId } from '../../shared/keys'
 import { extractKeywords } from '../../shared/wikitext'
 import {
   acquireTransferHold,
@@ -79,15 +79,13 @@ const s3 = new S3Client({})
  * names read at the end: a rename, a delete or a create landing between them is
  * what `nameProblems` finds, and the answer to it is to export again.
  *
- * **Why purge cannot slip in.** The transfer hold on the `Workspace` row is
- * taken *before* the open cleanup jobs are read, and a purge's own transaction
- * is conditioned on that hold being absent. Whichever commits first, the other
- * sees it: a purge that got in first is an open job this reads, and one that
- * comes after is refused. Pages have no purge yet (#86); when they do, it comes
- * in under the same hold and the same refusal. The hold stays for as long as
- * the archive is in the bucket — through `exported` and until `delete` has
- * emptied the prefix — because a purge is a promise about every copy the
- * deployment keeps.
+ * **Why the hold outlives the run.** Pages have no purge yet (#86); the purge
+ * of the model from before the wiki went with it (#159). When pages have one,
+ * its transaction is conditioned on the transfer hold on the `Workspace` row
+ * being absent, so whichever commits first, the other sees it. The hold stays
+ * for as long as the archive is in the bucket — through `exported` and until
+ * `delete` has emptied the prefix — because a purge is a promise about every
+ * copy the deployment keeps.
  *
  * **Where a restart learns what it was doing.** The phase on the hold, never
  * the archive. `exporting` continues from `progress.json`, and refuses if it is
@@ -271,65 +269,6 @@ const withLease = async <T>(exportId: string, owner: string, work: () => Promise
   } finally {
     await standDownLease(exportId, owner)
   }
-}
-
-/**
- * Whether a purge has been asked for and not finished.
- *
- * The base table's own partition, strongly, because "there are none" is the
- * answer that lets an export begin and only this read can give it. A
- * `vocabulary` job does not count: it corrects tallies this does not export.
- */
-const openPurgeJob = async (): Promise<Record<string, unknown> | undefined> => {
-  let startKey: Record<string, unknown> | undefined
-  do {
-    const page = await db.send(
-      new QueryCommand({
-        TableName: table('CLEANUP_JOB_TABLE'),
-        KeyConditionExpression: 'jobPk = :pk',
-        ExpressionAttributeValues: { ':pk': cleanupOpenPk(WORKSPACE_ID) },
-        ConsistentRead: true,
-        ExclusiveStartKey: startKey,
-      }),
-    )
-    const found = (page.Items ?? []).find((job) => job.kind === 'purge')
-    if (found) return found as Record<string, unknown>
-    startKey = page.LastEvaluatedKey as Record<string, unknown> | undefined
-  } while (startKey)
-  return undefined
-}
-
-/**
- * Gives back a hold this invocation took a moment ago and cannot use.
- *
- * Through `deleting`, because the transfer's own rules allow a release from
- * nowhere else, and there is nothing in the bucket yet for that phase to
- * empty.
- */
-const abandonFreshHold = async (exportId: string): Promise<void> => {
-  // Its own lease is in the way of its own abandonment, and only its own can
-  // be: nothing has been written, and no other invocation of an export that has
-  // just been minted exists. So the lease is stood down first, by moving with a
-  // moment past it.
-  await db.send(
-    new UpdateCommand({
-      TableName: table('WORKSPACE_TABLE'),
-      Key: { workspaceId: WORKSPACE_ID },
-      UpdateExpression: 'REMOVE transferLeaseUntil',
-      ConditionExpression: 'transferId = :id AND transferPhase = :phase',
-      ExpressionAttributeValues: { ':id': exportId, ':phase': 'exporting' },
-    }),
-  )
-  await db.send(
-    new UpdateCommand(
-      advanceTransferHold({
-        transferId: exportId,
-        step: 'exporting->deleting',
-        now: new Date().toISOString(),
-      }),
-    ),
-  )
-  await db.send(new UpdateCommand(releaseTransferHold({ kind: 'export', transferId: exportId })))
 }
 
 // ---------------------------------------------------------------------------
@@ -899,12 +838,10 @@ const spool = async (exportId: string, within: Within, part: SpoolPart): Promise
 // ---------------------------------------------------------------------------
 
 /**
- * Starts a new export, in the only order that keeps purge out.
+ * Starts a new export.
  *
  * The checks that need no hold come first, so that a refusal for them leaves
- * nothing behind. Then the hold. Then — and only then — the open purge jobs,
- * because a purge that commits after this read is refused by the hold, and one
- * that committed before it is in this read.
+ * nothing behind. Then the hold, and only then anything in the bucket.
  */
 const beginExport = async (deadline: number, owner: string): Promise<ExportResult> => {
   const workspace = await readWorkspace()
@@ -955,8 +892,8 @@ const beginExport = async (deadline: number, owner: string): Promise<ExportResul
 /**
  * The rest of a new export, once it holds the workspace and is leased.
  *
- * Split out so that every way out of it — the purge refusal, a failure, the
- * ordinary end — gives the lease back, without each of them remembering to.
+ * Split out so that every way out of it — a failure, the ordinary end — gives
+ * the lease back, without either of them remembering to.
  */
 const beginHeld = async (
   exportId: string,
@@ -965,26 +902,6 @@ const beginHeld = async (
   deadline: number,
   owner: string,
 ): Promise<ExportResult> => {
-  let job: Record<string, unknown> | undefined
-  try {
-    job = await openPurgeJob()
-  } catch (error) {
-    // Unable to prove there is no purge, so the export cannot go on — and a
-    // hold with nothing in the bucket guards nothing.
-    await abandonFreshHold(exportId).catch((release: unknown) =>
-      console.error(JSON.stringify({ event: 'export.release_failed', exportId, message: String(release) })),
-    )
-    throw error
-  }
-  if (job) {
-    await abandonFreshHold(exportId)
-    throw refuse(
-      `a purge is in progress (job ${String(job.jobId)} for object ${String(job.objectId)}); export once it has` +
-        ' finished, so that nothing it is destroying is written out',
-      { reason: 'purge-open', jobId: job.jobId, objectId: job.objectId },
-    )
-  }
-
   const progress: Progress = {
     exportId,
     startedAt,

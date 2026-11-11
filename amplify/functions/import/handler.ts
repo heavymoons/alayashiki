@@ -16,7 +16,7 @@ import {
 } from '@aws-sdk/lib-dynamodb'
 import { createHash } from 'node:crypto'
 
-import { IMPORT_SETTLE_MS, ROOT_OBJECT_ID, WORKSPACE_ID } from '../../shared/constants'
+import { IMPORT_SETTLE_MS, WORKSPACE_ID } from '../../shared/constants'
 import type { PageStatus, PageType, TransferPhase } from '../../shared/constants'
 import { utf8ByteLength } from '../../shared/content'
 import {
@@ -522,12 +522,11 @@ const anyRow = async (variable: string): Promise<Record<string, unknown> | undef
  * or a stale replica says nothing about that: a page written a moment ago is
  * exactly the row an eventually consistent read is entitled to miss.
  *
- * - The seven page tables (#118 §8-21). `Sequence` among them is what refuses a
- *   deployment whose seed pages have been put in place, or that has drawn an
- *   issue number — an import goes in before `seedPages`, never after.
- * - `Object`, apart from the root directory every deployment is made with,
- *   until stage 3 takes the old tables away: an object written there is
- *   something this deployment holds that no archive of pages would carry.
+ * The seven page tables are the whole of it (#118 §8-21). `Sequence` among
+ * them is what refuses a deployment whose seed pages have been put in place, or
+ * that has drawn an issue number — an import goes in before `seedPages`, never
+ * after. Nothing of the model from before the wiki is asked about: no path
+ * writes it any more, and an archive of pages never carried it (#159).
  */
 const assertEmpty = async (): Promise<void> => {
   const notEmpty = (what: string, detail: Record<string, unknown>) =>
@@ -555,25 +554,6 @@ const assertEmpty = async (): Promise<void> => {
     const first = await anyRow(variable)
     if (first) throw notEmpty(`a ${model} row`, { table: model, pageId: first.pageId })
   }
-
-  let startKey: Record<string, unknown> | undefined
-  do {
-    const page = await db.send(
-      new ScanCommand({
-        TableName: table('OBJECT_TABLE'),
-        ProjectionExpression: 'workspaceId, objectId',
-        ConsistentRead: true,
-        ExclusiveStartKey: startKey,
-        Limit: 50,
-      }),
-    )
-    for (const item of page.Items ?? []) {
-      if (String(item.workspaceId) !== WORKSPACE_ID) continue
-      if (String(item.objectId) === ROOT_OBJECT_ID) continue
-      throw notEmpty(`object ${String(item.objectId)}`, { table: 'Object', objectId: item.objectId })
-    }
-    startKey = page.LastEvaluatedKey as Record<string, unknown> | undefined
-  } while (startKey)
 }
 
 // ---------------------------------------------------------------------------
@@ -1625,7 +1605,6 @@ const workspaceRows = async (variable: string, projection?: string): Promise<Rec
  *   issue number or a seeding that finished here is a row that differs.
  * - **`KeywordStat`**: exactly the keywords this import counted, each still at
  *   the `version` it was written with, which any live tally would have moved.
- * - **`Object`**: nothing but the root directory, until stage 3.
  */
 const assertNothingOutsideArchive = async (progress: Progress, manifest: Manifest): Promise<void> => {
   const { importId } = progress
@@ -1662,24 +1641,6 @@ const assertNothingOutsideArchive = async (progress: Progress, manifest: Manifes
     const keyword = String(row.keyword)
     if (!keywords.has(keyword) || row.version !== 1) extra.push(`the tally for ${keyword}`)
   }
-
-  let startKey: Record<string, unknown> | undefined
-  do {
-    const page = await db.send(
-      new ScanCommand({
-        TableName: table('OBJECT_TABLE'),
-        ProjectionExpression: 'workspaceId, objectId',
-        ConsistentRead: true,
-        ExclusiveStartKey: startKey,
-        Limit: 100,
-      }),
-    )
-    for (const item of page.Items ?? []) {
-      if (String(item.workspaceId) !== WORKSPACE_ID || String(item.objectId) === ROOT_OBJECT_ID) continue
-      extra.push(`object ${String(item.objectId)}`)
-    }
-    startKey = page.LastEvaluatedKey as Record<string, unknown> | undefined
-  } while (startKey)
 
   if (extra.length === 0) return
   throw conflict(

@@ -2,9 +2,9 @@
 
 阿頼耶識 — your serverless backend for AI agents.
 
-alayashiki は、owner が自分の AWS アカウントへデプロイして使う workspace です。メモ・タスク・
-ファイルツリーを、Web UI と AI エージェントの双方が読み書きします（エージェントは remote MCP
-経由）。公開面はありません。全ページがログイン必須で、workspace に存在する唯一の境界は
+alayashiki は、owner が自分の AWS アカウントへデプロイして使う workspace です。document と issue
+からなる wiki を、コメントと履歴ごと、Web UI と AI エージェントの双方が読み書きします（エージェントは
+remote MCP 経由）。公開面はありません。全ページがログイン必須で、workspace に存在する唯一の境界は
 メンバーシップです。
 
 ## ドキュメント
@@ -21,10 +21,11 @@ alayashiki は、owner が自分の AWS アカウントへデプロイして使�
 
 ## 現状
 
-デプロイ済みで、実際に使っています。最初の vertical slice（[#1](https://github.com/heavymoons/alayashiki/issues/1)）
-は実装済みです——スキーマと索引、sign-up のブートストラップ、Web UI、そしてエージェントが繋ぐ MCP。
-ノート、閉じるところまで通るタスクの一周、アップロードと一時ファイルの固定期限を備えたファイルツリー、
-保存すべきでなかったものを本当に破壊する監査付きの purge、そして置き換えた版を退役させる finding。
+デプロイ済みで、実際に使っています。workspace は wiki です（[#117](https://github.com/heavymoons/alayashiki/issues/117)）。
+document か issue のページを `[[keyword]]` でつなぎ、それぞれに版の履歴とコメントのスレッドがあります。
+それに sign-up のブートストラップ、Web UI、エージェントが繋ぐ MCP。wiki の前にあったノート・タスク・
+ファイルツリーは、Web UI と API から外しました（[#159](https://github.com/heavymoons/alayashiki/issues/159)）。
+そのテーブルは、データを移し終えるまでスキーマに残っています。
 
 **動かし方は決まっています**（[#2](https://github.com/heavymoons/alayashiki/issues/2)）。自分のアカウントに
 このリポジトリの写しを置き、Amplify にそれを指させる。**インストーラはありませんし、作る予定もありません**

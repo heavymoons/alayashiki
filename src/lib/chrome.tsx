@@ -36,11 +36,6 @@ const Icon = ({ path }: { path: string }) => (
 const PATHS = {
   home: 'M4 11l8-7 8 7M6 10v10h4v-6h4v6h4V10',
   pages: 'M4 4h7v16H4zM13 4h7v16h-7zM6.5 8h2.5M6.5 12h2.5M15.5 8h2.5M15.5 12h2.5',
-  notes: 'M6 3h9l5 5v13H6zM15 3v5h5M9 12h7M9 16h5',
-  tasks: 'M4 7l2.5 2.5L11 5M4 17l2.5 2.5L11 13M14 8h6M14 16h6',
-  files: 'M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z',
-  search: 'M11 4a7 7 0 107 7 7 7 0 00-7-7zM20 20l-4-4',
-  guides: 'M4 5a2 2 0 012-2h11v18H6a2 2 0 01-2-2zM9 8h6M9 12h6',
   menu: 'M5 12h14M5 6h14M5 18h14',
 } as const
 
@@ -52,19 +47,9 @@ const HOME_HREF = pageHref({ by: 'title', title: 'Home' })
 
 const PRIMARY: { section: Exclude<NavSection, null>; href: string; label: MessageKey; icon: string }[] = [
   // What agents write now is pages, and the Home page is what they read first
-  // (#129). The screens from before the wiki are not here: they are in the
-  // menu, until the tables they draw are removed (#117 §10).
+  // (#129).
   { section: 'home', href: HOME_HREF, label: 'nav.home', icon: PATHS.home },
   { section: 'pages', href: '/pages', label: 'nav.pages', icon: PATHS.pages },
-]
-
-/** Screens from before the wiki, which stay reachable by URL and from the menu. */
-const LEGACY: { href: string; label: MessageKey | null; fallback?: string }[] = [
-  { href: '/notes', label: 'nav.notes' },
-  { href: '/tasks', label: 'nav.tasks' },
-  { href: '/files', label: 'nav.files' },
-  { href: '/search', label: 'nav.search' },
-  { href: '/guides', label: null, fallback: 'Guides' },
 ]
 
 /**
@@ -164,13 +149,6 @@ export const Chrome = ({
             <p className="who">{viewer?.email || viewer?.memberId || 'Not signed in'}</p>
             <Link href="/account">{t('nav.account')}</Link>
             <Link href="/account/keys">{t('nav.keys')}</Link>
-            <hr />
-            <p className="who">{t('nav.legacy')}</p>
-            {LEGACY.map((item) => (
-              <Link key={item.href} href={item.href}>
-                {item.label ? t(item.label) : (item.fallback ?? item.href)}
-              </Link>
-            ))}
             {viewer?.role === 'admin' ? (
               <>
                 <hr />

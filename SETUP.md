@@ -182,8 +182,7 @@ somebody's decision, made once, not something that moves on its own.
 nothing anywhere else, and signing in stops involving a password at all. Cognito requires a signed-in
 session to register one, so the order is: register with a password, add a passkey, then use it.
 
-Registering creates, in one transaction, the workspace, your `Member` row as `admin`, and the root
-directory — its `Object`, its first `ObjectRevision` and its `FileFacet`.
+Registering creates, in one transaction, the workspace and your `Member` row as `admin`.
 
 ## Say what this workspace is for
 
@@ -245,55 +244,21 @@ Membership is the only boundary the system has. Inside a workspace there is no a
 every member and every agent sees all of the workspace's data, and history is what makes that
 acceptable — nothing can be edited away without leaving a revision behind.
 
-## Destroying content that should never have been stored
+## Content that should never have been stored
 
-Because nothing can be edited away, a key uploaded by mistake is a key in a shared history. **Purge
-is the one exception, and it is not a delete**: it destroys what a file's revisions said — the
-bytes in every stored version, any text spilled to storage, whatever was written down about the
-file, its title and its tags — and leaves every revision, its date and its actor standing, with the
-record of the destruction beside them.
+Nothing can be edited away: a revision is never withdrawn, and a deleted page leaves a tombstone
+with its revisions intact. **Pages have no purge yet**
+([#86](https://github.com/heavymoons/alayashiki/issues/86)); the purge of files from before the
+wiki went with them ([#159](https://github.com/heavymoons/alayashiki/issues/159)).
 
-**It is asked for on the file, by a person.** Open the file at **`/files`** and whoever placed it —
-or an admin — is offered *Destroy the content…*, behind a confirmation that says what goes and what
-stays. `Object.createdByActorId` says who placed it and is immutable. This is the only place in the
-system where who you are decides what may be done to data, and it is two axes rather than one: the
-author of the thing, or an admin. Admin alone would not be "each person can destroy their own
-mistake"; the common case is the person who pasted a secret a minute ago, and routing that through
-somebody else only makes the mistake live longer.
+**A credential that reaches alayashiki is one to rotate, not one to delete.** By the time anybody
+notices a pasted key, agents have retrieved it, model providers have received it, and it is sitting
+in session transcripts this deployment has never touched. Destroying the copy here would not end
+its having been shared.
 
-**No agent can ask for one**, even holding a key that belongs to the creator or to an admin. The
-check is `identity.sub`, which a person's session carries and an IAM-signed call does not, and
-purge appears in no MCP tool list.
-
-**It is not an undo: it cannot recall what has already been read.** By the time anybody notices a
-pasted key, agents have retrieved it, model providers have received it, and it is sitting in
-session transcripts this deployment has never touched. **A credential that reaches alayashiki is
-one to rotate, not one to delete.** Purge ends a secret living forever in a shared history; it does
-not end its having been shared.
-
-**A deployment refuses one until the blob backfill has run and settled.** A file stored before
-`ObjectBlob` existed names no bytes, so purging it would report success with every version still in
-the bucket. The two refusals are distinct on purpose, and so are the three after them:
-
-- `purge cannot run until the ObjectBlob backfill has finished and settled` — run it, as
-  [DEVELOPMENT.md](DEVELOPMENT.md) → "Rolling out the blob relations" step 3 describes, until it
-  answers `complete: true`, and leave it a day.
-- `purge is not enabled in this deployment` — `PURGE_ENABLED` has been turned off. That is the
-  switch for a deployment with no worker to finish one.
-- `this file changed while the purge was being prepared` — ask again.
-- `a purge is for whoever placed this file, or for an administrator` — that person cannot purge
-  that file.
-- `purge is held by a workspace transfer` — an export or import is keeping a copy of this workspace
-  in the bucket, and the message names it. Asking again will not help: for an export, invoke its
-  `delete` for that id, which removes the archive and releases the hold; for an import, let it run
-  to completion.
-
-None of the five destroys anything: all are refused before anything is written.
-
-**Every purge is recorded at `/admin/audit`**, beside the membership changes: who asked, when,
-which object, and the job that carried it out. **Nothing purges the purges** — no operation deletes
-a row from that list, and the function that reads it holds no permission to write one. Without
-that, everything purge claims about history would be a claim rather than a property.
+**`/admin/audit` still lists every purge that was carried out before**, beside the membership
+changes: who asked, when, which object, and the job that carried it out. Nothing deletes a row from
+that list, and the function that reads it holds no permission to write one.
 
 ## Email verification is deliberately off
 
@@ -316,15 +281,15 @@ aws cognito-idp admin-set-user-password \
 
 ## Knowing when something has stopped
 
-Three CloudWatch alarms watch the hourly sweep — `reconcile`, the function that collects bytes
-nothing points at any more, settles reservations writers abandoned, deletes ephemeral uploads whose
-week is up and buries files whose upload never arrived. It is the only thing in this deployment that
-runs on its own, and the only one whose failure nobody is sitting in front of.
+Three CloudWatch alarms watch the hourly sweep — `reconcile`, the function that catches up the
+keyword rows a page's writer left behind and checks the keyword tallies against those rows. It is
+the only thing in this deployment that runs on its own, and the only one whose failure nobody is
+sitting in front of.
 
 - **`ReconcileInvocationFailed`** — the function itself failed: a bad deploy, a missing permission,
   an error before the handler ran. Nothing inside the function can report this, because the function
   did not get that far.
-- **`ReconcilePassFailed`** — one of the sweep's six passes failed and was contained. The other five
+- **`ReconcilePassFailed`** — one of the sweep's two passes failed and was contained. The other
   ran, and the failure is in the `reconcile.pass_failed` log line with the pass's name and the
   error. **This is the alarm that matters most**, and it exists because of the thing that makes the
   sweep resilient: a pass that fails no longer ends the invocation, so Lambda reports no error and
@@ -391,8 +356,15 @@ stay in their tables and on the web screens, but no tool reads them: an agent se
 only the pages.
 
 **There is no way to carry the old data across.** Nothing converts a note into a document or a task
-into an issue. If something in the old data is still needed, read it on the web screens and write it
-again as a page.
+into an issue. If something in the old data is still needed, read it and write it again as a page.
+
+**The release after that removes the old screens and operations**
+([#159](https://github.com/heavymoons/alayashiki/issues/159)): `/notes`, `/tasks`, `/files`,
+`/search` and `/guides` go, and so do the object fields of the API, the `artifacts` and
+`backfill-blobs` functions and the sweep's passes over the old bytes and tasks. **Read what you
+still need on those screens before you upgrade past it.** The tables stay in the schema, and their
+rows stay where they are, until a later release removes them; the bucket and its bytes under
+`committed/`, `content/`, `pending/` and `ephemeral/` stay too.
 
 **Rewrite the old tool names wherever an agent reads them.** A `CLAUDE.md` or an `AGENTS.md` that
 says to call `find_context`, `record_finding`, `capture` or any of the other old tools now sends an
@@ -430,9 +402,9 @@ exporter you have now, before you upgrade.
 **Do it before you delete the app.** The archive is written into the bucket this app owns, so once
 the stack is gone there is nothing left to export from.
 
-**The bucket stays.** It is configured to outlive the app, so deleting the app does not take the
-file bytes, the bodies too large to have stayed in their items, or an archive left under `exports/`
-with it. The rows go, so this is not an undo: a workspace comes back because somebody exported it,
+**The bucket stays.** It is configured to outlive the app, so deleting the app does not take an
+archive left under `exports/` with it, or the file bytes and long bodies of the model from before
+the wiki. The rows go, so this is not an undo: a workspace comes back because somebody exported it,
 not because the bucket is still there. What it prevents is deleting the app and finding the archive
 deleted too.
 

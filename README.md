@@ -2,8 +2,9 @@
 
 阿頼耶識 — your serverless backend for AI agents.
 
-alayashiki is a workspace an owner deploys into their own AWS account: notes, tasks and a file
-tree that both a web UI and an AI agent read and write, the agent over remote MCP. Nothing about it
+alayashiki is a workspace an owner deploys into their own AWS account: a wiki of documents and
+issues, with comments and their history, that both a web UI and an AI agent read and write, the
+agent over remote MCP. Nothing about it
 is public — every page is behind login, and the workspace's only boundary is membership.
 
 ## Documentation
@@ -20,11 +21,13 @@ incomplete until the other says the same thing. This file's counterpart is [READ
 
 ## Status
 
-Deployed and in use. The first vertical slice ([#1](https://github.com/heavymoons/alayashiki/issues/1))
-is built: the schema and its indexes, the sign-up bootstrap, the web UI, and the MCP surface an
-agent connects to. Notes; tasks with the loop that closes them; a file tree with uploads, a fixed
-retention for what is temporary, and an audited purge that really destroys what should never have
-been stored; findings that retire the version they replace.
+Deployed and in use. The workspace is a wiki
+([#117](https://github.com/heavymoons/alayashiki/issues/117)): pages that are documents or issues,
+linked by `[[keyword]]`, each with its revisions and a thread of comments; the sign-up bootstrap;
+the web UI; and the MCP surface an agent connects to. The notes, tasks and file tree that came
+before it are gone from the web UI and the API
+([#159](https://github.com/heavymoons/alayashiki/issues/159)); their tables are still in the
+schema until their data has been moved.
 
 **How to run it is decided** ([#2](https://github.com/heavymoons/alayashiki/issues/2)): a copy of
 this repository in an account of your own, with Amplify pointed at it. There is no installer and

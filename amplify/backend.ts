@@ -13,8 +13,6 @@ import { EmailSubscription } from 'aws-cdk-lib/aws-sns-subscriptions'
 import { auth } from './auth/resource'
 import { alarmEmail, relyingPartyId } from './shared/deployment'
 import { lifecycleRules } from './shared/lifecycle'
-import { artifacts } from './functions/artifacts/resource'
-import { backfill } from './functions/backfill/resource'
 import { postConfirmation } from './auth/post-confirmation/resource'
 import { preSignUp } from './auth/pre-sign-up/resource'
 import { TRIGGER_MUTATIONS } from './auth/trigger-operations'
@@ -33,8 +31,6 @@ import { viewer } from './functions/viewer/resource'
 import { workspace } from './functions/workspace/resource'
 
 const backend = defineBackend({
-  artifacts,
-  backfill,
   auth,
   data,
   storage,
@@ -231,9 +227,6 @@ const bootstrapTables = {
   APPROVAL_TABLE: 'Approval',
   WORKSPACE_TABLE: 'Workspace',
   MEMBER_TABLE: 'Member',
-  OBJECT_TABLE: 'Object',
-  REVISION_TABLE: 'ObjectRevision',
-  FILE_FACET_TABLE: 'FileFacet',
 } as const
 
 for (const [variable, model] of Object.entries(bootstrapTables)) {
@@ -243,39 +236,16 @@ for (const [variable, model] of Object.entries(bootstrapTables)) {
 }
 
 /**
- * The object writer needs the tables its transaction spans — and `Member` is
+ * The page fields need the tables a page's transaction spans — and `Member` is
  * not one of them, which is why it is granted on its own below.
  */
 const objectTables = {
-  // The tree serialises structural change on `Workspace.treeVersion`.
+  // The deployment's ref, and the import hold every write looks at first.
   WORKSPACE_TABLE: 'Workspace',
-  OBJECT_TABLE: 'Object',
-  REVISION_TABLE: 'ObjectRevision',
-  TASK_FACET_TABLE: 'TaskFacet',
-  FILE_FACET_TABLE: 'FileFacet',
-  OBJECT_TAG_TABLE: 'ObjectTag',
-  // Which findings are current about one thing, written by the same transaction
-  // as the tags it mirrors and read strongly when one has to be retired.
-  FINDING_CURRENT_TABLE: 'FindingCurrent',
-  TAG_STAT_TABLE: 'TagStat',
-  // Co-occurrence between subjects, which is where relatedness comes from.
-  TAG_PAIR_TABLE: 'TagPair',
-  // Light file drops record their bytes here without a separate round trip.
-  ARTIFACT_TABLE: 'Artifact',
-  // Every key this writer puts bytes under is reserved here first.
-  OBJECT_BLOB_TABLE: 'ObjectBlob',
-  // What a delete still owes the vocabulary, written by the same transaction
-  // that empties the tags and carried out before the request answers.
-  CLEANUP_JOB_TABLE: 'CleanupJob',
-  // That content was destroyed, who asked and when — written by the purge's own
-  // transaction, because a record of a destruction that can fail to be written
-  // is not a record of it.
-  AUDIT_EVENT_TABLE: 'AuditEvent',
   // The wiki's tables (#117, keys in #118), written and read by the page
-  // fields (`objects/page-resolvers.ts`, #123), which no tool reaches until the
-  // surface is switched over. Seeding reads `PageName` with `BatchGetItem` and
-  // writes its finished row to `Sequence`; both are in `grantReadWriteData`.
-  // `PageRevision` is not among them — see below.
+  // fields (`objects/page-resolvers.ts`, #123). Seeding reads `PageName` with
+  // `BatchGetItem` and writes its finished row to `Sequence`; both are in
+  // `grantReadWriteData`. `PageRevision` is not among them — see below.
   PAGE_TABLE: 'Page',
   PAGE_NAME_TABLE: 'PageName',
   PAGE_KEYWORD_TABLE: 'PageKeyword',
@@ -298,8 +268,7 @@ for (const [variable, model] of Object.entries(objectTables)) {
  * Not through the loop above, because `grantReadWriteData` includes
  * `DeleteItem` and `UpdateItem`, and the canon says nothing deletes a revision
  * or edits one. The one edit there will ever be is the purge's redaction (#86),
- * which brings its own grant when it arrives. The same reasoning, and the same
- * shape, as `ObjectRevision` in the reconcile function below.
+ * which brings its own grant when it arrives.
  */
 backend.objects.addEnvironment('PAGE_REVISION_TABLE', tables['PageRevision']!.tableName)
 backend.objects.resources.lambda.addToRolePolicy(
@@ -314,44 +283,23 @@ grantIndexQuery(backend.objects.resources.lambda, 'PageRevision')
  * Who the caller is, read and never written.
  *
  * `Member` is the authority on role and status — it is what says a key belongs
- * to somebody active rather than banned, and what says who may ask for a purge.
- * This function resolves the caller against it on every single request and
- * changes it never: membership is granted, promoted and revoked through the
- * `members` function, which is a different function with a different surface.
+ * to somebody active rather than banned. This function resolves the caller
+ * against it on every single request and changes it never: membership is
+ * granted, promoted and revoked through the `members` function, which is a
+ * different function with a different surface.
  *
- * It was granted here through the same loop as the tables a write spans, so
- * `grantReadWriteData` gave the content writer the ability to add a member,
- * promote one to administrator and lift a ban. Nothing reachable through this
- * API does any of that; what the grant decided is what a *compromise* of this
- * function, or of its execution credentials, would be able to reach — and the
- * answer was the authorisation table.
- *
- * Two actions, named, because the helper grants the shape it is named after
- * rather than the shape that is wanted. `GetItem` is the caller's own row, by
- * key, twice over — once for every request and once more where a purge asks
- * whether a person is active. `Query` is the count of active members, which
- * reads the one partition the table has with a filter on `status`: a base-table
- * query, with no index, because membership is not indexed by status. No
- * `grantIndexQuery` either, for the same reason.
+ * One action, named, because the helper grants the shape it is named after
+ * rather than the shape that is wanted: `GetItem` is the caller's own row, by
+ * key. A `grantReadWriteData` here would decide what a *compromise* of this
+ * function could reach, and the answer would be the authorisation table.
  */
 backend.objects.addEnvironment('MEMBER_TABLE', tables['Member']!.tableName)
 backend.objects.resources.lambda.addToRolePolicy(
   new PolicyStatement({
-    actions: ['dynamodb:GetItem', 'dynamodb:Query'],
+    actions: ['dynamodb:GetItem'],
     resources: [tables['Member']!.tableArn],
   }),
 )
-
-/*
- * Read-only, and the one table in this function's reach that it never writes.
- *
- * `purgeObject` refuses until the backfill that gave every pre-existing key an
- * `ObjectBlob` row has finished and settled — without it a purge walks the
- * relation, reads nothing, and completes with the bytes still in the bucket.
- * Asking is a read; writing the flag is the backfill's alone.
- */
-backend.objects.addEnvironment('BACKFILL_STATE_TABLE', tables['BackfillState']!.tableName)
-tables['BackfillState']!.grantReadData(backend.objects.resources.lambda)
 
 // The workspace's own identity: its row, and the membership that says who may
 // change it.
@@ -437,12 +385,11 @@ grantIndexQuery(backend.members.resources.lambda, 'ApiKey')
  * Read-only, and deliberately not in the loop above.
  *
  * `/admin/audit` shows what has been destroyed beside who was let in, so this
- * function reads the table the purge request writes. It must never write it:
- * the canon says the record of a purge cannot itself be purged, and a read
- * grant is how that stops being a property of nobody having written the call
- * and starts being a property of the role. The purge worker does not reach this
- * table either — it walks revisions, tags, blobs and artifacts, and this is
- * none of them.
+ * function reads the table a purge writes. It must never write it: the canon
+ * says the record of a purge cannot itself be purged, and a read grant is how
+ * that stops being a property of nobody having written the call and starts
+ * being a property of the role. The purge of the model from before the wiki
+ * went with it (#159); the rows it wrote stay, and so does this.
  */
 backend.members.addEnvironment('AUDIT_EVENT_TABLE', tables['AuditEvent']!.tableName)
 tables['AuditEvent']!.grantReadData(backend.members.resources.lambda)
@@ -462,22 +409,20 @@ backend.members.resources.lambda.addToRolePolicy(
 )
 
 /**
- * Artifacts: the bucket, and the one function allowed to touch it.
+ * The bucket: where an export writes its archive and an import reads one, under
+ * `exports/` and `imports/`.
  *
- * **Versioning is on.** A presigned PUT can be replayed while its window is
- * open, so a key alone does not identify bytes — the revision names a version,
- * and reads always ask for that version.
+ * It used to hold the artifacts and long bodies of the model from before the
+ * wiki, and its configuration is left exactly as that model set it (#159):
+ * those bytes are still there, under `committed/`, `content/`, `pending/` and
+ * `ephemeral/`, and nothing is removed from them except by somebody who has
+ * looked at what they are.
  *
- * **`pending/` and `ephemeral/` expire; `committed/` does not.** A lifecycle
- * rule cannot read an artifact's state, only a prefix — which is the whole
- * reason retention is declared at upload time and lands the bytes somewhere
- * different. Committed bytes are copied out of every rule's reach precisely so
- * that nothing meant for abandoned or temporary uploads can take away what
- * history points at.
- *
- * The rules themselves are in `shared/lifecycle.ts`, where a test can read
- * them. They delete bytes without asking anybody, and the only way to check
- * that kind of rule before it runs is to look at the value being deployed.
+ * **Versioning is on**, and **`pending/` and `ephemeral/` expire while
+ * `committed/` does not.** The rules themselves are in `shared/lifecycle.ts`,
+ * where a test can read them. They delete bytes without asking anybody, and
+ * the only way to check that kind of rule before it runs is to look at the
+ * value being deployed.
  */
 const bucket = backend.storage.resources.bucket
 const cfnBucket = backend.storage.resources.cfnResources.cfnBucket
@@ -485,7 +430,8 @@ cfnBucket.versioningConfiguration = { status: 'Enabled' }
 cfnBucket.lifecycleConfiguration = { rules: lifecycleRules() }
 
 /**
- * The artifact row goes when its bytes do.
+ * The artifact row goes when its bytes do. Kept while the table is (#159):
+ * a table property, and changing it would change the table.
  *
  * Epoch seconds in a Number, which is the only thing a TTL understands —
  * against a string, or against milliseconds, it is accepted and then silently
@@ -503,222 +449,17 @@ backend.data.resources.cfnResources.amplifyDynamoDbTables['Artifact']!.timeToLiv
   enabled: true,
 }
 
-const artifactTables = {
-  OBJECT_TABLE: 'Object',
-  REVISION_TABLE: 'ObjectRevision',
-  FILE_FACET_TABLE: 'FileFacet',
-  ARTIFACT_TABLE: 'Artifact',
-  // An upload reserves both of its keys before a URL for either is handed out.
-  OBJECT_BLOB_TABLE: 'ObjectBlob',
-} as const
-
-for (const [variable, model] of Object.entries(artifactTables)) {
-  const table = tables[model]!
-  backend.artifacts.addEnvironment(variable, table.tableName)
-  table.grantReadWriteData(backend.artifacts.resources.lambda)
-}
-
 /**
- * Who the caller is, and one action to find out.
+ * The sweep's two passes, and nothing of the model from before the wiki.
  *
- * The same rule as the object writer's `Member` grant above, and narrower: this
- * function reads the caller's own row by key to check that they are an active
- * member, and asks the table nothing else. It counts no members, so it does not
- * even need `Query`.
- */
-backend.artifacts.addEnvironment('MEMBER_TABLE', tables['Member']!.tableName)
-backend.artifacts.resources.lambda.addToRolePolicy(
-  new PolicyStatement({
-    actions: ['dynamodb:GetItem'],
-    resources: [tables['Member']!.tableArn],
-  }),
-)
-
-/**
- * The `Workspace` row, to condition on and never to write.
- *
- * An upload is an ordinary write, and every ordinary write is refused while an
- * import is restoring this deployment — `fenceForImport` in
- * `functions/shared/transfer.ts` says why. The fence is a `ConditionCheck`
- * inside the upload's own transaction, which IAM authorises as
- * `ConditionCheckItem` and as nothing else: this function has no business
- * changing a single attribute of that row, and `grantReadWriteData` would say
- * otherwise. The name has to be handed over separately, because a permission is
- * not an address.
- */
-backend.artifacts.addEnvironment('WORKSPACE_TABLE', tables['Workspace']!.tableName)
-backend.artifacts.resources.lambda.addToRolePolicy(
-  new PolicyStatement({
-    actions: ['dynamodb:ConditionCheckItem'],
-    resources: [tables['Workspace']!.tableArn],
-  }),
-)
-
-backend.artifacts.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
-
-// Bodies past the inline limit live in the same bucket, under `content/`.
-backend.objects.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
-bucket.grantReadWrite(backend.objects.resources.lambda)
-
-/**
- * The sweeper reads artifact rows and deletes versions nothing names.
- *
- * Write as well as read, because of the pass that is not a sweep. A purge job
- * resumed here destroys every stretch of bytes its object ever named, and an
- * `Artifact` row is one more copy of what those bytes were — its key, its size,
- * its checksum and the mime type the uploader declared. Leaving the row would
- * leave that.
- */
-backend.reconcile.addEnvironment('ARTIFACT_TABLE', tables['Artifact']!.tableName)
-backend.reconcile.addEnvironment('ARTIFACT_BUCKET', bucket.bucketName)
-tables['Artifact']!.grantReadWriteData(backend.reconcile.resources.lambda)
-
-/**
- * And the revisions, which the purge phases and the inbox pass touch — four
- * actions, named.
- *
- * A redaction is a `Query` over the object's own partition and an `UpdateItem`
- * per revision: the body and the artifact snapshot come off, and `redactedAt`,
- * `redactedByActorId` and `purgeJobId` go on.
- *
- * `GetItem` and `PutItem` are the inbox pass, which moves a task nobody has
- * touched for a month out of `inbox` and records the move as a revision like
- * any other change — it reads the body the object currently names and writes
- * the next revision in the same transaction as the move. **`PutItem` used to be
- * absent and the comment here said why: a purge writes no revision, and the
- * tombstone one belongs to the request.** What changed is that there is now a
- * write in this function that is a change to an object rather than a repair of
- * one, and a change to an object that left no revision would be the first
- * mutation in this system with no history — which is a worse thing to grant
- * than the action is.
- *
- * **`grantReadWriteData` would include `DeleteItem`, and the canon says no path
- * deletes a revision.** A capability nothing calls is still a capability, and
- * this is the one table where its existence contradicts something the design
- * promises rather than merely exceeding what the code needs. So the statement
- * is written out instead of asked for by name — the same thing `grantIndexQuery`
- * does above, for the same reason: the helper grants the shape it is named
- * after, not the shape that is wanted.
- *
- * No index, because none is read: the purge walk is over the base table's own
- * partition, which is the only read that can say it has seen every revision
- * there is, and the inbox pass reads one revision by its own key.
- */
-backend.reconcile.addEnvironment('REVISION_TABLE', tables['ObjectRevision']!.tableName)
-backend.reconcile.resources.lambda.addToRolePolicy(
-  new PolicyStatement({
-    actions: ['dynamodb:Query', 'dynamodb:UpdateItem', 'dynamodb:GetItem', 'dynamodb:PutItem'],
-    resources: [tables['ObjectRevision']!.tableArn],
-  }),
-)
-
-/**
- * The task facets, and the workspace row the write is fenced against.
- *
- * `TaskFacet` is what the inbox pass drives on and what it writes: `byStatusDue`
- * is the work list, read strongly again per row because the index is a GSI and
- * a task decided a moment ago is still in the `inbox` partition as far as it
- * knows.
- *
- * `Workspace` is `ConditionCheckItem` and nothing else. It is the import fence —
- * the same condition every write in the objects function carries — and a
- * revision written while an import is restoring this workspace would be in no
- * archive and would still be here when the import reported a restored
- * workspace. Read-nothing, write-nothing: the condition is evaluated inside the
- * transaction, which is the only place it can be, since a check beforehand is a
- * window rather than a guarantee.
- */
-backend.reconcile.addEnvironment('TASK_FACET_TABLE', tables['TaskFacet']!.tableName)
-tables['TaskFacet']!.grantReadWriteData(backend.reconcile.resources.lambda)
-grantIndexQuery(backend.reconcile.resources.lambda, 'TaskFacet')
-backend.reconcile.addEnvironment('WORKSPACE_TABLE', tables['Workspace']!.tableName)
-/*
- * `ConditionCheckItem` for the fence the object sweeps carry inside their
- * transactions; `GetItem` for the one page catch-ups ask before sending
- * instead (#121). Neither writes the row.
- */
-backend.reconcile.resources.lambda.addToRolePolicy(
-  new PolicyStatement({
-    actions: ['dynamodb:ConditionCheckItem', 'dynamodb:GetItem'],
-    resources: [tables['Workspace']!.tableArn],
-  }),
-)
-
-/**
- * Settling reservations is a write, not a read.
- *
- * The sweeper claims a lapsed row before touching its bytes and deletes the row
- * afterwards, which is what makes it and a writer unable to both win. `Query`
- * on the index is granted separately, as everywhere: `byStateReserved` is the
- * work list it drives on.
- */
-backend.reconcile.addEnvironment('OBJECT_BLOB_TABLE', tables['ObjectBlob']!.tableName)
-tables['ObjectBlob']!.grantReadWriteData(backend.reconcile.resources.lambda)
-grantIndexQuery(backend.reconcile.resources.lambda, 'ObjectBlob')
-
-// And the place the unbounded pass over `committed/` starts again from, which
-// is what stops it reading the same opening range every day and never the rest.
-backend.reconcile.addEnvironment('SWEEP_CURSOR_TABLE', tables['SweepCursor']!.tableName)
-tables['SweepCursor']!.grantReadWriteData(backend.reconcile.resources.lambda)
-
-/**
- * Read-only, and that is the whole of the relationship.
- *
- * The sweeper asks one question of this table — has the backfill finished — and
- * the answer is what lets it delete a version no row names. Writing the flag
- * from the thing the flag permits would make the permission circular.
- */
-backend.reconcile.addEnvironment('BACKFILL_STATE_TABLE', tables['BackfillState']!.tableName)
-tables['BackfillState']!.grantReadData(backend.reconcile.resources.lambda)
-
-/**
- * And the rows for the fourth pass, which is not about bytes at all.
- *
- * A file made so that an upload had something to be reserved against, and then
- * abandoned, is a record nothing shows and nothing removes. Burying it is a
- * write to the object and a delete of its tag rows, and `byPending` is the work
- * list it is found on.
- */
-for (const model of ['Object', 'ObjectTag'] as const) {
-  const table = tables[model]!
-  backend.reconcile.addEnvironment(`${model === 'Object' ? 'OBJECT' : 'OBJECT_TAG'}_TABLE`, table.tableName)
-  table.grantReadWriteData(backend.reconcile.resources.lambda)
-  grantIndexQuery(backend.reconcile.resources.lambda, model)
-}
-
-// And the tallies those rows are counted in, which have to come down with
-// them: a burial that removed the tags and left the counts would leave the
-// vocabulary naming a word nothing carries.
-for (const [variable, model] of Object.entries({
-  TAG_STAT_TABLE: 'TagStat',
-  TAG_PAIR_TABLE: 'TagPair',
-} as const)) {
-  const table = tables[model]!
-  backend.reconcile.addEnvironment(variable, table.tableName)
-  table.grantReadWriteData(backend.reconcile.resources.lambda)
-}
-
-/**
- * The fifth pass, which owns no bytes.
- *
- * A delete carries out its own cleanup job in the request that made it, so what
- * is left here is what died halfway. No index is granted because none is read:
- * the open jobs are one strongly consistent `Query` over the base table's own
- * partition, which is the only kind of read that can say there are none.
- */
-backend.reconcile.addEnvironment('CLEANUP_JOB_TABLE', tables['CleanupJob']!.tableName)
-tables['CleanupJob']!.grantReadWriteData(backend.reconcile.resources.lambda)
-
-/**
- * The eighth pass: keyword indexes a page's writer left behind.
- *
+ * The first catches up keyword indexes a page's writer left behind:
  * `byIndexPending` is the work list, on `Page`, and the catch-up writes the
  * posting list, marks the page indexed and moves the keyword tallies. Of
  * `PageRevision` it reads one thing — when the revision it indexes was
  * written — so it is granted that read by name and nothing else.
  *
- * And the ninth, which counts each keyword's rows on `PageKeyword.byKeyword`
- * to check the tally against them (#121), and corrects the tally.
+ * The second counts each keyword's rows on `PageKeyword.byKeyword` to check
+ * the tally against them (#121), and corrects the tally.
  */
 for (const [variable, model] of Object.entries({
   PAGE_TABLE: 'Page',
@@ -739,56 +480,36 @@ backend.reconcile.resources.lambda.addToRolePolicy(
   }),
 )
 
-/**
- * The backfill reaches almost everything, because its question is "every row".
- *
- * It walks the revisions and the artifacts to write the `ObjectBlob` rows that
- * predate them, and the tags and the objects to rebuild a vocabulary whose
- * counts were only ever maintained best-effort. `byTag` is granted because
- * recounting a tag means asking which objects carry it, which is the one
- * question here an index can answer.
+/*
+ * `GetItem` for the one look at the import hold the catch-up asks before
+ * sending (#121). It never writes the row.
  */
-const backfillTables = {
-  OBJECT_TABLE: 'Object',
-  REVISION_TABLE: 'ObjectRevision',
-  ARTIFACT_TABLE: 'Artifact',
-  OBJECT_BLOB_TABLE: 'ObjectBlob',
-  OBJECT_TAG_TABLE: 'ObjectTag',
-  // The second relation it repairs: a row for every finding that is current
-  // now, so that retirement may stop asking an index that lags.
-  FINDING_CURRENT_TABLE: 'FindingCurrent',
-  // The third: every due date written while one was an instant, and the sort
-  // key that carries it.
-  TASK_FACET_TABLE: 'TaskFacet',
-  TAG_STAT_TABLE: 'TagStat',
-  TAG_PAIR_TABLE: 'TagPair',
-  BACKFILL_STATE_TABLE: 'BackfillState',
-} as const
+backend.reconcile.addEnvironment('WORKSPACE_TABLE', tables['Workspace']!.tableName)
+backend.reconcile.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:GetItem'],
+    resources: [tables['Workspace']!.tableArn],
+  }),
+)
 
-for (const [variable, model] of Object.entries(backfillTables)) {
-  const table = tables[model]!
-  backend.backfill.addEnvironment(variable, table.tableName)
-  table.grantReadWriteData(backend.backfill.resources.lambda)
-}
-grantIndexQuery(backend.backfill.resources.lambda, 'ObjectTag')
-bucket.grantReadWrite(backend.reconcile.resources.lambda)
-bucket.grantReadWrite(backend.artifacts.resources.lambda)
+// The place the keyword recount carries on from between runs.
+backend.reconcile.addEnvironment('SWEEP_CURSOR_TABLE', tables['SweepCursor']!.tableName)
+tables['SweepCursor']!.grantReadWriteData(backend.reconcile.resources.lambda)
 
 /**
  * The export: reads every page of a personal workspace, writes it under
  * `exports/`, and deletes it from there again.
  *
- * Every grant is named, never asked for by helper, for the reason the purge
- * worker's revision grant is: this function has no business writing a single
- * row of the workspace it copies, and `grantReadWriteData` on any of these
+ * Every grant is named, never asked for by helper: this function has no
+ * business writing a single row of the workspace it copies, and `grantReadWriteData` on any of these
  * tables would say otherwise. The one write it makes is the transfer hold on
  * `Workspace`, an `UpdateItem` conditioned in `shared/transfer.ts`.
  *
  * No index is granted because none is read. Pages are a strong `Query` of the
  * workspace's partition of `Page`, and each page is read again by key, before
  * and after its revisions, comments and keyword rows — each one partition of
- * its base table, read strongly. The names, the counters, the members, the
- * audit rows and the open cleanup jobs are each one partition too. `KeywordStat`
+ * its base table, read strongly. The names, the counters, the members and the
+ * audit rows are each one partition too. `KeywordStat`
  * is not granted at all: no archive carries it (#124 §6-1). Nor is anything of
  * the old model — `Object`, its facets, its revisions, the bytes under
  * `committed/`, `ephemeral/` and `content/` — which v2 no longer exports
@@ -804,9 +525,6 @@ const exportTables = {
   SEQUENCE_TABLE: { model: 'Sequence', actions: ['dynamodb:Query'] },
   MEMBER_TABLE: { model: 'Member', actions: ['dynamodb:Query'] },
   AUDIT_EVENT_TABLE: { model: 'AuditEvent', actions: ['dynamodb:Query'] },
-  // Read after the hold is taken, which is the whole of the serialisation with
-  // a purge that got in first.
-  CLEANUP_JOB_TABLE: { model: 'CleanupJob', actions: ['dynamodb:Query'] },
 } as const
 
 for (const [variable, { model, actions }] of Object.entries(exportTables)) {
@@ -875,15 +593,13 @@ exportLambda.addToRolePolicy(
  * workspace, and `Scan` on the three keyed by a page, are the emptiness check —
  * a question about absence, which only a strong read of a base table answers —
  * and `Query` again is the last look for anything the archive does not carry
- * (#118 §8-21). `Scan` on `Object` stays for that same emptiness check until
- * stage 3 takes the old tables away; nothing else of the old model is granted.
+ * (#118 §8-21). Nothing of the model from before the wiki is granted (#159).
  * `UpdateItem` is on `Workspace` alone: the transfer hold and the workspace's
  * own label.
  */
 const importTables = {
   WORKSPACE_TABLE: { model: 'Workspace', actions: ['dynamodb:GetItem', 'dynamodb:UpdateItem'] },
   MEMBER_TABLE: { model: 'Member', actions: ['dynamodb:Query'] },
-  OBJECT_TABLE: { model: 'Object', actions: ['dynamodb:Scan'] },
   PAGE_TABLE: { model: 'Page', actions: ['dynamodb:PutItem', 'dynamodb:GetItem', 'dynamodb:Query'] },
   PAGE_NAME_TABLE: { model: 'PageName', actions: ['dynamodb:PutItem', 'dynamodb:GetItem', 'dynamodb:Query'] },
   KEYWORD_STAT_TABLE: { model: 'KeywordStat', actions: ['dynamodb:PutItem', 'dynamodb:GetItem', 'dynamodb:Query'] },
@@ -965,8 +681,8 @@ backend.preferences.resources.lambda.addToRolePolicy(
 /**
  * Telling somebody the sweep has stopped.
  *
- * Every pass of `reconcile` now keeps its failure to itself, which is what the
- * five passes behind it needed and what this has to pay for: a pass that throws
+ * Every pass of `reconcile` keeps its failure to itself, which is what the
+ * pass behind it needs and what this has to pay for: a pass that throws
  * is caught inside the handler, so the invocation succeeds and the Lambda
  * `Errors` metric stays at zero. Isolating the passes and alarming only on that
  * metric would leave the sweep quieter about failing than it was before, which

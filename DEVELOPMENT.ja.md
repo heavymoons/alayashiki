@@ -310,8 +310,9 @@ GraphQL フィールド1つに対応し、[tools.ts](amplify/functions/mcp/tools
 `MCP_DOCUMENTS` にそのフィールド名で登録されています。`seedPages` はフィールドですがツールではなく、
 `initialize` が呼びます。
 
-- **オブジェクトの resolver は残っています。** 呼ぶのは Web の画面だけです。MCP からはもうオブジェクトの
-  テーブルを読まず、オブジェクトのフィールドは `lately` を組み立てません（画面には送らないため）。
+- **オブジェクトの resolver は外しました**（[#159](https://github.com/heavymoons/alayashiki/issues/159)）。
+  `objects` 関数が答えるのはページのフィールドだけで、API からも Web の画面からも、wiki より前の
+  モデルのテーブルはもう読みません。
 - **`lately` が付くのは5つのフィールド**、[decisions.ts](amplify/shared/decisions.ts) の
   `PAGE_FIELDS_CARRYING_LATELY` です。作業中にエージェントがするページの書き込み4つと、`pagesLinking`。
   `tools.test.ts` が `MCP_DOCUMENTS` を歩いて、この一覧と、それを選ぶ文書とを揃えます。
@@ -365,210 +366,12 @@ archive は残ります。archive は、新しい deployment へ読み戻せる�
 - **各 index は自分のキーフィールドを持つ。** sparse index が項目を落とすのは*その index 自身の*キーが
   無いときだけなので、2つの index が1つのキーフィールドを共有すると正しく動きません
 
-## バイト列の関係を入れる順序
-
-`ObjectBlob` は、あるオブジェクトが名指したことのある S3 のバイト列を1行ずつ持ちます。消すものは
-すべてこれを読みます。バイト列が書かれ始めたあとに追加したので、**行が無いことを根拠に何かを消す
-前に、行のほうが追いつく必要があります。** 以下の順序は提案ではありません。各段が次の段を安全に
-します。
-
-1. **「予約が先」の writer をデプロイする。** バイト列を書く経路 — `initiateUpload`・
-   `completeUpload`・`putFile`・`storeBody` — はすべて、キーを名指す行を先に書きます。以後、
-   名指されないものは新たに生まれません
-2. **待つ。誰もやりたがらない段です。** 2つの時計が尽きるのを待ちます。旧コードで起動した Lambda が
-   まだ走り得る最大時間と、最後の旧 `initiateUpload` が配った予約窓（`RESERVATION_MS`、1時間）＋
-   返した署名付き PUT の寿命です。**ここを飛ばすと backfill は無意味になります。** 走査が終わり、
-   印が立ち、そのとき動いていた旧 writer が「もう全部名指されている」と言う印の裏で、名指されない
-   バイト列を作ります。この穴は自然には塞がりません。以後、誰も見に来ないからです
-3. **backfill を手で動かす。** `backfill-blobs` にスケジュールを与えていないのは、まさにこのため
-   です。誰かが指させる時点で起きる必要があります。リビジョンと Artifact を走査して欠けている行を
-   書き、生きているタグ行から `TagStat` / `TagPair` を作り直し、そのあと**再走査**します。再走査で
-   名指されないものが0だったときにだけ `complete` の印を書きます。途中の位置を覚えるので、
-   `complete: true` と答えるまで何度でも起動してください。
-
-   ```sh
-   aws lambda invoke --function-name <Amplify が backfill-blobs に付けた関数名> --cli-read-timeout 0 /dev/stdout
-   ```
-
-   `missing` が0より大きいと答えた場合、印は永久に立ちません。書き込みの pass が拾うはずだった
-   ものを拾えていない、ということです。押し切らずに `BackfillState` の行を消して最初からやり直して
-   ください
-
-   **同じ起動が、もう1つの修復を別の印付きで運びます。** `FindingCurrent` は、finding が current
-   である `(anchor, type, subject)` 1つにつき1行を持ち、`record_finding` は新しい finding が何を
-   退役させるかをここから決めます。ベーステーブルのパーティションを強整合に読むのは、置き換える前の
-   検索が anchor ごとに結果整合な1ページから答えていて、別 subject の新しい finding が50件積もった
-   途端に本当の前任を見失っていたからです。これができる前に書かれた finding には行が無いので、
-   オブジェクトを走査して書く pass を置きます。その印は `complete` ではなく
-   **`complete-finding-current`** です。この deployment は何年も前に `complete` を立てているかも
-   しれず、その印が立っている run は何もしないからです。最上位の `complete: true` は3つの論理積なので
-   「complete と答えるまで起動する」で変わらず足ります。横に並ぶ `blobs`・`findings`・`dates` が、
-   どの修復がまだ途中なのかを言います（`dates` は後述の期日の移行です）
-
-   **語彙の pass は、それ以前にずれた分の修復でもあります。** count はどの書き込みでも best-effort
-   に維持されていたので、失敗したところでは足りないままですし、0になった行が消えたことは一度も
-   ありません。削除はもうそのやり方をしません——同じトランザクションで負債を記録し、worker が
-   実行します——が、それ以前にずれた分を遡って直すものは他にありません。この pass がその修復で、
-   再実行できるのはまさにそのためです。`BackfillState` の行を消してもう一度起動すれば、実際に
-   存在する `ObjectTag` からすべてのタグを数え直し、担い手を失った行を落とします
-
-   **走らせる前に、開いている cleanup job が無いことを確かめてください。** この pass は count を
-   絶対値で書くので、途中まで適用された `vocabulary` job が開いていると、残りの減算があとから乗り、
-   共有タグの count が真値より下がります。`CleanupJob` のパーティションがその問いに強整合で答え、
-   `reconcile-artifacts` が1時間以内に空にします
-4. **持ち主不明のバージョンの掃除は、印を見て自分で開きます。ただし1日遅れて。**
-   `reconcile-artifacts` は毎回この印を読みますが、動くのは**印が立ってから、バイト列に課すのと
-   同じ猶予が過ぎたあと**です。backfill は base table に対する verify が通った瞬間に印を立てますが、
-   その数秒前に書いた行が、掃除が引く index にまだ届いていないことがあります。**そしてその行が
-   名指しているのは、他に誰も名指していないキーそのものです。** 印が落ち着いていれば、1日以上前の
-   `committed/` のバージョンで、`Artifact` 行が無く、`ObjectBlob` にもそのキーを名指す行が無いものを
-   消します。これは `putFile` がバイト列を書いたあとトランザクションの前に落ちて残したものです。
-   purge はオブジェクトから辿るので、これを回収できたことは一度もありません
-5. **そして purge。門は2つあります。** request はこの印を実際に読みます。`purgeObject` は backfill が
-   終わり、**かつ**掃除と同じ猶予ぶん落ち着くまで拒みます。`ObjectBlob` より前に置かれたファイルは
-   バイト列を名指していないので、その purge は成功したと答えながらバケットに全バージョンを残すから
-   です。2つ目の門は [amplify/shared/constants.ts](amplify/shared/constants.ts) の `PURGE_ENABLED`
-   で、**`true` です**。worker が入ったときに反転しました。request は中身を読めなくして job を書き、
-   1時間ごとの `reconcile` がその job を4つの phase — 語彙の訂正、そのオブジェクトが名指した全キーの
-   全バージョンと delete marker、全リビジョンの redaction、そして relation を消して job を閉じる前に
-   空で返らなければならない再走査 — に通します。手順3に達していないデプロイや、worker を信用できない
-   理由があるデプロイは、コードを外すのではなくこの定数を `false` に戻します。worker が無いまま
-   request が commit すると後半が存在せず、中身は読めなくなり、job は永久に閉じず、バイト列は残り、
-   そのオブジェクトのタグは語彙から除外されたままになります。2つの拒否はどちらが答えたかを
-   メッセージとログの `reason`（`not-enabled` / `backfill-unsettled`）で言います
-
-   **人が purge を頼む場所。** ファイルそのもの、`/files` です。ファイルを開くと、置いた本人か
-   admin にだけ、履歴の下に *Destroy the content…* が出ます。押すと、何が壊れて何が残るかを言う
-   確認が挟まります。他の経路はありませんし、作るつもりもありません。`purgeObject` は
-   `identity.sub` だけを見て `actorId` 引数を持たないので、IAM 署名の呼び出しは誰も名乗れず拒まれ、
-   purge は MCP のツール一覧にも出ません
-
-   **どの拒否を見ているのか。** 区別できる拒否は5つあり、画面は1つの文言を5回使うのではなく
-   それぞれの言葉で出します。
-   **5つとも何も壊しません**——どれもトランザクションより前か、トランザクション全体としての拒否なので、
-   拒否は「半分だけ済んだ purge」ではなく「起きなかった request」です:
-
-   - `purge is not enabled in this deployment` — 上の定数が `false`。worker をデプロイして戻します。
-     ログの `reason` は `not-enabled`
-   - `purge cannot run until the ObjectBlob backfill has finished and settled` — 手順3 がこの環境で
-     終わっていないか、終わってから `SWEEP_GRACE_MS` 経っていません。`backfill-blobs` を
-     `complete: true` と答えるまで起動し、1日置きます。ログの `reason` は `backfill-unsettled`
-   - `this file changed while the purge was being prepared` — read とトランザクションの間に誰かが
-     このファイルに書きました。request はタグを読んだバージョンに自分を縛るので拒みます。
-     もう一度頼むこと、それだけが直しです
-   - `a purge is for whoever placed this file, or for an administrator` — どちらの軸にも当たりません。
-     ログの `reason` は `not-creator-or-admin`。隣にエージェントの呼び出しの `no-subject` と、
-     active でないアカウントの `not-a-member` があります
-   - `purge is held by a workspace transfer: <kind> <transferId> (phase <phase>)` — export か
-     import が `Workspace` 行に hold（`transferKind` / `transferId` / `transferSince` /
-     `transferPhase`）を置いています。`exports/` や `imports/` の下の archive は、purge が届かない
-     中身の複製だからです。hold は purge 自身のトランザクションの条件です——live なファイルでは
-     `treeVersion` の更新に、tombstone では `ConditionCheck` に、どちらも先頭に置きます——なので、
-     purge が読んだ直後に取られた hold もすり抜けません。もう一度頼んでも通りません。export なら
-     その `transferId` の `delete` を起動し（archive を消して hold を外します）、import なら完了まで
-     走らせます（同じことをします）。tree も同時に変わっていた場合は、長く続く方であるこちらを
-     返します。ログの `reason` は `transfer-held` で、`transferId`・kind・phase を添えます
-
-   最初の2つと最後の1つはデプロイの答えで、どのファイルでも同じです。間の2つはこのファイルと
-   この呼び手の話です。これを1つの文言にまとめると、実際には「1人が1ファイルを purge できなかった」だけなのに
-   「このワークスペースでは purge が何もできない」という結論に至ります
-
-**呼び手に新しく見える拒否が3つあります。** どれも「どうすればよいか」を言います:
-
-- `an anchor has to name where the work is: repo: url: project: — topic:x does not`。
-  `record_finding` はこの3つの namespace を自分のエラー文言で書かれた当初から約束しながら、一度も
-  検査していませんでした。`FindingCurrent` はこれで分割されるので、他の namespace を anchor にすると
-  その anchor の行が無く、見つかりもせず退役もされません
-- `at most 5 anchors: 7 distinct ones were given`。`find_context` が常に読み側に掛けていた上限を
-  書き側にも掛けます。退役は anchor ごとに厳密な読み1回と行1本を要します。先に重複を除くので、
-  同じ anchor を2回渡しても枠は減りません
-- `a finding may be current under at most 5 anchor and type pairs`。これは**増加**を縛るもので、
-  大きさを縛るものではありません。すでに超えているノート——旧仕様に上限は無く、`type:` タグ2つでも
-  同じ状態になります——は編集も retag も、そして何より**縮小**もできます。いま主張している数より
-  増える書き込みだけを拒みます
-
-**索引に入れると身動きが取れなくなる finding は、そもそも索引に入れません。** 旧仕様が許した
-「20 anchors × 4 durable types」のノートは索引80行になり、索引化するとそのノート自身の削除が110操作、
-退役が111操作になって、DynamoDB の100操作という硬い上限を超えます。**トリム自体も同じ大きさの書き込み
-なので、抜け道が全部塞がります。** そこで pass は索引化を拒み、`backfill.finding_blocked` に
-オブジェクトと件数を記録し、再走査は `backfill.finding_blocks_flag` を記録して**1件でも残っている限り
-印を立てません**。これがそのノートを扱える状態に保ちます——印が下りている間 `record_finding` は検索の
-経路のままで、それは今も退役できますし、行が無いのでそのノートへの書き込みは安いままです。5組まで
-縮めて `BackfillState` の行を消し、もう一度起動してください。
-
-**`record_finding` も同じ形で門を持ちますが、拒まずに従来の答えに倒れます。**
-`complete-finding-current` が立って `SWEEP_GRACE_MS` 経つまで、退役は以前どおり——50件の検索——で
-決めます。行がまだ無い表を厳密に読めば、静かに、確信を持って何も退役させないからです。経ったあとは
-索引パーティションの積集合で決めます。行そのものはこのコードをデプロイした時点から、タグと同じ
-トランザクションで書かれます。それが2つの半分をどちらの順で出しても安全にしています。
-
-3・4・5 はデプロイではなく印で開くので、backfill を動かす前に掃除をデプロイしても、backfill が
-そう言うまで何も起きません。5 は印と定数の両方で開き、人が動かすのは定数だけです。
-**コードで強制できないのは2の待ち時間だけで、だからここに書いてあります。**
-
-## 期日を「日」にする
-
-期日はもともと瞬間でした。`new Date("2026-09-02")` は UTC の0時なので、タスク画面は
-`2026-09-02T00:00:00.000Z` を保存していました——東京では露見せず、カリフォルニアでは**9月1日**に
-見えます。いまは `YYYY-MM-DD` で、**形と、その日が実在すること**の両方を、期日を書ける3つの入口
-すべてで検証します。`createObject` / `updateObject` / `clarifyTask`——ツールがページに移るまでは MCP の
-`create_object` と `clarify_task`、そしてブラウザのタスク画面です。
-
-順序は上と同じ形で、こちらのほうが短くなります。ここでは「無いこと」を根拠に動くものが無いからです。
-
-1. **先に deploy します。** 以後、3つの入口は日でないものを拒むので、旧形式が新しく生まれることは
-   ありません。**混在している間、両方の形式が正しく読めて正しく並びます。** `statusDueSk` は日付を
-   先頭に置き、2つの綴りは「どの日か」を決める10文字より後ろでしか違わないので、移行の途中で読んだ
-   一覧も日付順のままです。**保存もまた、読み継いだ日付を変換します**——ほとんどの保存は期日を
-   渡されず、読んだ値をそのまま書き戻すので、移行の前に読んで移行の後に確定した writer は、印が
-   立った後に instant を書き戻してしまいます。`storedDueAt` が `readLegacyDueAt`——移行と同じ
-   問い——を、facet を組み立てる唯一の場所で尋ねます。決められない値は**触らずに書き戻す**ので、
-   その行は数えられたままです
-2. **そのあと backfill を走らせます。** 同じ Lambda、同じ指示——`complete: true` と答えるまで起動
-   します。答えは `blobs` / `findings` の横の `dates`、印は **`complete-due-dates`** です。1行につき
-   1回の条件付き書き込みで日付とソートキーを一緒に直し、走査中に生きた writer が動かした行には
-   譲り、2回目は何も書きません
-
-**変換しないものこそが本題です。** 自動で日に変えるのは **UTC の0時ちょうど**だけ——web UI が
-書いていた形で、その日付に疑いが無いからです。説明は単に「ISO 8601」だったので
-`2026-09-02T23:00:00-08:00` のような値も保存できました。正規化すれば3日、文字列上の日を採れば2日で、
-**どちらが元の意図かを記録したものはありません。** 推測すれば、誰かの期日を黙って1日動かすことに
-なります。したがってそれ以外は**落とすのでも書き換えるのでもなく、数えます。** それぞれ、何が
-おかしいのかをログに名指しします。
-
-- `backfill.due_date_unconvertible` の `form: offset` —— オフセット付きの瞬間
-- `form: non-midnight` —— 0時でない瞬間
-- `form: impossible` —— 形は合っていて実在しない日（`2026-02-30` など）
-- `form: unreadable` —— そもそも日付でない値
-- `form: unreadable-key` —— 末尾がそのオブジェクト自身の id ですらない `statusDueSk`。差し替えるべき
-  日付がそこにありません。**キーを `#` で分割しません。** `dueAt` は無検証だったので値そのものが
-  `#` を含み得ます。日付の後ろに続くものを**右から**認識します
-
-**`statusDueSk` には2つの形があり、移行は両方を読みます。** 最初のコミットから `b29c06c`
-（2026-08-30）までは `{dueAt}#{objectId}` でした。そのコミットが `{createdAt}` と capture 内の位置を
-間に入れ、既に書かれていた行はそのままにしました——*"Existing rows keep the old key until next
-written."* 以後書き直されていない行は、いまも2要素です。長いほうを先に試し、変換した行は元の要素数を
-保ちます。どちらも先頭の日付で並び、この索引はそれしか読まれません。
-
-印を決める再走査は自分のイベント `backfill.due_date_unmigrated` を出し、こちらは `form` ではなく
-`fault` を持ちます。4つは上の `form:` がパスの後も残ったもので、残る2つは再走査だけが出します。
-
-- `fault: key-disagrees` —— キーの中の日付と `dueAt` が違う。今日これを書くものは無く、変換もキーの
-  書き換えも拒まれた行がこの形で残ります
-- `fault: midnight` —— **変換できたはずなのに残っている**値。キーのところでパスが止まったという意味
-  です。他と違って「決められない値」を指しておらず、**最初に見るべきはこれ**です——これで数えられた
-  行は、誰かの曖昧な期日ではなく、バグか、誰にも読めないキーです
-
-**1件でも残っていれば印は立ちません。** 意図的です——この印は「このワークスペースの期日はすべて日で
-ある」と言うものだからです。ログを読み、それぞれが何を意味していたかを決め、そのタスクを直し、
-`BackfillState` の行を消してもう一度走らせてください。
-
 ## workspace を持ち出して持ち帰る
 
 個人用の workspace は、自分のバケットへ書き出し、ただのファイルとして持ち出し、**何も入っていない**
 deployment へ読み戻せます。その両半分が `export-workspace` と `import-workspace` です。どちらにも
-スケジュールを与えていないのは `backfill-blobs` と同じ理由です——どちらも archive がバケットにある
-あいだ `Workspace` 行に **transfer hold** を置き、hold は誰かが指させる時点で行う判断だからです。
+スケジュールを与えていません——どちらも archive がバケットにあるあいだ `Workspace` 行に
+**transfer hold** を置き、hold は誰かが指させる時点で行う判断だからです。
 
 どちらも手で起動し、どちらも **`complete: true` と答えるまで**起動します。1回の run は Lambda の15分
 より短い budget で働き、尽きたら次の単位——1ページ、長いページならその一部——の手前で止まり、止まった step を添えて
@@ -576,7 +379,7 @@ deployment へ読み戻せます。その両半分が `export-workspace` と `im
 ありませんし、後始末も要りません。
 
 **どの関数を起動するか。** 物理的な関数名は Amplify が付けるので、このリポジトリにある名前は
-**打ち込むもの**ではなく**探す手掛かり**です——上の backfill と同じ `<Amplify が … に付けた関数名>` です。
+**打ち込むもの**ではなく**探す手掛かり**です——以下の `<Amplify が … に付けた関数名>` はそれを指します。
 
 ```sh
 aws lambda list-functions --query 'Functions[].FunctionName' --output text \
@@ -649,19 +452,14 @@ SHA-256 を照合し、そのうえでファイルの意味を確かめます。
 どちらでも、始めた archive を健全なものとして仕上げることはありません。`delete` を起動して export し
 直してください。
 
-**拒否は2つあり、どれも何かを取る前・書く前に起きます。**
-
-- **purpose が `personal` であること。** archive は「1人が自分の workspace を持ち帰った複製」です。
-  共有 workspace の中身は、1人のメンバーが持ち出せるものではありません
-- **開いている purge が無いこと。** hold は開いている cleanup job を読む**前**に取られ、purge 自身の
-  トランザクションは「その hold が無いこと」を条件にします。どちらが先に commit しても、もう一方が
-  それを見ます——先に入った purge はこの read が見つける開いた job であり、後から来た purge は拒まれ
-  ます。purge が壊している途中のものの archive は、**その purge が決して届かない唯一の複製**に
-  なってしまいます
+**何かを取る前・書く前に拒むのは1つで、purpose が `personal` であることです。** archive は
+「1人が自分の workspace を持ち帰った複製」です。共有 workspace の中身は、1人のメンバーが持ち出せる
+ものではありません。（以前は、wiki より前のモデルの purge が開いているあいだも拒んでいました。その
+purge は外しました、#159。）
 
 ### archive をバケットから取り除く
 
-`exported` になっても hold は残り、立っているあいだは purge が動けません。外すのは専用の mode で、
+`exported` になっても hold は残ります。外すのは専用の mode で、
 同じように `complete: true` と答えるまで起動します。
 
 ```sh
@@ -673,17 +471,13 @@ aws lambda invoke --function-name <Amplify が export-workspace に付けた関�
 
 **`aws s3 rm` では消えません。** このバケットは versioning が有効で——署名付き PUT は窓が開いている
 あいだ再送できるので、キーだけではバイト列を特定できません——素の delete は archive のバイト列を
-delete marker の下の noncurrent version として残します。そのあとの purge は、そのファイルの中身の
-複製を**archive に残った1つを除いて**全部壊し、成功したと答えます。`delete` は version と delete
+delete marker の下の noncurrent version として残します。誰もそこを見に行かず、ページの purge が
+できたとき（#86）、それは**archive に残った1つを除いて**全部の複製を壊すことになります。`delete` は version と delete
 marker の両方を列挙して version id ごとに消し、列挙が空で返ったときにだけ hold を外します。どの時点
 からでも再開できます。どこまで進んだかを言うのは archive ではなく hold の phase だからです。
 
-**「archive がバケットにあるあいだ purge ができない」のは設計上の代償であって、見落としではありません。**
-workspace の複製をバケットに書きながら「purge はあらゆる複製を壊す」と約束する方法はないので、守る方は
-約束のほうです。`exports/` や `imports/` に archive があるあいだ、`purgeObject` は `transfer-held` で
-拒み、どの transfer のどの phase かを言います。そこから出てくる運用則は短いものです——**archive が
-手元のディスクに来て検証も通ったら、バケットから消す。** 置きっぱなしの archive は、何も壊せない
-workspace です。
+**archive が手元のディスクに来て検証も通ったら、バケットから消してください。** 置きっぱなしの archive は
+誰も面倒を見ていない workspace の複製で、workspace を hold したままにします。
 
 ### archive を読み戻す
 
@@ -712,8 +506,8 @@ aws lambda invoke --function-name <Amplify が import-workspace に付けた関�
 
 **拒否は2つ、どちらも2回訊かれます。** import には **active なメンバーがちょうど1人**であることが
 要ります——archive の全 actor をその1人に書き換えるので、「その1人」が要るのです——そして
-**deployment が空である**ことが要ります。ページの7テーブルのどれにも行が無く、旧テーブルが残って
-いるあいだは `Object` に root ディレクトリ以外が無いことです。id が archive から来るからです。どちらも hold を
+**deployment が空である**ことが要ります。ページの7テーブルのどれにも行が無いことです。id が archive
+から来るからです。どちらも hold を
 取る**前**に訊きます。拒否が何も残さないためです。そしてどちらも hold の**あと**にもう一度訊きます。
 最初に訊いてから hold までのあいだに、誰かが sign-up したりページを書いたりできるからです。2回目で
 拒否したときは hold を返し、**archive には手を触れません**——始められないことは、誰かのバックアップを
@@ -756,7 +550,7 @@ request のぶんの余裕です——だけ待てば「もう走っている wr
 | --- | --- |
 | **移る** | 削除したものを含むすべてのページと、その本文を含む版の履歴の全部／隠したものを含むすべてのコメントと出来事／各ページが各キーワードにリンクし始めた時刻／名前の行／issue の採番と、種ページを置き終えたかどうか／監査記録／workspace が自分を何と呼んでいるか（label・purpose・扱うプロジェクト） |
 | **作り直す** | すべての index キー／ページの snippet・サイズ・キーワードの cache・コメント数／posting list（`PageKeyword`、各ページの現在の版から）／キーワードの集計（`KeywordStat`）——すべて import 自身が |
-| **移らない** | wiki 以前のモデル（`Object` とその facet、それらの版とバイト列）／メンバーと、誰が属していたかの記録／API key／bootstrap／workspace の `ref`・`treeVersion`・admin 数／開いている cleanup job・その他すべての運用状態 |
+| **移らない** | wiki 以前のモデル（`Object` とその facet、それらの版とバイト列）／メンバーと、誰が属していたかの記録／API key／bootstrap／workspace の `ref`・`treeVersion`・admin 数／その他すべての運用状態 |
 
 **archive は、DynamoDB が持つ行そのものではなく論理形です。** 2行目はまるごとそのことです。index キーは
 archive に書きません。`wsUpdatedSk`・`typeStatusPk`・`keywordPk` などは、writer が使うのと同じキー生成関数から

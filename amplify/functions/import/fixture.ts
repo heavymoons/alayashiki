@@ -23,7 +23,6 @@ import { vi } from 'vitest'
 import { WORKSPACE_ID } from '../../shared/constants'
 import { verifyArchive } from '../../shared/export-format'
 import type { VerifyResult } from '../../shared/export-format'
-import { wsUpdatedPk } from '../../shared/keys'
 import { startDdbProxy } from '../../testing/ddb'
 import type { DdbProxy } from '../../testing/ddb'
 import { LOCAL_ENDPOINT, localClient, useLocalEnvironment } from '../../testing/local'
@@ -146,24 +145,6 @@ export const startDeployment = async (
       },
     }),
   )
-  // The root directory every deployment is made with, which the emptiness
-  // check passes over until stage 3 takes the old tables away.
-  await db.send(
-    new PutCommand({
-      TableName: tableName('Object', suffix),
-      Item: {
-        workspaceId: WORKSPACE_ID,
-        objectId: 'root',
-        kind: 'directory',
-        title: 'root',
-        currentRevisionId: 'root-initial',
-        createdAt: now,
-        updatedAt: now,
-        wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
-      },
-    }),
-  )
-
   const wrap =
     <T>(run: (...args: never[]) => Promise<T>) =>
     async (...args: never[]): Promise<T> => {

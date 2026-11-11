@@ -1,8 +1,8 @@
-import { PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
+import { UpdateCommand } from '@aws-sdk/lib-dynamodb'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 
 import { WORKSPACE_ID } from '../../shared/constants'
-import { cleanupOpenPk, workspacePageId } from '../../shared/keys'
+import { workspacePageId } from '../../shared/keys'
 import { localAvailable } from '../../testing/local'
 import {
   commentOn,
@@ -11,8 +11,6 @@ import {
   exportToCompletion,
   failureOf,
   startExportFixture,
-  verifyFiles,
-  archiveOf,
   workspaceRow,
 } from './fixture'
 import type { Deployment } from './fixture'
@@ -21,8 +19,8 @@ import type { Deployment } from './fixture'
  * The exports that must not happen, and the ones that must not pretend to.
  *
  * Two kinds of case, and they end differently on purpose. A **refusal** is
- * decided before anything is taken — not a personal workspace, a purge already
- * under way — and leaves no hold and nothing in the bucket. A **failure** is
+ * decided before anything is taken — not a personal workspace, a workspace
+ * already held — and leaves no hold and nothing in the bucket. A **failure** is
  * found part-way, in the data: a page that does not hold together although
  * nothing was written to it while it was read. That one keeps the hold, because
  * the archive it had begun is in the bucket.
@@ -75,31 +73,6 @@ describe.skipIf(!available)('an export refused before it takes anything', () => 
     } finally {
       await setPurpose('personal')
     }
-  })
-
-  it('refuses an export begun while a purge is open, and gives the hold back', async () => {
-    const before = exportKeys().length
-    const job = { jobPk: cleanupOpenPk(WORKSPACE_ID), jobId: 'job-open', kind: 'purge', objectId: 'obj-1', phase: 'requested' }
-    await fx.db.send(new PutCommand({ TableName: fx.table('CleanupJob'), Item: job }))
-    try {
-      expect(await failureOf(fx.runExport({ mode: 'export' }, Date.now() + 60_000))).toMatch(
-        /^export refused: a purge is in progress \(job job-open for object obj-1\)/,
-      )
-      expect((await workspaceRow(fx))?.transferId).toBeUndefined()
-      expect(exportKeys()).toHaveLength(before)
-    } finally {
-      await fx.db.send(
-        new UpdateCommand({
-          TableName: fx.table('CleanupJob'),
-          Key: { jobPk: job.jobPk, jobId: job.jobId },
-          UpdateExpression: 'SET kind = :other',
-          ExpressionAttributeValues: { ':other': 'vocabulary' },
-        }),
-      )
-    }
-    // A vocabulary job is not a purge, and does not stand in the way.
-    const { exportId } = await exportToCompletion(fx)
-    expect((await verifyFiles(archiveOf(fx, exportId))).ok).toBe(true)
   })
 })
 
