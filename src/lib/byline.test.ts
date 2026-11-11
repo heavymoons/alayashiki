@@ -35,6 +35,13 @@ describe('byline', () => {
     expect(byline('', 'codex', me, en)).toEqual({ text: 'codex (unknown)' })
   })
 
+  it('keeps a label that looks like a placeholder as typed, in every branch', () => {
+    expect(byline(me, 'bot-{who}', me, en).text).toBe('bot-{who} (you)')
+    expect(byline(other, 'bot-{who}', me, ja).text).toBe('bot-{who}（メンバー 07744af8）')
+    expect(byline(null, 'bot-{who}', me, en).text).toBe('bot-{who} (unknown)')
+    expect(byline(other, '{agent}{id}', me, en).text).toBe('{agent}{id} (member 07744af8)')
+  })
+
   it('ignores a blank label, and keeps $ patterns in one as typed', () => {
     expect(byline(other, '   ', me, en).text).toBe('member 07744af8')
     expect(byline(other, "$&$'", me, en).text).toBe("$&$' (member 07744af8)")

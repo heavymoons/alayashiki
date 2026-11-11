@@ -4,6 +4,17 @@ import type { MessageKey } from './i18n'
 export const ID_SHOWN = 8
 
 /**
+ * A message with each `{name}` in it filled once, in one pass over the template.
+ *
+ * Filled one after another, a value inserted first is read again by the next
+ * replacement: an agent called `bot-{who}` had its own name rewritten and left
+ * the real `{who}` behind. One pass reads only the template, never what went
+ * into it.
+ */
+const fill = (template: string, values: Record<string, string>): string =>
+  template.replace(/\{(\w+)\}/g, (whole, name: string) => values[name] ?? whole)
+
+/**
  * Who wrote something, as a person reading the page can use it (#157).
  *
  * `actorId` is the writer's `memberId` — the Cognito subject — on the web and
@@ -26,12 +37,12 @@ export const byline = (
   const label = agent?.trim() ? agent.trim() : undefined
   if (!actorId) {
     const who = t('byline.unknown')
-    return { text: label ? t('byline.agentOf').replace('{agent}', () => label).replace('{who}', () => who) : who }
+    return { text: label ? fill(t('byline.agentOf'), { agent: label, who }) : who }
   }
   const who =
-    viewerId && actorId === viewerId ? t('byline.you') : t('byline.member').replace('{id}', () => actorId.slice(0, ID_SHOWN))
+    viewerId && actorId === viewerId ? t('byline.you') : fill(t('byline.member'), { id: actorId.slice(0, ID_SHOWN) })
   return {
-    text: label ? t('byline.agentOf').replace('{agent}', () => label).replace('{who}', () => who) : who,
+    text: label ? fill(t('byline.agentOf'), { agent: label, who }) : who,
     title: actorId,
   }
 }
