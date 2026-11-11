@@ -2,50 +2,83 @@ import { describe, expect, it } from 'vitest'
 
 import { TEMPLATE_ISSUE } from '../../amplify/shared/seeds/template-issue'
 import { TEMPLATE_SUBJECT } from '../../amplify/shared/seeds/template-subject'
-import { templateSkeleton } from './template'
+import { COPY_THE_BOX, templateSkeleton } from './template'
 
 /**
- * A new page starts from what its template holds in its box, not from the
- * template page itself (#153).
+ * A new page starts from a template's box only when the template says its
+ * format is that box, and from the whole template otherwise (#153, #129).
  */
 describe('templateSkeleton', () => {
-  it('takes the box out of the seeded issue template, and nothing around it', () => {
-    const start = templateSkeleton(TEMPLATE_ISSUE)
-    expect(start.startsWith('## 目的\n')).toBe(true)
-    expect(start).toContain('## 完了条件')
-    expect(start).toContain('（未着手）')
-    expect(start).not.toContain('```')
-    expect(start).not.toContain('issue の本文の書式です')
-    expect(start).not.toContain('## 担当の取り方')
+  describe('the seeded templates, which say to copy the box', () => {
+    it('say it in the words this looks for, so the rule and the seeds stay together', () => {
+      expect(TEMPLATE_ISSUE).toContain(COPY_THE_BOX)
+      expect(TEMPLATE_SUBJECT).toContain(COPY_THE_BOX)
+    })
+
+    it('starts an issue from the box, and nothing around it', () => {
+      const start = templateSkeleton(TEMPLATE_ISSUE)
+      expect(start.startsWith('## 目的\n')).toBe(true)
+      expect(start).toContain('## 完了条件')
+      expect(start).toContain('（未着手）')
+      expect(start).not.toContain('```')
+      expect(start).not.toContain('issue の本文の書式です')
+      expect(start).not.toContain('## 担当の取り方')
+    })
+
+    it('starts a document from the box, past the rules above it', () => {
+      const start = templateSkeleton(TEMPLATE_SUBJECT)
+      expect(start.startsWith('（1〜2行の要約')).toBe(true)
+      expect(start).toContain('## 分かっていること')
+      expect(start).not.toContain('```')
+      expect(start).not.toContain('## 決まり')
+    })
   })
 
-  it('takes the box out of the seeded subject template, past the rules above it', () => {
-    const start = templateSkeleton(TEMPLATE_SUBJECT)
-    expect(start.startsWith('（1〜2行の要約')).toBe(true)
-    expect(start).toContain('## 分かっていること')
-    expect(start).not.toContain('```')
-    expect(start).not.toContain('## 決まり')
+  describe('a template a workspace wrote itself, which is offered whole', () => {
+    it('keeps every heading of a free-form template that carries a code block', () => {
+      const body = '## 目的\n入力\n## 再現手順\n```sh\npnpm test\n```\n## 完了条件\n- [ ] 確認\n'
+      expect(templateSkeleton(body)).toBe(body)
+    })
+
+    it('does not take an untagged code block either', () => {
+      const body = '## 手順\n```\nstep one\n```\n## 結果\n'
+      expect(templateSkeleton(body)).toBe(body)
+    })
+
+    it('offers a seed rewritten without the sentence whole, box and all', () => {
+      const body = TEMPLATE_ISSUE.replace(/issue を作るときは、[^。]*。/, '')
+      expect(body).not.toContain(COPY_THE_BOX)
+      expect(templateSkeleton(body)).toBe(body)
+    })
+
+    it('offers a template with no box at all whole', () => {
+      const body = '## 目的\n\n## 完了条件\n'
+      expect(templateSkeleton(body)).toBe(body)
+    })
+
+    it('leaves an empty template empty', () => {
+      expect(templateSkeleton('')).toBe('')
+    })
   })
 
-  it('offers the whole body of a template rewritten without a box', () => {
-    const body = '## 目的\n\n## 完了条件\n'
-    expect(templateSkeleton(body)).toBe(body)
-  })
+  describe('a template that says to copy the box', () => {
+    it('takes only the first box after the sentence, not one before it', () => {
+      const body = '```sh\nbefore\n```\n下の枠の中を写して埋めてください。\n~~~md\nthe format\n~~~\n```\nlater\n```\n'
+      expect(templateSkeleton(body)).toBe('the format\n')
+    })
 
-  it('offers the whole body when the box is never closed', () => {
-    const body = 'copy this:\n```\n## 目的\n'
-    expect(templateSkeleton(body)).toBe(body)
-  })
+    it('is offered whole when the box never closes', () => {
+      const body = '下の枠の中を写して埋めてください。\n```\n## 目的\n'
+      expect(templateSkeleton(body)).toBe(body)
+    })
 
-  it('takes only the first box, and knows a tilde fence and an info string', () => {
-    expect(templateSkeleton('a\n~~~md\nfirst\n~~~\nb\n```\nsecond\n```\n')).toBe('first\n')
-  })
+    it('is offered whole when no box follows the sentence', () => {
+      const body = '```\nonly before\n```\n下の枠の中を写して埋めてください。\n'
+      expect(templateSkeleton(body)).toBe(body)
+    })
 
-  it('does not end a box on a shorter fence', () => {
-    expect(templateSkeleton('````\n```\ninner\n```\n````\n')).toBe('```\ninner\n```\n')
-  })
-
-  it('leaves an empty template empty', () => {
-    expect(templateSkeleton('')).toBe('')
+    it('does not end the box on a shorter fence', () => {
+      expect(templateSkeleton('下の枠の中を写して\n````\n```\ninner\n```\n````\n')).toBe('```\ninner\n```\n')
+    })
   })
 })
