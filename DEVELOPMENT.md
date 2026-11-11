@@ -436,6 +436,20 @@ Two rules are worth keeping in mind while editing
 - **Every index owns its own key fields.** A sparse index drops an item only when *that index's* keys
   are absent, so two indexes cannot share one key field and behave.
 
+**What a member who is not an admin may do with `Member` rows is two things, and both are
+deliberate** ([#157](https://github.com/heavymoons/alayashiki/issues/157)). `setMyDisplayName`
+(the preferences function, beside `setMyLocale`) writes the caller's own `displayName`, keyed by
+their Cognito subject and conditioned on an active membership; trimmed, one line, at most 64
+characters and 128 bytes, and empty removes it. `listMemberNames` (the viewer function, beside
+`getViewer`) answers any active member with every member's `memberId` and `displayName` — banned
+members included, because what they wrote is still in the history — and a `ProjectionExpression`
+keeps the address, the role and the status unread. It reads the whole partition in one answer
+rather than handing out a cursor: a sealed cursor needs the workspace's ref, which is a write to
+`Workspace` that the viewer has no other reason to be granted. Neither needed a new IAM permission
+— the viewer already held `grantReadData` on `Member`, which includes `Query`, and preferences
+already held `UpdateItem`. Everything else about other members stays with `listMembers`, which is
+an admin's. The names are for the web screens: MCP still gives agents the id.
+
 ## Taking a workspace out, and bringing it back
 
 A personal workspace can be written out into its own bucket, carried away as ordinary files, and read

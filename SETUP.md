@@ -240,6 +240,12 @@ The same page promotes, demotes and bans. The last administrator cannot be demot
 count is checked inside the same transaction that changes the role, so two admins cannot demote each
 other simultaneously and leave the workspace with none.
 
+**Each member may set a display name at `/account`**, and every other member then sees it on the
+pages and the history in place of "member" and the head of their id. It is the one thing about a
+member that every other member can read; the address, the role and whether somebody is banned stay
+on `/admin/members`. A banned member's name still shows on what they wrote. Agents see ids, as
+before.
+
 Membership is the only boundary the system has. Inside a workspace there is no access control:
 every member and every agent sees all of the workspace's data, and history is what makes that
 acceptable — nothing can be edited away without leaving a revision behind.
