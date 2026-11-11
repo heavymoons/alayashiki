@@ -188,9 +188,16 @@ describe.skipIf(!available)("the batch's decision reaches the database", () => {
     for (const answer of answers) {
       expect(answer).not.toHaveProperty('error')
       expect(answer).not.toHaveProperty('result.isError')
-      expect(String((answer as { result?: { content?: { text?: string }[] } }).result?.content?.[0]?.text)).not.toContain(
-        '"lately"',
-      )
+      const text = String((answer as { result?: { content?: { text?: string }[] } }).result?.content?.[0]?.text)
+      // The write's confirmation, which is what the guard is for.
+      const written = (JSON.parse(text) as { writePage: { pageId?: string; revisionId?: string } }).writePage
+      expect(written.pageId).toEqual(expect.any(String))
+      expect(written.revisionId).toEqual(expect.any(String))
+      // No block, and no note in its place either: a request of a batch is
+      // answered as before #150, so a note never spends room a later answer
+      // in it needs.
+      expect(text).not.toContain('"lately"')
+      expect(text).not.toContain('"missing"')
     }
     // And not one read for the news. This is the assertion that the earlier
     // shape could not make: unselecting the field left every one of these in

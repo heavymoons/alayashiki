@@ -292,7 +292,7 @@ describe('across a batch, the news is what gives way', () => {
     return answerWithinBody(
       [call(1, 'read_page', { pageId: 'page-1' }), call(2, 'write_page', writePage)],
       (request, budgetRemaining, ceilingRemaining) =>
-        dispatch(request, caller, 'r-1', budgetRemaining, ceilingRemaining),
+        dispatch(request, caller, 'r-1', budgetRemaining, ceilingRemaining, true, false),
     )
   }
 
@@ -302,7 +302,9 @@ describe('across a batch, the news is what gives way', () => {
 
     const write = root(answered(responses[1]))
     expect(write).toMatchObject({ pageId: 'page-9', revisionId: 'revision-9' })
-    expect(write.lately).toEqual(missing(LATELY_MISSING_SIZE))
+    // In a batch the block comes off with no note in its place: a note would be
+    // room the answers after it may need (#150).
+    expect(write).not.toHaveProperty('lately')
     // Not a refusal. That is the outcome this whole mechanism exists to avoid.
     expect(responses[1]).not.toHaveProperty('error')
 
@@ -319,7 +321,7 @@ describe('across a batch, the news is what gives way', () => {
     const responses = await answerWithinBody(
       [call(1, 'read_page', { pageId: 'page-1' }), call(2, 'write_page', writePage)],
       (request, budgetRemaining, ceilingRemaining) =>
-        dispatch(request, caller, 'r-1', budgetRemaining, ceilingRemaining),
+        dispatch(request, caller, 'r-1', budgetRemaining, ceilingRemaining, true, false),
     )
     expect(root(answered(responses[1]))).toHaveProperty('lately')
   })
@@ -344,7 +346,7 @@ describe('across a batch, the news is what gives way', () => {
     const responses = await answerWithinBody(
       [call(1, 'read_page', { pageId: 'page-1' }), call(2, 'read_page', { pageId: 'page-2' })],
       (request, budgetRemaining, ceilingRemaining) =>
-        dispatch(request, caller, 'r-1', budgetRemaining, ceilingRemaining),
+        dispatch(request, caller, 'r-1', budgetRemaining, ceilingRemaining, true, false),
     )
     expect(responses[1]).toMatchObject({ id: 2, error: { code: -32000 } })
   })
@@ -433,5 +435,50 @@ describe('a batch stops asking for the news before the waiting spends it', () =>
   it('does not ask at all when the invocation is nearly over', async () => {
     const { documents } = await runBatch(20, 4_000)
     expect(documents.every((d) => d === 'without')).toBe(true)
+  })
+})
+
+/**
+ * Through the endpoint itself: a request sent alone is told when the news did
+ * not come, and the requests of a batch are not (#150).
+ *
+ * In a batch a note would be room a later answer may need to confirm a write
+ * that already ran, and the later answers' sizes cannot be known in advance —
+ * so a batch is answered as it was before, and that silence is the stated
+ * limit of this change.
+ */
+describe('only a request sent alone is told the news is missing', () => {
+  const nulled = () => ({
+    writePage: { pageId: 'page-9', revisionId: 'revision-9', created: true, lately: null },
+  })
+  const send = async (body: unknown, msLeft = 30_000) => {
+    callAppSync.mockResolvedValue(nulled())
+    const response = await handler(
+      {
+        requestContext: { http: { method: 'POST' } },
+        headers: { authorization: 'Bearer alk_test' },
+        body: JSON.stringify(body),
+      },
+      { getRemainingTimeInMillis: () => msLeft },
+    )
+    return JSON.parse(String((response as { body?: string }).body)) as unknown
+  }
+
+  it('notes it on a single call', async () => {
+    const answer = await send(call(1, 'write_page', writePage))
+    expect(root(answered(answer)).lately).toEqual(missing(LATELY_MISSING_NOT_READ))
+  })
+
+  it('notes that there was no time, on a single call made late in the invocation', async () => {
+    const answer = await send(call(1, 'write_page', writePage), 1_000)
+    expect(root(answered(answer)).lately).toEqual(missing(LATELY_MISSING_NO_TIME))
+  })
+
+  it('adds nothing to the answers of a batch, and confirms every write', async () => {
+    const answers = (await send([call(1, 'write_page', writePage), call(2, 'write_page', writePage)])) as unknown[]
+    expect(answers).toHaveLength(2)
+    for (const answer of answers) {
+      expect(root(answered(answer))).toMatchObject({ pageId: 'page-9', revisionId: 'revision-9', lately: null })
+    }
   })
 })

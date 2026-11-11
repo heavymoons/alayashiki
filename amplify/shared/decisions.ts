@@ -2094,7 +2094,7 @@ export const LATELY_MISSING_NOT_READ =
 
 /** Where the same news is, for the agent that was told it did not get it. */
 export const LATELY_MISSING_READ_WITH =
-  'list_pages with list: recent lists the same pages, and list_keywords the vocabulary'
+  'list_pages with list: recent lists the recent changes, deletions included, and list_keywords the vocabulary'
 
 /**
  * The same answer with a note where the block should have been, so that a

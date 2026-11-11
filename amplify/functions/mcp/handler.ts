@@ -306,13 +306,21 @@ const failure = (id: unknown, code: number, message: string) => ({
  * of what was promised — the block can never cost a caller the confirmation of
  * a write that already happened.
  *
- * Nor is it dropped silently (#150). Where a block should have been and is not
- * — taken off here, not asked for because the batch had no time, or left null
- * by the resolver — the answer says so, and says where the same news is read.
- * The note gives way exactly as the block does: one that would not fit is left
- * off and logged, because the confirmation still comes first.
+ * Nor is it dropped silently when the request came alone (#150). Where a block
+ * should have been and is not — taken off here, not asked for because there was
+ * no time, or left null by the resolver — the answer says so, and says where
+ * the news is read instead. The note gives way exactly as the block does: one
+ * that would not fit is left off and logged, because the confirmation comes
+ * first. In a batch there is no note at all: it would spend room a later
+ * answer may need, and the later answers' sizes are not known here.
  */
-const deliverable = (id: unknown, value: unknown, ceilingRemaining: number, askForLately: boolean) => {
+const deliverable = (
+  id: unknown,
+  value: unknown,
+  ceilingRemaining: number,
+  askForLately: boolean,
+  alone: boolean,
+) => {
   const lighter = withoutLately(value)
   const full = result(id, { content: toolContent(value) })
   // Asked before anything is measured, and that order is the whole of the cost
@@ -327,6 +335,7 @@ const deliverable = (id: unknown, value: unknown, ceilingRemaining: number, askF
     // never carries one, which is what keeps `read_page` on the path above:
     // unchanged and unmeasured. What is measured is a write's answer with a
     // two-sentence note on it.
+    if (!alone) return full
     const reason = askForLately ? LATELY_MISSING_NOT_READ : LATELY_MISSING_NO_TIME
     const noted = withLatelyMissing(value, reason)
     if (!noted) return full
@@ -346,7 +355,7 @@ const deliverable = (id: unknown, value: unknown, ceilingRemaining: number, askF
   if (payloadCost(full) <= ceilingRemaining) return full
 
   const trimmed = result(id, { content: toolContent(lighter) })
-  const noted = withLatelyMissing(lighter, LATELY_MISSING_SIZE)
+  const noted = alone ? withLatelyMissing(lighter, LATELY_MISSING_SIZE) : undefined
   const withNote = noted ? result(id, { content: toolContent(noted) }) : undefined
   const answer = withNote && payloadCost(withNote) <= ceilingRemaining ? withNote : trimmed
   console.log(
@@ -390,6 +399,13 @@ export const dispatch = async (
    * waiting alone. Defaults to true, which is what a caller with no clock gets.
    */
   askForLately = true,
+  /**
+   * Whether this request is the whole of what was sent, rather than one of a
+   * batch. Only then does a missing block get a note (#150): in a batch, a note
+   * on one answer is room a later answer may need to confirm a write that
+   * already ran, and nothing here can know how large the later answers are.
+   */
+  alone = true,
 ): Promise<unknown | null> => {
   const { id, method } = request
 
@@ -470,7 +486,7 @@ export const dispatch = async (
         // Bytes when the tool has them, text otherwise. Every tool answered
         // with text alone until now, which is why an agent could be handed a
         // link to a screenshot and never see the screenshot.
-        return deliverable(id, value, ceilingRemaining, askForLately)
+        return deliverable(id, value, ceilingRemaining, askForLately, alone)
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         // Logged so a failure is diagnosable, and returned as a tool error so the
@@ -599,7 +615,7 @@ export const handler = async (event: FunctionUrlEvent, context?: LambdaContext) 
           JSON.stringify({ event: 'mcp.lately_unaffordable', requestId, callsLeft }),
         )
       }
-      return dispatch(item, caller, requestId, budgetRemaining, ceilingRemaining, affordable)
+      return dispatch(item, caller, requestId, budgetRemaining, ceilingRemaining, affordable, false)
     })
     return responses.length === 0 ? { statusCode: 202, body: '' } : bufferedJson(200, responses)
   }
