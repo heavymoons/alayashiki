@@ -112,6 +112,13 @@ export type WorkspaceIdentity = {
 }
 
 /**
+ * How much of a stored label, project name or purpose is printed. A label is at
+ * most 64 characters when written, which is at most 256 bytes; a row from before
+ * that limit, or one an import carried in, is cut to the same (#113).
+ */
+export const MAX_LABEL_BYTES = 256
+
+/**
  * The paragraph naming *this* alayashiki.
  *
  * An undescribed workspace says so rather than falling back to a default: a
@@ -176,11 +183,15 @@ const identityText = (identity: WorkspaceIdentity | undefined): string[] => {
 
   return [
     ...ref,
-    `Label:        ${identity.label ?? '(unnamed)'}`,
-    `Kept for:     ${audience} (${identity.purpose})${people ? ` — ${people}` : ''}`,
+    // Folded and clamped here as well as refused at the write (#113): a label
+    // saved before that check existed, or carried in by an import, must not
+    // start a line of its own in the instructions. Purpose is an enum when
+    // written, but an archive's is only type-checked, so it is folded too.
+    `Label:        ${identity.label ? oneLine(identity.label, MAX_LABEL_BYTES) : '(unnamed)'}`,
+    `Kept for:     ${audience} (${oneLine(identity.purpose, MAX_LABEL_BYTES)})${people ? ` — ${people}` : ''}`,
     oversize
       ? `Covers:       not shown — this workspace's description is over the ${MAX_WORKSPACE_DESCRIPTION_BYTES}-byte limit`
-      : `Covers:       ${scope.length > 0 ? scope.join(', ') : 'all work'}`,
+      : `Covers:       ${scope.length > 0 ? scope.map((project) => oneLine(project, MAX_LABEL_BYTES)).join(', ') : 'all work'}`,
     '',
     ...(oversize
       ? [
