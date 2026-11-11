@@ -45,9 +45,22 @@ src/middleware.ts  sends a request with no session to the sign-in page
 web UI does two things, both with the caller's own Cognito token from their cookies: the middleware
 checks that there is a session, and the root layout asks the data API who the caller is
 (`getViewer`: their member row, role and language). It has no credentials of its own, fetches no
-other data and makes no access decision. Everything the browser and the MCP endpoint ask for goes
-to the same AppSync API, and authorization is enforced there, once, for both. The browser holds
-the Cognito tokens in cookies the page can read (not `httpOnly`), and never AWS credentials.
+other data and makes no access decision. The browser holds the Cognito tokens in cookies the page
+can read (not `httpOnly`), and never AWS credentials.
+
+**What an operation may do is decided in one place: the data API's resolvers.** Every data
+operation, from the web UI or from an agent, reaches the same AppSync API, and its resolver reads
+the caller's `Member` row and checks that they are active and allowed to do this. The two callers
+arrive differently:
+
+- **The web UI** calls AppSync directly from the browser with the person's Cognito token.
+- **The MCP endpoint** (`amplify/functions/mcp`, a Lambda Function URL) checks the caller at its
+  door first, against DynamoDB: the API key's hash must name a key that is neither revoked nor
+  expired, and its member must be active. A request that fails is refused there and reaches nothing
+  else. Messages of the protocol itself, such as `ping` and `tools/list`, are answered at that
+  door without AppSync. A tool call goes on to AppSync under the function's own IAM role, naming
+  the member the key belongs to; the resolvers take that name only from this role, and decide as
+  they do for a person.
 
 ## Development
 

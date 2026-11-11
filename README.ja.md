@@ -45,9 +45,20 @@ src/middleware.ts  セッションの無いリクエストをサインインの�
 することは2つで、どちらも呼び出した人自身の Cognito トークン（cookie にあるもの）で行います。middleware
 はセッションがあることを確かめ、ルートの layout は data API に呼び出した人が誰かを尋ねます（`getViewer`。
 その人の member 行、role、言語）。サーバーは自分の credentials を持たず、ほかのデータを取りに行かず、
-アクセスの判断もしません。ブラウザと MCP エンドポイントが求めるものはすべて同じ AppSync API に届き、
-認可はそこで、両方に対して一度だけ強制されます。ブラウザは Cognito トークンを、ページから読める cookie
-（`httpOnly` ではない）に持ちます。AWS credentials は持ちません。
+アクセスの判断もしません。ブラウザは Cognito トークンを、ページから読める cookie（`httpOnly` ではない）
+に持ちます。AWS credentials は持ちません。
+
+**ある操作をしてよいかは、1か所で決まります。data API の resolver です。** Web UI からでもエージェント
+からでも、データの操作はすべて同じ AppSync API に届きます。resolver は呼び出した人の `Member` 行を読み、
+active であることと、その操作をしてよいことを確かめます。2つの呼び出し側は、届き方が違います。
+
+- **Web UI** は、ブラウザから、その人の Cognito トークンで AppSync を直接呼びます。
+- **MCP エンドポイント**（`amplify/functions/mcp`、Lambda Function URL）は、まず入口で、DynamoDB を見て
+  呼び出し側を確かめます。API キーのハッシュが、失効しておらず期限も切れていないキーを指すこと、
+  そのキーの member が active であることです。満たさない要求はそこで拒み、ほかのどこにも届きません。
+  `ping` や `tools/list` のようなプロトコルそのもののメッセージは、その入口で AppSync を使わずに答えます。
+  ツールの呼び出しは、関数自身の IAM role で AppSync へ進み、キーの持ち主の member を名指しします。
+  resolver はその名指しをこの role からだけ受け取り、人に対するのと同じように判断します。
 
 ## 開発
 
