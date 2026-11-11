@@ -111,4 +111,10 @@ describe('the seed pages', () => {
     const linked = new Set(extractKeywords(home.content))
     for (const page of SEED_PAGES.slice(1)) expect(linked).toContain(normalizeName(page.title))
   })
+
+  it('say, in the rules, how to write another tracker’s number without linking an issue here (#170)', () => {
+    const rules = SEED_PAGES.find((page) => page.title === '規約')!
+    expect(rules.content).toContain('`owner/repo#12`')
+    expect(extractKeywords(rules.content).filter((keyword) => keyword.startsWith('#'))).toEqual([])
+  })
 })
