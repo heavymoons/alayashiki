@@ -37,10 +37,15 @@ type Version = {
 }
 
 export type S3Event = {
-  operation: 'put' | 'copy' | 'head' | 'get' | 'delete' | 'list'
+  /** `list` is `ListObjectVersions`; `listObjects` is `ListObjectsV2`. */
+  operation: 'put' | 'copy' | 'head' | 'get' | 'delete' | 'list' | 'listObjects'
   key: string
   /** Set on a listing, where there is no one key. */
   prefix?: string
+  /** A `ListObjectsV2` asked to carry on from this token. */
+  continuationToken?: string
+  /** The keys a `ListObjectsV2` answered with, filled in once it has answered. */
+  listed?: string[]
 }
 
 export type FakeS3 = {
@@ -172,6 +177,53 @@ export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
     )
   }
 
+  /**
+   * One page of `ListObjectsV2`: the current version of every key under the
+   * prefix that has one, in key order, and a token to carry on from.
+   *
+   * The token is opaque to the caller, as S3's is; here it is the last key
+   * answered, so carrying on from it is "after that key" — which is also what
+   * makes a token saved across invocations good for as long as the caller
+   * keeps it. A token this fake did not mint is refused.
+   */
+  const listObjects = (
+    prefix: string,
+    token: string | null,
+    startAfter: string | null,
+    maxKeys: number,
+  ): { body: string; keys: string[] } => {
+    let after: string | null = startAfter
+    if (token !== null) {
+      const decoded = Buffer.from(token, 'base64url').toString('utf8')
+      if (!decoded.startsWith('after:')) throw new Error(`InvalidArgument: not a continuation token: ${token}`)
+      after = decoded.slice('after:'.length)
+    }
+    const live = [...store.entries()]
+      .filter(([key, versions]) => key.startsWith(prefix) && versions.at(-1) && !versions.at(-1)!.deleteMarker)
+      .map(([key, versions]) => ({ key, version: versions.at(-1)! }))
+      .filter(({ key }) => after === null || Buffer.compare(Buffer.from(key), Buffer.from(after)) > 0)
+      .sort((a, b) => Buffer.compare(Buffer.from(a.key), Buffer.from(b.key)))
+    const page = live.slice(0, maxKeys)
+    const truncated = live.length > page.length
+    const next = truncated ? Buffer.from(`after:${page.at(-1)!.key}`).toString('base64url') : undefined
+    const rows = page.map(
+      ({ key, version }) =>
+        `<Contents><Key>${escapeXml(key)}</Key><LastModified>${version.lastModified}</LastModified>` +
+        `<ETag>${escapeXml(version.etag).replace(/"/g, '&quot;')}</ETag><Size>${version.body.length}</Size>` +
+        '<StorageClass>STANDARD</StorageClass></Contents>',
+    )
+    const body =
+      '<?xml version="1.0" encoding="UTF-8"?>' +
+      '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' +
+      `<Name>${escapeXml(bucket)}</Name><Prefix>${escapeXml(prefix)}</Prefix>` +
+      `<KeyCount>${page.length}</KeyCount><MaxKeys>${maxKeys}</MaxKeys><IsTruncated>${truncated}</IsTruncated>` +
+      (token !== null ? `<ContinuationToken>${escapeXml(token)}</ContinuationToken>` : '') +
+      (next ? `<NextContinuationToken>${next}</NextContinuationToken>` : '') +
+      rows.join('') +
+      '</ListBucketResult>'
+    return { body, keys: page.map(({ key }) => key) }
+  }
+
   const handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1')
     // Path style: `/{bucket}/{key}`, which is what an IP-address endpoint gets.
@@ -186,15 +238,33 @@ export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
           : request.method === 'GET'
             ? url.searchParams.has('versions')
               ? 'list'
-              : 'get'
+              : url.searchParams.get('list-type') === '2'
+                ? 'listObjects'
+                : 'get'
             : request.headers['x-amz-copy-source']
               ? 'copy'
               : 'put'
 
     const event: S3Event = { operation, key }
-    if (operation === 'list') event.prefix = url.searchParams.get('prefix') ?? ''
+    if (operation === 'list' || operation === 'listObjects') event.prefix = url.searchParams.get('prefix') ?? ''
+    const token = url.searchParams.get('continuation-token')
+    if (operation === 'listObjects' && token !== null) event.continuationToken = token
     events.push(event)
     await fake.onRequest?.(event)
+
+    if (operation === 'listObjects') {
+      const requested = Number(url.searchParams.get('max-keys') ?? 1000)
+      const { body, keys } = listObjects(
+        url.searchParams.get('prefix') ?? '',
+        token,
+        url.searchParams.get('start-after'),
+        Math.min(requested, fake.pageSize ?? requested),
+      )
+      event.listed = keys
+      response.writeHead(200, { 'content-type': 'application/xml' })
+      response.end(body)
+      return
+    }
 
     if (operation === 'list') {
       const requested = Number(url.searchParams.get('max-keys') ?? 1000)

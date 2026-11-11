@@ -182,7 +182,7 @@ export const PageFiles = ({
           </button>
         </p>
       ) : null}
-      <p className="hint">{t('files.notInExport')}</p>
+      <p className="hint">{t('files.inExport')}</p>
       <label>
         {t(busy ? 'files.uploading' : 'files.upload')}
         <input

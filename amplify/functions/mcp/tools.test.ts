@@ -341,7 +341,7 @@ describe('what each tool tells an agent', () => {
         '[label](alayashiki-file:<fileId>)',
         'Files cannot be deleted yet',
         'never upload a secret',
-        'not included in a workspace export or import archive',
+        'a file whose bytes were never uploaded is not carried',
         'file_url',
       ],
     ],

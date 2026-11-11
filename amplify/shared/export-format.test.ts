@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest'
 import {
   FORMAT_VERSION,
   PRE_WIKI_REFUSAL,
+  isMissingFile,
+  READABLE_FORMAT_VERSIONS,
   markdownIndex,
   nameProblems,
   pageMarkdown,
@@ -13,7 +15,15 @@ import {
   sha256Hex,
   verifyArchive,
 } from './export-format'
-import type { ArchiveCounts, ArchiveName, ArchivePage, ArchiveSequence, Manifest } from './export-format'
+import type {
+  ArchiveCounts,
+  ArchiveFileNotCarried,
+  ArchiveName,
+  ArchivePage,
+  ArchivePageFile,
+  ArchiveSequence,
+  Manifest,
+} from './export-format'
 
 type Files = Map<string, Buffer>
 
@@ -122,6 +132,23 @@ const baseSequences = (): ArchiveSequence[] => [
   { name: 'seeds', completedAt: '2026-10-01T00:00:00.000Z' },
 ]
 
+/** A file on the document, its bytes beside it. */
+const FILE_ID = '0b6f6a2e-3c4d-4e5f-8a9b-0c1d2e3f4a5b'
+const FILE_BYTES = Buffer.from('a screenshot, or near enough\n')
+
+const baseFiles = (): ArchivePageFile[] => [
+  {
+    fileId: FILE_ID,
+    pageId: 'p-doc',
+    name: 'スクリーンショット.png',
+    contentType: 'image/png',
+    sizeBytes: FILE_BYTES.length,
+    createdAt: T,
+    readyAt: T,
+    createdByActorId: 'a',
+  },
+]
+
 const counts = (pages: ArchivePage[], extra: Partial<ArchiveCounts> = {}): ArchiveCounts => ({
   pages: pages.length,
   deletedPages: pages.filter((page) => page.deletedAt).length,
@@ -132,6 +159,9 @@ const counts = (pages: ArchivePage[], extra: Partial<ArchiveCounts> = {}): Archi
   names: 2,
   sequences: 2,
   auditEvents: 1,
+  files: 1,
+  filesNotCarried: 0,
+  filesMissing: 0,
   ...extra,
 })
 
@@ -139,11 +169,23 @@ const counts = (pages: ArchivePage[], extra: Partial<ArchiveCounts> = {}): Archi
 const build = (
   pages: ArchivePage[] = basePages(),
   change: (files: Files, manifest: Manifest) => void = () => undefined,
-  lists: { names?: ArchiveName[]; sequences?: ArchiveSequence[] } = {},
+  lists: {
+    names?: ArchiveName[]
+    sequences?: ArchiveSequence[]
+    files?: ArchivePageFile[]
+    notCarried?: ArchiveFileNotCarried[]
+  } = {},
 ): Files => {
   const files: Files = new Map()
   const names = lists.names ?? baseNames()
   const sequences = lists.sequences ?? baseSequences()
+  const pageFiles = lists.files ?? baseFiles()
+  const notCarried = lists.notCarried ?? []
+  files.set('files.json', Buffer.from(serialise(pageFiles)))
+  files.set('files-not-carried.json', Buffer.from(serialise(notCarried)))
+  for (const file of pageFiles) {
+    files.set(`files/${file.fileId}`, file.fileId === FILE_ID ? FILE_BYTES : Buffer.alloc(file.sizeBytes, 7))
+  }
   files.set('workspace.json', Buffer.from(serialise({ label: 'me', purpose: 'personal' })))
   files.set('audit.json', Buffer.from(serialise([{ eventId: 'e', occurredAt: T, actorId: 'a', action: 'purge' }])))
   files.set('names.json', Buffer.from(serialise(names)))
@@ -158,7 +200,13 @@ const build = (
     completedAt: '2026-10-06T00:00:00.000Z',
     source: { purpose: 'personal' },
     actors: [{ actorId: 'a', member: true }],
-    counts: counts(pages, { names: names.length, sequences: sequences.length }),
+    counts: counts(pages, {
+      names: names.length,
+      sequences: sequences.length,
+      files: pageFiles.length,
+      filesNotCarried: notCarried.length,
+      filesMissing: notCarried.filter((entry) => entry.status === 'ready').length,
+    }),
     files: [],
   }
   change(files, manifest)
@@ -223,7 +271,10 @@ describe('verifyArchive', () => {
       manifest.formatVersion = FORMAT_VERSION + 1
     })
     expect(await problemsOf(files)).toEqual([
-      expect.objectContaining({ path: 'manifest.json', problem: expect.stringMatching(/formatVersion 3 is not one this reader knows/) }),
+      expect.objectContaining({
+        path: 'manifest.json',
+        problem: expect.stringMatching(/^formatVersion 4 is not one this reader knows \(it reads 2 and 3\)/),
+      }),
     ])
   })
 
@@ -463,6 +514,267 @@ describe('verifyArchive', () => {
       page.commentCount = 9
     })
     expect((await problemsOf(files)).length).toBeGreaterThanOrEqual(2)
+  })
+})
+
+describe('files, in version 3 (#165)', () => {
+  const file = (change: Partial<ArchivePageFile> = {}): ArchivePageFile => ({ ...baseFiles()[0]!, ...change })
+  const OTHER_ID = '1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f'
+
+  /** The archive as an exporter from before #165 wrote it: no files.json, no bytes, no file counts. */
+  const versionTwo = (change: (files: Files, manifest: Manifest) => void = () => undefined) =>
+    build(undefined, (all, manifest) => {
+      all.delete('files.json')
+      all.delete('files-not-carried.json')
+      all.delete(`files/${FILE_ID}`)
+      manifest.formatVersion = 2
+      delete manifest.counts.files
+      delete manifest.counts.filesNotCarried
+      delete manifest.counts.filesMissing
+      change(all, manifest)
+    })
+
+  it('writes version 3, and reads 2 and 3', () => {
+    expect(FORMAT_VERSION).toBe(3)
+    expect(READABLE_FORMAT_VERSIONS).toEqual([2, 3])
+  })
+
+  it('passes a version-3 archive with its files.json and each file’s bytes listed', async () => {
+    const files = build()
+    const manifest = JSON.parse(files.get('manifest.json')!.toString('utf8')) as Manifest
+    expect(manifest.files.map((entry) => entry.path)).toEqual(expect.arrayContaining(['files.json', `files/${FILE_ID}`]))
+    expect(await problemsOf(files)).toEqual([])
+  })
+
+  it('passes a version-2 archive, which carries no files', async () => {
+    expect(await problemsOf(versionTwo())).toEqual([])
+  })
+
+  it('refuses file counts on a version-2 manifest', async () => {
+    const files = versionTwo((_all, manifest) => {
+      manifest.counts.files = 0
+    })
+    expect(await problemsOf(files)).toEqual([
+      { path: 'manifest.json', problem: 'counts.files is there, and a version-2 archive carries no files' },
+    ])
+  })
+
+  it('requires files.json, and both file counts, in version 3', async () => {
+    const files = build(undefined, (all, manifest) => {
+      all.delete('files.json')
+      delete manifest.counts.filesNotCarried
+    })
+    const problems = await problemsOf(files)
+    expect(problems).toContainEqual({ path: 'files.json', problem: 'not listed in the manifest' })
+    expect(problems).toContainEqual({
+      path: 'manifest.json',
+      problem: 'counts.filesNotCarried is undefined, not a whole number from 0',
+    })
+  })
+
+  it('names a row whose fields a file could not have been written with', async () => {
+    const rows = [
+      file({ fileId: 'not-a-uuid' }),
+      file({ fileId: OTHER_ID, name: 'two\nlines', contentType: 'Image/PNG', sizeBytes: 0 }),
+      { ...file({ fileId: '2c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f', name: ' padded ' }), createdByActorId: undefined },
+    ] as ArchivePageFile[]
+    const problems = (await problemsOf(build(undefined, undefined, { files: rows }))).filter(
+      (problem) => problem.path === 'files.json',
+    )
+    expect(problems.map((problem) => problem.problem)).toEqual([
+      "file not-a-uuid: fileId is not a UUID, which is what names a file's bytes",
+      `file ${OTHER_ID}: name: a file name is one line, with no control characters in it`,
+      `file ${OTHER_ID}: contentType is "Image/PNG", not as a writer stores it (image/png)`,
+      `file ${OTHER_ID}: sizeBytes is the file's exact size in bytes, at least 1`,
+      'file 2c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f: name has space around it, which a writer trims',
+      'file 2c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f: createdByActorId is missing',
+    ])
+  })
+
+  it('names a fileId that appears twice', async () => {
+    const files = build(undefined, undefined, { files: [file(), file()] })
+    expect(await problemsOf(files)).toContainEqual({ path: 'files.json', problem: `file ${FILE_ID} appears twice` })
+  })
+
+  it('names a file on a page the archive does not carry', async () => {
+    const files = build(undefined, undefined, { files: [file({ pageId: 'p-later' })] })
+    expect(await problemsOf(files)).toEqual([
+      { path: 'files.json', problem: `file ${FILE_ID} belongs to page p-later, which the archive does not carry` },
+    ])
+  })
+
+  it('names a row whose bytes the manifest does not list, and bytes no row names', async () => {
+    const missing = build(undefined, (all) => {
+      all.delete(`files/${FILE_ID}`)
+    })
+    expect(await problemsOf(missing)).toEqual([
+      {
+        path: `files/${FILE_ID}`,
+        problem: `file ${FILE_ID} is in files.json, and its bytes are not listed in the manifest`,
+      },
+    ])
+
+    const orphan = build(undefined, (all) => {
+      all.set(`files/${OTHER_ID}`, Buffer.from('nobody named me'))
+    })
+    expect(await problemsOf(orphan)).toEqual([
+      { path: `files/${OTHER_ID}`, problem: 'listed in the manifest, and no row in files.json names it' },
+    ])
+  })
+
+  it('names bytes listed and not there', async () => {
+    const files = build()
+    files.delete(`files/${FILE_ID}`)
+    expect(await problemsOf(files)).toEqual([
+      { path: `files/${FILE_ID}`, problem: 'listed in the manifest but not in the archive' },
+    ])
+  })
+
+  it('names bytes whose size is not what the row declares', async () => {
+    const files = build(undefined, undefined, { files: [file({ sizeBytes: FILE_BYTES.length + 1 })] })
+    expect(await problemsOf(files)).toEqual([
+      {
+        path: `files/${FILE_ID}`,
+        problem: `size is ${FILE_BYTES.length} bytes; files.json says file ${FILE_ID} is ${FILE_BYTES.length + 1}`,
+      },
+    ])
+  })
+
+  it('names a file count that is not the rows', async () => {
+    const files = build(undefined, (_all, manifest) => {
+      manifest.counts.files = 2
+    })
+    expect(await problemsOf(files)).toEqual([{ path: 'manifest.json', problem: 'counts.files is 2; the archive holds 1' }])
+  })
+
+  it('names a byte changed in a file, as in any other', async () => {
+    const files = build()
+    const changed = Buffer.from(files.get(`files/${FILE_ID}`)!)
+    changed[3] = changed[3]! ^ 1
+    files.set(`files/${FILE_ID}`, changed)
+    expect(await problemsOf(files)).toEqual([
+      expect.objectContaining({ path: `files/${FILE_ID}`, problem: expect.stringMatching(/^sha256 is .*; the manifest says/) }),
+    ])
+  })
+
+  describe('files not carried', () => {
+    const MISSING_ID = '3d3d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f'
+    const NEVER_ID = '4e4d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f'
+    const gap = (change: Partial<ArchiveFileNotCarried> = {}): ArchiveFileNotCarried => ({
+      fileId: MISSING_ID,
+      pageId: 'p-doc',
+      name: 'gone.png',
+      sizeBytes: 40,
+      status: 'ready',
+      reason: 'missing',
+      ...change,
+    })
+    const never = gap({ fileId: NEVER_ID, name: 'never.bin', status: 'pending', reason: 'never-uploaded' })
+
+    it('passes an archive that records them, and hands them back, a ready one being a gap', async () => {
+      const result = await verify(build(undefined, undefined, { notCarried: [gap(), never] }))
+      expect(result.problems).toEqual([])
+      expect(result.ok).toBe(true)
+      expect(result.notCarried).toEqual([gap(), never])
+      expect(result.notCarried.filter(isMissingFile)).toEqual([gap()])
+    })
+
+    it('requires files-not-carried.json in version 3, and counts that are its rows', async () => {
+      const unlisted = build(undefined, (all) => {
+        all.delete('files-not-carried.json')
+      })
+      expect(await problemsOf(unlisted)).toContainEqual({ path: 'files-not-carried.json', problem: 'not listed in the manifest' })
+
+      const miscounted = build(
+        undefined,
+        (_all, manifest) => {
+          manifest.counts.filesMissing = 0
+          manifest.counts.filesNotCarried = 1
+        },
+        { notCarried: [gap(), never] },
+      )
+      expect(await problemsOf(miscounted)).toEqual([
+        { path: 'manifest.json', problem: 'counts.filesNotCarried is 1; the archive holds 2' },
+        { path: 'manifest.json', problem: 'counts.filesMissing is 0; the archive holds 1' },
+      ])
+    })
+
+    it('names a row whose status and reason do not go together, or whose fields are wrong', async () => {
+      const rows = [
+        gap({ reason: 'never-uploaded' }),
+        gap({ fileId: NEVER_ID, status: 'pending', reason: 'missing' }),
+        gap({ fileId: OTHER_ID, reason: 'size-mismatch' }),
+        gap({ fileId: '5f5d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f', foundBytes: 3 }),
+      ]
+      const problems = (await problemsOf(build(undefined, undefined, { notCarried: rows }))).filter(
+        (problem) => problem.path === 'files-not-carried.json',
+      )
+      expect(problems.map((problem) => problem.problem)).toEqual([
+        `file ${MISSING_ID}: is ready, and never-uploaded is only a pending file's reason`,
+        `file ${NEVER_ID}: is pending, and missing is only a ready file's reason (a pending one is never-uploaded)`,
+        `file ${OTHER_ID}: foundBytes is missing`,
+        'file 5f5d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f: has foundBytes, and only a size-mismatch found any',
+      ])
+    })
+
+    it('names one that is also carried, has bytes listed, appears twice, or is on a page not carried', async () => {
+      const files = build(undefined, undefined, {
+        notCarried: [gap({ fileId: FILE_ID }), gap(), gap(), gap({ fileId: NEVER_ID, pageId: 'p-later' })],
+      })
+      expect((await problemsOf(files)).filter((problem) => problem.path === 'files-not-carried.json')).toEqual([
+        { path: 'files-not-carried.json', problem: `file ${FILE_ID} is also in files.json, as carried` },
+        { path: 'files-not-carried.json', problem: `file ${FILE_ID} is said not to be carried, and its bytes are listed` },
+        { path: 'files-not-carried.json', problem: `file ${MISSING_ID} appears twice` },
+        {
+          path: 'files-not-carried.json',
+          problem: `file ${NEVER_ID} belongs to page p-later, which the archive does not carry`,
+        },
+      ])
+    })
+
+    it('says nothing of them for a version-2 archive', async () => {
+      expect((await verify(versionTwo())).notCarried).toEqual([])
+    })
+  })
+
+  describe('with sizeOf, as the import asks before its hold', () => {
+    const sized = (files: Files) => {
+      const read: string[] = []
+      const result = verifyArchive(
+        async (path) => {
+          read.push(path)
+          return files.get(path)
+        },
+        { sizeOf: async (path) => files.get(path)?.length },
+      )
+      return { result, read }
+    }
+
+    it('never reads a file’s bytes, and leaves a changed byte to be found when they are written', async () => {
+      const files = build()
+      const changed = Buffer.from(files.get(`files/${FILE_ID}`)!)
+      changed[3] = changed[3]! ^ 1
+      files.set(`files/${FILE_ID}`, changed)
+      const { result, read } = sized(files)
+      expect((await result).problems).toEqual([])
+      expect(read).not.toContain(`files/${FILE_ID}`)
+      expect(read).toContain('files.json')
+    })
+
+    it('still names bytes that are not there, or not at their size', async () => {
+      const gone = build()
+      gone.delete(`files/${FILE_ID}`)
+      expect((await sized(gone).result).problems).toEqual([
+        { path: `files/${FILE_ID}`, problem: 'listed in the manifest but not in the archive' },
+      ])
+
+      const longer = build()
+      longer.set(`files/${FILE_ID}`, Buffer.concat([FILE_BYTES, Buffer.from('!')]))
+      expect((await sized(longer).result).problems).toContainEqual({
+        path: `files/${FILE_ID}`,
+        problem: `size is ${FILE_BYTES.length + 1} bytes; the manifest says ${FILE_BYTES.length}`,
+      })
+    })
   })
 })
 

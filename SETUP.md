@@ -407,9 +407,11 @@ issue counter — `aws s3 sync` brings that archive to your own disk, and `pnpm 
 there without AWS credentials or a network call. The same archive reads back into a new deployment
 with `import-workspace`, which is how a workspace changes account rather than ends. **Import into the
 new deployment before its seed pages are put in place** (`seedPages`): a seeded deployment is not
-empty, and an import is refused. The steps, and what does not come along with it — the members, the
-API keys, and the files on pages, which no archive carries and whose links name nothing after an
-import — are in [DEVELOPMENT.md](DEVELOPMENT.md#taking-a-workspace-out-and-bringing-it-back).
+empty, and an import is refused. The files on pages come along, bytes and all, except one whose
+bytes were never uploaded. A file whose bytes have gone from the bucket stops the export, naming it,
+unless you tell it to finish without (`acceptMissingFiles`) — and then `pnpm export:verify` calls the
+archive incomplete and exits `3`. The steps, and what does not come along with it — the members, the API
+keys — are in [DEVELOPMENT.md](DEVELOPMENT.md#taking-a-workspace-out-and-bringing-it-back).
 
 **An archive from before the wiki cannot be read back.** Format version 1 carried objects, tasks and
 files, and a deployment that keeps pages refuses it by name. If you want that copy, take it with the

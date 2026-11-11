@@ -1,6 +1,7 @@
 import {
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   ListObjectVersionsCommand,
   PutObjectCommand,
   S3Client,
@@ -12,6 +13,8 @@ import { createHash } from 'node:crypto'
 import { EXPORT_PAGE_READ_ATTEMPTS, WORKSPACE_ID } from '../../shared/constants'
 import {
   AUDIT_PATH,
+  FILES_NOT_CARRIED_PATH,
+  FILES_PATH,
   FORMAT_VERSION,
   MANIFEST_PATH,
   MARKDOWN_INDEX_PATH,
@@ -20,9 +23,12 @@ import {
   WORKSPACE_PATH,
   markdownIndex,
   auditShapeProblems,
+  fileBytesPath,
+  isMissingFile,
   nameProblems,
   nameShapeProblems,
   pageMarkdown,
+  pageFileShapeProblems,
   pageMarkdownPath,
   pagePath,
   pageProblems,
@@ -35,14 +41,17 @@ import type {
   ArchiveAuditEvent,
   ArchiveComment,
   ArchiveCounts,
+  ArchiveFileNotCarried,
   ArchiveName,
   ArchivePage,
+  ArchivePageFile,
   ArchiveRevision,
   ArchiveSequence,
   ArchiveWorkspace,
   Manifest,
   MarkdownEntry,
 } from '../../shared/export-format'
+import { fileKey } from '../../shared/files'
 import { newId } from '../../shared/ids'
 import { workspacePageId } from '../../shared/keys'
 import { extractKeywords } from '../../shared/wikitext'
@@ -64,9 +73,32 @@ const s3 = new S3Client({})
  * **What is written: pages** (#124). Every page, deleted ones included, as one
  * file holding the page, its whole revision chain with the bodies, its whole
  * thread — events and hidden comments too — and when it started linking each
- * keyword; then the name rows and the `Sequence` rows; then what the workspace
- * calls itself and the audit record. The old model — `Object` and its facets,
- * their revisions and the bytes under them — is not exported (#124 §6-3).
+ * keyword; then the files on the pages (#165), each `PageFile` row whose bytes
+ * are in the bucket with those bytes beside it; then the name rows and the
+ * `Sequence` rows; then what the workspace calls itself and the audit record.
+ * The old model — `Object` and its facets, their revisions and the bytes under
+ * them — is not exported (#124 §6-3).
+ *
+ * **A file is carried with its bytes, or not at all.** A `ready` row's bytes
+ * are read from `files/{fileId}`, hashed, and written into the archive. A
+ * `pending` row whose bytes are there at the declared size — an upload nobody
+ * asked `fileUrl` about — is carried as `ready`, leaving the source row as it
+ * was. Every other row is not carried, and is named in
+ * `files-not-carried.json` with the reason:
+ *
+ * - A `pending` row with no bytes (`never-uploaded`), or bytes of another size,
+ *   was never a usable file. It is listed as information and does not stop the
+ *   export: a file that was never uploaded is not a reason to refuse a backup
+ *   of everything else.
+ * - A `ready` row whose bytes are gone (`missing`) or of another size
+ *   (`size-mismatch`) was a usable file, and an archive without it is not the
+ *   backup it would look like. **The export does not reach `exported` with one
+ *   of those** unless it was told to (`acceptMissingFiles`): once every row
+ *   has been looked at, it fails naming every such file, with the hold kept
+ *   and its place saved, so that invoking it again with
+ *   `{ exportId, acceptMissingFiles: true }` finishes it with the gap recorded,
+ *   and `delete` gives it up. `export:verify` calls an archive that records
+ *   one incomplete.
  *
  * **Where the snapshot boundary is.** Writes are not stopped. Each page is read
  * as one state: the page row, then its revisions, comments and keyword rows,
@@ -131,19 +163,34 @@ const EXPORT_ID = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/
 const prefixOf = (exportId: string): string => `exports/${exportId}/`
 const PROGRESS = 'progress.json'
 
-export type ExportEvent = { mode?: string; exportId?: string }
+export type ExportEvent = {
+  mode?: string
+  exportId?: string
+  /**
+   * Finish even though some `ready` files' bytes are missing or of another
+   * size, recording them in `files-not-carried.json`. Given at the start or on
+   * any invocation that carries the export on, and kept from then on.
+   */
+  acceptMissingFiles?: boolean
+}
 
 export type ExportResult = {
   complete: boolean
   mode: 'export' | 'delete'
   exportId: string
   phase: string
-  /** Where an unfinished export stopped: `pages`, `names`, `workspace` or `manifest`. */
+  /** Where an unfinished export stopped: `pages`, `files`, `names`, `workspace` or `manifest`. */
   step?: string
   pagesWritten?: number
   counts?: ArchiveCounts
   versionsDeleted?: number
   released?: boolean
+  /**
+   * On a finished export, every file it did not carry and why, as
+   * `files-not-carried.json` has them. A `ready` one among them is a gap the
+   * export was told to accept.
+   */
+  filesNotCarried?: ArchiveFileNotCarried[]
 }
 
 /**
@@ -327,10 +374,21 @@ type Progress = {
   /** Which invocation saved this, so two saves of the same place are never byte-identical. */
   invocation: string
   savedAt: string
-  step: 'pages' | 'names' | 'workspace' | 'manifest'
+  step: 'pages' | 'files' | 'names' | 'workspace' | 'manifest'
   /** The id of the last page finished. */
   cursor?: string
   within?: Within
+  /** The id of the last `PageFile` row looked at, carried or not. */
+  fileCursor?: string
+  /**
+   * The rows carried so far, in `fileId` order, for `files.json`. Absent on a
+   * place saved by a build from before files were carried.
+   */
+  pageFiles?: ArchivePageFile[]
+  /** The rows not carried so far, in `fileId` order, for `files-not-carried.json`. */
+  notCarried?: ArchiveFileNotCarried[]
+  /** Set once an invocation asked for it, and kept: finish with `ready` files not carried. */
+  acceptMissingFiles?: boolean
   source: Manifest['source']
   files: Record<string, { size: number; sha256: string }>
   /** What the name check and the Markdown index need of every page written. */
@@ -351,6 +409,9 @@ const zeroCounts = (): ArchiveCounts => ({
   names: 0,
   sequences: 0,
   auditEvents: 0,
+  files: 0,
+  filesNotCarried: 0,
+  filesMissing: 0,
 })
 
 const readProgress = async (exportId: string): Promise<Saved | undefined> => {
@@ -421,6 +482,28 @@ const putArchiveFile = async (progress: Progress, path: string, content: string)
     }),
   )
   progress.files[path] = { size: data.length, sha256: digest.digest('hex') }
+}
+
+/**
+ * Writes one file's bytes into the archive, as they were read, and remembers
+ * their size and hash for the manifest. Rewriting the same file on a resume
+ * writes the same bytes, so the place need not say it was done.
+ */
+const putArchiveBytes = async (progress: Progress, path: string, data: Uint8Array): Promise<string> => {
+  const digest = createHash('sha256').update(data)
+  const base64 = digest.copy().digest('base64')
+  await s3.send(
+    new PutObjectCommand({
+      Bucket: bucket(),
+      Key: `${prefixOf(progress.exportId)}${path}`,
+      Body: data,
+      ContentType: 'application/octet-stream',
+      ChecksumSHA256: base64,
+    }),
+  )
+  const sha256 = digest.digest('hex')
+  progress.files[path] = { size: data.length, sha256 }
+  return sha256
 }
 
 const spoolKey = (exportId: string, pageId: string, part: number): string =>
@@ -834,6 +917,123 @@ const spool = async (exportId: string, within: Within, part: SpoolPart): Promise
 }
 
 // ---------------------------------------------------------------------------
+// One file
+// ---------------------------------------------------------------------------
+
+const filesBucket = (): string => table('FILES_BUCKET')
+
+/**
+ * The size of a file's bytes in the bucket, or `undefined` when there are none.
+ *
+ * This function holds `ListBucket`, so a missing key answers 404 here and not
+ * the 403 the objects function sees; a 403 is a grant that is missing, and is
+ * thrown rather than read as "not uploaded".
+ */
+const storedSize = async (fileId: string): Promise<number | undefined> => {
+  try {
+    const head = await s3.send(new HeadObjectCommand({ Bucket: filesBucket(), Key: fileKey(fileId) }))
+    return Number(head.ContentLength ?? 0)
+  } catch (error) {
+    if (isNotFound(error)) return undefined
+    throw error
+  }
+}
+
+const storedBytes = async (fileId: string): Promise<Uint8Array | undefined> => {
+  try {
+    const got = await s3.send(new GetObjectCommand({ Bucket: filesBucket(), Key: fileKey(fileId) }))
+    return (await got.Body?.transformToByteArray()) ?? new Uint8Array()
+  } catch (error) {
+    if (isNotFound(error)) return undefined
+    throw error
+  }
+}
+
+/**
+ * One `PageFile` row, and its bytes, into the archive — or counted as not
+ * carried when there are no bytes to carry.
+ *
+ * **The row is checked before anything is read.** Its fields are held to the
+ * rules `files.json` is verified by, and its page has to be one this archive
+ * carries: pages are read before files, so a file on a page created after the
+ * page step is a file whose page the archive would not have — the same kind of
+ * reading across a write that names disagreeing with pages are, and answered
+ * the same way, by exporting again.
+ *
+ * A file is at most `MAX_PAGE_FILE_BYTES`, so its bytes are read into memory
+ * whole: the function has a GiB, and one file at a time.
+ */
+const exportFile = async (progress: Progress, row: Record<string, unknown>): Promise<void> => {
+  const fileId = String(row.fileId)
+  const where = { exportId: progress.exportId, fileId, pageId: optional(row.pageId) }
+  const archived: ArchivePageFile = compact({
+    fileId,
+    pageId: String(row.pageId),
+    name: String(row.name),
+    contentType: String(row.contentType),
+    sizeBytes: typeof row.sizeBytes === 'number' ? row.sizeBytes : Number(row.sizeBytes),
+    createdAt: String(row.createdAt),
+    readyAt: optional(row.readyAt),
+    createdByActorId: String(row.createdByActorId),
+    createdByAgent: optional(row.createdByAgent),
+  })
+  const broken = pageFileShapeProblems([archived])
+  if (broken.length > 0) {
+    for (const problem of broken) console.error(JSON.stringify({ event: 'export.file_broken', ...where, problem }))
+    throw failure(
+      `file ${fileId}'s row would not verify: ${broken[0]}${broken.length > 1 ? ` (and ${broken.length - 1} more)` : ''}`,
+      { ...where, problems: broken.length },
+    )
+  }
+  if (!progress.pages[archived.pageId]) {
+    throw failure(
+      `file ${fileId} belongs to page ${archived.pageId}, which is not in this archive: the page was created after` +
+        ` the export had read the pages. Invoke { mode: "delete", exportId: "${progress.exportId}" } and export again`,
+      where,
+    )
+  }
+
+  const ready = row.status === 'ready'
+  const notCarried = (found: number | undefined) => {
+    const entry: ArchiveFileNotCarried = compact({
+      fileId,
+      pageId: archived.pageId,
+      name: archived.name,
+      sizeBytes: archived.sizeBytes,
+      status: ready ? ('ready' as const) : ('pending' as const),
+      reason: found !== undefined ? ('size-mismatch' as const) : ready ? ('missing' as const) : ('never-uploaded' as const),
+      foundBytes: found,
+    })
+    ;(progress.notCarried ??= []).push(entry)
+    progress.counts.filesNotCarried = progress.notCarried.length
+    progress.counts.filesMissing = progress.notCarried.filter(isMissingFile).length
+    const event = { event: 'export.file_not_carried', ...where, ...entry }
+    // A pending upload never sent is ordinary; anything else is bytes that went
+    // missing or arrived wrong, and somebody should look.
+    if (entry.reason !== 'never-uploaded') console.error(JSON.stringify(event))
+    else console.log(JSON.stringify(event))
+  }
+
+  if (!ready) {
+    const size = await storedSize(fileId)
+    if (size !== archived.sizeBytes) return notCarried(size)
+  }
+  const data = await storedBytes(fileId)
+  if (!data) return notCarried(undefined)
+  if (data.length !== archived.sizeBytes) return notCarried(data.length)
+
+  const sha256 = await putArchiveBytes(progress, fileBytesPath(fileId), data)
+  ;(progress.pageFiles ??= []).push(archived)
+  progress.counts.files = (progress.counts.files ?? 0) + 1
+  if (!progress.actors.includes(archived.createdByActorId)) {
+    progress.actors = [...progress.actors, archived.createdByActorId].sort()
+  }
+  console.log(
+    JSON.stringify({ event: 'export.file_carried', ...where, sizeBytes: data.length, sha256, wasPending: !ready }),
+  )
+}
+
+// ---------------------------------------------------------------------------
 // The run
 // ---------------------------------------------------------------------------
 
@@ -843,7 +1043,7 @@ const spool = async (exportId: string, within: Within, part: SpoolPart): Promise
  * The checks that need no hold come first, so that a refusal for them leaves
  * nothing behind. Then the hold, and only then anything in the bucket.
  */
-const beginExport = async (deadline: number, owner: string): Promise<ExportResult> => {
+const beginExport = async (deadline: number, owner: string, acceptMissingFiles: boolean): Promise<ExportResult> => {
   const workspace = await readWorkspace()
   if (!workspace) throw refuse('this deployment has no Workspace row')
   if (workspace.purpose !== 'personal') {
@@ -886,7 +1086,9 @@ const beginExport = async (deadline: number, owner: string): Promise<ExportResul
     throw error
   }
 
-  return withLease(exportId, owner, () => beginHeld(exportId, startedAt, workspace, deadline, owner))
+  return withLease(exportId, owner, () =>
+    beginHeld(exportId, startedAt, workspace, deadline, owner, acceptMissingFiles),
+  )
 }
 
 /**
@@ -901,6 +1103,7 @@ const beginHeld = async (
   workspace: Record<string, unknown>,
   deadline: number,
   owner: string,
+  acceptMissingFiles: boolean,
 ): Promise<ExportResult> => {
   const progress: Progress = {
     exportId,
@@ -915,15 +1118,84 @@ const beginHeld = async (
     }),
     files: {},
     pages: {},
+    pageFiles: [],
+    notCarried: [],
     actors: [],
     counts: zeroCounts(),
   }
   const etag = await saveProgress(progress, undefined)
   console.log(JSON.stringify({ event: 'export.started', exportId }))
-  return proceed({ progress, etag }, deadline, owner)
+  return proceed({ progress, etag }, deadline, owner, acceptMissingFiles)
 }
 
-const continueExport = async (exportId: string, deadline: number, owner: string): Promise<ExportResult> => {
+/**
+ * The answer to an export that has already finished, read back from the
+ * archive it wrote.
+ *
+ * The answer that finished it can be lost — a dropped connection, a client
+ * that timed out — and the way to recover is to invoke again with the same
+ * exportId. That second answer has to say what the first one said, above all
+ * which files the archive does not carry: an export completed with
+ * `acceptMissingFiles` that answers a retry with a bare `complete: true` reads
+ * as a whole backup, and the gap is found only when somebody restores from it.
+ *
+ * Read from the manifest and `files-not-carried.json`, not from the place file:
+ * those are what was delivered, the ones an import will read, and the place is
+ * only how this function got there.
+ */
+const finishedAnswer = async (exportId: string): Promise<ExportResult> => {
+  const manifest = await readArchiveJson<Manifest>(exportId, MANIFEST_PATH)
+  if (!manifest) {
+    throw failure(
+      `export ${exportId} is recorded as exported, but its manifest is not in the bucket; ` +
+        `invoke { mode: "delete", exportId: "${exportId}" } and export again`,
+      { exportId, reason: 'manifest-missing' },
+    )
+  }
+  const listed = manifest.files.some((file) => file.path === FILES_NOT_CARRIED_PATH)
+  const notCarried = listed
+    ? ((await readArchiveJson<ArchiveFileNotCarried[]>(exportId, FILES_NOT_CARRIED_PATH)) ?? [])
+    : []
+  if (listed && notCarried.length !== (manifest.counts.filesNotCarried ?? 0)) {
+    throw failure(
+      `export ${exportId}'s ${FILES_NOT_CARRIED_PATH} does not match its manifest; ` +
+        `invoke { mode: "delete", exportId: "${exportId}" } and export again`,
+      { exportId, reason: 'not-carried-mismatch' },
+    )
+  }
+  const missing = notCarried.filter(isMissingFile)
+  if (missing.length > 0) {
+    console.error(
+      JSON.stringify({ event: 'export.finished_incomplete', exportId, filesMissing: missing.length }),
+    )
+  }
+  return {
+    complete: true,
+    mode: 'export',
+    exportId,
+    phase: 'exported',
+    counts: manifest.counts,
+    ...(notCarried.length > 0 ? { filesNotCarried: notCarried } : {}),
+  }
+}
+
+/** A JSON file of this export's archive, or undefined when it is not there. */
+const readArchiveJson = async <T,>(exportId: string, path: string): Promise<T | undefined> => {
+  try {
+    const got = await s3.send(new GetObjectCommand({ Bucket: bucket(), Key: `${prefixOf(exportId)}${path}` }))
+    return JSON.parse((await got.Body?.transformToString('utf-8')) ?? '') as T
+  } catch (error) {
+    if (isNotFound(error)) return undefined
+    throw error
+  }
+}
+
+const continueExport = async (
+  exportId: string,
+  deadline: number,
+  owner: string,
+  acceptMissingFiles: boolean,
+): Promise<ExportResult> => {
   const hold = holdOf(await readWorkspace())
   if (!hold || hold.transferId !== exportId || hold.transferKind !== 'export') {
     throw refuse(
@@ -932,9 +1204,7 @@ const continueExport = async (exportId: string, deadline: number, owner: string)
       { reason: 'not-held', exportId, hold },
     )
   }
-  if (hold.transferPhase === 'exported') {
-    return { complete: true, mode: 'export', exportId, phase: 'exported' }
-  }
+  if (hold.transferPhase === 'exported') return finishedAnswer(exportId)
   if (hold.transferPhase === 'deleting') {
     throw refuse(
       `export ${exportId} is being deleted; invoke { mode: "delete", exportId: "${exportId}" } to finish that`,
@@ -994,11 +1264,16 @@ const continueExport = async (exportId: string, deadline: number, owner: string)
     throw error
   }
 
-  return withLease(exportId, owner, () => continueHeld(exportId, deadline, owner))
+  return withLease(exportId, owner, () => continueHeld(exportId, deadline, owner, acceptMissingFiles))
 }
 
 /** The rest of a resumed export, once this invocation holds the lease. */
-const continueHeld = async (exportId: string, deadline: number, owner: string): Promise<ExportResult> => {
+const continueHeld = async (
+  exportId: string,
+  deadline: number,
+  owner: string,
+  acceptMissingFiles: boolean,
+): Promise<ExportResult> => {
   const saved = await readProgress(exportId)
   if (!saved) {
     // The hold says the export is part-way, and the only record of how far is
@@ -1011,7 +1286,7 @@ const continueHeld = async (exportId: string, deadline: number, owner: string): 
     )
   }
   saved.progress.invocation = owner
-  return proceed(saved, deadline, owner)
+  return proceed(saved, deadline, owner, acceptMissingFiles)
 }
 
 const suspended = (progress: Progress, written: number): ExportResult => {
@@ -1055,10 +1330,20 @@ const queryAll = async (variable: string, partition: Record<string, string>): Pr
  * The clock is read after each page, never before, so every invocation moves
  * by at least one unit.
  */
-const proceed = async (saved: Saved, deadline: number, owner: string): Promise<ExportResult> => {
+const proceed = async (
+  saved: Saved,
+  deadline: number,
+  owner: string,
+  acceptMissingFiles: boolean,
+): Promise<ExportResult> => {
   const { progress } = saved
   let etag = saved.etag
   let written = 0
+  // Kept once asked for, so a later invocation without the flag does not undo it.
+  if (acceptMissingFiles && !progress.acceptMissingFiles) {
+    progress.acceptMissingFiles = true
+    console.log(JSON.stringify({ event: 'export.accept_missing_files', exportId: progress.exportId }))
+  }
 
   const save = async () => {
     await assertStillExporting(progress.exportId, owner)
@@ -1105,8 +1390,65 @@ const proceed = async (saved: Saved, deadline: number, owner: string): Promise<E
       }
       if (!listing.LastEvaluatedKey) break
     }
-    progress.step = 'names'
+    progress.step = 'files'
     progress.cursor = undefined
+    // A place saved by an earlier build has neither, and they are counted from here.
+    progress.pageFiles ??= []
+    progress.notCarried ??= []
+    progress.counts.files ??= 0
+    progress.counts.filesNotCarried ??= 0
+    progress.counts.filesMissing ??= 0
+    await save()
+    if (Date.now() >= deadline) return suspended(progress, written)
+  }
+
+  if (progress.step === 'files') {
+    /*
+     * Every `PageFile` row, one at a time, from the last one looked at.
+     *
+     * After the pages, so that a row can be held to naming a page the archive
+     * carries. Each row is one unit: its bytes are read, hashed and written,
+     * the place saved past it, and only then is the clock read. A resume after
+     * a file was written and before its place was saved writes the same bytes
+     * to the same key again, which is the same file.
+     */
+    for (;;) {
+      const listing = await db.send(
+        new QueryCommand({
+          TableName: table('PAGE_FILE_TABLE'),
+          KeyConditionExpression: 'workspaceId = :ws',
+          ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+          ConsistentRead: true,
+          ExclusiveStartKey: progress.fileCursor ? { workspaceId: WORKSPACE_ID, fileId: progress.fileCursor } : undefined,
+          Limit: READ_PAGE,
+        }),
+      )
+      for (const row of (listing.Items ?? []) as Record<string, unknown>[]) {
+        await exportFile(progress, row)
+        progress.fileCursor = String(row.fileId)
+        await save()
+        if (Date.now() >= deadline) return suspended(progress, written)
+      }
+      if (!listing.LastEvaluatedKey) break
+    }
+    /*
+     * Every row has been looked at. A `ready` file whose bytes were not there
+     * whole stops the export here unless it was told to go on, naming every
+     * one: the place is saved past the last row, so invoking again finds the
+     * same answer, and invoking with `acceptMissingFiles` goes on from here.
+     */
+    const notCarried = progress.notCarried ?? []
+    const missing = notCarried.filter(isMissingFile)
+    if (missing.length > 0 && !progress.acceptMissingFiles) throw missingFiles(progress, missing)
+    for (const entry of missing) {
+      console.error(JSON.stringify({ event: 'export.file_missing_accepted', exportId: progress.exportId, ...entry }))
+    }
+    await putArchiveFile(progress, FILES_PATH, serialise(progress.pageFiles ?? []))
+    await putArchiveFile(progress, FILES_NOT_CARRIED_PATH, serialise(notCarried))
+    progress.counts.filesNotCarried = notCarried.length
+    progress.counts.filesMissing = missing.length
+    progress.step = 'names'
+    progress.fileCursor = undefined
     await save()
     if (Date.now() >= deadline) return suspended(progress, written)
   }
@@ -1221,6 +1563,17 @@ const proceed = async (saved: Saved, deadline: number, owner: string): Promise<E
   // beside it for a sync to bring home.
   if (!(await sweepSpool(progress.exportId, deadline))) return suspended(progress, written)
 
+  // A place saved by a build from before files were carried went past `files`
+  // without the step, so the archive has no `files.json` to say it carries
+  // none — and a version-3 manifest without one does not verify.
+  if (progress.pageFiles === undefined || progress.notCarried === undefined) {
+    throw failure(
+      `export ${progress.exportId} was begun by an earlier build that did not carry files, and has no files.json.` +
+        ` Invoke { mode: "delete", exportId: "${progress.exportId}" } and export again`,
+      { exportId: progress.exportId },
+    )
+  }
+
   // The manifest is last, and its presence is what says the archive is whole.
   const members = new Map(
     (await queryAll('MEMBER_TABLE', { workspaceId: WORKSPACE_ID })).map((row) => [String(row.memberId), row]),
@@ -1284,7 +1637,46 @@ const proceed = async (saved: Saved, deadline: number, owner: string): Promise<E
     phase: 'exported',
     pagesWritten: written,
     counts: manifest.counts,
+    ...(progress.notCarried.length > 0 ? { filesNotCarried: progress.notCarried } : {}),
   }
+}
+
+/**
+ * The failure that stops an export with `ready` files it could not carry,
+ * naming every one — with its page's title, which the place already has — and
+ * saying the two ways on. Each is logged as well, one line per file, so that
+ * a log search finds the file rather than a sentence that mentions it.
+ */
+const missingFiles = (progress: Progress, missing: ArchiveFileNotCarried[]): Error => {
+  for (const entry of missing) {
+    console.error(
+      JSON.stringify({
+        event: 'export.file_missing',
+        exportId: progress.exportId,
+        ...entry,
+        pageTitle: progress.pages[entry.pageId]?.title,
+      }),
+    )
+  }
+  const described = missing.map((entry) => {
+    const title = progress.pages[entry.pageId]?.title
+    const why =
+      entry.reason === 'size-mismatch'
+        ? `size mismatch: the bucket holds ${String(entry.foundBytes)} bytes`
+        : 'missing: no bytes at files/' + entry.fileId
+    return (
+      `file ${entry.fileId} ${JSON.stringify(entry.name)} (${entry.sizeBytes} bytes) on page ${entry.pageId}` +
+      `${title !== undefined ? ` ${JSON.stringify(title)}` : ''}: ${why}`
+    )
+  })
+  return failure(
+    `${missing.length} file(s) marked ready have no usable bytes in the bucket, so this archive would not be a` +
+      ` complete backup: ${described.join('; ')}. The hold stays and the archive has no manifest. Either put the` +
+      ` bytes back, invoke { mode: "delete", exportId: "${progress.exportId}" } and export again; or finish this` +
+      ` archive with them recorded in ${FILES_NOT_CARRIED_PATH} by invoking { mode: "export", exportId:` +
+      ` "${progress.exportId}", acceptMissingFiles: true }`,
+    { kind: 'files-missing', exportId: progress.exportId, files: missing.length },
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -1428,14 +1820,22 @@ export const runExport = async (event: ExportEvent, deadline: number): Promise<E
   if (mode !== 'export') throw refuse(`mode must be export or delete, not ${JSON.stringify(mode)}`)
   // This invocation's name, and nothing else's: it is what the lease is held
   // under and what every check that this is still the writer compares against.
+  if (event.acceptMissingFiles !== undefined && typeof event.acceptMissingFiles !== 'boolean') {
+    throw refuse(`acceptMissingFiles must be true or false, not ${JSON.stringify(event.acceptMissingFiles)}`, {
+      reason: 'bad-accept-missing-files',
+    })
+  }
+  const acceptMissingFiles = event.acceptMissingFiles === true
   const owner = newId()
-  if (event.exportId === undefined) return beginExport(deadline, owner)
-  return continueExport(requireExportId(event.exportId), deadline, owner)
+  if (event.exportId === undefined) return beginExport(deadline, owner, acceptMissingFiles)
+  return continueExport(requireExportId(event.exportId), deadline, owner, acceptMissingFiles)
 }
 
 /**
  * `{ mode: "export" }` starts one and answers with its `exportId`;
  * `{ mode: "export", exportId }` carries it on until `complete: true`;
+ * `acceptMissingFiles: true` on either lets it finish without `ready` files
+ * whose bytes are missing, recording them (see the header);
  * `{ mode: "delete", exportId }` takes it out of the bucket and releases the
  * hold, and is invoked the same way until it says `complete: true`.
  */

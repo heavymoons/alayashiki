@@ -110,7 +110,7 @@ describe.skipIf(!available)('an export of a whole workspace', () => {
 
     const manifest = json<Manifest>(files, 'manifest.json')
     expect(manifest).toMatchObject({
-      formatVersion: 2,
+      formatVersion: 3,
       exportId,
       source: { purpose: 'personal', label: 'mine', workspaceRef: `ref-${fx.suffix}` },
     })
@@ -125,6 +125,9 @@ describe.skipIf(!available)('an export of a whole workspace', () => {
       names: SEED_PAGES.length + 3,
       sequences: 2,
       auditEvents: 0,
+      files: 0,
+      filesNotCarried: 0,
+      filesMissing: 0,
     })
     expect(manifest.actors).toEqual([
       { actorId: OWNER, member: true, role: 'admin', status: 'active', displayName: 'Owner of export', email: 'export@example.com' },
@@ -211,6 +214,12 @@ describe.skipIf(!available)('an export of a whole workspace', () => {
     const before = fx.fake.events.length
     const again = await fx.runExport({ mode: 'export', exportId: referenceId }, Date.now() + 60_000)
     expect(again).toMatchObject({ complete: true, phase: 'exported' })
+    // The same counts the finishing answer had, read back from the manifest,
+    // so a retry after a lost answer still says what the archive holds.
+    expect(again.counts).toEqual(
+      (JSON.parse(archiveOf(fx, referenceId).get('manifest.json')!.toString('utf8')) as { counts: unknown }).counts,
+    )
+    expect(again.filesNotCarried).toBeUndefined()
     expect(fx.fake.events.slice(before).filter((event) => event.operation !== 'head' && event.operation !== 'get')).toEqual([])
   })
 

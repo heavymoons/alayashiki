@@ -89,7 +89,9 @@ export const startDeployment = async (
   const fake = await startFakeS3(bucket)
   const proxy = await startDdbProxy(LOCAL_ENDPOINT)
 
-  const environment = { ...tableEnvironment(suffix), ARTIFACT_BUCKET: bucket }
+  // One bucket for both, as the deployment has: archives under `exports/` and
+  // `imports/`, page files under `files/`.
+  const environment = { ...tableEnvironment(suffix), ARTIFACT_BUCKET: bucket, FILES_BUCKET: bucket }
   const use = () => {
     useLocalEnvironment(environment)
     process.env.AWS_ENDPOINT_URL_S3 = fake.endpoint
@@ -223,6 +225,46 @@ export const setCommentStatus = (d: Deployment, pageId: string, commentSks: stri
 
 export const deletePage = (d: Deployment, page: Written) =>
   d.call('deletePage', { pageId: page.pageId, expectedRevisionId: page.revisionId })
+
+export type Uploaded = { fileId: string; pageId: string }
+
+/**
+ * A file on a page, the way an agent adds one: `requestFileUpload`, then the
+ * `PUT` with the headers it named. `confirm` then asks `fileUrl`, which is what
+ * moves the row to `ready`; without it the row stays `pending` with its bytes
+ * in place. `send: false` stops after the request — a pending row with no bytes.
+ */
+export const uploadFile = async (
+  d: Deployment,
+  pageId: string,
+  name: string,
+  body: Buffer,
+  options: { contentType?: string; send?: boolean; confirm?: boolean } = {},
+): Promise<Uploaded> => {
+  const upload = (await d.call('requestFileUpload', {
+    pageId,
+    name,
+    sizeBytes: body.length,
+    ...(options.contentType ? { contentType: options.contentType } : {}),
+  })) as unknown as Uploaded & { uploadUrl: string; uploadHeaders: { name: string; value: string }[] }
+  if (options.send === false) return { fileId: upload.fileId, pageId }
+  const sent = await fetch(upload.uploadUrl, {
+    method: 'PUT',
+    headers: Object.fromEntries(
+      upload.uploadHeaders.filter((header) => header.name !== 'Content-Length').map((h) => [h.name, h.value]),
+    ),
+    body: new Uint8Array(body),
+  })
+  if (!sent.ok) throw new Error(`the upload of ${name} answered ${sent.status}`)
+  if (options.confirm !== false) await d.query('fileUrl', { fileId: upload.fileId })
+  return { fileId: upload.fileId, pageId }
+}
+
+/** The bytes at `files/{fileId}` in a deployment's bucket, as its current version has them. */
+export const fileBytes = (d: Deployment, fileId: string): Buffer | undefined => {
+  const current = d.fake.versions(`files/${fileId}`).at(-1)
+  return current && !current.deleteMarker ? current.body : undefined
+}
 
 /** What `describeWorkspace` leaves on the row; an export refuses a workspace that is not personal. */
 export const describeWorkspaceRow = async (
@@ -462,6 +504,7 @@ export const IMPORTED_TABLES = [
   'Comment',
   'KeywordStat',
   'Sequence',
+  'PageFile',
 ] as const
 
 /**
