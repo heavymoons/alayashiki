@@ -220,6 +220,15 @@ approval happens inside the workspace.
 An admin approves them at **`/admin/members`**, which lists everyone waiting. Approval creates their
 `Member` row as `member`, and is recorded in `/admin/audit` with who approved whom and when.
 
+**The address shown in that waiting list is unverified, and the person chose it themselves.**
+Anyone can register as a colleague you are about to invite, and because the address becomes the
+username, the real colleague then cannot register with it. Before approving, confirm the person's
+identity through a channel you already trust — in person, a call, a chat account you know is theirs;
+the screen marks the address as unverified and asks you to confirm before it approves. This is a
+stopgap: alayashiki does not verify the address (see *Email verification is deliberately off*
+below). A real fix, an invitation flow or proof of ownership before approval, is tracked in
+[#114](https://github.com/heavymoons/alayashiki/issues/114).
+
 The same page promotes, demotes and bans. The last administrator cannot be demoted or banned — the
 count is checked inside the same transaction that changes the role, so two admins cannot demote each
 other simultaneously and leave the workspace with none.

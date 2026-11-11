@@ -13,7 +13,7 @@ import type { Locale } from '@/../amplify/shared/decisions'
 
 export type { Locale }
 
-const STRINGS = {
+export const STRINGS = {
   en: {
     'nav.notes': 'Notes',
     'nav.tasks': 'Tasks',
@@ -155,6 +155,21 @@ const STRINGS = {
     'page.hide': 'Hide',
     'page.restore': 'Show again',
     'page.create': 'Create this page',
+    'members.unverified': 'Unverified',
+    'members.warnLead':
+      'The address of a person waiting is whatever they typed when signing up. Nobody has verified it.',
+    'members.warnAnyone':
+      'Anyone can sign up with any address, including that of someone you were about to invite.',
+    'members.warnConfirm':
+      'Before approving, confirm through a channel you already trust — in person, a call, a chat account you know is theirs — that this person made this request with this address.',
+    'members.warnAccess':
+      'Approving gives full read and write access to the workspace and lets them issue API keys.',
+    'members.confirmAsk':
+      'Approve {address}? It is unverified — confirm with them through another channel first.',
+    'members.approve': 'Approve',
+    'members.approveCancel': 'Cancel',
+    'members.pendingHint':
+      'Until approved, an account holds no token and reaches nothing. No mail is sent, and that also means nothing here proves who a waiting address belongs to.',
   },
   ja: {
     'nav.notes': 'ノート',
@@ -297,6 +312,21 @@ const STRINGS = {
     'page.hide': '隠す',
     'page.restore': '戻す',
     'page.create': 'このページを作る',
+    'members.unverified': '未検証',
+    'members.warnLead':
+      '承認待ちのアドレスは、サインアップした本人が入力したものです。誰も確かめていません。',
+    'members.warnAnyone':
+      'アドレスは誰でも自由に指定して登録できます。これから招こうとしていた人のアドレスでも同じです。',
+    'members.warnConfirm':
+      '承認する前に、すでに信頼している別の手段（対面、電話、本人のものと分かっているチャットアカウントなど）で、この人がこのアドレスで申請したことを確認してください。',
+    'members.warnAccess':
+      '承認すると、workspace の全データを読み書きでき、API キーも発行できるようになります。',
+    'members.confirmAsk':
+      '{address} を承認しますか？ このアドレスは未検証です。先に別の手段で本人に確認してください。',
+    'members.approve': '承認する',
+    'members.approveCancel': 'やめる',
+    'members.pendingHint':
+      '承認されるまで、このアカウントはトークンを持たず、何にも届きません。メールは送られません。つまりここでは、承認待ちのアドレスが誰のものかは何も証明されていません。',
   },
 } as const
 
