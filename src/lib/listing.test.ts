@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { canLoadMore, empty, errorAfter, isCurrent, settle, type Answer, type Shown } from './listing'
+import { begin, canLoadMore, empty, errorAfter, isCurrent, matches, settle, viewOf, type Answer, type Shown } from './listing'
 
 /*
  * The screen's half of paging one list — the notes, one tab of tasks, a
@@ -310,5 +310,98 @@ describe('the error a list shows after a request settles', () => {
       const touched = errorAfter('kept', worked, startedUnder, current) !== 'kept'
       expect(touched).toBe(isCurrent(startedUnder, current))
     }
+  })
+})
+
+describe('a reload of another list', () => {
+  /** List A, under key a, with a cursor to a second page. */
+  const listA = (): Shown<R> => settle({ ...empty<R>(), key: 'a' }, reset(r('a1', 'a2'), 'a-2'), 1, 1)
+
+  it('starts from nothing: no rows, no cursor, the generation it began under', () => {
+    expect(begin(listA(), 'b', 2)).toEqual({
+      generation: 2,
+      stale: false,
+      key: 'b',
+      list: { items: [], cursor: null },
+    })
+  })
+
+  it('leaves the list as it is for the same key, or for none', () => {
+    const shown = listA()
+    expect(begin(shown, 'a', 2)).toBe(shown)
+    expect(begin(shown, undefined, 2)).toBe(shown)
+  })
+
+  it('shows no row of the old list when the reload fails', () => {
+    const began = begin(listA(), 'b', 2)
+    const after = settle(began, reloadFailed, 2, 2)
+
+    expect(after).toEqual({ generation: 2, stale: true, key: 'b', list: { items: [], cursor: null } })
+  })
+
+  it('drops a late answer for the older generation, then takes the one for the new list', () => {
+    const began = begin(listA(), 'b', 3)
+
+    const late = settle(began, reset(r('a9'), null), 2, 3)
+    expect(late.list.items).toEqual([])
+
+    const answered = settle(late, reset(r('b1'), 'b-2'), 3, 3)
+    expect(answered).toEqual({ generation: 3, stale: false, key: 'b', list: { items: r('b1'), cursor: 'b-2' } })
+  })
+
+  it('keeps the rows, marked stale, when a reload of the same list fails', () => {
+    const began = begin(listA(), 'a', 2)
+    const after = settle(began, reloadFailed, 2, 2)
+
+    expect(after).toEqual({
+      generation: 1,
+      stale: true,
+      key: 'a',
+      list: { items: r('a1', 'a2'), cursor: 'a-2' },
+    })
+  })
+})
+
+describe('matches', () => {
+  it('is true for the key the rows were loaded for', () => {
+    expect(matches({ ...opened(), key: 'a' }, 'a')).toBe(true)
+  })
+
+  it('is true when the screen names no key', () => {
+    expect(matches({ ...opened(), key: 'a' }, undefined)).toBe(true)
+  })
+
+  it('is false for another key', () => {
+    expect(matches({ ...opened(), key: 'a' }, 'b')).toBe(false)
+  })
+
+  it('is false for a list never loaded for a key', () => {
+    expect(matches(empty<R>(), 'a')).toBe(false)
+  })
+})
+
+describe('viewOf', () => {
+  const state = { reloading: false, error: 'boom' as string | null, fetchingMore: false }
+
+  it('shows a list being loaded when the list is for another question', () => {
+    const view = viewOf({ ...opened(), key: 'a', stale: true }, 'b', state)
+    expect(view.items).toEqual([])
+    expect(view.reloading).toBe(true)
+    expect(view.ended).toBe(false)
+    expect(view.error).toBeNull()
+    expect(view.canMore).toBe(false)
+    expect(view.shown.stale).toBe(false)
+    expect(view.shown.list.cursor).toBeNull()
+  })
+
+  it('passes the real values through when the key matches', () => {
+    const shown = { ...opened(), key: 'a' }
+    const view = viewOf(shown, 'a', state)
+    expect(view.shown).toBe(shown)
+    expect(view.items).toEqual(r('a', 'b'))
+    expect(view.reloading).toBe(false)
+    expect(view.ended).toBe(false)
+    expect(view.error).toBe('boom')
+    expect(view.canMore).toBe(true)
   })
 })

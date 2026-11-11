@@ -19,11 +19,12 @@ import { useViewer } from '@/lib/viewer'
  * `listDerivedPages` call, so what a person sees is what an agent asking the
  * same question is told.
  */
-type List = 'open_issues' | 'recent' | 'ancient' | 'longest' | 'prefix'
+type List = 'open_issues' | 'closed_issues' | 'recent' | 'ancient' | 'longest' | 'prefix'
 type PageType = 'document' | 'issue'
 
 const TABS: { list: List; label: MessageKey }[] = [
   { list: 'open_issues', label: 'pages.openIssues' },
+  { list: 'closed_issues', label: 'pages.closedIssues' },
   { list: 'recent', label: 'pages.recent' },
   { list: 'ancient', label: 'pages.ancient' },
   { list: 'longest', label: 'pages.longest' },
@@ -49,6 +50,10 @@ const fetcherFor =
     return { items: data.pages as PageSummary[], cursor: data.cursor }
   }
 
+/** The question a tab asks, so that rows of another one are not shown under it. */
+const keyFor = (list: List, type: PageType, prefix: string) =>
+  `${list}|${list === 'ancient' || list === 'prefix' ? type : ''}|${list === 'prefix' ? prefix : ''}`
+
 export default function Pages() {
   const viewer = useViewer()
   const t = useT()
@@ -57,13 +62,13 @@ export default function Pages() {
   const [typed, setTyped] = useState('')
   /** The prefix last searched for. Until there is one, the prefix tab lists nothing. */
   const [prefix, setPrefix] = useState('')
-  const listing = useListing<PageSummary>('pages')
-  const { reload } = listing
   const waiting = list === 'prefix' && prefix === ''
+  const listing = useListing<PageSummary>('pages', waiting ? undefined : keyFor(list, type, prefix))
+  const { reload } = listing
 
   useEffect(() => {
     if (!viewer || waiting) return
-    void reload(fetcherFor(list, type, prefix))
+    void reload(fetcherFor(list, type, prefix), keyFor(list, type, prefix))
   }, [viewer, list, type, prefix, waiting, reload])
 
   const search = (event: React.FormEvent) => {
@@ -71,7 +76,7 @@ export default function Pages() {
     const next = typed.trim()
     if (next === '') return
     // The same prefix again is a reload, which setting it would not cause.
-    if (next === prefix) void reload(fetcherFor('prefix', type, next))
+    if (next === prefix) void reload(fetcherFor('prefix', type, next), keyFor('prefix', type, next))
     else setPrefix(next)
   }
 

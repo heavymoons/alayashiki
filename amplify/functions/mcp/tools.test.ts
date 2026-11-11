@@ -301,7 +301,7 @@ describe('what each tool tells an agent', () => {
     ['set_comment_status', ['not of the page', 'back to active', 'page_history']],
     ['delete_page', ['page_history', 'read_page with a revisionId']],
     ['page_history', ['one list in time order', 'read_page', 'hidden ones included']],
-    ['list_pages', ['open_issues', 'recent', 'ancient', 'longest', 'prefix', 'since']],
+    ['list_pages', ['open_issues', 'closed_issues', 'recent', 'ancient', 'longest', 'prefix', 'since']],
     ['pages_linking', ['before you start', 'repo:github.com/<owner>/<name>', 'cursor']],
     ['list_keywords', ['vocabulary', 'wanted']],
     ['get_updates', ['since', 'deleted: true', 'list_pages({list: "recent", limit: 1})']],

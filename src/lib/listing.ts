@@ -42,6 +42,16 @@
  * set, {@link canLoadMore} is false, and loading the list again is the only way
  * on.
  *
+ * **A reload of another list starts from nothing.** A reload of the same list —
+ * after a save, or a search for the same prefix again — keeps the rows on screen
+ * until the answer arrives, and keeps them, marked `stale`, when it fails. But a
+ * reload for another question — another tab, another keyword, another page — is
+ * not that list again: its old rows would be read as the answer to the new
+ * question, while it loads and after it fails alike. So a screen names the list
+ * it is reloading with a `key`, and {@link begin} clears the rows and the cursor
+ * when the key is not the one the rows were loaded for. A screen that gives no
+ * key, or the same one, gets the same-list behaviour as before.
+ *
  * No React and no network here, so that a test can walk those sequences without
  * a browser. The screen holds the counter and the state, and brings each answer
  * here.
@@ -58,6 +68,8 @@ export type Shown<T> = {
   generation: number
   /** The last reload under the current generation failed: this list is the one it meant to replace. */
   stale: boolean
+  /** The question this list answers, when the screen names one. See {@link begin}. */
+  key?: string
   list: Listing<T>
 }
 
@@ -74,6 +86,63 @@ export const empty = <T>(): Shown<T> => ({
   stale: false,
   list: { items: [], cursor: null },
 })
+
+/**
+ * What is shown once a reload for `key` has begun under the generation `started`.
+ *
+ * The same list (no key given, or the key it was loaded for) is left as it is:
+ * its rows stay, and stay readable if the reload fails. Another list starts from
+ * nothing, so that the rows of one question are never shown under another.
+ */
+export const begin = <T>(shown: Shown<T>, key: string | undefined, started: number): Shown<T> => {
+  if (key === undefined || key === shown.key) return shown
+  return { generation: started, stale: false, key, list: { items: [], cursor: null } }
+}
+
+/**
+ * Whether what is shown answers the question on screen now.
+ *
+ * {@link begin} clears another question's rows, but only once the reload runs,
+ * and that is in an effect: the selection changes a render before it. For that
+ * render the new tab is chosen and the old list is still the one held, so the
+ * render asks this and shows nothing that fails it. No `expected` key (a screen
+ * with one list) always matches.
+ */
+export const matches = <T>(shown: Shown<T>, expected: string | undefined): boolean =>
+  expected === undefined || shown.key === expected
+
+/**
+ * What a screen draws from a list, given the question on screen now.
+ *
+ * When {@link matches} fails the list is about another question: it is drawn as
+ * a list being loaded (no rows, not ended so *none* is not claimed, reloading so
+ * the buttons wait, no error, no *More*, nothing stale). Otherwise the real
+ * values pass through.
+ */
+export const viewOf = <T>(
+  shown: Shown<T>,
+  expected: string | undefined,
+  state: { reloading: boolean; error: string | null; fetchingMore: boolean },
+) => {
+  if (!matches(shown, expected)) {
+    return {
+      shown: { ...empty<T>(), key: expected } as Shown<T>,
+      items: [] as T[],
+      ended: false,
+      reloading: true,
+      error: null as string | null,
+      canMore: false,
+    }
+  }
+  return {
+    shown,
+    items: shown.list.items,
+    ended: shown.list.cursor === null,
+    reloading: state.reloading,
+    error: state.error,
+    canMore: canLoadMore(shown, { busy: false, reloading: state.reloading }) && !state.fetchingMore,
+  }
+}
 
 /**
  * Whether an answer is about the list on screen: nothing has been reloaded since
@@ -131,6 +200,7 @@ export const settle = <T>(
     return {
       generation: startedUnder,
       stale: false,
+      key: shown.key,
       list: { items: [...answer.page.items], cursor: answer.page.cursor ?? null },
     }
   }

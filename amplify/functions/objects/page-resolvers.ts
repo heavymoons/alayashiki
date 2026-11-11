@@ -548,7 +548,7 @@ const pageHistory = async (deps: PageResolverDeps, event: PageEvent<HistoryArgs>
 }
 
 /** The derived lists #117 §4 names, by the name a caller asks with. */
-export const DERIVED_LISTS = ['open_issues', 'recent', 'ancient', 'longest'] as const
+export const DERIVED_LISTS = ['open_issues', 'closed_issues', 'recent', 'ancient', 'longest'] as const
 
 type ListArgs = {
   list?: string | null
@@ -562,6 +562,7 @@ type ListArgs = {
  * One of the derived lists, or the titles that begin with a prefix.
  *
  * - `open_issues` — the open issues, newest activity first
+ * - `closed_issues` — the closed issues, newest activity first: what was done and decided
  * - `recent` — every change, newest first, deletions included (`deleted`)
  * - `ancient` — the active pages untouched longest, of one `type` (documents
  *   by default; issues for the ones left open and forgotten)
@@ -588,6 +589,10 @@ const listDerivedPages = async (deps: PageResolverDeps, event: PageEvent<ListArg
   switch (list ?? 'prefix') {
     case 'open_issues':
       listing = { by: 'typeStatus', type: 'issue', status: 'active' }
+      descending = true
+      break
+    case 'closed_issues':
+      listing = { by: 'typeStatus', type: 'issue', status: 'inactive' }
       descending = true
       break
     case 'recent':

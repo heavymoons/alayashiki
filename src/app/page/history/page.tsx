@@ -52,7 +52,7 @@ const HistoryBody = () => {
   /** A revision whose change to open with, as a comment posted with it links here. */
   const asked = params.get('revision')
 
-  const history = useListing<Entry>('history')
+  const history = useListing<Entry>('history', pageId === '' ? undefined : pageId)
   const { reload } = history
   const [viewing, setViewing] = useState<Version | null>(null)
   const [from, setFrom] = useState<string | null>(null)
@@ -90,7 +90,7 @@ const HistoryBody = () => {
         }),
       )
       return { items: data.entries.filter((entry): entry is Entry => Boolean(entry)), cursor: data.cursor }
-    })
+    }, pageId)
     // Opened to show one revision's change. The revision says what it was
     // written over, so this does not wait on the list: a comment's revision
     // may be further down the history than its first page reaches.

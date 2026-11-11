@@ -24,8 +24,8 @@ export default function Keywords() {
   const t = useT()
   const [which, setWhich] = useState<Which>('vocabulary')
   const [chosen, setChosen] = useState<string | null>(null)
-  const keywords = useListing<Keyword>('keywords')
-  const linking = useListing<PageSummary>('pages linking')
+  const keywords = useListing<Keyword>('keywords', which)
+  const linking = useListing<PageSummary>('pages linking', chosen ?? undefined)
   const { reload } = keywords
   const { reload: reloadLinking } = linking
 
@@ -41,7 +41,7 @@ export default function Keywords() {
         items: data.keywords.filter((entry): entry is Keyword => Boolean(entry)),
         cursor: data.cursor,
       }
-    })
+    }, which)
   }, [viewer, which, reload])
 
   useEffect(() => {
@@ -52,7 +52,7 @@ export default function Keywords() {
         await client.queries.pagesLinking({ keyword: chosen, limit: 25, ...(cursor ? { cursor } : {}) }),
       )
       return { items: data.pages as PageSummary[], cursor: data.cursor }
-    })
+    }, chosen)
   }, [viewer, chosen, reloadLinking])
 
   if (!viewer) {

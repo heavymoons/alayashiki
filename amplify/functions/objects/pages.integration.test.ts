@@ -671,11 +671,30 @@ describe.skipIf(!available)('the lists', () => {
     expect(titled.pages.map((page) => page.title)).toEqual([`${prefix} long`, `${prefix} short`])
   })
 
+  it('lists the closed issues, newest activity first, and not one that was reopened', async () => {
+    const a = await create(unique('closed a'), 'x', 'issue')
+    const b = await create(unique('closed b'), 'x', 'issue')
+    const reopened = await create(unique('closed then reopened'), 'x', 'issue')
+    await mutate('setPageStatus', { pageId: reopened.pageId, status: 'inactive' })
+    await mutate('setPageStatus', { pageId: reopened.pageId, status: 'active' })
+    await mutate('setPageStatus', { pageId: a.pageId, status: 'inactive' })
+    await mutate('setPageStatus', { pageId: b.pageId, status: 'inactive' })
+
+    const closed = (await query('listDerivedPages', { list: 'closed_issues', limit: 100 })) as unknown as Listed
+    const order = closed.pages.map((page) => page.pageId)
+    expect(order).toContain(a.pageId)
+    expect(order).toContain(b.pageId)
+    expect(order).not.toContain(reopened.pageId)
+    expect(order.indexOf(b.pageId)).toBeLessThan(order.indexOf(a.pageId))
+    expect(closed.pages.every((page) => (page as unknown as { type: string }).type === 'issue')).toBe(true)
+  })
+
   it('refuses a list and a prefix together, neither, an unknown list, and a type where it chooses nothing', async () => {
     expect(await refusedWith(query('listDerivedPages', { list: 'recent', prefix: 'a' }))).toBe('invalid')
     expect(await refusedWith(query('listDerivedPages', {}))).toBe('invalid')
     expect(await refusedWith(query('listDerivedPages', { list: 'popular' }))).toBe('invalid')
     expect(await refusedWith(query('listDerivedPages', { list: 'recent', type: 'issue' }))).toBe('invalid')
+    expect(await refusedWith(query('listDerivedPages', { list: 'closed_issues', type: 'issue' }))).toBe('invalid')
   })
 
   it('carries on from the newest of recent with the feed, and the feed reports a deletion', async () => {
