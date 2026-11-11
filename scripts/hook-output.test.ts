@@ -13,12 +13,11 @@ import {
   realpathSync,
   statSync,
   symlinkSync,
-  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { oneLine } from '../amplify/shared/content'
@@ -171,14 +170,18 @@ type Where = { home?: string; tmp?: string; env?: Record<string, string>; preloa
 
 const run = (mode: string, session = 'hook-output-test', where: Where = {}): Promise<string> =>
   new Promise((resolve, reject) => {
-    const env: NodeJS.ProcessEnv = { ...process.env, HOME: where.home ?? home, TMPDIR: where.tmp ?? temp }
+    // USERPROFILE as well as HOME: on Windows `os.homedir()` reads USERPROFILE,
+    // and the hook would otherwise read and write the real profile.
+    const profile = where.home ?? home
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: profile, USERPROFILE: profile, TMPDIR: where.tmp ?? temp }
     // The state directory follows XDG_STATE_HOME, so the one this test runs
     // under would decide where every case below keeps its cursors.
     delete env.XDG_STATE_HOME
     Object.assign(env, where.env)
     // A preload only for the cases that pretend to be another platform.
     const preload = where.preload ? ['--import', pathToFileURL(where.preload).href] : []
-    const script = new URL('./alayashiki-hook.mjs', import.meta.url).pathname
+    // A path, not a URL's pathname, which on Windows is `/C:/…`.
+    const script = fileURLToPath(new URL('./alayashiki-hook.mjs', import.meta.url))
     const child = spawn(process.execPath, [...preload, script, mode], { env })
     let out = ''
     child.stdout.on('data', (chunk) => (out += chunk))
@@ -669,6 +672,14 @@ register(new URL('./loader.mjs', import.meta.url))
   return preload
 }
 
+/**
+ * On Windows the hook keeps no state (#134 review). Nothing there says who owns
+ * a directory or follows a link the way the checks need, and a Windows ACL
+ * cannot be read from Node without parsing `icacls`, so a state directory that
+ * might be shared — an XDG_STATE_HOME anywhere, a junction under the profile —
+ * cannot be told from a private one. Not keeping state is the side that can be
+ * wrong without harm: every prompt says changes cannot be tracked.
+ */
 describe('on Windows, as far as a preload can make it', () => {
   it('is what the hook sees: win32, no getuid, no O_NOFOLLOW', () => {
     // A file of the hook's name, so the module hook answers its import too.
@@ -685,57 +696,20 @@ process.stdout.write(JSON.stringify([process.platform, typeof process.getuid, 'O
     expect(JSON.parse(seen)).toEqual(['win32', 'undefined', false])
   })
 
-  it('keeps a cursor: no cursor first, then the changes at the next prompt', async () => {
+  it('keeps no state, and says changes cannot be tracked', async () => {
     const where = { ...fresh(), preload: simulate('win32') }
-    const first = await runAs('win-cursor', 'prompt', undefined, where)
-    expect(first).toContain('(no cursor yet, so this is the latest few)')
-    expect(readFileSync(join(stateOf(where.home), hashed(urlOf(), 'win-cursor')), 'utf8')).toBe('!since-latest')
-    const next = await runAs('win-cursor', 'prompt', undefined, where)
-    expect(next).toContain('written after the cursor')
-  })
-
-  it('refuses a state directory that is a link, writes nothing where it points, and uses a real one', async () => {
-    const where = { ...fresh(), preload: simulate('win32') }
-    const decoy = mkdtempSync(join(tmpdir(), 'hook-decoy-'))
-    mkdirSync(join(where.home, '.local', 'state'), { recursive: true })
-    symlinkSync(decoy, stateOf(where.home))
-    const out = await runAs('win-state-link', 'prompt', undefined, where)
+    const out = await runAs('win-none', 'prompt', undefined, where)
     expect(out).toContain('### acme-b: changes cannot be tracked (no writable cursor)')
-    expect(readdirSync(decoy)).toEqual([])
-
-    // Refused for being a link, not for being on Windows.
-    unlinkSync(stateOf(where.home))
-    const real = await runAs('win-state-link', 'prompt', undefined, where)
-    expect(real).toContain('(no cursor yet, so this is the latest few)')
-    expect(readdirSync(stateOf(where.home))).toEqual([hashed(urlOf(), 'win-state-link')])
+    expect(existsSync(join(where.home, '.local'))).toBe(false)
+    expect(readdirSync(where.tmp)).toEqual([])
   })
 
-  it('reads no cursor through a link, and replaces the link rather than writing through it', async () => {
+  it('keeps none in an XDG_STATE_HOME either, which could be anybody\'s', async () => {
     const where = { ...fresh(), preload: simulate('win32') }
-    const dir = stateOf(where.home)
-    mkdirSync(dir, { recursive: true })
-    const decoys = mkdtempSync(join(tmpdir(), 'hook-decoy-'))
-    const cursorDecoy = join(decoys, 'cursor')
-    const markerDecoy = join(decoys, 'marker')
-    writeFileSync(cursorDecoy, '!decoy-since')
-    writeFileSync(markerDecoy, 'decoy')
-    const name = hashed(urlOf(), 'win-file-links')
-    symlinkSync(cursorDecoy, join(dir, name))
-    symlinkSync(markerDecoy, join(dir, `${name}.unreachable`))
-
-    const failed = await runAs('win-file-links', 'prompt', (b) => b.failing.add('list_pages:recent:50'), where)
-    expect(failed).toContain('recent changes could not be read')
-
-    const first = await runAs('win-file-links', 'prompt', undefined, where)
-    expect(first).toContain('(no cursor yet, so this is the latest few)')
-    await runAs('win-file-links', 'prompt', undefined, where)
-    const sinces = callsOf('win-file-links')
-      .filter((c) => c.tool === 'get_updates')
-      .map((c) => c.args.since)
-    expect(sinces).toEqual(['!since-latest'])
-    expect(lstatSync(join(dir, name)).isSymbolicLink()).toBe(false)
-    expect(readFileSync(cursorDecoy, 'utf8')).toBe('!decoy-since')
-    expect(readFileSync(markerDecoy, 'utf8')).toBe('decoy')
+    const shared = mkdtempSync(join(tmpdir(), 'hook-shared-'))
+    const out = await runAs('win-xdg', 'prompt', undefined, { ...where, env: { XDG_STATE_HOME: shared } })
+    expect(out).toContain('### acme-b: changes cannot be tracked (no writable cursor)')
+    expect(readdirSync(shared)).toEqual([])
   })
 })
 

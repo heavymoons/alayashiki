@@ -369,11 +369,19 @@ machine and the line goes away.
 **Version 5 moved the hook's state out of the temporary directory** (#115), into
 `$XDG_STATE_HOME/alayashiki-hook` when `XDG_STATE_HOME` is an absolute path and
 `~/.local/state/alayashiki-hook` otherwise, because a `/tmp` shared with other users let
-any of them make that directory first and own what the hook wrote into it. On Windows the same rule
-puts it under your user profile (`%USERPROFILE%\.local\state\alayashiki-hook` unless
-`XDG_STATE_HOME` says otherwise), and there the hook relies on the profile's ACL — which admits
-only you, SYSTEM and Administrators — rather than checking owners and modes, and still refuses a
-link or junction in place of the directory or of a file in it. Nothing is carried over
+any of them make that directory first and own what the hook wrote into it. The directory and every
+directory above it are checked before use — owned by you or root, and sticky wherever others can
+write — and its files are never read or written through a link.
+
+**On Windows, version 5 keeps no state, so changes are not tracked there.** Every prompt prints
+"changes cannot be tracked (no writable cursor)" and the rest of the hook's output is unchanged.
+The checks above need an owner to compare and a way to open a file without following a link, and
+Windows offers neither to Node; its ACLs cannot be read without parsing `icacls`, and an
+`XDG_STATE_HOME` or a junction can lead to a directory other users can write. Rather than trust a
+location it cannot check, the hook keeps nothing. Version 4 did track changes on Windows, from
+`%LOCALAPPDATA%\Temp`; this is a deliberate loss.
+
+Nothing is carried over
 from the old `alayashiki-hook` under the temporary directory — it is the one somebody else may have
 made — and nothing is deleted from it either. So a session already running when you reinstall
 starts from "no cursor yet" at its next prompt, and from the prompt after that follows changes as
