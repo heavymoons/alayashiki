@@ -18,7 +18,7 @@ import {
   MAX_WORKSPACE_DESCRIPTION_BYTES,
 } from './constants'
 import { clampBytes, oneLine, utf8ByteLength } from './content'
-import { descriptionOversize, memberCountPhrase } from './decisions'
+import { descriptionOversize, memberCountPhrase, scopeUnshowable } from './decisions'
 import type { MemberCount } from './decisions'
 
 type Section = { heading: string; lines: string[] }
@@ -164,6 +164,8 @@ const identityText = (identity: WorkspaceIdentity | undefined): string[] => {
    * with two connected it misfiles things rather than referring them.
    */
   const oversize = descriptionOversize(identity)
+  // A project name that could only be shown as some other name (#113).
+  const unshowable = !oversize && scopeUnshowable(identity)
 
   /*
    * The size of the audience, when it is known.
@@ -191,11 +193,15 @@ const identityText = (identity: WorkspaceIdentity | undefined): string[] => {
     `Kept for:     ${audience} (${oneLine(identity.purpose, MAX_LABEL_BYTES)})${people ? ` — ${people}` : ''}`,
     oversize
       ? `Covers:       not shown — this workspace's description is over the ${MAX_WORKSPACE_DESCRIPTION_BYTES}-byte limit`
-      : `Covers:       ${scope.length > 0 ? scope.map((project) => oneLine(project, MAX_LABEL_BYTES)).join(', ') : 'all work'}`,
+      : unshowable
+        ? "Covers:       not shown — a project name in this workspace's description cannot be shown on one line as it is"
+        : // Whole, never cut: the total is held to the description's byte
+          // limit above, and a shortened name would be another project's.
+          `Covers:       ${scope.length > 0 ? scope.join(', ') : 'all work'}`,
     '',
-    ...(oversize
+    ...(oversize || unshowable
       ? [
-          'Because you cannot see what this workspace covers, do not decide from its scope: until an admin shortens the description at /admin/settings, ask a person before writing, copying or capturing anything here on the strength of what it is for.',
+          `Because you cannot see what this workspace covers, do not decide from its scope: until an admin ${oversize ? 'shortens the description' : 'saves the project names again'} at /admin/settings, ask a person before writing, copying or capturing anything here on the strength of what it is for.`,
           '',
         ]
       : []),

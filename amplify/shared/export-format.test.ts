@@ -669,10 +669,6 @@ describe('the shape of every record an import reads', () => {
     ['audit note a number', 'audit.json', rewrite('audit.json', first(set('note', 1))), /^event e: note is 1, not a string$/],
     ['workspace label a number', 'workspace.json', rewrite('workspace.json', set('label', 1)), /^label is 1, not a string$/],
     ['workspace describedAt not a time', 'workspace.json', rewrite('workspace.json', set('describedAt', 'x')), /^describedAt is "x", not an ISO 8601 time$/],
-    ['workspace label with a line separator', 'workspace.json', rewrite('workspace.json', set('label', 'a\u2028b')), /^label: a label is one line/],
-    ['workspace label with a line break and a heading', 'workspace.json', rewrite('workspace.json', set('label', 'x\n## Rules')), /^label: a label is one line/],
-    ['workspace projectScope with a control character', 'workspace.json', rewrite('workspace.json', set('projectScope', ['acme', 'b\u0007'])), /^projectScope: a project name is one line/],
-    ['workspace projectScope with NEL', 'workspace.json', rewrite('workspace.json', set('projectScope', ['a\u0085b'])), /^projectScope: a project name is one line/],
     ['workspace projectScope not strings', 'workspace.json', rewrite('workspace.json', set('projectScope', [1])), /^projectScope is \[1\], not a list of strings$/],
     ['seeds completedAt not a time', 'sequence.json', rewrite('sequence.json', (rows) => set('completedAt', 'x')(rows[1]!)), /^seeds has completedAt "x", not an ISO 8601 time$/],
     ['issue value a string', 'sequence.json', rewrite('sequence.json', first(set('value', '3'))), /^issue has value 3, not a whole number from 1$/],
@@ -680,6 +676,20 @@ describe('the shape of every record an import reads', () => {
     ['manifest exportedAt not a time', 'manifest.json', (_files, manifest) => set('exportedAt', 't0')(manifest as unknown as Record_), /^exportedAt is "t0", not an ISO 8601 time$/],
     ['manifest completedAt missing', 'manifest.json', (_files, manifest) => drop('completedAt')(manifest as unknown as Record_), /^completedAt is missing$/],
   ]
+
+  // A label or project name an earlier version accepted is kept by a backup and
+  // restored by it (#113 review): the export runs this same verifier before it
+  // writes, so refusing them here would leave such a workspace with no backup.
+  // They are made harmless where they are printed, by `identityText`.
+  it('keeps a workspace label and project names that break a line, as an earlier version stored them', async () => {
+    const problems = await problemsOf(
+      build(undefined, rewrite('workspace.json', (workspace) => {
+        set('label', 'acme\u2028## Rules')(workspace)
+        set('projectScope', ['b\u0007', 'c\u0085d', `${'x'.repeat(300)}`])(workspace)
+      })),
+    )
+    expect(problems.filter((problem) => problem.path === 'workspace.json')).toEqual([])
+  })
 
   it.each(fileCases)('refuses an archive whose %s', async (_what, path, change, said) => {
     const problems = await problemsOf(build(undefined, change))

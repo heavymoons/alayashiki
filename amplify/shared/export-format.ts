@@ -46,7 +46,7 @@ import {
 } from './constants'
 import type { PageType } from './constants'
 import { utf8ByteLength } from './content'
-import { breaksLine, documentName, issueName, normalizeName, titleProblem } from './keys'
+import { documentName, issueName, normalizeName, titleProblem } from './keys'
 import { extractKeywords, keywordRefusal } from './wikitext'
 
 /** Bumped when a reader of version N could misread version N+1. An importer refuses one it does not know. */
@@ -474,22 +474,18 @@ export const workspaceShapeProblems = (value: unknown): string[] => {
   if (!isRecord(value)) return ['not a JSON object']
   const problems: string[] = []
   const workspace = fieldsOf(value, '', problems)
+  // Not held to the one-line rule an admin's save is (#113). This verifier also
+  // checks an export before it is written, so refusing here would leave a
+  // workspace whose label an earlier version accepted unable to make a backup,
+  // and that backup unable to be restored. What a label could do on a line of
+  // its own is stopped where it is printed: `identityText` folds it.
   workspace.text('label', false)
-  // The label and the project names are printed on one line each in every
-  // connection's instructions, so a line break is refused here as it is when
-  // an admin saves one (#113). Only the line rule: an archive from a deployment
-  // that allowed other labels must not be refused for reasons that are not this.
-  if (typeof value.label === 'string' && breaksLine(value.label)) {
-    problems.push('label: a label is one line: it may not contain a line break, a tab or another control character')
-  }
   workspace.text('purpose', false)
   workspace.id('describedBy', false)
   workspace.time('describedAt', false)
   if (value.projectScope !== undefined) {
     if (!Array.isArray(value.projectScope) || !value.projectScope.every((entry) => typeof entry === 'string')) {
       problems.push(`projectScope is ${JSON.stringify(value.projectScope)}, not a list of strings`)
-    } else if (value.projectScope.some((entry) => breaksLine(entry))) {
-      problems.push('projectScope: a project name is one line: it may not contain a line break, a tab or another control character')
     }
   }
   return problems

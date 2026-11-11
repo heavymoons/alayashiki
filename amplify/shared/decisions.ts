@@ -2444,13 +2444,18 @@ export const validateWorkspaceDescription = (input: {
   purpose: string
   projectScope: readonly string[]
 }): { label: string; purpose: string; projectScope: string[] } => {
+  // The label is printed on one line of every connection's instructions and in
+  // the client's own server list, so it is held to the rule a page title is
+  // (#113): U+0085, U+2028 and U+2029 end a line as well as CR and LF do.
+  // Checked before trimming, as a title is, so a line break at either end is
+  // refused rather than quietly dropped.
+  if (breaksLine(input.label)) {
+    throw new Error('a label is one line: it may not contain a line break, a tab or another control character')
+  }
   const label = input.label.trim()
   if (label === '' || label.length > MAX_LABEL_LENGTH) {
     throw new Error(`a label is 1 to ${MAX_LABEL_LENGTH} characters`)
   }
-  // The label is printed on one line of every connection's instructions and in
-  // the client's own server list, so it is held to the rule a page title is
-  // (#113): U+0085, U+2028 and U+2029 end a line as well as CR and LF do.
   if (breaksLine(label)) {
     throw new Error('a label is one line: it may not contain a line break, a tab or another control character')
   }
@@ -2503,6 +2508,19 @@ export const descriptionOversize = (input: {
   label?: string | null
   projectScope?: readonly string[] | null
 }): boolean => descriptionBytes(input) > MAX_WORKSPACE_DESCRIPTION_BYTES
+
+/**
+ * Whether some project in the scope cannot be printed as exactly what it is.
+ *
+ * A name an admin saves now is one line with no runs of space (#113), but an
+ * archive keeps what an earlier version stored. Folding such a name onto one
+ * line, or cutting it short, prints a different name — and a scope that names
+ * a project this workspace does not hold, or misses one it does, misfiles work
+ * as surely as a trimmed list does. So it is treated as `descriptionOversize`
+ * is: not shown, and what it would have decided is referred to a person.
+ */
+export const scopeUnshowable = (input: { projectScope?: readonly string[] | null }): boolean =>
+  (input.projectScope ?? []).some((project) => breaksLine(project) || project !== project.trim() || /\s{2,}/.test(project))
 
 /**
  * How many people are in a workspace, as far as anyone was able to find out.

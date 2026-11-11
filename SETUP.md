@@ -200,9 +200,13 @@ Three things, saved together:
   and it is the readers that decide where a thing belongs.
 - **Projects it covers** — bare names, one per line. Leave it empty to cover all work.
 
-The label and each project name are one line: they are shown to every agent when it connects. A line
-break, a tab or another control character is refused when you save and when you import an archive,
-and a value stored before that check is folded onto one line when it is shown.
+The label and each project name are one line: they are shown to every agent when it connects. Saving
+refuses a line break, a tab or another control character anywhere in either, including at the start or
+the end of the label; ordinary spaces around the label are trimmed. A value an earlier version stored
+is kept as it is — exported and imported unchanged, so an old backup still restores — and is made safe
+where it is shown: the label is folded onto one line, and if a project name cannot be shown on one line
+exactly as it is, the projects are not shown at all and agents are told to ask a person before deciding
+from them, until you save the project names again.
 
 There is also a **ref**, generated once and never changed. That is what cursors and cross-workspace
 references are stamped with, so renaming the label breaks nothing.

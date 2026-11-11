@@ -23,6 +23,7 @@ import {
   withoutLately,
   descriptionBytes,
   descriptionOversize,
+  scopeUnshowable,
   memberCountPhrase,
   membersContradictPurpose,
   addressedTo,
@@ -1319,6 +1320,21 @@ describe('validateWorkspaceDescription', () => {
   it('refuses a label that is blank or too long', () => {
     expect(() => validateWorkspaceDescription({ ...ok, label: '   ' })).toThrow(/1 to 64/)
     expect(() => validateWorkspaceDescription({ ...ok, label: 'a'.repeat(65) })).toThrow(/1 to 64/)
+  })
+
+  // Checked before trimming, as a page title is: a break at either end is
+  // refused, not quietly dropped (#113 review).
+  it.each([
+    ['a leading line feed', '\nacme'],
+    ['a trailing line feed', 'acme\n'],
+    ['a trailing tab', 'acme\t'],
+    ['a trailing line separator', 'acme\u2028'],
+  ])('refuses a label with %s', (_what, label) => {
+    expect(() => validateWorkspaceDescription({ ...ok, label })).toThrow(/a label is one line/)
+  })
+
+  it('still trims ordinary spaces from a label', () => {
+    expect(validateWorkspaceDescription({ ...ok, label: '  acme  ' }).label).toBe('acme')
   })
 
   it('refuses control characters in a label', () => {
@@ -2720,5 +2736,25 @@ describe('packing the page block', () => {
   it('answers nothing rather than an empty block', () => {
     expect(packPageLately({ rows: [], shown: 5, snippetBytes: 40, cap: 100_000 })).toBeUndefined()
     expect(packPageLately({ rows: [row(1)], shown: 5, snippetBytes: 40, cap: 10 })).toBeUndefined()
+  })
+})
+
+describe('scopeUnshowable', () => {
+  it('is false for names as they are saved now, however long', () => {
+    expect(scopeUnshowable({ projectScope: ['acme-b', `p-${'x'.repeat(300)}`] })).toBe(false)
+    expect(scopeUnshowable({ projectScope: [] })).toBe(false)
+    expect(scopeUnshowable({})).toBe(false)
+  })
+
+  // An earlier version, or an archive, can hold a name that folding would change.
+  it.each([
+    ['a line feed', 'a\nb'],
+    ['NEL', 'a\u0085b'],
+    ['a bell', 'a\u0007'],
+    ['a line separator', 'a\u2028b'],
+    ['a run of spaces', 'a  b'],
+    ['a space at the end', 'a '],
+  ])('is true for a name with %s', (_what, name) => {
+    expect(scopeUnshowable({ projectScope: ['acme-b', name] })).toBe(true)
   })
 })
