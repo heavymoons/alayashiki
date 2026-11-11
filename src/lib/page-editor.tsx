@@ -6,6 +6,7 @@ import { MAX_COMMENT_BYTES, MAX_HOME_BYTES, MAX_PAGE_CONTENT_BYTES } from '../..
 import type { DraftCheck, Fields } from './edit'
 import { useT } from './locale'
 import { Markdown } from './markdown'
+import { titleMessage } from './title-message'
 
 /**
  * The fields of a page being written, shared by the edit and new-page screens.
@@ -35,6 +36,9 @@ export const PageEditor = ({
 }) => {
   const t = useT()
   const [previewing, setPreviewing] = useState(false)
+  /** Whether the title has been edited here: an empty one is said only after (#155). */
+  const [titleTouched, setTitleTouched] = useState(false)
+  const titleSaid = titleMessage(check.titleIssue, titleTouched, draft.title, t)
 
   return (
     <>
@@ -43,11 +47,14 @@ export const PageEditor = ({
         <input
           value={draft.title}
           disabled={disabled}
-          aria-invalid={check.titleProblem !== undefined}
-          onChange={(event) => onDraft({ ...draft, title: event.target.value })}
+          aria-invalid={titleSaid !== undefined}
+          onChange={(event) => {
+            setTitleTouched(true)
+            onDraft({ ...draft, title: event.target.value })
+          }}
         />
       </label>
-      {check.titleProblem !== undefined ? <p className="error">{check.titleProblem}</p> : null}
+      {titleSaid !== undefined ? <p className="error">{titleSaid}</p> : null}
 
       <div className="row wrap">
         <label>
