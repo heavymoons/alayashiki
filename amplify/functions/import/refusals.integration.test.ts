@@ -5,7 +5,6 @@ import { WORKSPACE_ID } from '../../shared/constants'
 import { MANIFEST_PATH, PRE_WIKI_REFUSAL, pagePath, serialise, sha256Hex } from '../../shared/export-format'
 import type { ArchiveName, ArchivePage, ArchiveSequence, Manifest } from '../../shared/export-format'
 import { SEED_PAGES } from '../../shared/seeds'
-import { wsUpdatedPk } from '../../shared/keys'
 import { acquireTransferHold, transferLeaseUntil } from '../shared/transfer'
 import type { DdbEvent } from '../../testing/ddb'
 import { localAvailable } from '../../testing/local'
@@ -238,12 +237,12 @@ describe.skipIf(!available)('a deployment an import will not write into', () => 
     expect(await workspaceRow(d)).not.toHaveProperty('transferId')
   })
 
-  it('refuses one that holds only an object of the old model', async () => {
-    const d = await freshDestination('fobject')
-    await d.call('createObject', { kind: 'note', title: 'already here', content: 'from before the wiki' })
+  it('refuses one that holds a page somebody wrote', async () => {
+    const d = await freshDestination('fwritten')
+    await createPage(d, 'Already here', 'written before the import')
     const said = await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))
-    expect(said).toMatch(/^import refused: this deployment is not empty: object .* is already here/)
-    await untouched(d)
+    expect(said).toMatch(/^import refused: this deployment is not empty: a Page row is already here/)
+    expect(await workspaceRow(d)).not.toHaveProperty('transferId')
   })
 
   it('refuses one that has been seeded', async () => {
@@ -333,11 +332,6 @@ describe.skipIf(!available)('writes while an import holds the workspace', () => 
     expect(sequenceWrites).toEqual([])
     expect(JSON.stringify(await scanAll(d, 'Sequence'))).toBe(before)
 
-    // The objects of the old model are fenced too, until they go.
-    expect(await failureOf(d.call('createObject', { kind: 'note', title: 'no', content: 'no' }))).toMatch(
-      /^an import is restoring this workspace: import refused is in phase importing/,
-    )
-
     // And the import goes on to finish, with nothing it did not write.
     d.proxy.onRequest = undefined
     const done = await importToCompletion(d, ID)
@@ -391,18 +385,11 @@ describe.skipIf(!available)('something written into the deployment after the sec
         ExpressionAttributeValues: { ':one': 1 },
       }),
     )
-    await d.db.send(
-      new PutCommand({
-        TableName: d.table('Object'),
-        Item: { workspaceId: WORKSPACE_ID, objectId: 'an-object', kind: 'note', title: 'x', currentRevisionId: 'r1', createdAt: now, updatedAt: now, wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID) },
-      }),
-    )
 
     const said = await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))
-    expect(said).toMatch(/^import conflict: this deployment holds 3 thing\(s\) the archive does not carry/)
+    expect(said).toMatch(/^import conflict: this deployment holds 2 thing\(s\) the archive does not carry/)
     expect(said).toContain('page not-in-the-archive, which the archive does not carry')
     expect(said).toContain(`page ${document.pageId}, written to since this import restored it`)
-    expect(said).toContain('object an-object')
     expect(said).toContain('The hold and the archive both stay')
     expect(await workspaceRow(d)).toMatchObject({ transferId: ID, transferPhase: 'importing' })
 
@@ -415,7 +402,6 @@ describe.skipIf(!available)('something written into the deployment after the sec
         UpdateExpression: 'REMOVE writeCount',
       }),
     )
-    await d.db.send(new DeleteCommand({ TableName: d.table('Object'), Key: { workspaceId: WORKSPACE_ID, objectId: 'an-object' } }))
     const done = await importToCompletion(d, ID)
     expect(done.last).toMatchObject({ complete: true, released: true })
   }, 300_000)

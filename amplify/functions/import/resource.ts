@@ -5,12 +5,10 @@ import { LOG_RETENTION } from '../../shared/logging'
 /**
  * Takes an archive back into a deployment that has nothing in it.
  *
- * No schedule, for the reason `export-workspace` and `backfill-blobs` have none:
- * it is run by hand, by the owner, after they have copied an archive to
- * `imports/{importId}/` — `aws lambda invoke` until it answers `complete: true`,
- * at which point the archive is out of the bucket and the workspace is no longer
- * held. While it is held no purge can run, which is what keeps a copy of the
- * content from surviving one.
+ * No schedule, for the reason `export-workspace` has none: it is run by hand,
+ * by the owner, after they have copied an archive to `imports/{importId}/` —
+ * `aws lambda invoke` until it answers `complete: true`, at which point the
+ * archive is out of the bucket and the workspace is no longer held.
  *
  * The longest timeout Lambda offers, and a budget under it, because a run writes
  * every page the archive carries, row by row. It keeps its place beside the

@@ -65,7 +65,7 @@ describe.skipIf(!available)('the bootstrap claim', () => {
     expect(result.outcome).toBe('declined')
   })
 
-  it('creates the workspace, the first admin and the root in one go', async () => {
+  it('creates the workspace and the first admin in one go', async () => {
     const holder = await db.send(
       new GetCommand({ TableName: tableName('Bootstrap', suffix), Key: { pk: 'bootstrap' } }),
     )
@@ -86,27 +86,24 @@ describe.skipIf(!available)('the bootstrap claim', () => {
     )
     expect(workspace.Item?.adminCount).toBe(1)
 
-    // The root is three rows. One with a missing FileFacet passes the parent
-    // check and then fails the child counter update forever.
-    const [object, facet] = await Promise.all([
-      db.send(
-        new GetCommand({
-          TableName: tableName('Object', suffix),
-          Key: { workspaceId: WORKSPACE_ID, objectId: 'root' },
-        }),
-      ),
-      db.send(
-        new GetCommand({
-          TableName: tableName('FileFacet', suffix),
-          Key: { workspaceId: WORKSPACE_ID, objectId: 'root' },
-        }),
-      ),
-    ])
-    expect(object.Item?.kind).toBe('directory')
-    expect(facet.Item?.childCount).toBe(0)
-    // The root is absent from every parent listing: giving it a parent key
-    // would put it among its own children.
-    expect(facet.Item?.parentNamePk).toBeUndefined()
+    expect(workspace.Item?.workspaceRef).toEqual(expect.any(String))
+
+    const admin = await db.send(
+      new GetCommand({
+        TableName: tableName('Member', suffix),
+        Key: { workspaceId: WORKSPACE_ID, memberId: 'member-admin' },
+      }),
+    )
+    expect(admin.Item).toMatchObject({ role: 'admin', status: 'active' })
+
+    // And no root directory: the tree it was the top of is gone (#159).
+    const root = await db.send(
+      new GetCommand({
+        TableName: tableName('Object', suffix),
+        Key: { workspaceId: WORKSPACE_ID, objectId: 'root' },
+      }),
+    )
+    expect(root.Item).toBeUndefined()
   })
 
   it('closes the claim permanently once it has completed', async () => {
