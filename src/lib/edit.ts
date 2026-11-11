@@ -16,7 +16,7 @@
  */
 import { MAX_COMMENT_BYTES, MAX_HOME_BYTES, MAX_PAGE_CONTENT_BYTES } from '../../amplify/shared/constants'
 import { utf8ByteLength } from '../../amplify/shared/content'
-import { normalizeName, titleProblem } from '../../amplify/shared/keys'
+import { normalizeName, titleIssue, titleProblem, type TitleIssue } from '../../amplify/shared/keys'
 
 export const FIELDS = ['content', 'title', 'type', 'status'] as const
 export type Field = (typeof FIELDS)[number]
@@ -61,6 +61,8 @@ export type DraftCheck = {
   summaryOver: boolean
   /** The server's own reason, from the same `titleProblem` it applies. */
   titleProblem?: string
+  /** The same reason as a kind, for the screen to say in the reader's language (#155). */
+  titleIssue?: TitleIssue
   /** Home over what the instructions carry. A warning, not a reason to refuse. */
   homeOver: boolean
   home: boolean
@@ -91,6 +93,7 @@ export const checkDraft = (args: {
   const contentOver = contentBytes > MAX_PAGE_CONTENT_BYTES
   const summaryOver = summaryBytes > MAX_COMMENT_BYTES
   const problem = titleProblem(draft.type, draft.title)
+  const issue = titleIssue(draft.type, draft.title)
   const home = isHome(draft) || isHome(base)
   const valid = !contentOver && !summaryOver && problem === undefined
   return {
@@ -100,6 +103,7 @@ export const checkDraft = (args: {
     summaryBytes,
     summaryOver,
     ...(problem !== undefined ? { titleProblem: problem } : {}),
+    ...(issue !== undefined ? { titleIssue: issue } : {}),
     home,
     homeOver: home && contentBytes > MAX_HOME_BYTES,
     dirty: changed.length > 0 || summary.trim() !== '',

@@ -273,6 +273,38 @@ const TITLE_BREAKS = /[\p{Cc}\u2028\u2029]/u
 export const breaksLine = (text: string): boolean => TITLE_BREAKS.test(text)
 
 /**
+ * What is wrong with a title, as a kind rather than a sentence, or undefined
+ * when nothing is.
+ *
+ * `titleProblem` turns it into the English the server refuses with; the web UI
+ * turns it into the reader's own language (#155). One check, so the two can
+ * never disagree about which titles are refused.
+ */
+export type TitleIssue =
+  | { kind: 'tooLong'; bytes: number; max: number }
+  | { kind: 'lineBreak' }
+  | { kind: 'empty' }
+  | { kind: 'tooLongNormalised'; bytes: number; max: number }
+  | { kind: 'issueLike' }
+
+export const titleIssue = (type: PageType, title: string): TitleIssue | undefined => {
+  // The raw title is what the page and its revision store, so it is held to the
+  // limit too, not only what it normalises to (#118 §8-16).
+  if (utf8ByteLength(title) > MAX_NAME_BYTES) return { kind: 'tooLong', bytes: utf8ByteLength(title), max: MAX_NAME_BYTES }
+  // A title is one line. It is printed into every connection's instructions and
+  // into the hook's output, one per row, and a line break inside one is a
+  // heading somebody else wrote in the middle of the server's text (#113).
+  if (breaksLine(title)) return { kind: 'lineBreak' }
+  const normalized = normalizeName(title)
+  if (normalized === '') return { kind: 'empty' }
+  if (utf8ByteLength(normalized) > MAX_NAME_BYTES) {
+    return { kind: 'tooLongNormalised', bytes: utf8ByteLength(normalized), max: MAX_NAME_BYTES }
+  }
+  if (type === 'document' && ISSUE_KEYWORD.test(normalized)) return { kind: 'issueLike' }
+  return undefined
+}
+
+/**
  * Why a page may not have this title, or undefined when it may.
  *
  * One rule for the live write (`validateTitle`) and for an archive's verifier,
@@ -280,29 +312,21 @@ export const breaksLine = (text: string): boolean => TITLE_BREAKS.test(text)
  * empty one would be an empty sort key for `byTitle` and fail the page row.
  */
 export const titleProblem = (type: PageType, title: string): string | undefined => {
-  // The raw title is what the page and its revision store, so it is held to the
-  // limit too, not only what it normalises to (#118 §8-16).
-  if (utf8ByteLength(title) > MAX_NAME_BYTES) {
-    return `a title may be at most ${MAX_NAME_BYTES} bytes; this one is ${utf8ByteLength(title)}`
+  const issue = titleIssue(type, title)
+  switch (issue?.kind) {
+    case undefined:
+      return undefined
+    case 'tooLong':
+      return `a title may be at most ${issue.max} bytes; this one is ${issue.bytes}`
+    case 'lineBreak':
+      return 'a title is one line: it may not contain a line break, a tab or another control character'
+    case 'empty':
+      return 'a page needs a title'
+    case 'tooLongNormalised':
+      return `a title may be at most ${issue.max} bytes once normalised; this one is ${issue.bytes}`
+    case 'issueLike':
+      return `"${title}" is how an issue is referred to, so no document may be called it`
   }
-  // A title is one line. It is printed into every connection's instructions and
-  // into the hook's output, one per row, and a line break inside one is a
-  // heading somebody else wrote in the middle of the server's text (#113).
-  if (breaksLine(title)) {
-    return 'a title is one line: it may not contain a line break, a tab or another control character'
-  }
-  const normalized = normalizeName(title)
-  if (normalized === '') return 'a page needs a title'
-  if (utf8ByteLength(normalized) > MAX_NAME_BYTES) {
-    return (
-      `a title may be at most ${MAX_NAME_BYTES} bytes once normalised; this one is` +
-      ` ${utf8ByteLength(normalized)}`
-    )
-  }
-  if (type === 'document' && ISSUE_KEYWORD.test(normalized)) {
-    return `"${title}" is how an issue is referred to, so no document may be called it`
-  }
-  return undefined
 }
 
 /** `byTypeStatus` — open issues newest first, documents nobody has touched oldest first. Stripped on delete. */
