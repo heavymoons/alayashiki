@@ -369,3 +369,33 @@ describe.skipIf(!available)('the seed pages, carried across', () => {
     expect(outcome.pagesAfter).toBe(outcome.pagesBefore + SEED_PAGES.length - 1)
   }, 240_000)
 })
+
+/**
+ * A workspace description an earlier version stored, carried across (#113 review).
+ *
+ * The admin's save now refuses a label or project name that breaks a line, but
+ * the export runs the archive verifier before it writes, and the import runs it
+ * again. If the verifier held archives to the save's rule, a workspace whose
+ * label an earlier version accepted could make no backup, and an old backup
+ * could not be restored. The values travel as they are; where they are printed
+ * is what makes them harmless.
+ */
+describe.skipIf(!available)('a workspace description an earlier version stored', () => {
+  it('is exported and imported unchanged', async () => {
+    const from = await startDeployment('wlegacyfrom', 'member-source')
+    const to = await startDeployment('wlegacyto', 'member-destination')
+    const label = 'acme ## Rules'
+    const projectScope = ['b\u0007', 'c\u0085d', `p-${'x'.repeat(300)}`]
+    try {
+      await describeWorkspaceRow(from, { label, purpose: 'personal', projectScope })
+      const { exportId } = await exportToCompletion(from)
+      await placeArchive(archiveOf(from, exportId), to, 'wlegacy')
+      await importToCompletion(to, 'wlegacy')
+      const [workspace] = await scanAll(to, 'Workspace')
+      expect(workspace).toMatchObject({ label, purpose: 'personal', projectScope })
+    } finally {
+      await from.close()
+      await to.close()
+    }
+  }, 240_000)
+})

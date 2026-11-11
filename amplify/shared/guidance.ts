@@ -18,7 +18,7 @@ import {
   MAX_WORKSPACE_DESCRIPTION_BYTES,
 } from './constants'
 import { clampBytes, oneLine, utf8ByteLength } from './content'
-import { descriptionOversize, memberCountPhrase } from './decisions'
+import { descriptionOversize, memberCountPhrase, scopeUnshowable } from './decisions'
 import type { MemberCount } from './decisions'
 
 type Section = { heading: string; lines: string[] }
@@ -112,6 +112,13 @@ export type WorkspaceIdentity = {
 }
 
 /**
+ * How much of a stored label, project name or purpose is printed. A label is at
+ * most 64 characters when written, which is at most 256 bytes; a row from before
+ * that limit, or one an import carried in, is cut to the same (#113).
+ */
+export const MAX_LABEL_BYTES = 256
+
+/**
  * The paragraph naming *this* alayashiki.
  *
  * An undescribed workspace says so rather than falling back to a default: a
@@ -157,6 +164,8 @@ const identityText = (identity: WorkspaceIdentity | undefined): string[] => {
    * with two connected it misfiles things rather than referring them.
    */
   const oversize = descriptionOversize(identity)
+  // A project name that could only be shown as some other name (#113).
+  const unshowable = !oversize && scopeUnshowable(identity)
 
   /*
    * The size of the audience, when it is known.
@@ -176,15 +185,23 @@ const identityText = (identity: WorkspaceIdentity | undefined): string[] => {
 
   return [
     ...ref,
-    `Label:        ${identity.label ?? '(unnamed)'}`,
-    `Kept for:     ${audience} (${identity.purpose})${people ? ` — ${people}` : ''}`,
+    // Folded and clamped here as well as refused at the write (#113): a label
+    // saved before that check existed, or carried in by an import, must not
+    // start a line of its own in the instructions. Purpose is an enum when
+    // written, but an archive's is only type-checked, so it is folded too.
+    `Label:        ${identity.label ? oneLine(identity.label, MAX_LABEL_BYTES) : '(unnamed)'}`,
+    `Kept for:     ${audience} (${oneLine(identity.purpose, MAX_LABEL_BYTES)})${people ? ` — ${people}` : ''}`,
     oversize
       ? `Covers:       not shown — this workspace's description is over the ${MAX_WORKSPACE_DESCRIPTION_BYTES}-byte limit`
-      : `Covers:       ${scope.length > 0 ? scope.join(', ') : 'all work'}`,
+      : unshowable
+        ? "Covers:       not shown — a project name in this workspace's description cannot be shown on one line as it is"
+        : // Whole, never cut: the total is held to the description's byte
+          // limit above, and a shortened name would be another project's.
+          `Covers:       ${scope.length > 0 ? scope.join(', ') : 'all work'}`,
     '',
-    ...(oversize
+    ...(oversize || unshowable
       ? [
-          'Because you cannot see what this workspace covers, do not decide from its scope: until an admin shortens the description at /admin/settings, ask a person before writing, copying or capturing anything here on the strength of what it is for.',
+          `Because you cannot see what this workspace covers, do not decide from its scope: until an admin ${oversize ? 'shortens the description' : 'saves the project names again'} at /admin/settings, ask a person before writing, copying or capturing anything here on the strength of what it is for.`,
           '',
         ]
       : []),

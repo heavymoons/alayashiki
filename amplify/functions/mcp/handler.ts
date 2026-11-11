@@ -8,8 +8,8 @@ import {
   OPEN_ISSUES_SHOWN,
   WORKSPACE_ID,
 } from '../../shared/constants'
-import { utf8ByteLength } from '../../shared/content'
-import { renderInstructions } from '../../shared/guidance'
+import { oneLine, utf8ByteLength } from '../../shared/content'
+import { MAX_LABEL_BYTES, renderInstructions } from '../../shared/guidance'
 import type { HomePart, IssuesPart, WorkspaceIdentity } from '../../shared/guidance'
 import {
   RATE_LIMIT_PER_MINUTE,
@@ -364,7 +364,8 @@ export const dispatch = async (
         // which; every deployment answering to `alayashiki` is indistinguishable
         // in a client's own list.
         serverInfo: {
-          name: `alayashiki (${identity?.label ?? 'undescribed'})`,
+          // Folded: a client prints this, and an old row may hold a line break (#113).
+          name: `alayashiki (${identity?.label ? oneLine(identity.label, MAX_LABEL_BYTES) : 'undescribed'})`,
           version: '0.1.0',
         },
         // The shared model an agent cannot infer from the tool list, plus how

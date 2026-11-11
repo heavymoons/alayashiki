@@ -149,6 +149,7 @@ import {
   contextQuota,
   contextTypes,
   descriptionOversize,
+  scopeUnshowable,
   finishedTags,
   holdersOf,
   matchesContext,
@@ -5626,10 +5627,11 @@ const recordFinding = async (event: ResolverEvent<FindingArgs>) => {
       // Read from the stored row, because that is what a session was shown —
       // or, in this case, was not shown. The advice and the instructions have
       // to agree about which workspaces cannot say what they cover.
-      descriptionOversize: descriptionOversize({
-        label: workspace.label as string | undefined,
-        projectScope: (workspace.projectScope ?? []) as string[],
-      }),
+      descriptionOversize:
+        descriptionOversize({
+          label: workspace.label as string | undefined,
+          projectScope: (workspace.projectScope ?? []) as string[],
+        }) || scopeUnshowable({ projectScope: (workspace.projectScope ?? []) as string[] }),
     }),
     // Last, and after the write: a phase that just ended is when a task under
     // the same anchors is finished, and nothing else would put it in front of

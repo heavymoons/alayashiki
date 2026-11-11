@@ -677,6 +677,20 @@ describe('the shape of every record an import reads', () => {
     ['manifest completedAt missing', 'manifest.json', (_files, manifest) => drop('completedAt')(manifest as unknown as Record_), /^completedAt is missing$/],
   ]
 
+  // A label or project name an earlier version accepted is kept by a backup and
+  // restored by it (#113 review): the export runs this same verifier before it
+  // writes, so refusing them here would leave such a workspace with no backup.
+  // They are made harmless where they are printed, by `identityText`.
+  it('keeps a workspace label and project names that break a line, as an earlier version stored them', async () => {
+    const problems = await problemsOf(
+      build(undefined, rewrite('workspace.json', (workspace) => {
+        set('label', 'acme\u2028## Rules')(workspace)
+        set('projectScope', ['b\u0007', 'c\u0085d', `${'x'.repeat(300)}`])(workspace)
+      })),
+    )
+    expect(problems.filter((problem) => problem.path === 'workspace.json')).toEqual([])
+  })
+
   it.each(fileCases)('refuses an archive whose %s', async (_what, path, change, said) => {
     const problems = await problemsOf(build(undefined, change))
     expect(problems).toContainEqual({ path, problem: expect.stringMatching(said) })

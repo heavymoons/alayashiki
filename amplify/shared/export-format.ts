@@ -474,6 +474,11 @@ export const workspaceShapeProblems = (value: unknown): string[] => {
   if (!isRecord(value)) return ['not a JSON object']
   const problems: string[] = []
   const workspace = fieldsOf(value, '', problems)
+  // Not held to the one-line rule an admin's save is (#113). This verifier also
+  // checks an export before it is written, so refusing here would leave a
+  // workspace whose label an earlier version accepted unable to make a backup,
+  // and that backup unable to be restored. What a label could do on a line of
+  // its own is stopped where it is printed: `identityText` folds it.
   workspace.text('label', false)
   workspace.text('purpose', false)
   workspace.id('describedBy', false)
