@@ -1,4 +1,15 @@
-import { MAX_COMMENT_BYTES, MAX_PAGE_CONTENT_BYTES, PAGE_STATUSES, PAGE_TYPES } from '../../shared/constants'
+import {
+  FILE_DOWNLOAD_URL_SECONDS,
+  FILE_UPLOAD_URL_SECONDS,
+  MAX_COMMENT_BYTES,
+  MAX_FILE_NAME_BYTES,
+  MAX_PAGE_CONTENT_BYTES,
+  MAX_PAGE_FILE_BYTES,
+  PAGE_FILES_LISTED,
+  PAGE_STATUSES,
+  PAGE_TYPES,
+} from '../../shared/constants'
+import { FILE_LINK_SCHEME } from '../../shared/files'
 import { callAppSync } from './appsync'
 
 export type ToolContext = { actorId: string; agent: string }
@@ -92,13 +103,16 @@ const REF_VARIABLES = '$pageId: String, $title: String, $issueNumber: Int'
 const REF_ARGUMENTS = 'pageId: $pageId, title: $title, issueNumber: $issueNumber'
 
 const readPageDocument = `query ReadPage(${REF_VARIABLES}, $revisionId: String, $commentsCursor: String,
-  $actorId: String) {
-  readPage(${REF_ARGUMENTS}, revisionId: $revisionId, commentsCursor: $commentsCursor, actorId: $actorId) {
+  $filesCursor: String, $actorId: String) {
+  readPage(${REF_ARGUMENTS}, revisionId: $revisionId, commentsCursor: $commentsCursor,
+    filesCursor: $filesCursor, actorId: $actorId) {
     pageId type status title issueNumber keywords currentRevisionId revisionId
     revisionTitle revisionType revisionCreatedAt revisionCreatedByActorId
     content contentBytes createdAt updatedAt createdByActorId lastEditedByActorId deletedAt
     activeComments { commentId commentSk body createdAt createdByActorId createdByAgent postedWithRevisionId }
     commentsCursor hiddenCommentCount hiddenCommentsReadWith indexed
+    files { fileId name contentType sizeBytes status createdAt readyAt createdByActorId createdByAgent }
+    filesCursor
   }
 }`
 
@@ -200,6 +214,20 @@ const listPageChangesDocument = `query PageChanges($since: String, $limit: Int, 
   }
 }`
 
+const requestFileUploadDocument = `mutation RequestFileUpload(${REF_VARIABLES}, $name: String!,
+  $contentType: String, $sizeBytes: Int!, $actorId: String, $agent: String) {
+  requestFileUpload(${REF_ARGUMENTS}, name: $name, contentType: $contentType, sizeBytes: $sizeBytes,
+    actorId: $actorId, agent: $agent) {
+    fileId pageId uploadUrl uploadHeaders { name value } expiresAt
+  }
+}`
+
+const fileUrlDocument = `query FileUrl($fileId: String!, $actorId: String) {
+  fileUrl(fileId: $fileId, actorId: $actorId) {
+    fileId pageId name contentType sizeBytes url expiresAt
+  }
+}`
+
 /**
  * Puts the seed pages in place until that has finished once.
  *
@@ -242,6 +270,7 @@ export const homeQuery = readPageDocument
 export const MCP_DOCUMENTS: Record<string, string> = {
   commentOnPage: commentOnPageDocument,
   deletePage: deletePageDocument,
+  fileUrl: fileUrlDocument,
   listDerivedPages: listPagesDocument,
   listKeywords: listKeywordsDocument,
   listPageChanges: listPageChangesDocument,
@@ -249,6 +278,7 @@ export const MCP_DOCUMENTS: Record<string, string> = {
   pagesLinking: pagesLinkingDocument,
   readPage: readPageDocument,
   readWorkspaceIdentity: identityQuery,
+  requestFileUpload: requestFileUploadDocument,
   seedPages: seedPagesQuery,
   setCommentStatus: setCommentStatusDocument,
   setPageStatus: setPageStatusDocument,
@@ -285,6 +315,16 @@ const REFUSALS =
   'A refusal is an error whose message starts with its code and a colon — conflict:, nameTaken:, ' +
   'notFound:, gone:, invalid:, importing: — so the word before the colon says what happened. '
 
+/**
+ * What both file tools say about the URLs they hand out, because an agent
+ * that keeps one — in a page, a comment, a note to itself — has kept a
+ * credential, and one that expired is a dead link in a page that lives on.
+ */
+const URLS_ARE_NOT_KEPT =
+  'The URL in the answer is a short-lived credential: use it now, and never store it, paste it into a ' +
+  'page or a comment, or log it — ask again when you need another. To refer to a file in a body, ' +
+  `write [label](${FILE_LINK_SCHEME}<fileId>); the screen turns that into a link that asks for a fresh URL. `
+
 const STATUS = {
   type: 'string',
   enum: [...PAGE_STATUSES],
@@ -300,7 +340,13 @@ export const tools: Tool[] = [
       'takes back as expectedRevisionId. With revisionId — from page_history — it opens that older ' +
       'revision instead, which is also the only way into a deleted page. When a page has more ' +
       'comments than fit beside its body, the answer carries commentsCursor: pass it back to read ' +
-      'the comments after the last one returned; the body comes again with them. Hidden comments are ' +
+      'the comments after the last one returned; the body comes again with them. Its files are listed ' +
+      `newest first, at most ${PAGE_FILES_LISTED} at a time, pending ones included — status pending means ` +
+      'their bytes have not been confirmed yet, and file_url confirms them once they are there. When there ' +
+      'are more, the answer carries filesCursor: pass it back to read the files after the last one ' +
+      'returned; the body comes again with them, and the comments from the start unless commentsCursor is ' +
+      "passed too. A cursor is bound to the page it came from; another page's is refused as invalid:. " +
+      'Hidden comments are ' +
       'not shown here — hiddenCommentCount says how many there are, and page_history reads them, ' +
       'bodies and all. ' +
       REFUSALS,
@@ -315,6 +361,12 @@ export const tools: Tool[] = [
         commentsCursor: {
           type: 'string',
           description: 'The commentsCursor an earlier read of this same page answered with.',
+        },
+        filesCursor: {
+          type: 'string',
+          description:
+            'The filesCursor an earlier read of this same page answered with: pass it back to read the files ' +
+            'after the last one returned.',
         },
       },
     },
@@ -559,6 +611,61 @@ export const tools: Tool[] = [
     },
     readOnly: true,
     handler: async (args, ctx) => callAppSync(listKeywordsDocument, { ...args, actorId: ctx.actorId }),
+  },
+  {
+    name: 'upload_file',
+    description:
+      'Add a file to a page: a screenshot, a log, a PDF, anything up to ' +
+      `${MAX_PAGE_FILE_BYTES} bytes (25 MiB). This call does not take the bytes. It answers with a fileId, an ` +
+      `uploadUrl good for ${FILE_UPLOAD_URL_SECONDS / 60} minutes, and uploadHeaders; send the bytes with an ` +
+      'HTTP PUT to uploadUrl carrying every one of those headers exactly as given — Content-Type, ' +
+      'Content-Length and If-None-Match: * are in the signature, so other bytes, another size or a second ' +
+      "upload are refused. With curl: curl --fail -X PUT -H 'Content-Type: <contentType>' -H " +
+      "'If-None-Match: *' --data-binary @<path> '<uploadUrl>' (curl sets Content-Length from the file). " +
+      'Then call file_url with the fileId: it confirms the bytes arrived and marks the file ready. ' +
+      'sizeBytes is the exact size of the file in bytes; contentType is a media type such as image/png, ' +
+      'application/octet-stream when left out. The name is one line, at most ' +
+      `${MAX_FILE_NAME_BYTES} bytes, and is what a download is saved as. read_page lists a page's files. ` +
+      'Files cannot be deleted yet, not even by an administrator: never upload a secret, a credential, or ' +
+      'anything that may not stay here. Files are not included in a workspace export or import archive: ' +
+      'keep your own copy of anything you cannot lose. ' +
+      URLS_ARE_NOT_KEPT +
+      NAME_ONE +
+      REFUSALS +
+      STORAGE_RULES,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...PAGE_REF,
+        name: { type: 'string', description: 'The file name a download is saved as. One line.' },
+        contentType: { type: 'string', description: 'A media type, type/subtype. Defaults to application/octet-stream.' },
+        sizeBytes: { type: 'integer', description: `The exact size in bytes, 1 to ${MAX_PAGE_FILE_BYTES}.` },
+      },
+      required: ['name', 'sizeBytes'],
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(requestFileUploadDocument, { ...args, ...ctx }),
+  },
+  {
+    name: 'file_url',
+    description:
+      `A download URL for a file, good for ${FILE_DOWNLOAD_URL_SECONDS / 60} minutes, with its name, type and ` +
+      'size. The file is served as an attachment under its name: fetch it with curl --fail -o <path> ' +
+      "'<url>'. The first call after an upload is also what checks the bytes are there and marks the " +
+      'file ready; before they are, it is refused as notFound:, and bytes of a size other than the one ' +
+      'declared are refused as invalid:. A file on a deleted page is gone:. fileIds come from ' +
+      'upload_file, from the files read_page lists, and from links in a body. ' +
+      URLS_ARE_NOT_KEPT +
+      REFUSALS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fileId: { type: 'string', description: 'The file, by its id.' },
+      },
+      required: ['fileId'],
+    },
+    readOnly: true,
+    handler: async (args, ctx) => callAppSync(fileUrlDocument, { ...args, actorId: ctx.actorId }),
   },
   {
     name: 'get_updates',

@@ -431,6 +431,30 @@ cfnBucket.versioningConfiguration = { status: 'Enabled' }
 cfnBucket.lifecycleConfiguration = { rules: lifecycleRules() }
 
 /**
+ * Page files (#163): the row that says a file exists, and its bytes under
+ * `files/`.
+ *
+ * The table is read and written by the page fields alone, and `byPage` is how
+ * `readPage` lists a page's files. The bucket grant is the one prefix, and
+ * only what the three requests need: `PutObject` and `GetObject` so the
+ * presigned `PUT` and `GET` it signs are allowed when they are used, and
+ * `GetObject` again for the `HeadObject` that checks the bytes arrived. No
+ * delete — nothing removes a file yet — and no `ListBucket`, which would reach
+ * every key under every prefix; without it a missing key answers 403, and the
+ * code reads that as "not uploaded yet" (`shared/files.ts`).
+ */
+backend.objects.addEnvironment('PAGE_FILE_TABLE', tables['PageFile']!.tableName)
+tables['PageFile']!.grantReadWriteData(backend.objects.resources.lambda)
+grantIndexQuery(backend.objects.resources.lambda, 'PageFile')
+backend.objects.addEnvironment('FILES_BUCKET', bucket.bucketName)
+backend.objects.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['s3:PutObject', 's3:GetObject'],
+    resources: [bucket.arnForObjects('files/*')],
+  }),
+)
+
+/**
  * The sweep's two passes, and nothing of the model from before the wiki.
  *
  * The first catches up keyword indexes a page's writer left behind:

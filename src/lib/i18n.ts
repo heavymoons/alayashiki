@@ -162,6 +162,24 @@ export const STRINGS = {
     'page.hide': 'Hide',
     'page.restore': 'Show again',
     'page.create': 'Create this page',
+    'files.title': 'Files',
+    'files.none': 'No files.',
+    'files.unreadable': 'The files of this page could not be read just now.',
+    'files.more': 'More files',
+    'files.notInExport':
+      'Files are not included in a workspace export or import archive. Keep your own copy of anything you cannot lose.',
+    'files.upload': 'Add a file',
+    'files.uploading': 'Uploading…',
+    'files.uploadFailed': 'The upload did not go through',
+    'files.download': 'Download',
+    'files.pending': 'Not uploaded yet',
+    'files.pendingHint':
+      'Its bytes have not been confirmed: the upload may still be under way, or was never finished. Downloading it checks again.',
+    'files.empty': 'An empty file cannot be added.',
+    'files.tooLarge': 'A file may be at most 25 MiB.',
+    'files.linkText': 'To link it from the body:',
+    'files.hint':
+      'Up to 25 MiB. Every member and their agents can download it, and files cannot be deleted yet — never add a secret.',
     'members.unverified': 'Unverified',
     'members.warnLead':
       'The address of a person waiting is whatever they typed when signing up. Nobody has verified it.',
@@ -326,6 +344,24 @@ export const STRINGS = {
     'page.hide': '隠す',
     'page.restore': '戻す',
     'page.create': 'このページを作る',
+    'files.title': 'ファイル',
+    'files.none': 'ファイルはありません。',
+    'files.unreadable': 'このページのファイルを今は読み込めませんでした。',
+    'files.more': 'ファイルをさらに表示',
+    'files.notInExport':
+      'ファイルはワークスペースのエクスポート・インポートのアーカイブに含まれません。失うと困るものは手元にも控えを残してください。',
+    'files.upload': 'ファイルを追加',
+    'files.uploading': 'アップロード中…',
+    'files.uploadFailed': 'アップロードできませんでした',
+    'files.download': 'ダウンロード',
+    'files.pending': 'まだアップロードされていません',
+    'files.pendingHint':
+      'まだ中身の到着を確認できていません。アップロード中か、途中で終わったままです。ダウンロードを押すと改めて確認します。',
+    'files.empty': '空のファイルは追加できません。',
+    'files.tooLarge': 'ファイルは 25 MiB までです。',
+    'files.linkText': '本文からリンクするには:',
+    'files.hint':
+      '25 MiB まで。メンバー全員とそのエージェントがダウンロードでき、ファイルはまだ消せません。秘密のものは決して追加しないでください。',
     'members.unverified': '未検証',
     'members.warnLead':
       '承認待ちのアドレスは、サインアップした本人が入力したものです。誰も確かめていません。',

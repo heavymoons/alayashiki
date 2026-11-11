@@ -326,7 +326,8 @@ trigger is a client of it in the same way the MCP handler will be.
 An agent reaches alayashiki through [amplify/functions/mcp/](amplify/functions/mcp/), and since
 #127 it is offered the page tools and nothing else: `read_page`, `write_page`, `comment_on_page`,
 `set_page_status`, `set_comment_status`, `delete_page`, `page_history`, `list_pages`,
-`pages_linking`, `list_keywords` and `get_updates`. Each is one GraphQL field in
+`pages_linking`, `list_keywords` and `get_updates`, and since #163 the two file tools, `upload_file`
+and `file_url`. Each is one GraphQL field in
 [page-resolvers.ts](amplify/functions/objects/page-resolvers.ts), sent as a hand-written document
 from [tools.ts](amplify/functions/mcp/tools.ts) and registered in `MCP_DOCUMENTS` under that field's
 name. `seedPages` is a field and not a tool: `initialize` calls it.
@@ -350,6 +351,42 @@ name. `seedPages` is a field and not a tool: `initialize` calls it.
 
 `amplify/functions/mcp/pages.integration.test.ts` drives every tool from a JSON-RPC request to
 DynamoDB Local and back, through a stand-in for AppSync that keeps only what each document selected.
+
+## Page files
+
+A page can carry files (#163): a screenshot, a log, a PDF, up to 25 MiB each. The row is
+`PageFile` (keyed by `workspaceId` and `fileId`, listed per page by `byPage`), and the bytes are in
+the bucket under `files/{fileId}` — the id and nothing else, so the objects function's grant is
+that one prefix. [shared/files.ts](amplify/shared/files.ts) holds the rules for a name, a type and a
+size; [functions/shared/files.ts](amplify/functions/shared/files.ts) holds the row and the URLs.
+
+- **Uploading is two calls and a `PUT`.** `requestFileUpload` (the `upload_file` tool) checks the
+  member, the page (`gone:` if deleted), the import hold (`importing:`) and the name, type and size
+  (`invalid:`), writes a `pending` row, and answers with a presigned `PUT` good for 15 minutes and
+  the headers to send with it. `Content-Type`, `Content-Length` and `If-None-Match: *` are in the
+  signature, so other bytes, another size or a second upload over the first are refused by S3
+  itself. `fileUrl` (`file_url`) then looks at the object: missing is `notFound:`, another size is
+  `invalid:` and leaves the row pending, the declared size moves it to `ready` and answers with a
+  presigned `GET` good for five minutes, served as an attachment under the stored name.
+- **A URL is never stored and never logged.** Not in a row, not in a log line — the logs carry the
+  file id and sizes. Every URL is made after the member check, for the request that asked.
+- **A missing key answers 403, not 404.** The objects function holds `s3:PutObject` and
+  `s3:GetObject` on `files/*` and nothing on the bucket, so `HeadObject` cannot tell "not there" from
+  "not allowed"; both read as "not uploaded yet", and the status is logged (`file.not_uploaded`).
+- **A body links a file as `[label](alayashiki-file:<fileId>)`.** The screen draws it as a button
+  that asks for a URL when pressed; nothing is indexed for it. `/page` lists a page's files, and
+  uploads from the browser straight to the bucket (`connect-src` already allows
+  `https://*.amazonaws.com`).
+- **Nothing deletes a file yet**, and no lifecycle rule reaches `files/`, so the bytes stay until
+  somebody removes them by hand. Deleting a page keeps its files' rows and bytes; `fileUrl` refuses
+  them as `gone:`.
+- **An archive does not carry files.** The export writes no `PageFile` row and no bytes, and the
+  import writes none, so a `[label](alayashiki-file:…)` in an imported page names nothing there. The
+  import's emptiness check does not ask about `PageFile`: a row there needs a page, and a page is
+  already what makes a deployment not empty.
+
+`amplify/functions/objects/files.integration.test.ts` drives the round trip against DynamoDB Local
+and the fake bucket; `amplify/functions/shared/files.test.ts` reads the signed URLs offline.
 
 ## Changing the schema, and what it costs
 
@@ -591,7 +628,7 @@ hold and its archive intact.
 | --- | --- |
 | **Carried** | Every page, deleted ones included, with its whole revision history and bodies; every comment and event, hidden ones included; when each page started linking each keyword; the name rows; the issue counter and whether seeding finished; the audit record; what the workspace calls itself — label, purpose, project scope |
 | **Rebuilt** | Every index key; a page's snippet, size, cached keywords and comment counts; the posting list (`PageKeyword`), from each page's current revision; the keyword tallies (`KeywordStat`) — all by the import itself |
-| **Not carried** | The model before the wiki, whose tables are gone (#159); members and the record of who belonged; API keys; the bootstrap; the workspace's `ref`, `treeVersion` and admin count; every other piece of operating state |
+| **Not carried** | Page files — neither the `PageFile` rows nor the bytes under `files/`, so a file link in an imported page names nothing; the model before the wiki, whose tables are gone (#159); members and the record of who belonged; API keys; the bootstrap; the workspace's `ref`, `treeVersion` and admin count; every other piece of operating state |
 
 **The archive is a logical form rather than the rows as DynamoDB holds them**, which is the whole of
 the second line. No index key is written into it: `wsUpdatedSk`, `typeStatusPk`, `keywordPk` and the

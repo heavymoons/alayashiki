@@ -305,7 +305,7 @@ User Pool が呼ぶ関数は data 参照を持たない形で auth スタック�
 エージェントは [amplify/functions/mcp/](amplify/functions/mcp/) から alayashiki に届き、#127 から先は
 ページのツールだけが出ています。`read_page`、`write_page`、`comment_on_page`、`set_page_status`、
 `set_comment_status`、`delete_page`、`page_history`、`list_pages`、`pages_linking`、`list_keywords`、
-`get_updates` の11個です。どれも [page-resolvers.ts](amplify/functions/objects/page-resolvers.ts) の
+`get_updates` の11個と、#163 から加わったファイルのツール `upload_file` と `file_url` です。どれも [page-resolvers.ts](amplify/functions/objects/page-resolvers.ts) の
 GraphQL フィールド1つに対応し、[tools.ts](amplify/functions/mcp/tools.ts) の手書きの文書で送られ、
 `MCP_DOCUMENTS` にそのフィールド名で登録されています。`seedPages` はフィールドですがツールではなく、
 `initialize` が呼びます。
@@ -328,6 +328,39 @@ GraphQL フィールド1つに対応し、[tools.ts](amplify/functions/mcp/tools
 
 `amplify/functions/mcp/pages.integration.test.ts` は、すべてのツールを JSON-RPC の要求から DynamoDB
 Local まで通して戻します。AppSync の代わりに、各文書が選んだものだけを残す中継を置いています。
+
+## ページのファイル
+
+ページにはファイルを付けられます（#163）。スクリーンショット、ログ、PDF など、1つ 25 MiB まで。行は
+`PageFile`（キーは `workspaceId` と `fileId`、ページごとの一覧は `byPage`）で、バイト列はバケットの
+`files/{fileId}` に置きます。キーは id だけなので、objects 関数の権限はこの prefix ひとつです。名前・型・
+大きさの規則は [shared/files.ts](amplify/shared/files.ts)、行と URL は
+[functions/shared/files.ts](amplify/functions/shared/files.ts) にあります。
+
+- **アップロードは呼び出し2回と `PUT` 1回です。** `requestFileUpload`（ツールでは `upload_file`）が
+  メンバー、ページ（削除済みなら `gone:`）、import の hold（`importing:`）、名前・型・大きさ（`invalid:`）を
+  確かめ、`pending` の行を書き、15分有効の presigned `PUT` と、付けるべきヘッダーを返します。
+  `Content-Type`、`Content-Length`、`If-None-Match: *` を署名に含めるので、別のバイト列、別の大きさ、
+  2回目の上書きは S3 自身が拒みます。次の `fileUrl`（`file_url`）がオブジェクトを見ます。無ければ
+  `notFound:`、大きさが違えば `invalid:` で行は pending のまま、宣言どおりなら `ready` に進め、5分有効の
+  presigned `GET` を、保存した名前の attachment として返します。
+- **URL は保存せず、ログにも出しません。** 行にもログ行にも残しません。ログにはファイルの id と大きさだけを
+  出します。URL はどれも、メンバーを確かめた後に、その要求のために作ります。
+- **無いキーは 404 ではなく 403 で返ります。** objects 関数が持つのは `files/*` への `s3:PutObject` と
+  `s3:GetObject` だけで、バケットへの権限は無いので、`HeadObject` は「無い」と「許されていない」を区別
+  できません。どちらも「まだアップロードされていない」として扱い、状態コードをログに出します
+  （`file.not_uploaded`）。
+- **本文からは `[表示名](alayashiki-file:<fileId>)` でファイルを参照します。** 画面では押したときに URL を
+  取りに行くボタンになり、索引には何も入りません。`/page` はページのファイルを一覧し、ブラウザから
+  バケットへ直接アップロードします（`connect-src` はすでに `https://*.amazonaws.com` を許しています）。
+- **ファイルを消す手段はまだありません。** `files/` に効くライフサイクルの規則も無いので、バイト列は誰かが
+  手で消すまで残ります。ページを削除しても、そのファイルの行とバイト列は残り、`fileUrl` は `gone:` で断ります。
+- **archive はファイルを運びません。** export は `PageFile` の行もバイト列も書かず、import も書かないので、
+  import したページの `[表示名](alayashiki-file:…)` は、その先では何も指しません。import の空かどうかの
+  確認は `PageFile` を見ません。そこに行があるならページがあり、ページがあればすでに空ではないからです。
+
+`amplify/functions/objects/files.integration.test.ts` が DynamoDB Local と偽のバケットで一巡を通し、
+`amplify/functions/shared/files.test.ts` が署名した URL をオフラインで読みます。
 
 ## スキーマ変更の代償
 
@@ -556,7 +589,7 @@ request のぶんの余裕です——だけ待てば「もう走っている wr
 | --- | --- |
 | **移る** | 削除したものを含むすべてのページと、その本文を含む版の履歴の全部／隠したものを含むすべてのコメントと出来事／各ページが各キーワードにリンクし始めた時刻／名前の行／issue の採番と、種ページを置き終えたかどうか／監査記録／workspace が自分を何と呼んでいるか（label・purpose・扱うプロジェクト） |
 | **作り直す** | すべての index キー／ページの snippet・サイズ・キーワードの cache・コメント数／posting list（`PageKeyword`、各ページの現在の版から）／キーワードの集計（`KeywordStat`）——すべて import 自身が |
-| **移らない** | wiki 以前のモデル（テーブルごと外しました、#159）／メンバーと、誰が属していたかの記録／API key／bootstrap／workspace の `ref`・`treeVersion`・admin 数／その他すべての運用状態 |
+| **移らない** | ページのファイル（`PageFile` の行も `files/` のバイト列も。import したページのファイルへのリンクは何も指さない）／wiki 以前のモデル（テーブルごと外しました、#159）／メンバーと、誰が属していたかの記録／API key／bootstrap／workspace の `ref`・`treeVersion`・admin 数／その他すべての運用状態 |
 
 **archive は、DynamoDB が持つ行そのものではなく論理形です。** 2行目はまるごとそのことです。index キーは
 archive に書きません。`wsUpdatedSk`・`typeStatusPk`・`keywordPk` などは、writer が使うのと同じキー生成関数から
