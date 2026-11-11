@@ -13,10 +13,11 @@ import {
   realpathSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
@@ -673,12 +674,111 @@ register(new URL('./loader.mjs', import.meta.url))
 }
 
 /**
- * On Windows the hook keeps no state (#134 review). Nothing there says who owns
- * a directory or follows a link the way the checks need, and a Windows ACL
- * cannot be read from Node without parsing `icacls`, so a state directory that
- * might be shared — an XDG_STATE_HOME anywhere, a junction under the profile —
- * cannot be told from a private one. Not keeping state is the side that can be
- * wrong without harm: every prompt says changes cannot be tracked.
+ * PowerShell, as the hook on Windows asks it for ACLs — answered from a file.
+ *
+ * There is no PowerShell here, so a program of its name goes first on the
+ * PATH the hook is started with. It answers for whatever paths the hook asks
+ * about (`ALAYASHIKI_ACL_PATHS`) — the first is the state directory and the
+ * rest are above it — from `answer.json` beside it, and logs each call to
+ * `calls.log`, so a case can tell whether the hook asked at all.
+ *
+ * What it answers is the shape the hook's script prints. That the real
+ * PowerShell prints it is not something a test here can show.
+ */
+type Rule = { sid: string; rights: number; allow?: boolean; inheritOnly?: boolean }
+type Acl = { owner: string; rules: Rule[] }
+type Answer = {
+  state?: Acl
+  above?: Acl
+  /** By real path, in place of `state` or `above`. */
+  at?: Record<string, Acl>
+  exit?: number
+  garbage?: boolean
+  sleep?: number
+  /** Leaves the root out of the report. */
+  drop?: boolean
+}
+
+const USER = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
+const OTHER = 'S-1-5-21-1111111111-2222222222-3333333333-1002'
+const USERS = 'S-1-5-32-545'
+const FULL = 0x1f01ff
+
+/** A profile as Windows makes it: you, SYSTEM and Administrators, in full, everywhere. */
+const PROFILE: Acl = {
+  owner: USER,
+  rules: [USER, 'S-1-5-18', 'S-1-5-32-544'].map((sid) => ({ sid, rights: FULL })),
+}
+const plus = (acl: Acl, ...rules: Rule[]): Acl => ({ ...acl, rules: [...acl.rules, ...rules] })
+
+const powershell = (answer: Answer = {}) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hook-ps-'))
+  writeFileSync(join(dir, 'answer.json'), JSON.stringify(answer))
+  const program = join(dir, 'powershell.exe')
+  writeFileSync(
+    program,
+    `#!${process.execPath}
+const { appendFileSync, readFileSync } = require('node:fs')
+const { join } = require('node:path')
+const paths = JSON.parse(process.env.ALAYASHIKI_ACL_PATHS)
+appendFileSync(join(__dirname, 'calls.log'), JSON.stringify({ args: process.argv.slice(2), paths }) + '\\n')
+const answer = JSON.parse(readFileSync(join(__dirname, 'answer.json'), 'utf8'))
+const finish = () => {
+  if (answer.garbage) process.stdout.write('Get-Acl : not what you expected\\n')
+  else {
+    const acl = (path, index) => answer.at?.[path] ?? (index === 0 ? answer.state : answer.above)
+    const asked = answer.drop ? paths.slice(0, -1) : paths
+    const report = {
+      user: ${JSON.stringify(USER)},
+      paths: asked.map((path, index) => {
+        const { owner, rules } = acl(path, index)
+        return { path, owner, rules: rules.map((r) => ({ allow: true, inheritOnly: false, ...r })) }
+      }),
+    }
+    process.stdout.write(JSON.stringify(report))
+  }
+  process.exit(answer.exit ?? 0)
+}
+answer.sleep ? setTimeout(finish, answer.sleep) : finish()
+`,
+  )
+  chmodSync(program, 0o755)
+  return {
+    env: { PATH: `${dir}:${process.env.PATH}` },
+    calls: (): { args: string[]; paths: string[] }[] => {
+      const log = join(dir, 'calls.log')
+      return existsSync(log)
+        ? readFileSync(log, 'utf8')
+            .trim()
+            .split('\n')
+            .map((line) => JSON.parse(line))
+        : []
+    },
+  }
+}
+
+/** A path and every directory above it, as the hook lists them for PowerShell. */
+const andAbove = (path: string) => {
+  const paths = [path]
+  while (dirname(paths.at(-1)!) !== paths.at(-1)) paths.push(dirname(paths.at(-1)!))
+  return paths
+}
+
+/** A home of its own, seen as Windows, asking `answer` about ACLs. */
+const windows = (answer: Answer = { state: PROFILE, above: PROFILE }, env: Record<string, string> = {}) => {
+  const ps = powershell(answer)
+  const where = { ...fresh(), preload: simulate('win32') }
+  return { ps, where: { ...where, env: { ...ps.env, ...env } } }
+}
+
+const UNTRACKED = '### acme-b: changes cannot be tracked (no writable cursor)'
+const NO_CURSOR = '(no cursor yet, so this is the latest few)'
+
+/**
+ * On Windows the hook asks PowerShell for the ACL of the state directory and
+ * of every directory above it, and keeps state only where nobody but you,
+ * SYSTEM, Administrators and TrustedInstaller can change it (#134 review).
+ * Anything that cannot be verified keeps nothing.
  */
 describe('on Windows, as far as a preload can make it', () => {
   it('is what the hook sees: win32, no getuid, no O_NOFOLLOW', () => {
@@ -696,20 +796,196 @@ process.stdout.write(JSON.stringify([process.platform, typeof process.getuid, 'O
     expect(JSON.parse(seen)).toEqual(['win32', 'undefined', false])
   })
 
-  it('keeps no state, and says changes cannot be tracked', async () => {
-    const where = { ...fresh(), preload: simulate('win32') }
-    const out = await runAs('win-none', 'prompt', undefined, where)
-    expect(out).toContain('### acme-b: changes cannot be tracked (no writable cursor)')
-    expect(existsSync(join(where.home, '.local'))).toBe(false)
-    expect(readdirSync(where.tmp)).toEqual([])
+  it('keeps a cursor under a profile\'s ACL, asking PowerShell once and then trusting its marker', async () => {
+    const { ps, where } = windows()
+    const first = await runAs('win-profile', 'prompt', undefined, where)
+    expect(first).toContain(NO_CURSOR)
+    const real = realpathSync(stateOf(where.home))
+    expect(readFileSync(join(real, hashed(urlOf(), 'win-profile')), 'utf8')).toBe('!since-latest')
+
+    const next = await runAs('win-profile', 'prompt', undefined, where)
+    expect(next).toContain('written after the cursor')
+    const asked = ps.calls()
+    expect(asked).toHaveLength(1)
+    expect(asked[0]!.args.slice(0, 6)).toEqual([
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-Command',
+      expect.stringContaining('Get-Acl -LiteralPath $path'),
+    ])
+    expect(asked[0]!.paths).toEqual(andAbove(real))
+    expect(readFileSync(join(real, '.verified'), 'utf8')).toBe(real)
   })
 
-  it('keeps none in an XDG_STATE_HOME either, which could be anybody\'s', async () => {
+  it('refuses a state directory somebody untrusted can write to', async () => {
+    const { ps, where } = windows({ state: plus(PROFILE, { sid: USERS, rights: 0x2 }), above: PROFILE })
+    const out = await runAs('win-writable', 'prompt', undefined, where)
+    expect(out).toContain(UNTRACKED)
+    expect(ps.calls()).toHaveLength(1)
+    expect(readdirSync(stateOf(where.home))).toEqual([])
+  })
+
+  it('refuses a directory above it where somebody untrusted can delete what is inside', async () => {
+    const { where } = windows()
+    // The directory the hook will make the state directory in, by its real name.
+    const above = join(realpathSync(where.home), '.local')
+    const ps = powershell({ state: PROFILE, above: PROFILE, at: { [above]: plus(PROFILE, { sid: USERS, rights: 0x40 }) } })
+    const out = await runAs('win-delete-child', 'prompt', undefined, { ...where, env: ps.env })
+    expect(ps.calls()[0]!.paths).toContain(above)
+    expect(out).toContain(UNTRACKED)
+    expect(ps.calls()).toHaveLength(1)
+    expect(readdirSync(stateOf(where.home))).toEqual([])
+  })
+
+  it('accepts a directory above it where somebody untrusted can only create, as under a sticky one', async () => {
+    const { ps, where } = windows({ state: PROFILE, above: plus(PROFILE, { sid: USERS, rights: 0x4 | 0x2 }) })
+    const out = await runAs('win-create-only', 'prompt', undefined, where)
+    expect(out).toContain(NO_CURSOR)
+    expect(ps.calls()).toHaveLength(1)
+  })
+
+  it('refuses a state directory somebody untrusted owns', async () => {
+    const { where } = windows({ state: { ...PROFILE, owner: OTHER }, above: PROFILE })
+    const out = await runAs('win-owner', 'prompt', undefined, where)
+    expect(out).toContain(UNTRACKED)
+    expect(readdirSync(stateOf(where.home))).toEqual([])
+  })
+
+  it('counts no inherit-only rule, which grants nothing on the directory itself', async () => {
+    const { where } = windows({
+      state: plus(PROFILE, { sid: USERS, rights: FULL, inheritOnly: true }),
+      above: PROFILE,
+    })
+    const out = await runAs('win-inherit-only', 'prompt', undefined, where)
+    expect(out).toContain(NO_CURSOR)
+  })
+
+  it('keeps nothing without PowerShell', async () => {
     const where = { ...fresh(), preload: simulate('win32') }
-    const shared = mkdtempSync(join(tmpdir(), 'hook-shared-'))
-    const out = await runAs('win-xdg', 'prompt', undefined, { ...where, env: { XDG_STATE_HOME: shared } })
-    expect(out).toContain('### acme-b: changes cannot be tracked (no writable cursor)')
-    expect(readdirSync(shared)).toEqual([])
+    const out = await runAs('win-no-ps', 'prompt', undefined, where)
+    expect(out).toContain(UNTRACKED)
+    expect(readdirSync(stateOf(where.home))).toEqual([])
+  })
+
+  it('keeps nothing when PowerShell fails, even having printed a good answer', async () => {
+    const { ps, where } = windows({ state: PROFILE, above: PROFILE, exit: 1 })
+    const out = await runAs('win-ps-fails', 'prompt', undefined, where)
+    expect(out).toContain(UNTRACKED)
+    expect(ps.calls()).toHaveLength(1)
+    expect(readdirSync(stateOf(where.home))).toEqual([])
+  })
+
+  it('keeps nothing when PowerShell prints what is not JSON', async () => {
+    const { ps, where } = windows({ garbage: true })
+    const out = await runAs('win-ps-garbage', 'prompt', undefined, where)
+    expect(out).toContain(UNTRACKED)
+    expect(ps.calls()).toHaveLength(1)
+  })
+
+  it('keeps nothing when PowerShell does not answer in time', { timeout: 20_000 }, async () => {
+    const { ps, where } = windows({ state: PROFILE, above: PROFILE, sleep: 4000 })
+    const out = await runAs('win-ps-slow', 'prompt', undefined, where)
+    expect(out).toContain(UNTRACKED)
+    expect(ps.calls()).toHaveLength(1)
+    expect(readdirSync(stateOf(where.home))).toEqual([])
+  })
+
+  it('keeps nothing when the report leaves out a path it was asked about', async () => {
+    const { where } = windows({ state: PROFILE, above: PROFILE, drop: true })
+    const out = await runAs('win-ps-drop', 'prompt', undefined, where)
+    expect(out).toContain(UNTRACKED)
+    expect(readdirSync(stateOf(where.home))).toEqual([])
+  })
+
+  it('refuses an XDG_STATE_HOME that Users control, leaving only the empty directory it made', async () => {
+    const shared = realpathSync(mkdtempSync(join(tmpdir(), 'hook-shared-')))
+    const open = plus(PROFILE, { sid: USERS, rights: FULL })
+    const answer = {
+      state: PROFILE,
+      above: PROFILE,
+      at: { [shared]: open, [join(shared, 'alayashiki-hook')]: open },
+    }
+    const { ps, where } = windows(answer, { XDG_STATE_HOME: shared })
+    const out = await runAs('win-xdg', 'prompt', undefined, where)
+    expect(out).toContain(UNTRACKED)
+    expect(ps.calls()[0]!.paths[0]).toBe(join(shared, 'alayashiki-hook'))
+    expect(readdirSync(shared)).toEqual(['alayashiki-hook'])
+    expect(readdirSync(join(shared, 'alayashiki-hook'))).toEqual([])
+    expect(existsSync(join(where.home, '.local'))).toBe(false)
+  })
+
+  it('does not take a marker that is a link for one, and asks PowerShell', async () => {
+    const { ps, where } = windows()
+    const dir = stateOf(where.home)
+    mkdirSync(dir, { recursive: true })
+    const real = realpathSync(dir)
+    const decoy = join(mkdtempSync(join(tmpdir(), 'hook-decoy-')), 'verified')
+    writeFileSync(decoy, real)
+    symlinkSync(decoy, join(dir, '.verified'))
+    const out = await runAs('win-marker-link', 'prompt', undefined, where)
+    expect(out).toContain(NO_CURSOR)
+    expect(ps.calls()).toHaveLength(1)
+    expect(lstatSync(join(dir, '.verified')).isSymbolicLink()).toBe(false)
+    expect(readFileSync(decoy, 'utf8')).toBe(real)
+  })
+
+  it('does not take a marker for another path, and asks PowerShell', async () => {
+    const { ps, where } = windows()
+    const dir = stateOf(where.home)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, '.verified'), join(tmpdir(), 'somewhere-else'))
+    const out = await runAs('win-marker-other', 'prompt', undefined, where)
+    expect(out).toContain(NO_CURSOR)
+    expect(ps.calls()).toHaveLength(1)
+    expect(readFileSync(join(dir, '.verified'), 'utf8')).toBe(realpathSync(dir))
+  })
+
+  it('refuses a state directory that is a link, without asking, and uses a real one', async () => {
+    const { ps, where } = windows()
+    const decoy = mkdtempSync(join(tmpdir(), 'hook-decoy-'))
+    mkdirSync(join(where.home, '.local', 'state'), { recursive: true })
+    symlinkSync(decoy, stateOf(where.home))
+    const out = await runAs('win-state-link', 'prompt', undefined, where)
+    expect(out).toContain(UNTRACKED)
+    expect(readdirSync(decoy)).toEqual([])
+    expect(ps.calls()).toEqual([])
+
+    // Refused for being a link, not for being on Windows.
+    unlinkSync(stateOf(where.home))
+    const real = await runAs('win-state-link', 'prompt', undefined, where)
+    expect(real).toContain(NO_CURSOR)
+    expect(readdirSync(stateOf(where.home)).sort()).toEqual(['.verified', hashed(urlOf(), 'win-state-link')].sort())
+  })
+
+  it('reads no cursor or marker through a link, and replaces the link rather than writing through it', async () => {
+    const { where } = windows()
+    const dir = stateOf(where.home)
+    mkdirSync(dir, { recursive: true })
+    const decoys = mkdtempSync(join(tmpdir(), 'hook-decoy-'))
+    const cursorDecoy = join(decoys, 'cursor')
+    const markerDecoy = join(decoys, 'marker')
+    writeFileSync(cursorDecoy, '!decoy-since')
+    writeFileSync(markerDecoy, 'decoy')
+    const name = hashed(urlOf(), 'win-file-links')
+    symlinkSync(cursorDecoy, join(dir, name))
+    symlinkSync(markerDecoy, join(dir, `${name}.unreachable`))
+
+    // A failure, so the marker is consulted: a link there has told nobody.
+    const failed = await runAs('win-file-links', 'prompt', (b) => b.failing.add('list_pages:recent:50'), where)
+    expect(failed).toContain('recent changes could not be read')
+
+    const first = await runAs('win-file-links', 'prompt', undefined, where)
+    expect(first).toContain(NO_CURSOR)
+    await runAs('win-file-links', 'prompt', undefined, where)
+    const sinces = callsOf('win-file-links')
+      .filter((c) => c.tool === 'get_updates')
+      .map((c) => c.args.since)
+    expect(sinces).toEqual(['!since-latest'])
+    expect(lstatSync(join(dir, name)).isSymbolicLink()).toBe(false)
+    expect(readFileSync(cursorDecoy, 'utf8')).toBe('!decoy-since')
+    expect(readFileSync(markerDecoy, 'utf8')).toBe('decoy')
   })
 })
 

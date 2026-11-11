@@ -33,7 +33,9 @@
  * next cursor is written over it; list the directory and every workspace URL
  * and session id is readable. Under your home it is yours; even there it is
  * checked before it is used, and the files in it are neither written nor read
- * through a link. On Windows nothing is kept at all (see `ensureStateDir`).
+ * through a link. On Windows the same question — who besides you can change
+ * this place — is asked of its ACL, through PowerShell, and nothing is kept
+ * where it cannot be answered (see `ensureStateDir`).
  */
 import { execFileSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
@@ -75,6 +77,12 @@ const STATE = join(
   isAbsolute(process.env.XDG_STATE_HOME ?? '') ? process.env.XDG_STATE_HOME : join(homedir(), '.local', 'state'),
   'alayashiki-hook',
 )
+
+/**
+ * Windows has neither `getuid` nor `O_NOFOLLOW`, and is checked another way:
+ * see `ensureStateDir` and `readOwn`.
+ */
+const WINDOWS = process.platform === 'win32'
 
 const mode = process.argv[2] === 'start' ? 'start' : 'prompt'
 
@@ -272,18 +280,17 @@ const repoAnchor = (cwd) => {
  * it was reached through may pass through a link that is changed between the
  * check and the use. Joining the original path again would undo the check.
  *
- * Where the checks cannot be made — no `getuid` to compare owners with, no
- * `O_NOFOLLOW` to read without following — nothing is kept at all, rather
- * than kept unchecked. Windows is such a platform. Its profile is closed to
- * other users by an ACL, but an absolute XDG_STATE_HOME can name a shared
- * directory and a junction can lead out of the profile, and an ACL cannot be
- * read from Node without parsing `icacls`; trusting the location unchecked
- * would let another user plant the cursor read here (#134 review).
+ * On Windows the same question is asked of the ACL: see `windowsStateDir`.
+ *
+ * Anywhere else that the checks cannot be made — no `getuid` to compare
+ * owners with, no `O_NOFOLLOW` to read without following — nothing is kept at
+ * all, rather than kept unchecked.
  */
 let stateDir
 const ensureStateDir = () => {
   if (stateDir !== undefined) return stateDir
   stateDir = null
+  if (WINDOWS) return (stateDir = windowsStateDir())
   if (typeof process.getuid !== 'function' || constants.O_NOFOLLOW === undefined) return stateDir
   try {
     const uid = process.getuid()
@@ -309,6 +316,198 @@ const ensureStateDir = () => {
 }
 
 /**
+ * The SIDs that may change the state directory on Windows besides the user
+ * running this: SYSTEM, Administrators and TrustedInstaller. They are the
+ * Windows counterpart of root — whoever holds them can read and rewrite
+ * anything here anyway — and the default profile grants exactly these and the
+ * user full control.
+ */
+const TRUSTED_SIDS = [
+  'S-1-5-18',
+  'S-1-5-32-544',
+  'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464',
+]
+
+/**
+ * What nobody untrusted may hold on the state directory itself: anything that
+ * writes into it, changes it, or removes it — WriteData (add a file),
+ * AppendData (add a subdirectory), WriteEA, DeleteChild, WriteAttributes,
+ * Delete, WriteDAC, WriteOwner, GenericAll and GenericWrite.
+ */
+const STATE_DIR_WRITES =
+  0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000 | 0x10000000 | 0x40000000
+
+/**
+ * What nobody untrusted may hold on a directory above it: anything that lets
+ * an entry on the path be removed or renamed and so swapped — DeleteChild,
+ * Delete, WriteDAC and WriteOwner (either of which grants the rest), and
+ * GenericAll. Creating a new entry is allowed, as it is under a sticky
+ * directory on POSIX: it adds a name beside the path rather than changing one
+ * on it. That is what `C:\` grants Authenticated Users ("create folders"), so
+ * refusing it would refuse every machine.
+ */
+const ABOVE_WRITES = 0x40 | 0x10000 | 0x40000 | 0x80000 | 0x10000000
+
+/** A path and every directory above it, the path first and the root last. */
+const pathAndAbove = (path) => {
+  const paths = []
+  for (let step = path; ; step = dirname(step)) {
+    paths.push(step)
+    if (dirname(step) === step) return paths
+  }
+}
+
+/**
+ * Whether a PowerShell report says that only trusted principals can change
+ * `realPath` and swap any entry on the way to it — the question the owner,
+ * mode and sticky checks answer on POSIX.
+ *
+ * Only Allow rules that apply to the directory itself are counted. An
+ * inherit-only rule is a template for what is created inside, not a grant on
+ * this one; and a Deny rule is ignored, which can only make this stricter: it
+ * may take away what an Allow grants, but a grant it would cancel is still
+ * counted here as held.
+ *
+ * Anything not in the shape asked for — a path missing, out of order or not
+ * the one requested, a rule without its fields — is a refusal, not a guess.
+ */
+const aclVerdict = (report, realPath) => {
+  const paths = pathAndAbove(realPath)
+  if (typeof report?.user !== 'string' || !report.user.startsWith('S-1-')) return false
+  if (!Array.isArray(report.paths) || report.paths.length !== paths.length) return false
+  const trusted = new Set([report.user, ...TRUSTED_SIDS])
+  return paths.every((path, index) => {
+    const entry = report.paths[index]
+    if (entry?.path !== path || !trusted.has(entry.owner) || !Array.isArray(entry.rules)) return false
+    const forbidden = index === 0 ? STATE_DIR_WRITES : ABOVE_WRITES
+    return entry.rules.every(
+      (rule) =>
+        typeof rule?.sid === 'string' &&
+        Number.isInteger(rule.rights) &&
+        typeof rule.allow === 'boolean' &&
+        typeof rule.inheritOnly === 'boolean' &&
+        (!rule.allow || rule.inheritOnly || trusted.has(rule.sid) || (rule.rights & forbidden) === 0),
+    )
+  })
+}
+
+/**
+ * Reads the owner and access rules of each path in `ALAYASHIKI_ACL_PATHS`, as
+ * JSON.
+ *
+ * SIDs and integers rather than `icacls`: `icacls` prints account names and
+ * rights in the machine's language, and a parser for one locale's output is a
+ * refusal or — worse — a misreading in another. `GetOwner` and
+ * `GetAccessRules` asked for `SecurityIdentifier` give SIDs, and a right cast
+ * to `[int]` is the access mask itself.
+ *
+ * The paths come in through the environment, never through this text, so no
+ * path can be read as PowerShell. Output is forced to UTF-8, since a redirected
+ * console otherwise writes the OEM code page and a profile path with a
+ * non-ASCII name would come back as another path — and be refused. `@(…)` and
+ * `-InputObject` keep a list of one a list: piped into ConvertTo-Json, an array
+ * is unrolled, and a one-rule ACL would come back as an object. The parsed
+ * paths are assigned before they are walked, not wrapped in `@(…)`: Windows
+ * PowerShell 5.1 emits a parsed array as one object, which `@(…)` would make
+ * a list holding a list.
+ */
+const ACL_SCRIPT = `$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+$sid = [Security.Principal.SecurityIdentifier]
+$inheritOnly = [Security.AccessControl.PropagationFlags]::InheritOnly
+$paths = ConvertFrom-Json $env:ALAYASHIKI_ACL_PATHS
+$report = [ordered]@{
+  user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  paths = @(foreach ($path in $paths) {
+    $acl = Get-Acl -LiteralPath $path
+    [ordered]@{
+      path = [string]$path
+      owner = $acl.GetOwner($sid).Value
+      rules = @(foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
+        [ordered]@{
+          sid = $rule.IdentityReference.Value
+          rights = [int]$rule.FileSystemRights
+          allow = $rule.AccessControlType -eq 'Allow'
+          inheritOnly = ($rule.PropagationFlags -band $inheritOnly) -ne 0
+        }
+      })
+    }
+  })
+}
+ConvertTo-Json -InputObject $report -Depth 5 -Compress
+`
+
+/** Long enough for a cold PowerShell, which takes a few hundred milliseconds. */
+const ACL_TIMEOUT_MS = 3000
+
+/** The name of the record that a state directory's ACL has been verified. */
+const VERIFIED = '.verified'
+
+/**
+ * The state directory on Windows, checked against its ACL, as the real path
+ * it resolves to — or null.
+ *
+ * The location is the same as anywhere else. It must be a directory and not
+ * a link — a junction included, which `lstat` reports as one — before it is
+ * resolved, and a directory after. `realpathSync.native` resolves through
+ * junctions as well as symbolic links, and only its result is used.
+ *
+ * Then the question POSIX answers with owners and modes is put to the ACL:
+ * can anybody but this user, SYSTEM, Administrators and TrustedInstaller
+ * change the directory, or swap any entry on the way to it (`aclVerdict`)?
+ * Node cannot read an ACL, so one PowerShell call reads the directory and
+ * every directory above it. No PowerShell, a failure, a timeout, an answer
+ * that does not parse or a verdict against: nothing is kept.
+ *
+ * PowerShell takes a few hundred milliseconds to start, which every prompt
+ * would pay. So once the ACL is verified, a marker holding the real path is
+ * written into the directory, and while it reads back — as a file, not
+ * through a link — holding that path, PowerShell is not asked again. Writing
+ * into a verified directory is what only the trusted principals can do, so
+ * nobody else can forge that marker there. Its content ties it to the path
+ * that was verified, so a marker copied from elsewhere or left at another
+ * location does not count. What it cannot vouch for is a directory that was
+ * never verified: whoever made one somewhere others control — a shared
+ * XDG_STATE_HOME made in advance — could leave a marker in it too.
+ *
+ * PowerShell is run from the directory Node is installed in, because Windows
+ * looks for a bare program name in the working directory before PATH, and the
+ * working directory here is whatever repository the session is in.
+ */
+const windowsStateDir = () => {
+  try {
+    mkdirSync(STATE, { recursive: true })
+    const entry = lstatSync(STATE)
+    if (!entry.isDirectory() || entry.isSymbolicLink()) return null
+    const real = realpathSync.native(STATE)
+    if (!lstatSync(real).isDirectory()) return null
+    const marker = join(real, VERIFIED)
+    if (readOwn(marker) === real) return real
+
+    const out = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ACL_SCRIPT],
+      {
+        cwd: dirname(process.execPath),
+        env: { ...process.env, ALAYASHIKI_ACL_PATHS: JSON.stringify(pathAndAbove(real)) },
+        timeout: ACL_TIMEOUT_MS,
+        encoding: 'utf8',
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      },
+    )
+    if (!aclVerdict(JSON.parse(out.replace(/^\uFEFF/, '')), real)) return null
+    // Verified whether or not the marker is written; without it, the next run
+    // asks PowerShell again.
+    writeOwn(marker, real)
+    return real
+  } catch {
+    // No state, so no cursor: the prompt says changes cannot be tracked.
+    return null
+  }
+}
+
+/**
  * A file of this session's state for one workspace, or null when there is
  * nowhere to keep it.
  *
@@ -331,13 +530,26 @@ const statePath = (workspace, suffix = '') => {
  *
  * Opened without following a link, and judged by the descriptor rather than
  * by the name, so what is read is what was judged.
+ *
+ * Windows has no `O_NOFOLLOW` and no owner to compare, so there the name is
+ * judged first — a regular file, not a link — and the descriptor opened after
+ * it is judged again. Swapping a link in between the two needs write access to
+ * the state directory, which its verified ACL gives only to this user and the
+ * trusted principals.
  */
 const readOwn = (path) => {
   let fd
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
-    const stat = fstatSync(fd)
-    if (!stat.isFile() || stat.uid !== process.getuid()) return undefined
+    if (WINDOWS) {
+      const entry = lstatSync(path)
+      if (!entry.isFile() || entry.isSymbolicLink()) return undefined
+      fd = openSync(path, 'r')
+      if (!fstatSync(fd).isFile()) return undefined
+    } else {
+      fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+      const stat = fstatSync(fd)
+      if (!stat.isFile() || stat.uid !== process.getuid()) return undefined
+    }
     return readFileSync(fd, 'utf8')
   } catch {
     return undefined
@@ -358,7 +570,8 @@ const readOwn = (path) => {
  * Created exclusively, so it cannot be a link somebody left; renamed over the
  * target, which replaces whatever entry is there — a link included — rather
  * than writing through it. Two hooks writing at once leave one whole cursor,
- * the later one, never half of each.
+ * the later one, never half of each. The same on Windows, where Node's rename
+ * replaces an existing file too.
  */
 const writeOwn = (path, content) => {
   const temporary = join(dirname(path), `.${randomBytes(16).toString('hex')}.tmp`)
