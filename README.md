@@ -65,10 +65,10 @@ Whose request it is, the resolvers take from the identity AppSync hands them
 (`attributedActor` in `amplify/shared/decisions.ts`). For a Cognito caller it is the token's subject,
 and any `actorId` argument is ignored. For an IAM-authorized caller, which has no subject, the
 `actorId` argument is taken as given; the resolver does not check which role signed. Which IAM
-principals can reach the API at all is decided by IAM: the schema grants the MCP function, and the
-two Cognito triggers for their own mutations, and any principal in the same AWS account allowed
-`appsync:GraphQL` on this API could sign such a call too. From there the resolver decides as it
-does for a person.
+principals can reach the API at all is decided by IAM: the schema grants the MCP function queries and
+mutations, and the two Cognito triggers mutations — the kind, not particular fields — and any
+principal in the same AWS account allowed `appsync:GraphQL` on this API could sign such a call too.
+From there the resolver decides as it does for a person.
 
 ## Development
 
