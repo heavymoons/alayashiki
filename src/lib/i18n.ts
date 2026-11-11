@@ -46,6 +46,12 @@ export const STRINGS = {
     'legacy.notice': 'This screen is from before the wiki. What is recorded now is in',
     'legacy.noticeGuides': 'Agents no longer read this. The conventions are on',
     'legacy.toHome': 'the Home page',
+    'guides.lede':
+      'These are the guides kept before the wiki. No session is given them any more: what an agent reads when it connects is the Home page. Saving here changes only this stored copy.',
+    'guides.workspaceHint': 'The workspace guide, as it was kept before the wiki.',
+    'guides.personalHint': 'Your personal guide, as it was kept before the wiki. Everyone in the workspace can read it.',
+    'guides.truncated':
+      'This guide is longer than this screen can be sent, so only its beginning is shown. Saving it would replace the whole guide with what is shown and lose the rest, so it cannot be saved here.',
     'common.retry': 'Load again',
     'common.close': 'Close',
     'common.notMember': 'This account has not been admitted to this workspace, so nothing here answers.',
@@ -210,6 +216,12 @@ export const STRINGS = {
     'legacy.notice': 'Wiki 以前の画面です。いまの記録は次にあります:',
     'legacy.noticeGuides': 'エージェントはもうこれを読みません。規約は次にあります:',
     'legacy.toHome': 'Home ページ',
+    'guides.lede':
+      'Wiki 以前に残したガイドです。もうどのセッションにも渡されません。エージェントが接続時に読むのは Home ページです。ここで保存しても、この保存済みの写しが変わるだけです。',
+    'guides.workspaceHint': 'ワークスペースのガイドです。Wiki 以前に残したものです。',
+    'guides.personalHint': 'あなたの個人のガイドです。Wiki 以前に残したもので、ワークスペースの全員が読めます。',
+    'guides.truncated':
+      'このガイドは、この画面に送れる長さを超えているため、先頭だけを表示しています。このまま保存すると、表示されていない末尾が失われるので、ここでは保存できません。',
     'common.retry': '読み込み直す',
     'common.close': '閉じる',
     'common.notMember': 'このアカウントはワークスペースに参加していないため、ここでは何も表示されません。',

@@ -27,7 +27,12 @@ export default function Guides() {
   const [scope, setScope] = useState<Scope>('workspace')
   const [content, setContent] = useState('')
   const [saved, setSaved] = useState<Record<Scope, string>>({ workspace: '', personal: '' })
-  const [truncated, setTruncated] = useState(false)
+  /**
+   * Which guides `orient` sent cut short. What it sends stops at the cap, so a
+   * save from this form would replace the whole guide with its beginning and
+   * lose the rest: a truncated guide is shown, never saved from here.
+   */
+  const [truncated, setTruncated] = useState<Record<Scope, boolean>>({ workspace: false, personal: false })
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
@@ -50,7 +55,10 @@ await load()
     }
     setSaved(next)
     setContent(next[scope])
-    setTruncated(Boolean(data?.workspaceGuide?.truncated || data?.personalGuide?.truncated))
+    setTruncated({
+      workspace: Boolean(data?.workspaceGuide?.truncated),
+      personal: Boolean(data?.personalGuide?.truncated),
+    })
   }
 
   const show = (next: Scope) => {
@@ -61,6 +69,8 @@ await load()
 
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
+    // The button is disabled too; this holds if a form is submitted another way.
+    if (truncated[scope]) return
     setError(null)
     setBusy(true)
     try {
@@ -90,10 +100,7 @@ await load()
   return (
     <Chrome title="Guides" wide>
       <LegacyNotice kind="guides" />
-      <p className="lede">
-        These are the guides kept before the wiki. No session is given them any more: what an agent
-        reads when it connects is the Home page. Saving here changes only this stored copy.
-      </p>
+      <p className="lede">{t('guides.lede')}</p>
 
       <nav className="row">
         {(['workspace', 'personal'] as Scope[]).map((which) => (
@@ -109,25 +116,27 @@ await load()
       </nav>
 
       <p className="hint">
-        {scope === 'workspace'
-          ? 'The workspace guide, as it was kept before the wiki.'
-          : 'Your personal guide, as it was kept before the wiki. Everyone in the workspace can read it.'}
+        {t(scope === 'workspace' ? 'guides.workspaceHint' : 'guides.personalHint')}
       </p>
 
       <form onSubmit={save}>
         <label>
           Content
-          <textarea rows={14} value={content} onChange={(e) => setContent(e.target.value)} />
+          <textarea
+            rows={14}
+            value={content}
+            readOnly={truncated[scope]}
+            onChange={(e) => setContent(e.target.value)}
+          />
         </label>
-        <button type="submit" disabled={busy}>
+        <button type="submit" disabled={busy || truncated[scope]}>
           {busy ? '…' : t('common.save')}
         </button>
       </form>
 
-      {truncated ? (
-        <p className="hint">
-          One of these is longer than the cap guides used to be delivered under. Nothing is
-          delivered from here now, so this only says the stored text is long.
+      {truncated[scope] ? (
+        <p className="warn" role="status">
+          {t('guides.truncated')}
         </p>
       ) : null}
 
