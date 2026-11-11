@@ -110,7 +110,7 @@ describe.skipIf(!available)('an export of a whole workspace', () => {
 
     const manifest = json<Manifest>(files, 'manifest.json')
     expect(manifest).toMatchObject({
-      formatVersion: 2,
+      formatVersion: 3,
       exportId,
       source: { purpose: 'personal', label: 'mine', workspaceRef: `ref-${fx.suffix}` },
     })
@@ -125,6 +125,8 @@ describe.skipIf(!available)('an export of a whole workspace', () => {
       names: SEED_PAGES.length + 3,
       sequences: 2,
       auditEvents: 0,
+      files: 0,
+      filesNotCarried: 0,
     })
     expect(manifest.actors).toEqual([
       { actorId: OWNER, member: true, role: 'admin', status: 'active', displayName: 'Owner of export', email: 'export@example.com' },

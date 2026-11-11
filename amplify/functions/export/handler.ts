@@ -1,6 +1,7 @@
 import {
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   ListObjectVersionsCommand,
   PutObjectCommand,
   S3Client,
@@ -12,6 +13,7 @@ import { createHash } from 'node:crypto'
 import { EXPORT_PAGE_READ_ATTEMPTS, WORKSPACE_ID } from '../../shared/constants'
 import {
   AUDIT_PATH,
+  FILES_PATH,
   FORMAT_VERSION,
   MANIFEST_PATH,
   MARKDOWN_INDEX_PATH,
@@ -20,9 +22,11 @@ import {
   WORKSPACE_PATH,
   markdownIndex,
   auditShapeProblems,
+  fileBytesPath,
   nameProblems,
   nameShapeProblems,
   pageMarkdown,
+  pageFileShapeProblems,
   pageMarkdownPath,
   pagePath,
   pageProblems,
@@ -37,12 +41,14 @@ import type {
   ArchiveCounts,
   ArchiveName,
   ArchivePage,
+  ArchivePageFile,
   ArchiveRevision,
   ArchiveSequence,
   ArchiveWorkspace,
   Manifest,
   MarkdownEntry,
 } from '../../shared/export-format'
+import { fileKey } from '../../shared/files'
 import { newId } from '../../shared/ids'
 import { workspacePageId } from '../../shared/keys'
 import { extractKeywords } from '../../shared/wikitext'
@@ -64,9 +70,21 @@ const s3 = new S3Client({})
  * **What is written: pages** (#124). Every page, deleted ones included, as one
  * file holding the page, its whole revision chain with the bodies, its whole
  * thread — events and hidden comments too — and when it started linking each
- * keyword; then the name rows and the `Sequence` rows; then what the workspace
- * calls itself and the audit record. The old model — `Object` and its facets,
- * their revisions and the bytes under them — is not exported (#124 §6-3).
+ * keyword; then the files on the pages (#165), each `PageFile` row whose bytes
+ * are in the bucket with those bytes beside it; then the name rows and the
+ * `Sequence` rows; then what the workspace calls itself and the audit record.
+ * The old model — `Object` and its facets, their revisions and the bytes under
+ * them — is not exported (#124 §6-3).
+ *
+ * **A file is carried with its bytes, or not at all.** A `ready` row's bytes
+ * are read from `files/{fileId}`, hashed, and written into the archive; bytes
+ * of another size than the row declares fail the export, because a row that
+ * is ready says they were seen at that size. A `pending` row whose bytes are
+ * there at the declared size — an upload nobody asked `fileUrl` about — is
+ * carried as `ready`, leaving the source row as it was. One whose bytes are not
+ * there, and a `ready` one whose bytes somebody removed by hand, are left out
+ * and counted (`filesNotCarried`): there is nothing to carry, and a file that
+ * was never uploaded is not a reason to refuse a backup of everything else.
  *
  * **Where the snapshot boundary is.** Writes are not stopped. Each page is read
  * as one state: the page row, then its revisions, comments and keyword rows,
@@ -138,7 +156,7 @@ export type ExportResult = {
   mode: 'export' | 'delete'
   exportId: string
   phase: string
-  /** Where an unfinished export stopped: `pages`, `names`, `workspace` or `manifest`. */
+  /** Where an unfinished export stopped: `pages`, `files`, `names`, `workspace` or `manifest`. */
   step?: string
   pagesWritten?: number
   counts?: ArchiveCounts
@@ -327,10 +345,17 @@ type Progress = {
   /** Which invocation saved this, so two saves of the same place are never byte-identical. */
   invocation: string
   savedAt: string
-  step: 'pages' | 'names' | 'workspace' | 'manifest'
+  step: 'pages' | 'files' | 'names' | 'workspace' | 'manifest'
   /** The id of the last page finished. */
   cursor?: string
   within?: Within
+  /** The id of the last `PageFile` row looked at, carried or not. */
+  fileCursor?: string
+  /**
+   * The rows carried so far, in `fileId` order, for `files.json`. Absent on a
+   * place saved by a build from before files were carried.
+   */
+  pageFiles?: ArchivePageFile[]
   source: Manifest['source']
   files: Record<string, { size: number; sha256: string }>
   /** What the name check and the Markdown index need of every page written. */
@@ -351,6 +376,8 @@ const zeroCounts = (): ArchiveCounts => ({
   names: 0,
   sequences: 0,
   auditEvents: 0,
+  files: 0,
+  filesNotCarried: 0,
 })
 
 const readProgress = async (exportId: string): Promise<Saved | undefined> => {
@@ -421,6 +448,28 @@ const putArchiveFile = async (progress: Progress, path: string, content: string)
     }),
   )
   progress.files[path] = { size: data.length, sha256: digest.digest('hex') }
+}
+
+/**
+ * Writes one file's bytes into the archive, as they were read, and remembers
+ * their size and hash for the manifest. Rewriting the same file on a resume
+ * writes the same bytes, so the place need not say it was done.
+ */
+const putArchiveBytes = async (progress: Progress, path: string, data: Uint8Array): Promise<string> => {
+  const digest = createHash('sha256').update(data)
+  const base64 = digest.copy().digest('base64')
+  await s3.send(
+    new PutObjectCommand({
+      Bucket: bucket(),
+      Key: `${prefixOf(progress.exportId)}${path}`,
+      Body: data,
+      ContentType: 'application/octet-stream',
+      ChecksumSHA256: base64,
+    }),
+  )
+  const sha256 = digest.digest('hex')
+  progress.files[path] = { size: data.length, sha256 }
+  return sha256
 }
 
 const spoolKey = (exportId: string, pageId: string, part: number): string =>
@@ -834,6 +883,119 @@ const spool = async (exportId: string, within: Within, part: SpoolPart): Promise
 }
 
 // ---------------------------------------------------------------------------
+// One file
+// ---------------------------------------------------------------------------
+
+const filesBucket = (): string => table('FILES_BUCKET')
+
+/**
+ * The size of a file's bytes in the bucket, or `undefined` when there are none.
+ *
+ * This function holds `ListBucket`, so a missing key answers 404 here and not
+ * the 403 the objects function sees; a 403 is a grant that is missing, and is
+ * thrown rather than read as "not uploaded".
+ */
+const storedSize = async (fileId: string): Promise<number | undefined> => {
+  try {
+    const head = await s3.send(new HeadObjectCommand({ Bucket: filesBucket(), Key: fileKey(fileId) }))
+    return Number(head.ContentLength ?? 0)
+  } catch (error) {
+    if (isNotFound(error)) return undefined
+    throw error
+  }
+}
+
+const storedBytes = async (fileId: string): Promise<Uint8Array | undefined> => {
+  try {
+    const got = await s3.send(new GetObjectCommand({ Bucket: filesBucket(), Key: fileKey(fileId) }))
+    return (await got.Body?.transformToByteArray()) ?? new Uint8Array()
+  } catch (error) {
+    if (isNotFound(error)) return undefined
+    throw error
+  }
+}
+
+/**
+ * One `PageFile` row, and its bytes, into the archive — or counted as not
+ * carried when there are no bytes to carry.
+ *
+ * **The row is checked before anything is read.** Its fields are held to the
+ * rules `files.json` is verified by, and its page has to be one this archive
+ * carries: pages are read before files, so a file on a page created after the
+ * page step is a file whose page the archive would not have — the same kind of
+ * reading across a write that names disagreeing with pages are, and answered
+ * the same way, by exporting again.
+ *
+ * A file is at most `MAX_PAGE_FILE_BYTES`, so its bytes are read into memory
+ * whole: the function has a GiB, and one file at a time.
+ */
+const exportFile = async (progress: Progress, row: Record<string, unknown>): Promise<void> => {
+  const fileId = String(row.fileId)
+  const where = { exportId: progress.exportId, fileId, pageId: optional(row.pageId) }
+  const archived: ArchivePageFile = compact({
+    fileId,
+    pageId: String(row.pageId),
+    name: String(row.name),
+    contentType: String(row.contentType),
+    sizeBytes: typeof row.sizeBytes === 'number' ? row.sizeBytes : Number(row.sizeBytes),
+    createdAt: String(row.createdAt),
+    readyAt: optional(row.readyAt),
+    createdByActorId: String(row.createdByActorId),
+    createdByAgent: optional(row.createdByAgent),
+  })
+  const broken = pageFileShapeProblems([archived])
+  if (broken.length > 0) {
+    for (const problem of broken) console.error(JSON.stringify({ event: 'export.file_broken', ...where, problem }))
+    throw failure(
+      `file ${fileId}'s row would not verify: ${broken[0]}${broken.length > 1 ? ` (and ${broken.length - 1} more)` : ''}`,
+      { ...where, problems: broken.length },
+    )
+  }
+  if (!progress.pages[archived.pageId]) {
+    throw failure(
+      `file ${fileId} belongs to page ${archived.pageId}, which is not in this archive: the page was created after` +
+        ` the export had read the pages. Invoke { mode: "delete", exportId: "${progress.exportId}" } and export again`,
+      where,
+    )
+  }
+
+  const ready = row.status === 'ready'
+  const notCarried = (found: number | null) => {
+    progress.counts.filesNotCarried = (progress.counts.filesNotCarried ?? 0) + 1
+    const event = { event: 'export.file_not_carried', ...where, status: ready ? 'ready' : 'pending', declared: archived.sizeBytes, found }
+    // A pending upload never sent is ordinary; anything else is bytes that went
+    // missing or arrived wrong, and somebody should look.
+    if (ready || found !== null) console.error(JSON.stringify(event))
+    else console.log(JSON.stringify(event))
+  }
+
+  if (!ready) {
+    const size = await storedSize(fileId)
+    if (size !== archived.sizeBytes) return notCarried(size ?? null)
+  }
+  const data = await storedBytes(fileId)
+  if (!data) return notCarried(null)
+  if (data.length !== archived.sizeBytes) {
+    if (!ready) return notCarried(data.length)
+    throw failure(
+      `file ${fileId} is ready at ${archived.sizeBytes} bytes, and its bytes in the bucket are ${data.length}:` +
+        ` something wrote under files/ that no upload was signed for. Nothing about this file can be carried as it is`,
+      { ...where, declared: archived.sizeBytes, found: data.length },
+    )
+  }
+
+  const sha256 = await putArchiveBytes(progress, fileBytesPath(fileId), data)
+  ;(progress.pageFiles ??= []).push(archived)
+  progress.counts.files = (progress.counts.files ?? 0) + 1
+  if (!progress.actors.includes(archived.createdByActorId)) {
+    progress.actors = [...progress.actors, archived.createdByActorId].sort()
+  }
+  console.log(
+    JSON.stringify({ event: 'export.file_carried', ...where, sizeBytes: data.length, sha256, wasPending: !ready }),
+  )
+}
+
+// ---------------------------------------------------------------------------
 // The run
 // ---------------------------------------------------------------------------
 
@@ -915,6 +1077,7 @@ const beginHeld = async (
     }),
     files: {},
     pages: {},
+    pageFiles: [],
     actors: [],
     counts: zeroCounts(),
   }
@@ -1105,8 +1268,48 @@ const proceed = async (saved: Saved, deadline: number, owner: string): Promise<E
       }
       if (!listing.LastEvaluatedKey) break
     }
-    progress.step = 'names'
+    progress.step = 'files'
     progress.cursor = undefined
+    // A place saved by an earlier build has neither, and they are counted from here.
+    progress.pageFiles ??= []
+    progress.counts.files ??= 0
+    progress.counts.filesNotCarried ??= 0
+    await save()
+    if (Date.now() >= deadline) return suspended(progress, written)
+  }
+
+  if (progress.step === 'files') {
+    /*
+     * Every `PageFile` row, one at a time, from the last one looked at.
+     *
+     * After the pages, so that a row can be held to naming a page the archive
+     * carries. Each row is one unit: its bytes are read, hashed and written,
+     * the place saved past it, and only then is the clock read. A resume after
+     * a file was written and before its place was saved writes the same bytes
+     * to the same key again, which is the same file.
+     */
+    for (;;) {
+      const listing = await db.send(
+        new QueryCommand({
+          TableName: table('PAGE_FILE_TABLE'),
+          KeyConditionExpression: 'workspaceId = :ws',
+          ExpressionAttributeValues: { ':ws': WORKSPACE_ID },
+          ConsistentRead: true,
+          ExclusiveStartKey: progress.fileCursor ? { workspaceId: WORKSPACE_ID, fileId: progress.fileCursor } : undefined,
+          Limit: READ_PAGE,
+        }),
+      )
+      for (const row of (listing.Items ?? []) as Record<string, unknown>[]) {
+        await exportFile(progress, row)
+        progress.fileCursor = String(row.fileId)
+        await save()
+        if (Date.now() >= deadline) return suspended(progress, written)
+      }
+      if (!listing.LastEvaluatedKey) break
+    }
+    await putArchiveFile(progress, FILES_PATH, serialise(progress.pageFiles ?? []))
+    progress.step = 'names'
+    progress.fileCursor = undefined
     await save()
     if (Date.now() >= deadline) return suspended(progress, written)
   }
@@ -1220,6 +1423,17 @@ const proceed = async (saved: Saved, deadline: number, owner: string): Promise<E
   // Before the manifest, so that an archive that says it is whole has no spool
   // beside it for a sync to bring home.
   if (!(await sweepSpool(progress.exportId, deadline))) return suspended(progress, written)
+
+  // A place saved by a build from before files were carried went past `files`
+  // without the step, so the archive has no `files.json` to say it carries
+  // none — and a version-3 manifest without one does not verify.
+  if (progress.pageFiles === undefined) {
+    throw failure(
+      `export ${progress.exportId} was begun by an earlier build that did not carry files, and has no files.json.` +
+        ` Invoke { mode: "delete", exportId: "${progress.exportId}" } and export again`,
+      { exportId: progress.exportId },
+    )
+  }
 
   // The manifest is last, and its presence is what says the archive is whole.
   const members = new Map(
