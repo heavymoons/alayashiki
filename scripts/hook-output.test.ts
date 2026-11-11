@@ -4,6 +4,7 @@ import { createServer } from 'node:http'
 import type { Server } from 'node:http'
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -167,7 +168,7 @@ const answer = (tool: string, args: Record<string, unknown>) => {
  * this process: `execFileSync` would hold the event loop while the hook waited
  * on a server that could only answer once the loop was free.
  */
-type Where = { home?: string; tmp?: string; env?: Record<string, string>; preload?: string }
+type Where = { home?: string; tmp?: string; env?: Record<string, string>; preload?: string; script?: string }
 
 const run = (mode: string, session = 'hook-output-test', where: Where = {}): Promise<string> =>
   new Promise((resolve, reject) => {
@@ -182,7 +183,7 @@ const run = (mode: string, session = 'hook-output-test', where: Where = {}): Pro
     // A preload only for the cases that pretend to be another platform.
     const preload = where.preload ? ['--import', pathToFileURL(where.preload).href] : []
     // A path, not a URL's pathname, which on Windows is `/C:/…`.
-    const script = fileURLToPath(new URL('./alayashiki-hook.mjs', import.meta.url))
+    const script = where.script ?? HOOK
     const child = spawn(process.execPath, [...preload, script, mode], { env })
     let out = ''
     child.stdout.on('data', (chunk) => (out += chunk))
@@ -216,6 +217,9 @@ const runWith = async (
     reset()
   }
 }
+
+/** The hook in this repository, which the cases that write nothing beside it run in place. */
+const HOOK = fileURLToPath(new URL('./alayashiki-hook.mjs', import.meta.url))
 
 /** The workspace every case talks to, at this server. */
 const urlOf = (path = '') => `http://127.0.0.1:${port}/${path}`
@@ -764,11 +768,24 @@ const andAbove = (path: string) => {
   return paths
 }
 
-/** A home of its own, seen as Windows, asking `answer` about ACLs. */
+/**
+ * A copy of the hook in a directory of its own. On Windows the hook keeps its
+ * record of verified directories beside itself, which for the copy in this
+ * repository would be `scripts/`. Same file name, so the module hook that
+ * hides `O_NOFOLLOW` still answers its imports.
+ */
+const hookCopy = () => {
+  const script = join(mkdtempSync(join(tmpdir(), 'hook-copy-')), 'alayashiki-hook.mjs')
+  copyFileSync(HOOK, script)
+  return { script, record: join(dirname(script), 'alayashiki-hook.verified') }
+}
+
+/** A home and a hook of its own, seen as Windows, asking `answer` about ACLs. */
 const windows = (answer: Answer = { state: PROFILE, above: PROFILE }, env: Record<string, string> = {}) => {
   const ps = powershell(answer)
-  const where = { ...fresh(), preload: simulate('win32') }
-  return { ps, where: { ...where, env: { ...ps.env, ...env } } }
+  const { script, record } = hookCopy()
+  const where = { ...fresh(), preload: simulate('win32'), script }
+  return { ps, record, where: { ...where, env: { ...ps.env, ...env } } }
 }
 
 const UNTRACKED = '### acme-b: changes cannot be tracked (no writable cursor)'
@@ -796,8 +813,8 @@ process.stdout.write(JSON.stringify([process.platform, typeof process.getuid, 'O
     expect(JSON.parse(seen)).toEqual(['win32', 'undefined', false])
   })
 
-  it('keeps a cursor under a profile\'s ACL, asking PowerShell once and then trusting its marker', async () => {
-    const { ps, where } = windows()
+  it('keeps a cursor under a profile\'s ACL, asking PowerShell once and then trusting its record', async () => {
+    const { ps, record, where } = windows()
     const first = await runAs('win-profile', 'prompt', undefined, where)
     expect(first).toContain(NO_CURSOR)
     const real = realpathSync(stateOf(where.home))
@@ -816,7 +833,8 @@ process.stdout.write(JSON.stringify([process.platform, typeof process.getuid, 'O
       expect.stringContaining('Get-Acl -LiteralPath $path'),
     ])
     expect(asked[0]!.paths).toEqual(andAbove(real))
-    expect(readFileSync(join(real, '.verified'), 'utf8')).toBe(real)
+    expect(readFileSync(record, 'utf8')).toBe(`${real}\n`)
+    expect(readdirSync(real)).toEqual([hashed(urlOf(), 'win-profile')])
   })
 
   it('refuses a state directory somebody untrusted can write to', async () => {
@@ -863,7 +881,7 @@ process.stdout.write(JSON.stringify([process.platform, typeof process.getuid, 'O
   })
 
   it('keeps nothing without PowerShell', async () => {
-    const where = { ...fresh(), preload: simulate('win32') }
+    const where = { ...fresh(), preload: simulate('win32'), script: hookCopy().script }
     const out = await runAs('win-no-ps', 'prompt', undefined, where)
     expect(out).toContain(UNTRACKED)
     expect(readdirSync(stateOf(where.home))).toEqual([])
@@ -916,30 +934,70 @@ process.stdout.write(JSON.stringify([process.platform, typeof process.getuid, 'O
     expect(existsSync(join(where.home, '.local'))).toBe(false)
   })
 
-  it('does not take a marker that is a link for one, and asks PowerShell', async () => {
-    const { ps, where } = windows()
+  it('refuses a shared XDG_STATE_HOME even with a marker planted in it, and asks PowerShell', async () => {
+    // Another user made the state directory in advance, and left in it what an
+    // earlier hook used to take as proof of a verified ACL.
+    const shared = realpathSync(mkdtempSync(join(tmpdir(), 'hook-shared-')))
+    const dir = join(shared, 'alayashiki-hook')
+    mkdirSync(dir)
+    writeFileSync(join(dir, '.verified'), dir)
+    const open = plus(PROFILE, { sid: USERS, rights: FULL })
+    const { ps, record, where } = windows(
+      { state: open, above: PROFILE, at: { [shared]: open } },
+      { XDG_STATE_HOME: shared },
+    )
+    const out = await runAs('win-planted', 'prompt', undefined, where)
+    expect(out).toContain(UNTRACKED)
+    expect(ps.calls()).toHaveLength(1)
+    expect(readdirSync(dir)).toEqual(['.verified'])
+    expect(readFileSync(join(dir, '.verified'), 'utf8')).toBe(dir)
+    expect(existsSync(record)).toBe(false)
+  })
+
+  it('skips PowerShell for a path its record lists', async () => {
+    // An answer that would refuse, so a call would show.
+    const { ps, record, where } = windows({ garbage: true })
+    const dir = stateOf(where.home)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(record, `${join(tmpdir(), 'another')}\n${realpathSync(dir)}\n`)
+    const out = await runAs('win-record', 'prompt', undefined, where)
+    expect(out).toContain(NO_CURSOR)
+    expect(ps.calls()).toEqual([])
+  })
+
+  it('asks PowerShell when the record lists another path, and adds this one', async () => {
+    const { ps, record, where } = windows()
+    const other = join(tmpdir(), 'somewhere-else')
+    writeFileSync(record, `${other}\n`)
+    const out = await runAs('win-record-other', 'prompt', undefined, where)
+    expect(out).toContain(NO_CURSOR)
+    expect(ps.calls()).toHaveLength(1)
+    expect(readFileSync(record, 'utf8')).toBe(`${other}\n${realpathSync(stateOf(where.home))}\n`)
+  })
+
+  it('does not take a record that is a link, asks PowerShell, and replaces the link', async () => {
+    const { ps, record, where } = windows()
     const dir = stateOf(where.home)
     mkdirSync(dir, { recursive: true })
     const real = realpathSync(dir)
     const decoy = join(mkdtempSync(join(tmpdir(), 'hook-decoy-')), 'verified')
-    writeFileSync(decoy, real)
-    symlinkSync(decoy, join(dir, '.verified'))
-    const out = await runAs('win-marker-link', 'prompt', undefined, where)
+    writeFileSync(decoy, `${real}\n`)
+    symlinkSync(decoy, record)
+    const out = await runAs('win-record-link', 'prompt', undefined, where)
     expect(out).toContain(NO_CURSOR)
     expect(ps.calls()).toHaveLength(1)
-    expect(lstatSync(join(dir, '.verified')).isSymbolicLink()).toBe(false)
-    expect(readFileSync(decoy, 'utf8')).toBe(real)
+    expect(lstatSync(record).isSymbolicLink()).toBe(false)
+    expect(readFileSync(decoy, 'utf8')).toBe(`${real}\n`)
   })
 
-  it('does not take a marker for another path, and asks PowerShell', async () => {
+  it('does not take a marker in the state directory, even one holding its path', async () => {
     const { ps, where } = windows()
     const dir = stateOf(where.home)
     mkdirSync(dir, { recursive: true })
-    writeFileSync(join(dir, '.verified'), join(tmpdir(), 'somewhere-else'))
-    const out = await runAs('win-marker-other', 'prompt', undefined, where)
+    writeFileSync(join(dir, '.verified'), realpathSync(dir))
+    const out = await runAs('win-old-marker', 'prompt', undefined, where)
     expect(out).toContain(NO_CURSOR)
     expect(ps.calls()).toHaveLength(1)
-    expect(readFileSync(join(dir, '.verified'), 'utf8')).toBe(realpathSync(dir))
   })
 
   it('refuses a state directory that is a link, without asking, and uses a real one', async () => {
@@ -956,7 +1014,7 @@ process.stdout.write(JSON.stringify([process.platform, typeof process.getuid, 'O
     unlinkSync(stateOf(where.home))
     const real = await runAs('win-state-link', 'prompt', undefined, where)
     expect(real).toContain(NO_CURSOR)
-    expect(readdirSync(stateOf(where.home)).sort()).toEqual(['.verified', hashed(urlOf(), 'win-state-link')].sort())
+    expect(readdirSync(stateOf(where.home))).toEqual([hashed(urlOf(), 'win-state-link')])
   })
 
   it('reads no cursor or marker through a link, and replaces the link rather than writing through it', async () => {

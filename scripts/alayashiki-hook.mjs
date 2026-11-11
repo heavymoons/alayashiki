@@ -54,6 +54,7 @@ import {
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 /**
  * Bumped whenever this file starts depending on something the server does, or
@@ -440,8 +441,18 @@ ConvertTo-Json -InputObject $report -Depth 5 -Compress
 /** Long enough for a cold PowerShell, which takes a few hundred milliseconds. */
 const ACL_TIMEOUT_MS = 3000
 
-/** The name of the record that a state directory's ACL has been verified. */
-const VERIFIED = '.verified'
+/**
+ * The record of which state directories have had their ACL verified: their
+ * real paths, one per line, beside this script rather than in any of them.
+ *
+ * A record inside the state directory would prove nothing until that
+ * directory had been verified — which is what it is meant to spare. Whoever
+ * made the directory somewhere others control, a shared XDG_STATE_HOME made
+ * in advance, could leave one there holding the right path. Beside the hook
+ * it adds no trust the hook does not already depend on: whoever can write the
+ * hook's own directory can already replace the hook.
+ */
+const VERIFIED = join(dirname(fileURLToPath(import.meta.url)), 'alayashiki-hook.verified')
 
 /**
  * The state directory on Windows, checked against its ACL, as the real path
@@ -460,15 +471,11 @@ const VERIFIED = '.verified'
  * that does not parse or a verdict against: nothing is kept.
  *
  * PowerShell takes a few hundred milliseconds to start, which every prompt
- * would pay. So once the ACL is verified, a marker holding the real path is
- * written into the directory, and while it reads back — as a file, not
- * through a link — holding that path, PowerShell is not asked again. Writing
- * into a verified directory is what only the trusted principals can do, so
- * nobody else can forge that marker there. Its content ties it to the path
- * that was verified, so a marker copied from elsewhere or left at another
- * location does not count. What it cannot vouch for is a directory that was
- * never verified: whoever made one somewhere others control — a shared
- * XDG_STATE_HOME made in advance — could leave a marker in it too.
+ * would pay. So a real path whose ACL was verified is added to `VERIFIED`,
+ * and while that record — read as a file, not through a link — lists it, and
+ * the state entry is still a directory, not a link, resolving to it,
+ * PowerShell is not asked again. Nothing in the state directory itself is
+ * taken as a record: see `VERIFIED` for why.
  *
  * PowerShell is run from the directory Node is installed in, because Windows
  * looks for a bare program name in the working directory before PATH, and the
@@ -481,8 +488,8 @@ const windowsStateDir = () => {
     if (!entry.isDirectory() || entry.isSymbolicLink()) return null
     const real = realpathSync.native(STATE)
     if (!lstatSync(real).isDirectory()) return null
-    const marker = join(real, VERIFIED)
-    if (readOwn(marker) === real) return real
+    const verified = (readOwn(VERIFIED) ?? '').split('\n').filter(Boolean)
+    if (verified.includes(real)) return real
 
     const out = execFileSync(
       'powershell.exe',
@@ -497,9 +504,10 @@ const windowsStateDir = () => {
       },
     )
     if (!aclVerdict(JSON.parse(out.replace(/^\uFEFF/, '')), real)) return null
-    // Verified whether or not the marker is written; without it, the next run
-    // asks PowerShell again.
-    writeOwn(marker, real)
+    // Verified whether or not the record is written; without it, the next run
+    // asks PowerShell again. Two hooks recording at once may keep only one
+    // path, and the other is verified again next time.
+    writeOwn(VERIFIED, [...verified, real].join('\n') + '\n')
     return real
   } catch {
     // No state, so no cursor: the prompt says changes cannot be tracked.
@@ -534,8 +542,9 @@ const statePath = (workspace, suffix = '') => {
  * Windows has no `O_NOFOLLOW` and no owner to compare, so there the name is
  * judged first — a regular file, not a link — and the descriptor opened after
  * it is judged again. Swapping a link in between the two needs write access to
- * the state directory, which its verified ACL gives only to this user and the
- * trusted principals.
+ * the directory the file is in: the state directory, which its verified ACL
+ * gives only to this user and the trusted principals, or — for `VERIFIED` —
+ * the hook's own, whose writers can already replace the hook.
  */
 const readOwn = (path) => {
   let fd

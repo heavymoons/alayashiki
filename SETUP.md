@@ -380,8 +380,9 @@ state there only when each is owned by you, SYSTEM, Administrators or TrustedIns
 can write into the state directory, and nobody else can delete, rename or take over an entry above
 it — creating a new one is allowed, as under a sticky directory, which is what `C:\` grants
 Authenticated Users. A link or junction in place of the directory, or of a file in it, is refused as
-elsewhere. Once verified, a `.verified` file holding the path is left in the directory, so later
-prompts do not start PowerShell again. If the ACL cannot be verified — no PowerShell, an error or
+elsewhere. Once verified, the path is added to `alayashiki-hook.verified` beside the installed hook
+(not inside the state directory, where whoever made it could have left one), so later prompts do not
+start PowerShell again. If the ACL cannot be verified — no PowerShell, an error or
 timeout, or a location others can change, such as an `XDG_STATE_HOME` in a shared folder — nothing
 is kept, and every prompt prints "changes cannot be tracked (no writable cursor)".
 
