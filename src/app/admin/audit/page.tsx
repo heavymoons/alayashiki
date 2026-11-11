@@ -1,7 +1,7 @@
 'use client'
 
 import Link from 'next/link'
-import { useEffect, useState } from 'react'
+import { useEffect } from 'react'
 
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
@@ -39,8 +39,13 @@ export default function Audit() {
    */
   const events = useListing<EventRow>('membership changes')
   const { reload: reloadEvents } = events
-  const [purges, setPurges] = useState<AuditRow[]>([])
-  const [error, setError] = useState<string | null>(null)
+  /**
+   * The destructions, by the same rules and through a hook of their own, so
+   * each list keeps its own cursor and its own error: one failing neither hides
+   * nor overwrites what the other says.
+   */
+  const purges = useListing<AuditRow>('destroyed content')
+  const { reload: reloadPurges } = purges
 
   useEffect(() => {
     if (viewer?.role !== 'admin') return
@@ -55,13 +60,14 @@ export default function Audit() {
 
   useEffect(() => {
     if (viewer?.role !== 'admin') return
-    void (async () => {
-        const destroyed = await client.queries.listAuditEvents({ limit: 100 })
-        if (destroyed.errors?.length) {
-          setError(destroyed.errors[0]?.message ?? 'listAuditEvents failed')
-        } else setPurges((destroyed.data?.items ?? []) as AuditRow[])
-    })()
-  }, [viewer])
+    void reloadPurges(async (cursor) => {
+      const data = unwrap(
+        'listAuditEvents',
+        await client.queries.listAuditEvents({ limit: 100, ...(cursor ? { cursor } : {}) }),
+      )
+      return { items: data.items as AuditRow[], cursor: data.cursor }
+    })
+  }, [viewer, reloadPurges])
 
   if (viewer?.role !== 'admin') {
     return (
@@ -124,9 +130,14 @@ export default function Audit() {
         <h2>Destroyed content</h2>
         <p className="lede">Every purge, as it happened.</p>
 
-        {purges.length === 0 ? <p className="hint">Nothing has been destroyed here.</p> : null}
+        {purges.reloading ? <p className="hint">{t('common.loading')}</p> : null}
+        {/* Empty is "nothing destroyed" only at the end: a page can hold no rows
+            and still have a cursor after it. */}
+        {purges.items.length === 0 && purges.ended && !purges.reloading && !purges.shown.stale ? (
+          <p className="hint">Nothing has been destroyed here.</p>
+        ) : null}
         <ul className="rows">
-          {purges.map((entry) => (
+          {purges.items.map((entry) => (
             <li key={`${entry.occurredAt}-${entry.objectId ?? ''}`}>
               <span className="hint">{formatMoment(entry.occurredAt, locale)}</span>
               <span>
@@ -139,6 +150,25 @@ export default function Audit() {
             </li>
           ))}
         </ul>
+        {purges.shown.list.cursor && !purges.shown.stale ? (
+          /* While a cursor exists the list is not complete, and says so: a purge
+             that is not shown must not read as one that did not happen. */
+          <p className="hint">
+            Older purges are not shown yet; this list is not complete.{' '}
+            <button type="button" disabled={!purges.canMore} onClick={() => void purges.loadMore()}>
+              {t('pages.more')}
+            </button>
+          </p>
+        ) : null}
+        {purges.shown.stale ? (
+          <p className="hint">
+            {t('pages.stale')}{' '}
+            <button type="button" disabled={purges.reloading} onClick={purges.retry}>
+              {t('common.retry')}
+            </button>
+          </p>
+        ) : null}
+        {purges.error ? <p className="error">{purges.error}</p> : null}
         <p className="hint">
           A purge destroys what a file’s revisions said and leaves the revisions standing, so this
           row is where the destruction itself is written down. <strong>Nothing purges the purges</strong>
@@ -158,7 +188,6 @@ export default function Audit() {
         </p>
       </section>
 
-      {error ? <p className="error">{error}</p> : null}
       <Link href="/">{t('common.back')}</Link>
     </Chrome>
   )
