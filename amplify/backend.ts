@@ -535,8 +535,8 @@ backend.reconcile.resources.lambda.addToRolePolicy(
  * No index is granted because none is read. Pages are a strong `Query` of the
  * workspace's partition of `Page`, and each page is read again by key, before
  * and after its revisions, comments and keyword rows — each one partition of
- * its base table, read strongly. The names, the counters, the members and the
- * audit rows are each one partition too. `KeywordStat`
+ * its base table, read strongly. The names, the counters, the members, the
+ * audit rows and the page files (#165) are each one partition too. `KeywordStat`
  * is not granted at all: no archive carries it (#124 §6-1). Nor is anything of
  * the old model — `Object`, its facets, its revisions, the bytes under
  * `committed/`, `ephemeral/` and `content/` — which v2 no longer exports
@@ -552,6 +552,7 @@ const exportTables = {
   SEQUENCE_TABLE: { model: 'Sequence', actions: ['dynamodb:Query'] },
   MEMBER_TABLE: { model: 'Member', actions: ['dynamodb:Query'] },
   AUDIT_EVENT_TABLE: { model: 'AuditEvent', actions: ['dynamodb:Query'] },
+  PAGE_FILE_TABLE: { model: 'PageFile', actions: ['dynamodb:Query'] },
 } as const
 
 for (const [variable, { model, actions }] of Object.entries(exportTables)) {
@@ -603,6 +604,16 @@ exportLambda.addToRolePolicy(
 exportLambda.addToRolePolicy(
   new PolicyStatement({ actions: ['s3:ListBucket'], resources: [bucket.bucketArn] }),
 )
+/*
+ * A page file's bytes, read to be carried (#165): `GetObject` on `files/*`,
+ * which is also what its `HeadObject` asks for. Read only — the export never
+ * writes, moves or deletes a file. With `ListBucket` above, a file never
+ * uploaded answers 404 here, which is what lets it be counted as not carried.
+ */
+backend.exportWorkspace.addEnvironment('FILES_BUCKET', bucket.bucketName)
+exportLambda.addToRolePolicy(
+  new PolicyStatement({ actions: ['s3:GetObject'], resources: [bucket.arnForObjects('files/*')] }),
+)
 
 /**
  * The import: reads an archive out of `imports/`, writes the pages it
@@ -622,7 +633,8 @@ exportLambda.addToRolePolicy(
  * and `Query` again is the last look for anything the archive does not carry
  * (#118 §8-21). Nothing of the model from before the wiki is granted (#159).
  * `UpdateItem` is on `Workspace` alone: the transfer hold and the workspace's
- * own label.
+ * own label. `PageFile` is keyed by the workspace too: `PutItem` and `GetItem`
+ * for its rows, `Query` for the emptiness check and the last look (#165).
  */
 const importTables = {
   WORKSPACE_TABLE: { model: 'Workspace', actions: ['dynamodb:GetItem', 'dynamodb:UpdateItem'] },
@@ -635,6 +647,7 @@ const importTables = {
   PAGE_KEYWORD_TABLE: { model: 'PageKeyword', actions: ['dynamodb:PutItem', 'dynamodb:GetItem', 'dynamodb:Scan'] },
   COMMENT_TABLE: { model: 'Comment', actions: ['dynamodb:PutItem', 'dynamodb:GetItem', 'dynamodb:Scan'] },
   AUDIT_EVENT_TABLE: { model: 'AuditEvent', actions: ['dynamodb:GetItem', 'dynamodb:PutItem'] },
+  PAGE_FILE_TABLE: { model: 'PageFile', actions: ['dynamodb:PutItem', 'dynamodb:GetItem', 'dynamodb:Query'] },
 } as const
 
 for (const [variable, { model, actions }] of Object.entries(importTables)) {
@@ -650,8 +663,8 @@ const importLambda = backend.importWorkspace.resources.lambda
 /*
  * The archive: read to verify it and to write from, the tallies counted from
  * it kept beside it, and all of it deleted version by version once every row
- * it describes is in place. Nothing outside `imports/`: a page carries its body
- * in its revision item, so there are no bytes to put anywhere else.
+ * it describes is in place. A page carries its body in its revision item; the
+ * only bytes put anywhere else are page files', granted below.
  */
 importLambda.addToRolePolicy(
   new PolicyStatement({
@@ -683,6 +696,16 @@ importLambda.addToRolePolicy(
 )
 importLambda.addToRolePolicy(
   new PolicyStatement({ actions: ['s3:ListBucket'], resources: [bucket.bucketArn] }),
+)
+/*
+ * A page file's bytes, put where the objects function serves them (#165):
+ * `PutObject` to write them, conditioned on nothing being there, and
+ * `GetObject` for the `HeadObject` (and, when S3 kept no SHA-256, the read)
+ * that recognises bytes an earlier invocation already wrote. No delete.
+ */
+backend.importWorkspace.addEnvironment('FILES_BUCKET', bucket.bucketName)
+importLambda.addToRolePolicy(
+  new PolicyStatement({ actions: ['s3:PutObject', 's3:GetObject'], resources: [bucket.arnForObjects('files/*')] }),
 )
 
 // The viewer query reads one row and writes nothing.
