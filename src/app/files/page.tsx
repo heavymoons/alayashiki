@@ -4,6 +4,7 @@ import Link from 'next/link'
 import { useEffect, useRef, useState } from 'react'
 
 import { Chrome } from '@/lib/chrome'
+import { LegacyNotice } from '@/lib/legacy-notice'
 import { client } from '@/lib/client'
 import { formatMoment } from '@/lib/dates'
 import { canLoadMore, empty, isCurrent, settle, type Answer, type Shown } from '@/lib/listing'
@@ -733,6 +734,7 @@ export default function Files() {
 
   return (
     <Chrome title={t('nav.files')} wide>
+      <LegacyNotice />
       <nav className="row">
         {trail.map((step, index) => (
           <button key={step.objectId} type="button" className="link" onClick={() => goTo(index)}>

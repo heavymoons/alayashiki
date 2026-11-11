@@ -462,6 +462,16 @@ section h2,
   right: 0;
   top: calc(100% + 0.35rem);
   min-width: 12rem;
+  /*
+   * Hangs from a sticky header, so it cannot be scrolled into view with the
+   * page: on a short window (a phone turned sideways) its end would be out of
+   * reach. Capped to the window below the header, it scrolls inside instead.
+   * 5rem is the header, the gap above the panel and a margin below it.
+   */
+  max-height: calc(100vh - 5rem);
+  max-height: calc(100dvh - 5rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   padding: 0.35rem;

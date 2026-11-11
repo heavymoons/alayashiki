@@ -1,11 +1,13 @@
 'use client'
 
-import { usePathname } from 'next/navigation'
-import { type ReactNode, useEffect, useRef } from 'react'
+import { usePathname, useSearchParams } from 'next/navigation'
+import { type ReactNode, Suspense, useEffect, useRef } from 'react'
 
 import type { MessageKey } from './i18n'
 import { GuardedLink as Link } from './leave-guard'
 import { useT } from './locale'
+import { currentSection, type NavSection } from './nav'
+import { pageHref } from './pages'
 import { useViewer } from './viewer'
 
 /**
@@ -32,6 +34,7 @@ const Icon = ({ path }: { path: string }) => (
 
 /** Drawn as strokes on a 24-unit grid, inheriting the text colour. */
 const PATHS = {
+  home: 'M4 11l8-7 8 7M6 10v10h4v-6h4v6h4V10',
   pages: 'M4 4h7v16H4zM13 4h7v16h-7zM6.5 8h2.5M6.5 12h2.5M15.5 8h2.5M15.5 12h2.5',
   notes: 'M6 3h9l5 5v13H6zM15 3v5h5M9 12h7M9 16h5',
   tasks: 'M4 7l2.5 2.5L11 5M4 17l2.5 2.5L11 13M14 8h6M14 16h6',
@@ -45,23 +48,61 @@ const PATHS = {
  * Keys, not strings: this array is built once when the module loads, and the
  * language is not known until a request is being answered.
  */
-const PRIMARY: {
-  href: string
-  label: MessageKey | null
-  fallback?: string
-  icon: string
-  /** Other paths that are this section: one page and the keywords belong to the pages. */
-  also?: string[]
-}[] = [
-  // First: what agents write now (#129). The screens after it draw the model
-  // that came before pages, and go when its tables do (#117 §10).
-  { href: '/pages', label: 'nav.pages', icon: PATHS.pages, also: ['/page', '/keywords'] },
-  { href: '/notes', label: 'nav.notes', icon: PATHS.notes },
-  { href: '/tasks', label: 'nav.tasks', icon: PATHS.tasks },
-  { href: '/files', label: 'nav.files', icon: PATHS.files },
-  { href: '/search', label: 'nav.search', icon: PATHS.search },
-  { href: '/guides', label: null, fallback: 'Guides', icon: PATHS.guides },
+const HOME_HREF = pageHref({ by: 'title', title: 'Home' })
+
+const PRIMARY: { section: Exclude<NavSection, null>; href: string; label: MessageKey; icon: string }[] = [
+  // What agents write now is pages, and the Home page is what they read first
+  // (#129). The screens from before the wiki are not here: they are in the
+  // menu, until the tables they draw are removed (#117 §10).
+  { section: 'home', href: HOME_HREF, label: 'nav.home', icon: PATHS.home },
+  { section: 'pages', href: '/pages', label: 'nav.pages', icon: PATHS.pages },
 ]
+
+/** Screens from before the wiki, which stay reachable by URL and from the menu. */
+const LEGACY: { href: string; label: MessageKey | null; fallback?: string }[] = [
+  { href: '/notes', label: 'nav.notes' },
+  { href: '/tasks', label: 'nav.tasks' },
+  { href: '/files', label: 'nav.files' },
+  { href: '/search', label: 'nav.search' },
+  { href: '/guides', label: null, fallback: 'Guides' },
+]
+
+/**
+ * The bar itself. Which item is current depends on the query as well as the
+ * path (Home and Pages are both `/page`), and `useSearchParams` suspends while
+ * a page is prerendered; so it is read here, inside the boundary `Chrome` draws,
+ * rather than making every screen that uses `Chrome` supply one.
+ */
+const Sections = () => {
+  const path = usePathname()
+  const params = useSearchParams()
+  return <SectionLinks current={currentSection(path, params)} />
+}
+
+const SectionLinks = ({ current }: { current: NavSection }) => {
+  const t = useT()
+  return (
+    <>
+      {PRIMARY.map((item) => {
+        const label = t(item.label)
+        return (
+          <Link
+            key={item.section}
+            href={item.href}
+            className="tab"
+            // Marks the current section for a screen reader as well as for
+            // the eye, which weight and colour alone would not.
+            aria-current={current === item.section ? 'page' : undefined}
+            title={label}
+          >
+            <Icon path={item.icon} />
+            <span>{label}</span>
+          </Link>
+        )
+      })}
+    </>
+  )
+}
 
 export const Chrome = ({
   title,
@@ -99,34 +140,15 @@ export const Chrome = ({
   return (
     <>
       <header className="chrome">
-        <Link href="/" className="brand">
+        <Link href={HOME_HREF} className="brand">
           alayashiki
         </Link>
 
         <nav aria-label="Sections">
-          {PRIMARY.map((item) => {
-            const label = item.label ? t(item.label) : (item.fallback ?? item.href)
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
-                className="tab"
-                // Marks the current section for a screen reader as well as for
-                // the eye, which weight and colour alone would not.
-                aria-current={
-                  [item.href, ...(item.also ?? [])].some(
-                    (prefix) => path === prefix || path.startsWith(`${prefix}/`),
-                  )
-                    ? 'page'
-                    : undefined
-                }
-                title={label}
-              >
-                <Icon path={item.icon} />
-                <span>{label}</span>
-              </Link>
-            )
-          })}
+          {/* Until the query is known nothing is marked, rather than guessing. */}
+          <Suspense fallback={<SectionLinks current={null} />}>
+            <Sections />
+          </Suspense>
         </nav>
 
         <details className="menu" ref={menu}>
@@ -142,6 +164,13 @@ export const Chrome = ({
             <p className="who">{viewer?.email || viewer?.memberId || 'Not signed in'}</p>
             <Link href="/account">{t('nav.account')}</Link>
             <Link href="/account/keys">{t('nav.keys')}</Link>
+            <hr />
+            <p className="who">{t('nav.legacy')}</p>
+            {LEGACY.map((item) => (
+              <Link key={item.href} href={item.href}>
+                {item.label ? t(item.label) : (item.fallback ?? item.href)}
+              </Link>
+            ))}
             {viewer?.role === 'admin' ? (
               <>
                 <hr />

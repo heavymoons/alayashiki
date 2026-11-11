@@ -4,6 +4,7 @@ import Link from 'next/link'
 import { useEffect, useRef, useState } from 'react'
 
 import { Chrome } from '@/lib/chrome'
+import { LegacyNotice } from '@/lib/legacy-notice'
 import { client } from '@/lib/client'
 import { formatDay } from '@/lib/dates'
 import { canLoadMore, empty, isCurrent, settle, type Answer, type Shown } from '@/lib/listing'
@@ -310,6 +311,7 @@ export default function Tasks() {
 
   return (
     <Chrome title={t('nav.tasks')} wide>
+      <LegacyNotice />
       {editing ? (
         <form onSubmit={save} className="detail">
           <h2>Task</h2>
