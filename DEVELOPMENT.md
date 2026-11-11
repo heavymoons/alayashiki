@@ -419,9 +419,55 @@ a new deployment. Protection on the tables would turn the replacement above into
 rather than lost rows, which is worth something; it would also make the teardown this repository
 documents — delete the app in the console — stop half way with a stack nobody can remove, and there
 is no reliable way here to apply it to a branch and not to a sandbox, where `pnpm sandbox:delete`
-needs the tables to go. So it is left off, and belongs with point-in-time recovery
-([#67](https://github.com/heavymoons/alayashiki/issues/67)), which is what would make a protected
-table restorable rather than merely undeletable.
+needs the tables to go. So it is left off.
+
+**Every table has point-in-time recovery** ([#85](https://github.com/heavymoons/alayashiki/issues/85)):
+`backend.ts` turns it on for every table the schema declares, so a model added later is covered
+too, and the table manager applies it in place — no key or index changes, nothing is replaced. It
+is what a wrong write or a wrong delete is undone with. It is billed on the size of the tables,
+which for one person is cents a month. It does not replace the export: it lives in the same
+account, and goes with the tables when the app or the sandbox is deleted.
+
+**How far back depends on when it was turned on.** A table can be restored to a second within its
+own window: from when recovery was enabled on it — or 35 days ago, once it has been on that long —
+to a few minutes ago. Right after the deploy that turns it on there is nothing earlier to go back
+to. Read each table's window before planning anything:
+
+```sh
+aws dynamodb describe-continuous-backups --table-name <the table Amplify deployed for the model> \
+  --query 'ContinuousBackupsDescription.PointInTimeRecoveryDescription.[PointInTimeRecoveryStatus,EarliestRestorableDateTime,LatestRestorableDateTime]'
+```
+
+**It covers the tables, and only the tables.** The bytes of page files are in the bucket under
+`files/`, which PITR does not reach; the bucket's versioning is what keeps earlier versions of
+those, and nothing deletes them today.
+
+**A restore makes a new table beside the old one**; it does not roll the live table back.
+
+```sh
+aws dynamodb restore-table-to-point-in-time \
+  --source-table-name <the table Amplify deployed for the model> \
+  --target-table-name <a new name> --restore-date-time <when>
+```
+
+**Recovering from it is a plan across tables, not rows copied back one by one.** The tables answer
+to each other: a `Page` row names its current revision in `PageRevision` and counts its comments in
+`Comment`; `PageName` points a title at a page; `PageKeyword` and `KeywordStat` index what the
+current revisions link; `Sequence` holds the issue counter above every number given out; a
+`PageFile` row needs its bytes under `files/`. A row written back on its own can leave a page
+naming a revision that is not there, a title pointing at the wrong page, or a counter that hands out
+a number twice. So:
+
+1. Decide the moment to recover to, and check it is inside the window of **every** table involved.
+2. Restore each of those tables to that same moment, as new tables.
+3. Compare them with the live ones and work out what changed — which pages, which names, which
+   counter values, which files (and whether their bytes are still in the bucket).
+4. Put it right through the app where you can — `write_page` with the content from the restored
+   revision, re-creating a deleted page under its name — so the server keeps the tables consistent.
+   Write rows directly only where there is no such path, and then every related row together.
+5. Delete the restored tables when you are done, since they are billed like any other.
+
+The app keeps reading the tables Amplify deployed; nothing points at a restored one.
 
 Two rules are worth keeping in mind while editing
 [amplify/data/resource.ts](amplify/data/resource.ts):
