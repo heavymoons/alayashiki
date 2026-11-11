@@ -14,6 +14,7 @@ import { workspace } from '../functions/workspace/resource'
 import {
   AUDIT_ACTIONS,
   COMMENT_KINDS,
+  PAGE_FILE_STATUSES,
   PAGE_STATUSES,
   PAGE_TYPES,
   TRANSFER_KINDS,
@@ -603,6 +604,44 @@ const schema = a
       .disableOperations(['queries', 'mutations', 'subscriptions'])
       .authorization((allow) => [allow.authenticated()]),
 
+    /**
+     * A file added to a page (#163): what it is called, what it says it is,
+     * how big it is, and whether its bytes have been seen.
+     *
+     * The bytes are in the bucket under `files/{fileId}` and nowhere in a row.
+     * Neither is a URL: a presigned URL is made per request, after the member
+     * check, and handed back without being stored. `pending` is written before
+     * the upload URL is signed; the first `fileUrl` that finds the bytes at
+     * the declared size moves it to `ready`.
+     *
+     * Nothing deletes a row or its bytes yet, and a deleted page keeps its
+     * files' rows; `fileUrl` refuses them as `gone:`.
+     */
+    PageFile: a
+      .model({
+        workspaceId: a.id().required(),
+        fileId: a.id().required(),
+        pageId: a.string().required(),
+        /** One line, at most `MAX_FILE_NAME_BYTES`. What a download is saved as. */
+        name: a.string().required(),
+        /** The uploader's claim, signed into the upload and served back. Never checked against the bytes. */
+        contentType: a.string().required(),
+        sizeBytes: a.integer().required(),
+        status: a.enum([...PAGE_FILE_STATUSES]),
+        createdAt: a.string().required(),
+        readyAt: a.string(),
+        createdByActorId: a.string().required(),
+        createdByAgent: a.string(),
+      })
+      .identifier(['workspaceId', 'fileId'])
+      .secondaryIndexes((index) => [
+        // A page's files, newest first. One page is one partition; the files
+        // on it are few, and the deployment serves one workspace.
+        index('pageId').sortKeys(['createdAt']).name('byPage').queryField(null),
+      ])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
     /** Someone in the workspace. */
     MemberSummary: a.customType({
       memberId: a.string().required(),
@@ -1031,6 +1070,49 @@ const schema = a
       postedWithRevisionId: a.string(),
     }),
 
+    /** A file on a page, as `readPage` lists it. Never a URL: `fileUrl` makes one when asked. */
+    PageFileSummary: a.customType({
+      fileId: a.string().required(),
+      name: a.string().required(),
+      contentType: a.string().required(),
+      sizeBytes: a.integer().required(),
+      /** `pending` until a `fileUrl` has seen its bytes; `ready` after. */
+      status: a.string().required(),
+      createdAt: a.string().required(),
+      readyAt: a.string(),
+      createdByActorId: a.string().required(),
+      createdByAgent: a.string(),
+    }),
+
+    /** One header the upload has to carry exactly as given, or S3 refuses it. */
+    FileUploadHeader: a.customType({
+      name: a.string().required(),
+      value: a.string().required(),
+    }),
+
+    /**
+     * Where to `PUT` a file's bytes, and what to send with them. The URL is
+     * good until `expiresAt`, is never stored, and must not be.
+     */
+    FileUpload: a.customType({
+      fileId: a.string().required(),
+      pageId: a.string().required(),
+      uploadUrl: a.string().required(),
+      uploadHeaders: a.ref('FileUploadHeader').array().required(),
+      expiresAt: a.string().required(),
+    }),
+
+    /** A download URL, good until `expiresAt`, served as an attachment named `name`. Never stored. */
+    FileDownload: a.customType({
+      fileId: a.string().required(),
+      pageId: a.string().required(),
+      name: a.string().required(),
+      contentType: a.string().required(),
+      sizeBytes: a.integer().required(),
+      url: a.string().required(),
+      expiresAt: a.string().required(),
+    }),
+
     /** A page opened: its body, its active comments, and how many are hidden. */
     PageView: a.customType({
       pageId: a.string().required(),
@@ -1071,6 +1153,14 @@ const schema = a
       hiddenCommentsReadWith: a.string(),
       /** False while the keyword index is still catching up with the current revision. */
       indexed: a.boolean().required(),
+      /**
+       * The page's files, newest first, pending ones included, at most
+       * `PAGE_FILES_LISTED` (#163). Null when they could not be read; the page
+       * still opens.
+       */
+      files: a.ref('PageFileSummary').array(),
+      /** True when the page has more files than `files` lists. */
+      moreFiles: a.boolean(),
     }),
 
     /** A comment `resolvesComments` named and could not hide, and why. The edit stands. */
@@ -1457,6 +1547,45 @@ const schema = a
         actorId: a.string(),
       })
       .returns(a.ref('PageChangeList'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Adds a file to a page and answers where to `PUT` its bytes (#163).
+     *
+     * Writes a `pending` row, then signs a `PUT` for `files/{fileId}` with the
+     * type, the length and `If-None-Match: *` in the signature. Refused as
+     * `invalid:` for a bad name, type or size (1 byte to 25 MiB), `gone:` on a
+     * deleted page, `importing:` during an import.
+     */
+    requestFileUpload: a
+      .mutation()
+      .arguments({
+        pageId: a.string(),
+        title: a.string(),
+        issueNumber: a.integer(),
+        name: a.string().required(),
+        contentType: a.string(),
+        sizeBytes: a.integer().required(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('FileUpload'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * A short-lived download URL for a file (#163). Marks a `pending` file
+     * `ready` once its bytes are there at the declared size; `notFound:` when
+     * they are not there yet, `gone:` when its page was deleted.
+     */
+    fileUrl: a
+      .query()
+      .arguments({
+        fileId: a.string().required(),
+        actorId: a.string(),
+      })
+      .returns(a.ref('FileDownload'))
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),
 

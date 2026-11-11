@@ -88,6 +88,12 @@ export const DEFINITIONS: Definition[] = [
     ],
   },
   { model: 'Sequence', pk: 'workspaceId', sk: 'name' },
+  {
+    model: 'PageFile',
+    pk: 'workspaceId',
+    sk: 'fileId',
+    indexes: [{ name: 'byPage', pk: 'pageId', sk: 'createdAt' }],
+  },
 ]
 
 const attributes = (definition: Definition): CreateTableCommandInput['AttributeDefinitions'] => {
@@ -154,4 +160,5 @@ export const tableEnvironment = (suffix: string): Record<string, string> => ({
   COMMENT_TABLE: tableName('Comment', suffix),
   KEYWORD_STAT_TABLE: tableName('KeywordStat', suffix),
   SEQUENCE_TABLE: tableName('Sequence', suffix),
+  PAGE_FILE_TABLE: tableName('PageFile', suffix),
 })

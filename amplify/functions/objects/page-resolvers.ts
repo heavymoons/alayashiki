@@ -66,6 +66,8 @@ import {
   setPageStatus as changeStatus,
 } from '../shared/pages'
 import { ensureSeedPages } from '../shared/seeds'
+import { fileDownloadUrl, listPageFiles, requestFileUpload as reserveFile } from '../shared/files'
+import type { PageFileRow } from '../shared/files'
 
 type Item = Record<string, unknown>
 
@@ -96,12 +98,14 @@ export type PageResolverDeps = {
 export const PAGE_FIELDS = [
   'commentOnPage',
   'deletePage',
+  'fileUrl',
   'listDerivedPages',
   'listKeywords',
   'listPageChanges',
   'pageHistory',
   'pagesLinking',
   'readPage',
+  'requestFileUpload',
   'seedPages',
   'setCommentStatus',
   'setPageStatus',
@@ -285,6 +289,7 @@ const readPage = async (deps: PageResolverDeps, event: PageEvent<ReadArgs>) => {
     )
   }
   const revision = asked && asked !== page.currentRevisionId ? opened.revision : undefined
+  const files = await pageFilesOf(client, pageId)
 
   return {
     pageId,
@@ -322,8 +327,67 @@ const readPage = async (deps: PageResolverDeps, event: PageEvent<ReadArgs>) => {
           ' shown; read them, with their bodies, in page_history'
         : undefined,
     indexed: page.indexedRevisionId === page.currentRevisionId && page.indexPendingPk === undefined,
+    files: files?.files.map(fileView) ?? null,
+    moreFiles: files?.more ?? null,
   }
 }
+
+const fileView = (row: PageFileRow) => ({
+  fileId: row.fileId,
+  name: row.name,
+  contentType: row.contentType,
+  sizeBytes: row.sizeBytes,
+  status: row.status,
+  createdAt: row.createdAt,
+  readyAt: row.readyAt,
+  createdByActorId: row.createdByActorId,
+  createdByAgent: row.createdByAgent,
+})
+
+/**
+ * A page's files, or nothing when they could not be read.
+ *
+ * Nothing rather than a refusal: the body is what a read is for, and a file
+ * list that failed — a throttled index, a grant missing after a deploy — must
+ * not take the page down with it. It is logged, and `files` comes back null,
+ * which the reader can tell from an empty list.
+ */
+const pageFilesOf = async (client: DynamoDBDocumentClient, pageId: string) => {
+  try {
+    return await listPageFiles(client, pageId)
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        event: 'page.files_failed',
+        pageId,
+        error: error instanceof Error ? error.name : 'Error',
+        message: error instanceof Error ? error.message : String(error),
+      }),
+    )
+    return undefined
+  }
+}
+
+type UploadArgs = PageRef & { name: string; contentType?: string | null; sizeBytes: number }
+
+/** A file reserved on a page, and where its bytes go (#163). */
+const requestFileUpload = async (deps: PageResolverDeps, event: PageEvent<UploadArgs>) => {
+  const pageId = await resolveRef(deps.client, event.arguments)
+  return reserveFile(deps.client, {
+    pageId,
+    name: event.arguments.name ?? '',
+    contentType: event.arguments.contentType ?? null,
+    sizeBytes: event.arguments.sizeBytes,
+    actorId: deps.actorOf(event),
+    agent: deps.agentOf(event) ?? null,
+  })
+}
+
+type FileUrlArgs = { fileId: string }
+
+/** A download URL for a file, its bytes having been seen (#163). */
+const fileUrl = async (deps: PageResolverDeps, event: PageEvent<FileUrlArgs>) =>
+  fileDownloadUrl(deps.client, { fileId: event.arguments.fileId ?? '' })
 
 type WriteArgs = {
   pageId?: string | null
@@ -783,6 +847,10 @@ export const resolvePageField = async (deps: PageResolverDeps, event: PageEvent<
         return await listPageChanges(deps, event as unknown as PageEvent<ChangesArgs>)
       case 'seedPages':
         return await seedPages(deps, event as unknown as PageEvent<Record<string, unknown>>)
+      case 'requestFileUpload':
+        return await requestFileUpload(deps, event as unknown as PageEvent<UploadArgs>)
+      case 'fileUrl':
+        return await fileUrl(deps, event as unknown as PageEvent<FileUrlArgs>)
       default:
         throw new Error(`unsupported field ${event.fieldName}`)
     }

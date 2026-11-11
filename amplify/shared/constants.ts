@@ -696,3 +696,65 @@ export const SEED_SEQUENCE = 'seeds'
  * one that lands in a quiet moment.
  */
 export const EXPORT_PAGE_READ_ATTEMPTS = 5
+
+// ---------------------------------------------------------------------------
+// Page files (#163)
+// ---------------------------------------------------------------------------
+
+/**
+ * The largest file a page may carry, in bytes: 25 MiB.
+ *
+ * One presigned `PUT`, which S3 takes up to 5 GB, so the limit is not S3's. It
+ * is what keeps a file something a person attaches to a page — a screenshot, a
+ * log, a PDF — rather than a place to keep a dataset, and what keeps one
+ * upload inside the fifteen minutes its URL is good for on a slow line.
+ */
+export const MAX_PAGE_FILE_BYTES = 25 * 1024 * 1024
+
+/**
+ * How long an upload URL is good for, in seconds.
+ *
+ * Long enough to hand the URL to `curl` and send 25 MiB over a poor
+ * connection; short enough that one pasted somewhere by mistake is dead by
+ * the time anybody reads it. The bytes it lets in are pinned by the signature
+ * (size, type, and that nothing is there yet), so a leaked one can at most
+ * deliver the bytes it was asked for.
+ */
+export const FILE_UPLOAD_URL_SECONDS = 15 * 60
+
+/**
+ * How long a download URL is good for, in seconds.
+ *
+ * A link is handed out after the member check and is a bearer credential for
+ * the bytes from then on, so it lives exactly as long as it takes to follow
+ * it. Anybody who needs the file again asks again, and is checked again.
+ */
+export const FILE_DOWNLOAD_URL_SECONDS = 5 * 60
+
+/**
+ * The longest a file's name may be, in UTF-8 bytes. The usual file system
+ * limit, so a name that came from a disk fits back onto one.
+ */
+export const MAX_FILE_NAME_BYTES = 255
+
+/**
+ * The longest a declared content type may be. RFC 6838 caps each of the two
+ * names at 127 characters; one type and one subtype at most fit in this.
+ */
+export const MAX_CONTENT_TYPE_BYTES = 255
+
+/** What a file is said to be when the uploader does not say. */
+export const DEFAULT_CONTENT_TYPE = 'application/octet-stream'
+
+/**
+ * How many of a page's files `readPage` lists, newest first.
+ *
+ * A bound on the answer rather than on the page: a page may carry more, and
+ * the answer says when it does (`moreFiles`). Fifty rows of at most a few
+ * hundred bytes each is noise beside `PAGE_READ_BUDGET_BYTES`.
+ */
+export const PAGE_FILES_LISTED = 50
+
+/** The statuses a file row moves through: written before the bytes, ready once they are seen. */
+export const PAGE_FILE_STATUSES = ['pending', 'ready'] as const
+export type PageFileStatus = (typeof PAGE_FILE_STATUSES)[number]
