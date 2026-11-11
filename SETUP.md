@@ -256,6 +256,12 @@ notices a pasted key, agents have retrieved it, model providers have received it
 in session transcripts this deployment has never touched. Destroying the copy here would not end
 its having been shared.
 
+**Files on a page cannot be deleted yet** (#163). Nothing in the app removes a `PageFile` row or the
+bytes under `files/` in the bucket, deleting the page included, and no lifecycle rule reaches that
+prefix. A file that must go has to be removed from the bucket by hand, by somebody with access to the
+account — and, as with anything here, it has been downloadable by every member and their agents
+until then. Download URLs last five minutes and upload URLs fifteen, and neither is ever stored.
+
 **`/admin/audit` still lists every purge that was carried out before**, beside the membership
 changes: who asked, when, which object, and the job that carried it out. Nothing deletes a row from
 that list, and the function that reads it holds no permission to write one.
@@ -402,7 +408,8 @@ there without AWS credentials or a network call. The same archive reads back int
 with `import-workspace`, which is how a workspace changes account rather than ends. **Import into the
 new deployment before its seed pages are put in place** (`seedPages`): a seeded deployment is not
 empty, and an import is refused. The steps, and what does not come along with it — the members, the
-API keys — are in [DEVELOPMENT.md](DEVELOPMENT.md#taking-a-workspace-out-and-bringing-it-back).
+API keys, and the files on pages, which no archive carries and whose links name nothing after an
+import — are in [DEVELOPMENT.md](DEVELOPMENT.md#taking-a-workspace-out-and-bringing-it-back).
 
 **An archive from before the wiki cannot be read back.** Format version 1 carried objects, tasks and
 files, and a deployment that keeps pages refuses it by name. If you want that copy, take it with the
@@ -412,8 +419,8 @@ exporter you have now, before you upgrade.
 the stack is gone there is nothing left to export from.
 
 **The bucket stays.** It is configured to outlive the app, so deleting the app does not take an
-archive left under `exports/` with it, or the file bytes and long bodies of the model from before
-the wiki. The rows go, so this is not an undo: a workspace comes back because somebody exported it,
+archive left under `exports/` with it, the page files under `files/`, or the file bytes and long
+bodies of the model from before the wiki. The rows go, so this is not an undo: a workspace comes back because somebody exported it,
 not because the bucket is still there. What it prevents is deleting the app and finding the archive
 deleted too.
 
