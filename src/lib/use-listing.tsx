@@ -2,7 +2,7 @@
 
 import { useCallback, useRef, useState } from 'react'
 
-import { canLoadMore, empty, errorAfter, settle, type Answer, type Page, type Shown } from './listing'
+import { begin, canLoadMore, empty, errorAfter, settle, type Answer, type Page, type Shown } from './listing'
 
 /**
  * One paged list on a screen, with the rules `listing.ts` holds: a reload
@@ -11,6 +11,10 @@ import { canLoadMore, empty, errorAfter, settle, type Answer, type Page, type Sh
  * The page screens show four or five such lists each — the derived lists, a
  * page's backlinks, a keyword's pages — so the bookkeeping the notes screen
  * writes out once is kept here instead of four times.
+ *
+ * `reload` takes the `key` of the question it asks, when the screen can ask more
+ * than one with the same list: a reload for another key starts from nothing,
+ * where one for the same key (or none) keeps the rows until the answer comes.
  *
  * A fetcher answers one page or throws. It is handed to `reload` rather than
  * to the hook, and kept with the list it produced: a cursor continues the
@@ -34,8 +38,9 @@ export const useListing = <T,>(what: string) => {
   }
 
   const reload = useCallback(
-    async (fetcher: Fetcher<T>) => {
+    async (fetcher: Fetcher<T>, key?: string) => {
       const started = (generation.current += 1)
+      if (key !== undefined) setShown((before) => begin(before, key, started))
       fetchers.current.set(started, fetcher)
       setReloading(true)
       setError(null)

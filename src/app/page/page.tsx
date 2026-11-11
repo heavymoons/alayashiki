@@ -117,7 +117,7 @@ const PageBody = () => {
           await client.queries.pagesLinking({ keyword, limit: 25, ...(cursor ? { cursor } : {}) }),
         )
         return { items: data.pages as PageSummary[], cursor: data.cursor }
-      })
+      }, keyword)
 
     void (async () => {
       const { data, errors } = await client.queries.readPage(pageArguments(address))

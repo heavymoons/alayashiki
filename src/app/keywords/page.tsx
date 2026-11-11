@@ -41,7 +41,7 @@ export default function Keywords() {
         items: data.keywords.filter((entry): entry is Keyword => Boolean(entry)),
         cursor: data.cursor,
       }
-    })
+    }, which)
   }, [viewer, which, reload])
 
   useEffect(() => {
@@ -52,7 +52,7 @@ export default function Keywords() {
         await client.queries.pagesLinking({ keyword: chosen, limit: 25, ...(cursor ? { cursor } : {}) }),
       )
       return { items: data.pages as PageSummary[], cursor: data.cursor }
-    })
+    }, chosen)
   }, [viewer, chosen, reloadLinking])
 
   if (!viewer) {

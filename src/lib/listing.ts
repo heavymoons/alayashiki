@@ -42,6 +42,16 @@
  * set, {@link canLoadMore} is false, and loading the list again is the only way
  * on.
  *
+ * **A reload of another list starts from nothing.** A reload of the same list —
+ * after a save, or a search for the same prefix again — keeps the rows on screen
+ * until the answer arrives, and keeps them, marked `stale`, when it fails. But a
+ * reload for another question — another tab, another keyword, another page — is
+ * not that list again: its old rows would be read as the answer to the new
+ * question, while it loads and after it fails alike. So a screen names the list
+ * it is reloading with a `key`, and {@link begin} clears the rows and the cursor
+ * when the key is not the one the rows were loaded for. A screen that gives no
+ * key, or the same one, gets the same-list behaviour as before.
+ *
  * No React and no network here, so that a test can walk those sequences without
  * a browser. The screen holds the counter and the state, and brings each answer
  * here.
@@ -58,6 +68,8 @@ export type Shown<T> = {
   generation: number
   /** The last reload under the current generation failed: this list is the one it meant to replace. */
   stale: boolean
+  /** The question this list answers, when the screen names one. See {@link begin}. */
+  key?: string
   list: Listing<T>
 }
 
@@ -74,6 +86,18 @@ export const empty = <T>(): Shown<T> => ({
   stale: false,
   list: { items: [], cursor: null },
 })
+
+/**
+ * What is shown once a reload for `key` has begun under the generation `started`.
+ *
+ * The same list (no key given, or the key it was loaded for) is left as it is:
+ * its rows stay, and stay readable if the reload fails. Another list starts from
+ * nothing, so that the rows of one question are never shown under another.
+ */
+export const begin = <T>(shown: Shown<T>, key: string | undefined, started: number): Shown<T> => {
+  if (key === undefined || key === shown.key) return shown
+  return { generation: started, stale: false, key, list: { items: [], cursor: null } }
+}
 
 /**
  * Whether an answer is about the list on screen: nothing has been reloaded since
@@ -131,6 +155,7 @@ export const settle = <T>(
     return {
       generation: startedUnder,
       stale: false,
+      key: shown.key,
       list: { items: [...answer.page.items], cursor: answer.page.cursor ?? null },
     }
   }

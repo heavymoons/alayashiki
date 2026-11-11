@@ -50,6 +50,10 @@ const fetcherFor =
     return { items: data.pages as PageSummary[], cursor: data.cursor }
   }
 
+/** The question a tab asks, so that rows of another one are not shown under it. */
+const keyFor = (list: List, type: PageType, prefix: string) =>
+  `${list}|${list === 'ancient' || list === 'prefix' ? type : ''}|${list === 'prefix' ? prefix : ''}`
+
 export default function Pages() {
   const viewer = useViewer()
   const t = useT()
@@ -64,7 +68,7 @@ export default function Pages() {
 
   useEffect(() => {
     if (!viewer || waiting) return
-    void reload(fetcherFor(list, type, prefix))
+    void reload(fetcherFor(list, type, prefix), keyFor(list, type, prefix))
   }, [viewer, list, type, prefix, waiting, reload])
 
   const search = (event: React.FormEvent) => {
@@ -72,7 +76,7 @@ export default function Pages() {
     const next = typed.trim()
     if (next === '') return
     // The same prefix again is a reload, which setting it would not cause.
-    if (next === prefix) void reload(fetcherFor('prefix', type, next))
+    if (next === prefix) void reload(fetcherFor('prefix', type, next), keyFor('prefix', type, next))
     else setPrefix(next)
   }
 

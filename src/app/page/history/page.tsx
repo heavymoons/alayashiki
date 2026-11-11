@@ -90,7 +90,7 @@ const HistoryBody = () => {
         }),
       )
       return { items: data.entries.filter((entry): entry is Entry => Boolean(entry)), cursor: data.cursor }
-    })
+    }, pageId)
     // Opened to show one revision's change. The revision says what it was
     // written over, so this does not wait on the list: a comment's revision
     // may be further down the history than its first page reaches.
