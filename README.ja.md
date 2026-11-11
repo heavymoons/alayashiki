@@ -64,8 +64,9 @@ active であることと、その操作をしてよいことを確かめます�
 `attributedActor`）。Cognito の呼び出し側ならトークンの subject で、`actorId` の引数は捨てます。IAM で
 認証された呼び出し側には subject が無いので、`actorId` の引数をそのまま受け取ります。どの role が署名したかは、
 resolver では確かめません。そもそもどの IAM principal が API に届けるかは IAM が決めます。スキーマが
-許しているのは、query と mutation を許された MCP の関数と、mutation を許された2つの Cognito トリガーです
-（許しているのは mutation という種別で、個々の操作に限ってはいません）。同じ AWS アカウントの中で、
+許しているのは、query と mutation を許された MCP の関数と、mutation を許された2つの Cognito トリガーです。
+トリガーの分は、`amplify/backend.ts` が明示的な deny で、それぞれが呼ぶフィールドだけに絞っています
+（`amplify/auth/trigger-operations.ts`）。同じ AWS アカウントの中で、
 この API への `appsync:GraphQL` を許された principal なら、同じような呼び出しに署名できます。
 その先は、resolver が人に対するのと同じように判断します。
 
