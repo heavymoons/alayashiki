@@ -74,6 +74,32 @@ describe('the seed pages', () => {
     expect(listed.filter((keyword) => !titles.has(keyword))).toEqual([])
   })
 
+  /**
+   * A link alone gives an agent no moment to follow it (#169 review): Home
+   * says when to read the guide — adding or changing a page, not finding
+   * something, noticing a duplicate or something stale.
+   */
+  it('tell, in Home, when to read the guide and update the contents', () => {
+    const home = SEED_PAGES.find((page) => page.title === 'Home')!
+    const said = home.content.split('\n').find((line) => line.includes('[[目次の育て方]]') && line.includes('読み'))
+    expect(said).toBeDefined()
+    expect(said).toMatch(/ページを足/)
+    expect(said).toMatch(/目次と索引を直/)
+  })
+
+  /**
+   * `wanted` lists every keyword no document is titled — the repo:, url:,
+   * project: and topic: keywords meant for searching among them — so the
+   * guide must not count it all as broken links (#169 review).
+   */
+  it('do not count every wanted keyword as a broken link', () => {
+    const guide = SEED_PAGES.find((page) => page.title === '目次の育て方')!.content
+    expect(guide).toMatch(/全部がリンク切れではありません/)
+    for (const prefix of ['repo:', 'url:', 'project:', 'topic:']) expect(guide).toContain(prefix)
+    const measure = guide.split('## 効いているかを確かめる')[1]!
+    expect(measure).toMatch(/wanted.*ページのタイトルのつもりで書かれたもの/)
+  })
+
   it('keep the guide inside the page rules and well short of the size it asks pages to stay under', () => {
     const guide = SEED_PAGES.find((page) => page.title === '目次の育て方')!
     expect(utf8ByteLength(guide.content)).toBeLessThan(30 * 1024)
