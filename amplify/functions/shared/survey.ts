@@ -400,7 +400,8 @@ export const surveyWiki = async (
         complete: true,
         approximate: true,
         scope: `the ${documents.length} most recently changed active documents, of up to ${SURVEY_RECENT_DOCUMENTS}`,
-        basis: 'keyword tallies for their titles, which can lag or drift: pages_linking with a title says what links it',
+        basis:
+          'keyword tallies for their titles, which can lag or drift: list_pages unlinked lists every one, checked against what pages_linking reads',
         items: unlinked.slice(0, SURVEY_ITEMS).map((row) => ({ label: String(row.title), detail: String(row.updatedAt ?? '') })),
       },
     ]

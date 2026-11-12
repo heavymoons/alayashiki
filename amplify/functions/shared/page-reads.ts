@@ -14,6 +14,8 @@ import { BatchGetCommand, GetCommand, QueryCommand } from '@aws-sdk/lib-dynamodb
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb'
 
 import {
+  UNLINKED_DEADLINE_MS,
+  UNLINKED_PAGE_SIZE,
   PLACEMENT_KEYWORDS_READ,
   PLACEMENT_KEYWORDS_SHOWN,
   PLACEMENT_SHARED_AFTER,
@@ -920,6 +922,105 @@ export const listPages = async (
   )
   const cursor = cursorOf(args.workspaceRef, result.LastEvaluatedKey)
   return { pages: result.Items ?? [], ...(cursor ? { cursor } : {}) }
+}
+
+/**
+ * The active documents no page links, newest change first (#183): the ones a
+ * reorganisation has to find a place for, all of them, by cursor.
+ *
+ * Reads up to `limit` active documents from `byTypeStatus` and checks each
+ * title against the posting list `pages_linking` reads — this page's own row
+ * and deleted pages' left out — all at once, under one deadline. Only the
+ * ones with no link found are returned, so a page of answers can be short or
+ * empty and still carry a cursor: the cursor is the place in the documents,
+ * and `scanned` how many were checked.
+ *
+ * Every document read is checked, or the call is refused: one left unchecked
+ * would be either dropped, which the cursor would skip for good, or listed as
+ * unlinked without being known to be. And what is said is what the index
+ * showed — `byKeyword` lags writes a moment, so a link made just now may not
+ * show yet.
+ */
+export const unlinkedDocuments = async (
+  client: DynamoDBDocumentClient,
+  args: { workspaceRef: string; limit?: number; cursor?: string | null; deadlineMs?: number },
+): Promise<{ pages: Item[]; scanned: number; cursor?: string }> => {
+  const limit = Math.min(Math.max(args.limit ?? UNLINKED_PAGE_SIZE, 1), UNLINKED_PAGE_SIZE)
+  const start = startOf(args.workspaceRef, args.cursor)
+  const result = await client.send(
+    new QueryCommand({
+      TableName: table('PAGE_TABLE'),
+      ...listingQuery({ by: 'typeStatus', type: 'document', status: 'active' }),
+      ScanIndexForward: false,
+      Limit: limit,
+      ...(start ? { ExclusiveStartKey: start } : {}),
+    }),
+  )
+  const documents = (result.Items ?? []).filter((page) => page.deletedAt === undefined)
+  const deadline = Date.now() + (args.deadlineMs ?? UNLINKED_DEADLINE_MS)
+
+  /** Whether the posting list shows a live page, other than this one, linking its title. */
+  const linked = async (page: Item): Promise<boolean | typeof OUT_OF_TIME> => {
+    const rows = await beforeDeadline(deadline, (abortSignal) =>
+      client.send(
+        new QueryCommand({
+          TableName: table('PAGE_KEYWORD_TABLE'),
+          IndexName: 'byKeyword',
+          KeyConditionExpression: 'keywordPk = :pk',
+          ExpressionAttributeValues: { ':pk': keywordPk(WORKSPACE_ID, String(page.normalizedTitle)) },
+          ScanIndexForward: false,
+          // Its own row, and a few deleted pages', can come before a live one.
+          Limit: 5,
+        }),
+        { abortSignal },
+      ),
+    )
+    if (rows === OUT_OF_TIME) return OUT_OF_TIME
+    const others = [...new Set((rows.Items ?? []).map((row) => String(row.pageId)))].filter((id) => id !== page.pageId)
+    if (others.length === 0) {
+      // Nothing but itself, or nothing; and past the read only if the read stopped.
+      return rows.LastEvaluatedKey === undefined ? false : OUT_OF_TIME
+    }
+    const found = await beforeDeadline(deadline, (abortSignal) =>
+      client.send(
+        new BatchGetCommand({
+          RequestItems: {
+            [table('PAGE_TABLE')]: {
+              Keys: others.map((pageId) => ({ workspaceId: WORKSPACE_ID, pageId })),
+              ProjectionExpression: 'pageId, deletedAt',
+            },
+          },
+        }),
+        { abortSignal },
+      ),
+    )
+    if (found === OUT_OF_TIME || Object.keys(found.UnprocessedKeys ?? {}).length > 0) return OUT_OF_TIME
+    const live = (found.Responses?.[table('PAGE_TABLE')] ?? []).some((row) => row.deletedAt === undefined)
+    if (live) return true
+    // Only deleted pages in what was read: linked only if more rows were left unread.
+    return rows.LastEvaluatedKey === undefined ? false : OUT_OF_TIME
+  }
+
+  const checked = await Promise.all(documents.map((page) => linked(page)))
+  if (checked.some((answer) => answer === OUT_OF_TIME)) {
+    console.error(
+      JSON.stringify({
+        event: 'pages.unlinked_unchecked',
+        read: documents.length,
+        unchecked: checked.filter((answer) => answer === OUT_OF_TIME).length,
+      }),
+    )
+    throw new PageRefusal(
+      'invalid',
+      'not every document read could be checked for links in time, so none are listed; call again with the same cursor',
+    )
+  }
+  const cursor = cursorOf(args.workspaceRef, result.LastEvaluatedKey)
+  return {
+    pages: documents.filter((_, index) => checked[index] === false),
+    scanned: documents.length,
+    ...(cursor ? { cursor } : {}),
+  }
 }
 
 /**

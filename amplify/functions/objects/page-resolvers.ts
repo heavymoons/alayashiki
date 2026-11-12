@@ -57,6 +57,7 @@ import {
   readPage as openPage,
   resolveDocument,
   resolveIssue,
+  unlinkedDocuments,
 } from '../shared/page-reads'
 import type { CommentsAfter, PageListing } from '../shared/page-reads'
 import {
@@ -739,7 +740,7 @@ const pageHistory = async (deps: PageResolverDeps, event: PageEvent<HistoryArgs>
 }
 
 /** The derived lists #117 §4 names, by the name a caller asks with. */
-export const DERIVED_LISTS = ['open_issues', 'closed_issues', 'recent', 'ancient', 'longest'] as const
+export const DERIVED_LISTS = ['open_issues', 'closed_issues', 'recent', 'ancient', 'longest', 'unlinked'] as const
 
 type ListArgs = {
   list?: string | null
@@ -758,6 +759,8 @@ type ListArgs = {
  * - `ancient` — the active pages untouched longest, of one `type` (documents
  *   by default; issues for the ones left open and forgotten)
  * - `longest` — the largest pages first, the ones to split
+ * - `unlinked` — the active documents no page links, newest change first:
+ *   the ones to place in an index (#183); see `unlinkedDocuments`
  * - `prefix` instead of `list` — titles beginning with it, of one `type`
  *
  * `recent` also answers with `since` on its first page: the place in the feed
@@ -774,6 +777,15 @@ const listDerivedPages = async (deps: PageResolverDeps, event: PageEvent<ListArg
   const typed = list === 'ancient' || hasPrefix
   if (event.arguments.type && !typed) throw invalid('type chooses between documents and issues only for ancient and prefix')
   const type = pageType(event.arguments.type, 'document')
+
+  if (list === 'unlinked') {
+    const answer = await unlinkedDocuments(deps.client, {
+      workspaceRef: await deps.workspaceRef(),
+      limit: limitOf(event.arguments.limit, 25),
+      cursor: event.arguments.cursor ?? null,
+    })
+    return { pages: answer.pages.map(summary), cursor: answer.cursor, scanned: answer.scanned }
+  }
 
   let listing: PageListing
   let descending = false

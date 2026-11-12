@@ -632,6 +632,15 @@ export const SURVEY_RECENT_DOCUMENTS = 20
 export const SURVEY_ITEMS = 5
 
 /**
+ * `list_pages`' `unlinked` (#183): the documents read and checked per call,
+ * at most, and how long the checks — one posting-list read each, all at once
+ * — may take before the call is refused rather than answered from part of
+ * them.
+ */
+export const UNLINKED_PAGE_SIZE = 25
+export const UNLINKED_DEADLINE_MS = 3_000
+
+/**
  * How much one page read may answer with, measured as serialised JSON: a
  * page opened with its comments, or one call's worth of its history.
  *
