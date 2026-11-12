@@ -1,6 +1,6 @@
 'use client'
 
-import { useId, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 
 import { client } from './client'
 
@@ -22,7 +22,21 @@ export const ReorganisePanel = ({ title }: { title: string }) => {
   const request = useRef<HTMLTextAreaElement>(null)
   const purposeId = useId()
   const requestId = useId()
+  const hintId = useId()
+  const exampleId = useId()
   const [showRequest, setShowRequest] = useState(false)
+  // Counts failed copies, so each failure — the second as much as the first —
+  // opens the request and hands it over selected, ready to copy by hand.
+  const [failures, setFailures] = useState(0)
+  useEffect(() => {
+    if (failures === 0) return
+    // After the render that opened the request: a closed <details> holds a
+    // textarea nothing can focus or select.
+    const field = request.current
+    if (!field) return
+    field.focus()
+    field.select()
+  }, [failures])
   // Which wiki this is, read once the panel is opened: the ref the agent's
   // instructions also show, so the request names this one and no other.
   // `undefined` while not yet read; `null` when it could not be.
@@ -60,6 +74,7 @@ export const ReorganisePanel = ({ title }: { title: string }) => {
       console.error('copying the reorganisation request failed', cause)
       setSaid('failed')
       setShowRequest(true)
+      setFailures((count) => count + 1)
     }
   }
 
@@ -67,23 +82,31 @@ export const ReorganisePanel = ({ title }: { title: string }) => {
     <details
       className="reorganise"
       onToggle={(event) => {
+        // React hands the inner <details>' toggle to this handler too; only this one's counts.
+        if (event.target !== event.currentTarget) return
         if ((event.currentTarget as HTMLDetailsElement).open) void readWorkspace()
       }}
     >
       <summary>{t('reorganise.summary')}</summary>
-      <p className="hint">{t('reorganise.hint')}</p>
+      <p className="hint" id={hintId}>
+        {t('reorganise.hint')}
+      </p>
       <label htmlFor={purposeId}>{t('reorganise.purpose')}</label>
       <textarea
         id={purposeId}
         className="reorganise-purpose"
         rows={6}
-        placeholder={t('reorganise.example')}
+        aria-describedby={`${hintId} ${exampleId}`}
         value={purpose}
         onChange={(event) => {
           setPurpose(event.target.value)
           setSaid(null)
         }}
       />
+      {/* Shown, not a placeholder: it stays while the person writes, and is read out with the field. */}
+      <p className="hint" id={exampleId}>
+        {t('reorganise.example')}
+      </p>
       <div className="row">
         <button type="button" disabled={text === ''} onClick={() => void copy()}>
           {t('reorganise.copy')}
@@ -91,7 +114,7 @@ export const ReorganisePanel = ({ title }: { title: string }) => {
         {said ? <span className="hint">{t(said === 'copied' ? 'reorganise.copied' : 'reorganise.copyFailed')}</span> : null}
       </div>
       <details open={showRequest} onToggle={(event) => setShowRequest(event.currentTarget.open)}>
-        <summary>{t('reorganise.request')}</summary>
+        <summary>{t('reorganise.view')}</summary>
         <label htmlFor={requestId} className="reorganise-request-label">{t('reorganise.request')}</label>
         <textarea id={requestId} ref={request} className="reorganise-request" rows={10} readOnly value={text} />
       </details>
