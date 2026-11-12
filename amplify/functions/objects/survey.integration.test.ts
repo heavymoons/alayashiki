@@ -156,6 +156,52 @@ describe.skipIf(!available)('surveying the wiki', () => {
     expect(review.note).toMatch(/not necessarily a review/)
   })
 
+  it('does not take a summary posted with an edit of the guide for a review (#189)', async () => {
+    use(empty)
+    // A guide created and then edited with a summary each time: no review in it.
+    const guide = (await call('Mutation', 'writePage', {
+      title: '目次の育て方',
+      content: 'the guide',
+      type: 'document',
+      comment: '個人用 wiki に目次の運用ガイドを導入。',
+    })) as { pageId: string; revisionId: string }
+    let revisionId = guide.revisionId
+    for (let n = 0; n < 12; n += 1) {
+      const edited = (await call('Mutation', 'writePage', {
+        pageId: guide.pageId,
+        expectedRevisionId: revisionId,
+        content: `the guide, edit ${n}`,
+        comment: `edit ${n}`,
+      })) as { revisionId: string }
+      revisionId = edited.revisionId
+    }
+    const summariesOnly = indicator(await survey(), 'lastReview')!
+    expect(summariesOnly).toMatchObject({ value: null, items: [] })
+    expect(summariesOnly.note).toMatch(/^unknown: no review has been recorded/)
+    expect(summariesOnly.basis).toMatch(/a summary posted with an edit of the guide is not counted/)
+  })
+
+  it('finds a comment of its own on the guide behind a run of edit summaries', async () => {
+    use(empty)
+    const guide = (await call('Query', 'readPage', { title: '目次の育て方' })) as { pageId: string; currentRevisionId: string }
+    const left = (await call('Mutation', 'commentOnPage', { pageId: guide.pageId, body: 'reviewed: nothing to move yet' })) as {
+      commentSk: string
+    }
+    let revisionId = guide.currentRevisionId
+    for (let n = 0; n < 12; n += 1) {
+      const edited = (await call('Mutation', 'writePage', {
+        pageId: guide.pageId,
+        expectedRevisionId: revisionId,
+        content: `the guide, later edit ${n}`,
+        comment: `later edit ${n}`,
+      })) as { revisionId: string }
+      revisionId = edited.revisionId
+    }
+    const review = indicator(await survey(), 'lastReview')!
+    expect(review.items).toEqual([{ label: 'newest comment on the guide', value: null, detail: left.commentSk.split('#')[0] }])
+    expect(review.note).toMatch(/a comment of its own/)
+  })
+
   it('says a count is not complete when it reached its bound, rather than reading on', async () => {
     use(used)
     proxy.rewriteRequest = (event, body) => {

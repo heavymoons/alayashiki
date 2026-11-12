@@ -29,6 +29,8 @@ import {
   SURVEY_ITEMS,
   SURVEY_KEYWORD_ROWS,
   SURVEY_RECENT_DOCUMENTS,
+  SURVEY_REVIEW_PAGES,
+  SURVEY_REVIEW_ROWS,
   SURVEY_WANTED_ROWS,
   WORKSPACE_ID,
 } from '../../shared/constants'
@@ -420,9 +422,9 @@ export const surveyWiki = async (
       name: 'lastReview',
       complete: true,
       approximate: true,
-      scope: `the newest active comment on ${GUIDE_TITLES.map((title) => JSON.stringify(title)).join(' or ')}`,
+      scope: `the newest active comment of its own on ${GUIDE_TITLES.map((title) => JSON.stringify(title)).join(' or ')}, reading up to ${SURVEY_REVIEW_ROWS * SURVEY_REVIEW_PAGES} of its comments`,
       basis:
-        'the guide asks a review to be recorded as a comment on it; any comment there is counted, review or not',
+        'the guide asks a review to be recorded as a comment on it; a summary posted with an edit of the guide is not counted, and any other comment is, review or not',
       items: [] as SurveyItem[],
     }
     const guides = await batchGet(
@@ -435,21 +437,33 @@ export const surveyWiki = async (
     }
     let newest: string | undefined
     for (const guide of guides) {
-      const result = await send((abortSignal) =>
-        client.send(
-          new QueryCommand({
-            TableName: table('COMMENT_TABLE'),
-            IndexName: 'byPageActive',
-            KeyConditionExpression: 'activeCommentPk = :pk',
-            ExpressionAttributeValues: { ':pk': activeCommentPk(WORKSPACE_ID, String(guide.pageId)) },
-            ScanIndexForward: false,
-            Limit: 1,
-          }),
-          { abortSignal },
-        ),
-      )
-      const at = result.Items?.[0]?.createdAt
-      if (typeof at === 'string' && (newest === undefined || at > newest)) newest = at
+      // Newest first, past the summaries edits posted (#189), as far as the bound.
+      let start: Item | undefined
+      let found: string | undefined
+      for (let page = 0; page < SURVEY_REVIEW_PAGES && found === undefined; page += 1) {
+        const result = await send((abortSignal) =>
+          client.send(
+            new QueryCommand({
+              TableName: table('COMMENT_TABLE'),
+              IndexName: 'byPageActive',
+              KeyConditionExpression: 'activeCommentPk = :pk',
+              FilterExpression: 'attribute_not_exists(postedWithRevisionId)',
+              ExpressionAttributeValues: { ':pk': activeCommentPk(WORKSPACE_ID, String(guide.pageId)) },
+              ScanIndexForward: false,
+              Limit: SURVEY_REVIEW_ROWS,
+              ...(start ? { ExclusiveStartKey: start } : {}),
+            }),
+            { abortSignal },
+          ),
+        )
+        const at = result.Items?.[0]?.createdAt
+        if (typeof at === 'string') found = at
+        start = result.LastEvaluatedKey as Item | undefined
+        if (!start) break
+      }
+      // Comments left unread past the bound may hold one: not known, so not said.
+      if (found === undefined && start) throw new NotWhole()
+      if (found !== undefined && (newest === undefined || found > newest)) newest = found
     }
     if (newest === undefined) {
       return [{ ...base, value: null, note: 'unknown: no review has been recorded on the guide' }]
@@ -459,7 +473,7 @@ export const surveyWiki = async (
         ...base,
         value: null,
         items: [{ label: 'newest comment on the guide', detail: newest }],
-        note: 'a time a comment was left, not necessarily a review',
+        note: 'a time a comment of its own was left, not necessarily a review',
       },
     ]
   })
