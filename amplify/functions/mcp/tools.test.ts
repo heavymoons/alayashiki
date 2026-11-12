@@ -417,3 +417,19 @@ describe('a link in a comment, as comment_on_page tells it', () => {
     expect(description).toContain('goes in the body')
   })
 })
+
+/**
+ * Comments past the body (#176): the count and the suggestion are asked for
+ * in the documents the tools send, and said in the descriptions an agent reads.
+ */
+describe('comments since the body, as read_page and comment_on_page carry them', () => {
+  it('is asked for in both documents', () => {
+    expect(MCP_DOCUMENTS.readPage).toContain('commentsSinceBody')
+    expect(MCP_DOCUMENTS.commentOnPage).toMatch(/commentsSinceBody fold/)
+  })
+
+  it('is said in both descriptions', () => {
+    expect(toolByName.get('read_page')!.description).toContain('commentsSinceBody counts the active comments')
+    expect(toolByName.get('comment_on_page')!.description).toContain('says so in fold')
+  })
+})
