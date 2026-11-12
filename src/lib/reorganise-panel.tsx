@@ -22,6 +22,7 @@ export const ReorganisePanel = ({ title }: { title: string }) => {
   const request = useRef<HTMLTextAreaElement>(null)
   const purposeId = useId()
   const requestId = useId()
+  const [showRequest, setShowRequest] = useState(false)
   // Which wiki this is, read once the panel is opened: the ref the agent's
   // instructions also show, so the request names this one and no other.
   // `undefined` while not yet read; `null` when it could not be.
@@ -58,7 +59,7 @@ export const ReorganisePanel = ({ title }: { title: string }) => {
       // there to select by hand.
       console.error('copying the reorganisation request failed', cause)
       setSaid('failed')
-      request.current?.select()
+      setShowRequest(true)
     }
   }
 
@@ -74,21 +75,26 @@ export const ReorganisePanel = ({ title }: { title: string }) => {
       <label htmlFor={purposeId}>{t('reorganise.purpose')}</label>
       <textarea
         id={purposeId}
-        rows={2}
+        className="reorganise-purpose"
+        rows={6}
+        placeholder={t('reorganise.example')}
         value={purpose}
         onChange={(event) => {
           setPurpose(event.target.value)
           setSaid(null)
         }}
       />
-      <label htmlFor={requestId}>{t('reorganise.request')}</label>
-      <textarea id={requestId} ref={request} rows={10} readOnly value={text} />
       <div className="row">
         <button type="button" disabled={text === ''} onClick={() => void copy()}>
           {t('reorganise.copy')}
         </button>
         {said ? <span className="hint">{t(said === 'copied' ? 'reorganise.copied' : 'reorganise.copyFailed')}</span> : null}
       </div>
+      <details open={showRequest} onToggle={(event) => setShowRequest(event.currentTarget.open)}>
+        <summary>{t('reorganise.request')}</summary>
+        <label htmlFor={requestId} className="reorganise-request-label">{t('reorganise.request')}</label>
+        <textarea id={requestId} ref={request} className="reorganise-request" rows={10} readOnly value={text} />
+      </details>
     </details>
   )
 }

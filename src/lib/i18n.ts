@@ -83,8 +83,9 @@ export const STRINGS = {
     'page.postedChange': 'What this update changed',
     'reorganise.summary': 'Ask your AI agent to reorganise the wiki for a purpose',
     'reorganise.hint':
-      'Say what the wiki should serve. The request below is for you to paste into the agent you work with — this page sends nothing — and it asks the agent to read, propose, and change nothing until you agree.',
+      'Describe below how you want to organise your wiki. When you are done, select “Copy the request” and paste it into your AI agent. The agent will review the wiki and propose changes before making any edits; this page sends nothing on its own.',
     'reorganise.purpose': 'Purpose',
+    'reorganise.example': 'For example: Organise pages by project so I can see the current status and open tasks for each one.',
     'reorganise.request': 'Request to paste',
     'reorganise.copy': 'Copy the request',
     'reorganise.copied': 'Copied.',
@@ -281,8 +282,9 @@ export const STRINGS = {
     'page.postedChange': 'この更新の差分',
     'reorganise.summary': 'AI エージェントに、用途に合わせた整理を頼む',
     'reorganise.hint':
-      'Wiki をどう使いたいかを書いてください。下の依頼文は、ふだん使っているエージェントに貼り付けるためのものです。このページからは何も送りません。依頼文は、エージェントにまず読んで構造案を出させ、了承するまで何も書き換えさせない内容になっています。',
+      'Wiki をどのように整理したいか、以下に書いてください。書き終わったら「依頼文をコピー」を押し、コピーした内容を AI エージェントに貼り付けてください。エージェントはまず Wiki を読んで整理案を提案し、あなたの了承を得てから編集します。このページから自動的に送信されることはありません。',
     'reorganise.purpose': '用途',
+    'reorganise.example': '例：複数のプロジェクトを並行して進めているので、プロジェクトごとに分類し、それぞれの進捗や未完了の作業を一覧できるようにしたい。',
     'reorganise.request': '貼り付ける依頼文',
     'reorganise.copy': '依頼文をコピー',
     'reorganise.copied': 'コピーしました。',
