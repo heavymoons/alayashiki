@@ -124,7 +124,7 @@ const writePageDocument = `mutation WritePage($pageId: String, $issueNumber: Int
     resolvesComments: $resolvesComments, comment: $comment, actorId: $actorId, agent: $agent,
     withLately: $withLately) {
     pageId revisionId updatedAt issueNumber indexed created commentId commentSk
-    commentsHidden commentsAlreadyHidden commentsNotHidden { commentSk reason }
+    commentsHidden commentsAlreadyHidden commentsNotHidden { commentSk reason } placement
     ${PAGE_LATELY}
   }
 }`
@@ -394,7 +394,9 @@ export const tools: Tool[] = [
       'reported without undoing the edit. With comment, the same write posts it as a comment on ' +
       'the page — say what changed and why; it is left out when empty. A title is one line. Link ' +
       'what the page is about with ' +
-      `[[keyword]] in its body; that is what pages_linking finds. A bare #12 is a link too, to ` +
+      `[[keyword]] in its body; that is what pages_linking finds. A new document's answer carries placement ` +
+      'when its subject already has pages or nothing links it yet: read it before writing the next one. ' +
+      'A bare #12 is a link too, to ' +
       "this wiki's issue 12 — so write another tracker's issue or pull request as owner/repo#12, " +
       'as its URL, or in `backticks`, or it is filed under whatever issue here has that number. ' +
       `A body may be at most ` +

@@ -1387,3 +1387,88 @@ describe.skipIf(!available)('comments past the body, as the tables really behave
     expect(history.entries.filter((entry) => entry.body === 'written before the count')).toHaveLength(1)
   })
 })
+
+/**
+ * Where a new document might belong (#179): real use had twenty one-off
+ * records under one repository keyword and a Home that led to none of them.
+ * Said back on the write that made one; never a refusal, never an edit.
+ */
+describe.skipIf(!available)('placement, on a document just created', () => {
+  type Created = { pageId: string; revisionId: string; placement?: string | null }
+  const make = (title: string, content: string, type = 'document') =>
+    mutate('writePage', { title, content, type }) as unknown as Promise<Created>
+
+  afterEach(() => {
+    proxy.onRequest = undefined
+  })
+
+  it('names a subject three other pages already link, with their newest titles, and not itself', async () => {
+    const subject = `repo:github.com/example/${unique('placed').replace(/\s/g, '-')}`
+    const titles = [unique('record one'), unique('record two'), unique('record three')]
+    for (const title of titles) await make(title, `[[${subject}]] did a thing`)
+    const fourth = unique('record four')
+    const placed = await make(fourth, `[[${subject}]] did another thing`)
+    expect(placed.placement).toMatch(new RegExp(`^3 other pages already link \\[\\[${subject.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}\\]\\]`))
+    for (const title of titles) expect(placed.placement).toContain(JSON.stringify(title))
+    expect(placed.placement).not.toContain(JSON.stringify(fourth))
+    expect(placed.placement).toMatch(/belongs as a comment on the document for the subject/)
+    expect(placed.placement).toMatch(/Nothing links this page yet/)
+  })
+
+  it('says nothing about a subject only two other pages link', async () => {
+    const subject = `project:${unique('pair').replace(/\s/g, '-')}`
+    await make(unique('a'), `[[${subject}]]`)
+    await make(unique('b'), `[[${subject}]]`)
+    const placed = await make(unique('c'), `[[${subject}]]`)
+    expect(placed.placement ?? '').not.toMatch(/already link/)
+  })
+
+  it('does not say nothing links a page that something already does', async () => {
+    const title = unique('wanted subject')
+    await make(unique('points at it'), `see [[${title}]]`)
+    const placed = await make(title, 'now written')
+    expect(placed.placement ?? undefined).toBeUndefined()
+  })
+
+  it('is not said on an issue, nor on an edit', async () => {
+    const subject = `project:${unique('busy').replace(/\s/g, '-')}`
+    for (const n of [1, 2, 3]) await make(unique(`busy ${n}`), `[[${subject}]]`)
+    const issue = await make(unique('an issue'), `[[${subject}]]`, 'issue')
+    expect(issue.placement ?? undefined).toBeUndefined()
+    const document = await make(unique('a document'), `[[${subject}]]`)
+    const edited = (await mutate('writePage', {
+      pageId: document.pageId,
+      expectedRevisionId: document.revisionId,
+      content: `[[${subject}]] edited`,
+    })) as unknown as Created
+    expect(edited.placement ?? undefined).toBeUndefined()
+  })
+
+  it('writes the page and answers no placement when the reads are slow or fail', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      proxy.onRequest = async (event) => {
+        if (event.operation === 'BatchGetItem' && JSON.stringify(event.body ?? {}).includes('KeywordStat')) {
+          await new Promise((done) => setTimeout(done, 3_000))
+        }
+      }
+      const began = Date.now()
+      const slow = await make(unique('slow placement'), 'body')
+      expect(Date.now() - began).toBeLessThan(2_500)
+      expect(slow.placement).toBeNull()
+      expect(((await query('readPage', { pageId: slow.pageId })) as unknown as { content: string }).content).toBe('body')
+
+      proxy.onRequest = (event) => {
+        if (event.operation === 'BatchGetItem' && JSON.stringify(event.body ?? {}).includes('KeywordStat')) {
+          return { status: 400, type: 'com.amazonaws.dynamodb.v20120810#ValidationException', message: 'injected' }
+        }
+        return undefined
+      }
+      const failed = await make(unique('failed placement'), 'body')
+      expect(failed.placement).toBeNull()
+      expect(failed.pageId).toBeTruthy()
+    } finally {
+      spy.mockRestore()
+    }
+  })
+})

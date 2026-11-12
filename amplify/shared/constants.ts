@@ -601,6 +601,19 @@ export const COMMENTS_SINCE_BODY_PAGES = 5
 export const COMMENTS_SINCE_BODY_DEADLINE_MS = 1_000
 
 /**
+ * Where a new document might belong instead (#179): `write_page` names a
+ * keyword it links when at least this many other pages already link it — the
+ * subject it is about may already have a page, or many records in pieces.
+ * Real use had twenty records under one repository keyword, none indexed.
+ */
+export const PLACEMENT_SHARED_AFTER = 3
+/** At most this many such keywords, most linked first, and this many of their newest pages by title. */
+export const PLACEMENT_KEYWORDS_SHOWN = 2
+export const PLACEMENT_TITLES_SHOWN = 3
+/** The keywords of a new page looked at, so a page with a hundred does not make a hundred reads. */
+export const PLACEMENT_KEYWORDS_READ = 20
+
+/**
  * How much one page read may answer with, measured as serialised JSON: a
  * page opened with its comments, or one call's worth of its history.
  *

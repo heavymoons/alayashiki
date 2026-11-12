@@ -14,6 +14,10 @@ import { BatchGetCommand, GetCommand, QueryCommand } from '@aws-sdk/lib-dynamodb
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb'
 
 import {
+  PLACEMENT_KEYWORDS_READ,
+  PLACEMENT_KEYWORDS_SHOWN,
+  PLACEMENT_SHARED_AFTER,
+  PLACEMENT_TITLES_SHOWN,
   COMMENTS_SINCE_BODY_DEADLINE_MS,
   COMMENTS_SINCE_BODY_PAGES,
   COMMENTS_SINCE_BODY_ROWS_PER_PAGE,
@@ -238,6 +242,116 @@ export const activeCommentsSinceBody = async (
     { revisionId: String(page.currentRevisionId), createdAt: String(revision.createdAt) },
     { ...bounds, deadline },
   )
+}
+
+/**
+ * Where a document just created might belong, said back to whoever made it
+ * (#179) — or `undefined` when there is nothing to say, and `null` when it
+ * could not be worked out in time or at all.
+ *
+ * Two things a writer cannot see from the page they are writing:
+ *
+ * - **Its subject may already have pages.** Each keyword it links that at
+ *   least `PLACEMENT_SHARED_AFTER` other pages already link is named, with
+ *   the newest of them by title: a record of work belongs as a comment on
+ *   that subject's document, and a subject written twice belongs in one page.
+ *   Real use had twenty one-off records under a repository keyword.
+ * - **Nothing leads to it.** A page no other page links is found only by
+ *   search, so it is said, with where a line for it goes.
+ *
+ * Read from `KeywordStat` and the posting list — tallies the write itself
+ * moves when it is indexed, which is why `indexed` says whether this page is
+ * in them — under one deadline, like the comment count: it rides on a write
+ * that has committed, and must not be what times it out.
+ */
+export const placementOf = async (
+  client: DynamoDBDocumentClient,
+  page: { pageId: string; title: string; keywords: readonly string[]; indexed: boolean },
+  bounds: { deadline?: number } = {},
+): Promise<string | undefined | null> => {
+  const deadline = deadlineOf(bounds)
+  const titleKeyword = normalizeName(page.title)
+  const linked = page.keywords.filter((keyword) => keyword !== titleKeyword).slice(0, PLACEMENT_KEYWORDS_READ)
+  const keys = [titleKeyword, ...linked].map((keyword) => ({ workspaceId: WORKSPACE_ID, keyword }))
+  const stats = await beforeDeadline(deadline, (abortSignal) =>
+    client.send(
+      new BatchGetCommand({ RequestItems: { [table('KEYWORD_STAT_TABLE')]: { Keys: keys, ConsistentRead: true } } }),
+      { abortSignal },
+    ),
+  )
+  if (stats === OUT_OF_TIME) return null
+  if (Object.keys(stats.UnprocessedKeys ?? {}).length > 0) return null
+  const countOf = new Map(
+    (stats.Responses?.[table('KEYWORD_STAT_TABLE')] ?? []).map((row) => [String(row.keyword), Number(row.count ?? 0)]),
+  )
+  // What other pages do: this page's own links are in the tallies once it is indexed.
+  const others = (keyword: string, linksIt: boolean) =>
+    (countOf.get(keyword) ?? 0) - (page.indexed && linksIt ? 1 : 0)
+
+  const shared = linked
+    .map((keyword) => ({ keyword, pages: others(keyword, true) }))
+    .filter((entry) => entry.pages >= PLACEMENT_SHARED_AFTER)
+    .sort((a, b) => b.pages - a.pages)
+    .slice(0, PLACEMENT_KEYWORDS_SHOWN)
+
+  const said: string[] = []
+  for (const entry of shared) {
+    const rows = await beforeDeadline(deadline, (abortSignal) =>
+      client.send(
+        new QueryCommand({
+          TableName: table('PAGE_KEYWORD_TABLE'),
+          IndexName: 'byKeyword',
+          KeyConditionExpression: 'keywordPk = :pk',
+          ExpressionAttributeValues: { ':pk': keywordPk(WORKSPACE_ID, entry.keyword) },
+          ScanIndexForward: false,
+          Limit: PLACEMENT_TITLES_SHOWN + 1,
+        }),
+        { abortSignal },
+      ),
+    )
+    if (rows === OUT_OF_TIME) return null
+    const ids = (rows.Items ?? []).map((row) => String(row.pageId)).filter((id) => id !== page.pageId)
+    let titles: string[] = []
+    if (ids.length > 0) {
+      const found = await beforeDeadline(deadline, (abortSignal) =>
+        client.send(
+          new BatchGetCommand({
+            RequestItems: {
+              [table('PAGE_TABLE')]: {
+                Keys: ids.map((pageId) => ({ workspaceId: WORKSPACE_ID, pageId })),
+                ProjectionExpression: 'pageId, title, deletedAt',
+              },
+            },
+          }),
+          { abortSignal },
+        ),
+      )
+      if (found === OUT_OF_TIME) return null
+      const byId = new Map((found.Responses?.[table('PAGE_TABLE')] ?? []).map((row) => [String(row.pageId), row]))
+      titles = ids
+        .map((id) => byId.get(id))
+        .filter((row): row is Item => row !== undefined && row.deletedAt === undefined)
+        .map((row) => JSON.stringify(String(row.title)))
+        .slice(0, PLACEMENT_TITLES_SHOWN)
+    }
+    said.push(
+      `${entry.pages} other pages already link [[${entry.keyword}]]${titles.length > 0 ? ` (newest: ${titles.join(', ')})` : ''}.`,
+    )
+  }
+  if (said.length > 0) {
+    said.push(
+      'If this page records a piece of work on that subject, it belongs as a comment on the document for the' +
+        ' subject instead, and if it is a subject one of those already covers, in that page: a page per piece of' +
+        ' work leaves the subject in pieces nobody indexes.',
+    )
+  }
+  if (titleKeyword !== normalizeName('Home') && others(titleKeyword, page.keywords.includes(titleKeyword)) <= 0) {
+    said.push(
+      'Nothing links this page yet, so only a search finds it: add a line for it to Home, or to the index page' +
+        ' for its area.',
+    )
+  }
+  return said.length > 0 ? said.join(' ') : undefined
 }
 
 /**

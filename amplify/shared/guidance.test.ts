@@ -271,3 +271,17 @@ describe('the size of the audience, in the identity block', () => {
     )
   })
 })
+
+/**
+ * Where a record of work goes (#179). The rules said a trace is one line at
+ * the end of a phase and not where it goes, and agents made a document of
+ * each; it goes as a comment on its subject's document.
+ */
+describe('a record of work, in the rules', () => {
+  it('is a comment on its subject’s document, not a document of its own', async () => {
+    const { instructionsText } = await import('./guidance')
+    const text = instructionsText()
+    expect(text).toContain("a record of work done is one, on its repository's or project's document, not a document of its own")
+    expect(text).toContain("not a second copy of it — a comment too, on that work's subject")
+  })
+})
