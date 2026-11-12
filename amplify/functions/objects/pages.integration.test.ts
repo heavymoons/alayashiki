@@ -1035,3 +1035,33 @@ describe.skipIf(!available)('a comment hidden, shown again, and hidden again', (
     expect(hidden.hiddenAt! > hidden.restoredAt!).toBe(true)
   })
 })
+
+/**
+ * What comment_on_page and the seeds now tell writers (#170): a comment's
+ * `[[keyword]]` and `#12` are not indexed, and the same link in a body is.
+ * If comments are ever indexed (#117 asks whether they should be), this is the
+ * test that has to change, and the descriptions with it.
+ */
+describe.skipIf(!available)('a link in a comment', () => {
+  it('is not found by pages_linking, while the same link in a body is', async () => {
+    const keyword = unique('comment-link').toLowerCase()
+    const target = await create(unique('target issue'), 'body', 'issue')
+    const commented = await create(unique('commented'), 'no links here')
+    await mutate('commentOnPage', {
+      pageId: commented.pageId,
+      body: `moved to [[${keyword}]] and #${target.issueNumber}`,
+    })
+
+    type Linking = { pages: { pageId: string }[] }
+    const byKeyword = (await query('pagesLinking', { keyword })) as unknown as Linking
+    const byIssue = (await query('pagesLinking', { keyword: `#${target.issueNumber}` })) as unknown as Linking
+    expect(byKeyword.pages.map((page) => page.pageId)).not.toContain(commented.pageId)
+    expect(byIssue.pages.map((page) => page.pageId)).not.toContain(commented.pageId)
+
+    const linking = await create(unique('linking'), `moved to [[${keyword}]] and #${target.issueNumber}`)
+    const nowByKeyword = (await query('pagesLinking', { keyword })) as unknown as Linking
+    const nowByIssue = (await query('pagesLinking', { keyword: `#${target.issueNumber}` })) as unknown as Linking
+    expect(nowByKeyword.pages.map((page) => page.pageId)).toEqual([linking.pageId])
+    expect(nowByIssue.pages.map((page) => page.pageId)).toEqual([linking.pageId])
+  })
+})
