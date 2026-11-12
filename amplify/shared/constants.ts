@@ -126,12 +126,18 @@ export const MAX_INSTRUCTIONS_BYTES = 16_384
  * line's headroom (204) the old one carried, rather than leaving the
  * difference as room to grow into.
  *
+ * Spent deliberately twice since: #179's record-of-work line came out of that
+ * headroom (the largest purpose at 4,607), and #185's line on a request to
+ * reorganise — read first, propose, edit only what is agreed — raised the floor
+ * by its own 210 bytes, to the largest purpose's 4,817 plus the same 59 left
+ * over, rather than leaving no room at all.
+ *
  * A continuation line is exempt from the row cap and has its own. It carries a
  * sealed cursor, which is four hundred bytes or so and is worth nothing cut in
  * half — and it is the only way back to the rows that were not printed.
  */
 export const MAX_IDENTITY_BYTES = 2560
-export const MAX_RULES_BYTES = 4666
+export const MAX_RULES_BYTES = 4876
 export const MAX_ISSUE_LINE_BYTES = 200
 export const MAX_ISSUE_CONTINUATION_BYTES = 600
 

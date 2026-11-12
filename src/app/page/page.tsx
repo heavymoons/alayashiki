@@ -30,6 +30,7 @@ import { unwrap, useListing } from '@/lib/use-listing'
 import { useViewer } from '@/lib/viewer'
 import { Byline } from '@/lib/byline-view'
 import { PageFiles } from '@/lib/page-files'
+import { ReorganisePanel } from '@/lib/reorganise-panel'
 
 type View = NonNullable<Schema['readPage']['returnType']>
 type Comment = NonNullable<Schema['PageComment']['type']>
@@ -383,6 +384,8 @@ const PageBody = () => {
           </ul>
         </section>
       ) : null}
+
+      <ReorganisePanel title={view.title} />
 
       <PageFiles
         pageId={view.pageId}
