@@ -2,8 +2,11 @@
 
 import { useId, useRef, useState } from 'react'
 
+import { client } from './client'
+
 import { useLocale, useT } from './locale'
 import { reorganisationRequest } from './reorganise'
+import type { RequestWorkspace } from './reorganise'
 
 /**
  * Where a person reading the wiki asks their own agent to reorganise it for a
@@ -19,7 +22,32 @@ export const ReorganisePanel = ({ title }: { title: string }) => {
   const request = useRef<HTMLTextAreaElement>(null)
   const purposeId = useId()
   const requestId = useId()
-  const text = purpose.trim() === '' ? '' : reorganisationRequest({ locale, title, purpose })
+  // Which wiki this is, read once the panel is opened: the ref the agent's
+  // instructions also show, so the request names this one and no other.
+  // `undefined` while not yet read; `null` when it could not be.
+  const [workspace, setWorkspace] = useState<RequestWorkspace | undefined>(undefined)
+  const asked = useRef(false)
+  const readWorkspace = async () => {
+    if (asked.current) return
+    asked.current = true
+    try {
+      const { data, errors } = await client.queries.readWorkspaceIdentity({})
+      const ref = (data as { workspaceRef?: string | null } | null)?.workspaceRef
+      if (errors?.length || !ref) {
+        console.error('reading the workspace for the reorganisation request failed', errors)
+        setWorkspace(null)
+        return
+      }
+      setWorkspace({ ref, label: (data as { label?: string | null }).label ?? null })
+    } catch (cause) {
+      console.error('reading the workspace for the reorganisation request threw', cause)
+      setWorkspace(null)
+    }
+  }
+  const text =
+    purpose.trim() === '' || workspace === undefined
+      ? ''
+      : reorganisationRequest({ locale, title, purpose, workspace })
 
   const copy = async () => {
     try {
@@ -35,7 +63,12 @@ export const ReorganisePanel = ({ title }: { title: string }) => {
   }
 
   return (
-    <details className="reorganise">
+    <details
+      className="reorganise"
+      onToggle={(event) => {
+        if ((event.currentTarget as HTMLDetailsElement).open) void readWorkspace()
+      }}
+    >
       <summary>{t('reorganise.summary')}</summary>
       <p className="hint">{t('reorganise.hint')}</p>
       <label htmlFor={purposeId}>{t('reorganise.purpose')}</label>

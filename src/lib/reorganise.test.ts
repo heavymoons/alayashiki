@@ -4,12 +4,13 @@ import { reorganisationRequest } from './reorganise'
 
 /**
  * The request a person copies to their agent (#185): whatever language the
- * screen is in, it says what to read, what a proposal holds, and that nothing
- * changes until the person agrees.
+ * screen is in, it says which wiki, what to read, what a proposal holds, and
+ * that nothing changes until the person agrees.
  */
-describe('reorganisationRequest', () => {
-  const asked = { title: 'Home', purpose: '  alayashiki の開発記録を主題別に辿れるようにしたい  ' }
+const PERSONAL = { ref: 'd28c5052-bff1-472e-b9ed-82db37e8e6e3', label: 'alayashiki for ishinao' }
+const asked = { title: 'Home', purpose: '  alayashiki の開発記録を主題別に辿れるようにしたい  ', workspace: PERSONAL }
 
+describe('reorganisationRequest', () => {
   it('says, in Japanese, the purpose, the page, what to read, and to wait for agreement', () => {
     const text = reorganisationRequest({ ...asked, locale: 'ja' })
     expect(text).toContain('用途: alayashiki の開発記録を主題別に辿れるようにしたい\n')
@@ -32,11 +33,70 @@ describe('reorganisationRequest', () => {
     expect(text).toContain('expectedRevisionId')
   })
 
-  it('reads the steps in order: read, propose, then edit only what was agreed', () => {
+  it('reads the steps in order: which wiki, read, propose, then edit only what was agreed', () => {
     for (const locale of ['en', 'ja'] as const) {
       const lines = reorganisationRequest({ ...asked, locale }).split('\n')
-      const steps = lines.filter((line) => /^[123]\. /.test(line)).map((line) => line[0])
-      expect(steps).toEqual(['1', '2', '3'])
+      const steps = lines.filter((line) => /^[0123]\. /.test(line)).map((line) => line[0])
+      expect(steps).toEqual(['0', '1', '2', '3'])
     }
+  })
+})
+
+/**
+ * Which wiki (#186 review). Every alayashiki has a page titled Home, so an
+ * agent connected to two cannot tell them apart by the page a request names;
+ * the request names the workspace by the Ref its instructions show, and says
+ * what to do when that does not settle it.
+ */
+describe('which wiki the request is for', () => {
+  /** Two connections an agent might have, each with a Home: only the ref tells them apart. */
+  const OTHER = { ref: '0f6b1c2e-9a1d-4c55-8e0a-7d3f2b1a9c88', label: 'team wiki' }
+
+  it.each(['en', 'ja'] as const)('names it by its Ref and Label, in %s, and not by the page title', (locale) => {
+    const text = reorganisationRequest({ ...asked, locale })
+    expect(text).toContain(`Ref ${PERSONAL.ref}`)
+    expect(text).toContain(PERSONAL.label)
+    expect(text).not.toContain(OTHER.ref)
+    // Home is named as the page being looked at, never as what identifies the wiki.
+    expect(text).toMatch(locale === 'ja' ? /ページのタイトル（Home など）では、どの Wiki かを判断しないでください/ : /Do not tell the wikis apart by a page title such as Home/)
+  })
+
+  it.each(['en', 'ja'] as const)('tells the agent, in %s, to use only the matching connection and to ask when none or several match', (locale) => {
+    const text = reorganisationRequest({ ...asked, locale })
+    if (locale === 'ja') {
+      expect(text).toContain('instructions の Ref がこの値と一致するものだけを使ってください')
+      expect(text).toContain('一致するものが無い、または複数あるときは、何も読み書きせずに、どの接続を使うか私に確認してください')
+    } else {
+      expect(text).toContain('use only the one whose instructions show this Ref')
+      expect(text).toContain('If none does, or more than one, read and write nothing and ask me which connection to use')
+    }
+  })
+
+  it('gives two workspaces with the same Home two different requests', () => {
+    for (const locale of ['en', 'ja'] as const) {
+      const mine = reorganisationRequest({ ...asked, locale })
+      const theirs = reorganisationRequest({ ...asked, locale, workspace: OTHER })
+      expect(mine).not.toBe(theirs)
+      expect(theirs).toContain(`Ref ${OTHER.ref}`)
+      expect(theirs).not.toContain(PERSONAL.ref)
+    }
+  })
+
+  it.each(['en', 'ja'] as const)('asks, in %s, for the connection to be confirmed before anything when the screen could not read it', (locale) => {
+    const text = reorganisationRequest({ ...asked, locale, workspace: null })
+    expect(text).not.toMatch(/Ref [0-9a-f-]{36}/)
+    if (locale === 'ja') {
+      expect(text).toContain('画面から識別子を読めませんでした')
+      expect(text).toContain('何かを読み書きする前に、接続している alayashiki の Ref と Label を挙げ、どれを使うか私に確認してください')
+    } else {
+      expect(text).toContain('the screen could not read which one this is')
+      expect(text).toContain('Before reading or writing anything, list the Ref and Label of each alayashiki you are connected to and ask me which to use')
+    }
+  })
+
+  it('leaves the label out when the workspace has none, and still names it by its Ref', () => {
+    const text = reorganisationRequest({ ...asked, locale: 'en', workspace: { ref: PERSONAL.ref, label: null } })
+    expect(text).toContain(`The wiki: Ref ${PERSONAL.ref}\n`)
+    expect(text).not.toContain('Label:')
   })
 })
