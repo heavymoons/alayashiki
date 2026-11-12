@@ -464,7 +464,8 @@ describe('list_pages unlinked', () => {
     expect(LISTS).toContain('unlinked')
     expect(MCP_DOCUMENTS.listDerivedPages).toMatch(/since\s+scanned/)
     const description = toolByName.get('list_pages')!.description
-    expect(description).toContain('unlinked (the active documents no page links')
+    expect(description).toContain('unlinked (candidates among the active documents no page links')
+    expect(description).toContain('Not a full list')
     expect(description).toContain('a page can be short or empty and still carry a cursor')
     expect(description).toContain('a link made a moment ago may not show yet')
   })

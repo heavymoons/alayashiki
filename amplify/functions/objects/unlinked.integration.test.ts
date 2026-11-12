@@ -144,4 +144,72 @@ describe.skipIf(!available)('the documents nothing links', () => {
     }
     expect(Date.now() - began).toBeLessThan(4_500)
   })
+
+  /** The active-documents query, pointed at another partition: what a stale index image hands back. */
+  const offer = (type: string, status: string) => {
+    proxy.rewriteRequest = (event, body) => {
+      if (event.operation !== 'Query' || body.IndexName !== 'byTypeStatus') return undefined
+      return {
+        ...body,
+        ExpressionAttributeValues: {
+          ...(body.ExpressionAttributeValues as object),
+          ':pk': { S: `WS#${WORKSPACE_ID}#TYPE#${type}#STATUS#${status}` },
+        },
+      }
+    }
+  }
+
+  it('lists nothing the table says is no longer an active document, whatever the index offered', async () => {
+    use(wiki)
+    // Pages the active-documents partition could still hold a moment after they changed.
+    const closed = (await write('Closed lately', 'body')) as { pageId: string }
+    await call('Mutation', 'setPageStatus', { pageId: closed.pageId, status: 'inactive' })
+    try {
+      offer('document', 'inactive')
+      const fromClosed = await unlinked({ limit: 25 })
+      expect(fromClosed.pages).toEqual([])
+      expect(fromClosed.scanned).toBe(0)
+      offer('issue', 'active')
+      expect((await unlinked({ limit: 25 })).pages).toEqual([])
+    } finally {
+      proxy.rewriteRequest = undefined
+    }
+  })
+
+  it('refuses within its deadline when the first query is held up', async () => {
+    use(wiki)
+    proxy.onRequest = async (event) => {
+      if (event.operation === 'Query' && event.body?.IndexName === 'byTypeStatus') await new Promise((done) => setTimeout(done, 5_000))
+    }
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const began = Date.now()
+    try {
+      await expect(unlinked({ limit: 5 })).rejects.toThrow(/^invalid: not every document read could be checked/)
+    } finally {
+      spy.mockRestore()
+    }
+    expect(Date.now() - began).toBeLessThan(4_500)
+  })
+
+  it('reads on past rows that do not count to the link that does, instead of stalling on them', async () => {
+    use(wiki)
+    // Linked first by a live page; its own self-link is newer, so it comes first.
+    await write('Early linker', 'about [[Self first]]')
+    await write('Self first', 'I am [[Self first]]')
+    // One posting row per read: the first holds only its own row, with more past it.
+    let postingReads = 0
+    proxy.rewriteRequest = (event, body) => {
+      if (event.operation !== 'Query' || body.IndexName !== 'byKeyword') return undefined
+      postingReads += 1
+      return { ...body, Limit: 1 }
+    }
+    try {
+      const titles = (await allUnlinked(25)).titles
+      expect(titles).not.toContain('Self first')
+      expect(postingReads).toBeGreaterThan(1)
+    } finally {
+      proxy.rewriteRequest = undefined
+    }
+  })
 })
+
