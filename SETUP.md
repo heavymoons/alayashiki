@@ -112,7 +112,12 @@ here that is not reversible. "Serving from your own domain" below is the whole o
    subscription is `PendingConfirmation` and no alarm is ever delivered.** The deploy cannot do this
    for you — see "Knowing when something has stopped".
 
-9. **Issue an API key** at `/account/keys`, point an MCP client at the Function URL shown there,
+9. **Choose your language at `/account` first** (English or 日本語) if you want the workspace's
+   starting pages in Japanese. They are written on the first agent connection, in the language the
+   connecting member saved, and in English if they saved none — see "The starting pages, and their
+   language".
+
+   **Issue an API key** at `/account/keys`, point an MCP client at the Function URL shown there,
    **and call `read_page({title: "Home"})`.** Connecting is not the test — `tools/list` answers
    without reading a single table, and `initialize` says what it could not read rather than
    failing, so a client that connects tells you the key was accepted and little more. `Home` is
@@ -216,6 +221,56 @@ connects and there is no way back into one that already has them.
 If you are only ever going to run one alayashiki, describing it still costs a minute and makes the
 instructions honest. If you run several, it is what makes them work together — see
 [connecting agents](docs/connecting-agents.md).
+
+## The starting pages, and their language
+
+A new workspace starts with six pages that say how it is used: `Home`, the rules, what the server
+decides, the two templates, and the guide to growing the contents
+([#174](https://github.com/heavymoons/alayashiki/issues/174)). They come in **English** (`Home`,
+`Rules`, `What the server decides`, `Template:issue`, `Template:subject`, `Growing the contents`)
+and **Japanese** (`Home`, `規約`, `サーバが決めていること`, `Template:issue`, `Template:主題`,
+`目次の育て方`).
+
+- **Which one is decided once, when the first agent connects**: the language the connecting
+  member saved at `/account`, or English if they saved none. A browser's language is not used —
+  an MCP connection has no browser. So choose the language at `/account` before issuing the first
+  key, if you want Japanese.
+- **It is kept on the `Workspace` row as `seedLocale`**, before the first page is written. If
+  seeding stops halfway, the next connection carries on in the same language, whoever it is — the
+  six pages are never a mix of two.
+- **Nothing is ever overwritten.** A page somebody wrote first under one of those titles is kept.
+  A workspace that finished seeding before this existed is not asked which language it is in, and
+  nothing in it changes. There is no switch to change the language later: the pages are the
+  workspace's own once written, and changing them is editing them.
+- **Members may read the screens in another language.** Each member's screens follow their own
+  choice; the pages stay in the language they were written in. The new-page screen finds the
+  document template under either `Template:subject` or `Template:主題`.
+
+### In another language
+
+There is no seed set for other languages. **Ask an agent to translate the pages**, once they are in
+place, one page at a time, through `read_page` and `write_page`. Something like:
+
+> Translate the pages `Rules`, `What the server decides`, `Template:issue`, `Template:subject`,
+> `Growing the contents` and `Home` into <language>. Read each with `read_page` and write it back
+> with `write_page`, passing the `currentRevisionId` you read as `expectedRevisionId`. Keep the
+> meaning exactly; do not add, drop or soften a rule. Keep unchanged: anything in backticks or code
+> blocks, tool and field names (`read_page`, `expectedRevisionId`, …), the keyword prefixes
+> `repo:`, `url:`, `project:`, `topic:`, issue references like `#12`, numbers and sizes, and the
+> titles `Home`, `Template:issue` and `Template:subject` (the server and the screens read those by
+> title). If you rename any other page, change every `[[link]]` to it in the same pass and leave a
+> redirect page under the old title whose body is only `→ [[the new title]]`. In a template,
+> translate what is inside the box (the fenced block) but keep the box, and keep the words "copy
+> what is in the box below" as they are, with your translation beside them. Put a one-line summary
+> of each change in `comment`.
+
+Then check it yourself. **Nothing verifies a translation** — not the server, and not the agent
+that made it. `What the server decides` describes what the server does; a sentence there that says
+something different is wrong whatever the rules say. `page_history` keeps the original revision of
+every page, so a translation can be compared with it, and taken back by writing the old body again.
+One detail: the new-page screen takes a template's box only after the words "copy what is in the
+box below" (or `下の枠の中を写して`). That is why the request keeps them; without them a new page
+starts from the whole template rather than from its box.
 
 ## Admitting someone else
 
@@ -367,7 +422,8 @@ started before `目次の育て方` existed (the guide to keeping `Home` a short
 growing index pages under it) does not get it, nor the `Home` that lists it. To take it up, by hand
 or by asking an agent:
 
-1. Create a document titled `目次の育て方` with the body of `amplify/shared/seeds/toc-guide.ts`, and
+1. Create a document titled `目次の育て方` with the body of `amplify/shared/seeds/toc-guide.ts` — or,
+   in English, `Growing the contents` with that of `amplify/shared/seeds/en/toc-guide.ts` — and
    change it to suit the workspace if you like.
 2. Read `Home`, and add one line pointing at it in whatever list `Home` keeps — writing against the
    revision you read, so a change somebody else made in between is not lost.

@@ -3,9 +3,12 @@ import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest'
 
 import { PAGE_FILES_LISTED, WORKSPACE_ID } from '../../shared/constants'
 import { HOME_DELIMITER } from '../../shared/guidance'
-import { HOME } from '../../shared/seeds/home'
+import { SEED_PAGES } from '../../shared/seeds'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
+
+/** The Home a workspace whose seeding member saved no language starts with (#174). */
+const HOME = SEED_PAGES[0]!.content
 
 /**
  * The page tools, from a JSON-RPC request to a real DynamoDB and back.

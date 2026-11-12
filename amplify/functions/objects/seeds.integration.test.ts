@@ -2,7 +2,7 @@ import { DynamoDBDocumentClient, GetCommand, PutCommand } from '@aws-sdk/lib-dyn
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 
 import { SEED_SEQUENCE, WORKSPACE_ID } from '../../shared/constants'
-import { SEED_PAGES } from '../../shared/seeds'
+import { SEED_PAGES, SEED_SETS } from '../../shared/seeds'
 import { startDdbProxy } from '../../testing/ddb'
 import type { DdbProxy } from '../../testing/ddb'
 import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
@@ -24,6 +24,13 @@ const resumed = `sdr${stamp}`
 const userFirst = `sdu${stamp}`
 const earlier = `sde${stamp}`
 const fresh = `sdf${stamp}`
+const japanese = `sdj${stamp}`
+const kept = `sdk${stamp}`
+const all = [resumed, userFirst, earlier, fresh, japanese, kept]
+/** The language the seeding member saved, per workspace; absent means they saved none. */
+const savedLocale: Record<string, string> = { [japanese]: 'ja', [kept]: 'ja' }
+/** The workspaces that have a `Workspace` row, as every bootstrapped deployment does. */
+const withWorkspaceRow = [earlier, japanese, kept]
 
 type Answer = Record<string, unknown>
 type Handler = (event: unknown) => Promise<Answer>
@@ -64,14 +71,30 @@ const use = (suffix: string) => {
 
 beforeAll(async () => {
   if (!available) return
-  for (const suffix of [resumed, userFirst, earlier, fresh]) {
+  for (const suffix of all) {
     await createTables(localClient(), suffix)
     await db.send(
       new PutCommand({
         TableName: tableName('Member', suffix),
-        Item: { workspaceId: WORKSPACE_ID, memberId: member, role: 'member', status: 'active', createdAt: 'now', updatedAt: 'now' },
+        Item: {
+          workspaceId: WORKSPACE_ID,
+          memberId: member,
+          role: 'member',
+          status: 'active',
+          createdAt: 'now',
+          updatedAt: 'now',
+          ...(savedLocale[suffix] ? { locale: savedLocale[suffix] } : {}),
+        },
       }),
     )
+    if (withWorkspaceRow.includes(suffix)) {
+      await db.send(
+        new PutCommand({
+          TableName: tableName('Workspace', suffix),
+          Item: { workspaceId: WORKSPACE_ID, adminCount: 1, treeVersion: 0, createdAt: 'now' },
+        }),
+      )
+    }
   }
   proxy = await startDdbProxy(LOCAL_ENDPOINT)
   use(resumed)
@@ -85,7 +108,7 @@ afterEach(() => {
 afterAll(async () => {
   if (!available) return
   await proxy.close()
-  for (const suffix of [resumed, userFirst, earlier, fresh]) await dropTables(localClient(), suffix)
+  for (const suffix of all) await dropTables(localClient(), suffix)
 })
 
 describe.skipIf(!available)('seeding the pages a workspace starts with', () => {
@@ -150,7 +173,7 @@ describe.skipIf(!available)('seeding the pages a workspace starts with', () => {
     for (const keyword of home.keywords) {
       expect(await call('Query', 'readPage', { title: keyword }), keyword).toMatchObject({ type: 'document' })
     }
-    const linking = (await call('Query', 'pagesLinking', { keyword: '目次の育て方' })) as { pages: { pageId: string }[] }
+    const linking = (await call('Query', 'pagesLinking', { keyword: titles[5]! })) as { pages: { pageId: string }[] }
     expect(linking.pages.map((page) => page.pageId)).toContain(home.pageId)
   })
 
@@ -176,6 +199,79 @@ describe.skipIf(!available)('seeding the pages a workspace starts with', () => {
       content: 'the home from an earlier seeding',
       currentRevisionId: theirs.revisionId,
     })
-    await expect(call('Query', 'readPage', { title: '目次の育て方' })).rejects.toThrow(/^notFound:/)
+    await expect(call('Query', 'readPage', { title: titles[5]! })).rejects.toThrow(/^notFound:/)
+    // Not asked which language it is in, either: the row is read and nothing written.
+    expect(await workspaceRow(earlier)).not.toHaveProperty('seedLocale')
+  })
+})
+
+const workspaceRow = async (suffix: string) =>
+  (
+    await db.send(
+      new GetCommand({ TableName: tableName('Workspace', suffix), Key: { workspaceId: WORKSPACE_ID }, ConsistentRead: true }),
+    )
+  ).Item
+
+/**
+ * Which language a workspace's seeds are in (#174): the one the seeding member
+ * saved, English when they saved none, decided before the first page and kept
+ * on the `Workspace` row so every later call — a retry, another member — seeds
+ * from the same set.
+ */
+describe.skipIf(!available)('the language a workspace is seeded in', () => {
+  it('is English when the seeding member saved no language', async () => {
+    use(fresh)
+    // Seeded by the case above; English is what it got.
+    expect(SEED_PAGES).toBe(SEED_SETS.en)
+    expect(await call('Query', 'readPage', { title: 'Rules' })).toMatchObject({ content: SEED_SETS.en[1]!.content })
+    await expect(call('Query', 'readPage', { title: '規約' })).rejects.toThrow(/^notFound:/)
+  })
+
+  it('is the language the seeding member saved, and is kept on the Workspace row', async () => {
+    use(japanese)
+    const seeded = await seed()
+    expect(seeded).toMatchObject({ complete: true, created: SEED_SETS.ja.map((page) => page.title), failed: [] })
+    for (const page of SEED_SETS.ja) {
+      expect(await call('Query', 'readPage', { title: page.title })).toMatchObject({ content: page.content })
+    }
+    await expect(call('Query', 'readPage', { title: 'Rules' })).rejects.toThrow(/^notFound:/)
+    expect(await workspaceRow(japanese)).toMatchObject({ seedLocale: 'ja' })
+  })
+
+  it('stays the one it began in when seeding stops and another language carries it on', async () => {
+    use(kept)
+    // Seeding began in English and stopped after Home; the member who connects
+    // next saved Japanese. The rest must come from the English set, not the
+    // Japanese one beside an English Home.
+    await db.send(
+      new PutCommand({
+        TableName: tableName('Workspace', kept),
+        Item: { workspaceId: WORKSPACE_ID, adminCount: 1, treeVersion: 0, createdAt: 'now', seedLocale: 'en' },
+      }),
+    )
+    let creates = 0
+    proxy.onRequest = (event) => {
+      if (event.operation !== 'TransactWriteItems') return
+      if (!event.transactTables?.includes(tableName('PageName', kept))) return
+      creates += 1
+      if (creates === 1) return
+      return { status: 400, type: 'com.amazonaws.dynamodb.v20120810#ValidationException', message: 'injected' }
+    }
+    expect(await seed()).toMatchObject({ complete: false, created: ['Home'] })
+    proxy.onRequest = undefined
+
+    const finished = await seed()
+    expect(finished).toMatchObject({
+      complete: true,
+      created: SEED_SETS.en.slice(1).map((page) => page.title),
+      present: ['Home'],
+      failed: [],
+    })
+    expect(await call('Query', 'readPage', { title: 'Home' })).toMatchObject({ content: SEED_SETS.en[0]!.content })
+    for (const page of SEED_SETS.ja.slice(1)) {
+      if (SEED_SETS.en.some((en) => en.title === page.title)) continue
+      await expect(call('Query', 'readPage', { title: page.title })).rejects.toThrow(/^notFound:/)
+    }
+    expect(await workspaceRow(kept)).toMatchObject({ seedLocale: 'en' })
   })
 })

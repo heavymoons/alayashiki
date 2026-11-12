@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest'
 
 import { TEMPLATE_ISSUE } from '../../amplify/shared/seeds/template-issue'
 import { TEMPLATE_SUBJECT } from '../../amplify/shared/seeds/template-subject'
-import { COPY_THE_BOX, templateSkeleton } from './template'
+import { TEMPLATE_ISSUE as TEMPLATE_ISSUE_EN } from '../../amplify/shared/seeds/en/template-issue'
+import { TEMPLATE_SUBJECT as TEMPLATE_SUBJECT_EN } from '../../amplify/shared/seeds/en/template-subject'
+import { SEED_SETS } from '../../amplify/shared/seeds'
+import { COPY_THE_BOX, templateSkeleton, templateTitles } from './template'
 
 /**
  * A new page starts from a template's box only when the template says its
@@ -11,8 +14,22 @@ import { COPY_THE_BOX, templateSkeleton } from './template'
 describe('templateSkeleton', () => {
   describe('the seeded templates, which say to copy the box', () => {
     it('say it in the words this looks for, so the rule and the seeds stay together', () => {
-      expect(TEMPLATE_ISSUE).toContain(COPY_THE_BOX)
-      expect(TEMPLATE_SUBJECT).toContain(COPY_THE_BOX)
+      expect(TEMPLATE_ISSUE).toContain(COPY_THE_BOX[0])
+      expect(TEMPLATE_SUBJECT).toContain(COPY_THE_BOX[0])
+      expect(TEMPLATE_ISSUE_EN.toLowerCase()).toContain(COPY_THE_BOX[1])
+      expect(TEMPLATE_SUBJECT_EN.toLowerCase()).toContain(COPY_THE_BOX[1])
+    })
+
+    it('starts an English issue and document from their boxes too (#174)', () => {
+      const issue = templateSkeleton(TEMPLATE_ISSUE_EN)
+      expect(issue.startsWith('## Goal\n')).toBe(true)
+      expect(issue).toContain('(not started)')
+      expect(issue).not.toContain('```')
+      expect(issue).not.toContain('## Taking an issue')
+      const subject = templateSkeleton(TEMPLATE_SUBJECT_EN)
+      expect(subject.startsWith('(A one- or two-line summary')).toBe(true)
+      expect(subject).toContain('## What is known')
+      expect(subject).not.toContain('## Rules')
     })
 
     it('starts an issue from the box, and nothing around it', () => {
@@ -80,5 +97,26 @@ describe('templateSkeleton', () => {
     it('does not end the box on a shorter fence', () => {
       expect(templateSkeleton('下の枠の中を写して\n````\n```\ninner\n```\n````\n')).toBe('```\ninner\n```\n')
     })
+  })
+})
+
+describe('templateTitles (#174)', () => {
+  it('looks for an issue template under its one title', () => {
+    expect(templateTitles('issue', 'en')).toEqual(['Template:issue'])
+    expect(templateTitles('issue', 'ja')).toEqual(['Template:issue'])
+  })
+
+  it("looks for a document template under both seed titles, the reader's language first", () => {
+    expect(templateTitles('document', 'ja')).toEqual(['Template:主題', 'Template:subject'])
+    expect(templateTitles('document', 'en')).toEqual(['Template:subject', 'Template:主題'])
+  })
+
+  it('names exactly the titles the seed sets give their templates', () => {
+    for (const set of Object.values(SEED_SETS)) {
+      const templates = set.filter((page) => page.title.startsWith('Template:')).map((page) => page.title)
+      for (const title of templates) {
+        expect([...templateTitles('issue', 'en'), ...templateTitles('document', 'en')]).toContain(title)
+      }
+    }
   })
 })
