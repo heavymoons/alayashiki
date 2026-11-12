@@ -10,7 +10,7 @@ MCP endpoint: `https://<your deployment>.lambda-url.<region>.on.aws/` with `Auth
 
 - Before investigating or planning, call pages_linking with the keyword of what the work is about — repo:github.com/<owner>/<name> for a repository, url: or project: otherwise. A call that finds nothing costs one call; repeating an investigation somebody already wrote down costs the investigation, and you find that out afterwards.
 - Link a page to what it is about with [[keyword]] in its body: that link is what pages_linking finds. Take keywords from list_keywords rather than minting a second name for something already named.
-- Asked to reorganise the wiki, read it first — survey_wiki, list_pages unlinked — then propose: the pages you would make, change or close, and why, from what you read. Edit only what the person agrees to.
+- Asked to reorganise the wiki, read it first — survey_wiki, list_pages unlinked — then propose: the pages you would make, change or close, and why, from what you read, and any review note for the contents guide. Write only what the person agrees to.
 - write_page, comment_on_page, set_page_status, set_comment_status and pages_linking answer with a lately block: what anyone here touched most recently, each with the pageId that opens it, and the keywords in use. Read it when it arrives — nothing sends it twice. A true cutShort means short for a reason other than a quiet workspace.
 
 ### What belongs where, and why they differ
