@@ -1387,6 +1387,8 @@ const schema = a
       value: a.integer(),
       complete: a.boolean().required(),
       approximate: a.boolean().required(),
+      /** How many were looked at, when the value counts some of them (#187). */
+      outOf: a.integer(),
       scope: a.string().required(),
       basis: a.string().required(),
       items: a.ref('SurveyItem').array().required(),
@@ -1634,7 +1636,11 @@ const schema = a
     /** What a reorganisation would be proposed from, bounded and said as observations (#181). */
     surveyWiki: a
       .query()
-      .arguments({ actorId: a.string() })
+      .arguments({
+        actorId: a.string(),
+        /** Only these steps, under the hint's short deadline (#187): what a connection reads. */
+        hint: a.boolean(),
+      })
       .returns(a.ref('WikiSurvey'))
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),

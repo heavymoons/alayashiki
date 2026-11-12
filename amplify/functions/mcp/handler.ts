@@ -9,8 +9,8 @@ import {
   WORKSPACE_ID,
 } from '../../shared/constants'
 import { oneLine, utf8ByteLength } from '../../shared/content'
-import { MAX_LABEL_BYTES, renderInstructions } from '../../shared/guidance'
-import type { HomePart, IssuesPart, WorkspaceIdentity } from '../../shared/guidance'
+import { MAX_LABEL_BYTES, renderInstructions, reorganisationHint } from '../../shared/guidance'
+import type { HintSurvey, HomePart, IssuesPart, WorkspaceIdentity } from '../../shared/guidance'
 import {
   RATE_LIMIT_PER_MINUTE,
   rateWindowOf,
@@ -29,7 +29,7 @@ import {
 import { callAppSync } from './appsync'
 import { toolContent } from './content'
 import { answerWithinBody, bufferedJson, payloadCost } from './limits'
-import { homeQuery, identityQuery, openIssuesQuery, seedPagesQuery, toolByName, tools } from './tools'
+import { homeQuery, identityQuery, openIssuesQuery, seedPagesQuery, surveyHintQuery, toolByName, tools } from './tools'
 import type { ToolContext } from './tools'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
@@ -198,6 +198,28 @@ const homeFor = async (caller: ToolContext): Promise<HomePart> => {
 }
 
 /**
+ * Whether to offer a reorganisation (#187), and in what words: the two survey
+ * steps it rests on, read beside the other connection reads. A failure is
+ * logged and the instructions go without it — an offer is the first thing to
+ * give way, never a reason a session starts worse off.
+ */
+const hintFor = async (caller: ToolContext): Promise<string | undefined> => {
+  try {
+    const { surveyWiki } = await callAppSync<{ surveyWiki: HintSurvey & { notMeasured: { name: string; why: string }[] } }>(
+      surveyHintQuery,
+      { actorId: caller.actorId, hint: true },
+    )
+    if (surveyWiki.notMeasured.length > 0) {
+      console.log(JSON.stringify({ event: 'mcp.hint_unmeasured', notMeasured: surveyWiki.notMeasured.map((gap) => gap.name) }))
+    }
+    return reorganisationHint(surveyWiki, new Date())
+  } catch (error) {
+    console.error(JSON.stringify({ event: 'mcp.hint_failed', message: messageOf(error) }))
+    return undefined
+  }
+}
+
+/**
  * Everything a connecting session is told, and what this deployment calls
  * itself.
  *
@@ -215,8 +237,13 @@ export const connectionInstructions = async (
   caller: ToolContext,
 ): Promise<{ identity: WorkspaceIdentity | undefined; instructions: string }> => {
   await seed(caller)
-  const [identity, issues, home] = await Promise.all([identityFor(caller), openIssuesFor(caller), homeFor(caller)])
-  return { identity, instructions: renderInstructions({ identity, issues, home }) }
+  const [identity, issues, home, hint] = await Promise.all([
+    identityFor(caller),
+    openIssuesFor(caller),
+    homeFor(caller),
+    hintFor(caller),
+  ])
+  return { identity, instructions: renderInstructions({ identity, issues, home, ...(hint ? { hint } : {}) }) }
 }
 
 /**

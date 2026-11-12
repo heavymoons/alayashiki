@@ -263,6 +263,15 @@ export const openIssuesQuery = listPagesDocument
 /** `Home`, as `initialize` hands it over. */
 export const homeQuery = readPageDocument
 
+/** The two steps a connection's offer to reorganise rests on (#187), under their short deadline. */
+export const surveyHintQuery = `query SurveyHint($actorId: String, $hint: Boolean) {
+  surveyWiki(actorId: $actorId, hint: $hint) {
+    observedAt
+    indicators { name value outOf items { detail } }
+    notMeasured { name why }
+  }
+}`
+
 /**
  * Every document this handler sends, so a rule about selections can be held to
  * all of them at once.
