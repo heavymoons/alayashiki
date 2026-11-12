@@ -439,5 +439,6 @@ describe('placement, as write_page carries it', () => {
   it('is asked for in the document and said in the description', () => {
     expect(MCP_DOCUMENTS.writePage).toMatch(/commentsNotHidden \{ commentSk reason \} placement/)
     expect(toolByName.get('write_page')!.description).toContain("A new document's answer carries placement")
+    expect(toolByName.get('write_page')!.description).toContain('not a full or exact count')
   })
 })

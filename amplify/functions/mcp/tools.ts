@@ -395,7 +395,8 @@ export const tools: Tool[] = [
       'the page — say what changed and why; it is left out when empty. A title is one line. Link ' +
       'what the page is about with ' +
       `[[keyword]] in its body; that is what pages_linking finds. A new document's answer carries placement ` +
-      'when its subject already has pages or nothing links it yet: read it before writing the next one. ' +
+      'when its subject already has pages or nothing links it yet: read it before writing the next one. It is ' +
+      'a hint from the index as it stood, which lags writes and is only partly read — not a full or exact count. ' +
       'A bare #12 is a link too, to ' +
       "this wiki's issue 12 — so write another tracker's issue or pull request as owner/repo#12, " +
       'as its URL, or in `backticks`, or it is filed under whatever issue here has that number. ' +

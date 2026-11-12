@@ -266,8 +266,20 @@ export const activeCommentsSinceBody = async (
  * is in a count cannot be known from the count. The tally only chooses which
  * few keywords to look at. The claim is the posting rows themselves —
  * this page's own and deleted pages' left out — which are what pages_linking
- * reads, and it is said as that: an exact number only when the rows ran out
- * inside the read, "at least" when the read stopped first.
+ * reads, and it is said as that.
+ *
+ * **And said as what the index showed at that moment, never as a fact** (#180
+ * re-review). `byKeyword` is a global secondary index, eventually consistent:
+ * a link written a moment ago may not be in it yet, and one just removed may
+ * still be. So the number is "found when this was written", with "at least"
+ * when the read stopped first, and the absence of links is "none found yet",
+ * with the suggestion conditional on nothing leading here — never a claim that
+ * nothing does.
+ *
+ * **Nor as the whole picture.** Only a few of the page's keywords are read,
+ * chosen by tallies that can be off, so a keyword with more pages than the ones
+ * named may not be named at all: the subjects said are candidates found, not
+ * the busiest ones, and not every one.
  *
  * Under one deadline, like the comment count: it rides on a write that has
  * committed, and must not be what times it out.
@@ -355,11 +367,16 @@ export const placementOf = async (
     named += 1
     const titles = found.pages.slice(0, PLACEMENT_TITLES_SHOWN).map((row) => JSON.stringify(String(row.title)))
     const howMany = found.exhausted ? `${found.pages.length}` : `at least ${found.pages.length}`
-    said.push(`pages_linking finds ${howMany} other pages linking [[${keyword}]] (newest: ${titles.join(', ')}).`)
+    said.push(
+      `When this was written, pages_linking found ${howMany} other pages linking [[${keyword}]]` +
+        ` (newest: ${titles.join(', ')}).`,
+    )
   }
   if (said.length > 0) {
     said.push(
-      'If this page records a piece of work on that subject, it belongs as a comment on the document for the' +
+      'The index catches up a moment behind writes, so the real number can differ, and only a few of this' +
+        " page's keywords were checked, so these are not necessarily its busiest subjects." +
+        ' If this page records a piece of work on that subject, it belongs as a comment on the document for the' +
         ' subject instead, and if it is a subject one of those already covers, in that page: a page per piece of' +
         ' work leaves the subject in pieces nobody indexes.',
     )
@@ -369,8 +386,9 @@ export const placementOf = async (
     if (toIt === OUT_OF_TIME) return null
     if (toIt.pages.length === 0 && toIt.exhausted) {
       said.push(
-        'pages_linking finds no page linking this one yet, so only a search finds it: add a line for it to Home,' +
-          ' or to the index page for its area.',
+        'When this was written, pages_linking found no page linking this one — a link made a moment ago may not' +
+          ' show yet. If nothing does lead here, only a search finds it: add a line for it to Home, or to the index' +
+          ' page for its area.',
       )
     }
   }

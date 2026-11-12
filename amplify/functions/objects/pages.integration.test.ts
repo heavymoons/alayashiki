@@ -1408,11 +1408,11 @@ describe.skipIf(!available)('placement, on a document just created', () => {
     for (const title of titles) await make(title, `[[${subject}]] did a thing`)
     const fourth = unique('record four')
     const placed = await make(fourth, `[[${subject}]] did another thing`)
-    expect(placed.placement).toContain(`pages_linking finds 3 other pages linking [[${subject}]]`)
+    expect(placed.placement).toContain(`When this was written, pages_linking found 3 other pages linking [[${subject}]]`)
     for (const title of titles) expect(placed.placement).toContain(JSON.stringify(title))
     expect(placed.placement).not.toContain(JSON.stringify(fourth))
     expect(placed.placement).toMatch(/belongs as a comment on the document for the subject/)
-    expect(placed.placement).toMatch(/pages_linking finds no page linking this one yet/)
+    expect(placed.placement).toMatch(/When this was written, pages_linking found no page linking this one — a link made a moment ago may not show yet/)
   })
 
   it('says nothing about a subject only two other pages link', async () => {
@@ -1533,7 +1533,7 @@ describe.skipIf(!available)('placement, when the tallies and the posting list di
     }
     // The failure really landed: the tally did not count this page.
     expect(await tally(subject)).toBe(3)
-    expect(placed.placement).toContain(`pages_linking finds 3 other pages linking [[${subject}]]`)
+    expect(placed.placement).toContain(`When this was written, pages_linking found 3 other pages linking [[${subject}]]`)
   })
 
   it('still finds three when the tally says none, and claims nothing when it says ten over two', async () => {
@@ -1541,7 +1541,7 @@ describe.skipIf(!available)('placement, when the tallies and the posting list di
     for (const n of [1, 2, 3]) await make(unique(`low ${n}`), `[[${low}]]`)
     await setTally(low, 0)
     expect((await make(unique('low fourth'), `[[${low}]]`)).placement).toContain(
-      `pages_linking finds 3 other pages linking [[${low}]]`,
+      `When this was written, pages_linking found 3 other pages linking [[${low}]]`,
     )
 
     const high = subjectNamed('high tally')
@@ -1565,15 +1565,56 @@ describe.skipIf(!available)('placement, when the tallies and the posting list di
     }
     // One tally moved and the other did not.
     expect([await tally(one), await tally(two)]).toEqual([3, 4])
-    expect(placed.placement).toContain(`pages_linking finds 3 other pages linking [[${one}]]`)
-    expect(placed.placement).toContain(`pages_linking finds 3 other pages linking [[${two}]]`)
+    expect(placed.placement).toContain(`When this was written, pages_linking found 3 other pages linking [[${one}]]`)
+    expect(placed.placement).toContain(`When this was written, pages_linking found 3 other pages linking [[${two}]]`)
   })
 
   it('says "at least" when it stopped reading before the posting list ran out', async () => {
     const busy = subjectNamed('many')
     for (const n of [1, 2, 3, 4, 5, 6, 7, 8]) await make(unique(`many ${n}`), `[[${busy}]]`)
     const placed = await make(unique('many ninth'), `[[${busy}]]`)
-    expect(placed.placement).toMatch(new RegExp(`pages_linking finds at least \\d+ other pages linking`))
-    expect(placed.placement).not.toMatch(/finds 8 other pages/)
+    expect(placed.placement).toMatch(new RegExp(`pages_linking found at least \\d+ other pages linking`))
+    expect(placed.placement).not.toMatch(/found 8 other pages/)
+  })
+})
+
+/**
+ * What the index shows is not a fact about the wiki (#180 re-review):
+ * `byKeyword` is eventually consistent, and only a few keywords are read.
+ * Placement says what it found, when, and how far it looked — never that
+ * nothing links a page, nor that it named every busy subject.
+ */
+describe.skipIf(!available)('placement, read from an index that lags', () => {
+  type Created = { pageId: string; placement?: string | null }
+  const make = (title: string, content: string) =>
+    mutate('writePage', { title, content, type: 'document' }) as unknown as Promise<Created>
+
+  afterEach(() => {
+    proxy.rewriteRequest = undefined
+  })
+
+  it('does not say nothing links a page when the index has not caught up with a link that is there', async () => {
+    const title = unique('linked before')
+    await make(unique('links to it'), `see [[${title}]]`)
+    // byKeyword as just after that write: the row not yet in it.
+    proxy.rewriteRequest = (event, body) => {
+      if (event.operation !== 'Query' || body.IndexName !== 'byKeyword') return undefined
+      return { ...body, ExpressionAttributeValues: { ...(body.ExpressionAttributeValues as object), ':pk': { S: 'not-caught-up' } } }
+    }
+    const placed = await make(title, 'now written')
+    // What it read is said as what it read, and the advice is conditional.
+    expect(placed.placement).toMatch(/^When this was written, pages_linking found no page linking this one/)
+    expect(placed.placement).toMatch(/a link made a moment ago may not show yet/)
+    expect(placed.placement).toMatch(/If nothing does lead here/)
+    expect(placed.placement).not.toMatch(/Nothing links this page/)
+  })
+
+  it('says a count is what the index showed then, and that the subjects named are not all of them', async () => {
+    const subject = `project:${unique('lagging count').replace(/\s/g, '-')}`
+    for (const n of [1, 2, 3]) await make(unique(`lag ${n}`), `[[${subject}]]`)
+    const placed = await make(unique('lag fourth'), `[[${subject}]]`)
+    expect(placed.placement).toContain(`When this was written, pages_linking found 3 other pages linking [[${subject}]]`)
+    expect(placed.placement).toMatch(/the real number can differ/)
+    expect(placed.placement).toMatch(/not necessarily its busiest subjects/)
   })
 })
