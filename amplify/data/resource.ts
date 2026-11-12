@@ -1351,6 +1351,8 @@ const schema = a
       cursor: a.string(),
       /** On the first page of `recent`: where to start `listPageChanges` for what comes after. */
       since: a.string(),
+      /** For `unlinked`: how many documents this call checked, of which `pages` are the ones nothing links. */
+      scanned: a.integer(),
     }),
 
     PagesLinkingResult: a.customType({

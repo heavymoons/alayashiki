@@ -184,6 +184,7 @@ const listPagesDocument = `query ListPages($list: String, $prefix: String, $type
     pages { ${SUMMARY} }
     cursor
     since
+    scanned
   }
 }`
 
@@ -301,7 +302,7 @@ export const MCP_DOCUMENTS: Record<string, string> = {
  * import of it: that module brings the whole page library with it, and this
  * Lambda sends documents and nothing else. `tools.test.ts` holds the two equal.
  */
-export const LISTS = ['open_issues', 'closed_issues', 'recent', 'ancient', 'longest'] as const
+export const LISTS = ['open_issues', 'closed_issues', 'recent', 'ancient', 'longest', 'unlinked'] as const
 
 /**
  * The three ways a page is named, on every tool that acts on one that exists.
@@ -570,7 +571,12 @@ export const tools: Tool[] = [
       'on), closed_issues (the closed issues, newest activity first — what was done and decided), ' +
       'recent (every change, newest first, deletions included), ancient (the active pages ' +
       'nobody has touched longest, documents by default — issues for the ones left open and ' +
-      'forgotten), longest (the largest pages first, the ones to split). Or pass prefix instead of ' +
+      'forgotten), longest (the largest pages first, the ones to split), unlinked (candidates among the ' +
+      'active documents no page links, newest change first — to place in an index when reorganising; it ' +
+      'checks up to 25 documents a call and returns only those, so a page can be short or empty and still ' +
+      'carry a cursor; scanned says how many were checked. Not a full list: it reads indexes that lag ' +
+      'writes, and pages changed while you walk it can be passed twice or not at all, so walk it again ' +
+      'later, and a link made a moment ago may not show yet). Or pass prefix instead of ' +
       'list: titles beginning with it, documents by default. type chooses between document and ' +
       'issue only for ancient and prefix. The first page of recent also answers with since: hand ' +
       'it to get_updates to hear what changes after it. cursor continues a list; since follows the ' +
