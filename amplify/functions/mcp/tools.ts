@@ -432,7 +432,9 @@ export const tools: Tool[] = [
     description:
       'Add a comment to a page: progress on an issue, a question, a finding on the way to the body. ' +
       'Comments never conflict — no revision to read first and nothing to retry — which is why the ' +
-      'running account of work goes here rather than into the body. ' +
+      'running account of work goes here rather than into the body. A comment links nothing: its ' +
+      '[[keyword]] and #12 are not indexed, since pages_linking finds what current bodies link — so ' +
+      'a link others should find this page by goes in the body. ' +
       NAME_ONE +
       'With status, the same write closes the page (inactive) or reopens it (active): the comment ' +
       'that says an issue is done is the one that closes it. ' +

@@ -117,4 +117,12 @@ describe('the seed pages', () => {
     expect(rules.content).toContain('`owner/repo#12`')
     expect(extractKeywords(rules.content).filter((keyword) => keyword.startsWith('#'))).toEqual([])
   })
+
+  it('say that a link in a comment is not indexed, and put links meant to be found in the body (#170)', () => {
+    const server = SEED_PAGES.find((page) => page.title === 'サーバが決めていること')!
+    expect(server.content).toContain('コメントの中の `[[...]]` と `#12` は、索引されません。')
+    const rules = SEED_PAGES.find((page) => page.title === '規約')!
+    expect(rules.content).not.toContain('本文かコメントに書きます**（')
+    expect(rules.content).toContain('コメントの中のリンクは索引されません。')
+  })
 })

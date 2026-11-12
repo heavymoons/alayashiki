@@ -403,3 +403,17 @@ describe('another tracker’s number, as write_page tells it', () => {
     ).toEqual([])
   })
 })
+
+/**
+ * A link written in a comment is not indexed — pages_linking reads what the
+ * current bodies link — and in real use a comment on one issue said "#4 にまとめて"
+ * while #4's backlinks stayed empty (#170). comment_on_page is where the
+ * writer is when it matters, so it says so.
+ */
+describe('a link in a comment, as comment_on_page tells it', () => {
+  it('is told: a comment links nothing, and a link to be found by goes in the body', () => {
+    const description = toolByName.get('comment_on_page')!.description
+    expect(description).toContain('A comment links nothing')
+    expect(description).toContain('goes in the body')
+  })
+})
