@@ -1151,3 +1151,113 @@ describe.skipIf(!available)('comments past the body', () => {
     expect(errors.some((line) => line.includes('page.comments_since_body_failed'))).toBe(true)
   })
 })
+
+/**
+ * The count against how DynamoDB really behaves (#177 review): an index that
+ * has not caught up, comments in the same millisecond as the body, a clock
+ * that went back, an edit landing while the count is taken, and a count that
+ * spans pages.
+ */
+describe.skipIf(!available)('comments past the body, as the tables really behave', () => {
+  type Commented = { commentSk: string; commentsSinceBody: number | null; fold?: string | null }
+  type Read = { currentRevisionId: string; commentsSinceBody?: number | null }
+  const comment = (pageId: string, body: string, status?: string) =>
+    mutate('commentOnPage', { pageId, body, ...(status ? { status } : {}) }) as unknown as Promise<Commented>
+  const read = (pageId: string) => query('readPage', { pageId }) as unknown as Promise<Read>
+
+  afterEach(() => {
+    vi.useRealTimers()
+    proxy.rewriteRequest = undefined
+  })
+
+  it('still suggests the fold on the third comment while byPageActive has not caught up', async () => {
+    const page = await create(unique('fold lagging'), 'the plan', 'issue')
+    await comment(page.pageId, 'one')
+    await comment(page.pageId, 'two')
+    // The index as it is just after a write: missing what was just written —
+    // here, everything. A count taken from it would read nothing.
+    const counted: Record<string, unknown>[] = []
+    proxy.rewriteRequest = (event, body) => {
+      if (event.operation !== 'Query') return undefined
+      if (body.Select === 'COUNT') counted.push(body)
+      if (body.IndexName !== 'byPageActive') return undefined
+      return { ...body, ExpressionAttributeValues: { ...(body.ExpressionAttributeValues as object), ':pk': { S: 'not-caught-up' } } }
+    }
+    const third = await comment(page.pageId, 'three')
+    expect(third.commentsSinceBody).toBe(3)
+    expect(third.fold).toMatch(/^3 active comments/)
+    const closed = await comment(page.pageId, 'done', 'inactive')
+    expect(closed.fold).toMatch(/^4 active comments came after .* now closed/)
+    // Counted from the table, strongly, not from the index.
+    expect(counted.length).toBeGreaterThan(0)
+    for (const body of counted) expect(body).toMatchObject({ ConsistentRead: true })
+    for (const body of counted) expect(body).not.toHaveProperty('IndexName')
+  })
+
+  it('counts comments in the very millisecond of the body, and leaves out only the summary posted with it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-12T05:00:00.000Z') })
+    const page = await create(unique('fold same instant'), 'the plan', 'issue')
+    expect((await comment(page.pageId, 'a')).commentsSinceBody).toBe(1)
+    expect((await comment(page.pageId, 'b')).commentsSinceBody).toBe(2)
+    const third = await comment(page.pageId, 'c')
+    expect(third.commentSk.startsWith('2026-11-12T05:00:00.000Z#')).toBe(true)
+    expect(third).toMatchObject({ commentsSinceBody: 3 })
+    expect(third.fold).toMatch(/^3 active comments/)
+
+    // An edit in the same millisecond, with its summary: the summary is the
+    // revision's own and is not counted. The three before it share its instant
+    // and cannot be told from comments after it, so they still count — erring
+    // toward a suggestion, never away from one.
+    await mutate('writePage', {
+      pageId: page.pageId,
+      expectedRevisionId: page.revisionId,
+      content: 'the plan, now',
+      comment: 'took in a, b and c',
+    })
+    expect((await read(page.pageId)).commentsSinceBody).toBe(3)
+  })
+
+  it('counts comments written by a clock that went back behind the body', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-12T06:00:00.000Z') })
+    const page = await create(unique('fold clock back'), 'the plan', 'issue')
+    vi.setSystemTime(new Date('2026-11-12T05:59:00.000Z'))
+    const behind = await comment(page.pageId, 'from a slow clock')
+    // Stamped no earlier than the page (`notBefore`): the body's own instant.
+    expect(behind.commentSk.startsWith('2026-11-12T06:00:00.000Z#')).toBe(true)
+    expect(behind.commentsSinceBody).toBe(1)
+    await comment(page.pageId, 'again')
+    expect((await comment(page.pageId, 'and again')).fold).toMatch(/^3 active comments/)
+  })
+
+  it('counts against the body as it stands when an edit lands while the count is taken', async () => {
+    const page = await create(unique('fold racing'), 'the plan', 'issue')
+    await comment(page.pageId, 'one')
+    await comment(page.pageId, 'two')
+    let edited = false
+    proxy.onRequest = async (event) => {
+      if (edited || event.operation !== 'GetItem') return
+      if (event.body?.ProjectionExpression !== 'currentRevisionId') return
+      edited = true
+      proxy.onRequest = undefined
+      await mutate('writePage', { pageId: page.pageId, expectedRevisionId: page.revisionId, content: 'folded in' })
+    }
+    const third = await comment(page.pageId, 'three')
+    expect(edited).toBe(true)
+    // The three are behind the body that took them in by the time they are counted.
+    expect(third.commentsSinceBody).toBe(0)
+    expect(third.fold ?? undefined).toBeUndefined()
+  })
+
+  it('counts across every page of the query', async () => {
+    const page = await create(unique('fold paging'), 'the plan', 'issue')
+    for (const body of ['1', '2', '3', '4']) await comment(page.pageId, body)
+    let pages = 0
+    proxy.rewriteRequest = (event, body) => {
+      if (event.operation !== 'Query' || body.Select !== 'COUNT') return undefined
+      pages += 1
+      return { ...body, Limit: 1 }
+    }
+    expect((await read(page.pageId)).commentsSinceBody).toBe(4)
+    expect(pages).toBeGreaterThan(4)
+  })
+})

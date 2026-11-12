@@ -77,18 +77,30 @@ export const resolveIssue = (client: DynamoDBDocumentClient, issueNumber: number
 const jsonBytes = (value: unknown): number => utf8ByteLength(JSON.stringify(value))
 
 /**
- * How many active comments a page has after the given revision was written
- * (#176): the progress posted since the body last said what is true.
+ * How many active comments a page has from the given revision on (#176): the
+ * progress posted since the body last said what is true.
  *
- * A count of `byPageActive` past the revision's `createdAt`, so a hidden
- * comment is not in it, and nothing new is stored. A comment posted with the
- * revision (`write_page`'s `comment`) has the revision's own time, and the
- * bound is past every comment at that instant, so it is not counted either.
+ * Read from the `Comment` table itself, strongly, and not from `byPageActive`:
+ * that index is eventually consistent, and a count taken from it right after a
+ * comment can miss the comment just written — the third would read as two and
+ * the suggestion it should carry would be lost. Filtered to the rows that are
+ * active comments, so events and hidden comments are not in it.
+ *
+ * From the revision's own instant, inclusive. A comment's time is never
+ * before the page's last change (`notBefore`), so every comment written after
+ * the revision is at or after its time — including one stamped with the very
+ * same millisecond, by a fast writer or a clock that went back. The one
+ * comment that belongs to the revision rather than after it is the summary
+ * posted with it, which says so in `postedWithRevisionId`; that one is left
+ * out by what it names, not by its time. What this cannot tell apart is a
+ * comment written before the edit in that same millisecond: it is counted,
+ * which errs toward suggesting a fold that may not be needed rather than
+ * missing one that is.
  */
 export const activeCommentsAfter = async (
   client: DynamoDBDocumentClient,
   pageId: string,
-  revisionCreatedAt: string,
+  revision: { revisionId: string; createdAt: string },
 ): Promise<number> => {
   let count = 0
   let start: Record<string, unknown> | undefined
@@ -96,14 +108,16 @@ export const activeCommentsAfter = async (
     const result = await client.send(
       new QueryCommand({
         TableName: table('COMMENT_TABLE'),
-        IndexName: 'byPageActive',
-        KeyConditionExpression: 'activeCommentPk = :pk AND commentSk > :after',
+        KeyConditionExpression: 'workspacePageId = :wp AND commentSk >= :from',
+        FilterExpression:
+          'attribute_exists(activeCommentPk) AND (attribute_not_exists(postedWithRevisionId) OR postedWithRevisionId <> :revision)',
         ExpressionAttributeValues: {
-          ':pk': activeCommentPk(WORKSPACE_ID, pageId),
-          // `commentSk` is `createdAt#commentId`; this sorts after every one at that instant.
-          ':after': `${revisionCreatedAt}#\uffff`,
+          ':wp': workspacePageId(WORKSPACE_ID, pageId),
+          ':from': revision.createdAt,
+          ':revision': revision.revisionId,
         },
         Select: 'COUNT',
+        ConsistentRead: true,
         ...(start ? { ExclusiveStartKey: start } : {}),
       }),
     )
@@ -136,7 +150,10 @@ export const activeCommentsSinceBody = async (client: DynamoDBDocumentClient, pa
     }),
   )
   if (!revision) throw new Error(`page ${pageId} names a revision that is not there`)
-  return activeCommentsAfter(client, pageId, String(revision.createdAt))
+  return activeCommentsAfter(client, pageId, {
+    revisionId: String(page.currentRevisionId),
+    createdAt: String(revision.createdAt),
+  })
 }
 
 /**

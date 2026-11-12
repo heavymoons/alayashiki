@@ -310,7 +310,10 @@ const readPage = async (deps: PageResolverDeps, event: PageEvent<ReadArgs>) => {
   const files = await pageFilesOf(client, pageId, filesAfter)
   // Only beside the current body: it is that body the comments have moved past (#176).
   const commentsSinceBody = revision ? undefined : await sinceBody(() =>
-    activeCommentsAfter(client, pageId, String(opened.revision.createdAt)), pageId)
+    activeCommentsAfter(client, pageId, {
+      revisionId: String(page.currentRevisionId),
+      createdAt: String(opened.revision.createdAt),
+    }), pageId)
 
   return {
     pageId,
