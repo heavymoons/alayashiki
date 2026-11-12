@@ -327,7 +327,8 @@ An agent reaches alayashiki through [amplify/functions/mcp/](amplify/functions/m
 #127 it is offered the page tools and nothing else: `read_page`, `write_page`, `comment_on_page`,
 `set_page_status`, `set_comment_status`, `delete_page`, `page_history`, `list_pages`,
 `pages_linking`, `list_keywords` and `get_updates`, and since #163 the two file tools, `upload_file`
-and `file_url`. Each is one GraphQL field in
+and `file_url`, and since #181 `survey_wiki`, a read-only survey of what a reorganisation would be
+proposed from — bounded, each indicator with its scope, basis and completeness, no score. Each is one GraphQL field in
 [page-resolvers.ts](amplify/functions/objects/page-resolvers.ts), sent as a hand-written document
 from [tools.ts](amplify/functions/mcp/tools.ts) and registered in `MCP_DOCUMENTS` under that field's
 name. `seedPages` is a field and not a tool: `initialize` calls it.

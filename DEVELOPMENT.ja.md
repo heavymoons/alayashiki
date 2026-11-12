@@ -305,7 +305,9 @@ User Pool が呼ぶ関数は data 参照を持たない形で auth スタック�
 エージェントは [amplify/functions/mcp/](amplify/functions/mcp/) から alayashiki に届き、#127 から先は
 ページのツールだけが出ています。`read_page`、`write_page`、`comment_on_page`、`set_page_status`、
 `set_comment_status`、`delete_page`、`page_history`、`list_pages`、`pages_linking`、`list_keywords`、
-`get_updates` の11個と、#163 から加わったファイルのツール `upload_file` と `file_url` です。どれも [page-resolvers.ts](amplify/functions/objects/page-resolvers.ts) の
+`get_updates` の11個と、#163 から加わったファイルのツール `upload_file` と `file_url`、#181 から加わった
+`survey_wiki` です。`survey_wiki` は、整理を提案する材料を読むだけのツールです。読み取りには上限があり、
+指標ごとに観測範囲・根拠・読み切ったかどうかを添えて返し、点数は付けません。どれも [page-resolvers.ts](amplify/functions/objects/page-resolvers.ts) の
 GraphQL フィールド1つに対応し、[tools.ts](amplify/functions/mcp/tools.ts) の手書きの文書で送られ、
 `MCP_DOCUMENTS` にそのフィールド名で登録されています。`seedPages` はフィールドですがツールではなく、
 `initialize` が呼びます。

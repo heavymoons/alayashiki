@@ -207,6 +207,14 @@ const listKeywordsDocument = `query ListKeywords($which: String, $limit: Int, $c
   }
 }`
 
+const surveyWikiDocument = `query SurveyWiki($actorId: String) {
+  surveyWiki(actorId: $actorId) {
+    observedAt
+    indicators { name value complete approximate scope basis items { label value detail } note }
+    notMeasured { name why }
+  }
+}`
+
 const listPageChangesDocument = `query PageChanges($since: String, $limit: Int, $actorId: String) {
   listPageChanges(since: $since, limit: $limit, actorId: $actorId) {
     items { ${SUMMARY} }
@@ -273,6 +281,7 @@ export const MCP_DOCUMENTS: Record<string, string> = {
   fileUrl: fileUrlDocument,
   listDerivedPages: listPagesDocument,
   listKeywords: listKeywordsDocument,
+  surveyWiki: surveyWikiDocument,
   listPageChanges: listPageChangesDocument,
   pageHistory: pageHistoryDocument,
   pagesLinking: pagesLinkingDocument,
@@ -606,6 +615,23 @@ export const tools: Tool[] = [
     readOnly: true,
     handler: async (args, ctx, _budget, askForLately) =>
       carrying(pagesLinkingDocument, { ...args, actorId: ctx.actorId }, askForLately),
+  },
+  {
+    name: 'survey_wiki',
+    description:
+      'What a reorganisation of this wiki would be proposed from, in one bounded read: page totals by type ' +
+      'and status, Home\'s size, the largest pages, pages whose keyword index is still catching up, wanted ' +
+      'keywords meant as titles, the most linked of the recently used keywords, recent documents nothing links, ' +
+      'and when the guide to the contents last had a comment. Each indicator says what it read (scope), where ' +
+      'its value comes from (basis), whether it read all of it (complete) and whether it rests on tallies or an ' +
+      'index that can lag or drift (approximate); notMeasured names what it did not or could not measure. It ' +
+      'gives no score and no verdict, and writes nothing: use it to propose a structure with reasons when ' +
+      'someone asks for the wiki to be reorganised, or when these numbers suggest offering to, and edit only ' +
+      'what they agree to. ' +
+      REFUSALS,
+    inputSchema: { type: 'object', properties: {} },
+    readOnly: true,
+    handler: async (_args, ctx) => callAppSync(surveyWikiDocument, { actorId: ctx.actorId }),
   },
   {
     name: 'list_keywords',

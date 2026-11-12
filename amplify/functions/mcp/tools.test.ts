@@ -31,6 +31,7 @@ const CALLS: Record<string, Record<string, unknown>> = {
   pages_linking: { keyword: 'repo:github.com/acme/b' },
   list_keywords: {},
   get_updates: { since: '!cursor' },
+  survey_wiki: {},
   upload_file: { pageId: 'p-1', name: 'shot.png', contentType: 'image/png', sizeBytes: 10 },
   file_url: { fileId: '00000000-0000-4000-8000-000000000000' },
 }
@@ -50,6 +51,7 @@ const FIELD: Record<string, string> = {
   get_updates: 'listPageChanges',
   upload_file: 'requestFileUpload',
   file_url: 'fileUrl',
+  survey_wiki: 'surveyWiki',
 }
 
 const sent = async (name: string, askForLately?: boolean) => {
@@ -64,7 +66,7 @@ beforeEach(() => {
 })
 
 describe('the tools an agent is offered', () => {
-  it('are the eleven page tools and the two file tools, and nothing else', () => {
+  it('are the eleven page tools, the two file tools and survey_wiki, and nothing else', () => {
     // The old tools and these are never offered side by side (Requirements R1):
     // two ways to write the same thing is how half of it ends up in each.
     expect(tools.map((tool) => tool.name).sort()).toEqual(Object.keys(FIELD).sort())
@@ -440,5 +442,18 @@ describe('placement, as write_page carries it', () => {
     expect(MCP_DOCUMENTS.writePage).toMatch(/commentsNotHidden \{ commentSk reason \} placement/)
     expect(toolByName.get('write_page')!.description).toContain("A new document's answer carries placement")
     expect(toolByName.get('write_page')!.description).toContain('not a full or exact count')
+  })
+})
+
+
+/** survey_wiki (#181): read only, no arguments, and said as observations with no verdict. */
+describe('survey_wiki', () => {
+  it('is read only, takes nothing, and says it gives no score and writes nothing', () => {
+    const tool = toolByName.get('survey_wiki')!
+    expect(tool.readOnly).toBe(true)
+    expect(tool.inputSchema).toEqual({ type: 'object', properties: {} })
+    expect(tool.description).toContain('It gives no score and no verdict, and writes nothing')
+    expect(MCP_DOCUMENTS.surveyWiki).toMatch(/indicators \{ name value complete approximate scope basis/)
+    expect(MCP_DOCUMENTS.surveyWiki).toContain('notMeasured { name why }')
   })
 })
