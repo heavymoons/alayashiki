@@ -186,3 +186,17 @@ describe('the tallies of recent documents, read whole or not at all', () => {
     }
   })
 })
+
+describe('what the unlinked indicator says the list is', () => {
+  it('points at list_pages unlinked as candidates, never as every one (#184 review)', async () => {
+    const { client } = clientWith({
+      documents: [{ pageId: 'a', title: 'A', normalizedTitle: 'a', updatedAt: '2026-11-12T00:00:00.000Z' }],
+      script: whole([]),
+    })
+    const answer = await surveyWiki(client)
+    const basis = answer.indicators.find((entry) => entry.name === 'unlinkedRecentDocuments')!.basis
+    expect(basis).toContain('list_pages unlinked lists more candidates')
+    expect(basis).toContain('not a full list either')
+    expect(basis).not.toMatch(/every one|all of them/)
+  })
+})
