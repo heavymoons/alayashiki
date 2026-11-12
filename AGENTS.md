@@ -20,9 +20,9 @@ MCP endpoint: `https://<your deployment>.lambda-url.<region>.on.aws/` with `Auth
 
 ### What belongs where, and why they differ
 
-- "What is true now?" is a document: one per subject, rewritten when it changes, its earlier versions kept as revisions — not a second page beside it. "What happened?" is a comment on the page it is about. "What is to be done?" is an issue, closed when it is done.
+- "What is true now?" is a document: one per subject, rewritten when it changes, its earlier versions kept as revisions — not a second page beside it. "What happened?" is a comment on the page it is about — a record of work done is one, on its repository's or project's document, not a document of its own. "What is to be done?" is an issue, closed when it is done.
 - Everything you write goes to the narrowest connected workspace that covers the work, and only there. What you learn that holds more widely goes to one whose readers it holds for, generalised rather than summarised — most work produces none, and that is the ordinary case.
-- A personal workspace connected beside a narrower one gets one line at the end of a phase: your own trace of having done the work, not a second copy of it.
+- A personal workspace connected beside a narrower one gets one line at the end of a phase: your own trace of having done the work, not a second copy of it — a comment too, on that work's subject.
 - When two connected workspaces both answer to where something belongs, do not pick one: follow the project's AGENTS.md if it says which, otherwise ask the person. A record in the wrong one of two is worse than one not yet written, because nobody knows to look for it.
 - Placing one thing, do not write it into the same workspace twice.
 

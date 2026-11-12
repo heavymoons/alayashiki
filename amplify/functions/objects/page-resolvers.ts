@@ -49,6 +49,7 @@ import { extractKeywords, isOneLink } from '../../shared/wikitext'
 import {
   activeCommentsAfter,
   activeCommentsSinceBody,
+  placementOf,
   listKeywords,
   listPages,
   pageHistory as readHistory,
@@ -505,7 +506,16 @@ const writePage = async (deps: PageResolverDeps, event: PageEvent<WriteArgs>) =>
         comment: args.comment ?? null,
         ...who,
       })
-      return { ...created, created: true }
+      // A new document only: an issue is a piece of work by design (#179).
+      const placement =
+        type === 'document'
+          ? await placementFor(client, {
+              pageId: created.pageId,
+              title: args.title,
+              keywords: extractKeywords(args.content ?? ''),
+            })
+          : undefined
+      return { ...created, created: true, ...(placement !== undefined ? { placement } : {}) }
     } catch (error) {
       if (error instanceof PageRefusal && error.code === 'nameTaken') {
         throw await takenRefusal(deps, args.title, error)
@@ -578,6 +588,31 @@ const sinceBody = async (count: () => Promise<CommentsAfter>, pageId: string): P
       JSON.stringify({
         event: 'page.comments_since_body_failed',
         pageId,
+        message: error instanceof Error ? error.message : String(error),
+      }),
+    )
+    return null
+  }
+}
+
+/**
+ * Where a new document might belong, or `null` when that could not be worked
+ * out (#179). Like the count, never the reason a write fails: the page is
+ * written, and this is advice about it.
+ */
+const placementFor = async (
+  client: PageResolverDeps['client'],
+  page: Parameters<typeof placementOf>[1],
+): Promise<string | undefined | null> => {
+  try {
+    const placement = await placementOf(client, page)
+    if (placement === null) console.error(JSON.stringify({ event: 'page.placement_out_of_time', pageId: page.pageId }))
+    return placement
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        event: 'page.placement_failed',
+        pageId: page.pageId,
         message: error instanceof Error ? error.message : String(error),
       }),
     )

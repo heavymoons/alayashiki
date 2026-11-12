@@ -433,3 +433,12 @@ describe('comments since the body, as read_page and comment_on_page carry them',
     expect(toolByName.get('comment_on_page')!.description).toContain('says so in fold')
   })
 })
+
+/** Where a new document might belong (#179): asked for, and said where the writer reads. */
+describe('placement, as write_page carries it', () => {
+  it('is asked for in the document and said in the description', () => {
+    expect(MCP_DOCUMENTS.writePage).toMatch(/commentsNotHidden \{ commentSk reason \} placement/)
+    expect(toolByName.get('write_page')!.description).toContain("A new document's answer carries placement")
+    expect(toolByName.get('write_page')!.description).toContain('not a full or exact count')
+  })
+})

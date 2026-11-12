@@ -1,4 +1,4 @@
-import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb'
+import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
 import type { QueryCommandInput } from '@aws-sdk/lib-dynamodb'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
@@ -1385,5 +1385,236 @@ describe.skipIf(!available)('comments past the body, as the tables really behave
       entries: { entry: string; body?: string | null }[]
     }
     expect(history.entries.filter((entry) => entry.body === 'written before the count')).toHaveLength(1)
+  })
+})
+
+/**
+ * Where a new document might belong (#179): real use had twenty one-off
+ * records under one repository keyword and a Home that led to none of them.
+ * Said back on the write that made one; never a refusal, never an edit.
+ */
+describe.skipIf(!available)('placement, on a document just created', () => {
+  type Created = { pageId: string; revisionId: string; placement?: string | null }
+  const make = (title: string, content: string, type = 'document') =>
+    mutate('writePage', { title, content, type }) as unknown as Promise<Created>
+
+  afterEach(() => {
+    proxy.onRequest = undefined
+  })
+
+  it('names a subject three other pages already link, with their newest titles, and not itself', async () => {
+    const subject = `repo:github.com/example/${unique('placed').replace(/\s/g, '-')}`
+    const titles = [unique('record one'), unique('record two'), unique('record three')]
+    for (const title of titles) await make(title, `[[${subject}]] did a thing`)
+    const fourth = unique('record four')
+    const placed = await make(fourth, `[[${subject}]] did another thing`)
+    expect(placed.placement).toContain(`When this was written, pages_linking found 3 other pages linking [[${subject}]]`)
+    for (const title of titles) expect(placed.placement).toContain(JSON.stringify(title))
+    expect(placed.placement).not.toContain(JSON.stringify(fourth))
+    expect(placed.placement).toMatch(/belongs as a comment on the document for the subject/)
+    expect(placed.placement).toMatch(/When this was written, pages_linking found no page linking this one — a link made a moment ago may not show yet/)
+  })
+
+  it('says nothing about a subject only two other pages link', async () => {
+    const subject = `project:${unique('pair').replace(/\s/g, '-')}`
+    await make(unique('a'), `[[${subject}]]`)
+    await make(unique('b'), `[[${subject}]]`)
+    const placed = await make(unique('c'), `[[${subject}]]`)
+    expect(placed.placement ?? '').not.toMatch(/other pages linking/)
+  })
+
+  it('does not say nothing links a page that something already does', async () => {
+    const title = unique('wanted subject')
+    await make(unique('points at it'), `see [[${title}]]`)
+    const placed = await make(title, 'now written')
+    expect(placed.placement ?? undefined).toBeUndefined()
+  })
+
+  it('is not said on an issue, nor on an edit', async () => {
+    const subject = `project:${unique('busy').replace(/\s/g, '-')}`
+    for (const n of [1, 2, 3]) await make(unique(`busy ${n}`), `[[${subject}]]`)
+    const issue = await make(unique('an issue'), `[[${subject}]]`, 'issue')
+    expect(issue.placement ?? undefined).toBeUndefined()
+    const document = await make(unique('a document'), `[[${subject}]]`)
+    const edited = (await mutate('writePage', {
+      pageId: document.pageId,
+      expectedRevisionId: document.revisionId,
+      content: `[[${subject}]] edited`,
+    })) as unknown as Created
+    expect(edited.placement ?? undefined).toBeUndefined()
+  })
+
+  it('writes the page and answers no placement when the reads are slow or fail', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const isPostingRead = (event: { operation: string; body?: Record<string, unknown> }) =>
+        event.operation === 'Query' && event.body?.IndexName === 'byKeyword'
+      proxy.onRequest = async (event) => {
+        if (isPostingRead(event)) await new Promise((done) => setTimeout(done, 3_000))
+      }
+      const began = Date.now()
+      const slow = await make(unique('slow placement'), 'body')
+      expect(Date.now() - began).toBeLessThan(2_500)
+      expect(slow.placement).toBeNull()
+      expect(((await query('readPage', { pageId: slow.pageId })) as unknown as { content: string }).content).toBe('body')
+
+      proxy.onRequest = (event) => {
+        if (isPostingRead(event)) {
+          return { status: 400, type: 'com.amazonaws.dynamodb.v20120810#ValidationException', message: 'injected' }
+        }
+        return undefined
+      }
+      const failed = await make(unique('failed placement'), 'body')
+      expect(failed.placement).toBeNull()
+      expect(failed.pageId).toBeTruthy()
+    } finally {
+      spy.mockRestore()
+    }
+  })
+})
+
+/**
+ * The tallies are not the claim (#180 review). `KeywordStat` is moved after
+ * the write, a failure there is logged and passed over, and some keywords can
+ * be moved and others not, whatever `indexed` said — so placement says only
+ * what the posting list shows, and says "at least" when it stopped reading.
+ */
+describe.skipIf(!available)('placement, when the tallies and the posting list disagree', () => {
+  type Created = { pageId: string; placement?: string | null; indexed: boolean }
+  const make = (title: string, content: string) =>
+    mutate('writePage', { title, content, type: 'document' }) as unknown as Promise<Created>
+  const subjectNamed = (label: string) => `project:${unique(label).replace(/\s/g, '-')}`
+  const setTally = (keyword: string, count: number) =>
+    db.send(
+      new UpdateCommand({
+        TableName: tableName('KeywordStat', suffix),
+        Key: { workspaceId: WORKSPACE_ID, keyword },
+        UpdateExpression: 'SET #count = :count',
+        ExpressionAttributeNames: { '#count': 'count' },
+        ExpressionAttributeValues: { ':count': count },
+      }),
+    )
+  const failTallies = (only?: string) => {
+    proxy.onRequest = (event) => {
+      if (event.operation !== 'UpdateItem' || event.body?.TableName !== tableName('KeywordStat', suffix)) return
+      if (only && !JSON.stringify(event.body.Key ?? {}).includes(only)) return
+      return { status: 400, type: 'com.amazonaws.dynamodb.v20120810#ValidationException', message: 'injected' }
+    }
+  }
+
+  const tally = async (keyword: string) =>
+    Number(
+      (
+        await db.send(
+          new GetCommand({
+            TableName: tableName('KeywordStat', suffix),
+            Key: { workspaceId: WORKSPACE_ID, keyword },
+            ConsistentRead: true,
+          }),
+        )
+      ).Item?.count ?? 0,
+    )
+
+  afterEach(() => {
+    proxy.onRequest = undefined
+  })
+
+  it('still finds three when this page’s own tally failed to move', async () => {
+    const subject = subjectNamed('own tally')
+    for (const n of [1, 2, 3]) await make(unique(`own ${n}`), `[[${subject}]]`)
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    let placed: Created
+    try {
+      failTallies()
+      placed = await make(unique('own fourth'), `[[${subject}]]`)
+    } finally {
+      spy.mockRestore()
+      proxy.onRequest = undefined
+    }
+    // The failure really landed: the tally did not count this page.
+    expect(await tally(subject)).toBe(3)
+    expect(placed.placement).toContain(`When this was written, pages_linking found 3 other pages linking [[${subject}]]`)
+  })
+
+  it('still finds three when the tally says none, and claims nothing when it says ten over two', async () => {
+    const low = subjectNamed('low tally')
+    for (const n of [1, 2, 3]) await make(unique(`low ${n}`), `[[${low}]]`)
+    await setTally(low, 0)
+    expect((await make(unique('low fourth'), `[[${low}]]`)).placement).toContain(
+      `When this was written, pages_linking found 3 other pages linking [[${low}]]`,
+    )
+
+    const high = subjectNamed('high tally')
+    for (const n of [1, 2]) await make(unique(`high ${n}`), `[[${high}]]`)
+    await setTally(high, 10)
+    expect((await make(unique('high third'), `[[${high}]]`)).placement ?? '').not.toMatch(/other pages linking/)
+  })
+
+  it('names both subjects when only some of this page’s tallies moved', async () => {
+    const one = subjectNamed('part one')
+    const two = subjectNamed('part two')
+    for (const n of [1, 2, 3]) await make(unique(`parts ${n}`), `[[${one}]] [[${two}]]`)
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    let placed: Created
+    try {
+      failTallies(one)
+      placed = await make(unique('parts fourth'), `[[${one}]] [[${two}]]`)
+    } finally {
+      spy.mockRestore()
+      proxy.onRequest = undefined
+    }
+    // One tally moved and the other did not.
+    expect([await tally(one), await tally(two)]).toEqual([3, 4])
+    expect(placed.placement).toContain(`When this was written, pages_linking found 3 other pages linking [[${one}]]`)
+    expect(placed.placement).toContain(`When this was written, pages_linking found 3 other pages linking [[${two}]]`)
+  })
+
+  it('says "at least" when it stopped reading before the posting list ran out', async () => {
+    const busy = subjectNamed('many')
+    for (const n of [1, 2, 3, 4, 5, 6, 7, 8]) await make(unique(`many ${n}`), `[[${busy}]]`)
+    const placed = await make(unique('many ninth'), `[[${busy}]]`)
+    expect(placed.placement).toMatch(new RegExp(`pages_linking found at least \\d+ other pages linking`))
+    expect(placed.placement).not.toMatch(/found 8 other pages/)
+  })
+})
+
+/**
+ * What the index shows is not a fact about the wiki (#180 re-review):
+ * `byKeyword` is eventually consistent, and only a few keywords are read.
+ * Placement says what it found, when, and how far it looked — never that
+ * nothing links a page, nor that it named every busy subject.
+ */
+describe.skipIf(!available)('placement, read from an index that lags', () => {
+  type Created = { pageId: string; placement?: string | null }
+  const make = (title: string, content: string) =>
+    mutate('writePage', { title, content, type: 'document' }) as unknown as Promise<Created>
+
+  afterEach(() => {
+    proxy.rewriteRequest = undefined
+  })
+
+  it('does not say nothing links a page when the index has not caught up with a link that is there', async () => {
+    const title = unique('linked before')
+    await make(unique('links to it'), `see [[${title}]]`)
+    // byKeyword as just after that write: the row not yet in it.
+    proxy.rewriteRequest = (event, body) => {
+      if (event.operation !== 'Query' || body.IndexName !== 'byKeyword') return undefined
+      return { ...body, ExpressionAttributeValues: { ...(body.ExpressionAttributeValues as object), ':pk': { S: 'not-caught-up' } } }
+    }
+    const placed = await make(title, 'now written')
+    // What it read is said as what it read, and the advice is conditional.
+    expect(placed.placement).toMatch(/^When this was written, pages_linking found no page linking this one/)
+    expect(placed.placement).toMatch(/a link made a moment ago may not show yet/)
+    expect(placed.placement).toMatch(/If nothing does lead here/)
+    expect(placed.placement).not.toMatch(/Nothing links this page/)
+  })
+
+  it('says a count is what the index showed then, and that the subjects named are not all of them', async () => {
+    const subject = `project:${unique('lagging count').replace(/\s/g, '-')}`
+    for (const n of [1, 2, 3]) await make(unique(`lag ${n}`), `[[${subject}]]`)
+    const placed = await make(unique('lag fourth'), `[[${subject}]]`)
+    expect(placed.placement).toContain(`When this was written, pages_linking found 3 other pages linking [[${subject}]]`)
+    expect(placed.placement).toMatch(/the real number can differ/)
+    expect(placed.placement).toMatch(/not necessarily its busiest subjects/)
   })
 })

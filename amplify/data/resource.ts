@@ -1234,6 +1234,12 @@ const schema = a
       commentsHidden: a.string().array(),
       commentsAlreadyHidden: a.string().array(),
       commentsNotHidden: a.ref('CommentNotHidden').array(),
+      /**
+       * On a document just created (#179): where it might belong instead, and
+       * whether anything leads to it. Absent when there is nothing to say; null
+       * when it could not be worked out.
+       */
+      placement: a.string(),
       lately: a.ref('PageLately'),
     }),
 
