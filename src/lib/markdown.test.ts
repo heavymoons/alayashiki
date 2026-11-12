@@ -223,8 +223,13 @@ describe('how long the inline rules take', () => {
     }
     // Warmed, so the first measurement is not paying for the compile.
     cost(1_000)
-    const small = cost(10_000)
-    const large = cost(80_000)
+    // The least of several runs of each: a pause on a shared CI runner — a
+    // collection, a neighbour — only ever adds time, so the minimum is the
+    // measurement nearest the work itself. One run of each read 22 for a
+    // linear scan there (run 43162434360); the square is still sixty-four.
+    const least = (chars: number) => Math.min(...Array.from({ length: 5 }, () => cost(chars)))
+    const small = least(10_000)
+    const large = least(80_000)
     return large / Math.max(small, 0.01)
   }
 
