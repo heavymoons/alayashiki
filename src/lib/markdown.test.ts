@@ -408,7 +408,9 @@ describe('links into the workspace', () => {
         return Number(process.hrtime.bigint() - started) / 1e6
       }
       cost(1_000)
-      return cost(80_000) / Math.max(cost(10_000), 0.01)
+      // The least of five runs each, as above: a pause on a busy machine only adds time.
+      const least = (chars: number) => Math.min(...Array.from({ length: 5 }, () => cost(chars)))
+      return least(80_000) / Math.max(least(10_000), 0.01)
     }
     expect(ratio((chars) => '[['.repeat(chars / 2))).toBeLessThan(20)
     expect(ratio((chars) => `[[${'a'.repeat(chars)}`)).toBeLessThan(20)

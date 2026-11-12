@@ -614,6 +614,24 @@ export const PLACEMENT_TITLES_SHOWN = 3
 export const PLACEMENT_KEYWORDS_READ = 20
 
 /**
+ * How far `survey_wiki` reads (#181). Each indicator reads a fixed, small
+ * amount, so the answer and its cost stay the same however large the wiki
+ * grows; past a bound the indicator says it is not complete rather than read
+ * on. The whole survey has one deadline, and an indicator it did not reach is
+ * named as not measured.
+ */
+export const SURVEY_DEADLINE_MS = 2_500
+/** Rows per COUNT query, and queries per count, for the page totals and the pending index. */
+export const SURVEY_COUNT_ROWS = 1_000
+export const SURVEY_COUNT_PAGES = 2
+/** Keyword rows read for the wanted and busy indicators, and documents for the unlinked one. */
+export const SURVEY_WANTED_ROWS = 100
+export const SURVEY_KEYWORD_ROWS = 20
+export const SURVEY_RECENT_DOCUMENTS = 20
+/** Examples an indicator carries, at most. */
+export const SURVEY_ITEMS = 5
+
+/**
  * How much one page read may answer with, measured as serialised JSON: a
  * page opened with its comments, or one call's worth of its history.
  *

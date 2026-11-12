@@ -1372,6 +1372,37 @@ const schema = a
       hasDocument: a.boolean().required(),
     }),
 
+    /** One example an indicator carries (#181). */
+    SurveyItem: a.customType({
+      label: a.string().required(),
+      value: a.integer(),
+      detail: a.string(),
+    }),
+
+    /** One observation, with what it read and whether it read all of it. No score, no verdict. */
+    SurveyIndicator: a.customType({
+      name: a.string().required(),
+      value: a.integer(),
+      complete: a.boolean().required(),
+      approximate: a.boolean().required(),
+      scope: a.string().required(),
+      basis: a.string().required(),
+      items: a.ref('SurveyItem').array().required(),
+      note: a.string(),
+    }),
+
+    /** An indicator not measured, and why. */
+    SurveyGap: a.customType({
+      name: a.string().required(),
+      why: a.string().required(),
+    }),
+
+    WikiSurvey: a.customType({
+      observedAt: a.string().required(),
+      indicators: a.ref('SurveyIndicator').array().required(),
+      notMeasured: a.ref('SurveyGap').array().required(),
+    }),
+
     KeywordList: a.customType({
       which: a.string().required(),
       keywords: a.ref('KeywordEntry').array().required(),
@@ -1595,6 +1626,14 @@ const schema = a
         actorId: a.string(),
       })
       .returns(a.ref('KeywordList'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** What a reorganisation would be proposed from, bounded and said as observations (#181). */
+    surveyWiki: a
+      .query()
+      .arguments({ actorId: a.string() })
+      .returns(a.ref('WikiSurvey'))
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),
 

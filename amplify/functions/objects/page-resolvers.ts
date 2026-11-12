@@ -70,6 +70,7 @@ import {
   setPageStatus as changeStatus,
 } from '../shared/pages'
 import { ensureSeedPages } from '../shared/seeds'
+import { surveyWiki } from '../shared/survey'
 import {
   fileDownloadUrl,
   listPageFiles,
@@ -119,6 +120,7 @@ export const PAGE_FIELDS = [
   'seedPages',
   'setCommentStatus',
   'setPageStatus',
+  'surveyWiki',
   'writePage',
 ] as const
 
@@ -972,6 +974,9 @@ export const resolvePageField = async (deps: PageResolverDeps, event: PageEvent<
         return await listPageChanges(deps, event as unknown as PageEvent<ChangesArgs>)
       case 'seedPages':
         return await seedPages(deps, event as unknown as PageEvent<Record<string, unknown>>)
+      case 'surveyWiki':
+        // Read only, for any member: what a reorganisation would be proposed from (#181).
+        return await surveyWiki(deps.client)
       case 'requestFileUpload':
         return await requestFileUpload(deps, event as unknown as PageEvent<UploadArgs>)
       case 'fileUrl':

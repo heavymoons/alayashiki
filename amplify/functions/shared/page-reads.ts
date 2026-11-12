@@ -124,14 +124,14 @@ export type CommentsAfter = {
 export type CountBounds = { rowsPerPage?: number; pages?: number; deadline?: number }
 
 /** Out of time: what a bounded step answers instead of its result. */
-const OUT_OF_TIME = Symbol('count.out_of_time')
+export const OUT_OF_TIME = Symbol('count.out_of_time')
 
 /**
  * One request under the count's deadline: not sent when none is left, and
  * aborted — the SDK's own retries with it — when it is still in flight at the
  * deadline. Any other failure is the caller's to handle.
  */
-const beforeDeadline = async <T>(
+export const beforeDeadline = async <T>(
   deadline: number,
   send: (abortSignal: AbortSignal) => Promise<T>,
 ): Promise<T | typeof OUT_OF_TIME> => {
