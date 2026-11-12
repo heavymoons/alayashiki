@@ -112,8 +112,41 @@ export type CommentsAfter = {
   complete: boolean
 }
 
-/** Bounds for one count, a parameter so a test can make them small; the defaults are the constants. */
-export type CountBounds = { rowsPerPage?: number; pages?: number; deadlineMs?: number }
+/**
+ * Bounds for one count, a parameter so a test can make them small; the
+ * defaults are the constants. `deadline` is an instant, so a caller that reads
+ * something before the count can spend its time out of the same allowance.
+ */
+export type CountBounds = { rowsPerPage?: number; pages?: number; deadline?: number }
+
+/** Out of time: what a bounded step answers instead of its result. */
+const OUT_OF_TIME = Symbol('count.out_of_time')
+
+/**
+ * One request under the count's deadline: not sent when none is left, and
+ * aborted — the SDK's own retries with it — when it is still in flight at the
+ * deadline. Any other failure is the caller's to handle.
+ */
+const beforeDeadline = async <T>(
+  deadline: number,
+  send: (abortSignal: AbortSignal) => Promise<T>,
+): Promise<T | typeof OUT_OF_TIME> => {
+  const left = deadline - Date.now()
+  if (left <= 0) return OUT_OF_TIME
+  const abort = new AbortController()
+  const timer = setTimeout(() => abort.abort(), left)
+  try {
+    return await send(abort.signal)
+  } catch (error) {
+    if (abort.signal.aborted) return OUT_OF_TIME
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+const deadlineOf = (bounds: CountBounds): number =>
+  bounds.deadline ?? Date.now() + COMMENTS_SINCE_BODY_DEADLINE_MS
 
 export const activeCommentsAfter = async (
   client: DynamoDBDocumentClient,
@@ -123,18 +156,12 @@ export const activeCommentsAfter = async (
 ): Promise<CommentsAfter> => {
   const rowsPerPage = bounds.rowsPerPage ?? COMMENTS_SINCE_BODY_ROWS_PER_PAGE
   const pages = bounds.pages ?? COMMENTS_SINCE_BODY_PAGES
-  const deadline = Date.now() + (bounds.deadlineMs ?? COMMENTS_SINCE_BODY_DEADLINE_MS)
+  const deadline = deadlineOf(bounds)
   let count = 0
   let start: Record<string, unknown> | undefined
   for (let page = 0; page < pages; page += 1) {
-    const left = deadline - Date.now()
-    if (left <= 0) return { count, complete: false }
-    // A query that is merely slow is stopped too, not waited out.
-    const abort = new AbortController()
-    const timer = setTimeout(() => abort.abort(), left)
-    let result
-    try {
-      result = await client.send(
+    const result = await beforeDeadline(deadline, (abortSignal) =>
+      client.send(
         new QueryCommand({
           TableName: table('COMMENT_TABLE'),
           KeyConditionExpression: 'workspacePageId = :wp AND commentSk >= :from',
@@ -150,14 +177,10 @@ export const activeCommentsAfter = async (
           Limit: rowsPerPage,
           ...(start ? { ExclusiveStartKey: start } : {}),
         }),
-        { abortSignal: abort.signal },
-      )
-    } catch (error) {
-      if (abort.signal.aborted) return { count, complete: false }
-      throw error
-    } finally {
-      clearTimeout(timer)
-    }
+        { abortSignal },
+      ),
+    )
+    if (result === OUT_OF_TIME) return { count, complete: false }
     count += result.Count ?? 0
     start = result.LastEvaluatedKey as Record<string, unknown> | undefined
     if (!start) return { count, complete: true }
@@ -168,30 +191,53 @@ export const activeCommentsAfter = async (
 /**
  * The same, for the page as it stands: its current revision's time read
  * strongly, then the count. For a caller that has not read the revision.
+ *
+ * The two reads come out of the count's own allowance (#177 review): this
+ * runs after a comment is written, and a read held up there — throttled, or
+ * retried by the SDK — must end the count, not the invocation, whose timeout
+ * would lose the comment's answer and invite a retry that posts it twice.
  */
-export const activeCommentsSinceBody = async (client: DynamoDBDocumentClient, pageId: string): Promise<CommentsAfter> => {
-  const { Item: page } = await client.send(
-    new GetCommand({
-      TableName: table('PAGE_TABLE'),
-      Key: { workspaceId: WORKSPACE_ID, pageId },
-      ProjectionExpression: 'currentRevisionId',
-      ConsistentRead: true,
-    }),
+export const activeCommentsSinceBody = async (
+  client: DynamoDBDocumentClient,
+  pageId: string,
+  bounds: CountBounds = {},
+): Promise<CommentsAfter> => {
+  const deadline = deadlineOf(bounds)
+  const stopped: CommentsAfter = { count: 0, complete: false }
+  const read = await beforeDeadline(deadline, (abortSignal) =>
+    client.send(
+      new GetCommand({
+        TableName: table('PAGE_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, pageId },
+        ProjectionExpression: 'currentRevisionId',
+        ConsistentRead: true,
+      }),
+      { abortSignal },
+    ),
   )
+  if (read === OUT_OF_TIME) return stopped
+  const page = read.Item
   if (!page) throw new Error(`page ${pageId} is not there`)
-  const { Item: revision } = await client.send(
-    new GetCommand({
-      TableName: table('PAGE_REVISION_TABLE'),
-      Key: { workspacePageId: workspacePageId(WORKSPACE_ID, pageId), revisionId: String(page.currentRevisionId) },
-      ProjectionExpression: 'createdAt',
-      ConsistentRead: true,
-    }),
+  const opened = await beforeDeadline(deadline, (abortSignal) =>
+    client.send(
+      new GetCommand({
+        TableName: table('PAGE_REVISION_TABLE'),
+        Key: { workspacePageId: workspacePageId(WORKSPACE_ID, pageId), revisionId: String(page.currentRevisionId) },
+        ProjectionExpression: 'createdAt',
+        ConsistentRead: true,
+      }),
+      { abortSignal },
+    ),
   )
+  if (opened === OUT_OF_TIME) return stopped
+  const revision = opened.Item
   if (!revision) throw new Error(`page ${pageId} names a revision that is not there`)
-  return activeCommentsAfter(client, pageId, {
-    revisionId: String(page.currentRevisionId),
-    createdAt: String(revision.createdAt),
-  })
+  return activeCommentsAfter(
+    client,
+    pageId,
+    { revisionId: String(page.currentRevisionId), createdAt: String(revision.createdAt) },
+    { ...bounds, deadline },
+  )
 }
 
 /**

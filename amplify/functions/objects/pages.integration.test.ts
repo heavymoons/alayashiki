@@ -1298,6 +1298,69 @@ describe.skipIf(!available)('comments past the body, as the tables really behave
     )
   })
 
+  /**
+   * The reads before the count are under the same deadline (#177 review): the
+   * page's current revision and that revision's time. Either one held up —
+   * throttled, or retried by the SDK — ends the count, not the invocation.
+   */
+  const slowRead = async (pageId: string, isTheRead: (body: Record<string, unknown>) => boolean, ms: number) => {
+    proxy.onRequest = async (event) => {
+      if (event.operation === 'GetItem' && event.body && isTheRead(event.body)) await new Promise((done) => setTimeout(done, ms))
+    }
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const began = Date.now()
+    try {
+      const answered = await comment(pageId, 'written before a slow read')
+      return { answered, took: Date.now() - began }
+    } finally {
+      spy.mockRestore()
+      proxy.onRequest = undefined
+    }
+  }
+  const onceInHistory = async (pageId: string, body: string) => {
+    const history = (await query('pageHistory', { pageId })) as unknown as { entries: { body?: string | null }[] }
+    return history.entries.filter((entry) => entry.body === body).length
+  }
+
+  for (const [which, isTheRead] of [
+    ['the page', (body: Record<string, unknown>) => body.ProjectionExpression === 'currentRevisionId'],
+    ['the revision', (body: Record<string, unknown>) => body.ProjectionExpression === 'createdAt'],
+  ] as const) {
+    it(`gives up when the read of ${which} before the count is slow, and answers the comment`, async () => {
+      const page = await create(unique(`fold slow ${which}`), 'the plan', 'issue')
+      const { answered, took } = await slowRead(page.pageId, isTheRead, 3_000)
+      expect(took).toBeLessThan(2_500)
+      expect(answered.commentSk).toBeTruthy()
+      expect(answered.commentsSinceBody).toBeNull()
+      expect(answered.fold ?? undefined).toBeUndefined()
+      expect(await onceInHistory(page.pageId, 'written before a slow read')).toBe(1)
+    })
+  }
+
+  it('spends the reads and the query out of one allowance, not one each', async () => {
+    const page = await create(unique('fold one allowance'), 'the plan', 'issue')
+    // Each step alone is inside the deadline; together they are past it.
+    proxy.onRequest = async (event) => {
+      const slow =
+        (event.operation === 'GetItem' && event.body?.ProjectionExpression === 'currentRevisionId') ||
+        (event.operation === 'GetItem' && event.body?.ProjectionExpression === 'createdAt') ||
+        (event.operation === 'Query' && event.body?.Select === 'COUNT')
+      if (slow) await new Promise((done) => setTimeout(done, 450))
+    }
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const began = Date.now()
+    let answered: Commented
+    try {
+      answered = await comment(page.pageId, 'three slow steps')
+    } finally {
+      spy.mockRestore()
+      proxy.onRequest = undefined
+    }
+    expect(Date.now() - began).toBeLessThan(2_000)
+    expect(answered.commentsSinceBody).toBeNull()
+    expect(await onceInHistory(page.pageId, 'three slow steps')).toBe(1)
+  })
+
   it('gives up on a slow count at its deadline, and answers the comment it has already written', async () => {
     const page = await create(unique('fold slow'), 'the plan', 'issue')
     proxy.onRequest = async (event) => {
