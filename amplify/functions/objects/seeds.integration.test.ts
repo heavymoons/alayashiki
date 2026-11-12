@@ -26,11 +26,18 @@ const earlier = `sde${stamp}`
 const fresh = `sdf${stamp}`
 const japanese = `sdj${stamp}`
 const kept = `sdk${stamp}`
-const all = [resumed, userFirst, earlier, fresh, japanese, kept]
+const legacyHome = `sdlh${stamp}`
+const legacyMore = `sdlm${stamp}`
+const mixed = `sdx${stamp}`
+const contradicted = `sdc${stamp}`
+const unknown = `sdu2${stamp}`
+const rowless = `sdn${stamp}`
+const strong = `sds${stamp}`
+const all = [resumed, userFirst, earlier, fresh, japanese, kept, legacyHome, legacyMore, mixed, contradicted, unknown, rowless, strong]
 /** The language the seeding member saved, per workspace; absent means they saved none. */
-const savedLocale: Record<string, string> = { [japanese]: 'ja', [kept]: 'ja' }
-/** The workspaces that have a `Workspace` row, as every bootstrapped deployment does. */
-const withWorkspaceRow = [earlier, japanese, kept]
+const savedLocale: Record<string, string> = { [japanese]: 'ja', [kept]: 'ja', [strong]: 'ja' }
+/** Every bootstrapped deployment has a `Workspace` row; this one is made without, to see seeding refuse. */
+const withWorkspaceRow = all.filter((suffix) => suffix !== rowless)
 
 type Answer = Record<string, unknown>
 type Handler = (event: unknown) => Promise<Answer>
@@ -273,5 +280,113 @@ describe.skipIf(!available)('the language a workspace is seeded in', () => {
       await expect(call('Query', 'readPage', { title: page.title })).rejects.toThrow(/^notFound:/)
     }
     expect(await workspaceRow(kept)).toMatchObject({ seedLocale: 'en' })
+  })
+})
+
+/**
+ * A workspace whose seeding stopped before its language was kept (#174
+ * review): every seeding before #174 was Japanese, and an archive from before
+ * it carries no `seedLocale`. What is already there decides, so the rest
+ * comes from the set `Home` leads to; and where nothing can be decided
+ * without a guess, no page is made.
+ */
+describe.skipIf(!available)('a seeding that stopped before its language was kept', () => {
+  type Opened = { title: string; content: string }
+  /** A Japanese `Home` from an earlier version: not today's body, but linking the Japanese pages. */
+  const OLD_JAPANESE_HOME = 'ここは wiki です。\n\n- [[規約]]\n- [[サーバが決めていること]]\n- [[Template:issue]]\n- [[Template:主題]]\n'
+  const homeOnly = async (suffix: string, content: string) => {
+    use(suffix)
+    await call('Mutation', 'writePage', { title: 'Home', content })
+  }
+
+  it('finishes in Japanese from a Japanese Home alone, whatever the member saved, and keeps it', async () => {
+    await homeOnly(legacyHome, OLD_JAPANESE_HOME)
+    const seeded = await seed()
+    expect(seeded).toMatchObject({
+      complete: true,
+      locale: 'ja',
+      created: SEED_SETS.ja.slice(1).map((page) => page.title),
+      present: ['Home'],
+      failed: [],
+    })
+    expect(await workspaceRow(legacyHome)).toMatchObject({ seedLocale: 'ja' })
+    // Every link the old Home makes now leads to a page.
+    for (const title of ['規約', 'サーバが決めていること', 'Template:issue', 'Template:主題']) {
+      expect(((await call('Query', 'readPage', { title })) as unknown as Opened).title).toBe(title)
+    }
+    await expect(call('Query', 'readPage', { title: 'Rules' })).rejects.toThrow(/^notFound:/)
+  })
+
+  it('finishes in Japanese when Japanese pages beside Home are there too', async () => {
+    use(legacyMore)
+    await call('Mutation', 'writePage', { title: 'Home', content: SEED_SETS.ja[0]!.content })
+    await call('Mutation', 'writePage', { title: '規約', content: SEED_SETS.ja[1]!.content })
+    const seeded = await seed()
+    expect(seeded).toMatchObject({ complete: true, locale: 'ja', present: ['Home', '規約'], failed: [] })
+    expect(seeded.created).toEqual(SEED_SETS.ja.slice(2).map((page) => page.title))
+  })
+
+  it('makes nothing, and keeps nothing, when the pages there belong to both sets', async () => {
+    await homeOnly(mixed, OLD_JAPANESE_HOME)
+    await call('Mutation', 'writePage', { title: 'Rules', content: 'our rules' })
+    const seeded = await seed()
+    expect(seeded).toMatchObject({ complete: false, created: [] })
+    expect(seeded.failed).toHaveLength(1)
+    expect(seeded.failed[0]!.reason).toMatch(/^no seed language: .*en and ja/)
+    expect(await workspaceRow(mixed)).not.toHaveProperty('seedLocale')
+    expect(await marker(mixed)).toBeUndefined()
+    // And again: it does not give up and guess on a later call.
+    expect(await seed()).toMatchObject({ complete: false, created: [] })
+  })
+
+  it('makes nothing when the kept language disagrees with the pages there', async () => {
+    use(contradicted)
+    await db.send(
+      new PutCommand({
+        TableName: tableName('Workspace', contradicted),
+        Item: { workspaceId: WORKSPACE_ID, adminCount: 1, treeVersion: 0, createdAt: 'now', seedLocale: 'en' },
+      }),
+    )
+    await call('Mutation', 'writePage', { title: '規約', content: SEED_SETS.ja[1]!.content })
+    const seeded = await seed()
+    expect(seeded).toMatchObject({ complete: false, created: [] })
+    expect(seeded.failed[0]!.reason).toMatch(/seedLocale is en, but the pages already here are ja/)
+  })
+
+  it('makes nothing when the kept language is one no set is written in', async () => {
+    use(unknown)
+    await db.send(
+      new PutCommand({
+        TableName: tableName('Workspace', unknown),
+        Item: { workspaceId: WORKSPACE_ID, adminCount: 1, treeVersion: 0, createdAt: 'now', seedLocale: 'fr' },
+      }),
+    )
+    const seeded = await seed()
+    expect(seeded).toMatchObject({ complete: false, created: [] })
+    expect(seeded.failed[0]!.reason).toMatch(/seedLocale is "fr"/)
+    await expect(call('Query', 'readPage', { title: 'Home' })).rejects.toThrow(/^notFound:/)
+  })
+
+  it('makes nothing when there is no Workspace row to keep the language on', async () => {
+    use(rowless)
+    const seeded = await seed()
+    expect(seeded).toMatchObject({ complete: false, created: [] })
+    expect(seeded.failed[0]!.reason).toMatch(/no Workspace row/)
+    await expect(call('Query', 'readPage', { title: 'Home' })).rejects.toThrow(/^notFound:/)
+    expect(await workspaceRow(rowless)).toBeUndefined()
+  })
+
+  it('reads the language the member saved strongly, so one saved just before the first connection counts', async () => {
+    use(strong)
+    const reads: Record<string, unknown>[] = []
+    proxy.onRequest = (event) => {
+      if (event.operation === 'GetItem' && event.body?.TableName === tableName('Member', strong)) reads.push(event.body)
+      return undefined
+    }
+    expect(await seed()).toMatchObject({ complete: true, locale: 'ja', failed: [] })
+    proxy.onRequest = undefined
+    expect(reads.filter((body) => (body.ProjectionExpression as string | undefined)?.includes('#locale'))).toEqual([
+      expect.objectContaining({ ConsistentRead: true }),
+    ])
   })
 })

@@ -2237,6 +2237,9 @@ const restoreWorkspace = async (progress: Progress, owner: string): Promise<void
   field('projectScope', archived.projectScope)
   field('describedBy', archived.describedBy ? owner : undefined)
   field('describedAt', archived.describedAt)
+  // Set or removed, as the archive says: a value this deployment kept from
+  // a seeding attempt of its own must not outlive the import (#174).
+  field('seedLocale', archived.seedLocale)
 
   await db.send(
     new UpdateCommand({

@@ -1054,3 +1054,14 @@ describe('markdown', () => {
     expect(index).toMatch(/## Closed issues\n\n- \[#1 Done\]\(pages\/p-1\.md\)/)
   })
 })
+
+describe('workspace.json’s seedLocale (#174)', () => {
+  it('is optional, and when present one of the seed languages', async () => {
+    const { workspaceShapeProblems } = await import('./export-format')
+    expect(workspaceShapeProblems({ label: 'mine' })).toEqual([])
+    expect(workspaceShapeProblems({ seedLocale: 'ja' })).toEqual([])
+    expect(workspaceShapeProblems({ seedLocale: 'en' })).toEqual([])
+    expect(workspaceShapeProblems({ seedLocale: 'fr' })).toEqual(['seedLocale is "fr", not one of en, ja'])
+    expect(workspaceShapeProblems({ seedLocale: 1 })).toHaveLength(1)
+  })
+})

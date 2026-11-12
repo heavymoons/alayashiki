@@ -57,6 +57,7 @@ import type { PageType } from './constants'
 import { utf8ByteLength } from './content'
 import { contentTypeOf, fileNameProblem, fileSizeProblem, isFileId } from './files'
 import { documentName, issueName, normalizeName, titleProblem } from './keys'
+import { SUPPORTED_LOCALES } from './decisions'
 import { extractKeywords, keywordRefusal } from './wikitext'
 
 /** Bumped when a reader of version N could misread version N+1. An importer refuses one it does not know. */
@@ -151,6 +152,14 @@ export type ArchiveWorkspace = {
   projectScope?: string[]
   describedBy?: string
   describedAt?: string
+  /**
+   * The language the seed pages are being written in (#174), carried so that
+   * a workspace exported while seeding was unfinished finishes in the same
+   * set after an import. Absent in an archive from before it, or from a
+   * workspace that never had one; an import then removes it, and seeding goes
+   * by the pages the archive brought.
+   */
+  seedLocale?: string
 }
 
 /** One revision, body and all. `contentBytes` is not carried: it is the body's length. */
@@ -569,6 +578,9 @@ export const workspaceShapeProblems = (value: unknown): string[] => {
   workspace.text('purpose', false)
   workspace.id('describedBy', false)
   workspace.time('describedAt', false)
+  if (value.seedLocale !== undefined && !(SUPPORTED_LOCALES as readonly unknown[]).includes(value.seedLocale)) {
+    problems.push(`seedLocale is ${JSON.stringify(value.seedLocale)}, not one of ${SUPPORTED_LOCALES.join(', ')}`)
+  }
   if (value.projectScope !== undefined) {
     if (!Array.isArray(value.projectScope) || !value.projectScope.every((entry) => typeof entry === 'string')) {
       problems.push(`projectScope is ${JSON.stringify(value.projectScope)}, not a list of strings`)

@@ -1515,6 +1515,7 @@ const proceed = async (
         : undefined,
       describedBy: optional(workspace.describedBy),
       describedAt: optional(workspace.describedAt),
+      seedLocale: optional(workspace.seedLocale),
     })
     const events: ArchiveAuditEvent[] = (await queryAll('AUDIT_EVENT_TABLE', { workspaceId: WORKSPACE_ID })).map(
       (row) =>

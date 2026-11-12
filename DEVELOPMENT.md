@@ -770,7 +770,7 @@ with its hold and its archive intact.
 
 | | |
 | --- | --- |
-| **Carried** | Every page, deleted ones included, with its whole revision history and bodies; every comment and event, hidden ones included; when each page started linking each keyword; every file on a page whose bytes are in the bucket, with those bytes, deleted pages' included; the name rows; the issue counter and whether seeding finished; the audit record; what the workspace calls itself — label, purpose, project scope |
+| **Carried** | Every page, deleted ones included, with its whole revision history and bodies; every comment and event, hidden ones included; when each page started linking each keyword; every file on a page whose bytes are in the bucket, with those bytes, deleted pages' included; the name rows; the issue counter, whether seeding finished, and the language it is in (`seedLocale`, #174); the audit record; what the workspace calls itself — label, purpose, project scope |
 | **Rebuilt** | Every index key; a page's snippet, size, cached keywords and comment counts; the posting list (`PageKeyword`), from each page's current revision; the keyword tallies (`KeywordStat`) — all by the import itself |
 | **Not carried** | A file whose bytes were never uploaded, and a `ready` one whose bytes were gone when the export was told to finish without it (both named in `files-not-carried.json`); the model before the wiki, whose tables are gone (#159); members and the record of who belonged; API keys; the bootstrap; the workspace's `ref`, `treeVersion` and admin count; every other piece of operating state |
 

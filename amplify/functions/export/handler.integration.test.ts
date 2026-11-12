@@ -143,6 +143,8 @@ describe.skipIf(!available)('an export of a whole workspace', () => {
       projectScope: ['alayashiki'],
       describedBy: OWNER,
       describedAt: expect.any(String),
+      // Seeded here, in the default language, which the archive carries (#174).
+      seedLocale: 'en',
     })
     expect(json<unknown[]>(files, 'audit.json')).toEqual([])
   })

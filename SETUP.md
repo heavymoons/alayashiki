@@ -235,9 +235,18 @@ and **Japanese** (`Home`, `規約`, `サーバが決めていること`, `Templa
   member saved at `/account`, or English if they saved none. A browser's language is not used —
   an MCP connection has no browser. So choose the language at `/account` before issuing the first
   key, if you want Japanese.
-- **It is kept on the `Workspace` row as `seedLocale`**, before the first page is written. If
-  seeding stops halfway, the next connection carries on in the same language, whoever it is — the
-  six pages are never a mix of two.
+- **It is kept on the `Workspace` row as `seedLocale`**, before the first page is written, and an
+  export carries it in `workspace.json`. If seeding stops halfway, the next connection carries on in
+  the same language, whoever it is — the six pages are never a mix of two.
+- **Pages already there come first.** A seeding that stopped before the language was kept — any
+  from before this version, which were all Japanese, or one imported from an archive that does not
+  carry the language — is finished in the set its pages belong to: a title only one set has, or a
+  `Home` that links one set's pages.
+- **When it cannot tell without guessing, it makes nothing.** Pages from both sets, a kept language
+  that disagrees with the pages there or is not `en` or `ja`, or no `Workspace` row: no page is
+  made, the log says `seeds.locale_refused` and why, and every later connection says the same until
+  a person finishes the pages by hand or sets `seedLocale` on the `Workspace` row to the right
+  language.
 - **Nothing is ever overwritten.** A page somebody wrote first under one of those titles is kept.
   A workspace that finished seeding before this existed is not asked which language it is in, and
   nothing in it changes. There is no switch to change the language later: the pages are the
