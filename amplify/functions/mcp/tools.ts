@@ -108,7 +108,7 @@ const readPageDocument = `query ReadPage(${REF_VARIABLES}, $revisionId: String, 
     filesCursor: $filesCursor, actorId: $actorId) {
     pageId type status title issueNumber keywords currentRevisionId revisionId
     revisionTitle revisionType revisionCreatedAt revisionCreatedByActorId
-    content contentBytes createdAt updatedAt createdByActorId lastEditedByActorId deletedAt
+    content contentBytes commentsSinceBody createdAt updatedAt createdByActorId lastEditedByActorId deletedAt
     activeComments { commentId commentSk body createdAt createdByActorId createdByAgent postedWithRevisionId }
     commentsCursor hiddenCommentCount hiddenCommentsReadWith indexed
     files { fileId name contentType sizeBytes status createdAt readyAt createdByActorId createdByAgent }
@@ -133,7 +133,7 @@ const commentOnPageDocument = `mutation CommentOnPage(${REF_VARIABLES}, $body: S
   $actorId: String, $agent: String, $withLately: Boolean) {
   commentOnPage(${REF_ARGUMENTS}, body: $body, status: $status, actorId: $actorId, agent: $agent,
     withLately: $withLately) {
-    pageId commentId commentSk updatedAt
+    pageId commentId commentSk updatedAt commentsSinceBody fold
     ${PAGE_LATELY}
   }
 }`
@@ -346,6 +346,8 @@ export const tools: Tool[] = [
       'are more, the answer carries filesCursor: pass it back to read the files after the last one ' +
       'returned; the body comes again with them, and the comments from the start unless commentsCursor is ' +
       "passed too. A cursor is bound to the page it came from; another page's is refused as invalid:. " +
+      'commentsSinceBody counts the active comments posted after the current body was written: when ' +
+      'it is more than a few, the body may be out of date, and what those comments say is the latest. ' +
       'Hidden comments are ' +
       'not shown here — hiddenCommentCount says how many there are, and page_history reads them, ' +
       'bodies and all. ' +
@@ -432,7 +434,10 @@ export const tools: Tool[] = [
     description:
       'Add a comment to a page: progress on an issue, a question, a finding on the way to the body. ' +
       'Comments never conflict — no revision to read first and nothing to retry — which is why the ' +
-      'running account of work goes here rather than into the body. A comment links nothing: its ' +
+      'running account of work goes here rather than into the body. The answer counts the active ' +
+      'comments since the body was last written (commentsSinceBody), and once they pile up, or the page ' +
+      'is closed past them, says so in fold: bring the body up to date with write_page and ' +
+      'resolvesComments when what they say has settled. A comment links nothing: its ' +
       '[[keyword]] and #12 are not indexed, since pages_linking finds what current bodies link — so ' +
       'a link others should find this page by goes in the body. ' +
       NAME_ONE +

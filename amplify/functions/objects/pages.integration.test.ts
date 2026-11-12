@@ -1,6 +1,6 @@
 import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb'
 import type { QueryCommandInput } from '@aws-sdk/lib-dynamodb'
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import {
   DRIVE_PAGE_SIZE,
@@ -1063,5 +1063,91 @@ describe.skipIf(!available)('a link in a comment', () => {
     const nowByIssue = (await query('pagesLinking', { keyword: `#${target.issueNumber}` })) as unknown as Linking
     expect(nowByKeyword.pages.map((page) => page.pageId)).toEqual([linking.pageId])
     expect(nowByIssue.pages.map((page) => page.pageId)).toEqual([linking.pageId])
+  })
+})
+
+/**
+ * Progress piling up past a body that no longer says what is true (#176):
+ * real issues were read with five and ten comments past a body written once.
+ * The server counts them and, when they pile up, suggests folding them in —
+ * it never edits, and never refuses.
+ */
+describe.skipIf(!available)('comments past the body', () => {
+  type Commented = { commentSk: string; commentsSinceBody: number | null; fold?: string | null }
+  type Read = { currentRevisionId: string; commentsSinceBody?: number | null }
+  const comment = (pageId: string, body: string, status?: string) =>
+    mutate('commentOnPage', { pageId, body, ...(status ? { status } : {}) }) as unknown as Promise<Commented>
+  const read = (pageId: string, revisionId?: string) =>
+    query('readPage', { pageId, ...(revisionId ? { revisionId } : {}) }) as unknown as Promise<Read>
+
+  it('counts only the active comments after the current body, and suggests folding from the third', async () => {
+    const page = await create(unique('fold'), 'the plan', 'issue')
+    expect((await read(page.pageId)).commentsSinceBody).toBe(0)
+
+    const first = await comment(page.pageId, 'did one thing')
+    expect(first).toMatchObject({ commentsSinceBody: 1 })
+    expect(first.fold ?? undefined).toBeUndefined()
+    expect((await comment(page.pageId, 'did another')).fold ?? undefined).toBeUndefined()
+    const third = await comment(page.pageId, 'and a third')
+    expect(third.commentsSinceBody).toBe(3)
+    expect(third.fold).toMatch(/^3 active comments have come since this page's body was last written/)
+    expect(third.fold).toMatch(/resolvesComments/)
+    expect((await read(page.pageId)).commentsSinceBody).toBe(3)
+
+    // Folded in: the body is written again, with its summary, and two of them hidden.
+    const edited = (await mutate('writePage', {
+      pageId: page.pageId,
+      expectedRevisionId: page.revisionId,
+      content: 'the plan, as it now stands',
+      comment: 'took in the progress so far',
+      resolvesComments: [first.commentSk],
+    })) as unknown as { revisionId: string }
+    // The summary posted with the revision is not past it; the comments before it are not either.
+    expect((await read(page.pageId)).commentsSinceBody).toBe(0)
+    expect((await comment(page.pageId, 'after the fold'))).toMatchObject({ commentsSinceBody: 1 })
+
+    // An older revision is not the body the comments moved past.
+    expect((await read(page.pageId, page.revisionId)).commentsSinceBody ?? undefined).toBeUndefined()
+    expect((await read(page.pageId, edited.revisionId)).commentsSinceBody).toBe(1)
+  })
+
+  it('does not count a hidden comment', async () => {
+    const page = await create(unique('fold hidden'), 'body')
+    const kept = await comment(page.pageId, 'one')
+    await comment(page.pageId, 'two')
+    await mutate('setCommentStatus', { pageId: page.pageId, commentSks: [kept.commentSk], status: 'inactive' })
+    expect((await read(page.pageId)).commentsSinceBody).toBe(1)
+  })
+
+  it('says so when an issue is closed past comments its body never took in', async () => {
+    const page = await create(unique('fold closing'), 'the plan', 'issue')
+    await comment(page.pageId, 'progress')
+    const closed = await comment(page.pageId, 'done: it worked', 'inactive')
+    expect(closed.commentsSinceBody).toBe(2)
+    expect(closed.fold).toMatch(/^2 active comments came after this page's body was last written, and the page is now closed/)
+  })
+
+  it('answers the comment without the count when the count cannot be had, and logs why', async () => {
+    const page = await create(unique('fold failing'), 'body')
+    proxy.onRequest = (event) => {
+      if (event.operation === 'Query' && event.body?.Select === 'COUNT') {
+        return { status: 400, type: 'com.amazonaws.dynamodb.v20120810#ValidationException', message: 'injected' }
+      }
+      return undefined
+    }
+    const errors: string[] = []
+    const spy = vi.spyOn(console, 'error').mockImplementation((line: unknown) => {
+      errors.push(String(line))
+    })
+    try {
+      const answered = await comment(page.pageId, 'still posted')
+      expect(answered.commentSk).toBeTruthy()
+      expect(answered.commentsSinceBody).toBeNull()
+      expect(answered.fold ?? undefined).toBeUndefined()
+    } finally {
+      spy.mockRestore()
+      proxy.onRequest = undefined
+    }
+    expect(errors.some((line) => line.includes('page.comments_since_body_failed'))).toBe(true)
   })
 })

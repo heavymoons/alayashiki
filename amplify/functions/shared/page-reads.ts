@@ -77,6 +77,69 @@ export const resolveIssue = (client: DynamoDBDocumentClient, issueNumber: number
 const jsonBytes = (value: unknown): number => utf8ByteLength(JSON.stringify(value))
 
 /**
+ * How many active comments a page has after the given revision was written
+ * (#176): the progress posted since the body last said what is true.
+ *
+ * A count of `byPageActive` past the revision's `createdAt`, so a hidden
+ * comment is not in it, and nothing new is stored. A comment posted with the
+ * revision (`write_page`'s `comment`) has the revision's own time, and the
+ * bound is past every comment at that instant, so it is not counted either.
+ */
+export const activeCommentsAfter = async (
+  client: DynamoDBDocumentClient,
+  pageId: string,
+  revisionCreatedAt: string,
+): Promise<number> => {
+  let count = 0
+  let start: Record<string, unknown> | undefined
+  do {
+    const result = await client.send(
+      new QueryCommand({
+        TableName: table('COMMENT_TABLE'),
+        IndexName: 'byPageActive',
+        KeyConditionExpression: 'activeCommentPk = :pk AND commentSk > :after',
+        ExpressionAttributeValues: {
+          ':pk': activeCommentPk(WORKSPACE_ID, pageId),
+          // `commentSk` is `createdAt#commentId`; this sorts after every one at that instant.
+          ':after': `${revisionCreatedAt}#\uffff`,
+        },
+        Select: 'COUNT',
+        ...(start ? { ExclusiveStartKey: start } : {}),
+      }),
+    )
+    count += result.Count ?? 0
+    start = result.LastEvaluatedKey as Record<string, unknown> | undefined
+  } while (start)
+  return count
+}
+
+/**
+ * The same, for the page as it stands: its current revision's time read
+ * strongly, then the count. For a caller that has not read the revision.
+ */
+export const activeCommentsSinceBody = async (client: DynamoDBDocumentClient, pageId: string): Promise<number> => {
+  const { Item: page } = await client.send(
+    new GetCommand({
+      TableName: table('PAGE_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, pageId },
+      ProjectionExpression: 'currentRevisionId',
+      ConsistentRead: true,
+    }),
+  )
+  if (!page) throw new Error(`page ${pageId} is not there`)
+  const { Item: revision } = await client.send(
+    new GetCommand({
+      TableName: table('PAGE_REVISION_TABLE'),
+      Key: { workspacePageId: workspacePageId(WORKSPACE_ID, pageId), revisionId: String(page.currentRevisionId) },
+      ProjectionExpression: 'createdAt',
+      ConsistentRead: true,
+    }),
+  )
+  if (!revision) throw new Error(`page ${pageId} names a revision that is not there`)
+  return activeCommentsAfter(client, pageId, String(revision.createdAt))
+}
+
+/**
  * A page as it opens: its row, a revision's body, and its active comments —
  * as many of those as fit in `PAGE_READ_BUDGET_BYTES`, and a cursor to the rest.
  *

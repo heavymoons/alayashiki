@@ -1179,6 +1179,11 @@ const schema = a
       revisionCreatedByActorId: a.string(),
       content: a.string().required(),
       contentBytes: a.integer().required(),
+      /**
+       * Active comments posted after the current body was written (#176). Absent
+       * when an older revision was opened, and when it could not be counted.
+       */
+      commentsSinceBody: a.integer(),
       createdAt: a.string(),
       updatedAt: a.string().required(),
       createdByActorId: a.string(),
@@ -1236,6 +1241,10 @@ const schema = a
       commentId: a.string().required(),
       commentSk: a.string().required(),
       updatedAt: a.string().required(),
+      /** Active comments after the current body, this one included (#176). Absent when it could not be counted. */
+      commentsSinceBody: a.integer(),
+      /** A suggestion to fold them into the body, once there are enough or the page was closed past them. */
+      fold: a.string(),
       lately: a.ref('PageLately'),
     }),
 

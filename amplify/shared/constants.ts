@@ -575,6 +575,16 @@ export const MAX_PAGE_CONTENT_BYTES = 384 * 1024
 export const MAX_COMMENT_BYTES = 64 * 1024
 
 /**
+ * How many active comments after a page's current revision before
+ * `comment_on_page` suggests folding them into the body (#176).
+ *
+ * A rule of thumb, from what real use showed: issues read with five and ten
+ * progress comments past a body that had gone out of date. A suggestion, not
+ * a limit — nothing is refused, and the reader decides what has settled.
+ */
+export const FOLD_SUGGESTED_AFTER = 3
+
+/**
  * How much one page read may answer with, measured as serialised JSON: a
  * page opened with its comments, or one call's worth of its history.
  *
