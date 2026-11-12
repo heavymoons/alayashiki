@@ -285,3 +285,83 @@ describe('a record of work, in the rules', () => {
     expect(text).toContain("not a second copy of it — a comment too, on that work's subject")
   })
 })
+
+/**
+ * When a connection offers to reorganise (#187), and when it keeps quiet:
+ * an observation and an offer, only on what was measured, quieted by a
+ * comment on the guide.
+ */
+describe('reorganisationHint', () => {
+  const now = new Date('2026-11-12T12:00:00.000Z')
+  const survey = (args: { unlinked?: number | null; outOf?: number | null; reviewedAt?: string | null; drop?: string }) => ({
+    observedAt: '2026-11-12T11:59:59.000Z',
+    indicators: [
+      { name: 'unlinkedRecentDocuments', value: args.unlinked ?? 17, outOf: args.outOf === undefined ? 20 : args.outOf, items: [] },
+      { name: 'lastReview', value: null, items: args.reviewedAt ? [{ detail: args.reviewedAt }] : [] },
+    ].filter((entry) => entry.name !== args.drop),
+  })
+
+  it('offers it with what it saw, when, from what, and that it is not a task', async () => {
+    const { reorganisationHint } = await import('./guidance')
+    const text = reorganisationHint(survey({}), now)!
+    expect(text.startsWith('## Worth offering\n')).toBe(true)
+    expect(text).toContain('When this connection was made (2026-11-12T11:59:59.000Z), 17 of the 20 most recently changed documents')
+    expect(text).toContain('by keyword tallies that can lag or drift')
+    expect(text).toContain('no review is recorded on the guide to the contents')
+    expect(text).toContain('read survey_wiki and list_pages unlinked first, propose, and edit only what they agree to')
+    expect(text).toContain('This is not a task — if it does not fit, say nothing.')
+    expect(text).toContain('quiets this for 7 days')
+    expect(text).not.toMatch(/chaos|messy|score/i)
+  })
+
+  it('says when the guide was last commented on, if long enough ago', async () => {
+    const { reorganisationHint } = await import('./guidance')
+    expect(reorganisationHint(survey({ reviewedAt: '2026-11-01T00:00:00.000Z' }), now)).toContain(
+      'the guide to the contents was last commented on at 2026-11-01T00:00:00.000Z',
+    )
+  })
+
+  it('keeps quiet within seven days of a comment on the guide', async () => {
+    const { reorganisationHint } = await import('./guidance')
+    expect(reorganisationHint(survey({ reviewedAt: '2026-11-06T12:00:01.000Z' }), now)).toBeUndefined()
+  })
+
+  it('keeps quiet for a small wiki, and when fewer than half are unlinked', async () => {
+    const { reorganisationHint } = await import('./guidance')
+    expect(reorganisationHint(survey({ unlinked: 9, outOf: 9 }), now)).toBeUndefined()
+    expect(reorganisationHint(survey({ unlinked: 9, outOf: 20 }), now)).toBeUndefined()
+    expect(reorganisationHint(survey({ unlinked: 10, outOf: 20 }), now)).toBeDefined()
+  })
+
+  it('keeps quiet when either thing it rests on was not measured, rather than guessing', async () => {
+    const { reorganisationHint } = await import('./guidance')
+    expect(reorganisationHint(survey({ drop: 'unlinkedRecentDocuments' }), now)).toBeUndefined()
+    expect(reorganisationHint(survey({ drop: 'lastReview' }), now)).toBeUndefined()
+    expect(reorganisationHint(survey({ outOf: null }), now)).toBeUndefined()
+    expect(reorganisationHint(undefined, now)).toBeUndefined()
+  })
+
+  it('goes between the open issues and the rules when there is one, and nowhere when not', async () => {
+    const { reorganisationHint, renderInstructions } = await import('./guidance')
+    const hint = reorganisationHint(survey({}), now)!
+    const parts = { issues: { rows: [] }, home: { content: 'home body' }, now }
+    const offered = renderInstructions({ ...parts, hint })
+    expect(offered).toContain(hint)
+    expect(offered.indexOf('## Worth offering')).toBeLessThan(offered.indexOf('## Home'))
+    expect(renderInstructions(parts)).not.toContain('## Worth offering')
+  })
+
+  it('says, when there is no guide at all, that there is nowhere yet to quiet it, and how that changes', async () => {
+    const { reorganisationHint } = await import('./guidance')
+    const { LAST_REVIEW_NO_GUIDE } = await import('./constants')
+    const noGuide = survey({})
+    noGuide.indicators[1] = { name: 'lastReview', value: null, items: [], note: LAST_REVIEW_NO_GUIDE } as never
+    const text = reorganisationHint(noGuide, now)!
+    expect(text).toContain('this wiki has no guide to the contents to record a review on')
+    expect(text).not.toContain('no review is recorded on the guide')
+    expect(text).toContain('There is no page to comment on to quiet this.')
+    expect(text).toContain('"Growing the contents" or "目次の育て方"')
+    expect(text).not.toContain('A comment on the guide (a review, or a decision not to) quiets this')
+  })
+})
+

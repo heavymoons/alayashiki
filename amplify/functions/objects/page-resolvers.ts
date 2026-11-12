@@ -38,6 +38,8 @@ import {
   LATELY_SNIPPET_BYTES,
   PAGE_STATUSES,
   PAGE_TYPES,
+  REORGANISE_HINT_DEADLINE_MS,
+  REORGANISE_HINT_STEPS,
   WORKSPACE_ID,
 } from '../../shared/constants'
 import type { PageStatus, PageType } from '../../shared/constants'
@@ -987,8 +989,14 @@ export const resolvePageField = async (deps: PageResolverDeps, event: PageEvent<
       case 'seedPages':
         return await seedPages(deps, event as unknown as PageEvent<Record<string, unknown>>)
       case 'surveyWiki':
-        // Read only, for any member: what a reorganisation would be proposed from (#181).
-        return await surveyWiki(deps.client)
+        // Read only, for any member: what a reorganisation would be proposed from (#181) —
+        // or, for a connection's hint (#187), just its two steps under a short deadline.
+        return await surveyWiki(
+          deps.client,
+          (event.arguments as { hint?: boolean | null }).hint
+            ? { only: REORGANISE_HINT_STEPS, deadlineMs: REORGANISE_HINT_DEADLINE_MS }
+            : {},
+        )
       case 'requestFileUpload':
         return await requestFileUpload(deps, event as unknown as PageEvent<UploadArgs>)
       case 'fileUrl':

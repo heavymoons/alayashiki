@@ -20,6 +20,7 @@ import { BatchGetCommand, GetCommand, QueryCommand } from '@aws-sdk/lib-dynamodb
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb'
 
 import {
+  LAST_REVIEW_NO_GUIDE,
   PAGE_STATUSES,
   PAGE_TYPES,
   SURVEY_COUNT_PAGES,
@@ -62,6 +63,8 @@ export type SurveyIndicator = {
   complete: boolean
   /** True when the value rests on tallies or an index that can lag or drift. */
   approximate: boolean
+  /** How many things were looked at, when the value counts some of them. */
+  outOf?: number | null
   /** What was read, and how much of it. */
   scope: string
   /** Where the value comes from. */
@@ -109,10 +112,12 @@ const deadlineMs = (): number => {
 
 export const surveyWiki = async (
   client: DynamoDBDocumentClient,
-  bounds: { deadlineMs?: number } = {},
+  bounds: { deadlineMs?: number; only?: readonly string[] } = {},
 ): Promise<WikiSurvey> => {
   const observedAt = new Date().toISOString()
-  const deadline = Date.now() + (bounds.deadlineMs ?? deadlineMs())
+  // A test's own deadline wins when it set one; otherwise the caller's, then the survey's.
+  const overridden = process.env.SURVEY_DEADLINE_MS_OVERRIDE !== undefined
+  const deadline = Date.now() + (overridden ? deadlineMs() : (bounds.deadlineMs ?? deadlineMs()))
   const indicators: SurveyIndicator[] = []
   const notMeasured: SurveyGap[] = []
 
@@ -156,6 +161,8 @@ export const surveyWiki = async (
   }
 
   const step = async (name: string, measure: () => Promise<SurveyIndicator[]>) => {
+    // A caller that asked for some steps gets those and is not charged for the rest.
+    if (bounds.only && !bounds.only.includes(name)) return
     try {
       indicators.push(...(await measure()))
     } catch (error) {
@@ -397,6 +404,7 @@ export const surveyWiki = async (
       {
         name: 'unlinkedRecentDocuments',
         value: unlinked.length,
+        outOf: documents.length,
         complete: true,
         approximate: true,
         scope: `the ${documents.length} most recently changed active documents, of up to ${SURVEY_RECENT_DOCUMENTS}`,
@@ -423,7 +431,7 @@ export const surveyWiki = async (
       { ConsistentRead: true },
     )
     if (guides.length === 0) {
-      return [{ ...base, value: null, note: 'unknown: there is no guide page to record a review on' }]
+      return [{ ...base, value: null, note: LAST_REVIEW_NO_GUIDE }]
     }
     let newest: string | undefined
     for (const guide of guides) {
@@ -456,11 +464,12 @@ export const surveyWiki = async (
     ]
   })
 
-  notMeasured.push(...NOT_MEASURED)
+  if (!bounds.only) notMeasured.push(...NOT_MEASURED)
   // Every field present, null where there is nothing, so the shape does not depend on the step.
   const uniform = indicators.map((entry) => ({
     ...entry,
     note: entry.note ?? null,
+    outOf: entry.outOf ?? null,
     items: entry.items.map((item) => ({ label: item.label, value: item.value ?? null, detail: item.detail ?? null })),
   }))
   return { observedAt, indicators: uniform, notMeasured }

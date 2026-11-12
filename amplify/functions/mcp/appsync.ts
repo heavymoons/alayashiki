@@ -13,7 +13,15 @@ import { SignatureV4 } from '@smithy/signature-v4'
 export const callAppSync = async <T>(
   query: string,
   variables: Record<string, unknown>,
+  /**
+   * Ends the call — the request in flight and any retry still to come — when
+   * it aborts (#188 review). For a read that must never hold up what it rides
+   * on: without it, a hung connection or a run of 5xx answers keeps the
+   * caller waiting through every backoff.
+   */
+  options: { signal?: AbortSignal } = {},
 ): Promise<T> => {
+  const { signal } = options
   const endpoint = process.env.APPSYNC_ENDPOINT
   const region = process.env.AWS_REGION
   if (!endpoint || !region) throw new Error('APPSYNC_ENDPOINT or AWS_REGION is not set')
@@ -44,17 +52,30 @@ export const callAppSync = async <T>(
   // waits longer than the last.
   let response: Response | undefined
   for (let attempt = 0; attempt < 4; attempt += 1) {
+    signal?.throwIfAborted()
     response = await fetch(endpoint, {
       method: 'POST',
       headers: signed.headers as Record<string, string>,
       body,
+      ...(signal ? { signal } : {}),
     })
     if (response.status !== 429 && response.status < 500) break
     const wait = 100 * 2 ** attempt
     console.log(
       JSON.stringify({ event: 'appsync.backoff', status: response.status, attempt, waitMs: wait }),
     )
-    await new Promise((resolve) => setTimeout(resolve, wait))
+    // The pause ends when the call is abandoned, not after it.
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(resolve, wait)
+      signal?.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(timer)
+          reject(signal.reason)
+        },
+        { once: true },
+      )
+    })
   }
 
   if (!response || !response.ok) {

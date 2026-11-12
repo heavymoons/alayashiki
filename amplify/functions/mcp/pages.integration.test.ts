@@ -427,3 +427,82 @@ describe.skipIf(!available)('initialize, against a workspace that has never been
     expect((await tool<Opened>('read_page', { title: 'Home' })).content).toBe(HOME)
   })
 })
+
+/**
+ * The offer to reorganise (#187), as a connection receives it: there when
+ * enough recent documents have nothing linking them and nobody has recorded a
+ * review lately, gone once somebody comments on the guide, and never the
+ * reason a connection fails.
+ */
+describe.skipIf(!available)('initialize, offering to reorganise', () => {
+  const connect = async () =>
+    (
+      (await dispatch(
+        { jsonrpc: '2.0', id: (ids += 1), method: 'initialize', params: {} },
+        caller,
+        'req-mcp-hint',
+        Number.POSITIVE_INFINITY,
+      )) as { result: { instructions: string } }
+    ).result.instructions
+
+  it('offers it when most recent documents have nothing linking them, and keeps quiet after a comment on the guide', async () => {
+    for (let n = 0; n < 12; n += 1) await tool('write_page', { title: `Loose note ${n} ${Date.now()}`, content: 'a note' })
+    const offered = await connect()
+    expect(offered).toContain('## Worth offering')
+    expect(offered).toMatch(/of the 20 most recently changed documents had no page linking them, by keyword tallies that can lag or drift/)
+    expect(offered).toContain('This is not a task — if it does not fit, say nothing.')
+    expect(offered.indexOf('## Worth offering')).toBeLessThan(offered.indexOf(HOME_DELIMITER))
+    expect(Buffer.byteLength(offered, 'utf8')).toBeLessThanOrEqual(16_384)
+
+    const guide = await tool<Opened & { pageId: string }>('read_page', { title: 'Growing the contents' })
+    await tool('comment_on_page', { pageId: guide.pageId, body: 'reviewed: leaving the notes as they are for now' })
+    const quiet = await connect()
+    expect(quiet).not.toContain('## Worth offering')
+  })
+
+  it('connects without it when the reads it rests on fail', async () => {
+    const before = callAppSync.getMockImplementation()!
+    callAppSync.mockImplementation(async (document: string, variables: Record<string, unknown>) => {
+      if (document.includes('query SurveyHint')) throw new Error('injected')
+      return before(document, variables)
+    })
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const instructions = await connect()
+      expect(instructions).not.toContain('## Worth offering')
+      expect(instructions).toContain(HOME_DELIMITER)
+      expect(spy.mock.calls.some(([line]) => String(line).includes('mcp.hint_failed'))).toBe(true)
+    } finally {
+      spy.mockRestore()
+      callAppSync.mockImplementation(before)
+    }
+  })
+
+  it('connects on time and without it when the hint call hangs, abandoning that call', async () => {
+    const before = callAppSync.getMockImplementation()!
+    const signals: AbortSignal[] = []
+    callAppSync.mockImplementation(async (document: string, variables: Record<string, unknown>, options?: { signal?: AbortSignal }) => {
+      if (document.includes('query SurveyHint')) {
+        if (options?.signal) signals.push(options.signal)
+        // A hung endpoint that ignores its signal: only the race can end the wait.
+        return new Promise(() => {})
+      }
+      return before(document, variables)
+    })
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const began = Date.now()
+    try {
+      const instructions = await connect()
+      expect(Date.now() - began).toBeLessThan(4_000)
+      expect(instructions).not.toContain('## Worth offering')
+      expect(instructions).toContain(HOME_DELIMITER)
+      expect(signals).toHaveLength(1)
+      expect(signals[0]!.aborted).toBe(true)
+      expect(spy.mock.calls.some(([line]) => String(line).includes('mcp.hint_failed') && String(line).includes('"abandoned":true'))).toBe(true)
+    } finally {
+      spy.mockRestore()
+      callAppSync.mockImplementation(before)
+    }
+  })
+})
+

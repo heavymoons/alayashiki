@@ -647,6 +647,36 @@ export const UNLINKED_PAGE_SIZE = 25
 export const UNLINKED_DEADLINE_MS = 3_000
 
 /**
+ * When a connection's instructions offer a reorganisation (#187), and when they
+ * keep quiet. Rules of thumb, to be tuned from use, never a verdict:
+ *
+ * - at least `MIN_DOCUMENTS` recent documents were read, so a new wiki with
+ *   three pages is not told it needs tidying;
+ * - at least `SHARE` of them had nothing linking them — real use had 17 of 20;
+ * - and nobody has commented on the guide to the contents in the last
+ *   `QUIET_DAYS`, which is where the guide asks a review to be recorded: a
+ *   review, or a decision not to, quiets it for that long. A quiet spell after
+ *   a review, not a schedule.
+ *
+ * Read under its own short deadline beside the other connection reads; out of
+ * time or failing, nothing is said.
+ */
+export const REORGANISE_HINT_MIN_DOCUMENTS = 10
+export const REORGANISE_HINT_SHARE = 0.5
+export const REORGANISE_HINT_QUIET_DAYS = 7
+export const REORGANISE_HINT_DEADLINE_MS = 1_000
+/**
+ * The whole hint call from the MCP side — signing, the request, AppSync and
+ * the resolver's own second, and any retry — after which it is abandoned and
+ * the connection goes on without the offer (#188 review).
+ */
+export const REORGANISE_HINT_CALL_MS = 1_500
+/** How `lastReview` says there is no guide page to comment on (#188 review), so the hint can tell that from "no review yet". */
+export const LAST_REVIEW_NO_GUIDE = 'unknown: there is no guide page to record a review on'
+/** The survey steps the hint reads, and no others. */
+export const REORGANISE_HINT_STEPS = ['unlinkedRecentDocuments', 'lastReview'] as const
+
+/**
  * How much one page read may answer with, measured as serialised JSON: a
  * page opened with its comments, or one call's worth of its history.
  *
