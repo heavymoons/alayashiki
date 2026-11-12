@@ -251,67 +251,55 @@ export const activeCommentsSinceBody = async (
  *
  * Two things a writer cannot see from the page they are writing:
  *
- * - **Its subject may already have pages.** Each keyword it links that at
- *   least `PLACEMENT_SHARED_AFTER` other pages already link is named, with
- *   the newest of them by title: a record of work belongs as a comment on
- *   that subject's document, and a subject written twice belongs in one page.
+ * - **Its subject may already have pages.** A keyword it links that at least
+ *   `PLACEMENT_SHARED_AFTER` other pages already link is named, with the
+ *   newest of them by title: a record of work belongs as a comment on that
+ *   subject's document, and a subject written twice belongs in one page.
  *   Real use had twenty one-off records under a repository keyword.
  * - **Nothing leads to it.** A page no other page links is found only by
  *   search, so it is said, with where a line for it goes.
  *
- * Read from `KeywordStat` and the posting list — tallies the write itself
- * moves when it is indexed, which is why `indexed` says whether this page is
- * in them — under one deadline, like the comment count: it rides on a write
- * that has committed, and must not be what times it out.
+ * **Every claim is read from the posting list, never from a tally** (#180
+ * review). `KeywordStat` is moved after a write by a step that logs and
+ * carries on when it fails, and may have taken some of a page's keywords and
+ * not others, whatever the write reported as `indexed`; so whether this page
+ * is in a count cannot be known from the count. The tally only chooses which
+ * few keywords to look at. The claim is the posting rows themselves —
+ * this page's own and deleted pages' left out — which are what pages_linking
+ * reads, and it is said as that: an exact number only when the rows ran out
+ * inside the read, "at least" when the read stopped first.
+ *
+ * Under one deadline, like the comment count: it rides on a write that has
+ * committed, and must not be what times it out.
  */
 export const placementOf = async (
   client: DynamoDBDocumentClient,
-  page: { pageId: string; title: string; keywords: readonly string[]; indexed: boolean },
+  page: { pageId: string; title: string; keywords: readonly string[] },
   bounds: { deadline?: number } = {},
 ): Promise<string | undefined | null> => {
   const deadline = deadlineOf(bounds)
   const titleKeyword = normalizeName(page.title)
   const linked = page.keywords.filter((keyword) => keyword !== titleKeyword).slice(0, PLACEMENT_KEYWORDS_READ)
-  const keys = [titleKeyword, ...linked].map((keyword) => ({ workspaceId: WORKSPACE_ID, keyword }))
-  const stats = await beforeDeadline(deadline, (abortSignal) =>
-    client.send(
-      new BatchGetCommand({ RequestItems: { [table('KEYWORD_STAT_TABLE')]: { Keys: keys, ConsistentRead: true } } }),
-      { abortSignal },
-    ),
-  )
-  if (stats === OUT_OF_TIME) return null
-  if (Object.keys(stats.UnprocessedKeys ?? {}).length > 0) return null
-  const countOf = new Map(
-    (stats.Responses?.[table('KEYWORD_STAT_TABLE')] ?? []).map((row) => [String(row.keyword), Number(row.count ?? 0)]),
-  )
-  // What other pages do: this page's own links are in the tallies once it is indexed.
-  const others = (keyword: string, linksIt: boolean) =>
-    (countOf.get(keyword) ?? 0) - (page.indexed && linksIt ? 1 : 0)
 
-  const shared = linked
-    .map((keyword) => ({ keyword, pages: others(keyword, true) }))
-    .filter((entry) => entry.pages >= PLACEMENT_SHARED_AFTER)
-    .sort((a, b) => b.pages - a.pages)
-    .slice(0, PLACEMENT_KEYWORDS_SHOWN)
-
-  const said: string[] = []
-  for (const entry of shared) {
+  /** The other live pages the posting list says link a keyword, newest first, read up to `want` of them. */
+  const linking = async (keyword: string, want: number) => {
     const rows = await beforeDeadline(deadline, (abortSignal) =>
       client.send(
         new QueryCommand({
           TableName: table('PAGE_KEYWORD_TABLE'),
           IndexName: 'byKeyword',
           KeyConditionExpression: 'keywordPk = :pk',
-          ExpressionAttributeValues: { ':pk': keywordPk(WORKSPACE_ID, entry.keyword) },
+          ExpressionAttributeValues: { ':pk': keywordPk(WORKSPACE_ID, keyword) },
           ScanIndexForward: false,
-          Limit: PLACEMENT_TITLES_SHOWN + 1,
+          // This page's own row may be among them, so one more than wanted.
+          Limit: want + 1,
         }),
         { abortSignal },
       ),
     )
-    if (rows === OUT_OF_TIME) return null
-    const ids = (rows.Items ?? []).map((row) => String(row.pageId)).filter((id) => id !== page.pageId)
-    let titles: string[] = []
+    if (rows === OUT_OF_TIME) return OUT_OF_TIME
+    const ids = [...new Set((rows.Items ?? []).map((row) => String(row.pageId)))].filter((id) => id !== page.pageId)
+    let live: Item[] = []
     if (ids.length > 0) {
       const found = await beforeDeadline(deadline, (abortSignal) =>
         client.send(
@@ -326,17 +314,48 @@ export const placementOf = async (
           { abortSignal },
         ),
       )
-      if (found === OUT_OF_TIME) return null
+      if (found === OUT_OF_TIME) return OUT_OF_TIME
+      // A key left unprocessed is a page not known to be live: the count is then not known either.
+      if (Object.keys(found.UnprocessedKeys ?? {}).length > 0) return OUT_OF_TIME
       const byId = new Map((found.Responses?.[table('PAGE_TABLE')] ?? []).map((row) => [String(row.pageId), row]))
-      titles = ids
-        .map((id) => byId.get(id))
-        .filter((row): row is Item => row !== undefined && row.deletedAt === undefined)
-        .map((row) => JSON.stringify(String(row.title)))
-        .slice(0, PLACEMENT_TITLES_SHOWN)
+      live = ids.map((id) => byId.get(id)).filter((row): row is Item => row !== undefined && row.deletedAt === undefined)
     }
-    said.push(
-      `${entry.pages} other pages already link [[${entry.keyword}]]${titles.length > 0 ? ` (newest: ${titles.join(', ')})` : ''}.`,
+    // Ran out inside the read only when nothing was left past it.
+    return { pages: live, exhausted: rows.LastEvaluatedKey === undefined }
+  }
+
+  // The tally, to choose which keywords are worth a read, and nothing more.
+  let ranked = linked
+  if (linked.length > PLACEMENT_KEYWORDS_SHOWN) {
+    const stats = await beforeDeadline(deadline, (abortSignal) =>
+      client.send(
+        new BatchGetCommand({
+          RequestItems: {
+            [table('KEYWORD_STAT_TABLE')]: { Keys: linked.map((keyword) => ({ workspaceId: WORKSPACE_ID, keyword })) },
+          },
+        }),
+        { abortSignal },
+      ),
     )
+    if (stats === OUT_OF_TIME) return null
+    const tally = new Map(
+      (stats.Responses?.[table('KEYWORD_STAT_TABLE')] ?? []).map((row) => [String(row.keyword), Number(row.count ?? 0)]),
+    )
+    ranked = [...linked].sort((a, b) => (tally.get(b) ?? 0) - (tally.get(a) ?? 0))
+  }
+
+  const said: string[] = []
+  const want = Math.max(PLACEMENT_SHARED_AFTER, PLACEMENT_TITLES_SHOWN) * 2
+  let named = 0
+  for (const keyword of ranked.slice(0, PLACEMENT_KEYWORDS_SHOWN + 1)) {
+    if (named >= PLACEMENT_KEYWORDS_SHOWN) break
+    const found = await linking(keyword, want)
+    if (found === OUT_OF_TIME) return null
+    if (found.pages.length < PLACEMENT_SHARED_AFTER) continue
+    named += 1
+    const titles = found.pages.slice(0, PLACEMENT_TITLES_SHOWN).map((row) => JSON.stringify(String(row.title)))
+    const howMany = found.exhausted ? `${found.pages.length}` : `at least ${found.pages.length}`
+    said.push(`pages_linking finds ${howMany} other pages linking [[${keyword}]] (newest: ${titles.join(', ')}).`)
   }
   if (said.length > 0) {
     said.push(
@@ -345,11 +364,15 @@ export const placementOf = async (
         ' work leaves the subject in pieces nobody indexes.',
     )
   }
-  if (titleKeyword !== normalizeName('Home') && others(titleKeyword, page.keywords.includes(titleKeyword)) <= 0) {
-    said.push(
-      'Nothing links this page yet, so only a search finds it: add a line for it to Home, or to the index page' +
-        ' for its area.',
-    )
+  if (titleKeyword !== normalizeName('Home')) {
+    const toIt = await linking(titleKeyword, 1)
+    if (toIt === OUT_OF_TIME) return null
+    if (toIt.pages.length === 0 && toIt.exhausted) {
+      said.push(
+        'pages_linking finds no page linking this one yet, so only a search finds it: add a line for it to Home,' +
+          ' or to the index page for its area.',
+      )
+    }
   }
   return said.length > 0 ? said.join(' ') : undefined
 }

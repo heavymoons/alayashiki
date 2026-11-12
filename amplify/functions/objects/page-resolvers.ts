@@ -513,7 +513,6 @@ const writePage = async (deps: PageResolverDeps, event: PageEvent<WriteArgs>) =>
               pageId: created.pageId,
               title: args.title,
               keywords: extractKeywords(args.content ?? ''),
-              indexed: created.indexed,
             })
           : undefined
       return { ...created, created: true, ...(placement !== undefined ? { placement } : {}) }
