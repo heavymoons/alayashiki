@@ -2,8 +2,12 @@ import { describe, expect, it } from 'vitest'
 
 import { normalizeName } from '../keys'
 import { utf8ByteLength } from '../content'
+import { SUPPORTED_LOCALES } from '../decisions'
 import { extractKeywords, keywordRefusal } from '../wikitext'
-import { SEED_PAGES } from './index'
+import { DEFAULT_SEED_LOCALE, SEED_PAGES, SEED_SETS } from './index'
+
+const JA = SEED_SETS.ja
+const EN = SEED_SETS.en
 
 /**
  * The seed pages, as the rules that will write them see them.
@@ -13,9 +17,102 @@ import { SEED_PAGES } from './index'
  * connection. So the rules are checked here, where a bad seed fails a test,
  * rather than in a workspace, where it fails quietly into a log.
  */
-describe('the seed pages', () => {
+describe.each(SUPPORTED_LOCALES.map((locale) => [locale] as const))('the %s seed set (#174)', (locale) => {
+  const set = SEED_SETS[locale]
+  const titles = new Set(set.map((page) => normalizeName(page.title)))
+  const home = set[0]!
+
+  it('has six pages, Home first, under the titles the server and the screens read', () => {
+    expect(set).toHaveLength(6)
+    expect(home.title).toBe('Home')
+    expect(set.map((page) => page.title)).toContain('Template:issue')
+    expect(new Set(set.map((page) => normalizeName(page.title))).size).toBe(6)
+  })
+
+  it('keeps Home well inside what initialize can deliver, and under the 3 KB the guide reviews at', () => {
+    expect(utf8ByteLength(home.content)).toBeLessThan(3 * 1024)
+  })
+
+  it('has bodies the page rules accept', () => {
+    for (const page of set) {
+      expect({ title: page.title, refused: keywordRefusal(extractKeywords(page.content)) }).toEqual({
+        title: page.title,
+        refused: null,
+      })
+    }
+  })
+
+  it('links only its own titles, so no example and no other language leaks into the index', () => {
+    for (const page of set) {
+      const stray = extractKeywords(page.content).filter((keyword) => !titles.has(keyword))
+      expect({ title: page.title, stray }).toEqual({ title: page.title, stray: [] })
+    }
+  })
+
+  it('leads from Home to all the others', () => {
+    const linked = new Set(extractKeywords(home.content))
+    for (const page of set.slice(1)) expect(linked).toContain(normalizeName(page.title))
+  })
+
+  it('keeps every page well short of the size its rules ask pages to stay under', () => {
+    for (const page of set) expect(utf8ByteLength(page.content)).toBeLessThan(30 * 1024)
+  })
+})
+
+/**
+ * The two sets are one set of pages in two languages (#174): the same six
+ * roles in the same order, each page linking the same pages as its
+ * counterpart — read through the pairing of titles — and saying the same
+ * things the server enforces. A translation that dropped a link, or a section,
+ * would leave one language's workspaces with less than the other's.
+ */
+describe('the English and Japanese sets', () => {
+  const pairs = new Map(EN.map((page, index) => [normalizeName(page.title), normalizeName(JA[index]!.title)]))
+
+  it('link the same pages, page for page', () => {
+    for (const [index, en] of EN.entries()) {
+      const translated = extractKeywords(en.content).map((keyword) => pairs.get(keyword) ?? keyword)
+      expect({ title: en.title, links: new Set(translated) }).toEqual({
+        title: en.title,
+        links: new Set(extractKeywords(JA[index]!.content)),
+      })
+    }
+  })
+
+  it('have the same sections, page for page', () => {
+    const headings = (content: string) => content.split('\n').filter((line) => /^#{1,6} /.test(line)).length
+    for (const [index, en] of EN.entries()) {
+      expect({ title: en.title, headings: headings(en.content) }).toEqual({
+        title: en.title,
+        headings: headings(JA[index]!.content),
+      })
+    }
+  })
+
+  it('show the same code, page for page: tool names, fields, prefixes and examples are not translated', () => {
+    const tokens = (content: string) =>
+      [...content.matchAll(/`([^`\n]+)`/g)]
+        .map((match) => match[1]!)
+        .filter((token) => /^[\x20-\x7e]+$/.test(token))
+        .sort()
+    for (const [index, en] of EN.entries()) {
+      const ja = JA[index]!
+      expect({ title: en.title, code: tokens(en.content).filter((token) => tokens(ja.content).includes(token)) }).toEqual({
+        title: en.title,
+        code: tokens(ja.content),
+      })
+    }
+  })
+
+  it('default to English, which is what SEED_PAGES is', () => {
+    expect(DEFAULT_SEED_LOCALE).toBe('en')
+    expect(SEED_PAGES).toBe(EN)
+  })
+})
+
+describe('the Japanese seed pages', () => {
   it('are the five #117 §5.1 names and the table-of-contents guide (#169), Home first', () => {
-    expect(SEED_PAGES.map((page) => page.title)).toEqual([
+    expect(JA.map((page) => page.title)).toEqual([
       'Home',
       '規約',
       'サーバが決めていること',
@@ -28,7 +125,7 @@ describe('the seed pages', () => {
   it('keep Home well inside what initialize can deliver', () => {
     // Home is handed to every connection inside the instructions' byte budget
     // (#123 §3); what does not fit is cut. Kept under 4 KiB so it arrives whole.
-    const home = SEED_PAGES.find((page) => page.title === 'Home')!
+    const home = JA.find((page) => page.title === 'Home')!
     expect(utf8ByteLength(home.content)).toBeLessThan(4 * 1024)
     // And under the 3 KB the guide gives as the point to review it at (#169):
     // a seed that starts past its own threshold tells the reader to fix it.
@@ -36,7 +133,7 @@ describe('the seed pages', () => {
   })
 
   it('have bodies the page rules accept', () => {
-    for (const page of SEED_PAGES) {
+    for (const page of JA) {
       expect({ title: page.title, refused: keywordRefusal(extractKeywords(page.content)) }).toEqual({
         title: page.title,
         refused: null,
@@ -54,8 +151,8 @@ describe('the seed pages', () => {
    * this is what notices one that did not.
    */
   it('link only each other, so no example leaks into the index', () => {
-    const titles = new Set(SEED_PAGES.map((page) => normalizeName(page.title)))
-    for (const page of SEED_PAGES) {
+    const titles = new Set(JA.map((page) => normalizeName(page.title)))
+    for (const page of JA) {
       const stray = extractKeywords(page.content).filter((keyword) => !titles.has(keyword))
       expect({ title: page.title, stray }).toEqual({ title: page.title, stray: [] })
     }
@@ -66,9 +163,9 @@ describe('the seed pages', () => {
    * (#169): no category is listed before there is something in it.
    */
   it('list in Home’s contents only pages that are there', () => {
-    const home = SEED_PAGES.find((page) => page.title === 'Home')!
+    const home = JA.find((page) => page.title === 'Home')!
     const contents = home.content.split('## 目次')[1]!.split('\n## ')[0]!
-    const titles = new Set(SEED_PAGES.map((page) => normalizeName(page.title)))
+    const titles = new Set(JA.map((page) => normalizeName(page.title)))
     const listed = extractKeywords(contents)
     expect(listed.length).toBeGreaterThan(0)
     expect(listed.filter((keyword) => !titles.has(keyword))).toEqual([])
@@ -80,7 +177,7 @@ describe('the seed pages', () => {
    * something, noticing a duplicate or something stale.
    */
   it('tell, in Home, when to read the guide and update the contents', () => {
-    const home = SEED_PAGES.find((page) => page.title === 'Home')!
+    const home = JA.find((page) => page.title === 'Home')!
     const said = home.content.split('\n').find((line) => line.includes('[[目次の育て方]]') && line.includes('読み'))
     expect(said).toBeDefined()
     expect(said).toMatch(/ページを足/)
@@ -93,7 +190,7 @@ describe('the seed pages', () => {
    * guide must not count it all as broken links (#169 review).
    */
   it('do not count every wanted keyword as a broken link', () => {
-    const guide = SEED_PAGES.find((page) => page.title === '目次の育て方')!.content
+    const guide = JA.find((page) => page.title === '目次の育て方')!.content
     expect(guide).toMatch(/全部がリンク切れではありません/)
     for (const prefix of ['repo:', 'url:', 'project:', 'topic:']) expect(guide).toContain(prefix)
     const measure = guide.split('## 効いているかを確かめる')[1]!
@@ -101,27 +198,27 @@ describe('the seed pages', () => {
   })
 
   it('keep the guide inside the page rules and well short of the size it asks pages to stay under', () => {
-    const guide = SEED_PAGES.find((page) => page.title === '目次の育て方')!
+    const guide = JA.find((page) => page.title === '目次の育て方')!
     expect(utf8ByteLength(guide.content)).toBeLessThan(30 * 1024)
     expect(guide.content).toContain('[[Template:主題]]')
   })
 
   it('lead from Home to all the others', () => {
-    const home = SEED_PAGES.find((page) => page.title === 'Home')!
+    const home = JA.find((page) => page.title === 'Home')!
     const linked = new Set(extractKeywords(home.content))
-    for (const page of SEED_PAGES.slice(1)) expect(linked).toContain(normalizeName(page.title))
+    for (const page of JA.slice(1)) expect(linked).toContain(normalizeName(page.title))
   })
 
   it('say, in the rules, how to write another tracker’s number without linking an issue here (#170)', () => {
-    const rules = SEED_PAGES.find((page) => page.title === '規約')!
+    const rules = JA.find((page) => page.title === '規約')!
     expect(rules.content).toContain('`owner/repo#12`')
     expect(extractKeywords(rules.content).filter((keyword) => keyword.startsWith('#'))).toEqual([])
   })
 
   it('say that a link in a comment is not indexed, and put links meant to be found in the body (#170)', () => {
-    const server = SEED_PAGES.find((page) => page.title === 'サーバが決めていること')!
+    const server = JA.find((page) => page.title === 'サーバが決めていること')!
     expect(server.content).toContain('コメントの中の `[[...]]` と `#12` は、索引されません。')
-    const rules = SEED_PAGES.find((page) => page.title === '規約')!
+    const rules = JA.find((page) => page.title === '規約')!
     expect(rules.content).not.toContain('本文かコメントに書きます**（')
     expect(rules.content).toContain('コメントの中のリンクは索引されません。')
   })

@@ -18,21 +18,18 @@ import {
   type StoredDraft,
 } from '@/lib/edit'
 import { GuardedLink, useLeaveGuard } from '@/lib/leave-guard'
-import { useT } from '@/lib/locale'
+import { useLocale, useT } from '@/lib/locale'
 import { PageEditor } from '@/lib/page-editor'
 import { pageHref, refusalOf } from '@/lib/pages'
-import { templateSkeleton } from '@/lib/template'
+import { templateSkeleton, templateTitles } from '@/lib/template'
 import { useViewer } from '@/lib/viewer'
 
-/**
- * The page each type starts from (#129 §1b-2 5). Seeded pages, written by the
- * workspace like any other: when one is missing or empty, the new page is too.
+/*
+ * The page each type starts from (#129 §1b-2 5) is a seeded page, written by
+ * the workspace like any other: when it is missing or empty, the new page is
+ * too. Its titles, in the order they are tried, are `templateTitles` (#174).
  * What a new page takes from one is the format in its box (`templateSkeleton`).
  */
-const TEMPLATE: Record<PageType, string> = {
-  issue: 'Template:issue',
-  document: 'Template:主題',
-}
 
 
 export default function NewPageScreen() {
@@ -47,6 +44,7 @@ export default function NewPageScreen() {
 const NewPageBody = () => {
   const viewer = useViewer()
   const t = useT()
+  const locale = useLocale()
   const router = useRouter()
   const params = useSearchParams()
   const asked: PageType = params.get('type') === 'issue' ? 'issue' : 'document'
@@ -90,14 +88,19 @@ const NewPageBody = () => {
       // empty body is not mistaken for what the template holds.
       let content = ''
       try {
-        const { data, errors } = await client.queries.readPage({ title: TEMPLATE[asked] })
-        if (!current()) return
-        if (errors?.length && refusalOf(errors[0]?.message ?? '').code !== 'notFound') {
-          console.error('reading the template failed', errors)
-          setTemplateUnread(true)
-        } else {
-          // What the template holds in its box, not the template page itself (#153).
-          content = templateSkeleton(data?.content ?? '')
+        for (const title of templateTitles(asked, locale)) {
+          const { data, errors } = await client.queries.readPage({ title })
+          if (!current()) return
+          const missing = errors?.length && refusalOf(errors[0]?.message ?? '').code === 'notFound'
+          if (missing) continue
+          if (errors?.length) {
+            console.error('reading the template failed', title, errors)
+            setTemplateUnread(true)
+          } else {
+            // What the template holds in its box, not the template page itself (#153).
+            content = templateSkeleton(data?.content ?? '')
+          }
+          break
         }
       } catch (cause) {
         // Amplify throws, rather than answering errors, when the network or the session fails.
@@ -110,7 +113,7 @@ const NewPageBody = () => {
       setDraft(start)
       setOffer(loadDraft(sessionDrafts(), key))
     })()
-  }, [viewer, asked, askedTitle, key])
+  }, [viewer, asked, askedTitle, key, locale])
 
   useEffect(() => {
     if (!base || !draft || offer) return

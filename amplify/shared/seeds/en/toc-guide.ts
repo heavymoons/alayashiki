@@ -1,0 +1,67 @@
+/**
+ * `Growing the contents`, in English — keeping Home as this workspace's table
+ * of contents, growing index pages as a shallow tree, and reviewing the
+ * structure as it is used. The same page as `../toc-guide.ts` (`目次の育て方`,
+ * #169, #174); the reasoning behind its shape is written there.
+ *
+ * A seed page's first revision. After it is written the page belongs to the
+ * workspace like any other, and nothing here is read again.
+ */
+export const TOC_GUIDE = `How to keep Home as this workspace's table of contents, grow index pages as the pages increase, and now and then review the structure against how it is used. The steps are rules, so if they do not fit, rewrite this page. Every number here is a rule of thumb.
+
+## Shape
+
+- **Home → index pages → subject documents** is the basic shape, two steps deep. Put an index under an index at most one level further.
+  - Why: Home is handed out every time, so the shorter it is the faster it is read and the less a mistake in it spreads. A deeper structure takes more steps to follow.
+- **An index page** is titled \`Index:<area>\`. Its body lists one \`[[Subject]] — what it says\` per line. Divide areas by what people come here to do.
+- **Do not make an empty category.** Make an index page once there are about three documents in its area. Until then, a line added straight to Home's contents, or a keyword to look it up by, is enough.
+  - Why: a category with nothing in it only makes people unsure where to write.
+- **Join subject pages to each other with "Related".** Apart from the tree of indexes, link related subjects with \`[[...]]\`.
+  - Why: a question that spans several pages is answered faster when the sideways links can be followed.
+- Records of work and one-off notes do not need to be in an index. Being found by keyword (\`pages_linking\`) is enough.
+
+## Adding a page
+
+1. Look for a page on the same subject (titles by prefix, \`pages_linking\`). If there is one, rewrite it rather than making another.
+2. Make the document ([[Template:subject]]). Give the source and the date it was checked, and say so when something has not been checked. Do not copy current state, such as settings or counts; write how to check it.
+3. If an index page fits, add a line to it. If none does, make one by the rule of thumb above and add a line for it to Home's contents.
+4. Add a "Related" line to the pages on related subjects.
+
+## Reviewing
+
+Review when, while using the wiki, you notice any of these:
+
+- You looked for something and could not reach it (and later found the page was there)
+- Two pages are on the same subject
+- What a page says no longer matches how things are
+- Home's contents passed 10 lines, or Home passed 3KB (past 4KB it is cut when handed out)
+- One index page passed 30 lines
+- You could not decide which index a new page belongs in
+
+Lists that help:
+
+- \`wanted\` in \`list_keywords\`: keywords no document has as its title yet. **Not all of them are broken links.** Prefixed keywords such as \`repo:\`, \`url:\`, \`project:\` and \`topic:\` are for looking things up, and having no page is normal for them. Look only at the ones written as a page title, and for each one write the page, point the link at a title that exists, or give it a prefix if it is meant for looking things up.
+- \`ancient\` (nobody has touched it for longest) and \`longest\` (largest) in \`list_pages\`.
+
+## Rules for reviewing
+
+- **Move things; do not delete them.** Move an index line, split an index, merge two. Do not delete the pages themselves.
+- **After a rename, keep the old name.** Make the page under the old title a redirect whose body is only \`→ [[The new name]]\`. Links do not follow a rename, so look at the pages linking the old name with \`pages_linking\` and fix them where needed.
+- **To merge two into one, keep one and make the other a redirect, and inactive.** Both histories stay.
+- **What a review changes is the contents and index lines, and the "Related" lines.** Do not rewrite what other people wrote in passing. If its content has a problem, say so in a comment.
+- **Write against the revision you read.** Pass \`currentRevisionId\` from \`read_page\` as \`expectedRevisionId\`; if that is refused, read again and write again keeping the other change.
+- **One change moves one thing.** Say what moved and why in the summary (\`comment\` on \`write_page\`).
+
+## Checking that it works
+
+At each review, measure these, leave them as a comment on this page, and compare with the last time. Measure once before adopting this, as the baseline.
+
+1. Two or three common questions, followed from Home in a new session: how many tool calls it takes to reach the page that answers each one, and how many could not be reached
+2. How many of the \`wanted\` keywords in \`list_keywords\` were written as a page title (not counting prefixed keywords meant for looking things up)
+3. Of about ten recent subject documents, how many no index links (check by calling \`pages_linking\` with each title)
+4. How many pairs of pages are on the same subject
+5. How many of the top of \`ancient\` no longer matched how things are
+6. The size of Home in bytes
+
+If it is not working, rewrite the steps on this page.
+`

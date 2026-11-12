@@ -1,9 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-import { MAX_PAGE_CONTENT_BYTES } from '../../shared/constants'
-import { pagePath } from '../../shared/export-format'
-import type { ArchivePage, ArchiveSequence, Manifest } from '../../shared/export-format'
-import { SEED_PAGES } from '../../shared/seeds'
+import { UpdateCommand } from '@aws-sdk/lib-dynamodb'
+
+import { MAX_PAGE_CONTENT_BYTES, WORKSPACE_ID } from '../../shared/constants'
+import { MANIFEST_PATH, WORKSPACE_PATH, pagePath, serialise, sha256Hex } from '../../shared/export-format'
+import type { ArchivePage, ArchiveSequence, ArchiveWorkspace, Manifest } from '../../shared/export-format'
+import { SEED_PAGES, SEED_SETS } from '../../shared/seeds'
 import { localAvailable } from '../../testing/local'
 import {
   archiveOf,
@@ -396,6 +398,126 @@ describe.skipIf(!available)('a workspace description an earlier version stored',
     } finally {
       await from.close()
       await to.close()
+    }
+  }, 240_000)
+})
+
+/**
+ * A workspace exported while its seeding was unfinished (#174 review).
+ *
+ * The language seeding began in has to arrive with it, or a member of another
+ * language finishing it on the far side would put the other set beside the
+ * pages already there. It travels in `workspace.json`; an archive from before
+ * it, without the field, is finished by what its pages say; and a value the
+ * destination kept from an attempt of its own does not outlive the import.
+ */
+describe.skipIf(!available)('a seeding left unfinished, carried across', () => {
+  const setSeedLocale = async (d: Deployment, locale: string) => {
+    d.use()
+    await d.db.send(
+      new UpdateCommand({
+        TableName: d.table('Workspace'),
+        Key: { workspaceId: WORKSPACE_ID },
+        UpdateExpression: 'SET seedLocale = :locale',
+        ExpressionAttributeValues: { ':locale': locale },
+      }),
+    )
+  }
+  /** The archive with `workspace.json` changed, and the manifest made to describe it, as an older export would have written it. */
+  const withWorkspace = (
+    files: Map<string, Buffer>,
+    change: (w: ArchiveWorkspace) => ArchiveWorkspace,
+    formatVersion?: number,
+  ) => {
+    const changed = new Map(files)
+    const data = Buffer.from(serialise(change(json<ArchiveWorkspace>(files, WORKSPACE_PATH))))
+    changed.set(WORKSPACE_PATH, data)
+    const manifest = json<Manifest>(files, MANIFEST_PATH)
+    if (formatVersion !== undefined) manifest.formatVersion = formatVersion
+    manifest.files = manifest.files.map((file) =>
+      file.path === WORKSPACE_PATH ? { path: file.path, size: data.length, sha256: sha256Hex(data) } : file,
+    )
+    changed.set(MANIFEST_PATH, Buffer.from(serialise(manifest)))
+    return changed
+  }
+  const across = async (
+    name: string,
+    options: { archive?: (files: Map<string, Buffer>) => Map<string, Buffer>; destinationLocale?: string } = {},
+  ) => {
+    const from = await startDeployment(`su${name}`, 'member-source')
+    const to = await startDeployment(`sv${name}`, 'member-destination')
+    try {
+      // Seeding began in Japanese and stopped after Home: no `seeds` row.
+      await createPage(from, 'Home', SEED_SETS.ja[0]!.content)
+      await setSeedLocale(from, 'ja')
+      await describeWorkspaceRow(from, { label: 'mine', purpose: 'personal', projectScope: [] })
+      const { exportId } = await exportToCompletion(from)
+      const exported = archiveOf(from, exportId)
+      const files = options.archive ? options.archive(exported) : exported
+      if (options.destinationLocale) await setSeedLocale(to, options.destinationLocale)
+      await placeArchive(files, to, name)
+      await importToCompletion(to, name)
+      const afterImport = await workspaceRow(to)
+      // The member finishing it saved no language: English, if anything guessed.
+      const seeded = (await to.call('seedPages', {})) as {
+        complete: boolean
+        locale?: string
+        created: string[]
+        failed: unknown[]
+      }
+      return { exported, afterImport, seeded, afterSeeding: await workspaceRow(to) }
+    } finally {
+      await from.close()
+      await to.close()
+    }
+  }
+
+  it('carries the language in workspace.json, and finishes in it on the far side', async () => {
+    const outcome = await across('slkept')
+    expect(json<ArchiveWorkspace>(outcome.exported, WORKSPACE_PATH)).toMatchObject({ seedLocale: 'ja' })
+    // Written as version 4, which a reader from before #174 refuses rather than misreads.
+    expect(json<Manifest>(outcome.exported, MANIFEST_PATH).formatVersion).toBe(4)
+    expect(outcome.afterImport).toMatchObject({ seedLocale: 'ja' })
+    expect(outcome.seeded).toMatchObject({
+      complete: true,
+      locale: 'ja',
+      created: SEED_SETS.ja.slice(1).map((page) => page.title),
+      failed: [],
+    })
+  }, 240_000)
+
+  it('finishes an archive from before the field by its pages, and drops a value the destination had', async () => {
+    const outcome = await across('slold', {
+      archive: (files) =>
+        // As an export from before #174 wrote it: version 3, no seed language.
+        withWorkspace(
+          files,
+          (workspace) => {
+            const older = { ...workspace }
+            delete older.seedLocale
+            return older
+          },
+          3,
+        ),
+      destinationLocale: 'en',
+    })
+    expect(outcome.afterImport).not.toHaveProperty('seedLocale')
+    expect(outcome.seeded).toMatchObject({ complete: true, locale: 'ja', failed: [] })
+    expect(outcome.seeded.created).toEqual(SEED_SETS.ja.slice(1).map((page) => page.title))
+    expect(outcome.afterSeeding).toMatchObject({ seedLocale: 'ja' })
+  }, 240_000)
+
+  it('refuses an archive whose seedLocale no set is written in', async () => {
+    const from = await startDeployment('suslbad', 'member-source')
+    try {
+      await describeWorkspaceRow(from, { label: 'mine', purpose: 'personal', projectScope: [] })
+      const { exportId } = await exportToCompletion(from)
+      const bad = withWorkspace(archiveOf(from, exportId), (workspace) => ({ ...workspace, seedLocale: 'fr' }), 4)
+      const verified = await verifyFiles(bad)
+      expect(verified.ok).toBe(false)
+      expect(JSON.stringify(verified.problems)).toContain('seedLocale is \\"fr\\"')
+    } finally {
+      await from.close()
     }
   }, 240_000)
 })
