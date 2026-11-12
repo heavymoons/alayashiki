@@ -347,7 +347,8 @@ export const tools: Tool[] = [
       'returned; the body comes again with them, and the comments from the start unless commentsCursor is ' +
       "passed too. A cursor is bound to the page it came from; another page's is refused as invalid:. " +
       'commentsSinceBody counts the active comments posted after the current body was written: when ' +
-      'it is more than a few, the body may be out of date, and what those comments say is the latest. ' +
+      'it is more than a few, the body may be out of date, and what those comments say is the latest; ' +
+      'null when it could not be counted whole. ' +
       'Hidden comments are ' +
       'not shown here — hiddenCommentCount says how many there are, and page_history reads them, ' +
       'bodies and all. ' +

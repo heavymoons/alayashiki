@@ -1258,6 +1258,69 @@ describe.skipIf(!available)('comments past the body, as the tables really behave
       return { ...body, Limit: 1 }
     }
     expect((await read(page.pageId)).commentsSinceBody).toBe(4)
-    expect(pages).toBeGreaterThan(4)
+    // Four rows and the empty page that says there are no more: exactly the bound.
+    expect(pages).toBe(5)
+  })
+
+  /**
+   * The count is bounded (#177 review): it rides on a read, and on a comment
+   * already written, and must not be what times either out. Stopped short, it
+   * answers no count — a floor is not one — and still suggests the fold when
+   * the floor reaches it.
+   */
+  it('stops at the page bound, answers no count, and still suggests the fold from what it read', async () => {
+    const page = await create(unique('fold bounded'), 'the plan', 'issue')
+    for (const body of ['1', '2', '3', '4', '5', '6']) await comment(page.pageId, body)
+    let pages = 0
+    proxy.rewriteRequest = (event, body) => {
+      if (event.operation !== 'Query' || body.Select !== 'COUNT') return undefined
+      pages += 1
+      return { ...body, Limit: 1 }
+    }
+    const errors: string[] = []
+    const spy = vi.spyOn(console, 'error').mockImplementation((line: unknown) => {
+      errors.push(String(line))
+    })
+    try {
+      const seventh = await comment(page.pageId, '7')
+      expect(pages).toBe(5)
+      expect(seventh.commentSk).toBeTruthy()
+      expect(seventh.commentsSinceBody).toBeNull()
+      expect(seventh.fold).toMatch(/^At least 5 active comments have come since/)
+      pages = 0
+      expect((await read(page.pageId)).commentsSinceBody).toBeNull()
+      expect(pages).toBe(5)
+    } finally {
+      spy.mockRestore()
+    }
+    expect(errors.some((line) => line.includes('page.comments_since_body_incomplete') && line.includes('"atLeast":5'))).toBe(
+      true,
+    )
+  })
+
+  it('gives up on a slow count at its deadline, and answers the comment it has already written', async () => {
+    const page = await create(unique('fold slow'), 'the plan', 'issue')
+    proxy.onRequest = async (event) => {
+      if (event.operation === 'Query' && event.body?.Select === 'COUNT') await new Promise((done) => setTimeout(done, 3_000))
+    }
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const began = Date.now()
+    let answered: Commented
+    try {
+      answered = await comment(page.pageId, 'written before the count')
+    } finally {
+      spy.mockRestore()
+      proxy.onRequest = undefined
+    }
+    // The count's own bound, not the slow query, decided when this answered.
+    expect(Date.now() - began).toBeLessThan(2_500)
+    expect(answered.commentSk).toBeTruthy()
+    expect(answered.commentsSinceBody).toBeNull()
+    expect(answered.fold ?? undefined).toBeUndefined()
+    // And the comment is there, once: answering did not depend on the count.
+    const history = (await query('pageHistory', { pageId: page.pageId })) as unknown as {
+      entries: { entry: string; body?: string | null }[]
+    }
+    expect(history.entries.filter((entry) => entry.body === 'written before the count')).toHaveLength(1)
   })
 })

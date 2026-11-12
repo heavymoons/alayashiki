@@ -13,7 +13,15 @@
 import { BatchGetCommand, GetCommand, QueryCommand } from '@aws-sdk/lib-dynamodb'
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb'
 
-import { DRIVE_PAGE_SIZE, MAX_DRIVE_PAGES, PAGE_READ_BUDGET_BYTES, WORKSPACE_ID } from '../../shared/constants'
+import {
+  COMMENTS_SINCE_BODY_DEADLINE_MS,
+  COMMENTS_SINCE_BODY_PAGES,
+  COMMENTS_SINCE_BODY_ROWS_PER_PAGE,
+  DRIVE_PAGE_SIZE,
+  MAX_DRIVE_PAGES,
+  PAGE_READ_BUDGET_BYTES,
+  WORKSPACE_ID,
+} from '../../shared/constants'
 import type { PageStatus, PageType } from '../../shared/constants'
 import { utf8ByteLength } from '../../shared/content'
 import { openCursor, sealCursor } from '../../shared/decisions'
@@ -97,41 +105,71 @@ const jsonBytes = (value: unknown): number => utf8ByteLength(JSON.stringify(valu
  * which errs toward suggesting a fold that may not be needed rather than
  * missing one that is.
  */
+export type CommentsAfter = {
+  /** How many were found. The whole count only when `complete`; otherwise a floor. */
+  count: number
+  /** False when a bound stopped it: more rows were left, or time ran out. */
+  complete: boolean
+}
+
+/** Bounds for one count, a parameter so a test can make them small; the defaults are the constants. */
+export type CountBounds = { rowsPerPage?: number; pages?: number; deadlineMs?: number }
+
 export const activeCommentsAfter = async (
   client: DynamoDBDocumentClient,
   pageId: string,
   revision: { revisionId: string; createdAt: string },
-): Promise<number> => {
+  bounds: CountBounds = {},
+): Promise<CommentsAfter> => {
+  const rowsPerPage = bounds.rowsPerPage ?? COMMENTS_SINCE_BODY_ROWS_PER_PAGE
+  const pages = bounds.pages ?? COMMENTS_SINCE_BODY_PAGES
+  const deadline = Date.now() + (bounds.deadlineMs ?? COMMENTS_SINCE_BODY_DEADLINE_MS)
   let count = 0
   let start: Record<string, unknown> | undefined
-  do {
-    const result = await client.send(
-      new QueryCommand({
-        TableName: table('COMMENT_TABLE'),
-        KeyConditionExpression: 'workspacePageId = :wp AND commentSk >= :from',
-        FilterExpression:
-          'attribute_exists(activeCommentPk) AND (attribute_not_exists(postedWithRevisionId) OR postedWithRevisionId <> :revision)',
-        ExpressionAttributeValues: {
-          ':wp': workspacePageId(WORKSPACE_ID, pageId),
-          ':from': revision.createdAt,
-          ':revision': revision.revisionId,
-        },
-        Select: 'COUNT',
-        ConsistentRead: true,
-        ...(start ? { ExclusiveStartKey: start } : {}),
-      }),
-    )
+  for (let page = 0; page < pages; page += 1) {
+    const left = deadline - Date.now()
+    if (left <= 0) return { count, complete: false }
+    // A query that is merely slow is stopped too, not waited out.
+    const abort = new AbortController()
+    const timer = setTimeout(() => abort.abort(), left)
+    let result
+    try {
+      result = await client.send(
+        new QueryCommand({
+          TableName: table('COMMENT_TABLE'),
+          KeyConditionExpression: 'workspacePageId = :wp AND commentSk >= :from',
+          FilterExpression:
+            'attribute_exists(activeCommentPk) AND (attribute_not_exists(postedWithRevisionId) OR postedWithRevisionId <> :revision)',
+          ExpressionAttributeValues: {
+            ':wp': workspacePageId(WORKSPACE_ID, pageId),
+            ':from': revision.createdAt,
+            ':revision': revision.revisionId,
+          },
+          Select: 'COUNT',
+          ConsistentRead: true,
+          Limit: rowsPerPage,
+          ...(start ? { ExclusiveStartKey: start } : {}),
+        }),
+        { abortSignal: abort.signal },
+      )
+    } catch (error) {
+      if (abort.signal.aborted) return { count, complete: false }
+      throw error
+    } finally {
+      clearTimeout(timer)
+    }
     count += result.Count ?? 0
     start = result.LastEvaluatedKey as Record<string, unknown> | undefined
-  } while (start)
-  return count
+    if (!start) return { count, complete: true }
+  }
+  return { count, complete: false }
 }
 
 /**
  * The same, for the page as it stands: its current revision's time read
  * strongly, then the count. For a caller that has not read the revision.
  */
-export const activeCommentsSinceBody = async (client: DynamoDBDocumentClient, pageId: string): Promise<number> => {
+export const activeCommentsSinceBody = async (client: DynamoDBDocumentClient, pageId: string): Promise<CommentsAfter> => {
   const { Item: page } = await client.send(
     new GetCommand({
       TableName: table('PAGE_TABLE'),

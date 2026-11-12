@@ -57,7 +57,7 @@ import {
   resolveDocument,
   resolveIssue,
 } from '../shared/page-reads'
-import type { PageListing } from '../shared/page-reads'
+import type { CommentsAfter, PageListing } from '../shared/page-reads'
 import {
   PageRefusal,
   addComment,
@@ -309,11 +309,17 @@ const readPage = async (deps: PageResolverDeps, event: PageEvent<ReadArgs>) => {
   const revision = asked && asked !== page.currentRevisionId ? opened.revision : undefined
   const files = await pageFilesOf(client, pageId, filesAfter)
   // Only beside the current body: it is that body the comments have moved past (#176).
-  const commentsSinceBody = revision ? undefined : await sinceBody(() =>
-    activeCommentsAfter(client, pageId, {
-      revisionId: String(page.currentRevisionId),
-      createdAt: String(opened.revision.createdAt),
-    }), pageId)
+  const counted = revision
+    ? undefined
+    : await sinceBody(
+        () =>
+          activeCommentsAfter(client, pageId, {
+            revisionId: String(page.currentRevisionId),
+            createdAt: String(opened.revision.createdAt),
+          }),
+        pageId,
+      )
+  const commentsSinceBody = counted === undefined ? undefined : exactly(counted)
 
   return {
     pageId,
@@ -557,11 +563,16 @@ type CommentArgs = PageRef & { body: string; status?: string | null }
  *
  * Never the reason a read or a comment fails: the comment is already written
  * and the page already read, and the count is advice about them. A failure is
- * logged, and the answer goes without it.
+ * logged, and the answer goes without it; so is a count a bound stopped short
+ * (`activeCommentsAfter`), which is kept as the floor it is.
  */
-const sinceBody = async (count: () => Promise<number>, pageId: string): Promise<number | null> => {
+const sinceBody = async (count: () => Promise<CommentsAfter>, pageId: string): Promise<CommentsAfter | null> => {
   try {
-    return await count()
+    const counted = await count()
+    if (!counted.complete) {
+      console.error(JSON.stringify({ event: 'page.comments_since_body_incomplete', pageId, atLeast: counted.count }))
+    }
+    return counted
   } catch (error) {
     console.error(
       JSON.stringify({
@@ -574,25 +585,33 @@ const sinceBody = async (count: () => Promise<number>, pageId: string): Promise<
   }
 }
 
+/** The count to answer with: a number only when it is the whole count. A floor is not one. */
+const exactly = (counted: CommentsAfter | null): number | null =>
+  counted !== null && counted.complete ? counted.count : null
+
 /**
  * What `comment_on_page` says when progress has piled up past the body (#176).
  *
  * Suggested at the moment of writing, which is when the writer has the state
- * in hand; the edit itself stays theirs — or a later reader's — to make.
+ * in hand; the edit itself stays theirs — or a later reader's — to make. A
+ * count stopped short still suggests it when what was counted already
+ * reaches the point, and says "at least".
  */
-export const foldSuggestion = (count: number | null, closing: boolean): string | undefined => {
-  if (count === null) return undefined
+export const foldSuggestion = (counted: CommentsAfter | null, closing: boolean): string | undefined => {
+  if (counted === null) return undefined
+  const { count, complete } = counted
+  const howMany = complete ? `${count}` : `At least ${count}`
   if (closing && count > 0) {
     return (
-      `${count} active comment${count === 1 ? '' : 's'} came after this page's body was last written, and the page is` +
-      ' now closed. If the body does not say how it ended, write that into it with write_page, and hide the' +
-      ' comments it takes in with resolvesComments.'
+      `${howMany} active comment${count === 1 && complete ? '' : 's'} came after this page's body was last written,` +
+      ' and the page is now closed. If the body does not say how it ended, write that into it with write_page,' +
+      ' and hide the comments it takes in with resolvesComments.'
     )
   }
   if (count < FOLD_SUGGESTED_AFTER) return undefined
   return (
-    `${count} active comments have come since this page's body was last written. When what they say has settled,` +
-    ' write the current state into the body with write_page and hide the comments it takes in with' +
+    `${howMany} active comments have come since this page's body was last written. When what they say has` +
+    ' settled, write the current state into the body with write_page and hide the comments it takes in with' +
     ' resolvesComments, so the next reader starts from the body rather than the whole thread.'
   )
 }
@@ -607,8 +626,8 @@ const commentOnPage = async (deps: PageResolverDeps, event: PageEvent<CommentArg
     actorId: deps.actorOf(event),
     agent: deps.agentOf(event) ?? null,
   })
-  const commentsSinceBody = await sinceBody(() => activeCommentsSinceBody(deps.client, pageId), pageId)
-  return { pageId, ...added, commentsSinceBody, fold: foldSuggestion(commentsSinceBody, status === 'inactive') }
+  const counted = await sinceBody(() => activeCommentsSinceBody(deps.client, pageId), pageId)
+  return { pageId, ...added, commentsSinceBody: exactly(counted), fold: foldSuggestion(counted, status === 'inactive') }
 }
 
 type StatusArgs = PageRef & { status: string }

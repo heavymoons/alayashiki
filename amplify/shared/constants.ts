@@ -585,6 +585,22 @@ export const MAX_COMMENT_BYTES = 64 * 1024
 export const FOLD_SUGGESTED_AFTER = 3
 
 /**
+ * How far counting the comments past a body may go (#177 review).
+ *
+ * The count rides on `read_page` and on `comment_on_page` after its comment is
+ * written, so it must never be what makes either slow or lets the invocation
+ * time out with the comment saved and no answer — a retry would post it
+ * twice. So it reads at most `COUNT_PAGES` queries of `COUNT_ROWS_PER_PAGE`
+ * rows, hidden ones and events included, and gives up when `COUNT_DEADLINE_MS`
+ * has passed, aborting a query still in flight. A count that stopped short is
+ * not a count: it is reported as none, with the suggestion still made when
+ * what was read already reaches it.
+ */
+export const COMMENTS_SINCE_BODY_ROWS_PER_PAGE = 200
+export const COMMENTS_SINCE_BODY_PAGES = 5
+export const COMMENTS_SINCE_BODY_DEADLINE_MS = 1_000
+
+/**
  * How much one page read may answer with, measured as serialised JSON: a
  * page opened with its comments, or one call's worth of its history.
  *
