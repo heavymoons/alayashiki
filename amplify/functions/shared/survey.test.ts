@@ -25,7 +25,12 @@ const GUIDE = { name: 't:growing the contents', pageId: 'guide-en' }
 const GUIDE_JA = { name: 't:目次の育て方', pageId: 'guide-ja' }
 
 /** A client whose batch reads follow `script`, whose recent documents are `documents`, and whose guide has `commentAt`. */
-const clientWith = (options: { script: Script; documents?: Record<string, unknown>[]; commentAt?: string }) => {
+const clientWith = (options: {
+  script: Script
+  documents?: Record<string, unknown>[]
+  commentAt?: string
+  reviewPages?: (input: Input) => Record<string, unknown>
+}) => {
   const attempts = new Map<string, number>()
   const batchCalls: { table: string; keys: number }[] = []
   const send = vi.fn(async (command: { constructor: { name: string }; input: Input }) => {
@@ -46,6 +51,7 @@ const clientWith = (options: { script: Script; documents?: Record<string, unknow
       if (input.Select === 'COUNT') return { Count: 0 }
       if (input.IndexName === 'byTypeStatus') return { Items: options.documents ?? [] }
       if (input.IndexName === 'byPageActive') {
+        if (options.reviewPages) return options.reviewPages(input)
         return { Items: options.commentAt ? [{ createdAt: options.commentAt }] : [] }
       }
       return { Items: [] }
@@ -198,5 +204,35 @@ describe('what the unlinked indicator says the list is', () => {
     expect(basis).toContain('list_pages unlinked lists more candidates')
     expect(basis).toContain('not a full list either')
     expect(basis).not.toMatch(/every one|all of them/)
+  })
+})
+
+describe('the newest review, past edit summaries (#189)', () => {
+  it('is not measured when only summaries were read up to the bound and more are left', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const pages: Input[] = []
+      const { client } = clientWith({
+        script: whole([GUIDE]),
+        // Every page filtered to nothing, with more left: summaries all the way down.
+        reviewPages: (input) => {
+          pages.push(input)
+          return { Items: [], LastEvaluatedKey: { commentSk: `k${pages.length}` } }
+        },
+      })
+      const answer = await surveyWiki(client)
+      expect(pages).toHaveLength(3)
+      for (const input of pages) expect(input.FilterExpression).toBe('attribute_not_exists(postedWithRevisionId)')
+      expect(lastReview(answer)).toBeUndefined()
+      expect(answer.notMeasured.map((gap) => gap.name)).toContain('lastReview')
+      expect(JSON.stringify(answer)).not.toContain('no review has been recorded')
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('says no review when the comments ran out with none of their own', async () => {
+    const { client } = clientWith({ script: whole([GUIDE]), reviewPages: () => ({ Items: [] }) })
+    expect(lastReview(await surveyWiki(client))?.note).toMatch(/^unknown: no review has been recorded/)
   })
 })

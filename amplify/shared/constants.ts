@@ -636,6 +636,13 @@ export const SURVEY_KEYWORD_ROWS = 20
 export const SURVEY_RECENT_DOCUMENTS = 20
 /** Examples an indicator carries, at most. */
 export const SURVEY_ITEMS = 5
+/**
+ * How far `lastReview` reads a guide's comments, newest first, for the newest
+ * one that stands on its own (#189): a summary posted with an edit is not a
+ * review, and a run of them can stand in front of one.
+ */
+export const SURVEY_REVIEW_ROWS = 10
+export const SURVEY_REVIEW_PAGES = 3
 
 /**
  * `list_pages`' `unlinked` (#183): the documents read and checked per call,
