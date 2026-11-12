@@ -365,3 +365,13 @@ describe('reorganisationHint', () => {
   })
 })
 
+
+/** Asked to reorganise (#185), and then the review recorded where lastReview reads it (#187). */
+describe('the rule for a request to reorganise', () => {
+  it('says to read, propose, edit only what is agreed, and then record it on the contents guide', async () => {
+    const { instructionsText } = await import('./guidance')
+    expect(instructionsText()).toContain(
+      'Edit only what the person agrees to, then record it on the contents guide.',
+    )
+  })
+})

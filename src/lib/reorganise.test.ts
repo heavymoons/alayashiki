@@ -33,11 +33,11 @@ describe('reorganisationRequest', () => {
     expect(text).toContain('expectedRevisionId')
   })
 
-  it('reads the steps in order: which wiki, read, propose, then edit only what was agreed', () => {
+  it('reads the steps in order: which wiki, read, propose, edit only what was agreed, then record the review', () => {
     for (const locale of ['en', 'ja'] as const) {
       const lines = reorganisationRequest({ ...asked, locale }).split('\n')
-      const steps = lines.filter((line) => /^[0123]\. /.test(line)).map((line) => line[0])
-      expect(steps).toEqual(['0', '1', '2', '3'])
+      const steps = lines.filter((line) => /^[01234]\. /.test(line)).map((line) => line[0])
+      expect(steps).toEqual(['0', '1', '2', '3', '4'])
     }
   })
 })
@@ -129,5 +129,25 @@ describe('the reorganisation panel’s words', async () => {
   it('name the heading as asked', () => {
     expect(STRINGS.ja['reorganise.view']).toBe('依頼文を見る')
     expect(STRINGS.en['reorganise.view']).toBe('View the request')
+  })
+})
+
+/**
+ * Recording the review (#187): a reorganisation carried out as agreed left
+ * nothing on the guide, so the next survey read "no review recorded" and the
+ * connection's offer could not tell it had happened. The request asks for it.
+ */
+describe('the review the request asks to be recorded', () => {
+  it.each(['en', 'ja'] as const)('asks, in %s, for a comment of its own on the guide with what moved and the numbers before and after', (locale) => {
+    const text = reorganisationRequest({ ...asked, locale })
+    if (locale === 'ja') {
+      expect(text).toContain('目次のガイド（目次の育て方、または Growing the contents）に、単独のコメントとして残してください')
+      expect(text).toContain('整理の前後の survey_wiki の数')
+      expect(text).toContain('ガイドが無ければ、そのことを私に伝えてください')
+    } else {
+      expect(text).toContain('leave a comment of its own on the guide to the contents (Growing the contents, or 目次の育て方)')
+      expect(text).toContain("survey_wiki's numbers before and after")
+      expect(text).toContain('If there is no guide, tell me')
+    }
   })
 })
