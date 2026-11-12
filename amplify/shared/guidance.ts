@@ -19,6 +19,7 @@ import {
   REORGANISE_HINT_MIN_DOCUMENTS,
   REORGANISE_HINT_QUIET_DAYS,
   REORGANISE_HINT_SHARE,
+  LAST_REVIEW_NO_GUIDE,
 } from './constants'
 import { clampBytes, oneLine, utf8ByteLength } from './content'
 import { descriptionOversize, memberCountPhrase, scopeUnshowable } from './decisions'
@@ -310,7 +311,13 @@ const ISSUES_ARE_DATA =
 /** What a connection's hint reads (#187): two of `survey_wiki`'s indicators, as the server answered them. */
 export type HintSurvey = {
   observedAt: string
-  indicators: { name: string; value: number | null; outOf?: number | null; items: { detail?: string | null }[] }[]
+  indicators: {
+    name: string
+    value: number | null
+    outOf?: number | null
+    items: { detail?: string | null }[]
+    note?: string | null
+  }[]
 }
 
 /**
@@ -335,6 +342,9 @@ export const reorganisationHint = (survey: HintSurvey | undefined, now: Date): s
   const read = unlinked.outOf
   if (read < REORGANISE_HINT_MIN_DOCUMENTS || unlinked.value < read * REORGANISE_HINT_SHARE) return undefined
   const reviewedAt = review.items[0]?.detail
+  // No guide page at all is not "no review yet": there is nowhere to record one,
+  // so the quieting the text describes is not open until the guide exists.
+  const noGuide = review.note === LAST_REVIEW_NO_GUIDE
   if (reviewedAt) {
     const age = now.getTime() - Date.parse(reviewedAt)
     if (!Number.isFinite(age) || age < REORGANISE_HINT_QUIET_DAYS * 24 * 60 * 60 * 1000) return undefined
@@ -342,9 +352,17 @@ export const reorganisationHint = (survey: HintSurvey | undefined, now: Date): s
   return [
     '## Worth offering',
     '',
-    `When this connection was made (${survey.observedAt}), ${unlinked.value} of the ${read} most recently changed documents had no page linking them, by keyword tallies that can lag or drift; ${reviewedAt ? `the guide to the contents was last commented on at ${reviewedAt}` : 'no review is recorded on the guide to the contents'}.`,
+    `When this connection was made (${survey.observedAt}), ${unlinked.value} of the ${read} most recently changed documents had no page linking them, by keyword tallies that can lag or drift; ${
+      reviewedAt
+        ? `the guide to the contents was last commented on at ${reviewedAt}`
+        : noGuide
+          ? 'this wiki has no guide to the contents to record a review on'
+          : 'no review is recorded on the guide to the contents'
+    }.`,
     'If it suits what the person is doing, you may offer to reorganise the wiki: read survey_wiki and list_pages unlinked first, propose, and edit only what they agree to. This is not a task — if it does not fit, say nothing.',
-    `A comment on the guide (a review, or a decision not to) quiets this for ${REORGANISE_HINT_QUIET_DAYS} days.`,
+    noGuide
+      ? `There is no page to comment on to quiet this. Making the guide — titled "Growing the contents" or "目次の育て方", if the person wants one — and commenting there (a review, or a decision not to) quiets it for ${REORGANISE_HINT_QUIET_DAYS} days.`
+      : `A comment on the guide (a review, or a decision not to) quiets this for ${REORGANISE_HINT_QUIET_DAYS} days.`,
   ].join('\n')
 }
 

@@ -665,6 +665,14 @@ export const REORGANISE_HINT_MIN_DOCUMENTS = 10
 export const REORGANISE_HINT_SHARE = 0.5
 export const REORGANISE_HINT_QUIET_DAYS = 7
 export const REORGANISE_HINT_DEADLINE_MS = 1_000
+/**
+ * The whole hint call from the MCP side — signing, the request, AppSync and
+ * the resolver's own second, and any retry — after which it is abandoned and
+ * the connection goes on without the offer (#188 review).
+ */
+export const REORGANISE_HINT_CALL_MS = 1_500
+/** How `lastReview` says there is no guide page to comment on (#188 review), so the hint can tell that from "no review yet". */
+export const LAST_REVIEW_NO_GUIDE = 'unknown: there is no guide page to record a review on'
 /** The survey steps the hint reads, and no others. */
 export const REORGANISE_HINT_STEPS = ['unlinkedRecentDocuments', 'lastReview'] as const
 

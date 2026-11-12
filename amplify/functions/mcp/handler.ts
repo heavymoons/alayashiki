@@ -7,6 +7,7 @@ import {
   MCP_REPLY_RESERVE_MS,
   OPEN_ISSUES_SHOWN,
   WORKSPACE_ID,
+  REORGANISE_HINT_CALL_MS,
 } from '../../shared/constants'
 import { oneLine, utf8ByteLength } from '../../shared/content'
 import { MAX_LABEL_BYTES, renderInstructions, reorganisationHint } from '../../shared/guidance'
@@ -203,19 +204,33 @@ const homeFor = async (caller: ToolContext): Promise<HomePart> => {
  * logged and the instructions go without it — an offer is the first thing to
  * give way, never a reason a session starts worse off.
  */
-const hintFor = async (caller: ToolContext): Promise<string | undefined> => {
+const hintFor = async (caller: ToolContext, callMs = REORGANISE_HINT_CALL_MS): Promise<string | undefined> => {
+  // Its own deadline over the whole call (#188 review): the resolver bounds its
+  // reads, but not the request to it, its signing, or the retries around it.
+  const abort = new AbortController()
+  const timer = setTimeout(() => abort.abort(new Error(`the hint took longer than ${callMs} ms`)), callMs)
   try {
-    const { surveyWiki } = await callAppSync<{ surveyWiki: HintSurvey & { notMeasured: { name: string; why: string }[] } }>(
+    const answer = callAppSync<{ surveyWiki: HintSurvey & { notMeasured: { name: string; why: string }[] } }>(
       surveyHintQuery,
       { actorId: caller.actorId, hint: true },
+      { signal: abort.signal },
     )
+    // Raced as well, so a call that ignores its signal still cannot hold the connection.
+    const abandoned = new Promise<never>((_, reject) => {
+      abort.signal.addEventListener('abort', () => reject(abort.signal.reason), { once: true })
+    })
+    const { surveyWiki } = await Promise.race([answer, abandoned])
     if (surveyWiki.notMeasured.length > 0) {
       console.log(JSON.stringify({ event: 'mcp.hint_unmeasured', notMeasured: surveyWiki.notMeasured.map((gap) => gap.name) }))
     }
     return reorganisationHint(surveyWiki, new Date())
   } catch (error) {
-    console.error(JSON.stringify({ event: 'mcp.hint_failed', message: messageOf(error) }))
+    console.error(
+      JSON.stringify({ event: 'mcp.hint_failed', abandoned: abort.signal.aborted, message: messageOf(error) }),
+    )
     return undefined
+  } finally {
+    clearTimeout(timer)
   }
 }
 

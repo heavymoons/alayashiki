@@ -20,6 +20,7 @@ import { BatchGetCommand, GetCommand, QueryCommand } from '@aws-sdk/lib-dynamodb
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb'
 
 import {
+  LAST_REVIEW_NO_GUIDE,
   PAGE_STATUSES,
   PAGE_TYPES,
   SURVEY_COUNT_PAGES,
@@ -430,7 +431,7 @@ export const surveyWiki = async (
       { ConsistentRead: true },
     )
     if (guides.length === 0) {
-      return [{ ...base, value: null, note: 'unknown: there is no guide page to record a review on' }]
+      return [{ ...base, value: null, note: LAST_REVIEW_NO_GUIDE }]
     }
     let newest: string | undefined
     for (const guide of guides) {

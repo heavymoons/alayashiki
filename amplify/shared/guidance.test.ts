@@ -350,4 +350,18 @@ describe('reorganisationHint', () => {
     expect(offered.indexOf('## Worth offering')).toBeLessThan(offered.indexOf('## Home'))
     expect(renderInstructions(parts)).not.toContain('## Worth offering')
   })
+
+  it('says, when there is no guide at all, that there is nowhere yet to quiet it, and how that changes', async () => {
+    const { reorganisationHint } = await import('./guidance')
+    const { LAST_REVIEW_NO_GUIDE } = await import('./constants')
+    const noGuide = survey({})
+    noGuide.indicators[1] = { name: 'lastReview', value: null, items: [], note: LAST_REVIEW_NO_GUIDE } as never
+    const text = reorganisationHint(noGuide, now)!
+    expect(text).toContain('this wiki has no guide to the contents to record a review on')
+    expect(text).not.toContain('no review is recorded on the guide')
+    expect(text).toContain('There is no page to comment on to quiet this.')
+    expect(text).toContain('"Growing the contents" or "目次の育て方"')
+    expect(text).not.toContain('A comment on the guide (a review, or a decision not to) quiets this')
+  })
 })
+

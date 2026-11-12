@@ -267,7 +267,7 @@ export const homeQuery = readPageDocument
 export const surveyHintQuery = `query SurveyHint($actorId: String, $hint: Boolean) {
   surveyWiki(actorId: $actorId, hint: $hint) {
     observedAt
-    indicators { name value outOf items { detail } }
+    indicators { name value outOf items { detail } note }
     notMeasured { name why }
   }
 }`
