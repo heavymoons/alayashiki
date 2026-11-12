@@ -60,17 +60,44 @@ import { documentName, issueName, normalizeName, titleProblem } from './keys'
 import { SUPPORTED_LOCALES } from './decisions'
 import { extractKeywords, keywordRefusal } from './wikitext'
 
-/** Bumped when a reader of version N could misread version N+1. An importer refuses one it does not know. */
-export const FORMAT_VERSION = 3
+/**
+ * Bumped when a reader of version N could misread version N+1. An importer
+ * refuses one it does not know.
+ *
+ * Version 4 is version 3 with the language an unfinished seeding is being
+ * written in (`workspace.json`'s `seedLocale`, #174). A version-3 reader would
+ * take the field as unknown and ignore it, and the next connection there
+ * would finish the seeding in whatever language its member saved — beside a
+ * `Home` of the other set, with links to nothing. Under version 4 that reader
+ * refuses the archive instead.
+ *
+ * The export writes 4 only when it has to (`formatVersionFor`): when the
+ * workspace's seeding is unfinished and its language is kept. Everything else
+ * stays version 3, without the field, so an archive that would mean the same
+ * to an older reader still imports there. A finished seeding never runs
+ * again, so its language is nothing an import needs.
+ */
+export const FORMAT_VERSION = 4
+
+/** Version 3: pages and the files on them (#165), and no seed language. */
+export const FILES_FORMAT_VERSION = 3
 
 /** The version before files were carried (#124), still read as an archive with none. */
 export const PAGES_ONLY_FORMAT_VERSION = 2
 
-/** Every version this reader takes. The export writes only `FORMAT_VERSION`. */
-export const READABLE_FORMAT_VERSIONS: readonly number[] = [PAGES_ONLY_FORMAT_VERSION, FORMAT_VERSION]
+/** Every version this reader takes. The export writes `FILES_FORMAT_VERSION` or `FORMAT_VERSION`. */
+export const READABLE_FORMAT_VERSIONS: readonly number[] = [PAGES_ONLY_FORMAT_VERSION, FILES_FORMAT_VERSION, FORMAT_VERSION]
 
 /** Whether an archive of this version carries `files.json` and the bytes it names. */
-export const carriesFiles = (formatVersion: unknown): boolean => formatVersion === FORMAT_VERSION
+export const carriesFiles = (formatVersion: unknown): boolean =>
+  formatVersion === FILES_FORMAT_VERSION || formatVersion === FORMAT_VERSION
+
+/** Whether an archive of this version carries a seed language: version 4 always does, and no other may. */
+export const carriesSeedLocale = (formatVersion: unknown): boolean => formatVersion === FORMAT_VERSION
+
+/** The version an archive whose `workspace.json` is this is written in. */
+export const formatVersionFor = (workspace: ArchiveWorkspace): number =>
+  workspace.seedLocale === undefined ? FILES_FORMAT_VERSION : FORMAT_VERSION
 
 /** The version every archive of objects, tasks and files was written in, before the wiki. */
 export const PRE_WIKI_FORMAT_VERSION = 1
@@ -585,6 +612,31 @@ export const workspaceShapeProblems = (value: unknown): string[] => {
     if (!Array.isArray(value.projectScope) || !value.projectScope.every((entry) => typeof entry === 'string')) {
       problems.push(`projectScope is ${JSON.stringify(value.projectScope)}, not a list of strings`)
     }
+  }
+  return problems
+}
+
+/**
+ * Whether `seedLocale` is where the version says it is (#174).
+ *
+ * Version 4 means exactly "an unfinished seeding, and its language": so it
+ * carries `seedLocale`, and no `seeds` row. An earlier version carries no
+ * `seedLocale` — a reader of that version would ignore one, which is the
+ * mistake version 4 exists to prevent, so an archive that claims an older
+ * version and has one is not what any export writes.
+ */
+const seedLocaleProblems = (formatVersion: unknown, workspace: unknown, sequences: unknown): string[] => {
+  if (!isRecord(workspace)) return []
+  const has = workspace.seedLocale !== undefined
+  if (!carriesSeedLocale(formatVersion)) {
+    return has ? [`seedLocale is there, and a version-${String(formatVersion)} archive carries no seed language`] : []
+  }
+  const problems: string[] = []
+  if (!has) problems.push(`a version-${String(formatVersion)} archive carries seedLocale, and this one has none`)
+  if (Array.isArray(sequences) && sequences.some((row) => isRecord(row) && row.name === SEED_SEQUENCE)) {
+    problems.push(
+      `seedLocale is there beside a ${SEED_SEQUENCE} row: a version-${String(formatVersion)} archive is of a seeding not yet finished`,
+    )
   }
   return problems
 }
@@ -1197,7 +1249,11 @@ export const verifyArchive = async (read: ArchiveReader, options: VerifyOptions 
     if (!listed.has(required)) report(required, 'not listed in the manifest')
   }
   if (keptValues.has(WORKSPACE_PATH)) {
-    for (const problem of workspaceShapeProblems(keptValues.get(WORKSPACE_PATH))) report(WORKSPACE_PATH, problem)
+    const workspace = keptValues.get(WORKSPACE_PATH)
+    for (const problem of workspaceShapeProblems(workspace)) report(WORKSPACE_PATH, problem)
+    for (const problem of seedLocaleProblems(manifest.formatVersion, workspace, keptValues.get(SEQUENCE_PATH))) {
+      report(WORKSPACE_PATH, problem)
+    }
   }
   const audit = keptValues.get(AUDIT_PATH)
   if (keptValues.has(AUDIT_PATH)) for (const problem of auditShapeProblems(audit)) report(AUDIT_PATH, problem)

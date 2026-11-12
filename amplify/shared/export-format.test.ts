@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  FILES_FORMAT_VERSION,
   FORMAT_VERSION,
   PRE_WIKI_REFUSAL,
+  formatVersionFor,
   isMissingFile,
   READABLE_FORMAT_VERSIONS,
   markdownIndex,
@@ -194,7 +196,7 @@ const build = (
   files.set('markdown/index.md', Buffer.from('# index\n'))
 
   const manifest: Manifest = {
-    formatVersion: FORMAT_VERSION,
+    formatVersion: FILES_FORMAT_VERSION,
     exportId: 'exp-1',
     exportedAt: T,
     completedAt: '2026-10-06T00:00:00.000Z',
@@ -273,7 +275,7 @@ describe('verifyArchive', () => {
     expect(await problemsOf(files)).toEqual([
       expect.objectContaining({
         path: 'manifest.json',
-        problem: expect.stringMatching(/^formatVersion 4 is not one this reader knows \(it reads 2 and 3\)/),
+        problem: expect.stringMatching(/^formatVersion 5 is not one this reader knows \(it reads 2 and 3 and 4\)/),
       }),
     ])
   })
@@ -534,9 +536,10 @@ describe('files, in version 3 (#165)', () => {
       change(all, manifest)
     })
 
-  it('writes version 3, and reads 2 and 3', () => {
-    expect(FORMAT_VERSION).toBe(3)
-    expect(READABLE_FORMAT_VERSIONS).toEqual([2, 3])
+  it('writes version 3, or 4 with a seed language, and reads 2, 3 and 4', () => {
+    expect(FILES_FORMAT_VERSION).toBe(3)
+    expect(FORMAT_VERSION).toBe(4)
+    expect(READABLE_FORMAT_VERSIONS).toEqual([2, 3, 4])
   })
 
   it('passes a version-3 archive with its files.json and each file’s bytes listed', async () => {
@@ -1063,5 +1066,67 @@ describe('workspace.json’s seedLocale (#174)', () => {
     expect(workspaceShapeProblems({ seedLocale: 'en' })).toEqual([])
     expect(workspaceShapeProblems({ seedLocale: 'fr' })).toEqual(['seedLocale is "fr", not one of en, ja'])
     expect(workspaceShapeProblems({ seedLocale: 1 })).toHaveLength(1)
+  })
+})
+
+/**
+ * Version 4: a seeding not yet finished, and the language it is in (#174).
+ *
+ * A version-3 reader ignores a field it does not know, and would finish the
+ * seeding in whatever language its next member saved, beside the pages of the
+ * other set. Version 4 is what makes that reader refuse instead, so the field
+ * has to mean version 4 and version 4 has to mean the field.
+ */
+describe('version 4 and seedLocale (#174)', () => {
+  /** The base archive, as version `version`, its workspace.json and sequence.json changed. */
+  const archive = (version: number, workspace: Record<string, unknown>, keepSeeds: boolean) =>
+    build(undefined, (files, manifest) => {
+      manifest.formatVersion = version
+      files.set('workspace.json', Buffer.from(serialise({ label: 'me', purpose: 'personal', ...workspace })))
+      const sequences = baseSequences().filter((row) => keepSeeds || row.name !== 'seeds')
+      files.set('sequence.json', Buffer.from(serialise(sequences)))
+      manifest.counts.sequences = sequences.length
+    })
+
+  it('is the version an archive carrying a seed language is written in, and one a version-3 reader refuses', () => {
+    expect(formatVersionFor({ label: 'me' })).toBe(3)
+    expect(formatVersionFor({ label: 'me', seedLocale: 'ja' })).toBe(4)
+    // What the reader before #174 took: it says "not one this reader knows" to anything else.
+    expect([2, 3]).not.toContain(formatVersionFor({ seedLocale: 'ja' }))
+  })
+
+  it('passes a version-4 archive of an unfinished seeding, with its language', async () => {
+    expect(await problemsOf(archive(4, { seedLocale: 'ja' }, false))).toEqual([])
+  })
+
+  it('refuses a version-4 archive without the language', async () => {
+    expect(await problemsOf(archive(4, {}, false))).toEqual([
+      { path: 'workspace.json', problem: 'a version-4 archive carries seedLocale, and this one has none' },
+    ])
+  })
+
+  it('refuses a version-4 archive whose seeding had finished', async () => {
+    expect(await problemsOf(archive(4, { seedLocale: 'en' }, true))).toEqual([
+      expect.objectContaining({ path: 'workspace.json', problem: expect.stringMatching(/beside a seeds row/) }),
+    ])
+  })
+
+  it('refuses a seed language in an archive that claims an older version', async () => {
+    for (const version of [2, 3]) {
+      const files = archive(version, { seedLocale: 'en' }, false)
+      if (version === 2) {
+        const manifest = JSON.parse(files.get('manifest.json')!.toString('utf8')) as Manifest
+        expect(manifest.formatVersion).toBe(2)
+      }
+      expect(await problemsOf(files)).toEqual(
+        expect.arrayContaining([
+          { path: 'workspace.json', problem: `seedLocale is there, and a version-${version} archive carries no seed language` },
+        ]),
+      )
+    }
+  })
+
+  it('passes a version-3 archive without one, as every archive before #174 is', async () => {
+    expect(await problemsOf(archive(3, {}, false))).toEqual([])
   })
 })

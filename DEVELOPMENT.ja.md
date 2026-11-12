@@ -557,7 +557,16 @@ SHA-256 を照合し、そのうえでファイルの意味を確かめます。
 `sequence.json`（`Sequence` の行すべて。欠番を含む issue の採番と、種ページを作り終えたことを言う
 `seeds`）、`workspace.json`、`audit.json`、人が読むための `markdown/` です。**版 2——ファイルの無い
 ページだけの archive——は今も読めます。** ファイルの無い archive として扱うので、#165 より前に取った
-archive は今までどおり import できます。export が書くのは版 3 だけです。**版 1 の archive——
+archive は今までどおり import できます。**export が書くのは版 3 です。seed が終わっていない workspace
+だけは版 4 で書きます**（#174）。
+- 版 4 は、版 3 に `workspace.json` の `seedLocale`（その seed を書いている言語）を足したものです。
+- #174 より前の reader はこの項目を無視するので、seed を別の言語で仕上げてしまうおそれがあります。
+  そのため、その reader が拒否する版にしています。それ以外の archive は版 3 のままで、今までどおり
+  import できます。
+- 検証では、この2つを組で確かめます。版 4 には `seedLocale` があって `seeds` 行が無く、それより前の版には
+  `seedLocale` がありません。
+
+**版 1 の archive——
 オブジェクト・タスク・ファイル——は、ページを持つ deployment には import できません。** そのモデルから
 このモデルへの道は作りません。ファイルとして手元に残したいなら、上げる前に今の exporter で取って
 おいてください。

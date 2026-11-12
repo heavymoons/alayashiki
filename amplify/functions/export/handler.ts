@@ -10,12 +10,12 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
 import { DynamoDBDocumentClient, GetCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
 import { createHash } from 'node:crypto'
 
-import { EXPORT_PAGE_READ_ATTEMPTS, WORKSPACE_ID } from '../../shared/constants'
+import { EXPORT_PAGE_READ_ATTEMPTS, SEED_SEQUENCE, WORKSPACE_ID } from '../../shared/constants'
 import {
   AUDIT_PATH,
   FILES_NOT_CARRIED_PATH,
   FILES_PATH,
-  FORMAT_VERSION,
+  formatVersionFor,
   MANIFEST_PATH,
   MARKDOWN_INDEX_PATH,
   NAMES_PATH,
@@ -390,6 +390,14 @@ type Progress = {
   /** Set once an invocation asked for it, and kept: finish with `ready` files not carried. */
   acceptMissingFiles?: boolean
   source: Manifest['source']
+  /**
+   * Whether `sequence.json` holds the `seeds` row, decided where it is written
+   * so `workspace.json` agrees with it (#174). Absent on a place saved by a
+   * build from before it, which wrote no seed language either.
+   */
+  seedsFinished?: boolean
+  /** The version this archive is written in, decided with `workspace.json`. Absent until then. */
+  formatVersion?: number
   files: Record<string, { size: number; sha256: string }>
   /** What the name check and the Markdown index need of every page written. */
   pages: Record<string, MarkdownEntry>
@@ -1477,6 +1485,7 @@ const proceed = async (
         completedAt: optional(row.completedAt),
       }),
     )
+    progress.seedsFinished = sequences.some((row) => row.name === SEED_SEQUENCE)
     const pages = Object.values(progress.pages)
     const highestIssue = pages.reduce((at, page) => Math.max(at, page.issueNumber ?? 0), 0)
     const problems = [
@@ -1515,8 +1524,11 @@ const proceed = async (
         : undefined,
       describedBy: optional(workspace.describedBy),
       describedAt: optional(workspace.describedAt),
-      seedLocale: optional(workspace.seedLocale),
+      // Only for a seeding not yet finished, which is the one case an import
+      // needs it — and the one case an archive is written as version 4 (#174).
+      seedLocale: progress.seedsFinished === false ? optional(workspace.seedLocale) : undefined,
     })
+    progress.formatVersion = formatVersionFor(archivedWorkspace)
     const events: ArchiveAuditEvent[] = (await queryAll('AUDIT_EVENT_TABLE', { workspaceId: WORKSPACE_ID })).map(
       (row) =>
         compact({
@@ -1593,7 +1605,7 @@ const proceed = async (
 
   const paths = Object.keys(progress.files).sort()
   const manifest: Manifest = {
-    formatVersion: FORMAT_VERSION,
+    formatVersion: progress.formatVersion ?? formatVersionFor({}),
     exportId: progress.exportId,
     exportedAt: progress.startedAt,
     completedAt: new Date().toISOString(),

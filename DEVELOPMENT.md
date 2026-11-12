@@ -589,7 +589,12 @@ why), `names.json` (the `PageName` rows), `sequence.json` (every `Sequence` row:
 the issue counter, gaps and all, and `seeds`, which says the seed pages were put in place),
 `workspace.json`, `audit.json` and Markdown under `markdown/` for a person to read. **Version 2 —
 pages without files — is still read**, as an archive with no files, so an archive taken before #165
-imports as it did; the export only writes version 3. **A version-1 archive — objects, tasks and
+imports as it did. **The export writes version 3, or version 4 for a workspace whose seeding is
+unfinished** (#174): version 4 is version 3 with `workspace.json`'s `seedLocale`, the language that
+seeding is being written in. A reader from before #174 would ignore that field and could finish
+the seeding in the other language, so it is given a version that reader refuses; every other
+archive stays version 3 and imports there as before. The verifier holds the two together: version 4
+has `seedLocale` and no `seeds` row, and no earlier version has `seedLocale`. **A version-1 archive — objects, tasks and
 files — cannot be imported** into a deployment that keeps pages: there is no way from that model to
 this one. Take one with the old exporter before upgrading if you want to keep it as files.
 

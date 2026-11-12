@@ -236,7 +236,9 @@ and **Japanese** (`Home`, `規約`, `サーバが決めていること`, `Templa
   an MCP connection has no browser. So choose the language at `/account` before issuing the first
   key, if you want Japanese.
 - **It is kept on the `Workspace` row as `seedLocale`**, before the first page is written, and an
-  export carries it in `workspace.json`. If seeding stops halfway, the next connection carries on in
+  export of a workspace whose seeding is unfinished carries it in `workspace.json` — as archive
+  version 4, which a deployment from before this version refuses rather than finishes in the other
+  language. If seeding stops halfway, the next connection carries on in
   the same language, whoever it is — the six pages are never a mix of two.
 - **Pages already there come first.** A seeding that stopped before the language was kept — any
   from before this version, which were all Japanese, or one imported from an archive that does not

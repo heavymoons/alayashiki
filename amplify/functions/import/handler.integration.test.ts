@@ -424,11 +424,16 @@ describe.skipIf(!available)('a seeding left unfinished, carried across', () => {
     )
   }
   /** The archive with `workspace.json` changed, and the manifest made to describe it, as an older export would have written it. */
-  const withWorkspace = (files: Map<string, Buffer>, change: (w: ArchiveWorkspace) => ArchiveWorkspace) => {
+  const withWorkspace = (
+    files: Map<string, Buffer>,
+    change: (w: ArchiveWorkspace) => ArchiveWorkspace,
+    formatVersion?: number,
+  ) => {
     const changed = new Map(files)
     const data = Buffer.from(serialise(change(json<ArchiveWorkspace>(files, WORKSPACE_PATH))))
     changed.set(WORKSPACE_PATH, data)
     const manifest = json<Manifest>(files, MANIFEST_PATH)
+    if (formatVersion !== undefined) manifest.formatVersion = formatVersion
     manifest.files = manifest.files.map((file) =>
       file.path === WORKSPACE_PATH ? { path: file.path, size: data.length, sha256: sha256Hex(data) } : file,
     )
@@ -470,6 +475,8 @@ describe.skipIf(!available)('a seeding left unfinished, carried across', () => {
   it('carries the language in workspace.json, and finishes in it on the far side', async () => {
     const outcome = await across('slkept')
     expect(json<ArchiveWorkspace>(outcome.exported, WORKSPACE_PATH)).toMatchObject({ seedLocale: 'ja' })
+    // Written as version 4, which a reader from before #174 refuses rather than misreads.
+    expect(json<Manifest>(outcome.exported, MANIFEST_PATH).formatVersion).toBe(4)
     expect(outcome.afterImport).toMatchObject({ seedLocale: 'ja' })
     expect(outcome.seeded).toMatchObject({
       complete: true,
@@ -482,11 +489,16 @@ describe.skipIf(!available)('a seeding left unfinished, carried across', () => {
   it('finishes an archive from before the field by its pages, and drops a value the destination had', async () => {
     const outcome = await across('slold', {
       archive: (files) =>
-        withWorkspace(files, (workspace) => {
-          const older = { ...workspace }
-          delete older.seedLocale
-          return older
-        }),
+        // As an export from before #174 wrote it: version 3, no seed language.
+        withWorkspace(
+          files,
+          (workspace) => {
+            const older = { ...workspace }
+            delete older.seedLocale
+            return older
+          },
+          3,
+        ),
       destinationLocale: 'en',
     })
     expect(outcome.afterImport).not.toHaveProperty('seedLocale')
@@ -500,7 +512,7 @@ describe.skipIf(!available)('a seeding left unfinished, carried across', () => {
     try {
       await describeWorkspaceRow(from, { label: 'mine', purpose: 'personal', projectScope: [] })
       const { exportId } = await exportToCompletion(from)
-      const bad = withWorkspace(archiveOf(from, exportId), (workspace) => ({ ...workspace, seedLocale: 'fr' }))
+      const bad = withWorkspace(archiveOf(from, exportId), (workspace) => ({ ...workspace, seedLocale: 'fr' }), 4)
       const verified = await verifyFiles(bad)
       expect(verified.ok).toBe(false)
       expect(JSON.stringify(verified.problems)).toContain('seedLocale is \\"fr\\"')
