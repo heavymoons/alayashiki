@@ -132,10 +132,11 @@ export const MAX_INSTRUCTIONS_BYTES = 16_384
  * by its own 210 bytes, to the largest purpose's 4,817 plus the same 59 left
  * over, rather than leaving no room at all.
  *
- * And 38 of those 59 went to "then record it on the contents guide" on the same
- * line: a reorganisation done as agreed left no review on the guide, so
- * `lastReview` and the connection's offer could not tell it had happened. The
- * largest purpose renders at 4,855.
+ * And 45 of those 59 went to the same line asking for "any review note for the
+ * contents guide" in the proposal, written only if agreed ("Write only what the
+ * person agrees to"): a reorganisation done as agreed left no review on the
+ * guide, so `lastReview` and the connection's offer could not tell it had
+ * happened. The largest purpose renders at 4,862.
  *
  * A continuation line is exempt from the row cap and has its own. It carries a
  * sealed cursor, which is four hundred bytes or so and is worth nothing cut in

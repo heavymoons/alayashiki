@@ -14,11 +14,11 @@ export type RequestWorkspace = { ref: string; label?: string | null } | null
  * and that nothing is changed until the person agrees — so the difference
  * between proposing and editing does not depend on how the request was
  * worded. The rules every connection gets say the same (`guidance.ts`); this
- * says it again where the person starts. And when the edits are done, the
- * request asks for the review to be recorded on the guide to the contents
- * (#187): that comment is what `survey_wiki`'s `lastReview` reads and what
- * quiets the connection's offer, and without it a reorganisation that was
- * carried out leaves no trace the next look can compare against.
+ * says it again where the person starts. The review note on the guide to the
+ * contents (#187) — what `survey_wiki`'s `lastReview` reads, and what quiets
+ * the connection's offer — is proposed with the rest of the structure and
+ * written only if the person agrees to it too (#192 review): a comment is a
+ * write like any other, and nothing is written beyond what was agreed.
  *
  * **And which wiki** (#186 review). An agent can be connected to several
  * alayashiki at once, and every one of them has a page titled Home: a title
@@ -55,9 +55,9 @@ export const reorganisationRequest = (args: {
       '',
       which[1],
       '1. まず現状を読んでください: survey_wiki、list_pages（unlinked と recent）、必要なら read_page と pages_linking。',
-      '2. 用途に沿った構造案を示してください: 作る・書き換える・閉じる（inactive にする）ページの一覧と、それぞれの理由（読んだ結果のどこから言えるか）、確かめていないこと。',
+      '2. 用途に沿った構造案を示してください: 作る・書き換える・閉じる（inactive にする）ページの一覧と、それぞれの理由（読んだ結果のどこから言えるか）、確かめていないこと。あわせて、見直しの記録として残すコメントの案も示してください: どのページ（目次のガイド「目次の育て方」または「Growing the contents」）に、どんな内容（何を動かすかと、整理の前後の survey_wiki の数）を書くか。ガイドが見当たらなければ、そう書いてください。',
       '3. 私が了承するまで、どのページも書き換えないでください（Home を含みます）。了承した範囲だけを、読んだ版に対して（expectedRevisionId）1つずつ編集し、何を動かしたかを comment に残してください。消さずに動かし（リダイレクトと inactive）、ほかの人の文章は書き換えないでください。',
-      '4. 了承した編集が終わったら、何を動かしたかと、整理の前後の survey_wiki の数（どこからもリンクされない document など）を、目次のガイド（目次の育て方、または Growing the contents）に、単独のコメントとして残してください。これが見直しの記録になり、次に読むときの比べる基準になります。ガイドが無ければ、そのことを私に伝えてください。',
+      '4. 見直しの記録のコメントは、私がその案も了承したときだけ、了承した編集が終わってから、ガイドに単独のコメントとして残してください。これが次に読むときの比べる基準になります。了承していない場合や、ガイドが無い場合は、どこにも書かずに、残すはずだった内容を私に伝えてください。',
     ].join('\n')
   }
   const which = workspace
@@ -78,8 +78,8 @@ export const reorganisationRequest = (args: {
     '',
     which[1],
     '1. Read it first: survey_wiki, list_pages (unlinked and recent), and read_page and pages_linking where you need them.',
-    "2. Propose a structure for that purpose: the pages you would make, rewrite or close (make inactive), each with why — what you read that says so — and what you have not checked.",
+    "2. Propose a structure for that purpose: the pages you would make, rewrite or close (make inactive), each with why — what you read that says so — and what you have not checked. Propose the review note too: which page it would go on (the guide to the contents, Growing the contents or 目次の育て方) and what it would say — what moves, and survey_wiki's numbers before and after. If you find no guide, say so.",
     "3. Change no page until I agree, Home included. Then edit only what I agreed to, one change at a time, against the revision you read (expectedRevisionId), saying in comment what moved. Move rather than delete (redirects and inactive), and do not rewrite other people's text.",
-    "4. When the agreed edits are done, leave a comment of its own on the guide to the contents (Growing the contents, or 目次の育て方) saying what moved and survey_wiki's numbers before and after — the documents nothing links, and so on. That is the record of the review, and what the next look compares against. If there is no guide, tell me.",
+    "4. Leave the review note only if I agreed to it as well: once the agreed edits are done, as a comment of its own on the guide. That is what the next look compares against. If I did not agree to it, or there is no guide, write it nowhere and tell me what it would have said.",
   ].join('\n')
 }

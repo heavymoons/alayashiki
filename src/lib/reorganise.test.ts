@@ -133,21 +133,32 @@ describe('the reorganisation panel’s words', async () => {
 })
 
 /**
- * Recording the review (#187): a reorganisation carried out as agreed left
- * nothing on the guide, so the next survey read "no review recorded" and the
- * connection's offer could not tell it had happened. The request asks for it.
+ * The review note (#187, #192 review): proposed with the structure, and left
+ * on the guide only when the person agreed to it too — never written as a
+ * step of its own past what was agreed.
  */
-describe('the review the request asks to be recorded', () => {
-  it.each(['en', 'ja'] as const)('asks, in %s, for a comment of its own on the guide with what moved and the numbers before and after', (locale) => {
-    const text = reorganisationRequest({ ...asked, locale })
+describe('the review note the request proposes', () => {
+  it.each(['en', 'ja'] as const)('is part of the proposal in %s: which page, and what it would say', (locale) => {
+    const step2 = reorganisationRequest({ ...asked, locale }).split('\n').find((line) => line.startsWith('2. '))!
     if (locale === 'ja') {
-      expect(text).toContain('目次のガイド（目次の育て方、または Growing the contents）に、単独のコメントとして残してください')
-      expect(text).toContain('整理の前後の survey_wiki の数')
-      expect(text).toContain('ガイドが無ければ、そのことを私に伝えてください')
+      expect(step2).toContain('見直しの記録として残すコメントの案も示してください')
+      expect(step2).toContain('どのページ（目次のガイド「目次の育て方」または「Growing the contents」）に、どんな内容')
+      expect(step2).toContain('ガイドが見当たらなければ、そう書いてください')
     } else {
-      expect(text).toContain('leave a comment of its own on the guide to the contents (Growing the contents, or 目次の育て方)')
-      expect(text).toContain("survey_wiki's numbers before and after")
-      expect(text).toContain('If there is no guide, tell me')
+      expect(step2).toContain('Propose the review note too: which page it would go on')
+      expect(step2).toContain("what it would say — what moves, and survey_wiki's numbers before and after")
+      expect(step2).toContain('If you find no guide, say so')
+    }
+  })
+
+  it.each(['en', 'ja'] as const)('is written in %s only if agreed, and otherwise reported, not written', (locale) => {
+    const step4 = reorganisationRequest({ ...asked, locale }).split('\n').find((line) => line.startsWith('4. '))!
+    if (locale === 'ja') {
+      expect(step4).toContain('私がその案も了承したときだけ')
+      expect(step4).toContain('了承していない場合や、ガイドが無い場合は、どこにも書かずに、残すはずだった内容を私に伝えてください')
+    } else {
+      expect(step4).toContain('Leave the review note only if I agreed to it as well')
+      expect(step4).toContain('If I did not agree to it, or there is no guide, write it nowhere and tell me what it would have said')
     }
   })
 })
