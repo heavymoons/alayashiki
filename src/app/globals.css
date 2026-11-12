@@ -179,6 +179,24 @@ textarea {
   resize: vertical;
 }
 
+.reorganise-purpose,
+.reorganise-request {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0.5rem 0 1rem;
+  line-height: 1.6;
+}
+
+.reorganise .row {
+  margin-bottom: 0.75rem;
+}
+
+.reorganise-request-label {
+  display: block;
+  margin-top: 0.75rem;
+}
+
 .row {
   display: flex;
   align-items: center;

@@ -100,3 +100,34 @@ describe('which wiki the request is for', () => {
     expect(text).not.toContain('Label:')
   })
 })
+
+/**
+ * The panel's own words (#191 review): what the request asks of the agent,
+ * said as a request rather than a promise of what the agent will do; an
+ * example in both languages; and a heading for the request that is not the
+ * same words as its field's label.
+ */
+describe('the reorganisation panel’s words', async () => {
+  const { STRINGS } = await import('./i18n')
+
+  it.each(['en', 'ja'] as const)('say, in %s, what the request asks rather than what the agent will do', (locale) => {
+    const hint = STRINGS[locale]['reorganise.hint']
+    if (locale === 'ja') {
+      expect(hint).toContain('依頼文は、エージェントにまず Wiki を読んで整理案を出し、あなたが了承するまで編集しないよう頼むものです')
+      expect(hint).not.toContain('了承を得てから編集します')
+    } else {
+      expect(hint).toContain('The request asks the agent to read the wiki first, propose changes, and edit nothing until you agree')
+      expect(hint).not.toMatch(/The agent will/)
+    }
+  })
+
+  it.each(['en', 'ja'] as const)('have an example and a heading for the request distinct from its label, in %s', (locale) => {
+    expect(STRINGS[locale]['reorganise.example'].length).toBeGreaterThan(0)
+    expect(STRINGS[locale]['reorganise.view']).not.toBe(STRINGS[locale]['reorganise.request'])
+  })
+
+  it('name the heading as asked', () => {
+    expect(STRINGS.ja['reorganise.view']).toBe('依頼文を見る')
+    expect(STRINGS.en['reorganise.view']).toBe('View the request')
+  })
+})
