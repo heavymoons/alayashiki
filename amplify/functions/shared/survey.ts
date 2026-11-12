@@ -91,6 +91,9 @@ const GUIDE_TITLES = [...new Set(Object.values(SEED_SETS).map((set) => set[5]!.t
 
 class OutOfTime extends Error {}
 
+/** A batch read whose keys DynamoDB left unprocessed and did not finish before the deadline. */
+class NotWhole extends Error {}
+
 /**
  * The deadline, or a test's own: a suite sharing one DynamoDB Local with every
  * other file is slower than a deployment, and a deadline tuned for the second
@@ -119,12 +122,53 @@ export const surveyWiki = async (
     if (result === OUT_OF_TIME) throw new OutOfTime()
     return result
   }
+  /**
+   * A `BatchGetItem` read whole, or not at all (#182 review).
+   *
+   * DynamoDB may leave some or all keys unprocessed and answer as though it
+   * succeeded. A key missing from the answer is then not a row that is not
+   * there, and taking it for one would say a page does not exist, or miss a
+   * comment, as if that were certain. So what is left is asked again, with a
+   * short pause, while the deadline allows; and if it is still not all there,
+   * the step is not measured rather than answered from part of it.
+   */
+  const batchGet = async (
+    tableName: string,
+    keys: Item[],
+    options: { ConsistentRead?: boolean; ProjectionExpression?: string } = {},
+  ): Promise<Item[]> => {
+    const rows: Item[] = []
+    let left = keys
+    for (let attempt = 0; left.length > 0; attempt += 1) {
+      if (attempt > 0) {
+        const pause = Math.min(50 * 2 ** (attempt - 1), 400)
+        if (Date.now() + pause >= deadline) throw new NotWhole()
+        await new Promise((done) => setTimeout(done, pause))
+      }
+      const result = await beforeDeadline(deadline, (abortSignal) =>
+        client.send(new BatchGetCommand({ RequestItems: { [tableName]: { Keys: left, ...options } } }), { abortSignal }),
+      )
+      if (result === OUT_OF_TIME) throw attempt > 0 ? new NotWhole() : new OutOfTime()
+      rows.push(...(result.Responses?.[tableName] ?? []))
+      left = (result.UnprocessedKeys?.[tableName]?.Keys ?? []) as Item[]
+    }
+    return rows
+  }
+
   const step = async (name: string, measure: () => Promise<SurveyIndicator[]>) => {
     try {
       indicators.push(...(await measure()))
     } catch (error) {
       if (error instanceof OutOfTime) {
         notMeasured.push({ name, why: 'out of time: the survey reached its deadline before this' })
+        return
+      }
+      if (error instanceof NotWhole) {
+        console.error(JSON.stringify({ event: 'survey.step_not_whole', step: name }))
+        notMeasured.push({
+          name,
+          why: 'not read whole: DynamoDB left keys unprocessed and they were not all read before the deadline',
+        })
         return
       }
       console.error(
@@ -342,22 +386,11 @@ export const surveyWiki = async (
     const documents = (result.Items ?? []).filter((row) => row.deletedAt === undefined)
     const unlinked: Item[] = []
     if (documents.length > 0) {
-      const stats = await send((abortSignal) =>
-        client.send(
-          new BatchGetCommand({
-            RequestItems: {
-              [table('KEYWORD_STAT_TABLE')]: {
-                Keys: documents.map((row) => ({ workspaceId: WORKSPACE_ID, keyword: String(row.normalizedTitle) })),
-              },
-            },
-          }),
-          { abortSignal },
-        ),
+      const stats = await batchGet(
+        table('KEYWORD_STAT_TABLE'),
+        documents.map((row) => ({ workspaceId: WORKSPACE_ID, keyword: String(row.normalizedTitle) })),
       )
-      if (Object.keys(stats.UnprocessedKeys ?? {}).length > 0) throw new OutOfTime()
-      const linked = new Map(
-        (stats.Responses?.[table('KEYWORD_STAT_TABLE')] ?? []).map((row) => [String(row.keyword), Number(row.count ?? 0)]),
-      )
+      const linked = new Map(stats.map((row) => [String(row.keyword), Number(row.count ?? 0)]))
       for (const row of documents) if ((linked.get(String(row.normalizedTitle)) ?? 0) === 0) unlinked.push(row)
     }
     return [
@@ -383,20 +416,11 @@ export const surveyWiki = async (
         'the guide asks a review to be recorded as a comment on it; any comment there is counted, review or not',
       items: [] as SurveyItem[],
     }
-    const named = await send((abortSignal) =>
-      client.send(
-        new BatchGetCommand({
-          RequestItems: {
-            [table('PAGE_NAME_TABLE')]: {
-              Keys: GUIDE_TITLES.map((title) => ({ workspaceId: WORKSPACE_ID, name: documentName(normalizeName(title)) })),
-              ConsistentRead: true,
-            },
-          },
-        }),
-        { abortSignal },
-      ),
+    const guides = await batchGet(
+      table('PAGE_NAME_TABLE'),
+      GUIDE_TITLES.map((title) => ({ workspaceId: WORKSPACE_ID, name: documentName(normalizeName(title)) })),
+      { ConsistentRead: true },
     )
-    const guides = named.Responses?.[table('PAGE_NAME_TABLE')] ?? []
     if (guides.length === 0) {
       return [{ ...base, value: null, note: 'unknown: there is no guide page to record a review on' }]
     }
