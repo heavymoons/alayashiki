@@ -45,3 +45,21 @@ export const safeNext = (raw: string | null | undefined, origin: string): string
   if (url.origin !== new URL(origin).origin) return null
   return url.href
 }
+
+/**
+ * Where a signed-in visitor of the front door can carry on to, or null.
+ *
+ * The gate can send somebody here who is signed in in the browser but was not
+ * in the server's eyes (#200); `safeNext` otherwise runs only on signing in, so
+ * without this they would be left on the account screen. `label` is the path
+ * and query to show; `href` is the checked absolute URL, as `safeNext` returns.
+ */
+export const continueTarget = (
+  raw: string | null | undefined,
+  origin: string,
+): { href: string; label: string } | null => {
+  const href = safeNext(raw, origin)
+  if (!href) return null
+  const url = new URL(href)
+  return { href, label: `${url.pathname}${url.search}` }
+}

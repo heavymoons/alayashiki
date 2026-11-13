@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { nextParam, safeNext } from './return-to'
+import { continueTarget, nextParam, safeNext } from './return-to'
 
 const ORIGIN = 'https://wiki.example.com'
 
@@ -59,5 +59,20 @@ describe('where signing in may return to', () => {
   it('is null when there is no next', () => {
     expect(safeNext(null, ORIGIN)).toBeNull()
     expect(safeNext(undefined, ORIGIN)).toBeNull()
+  })
+})
+
+describe('where a signed-in visitor carries on to', () => {
+  it('is the checked URL, labelled with its path and query', () => {
+    expect(continueTarget('/page?title=Home', ORIGIN)).toEqual({
+      href: `${ORIGIN}/page?title=Home`,
+      label: '/page?title=Home',
+    })
+  })
+
+  it('is nothing when next is absent or is not this site', () => {
+    expect(continueTarget(null, ORIGIN)).toBeNull()
+    expect(continueTarget('//evil.example', ORIGIN)).toBeNull()
+    expect(continueTarget('https://evil.example/', ORIGIN)).toBeNull()
   })
 })
