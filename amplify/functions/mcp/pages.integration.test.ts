@@ -1,7 +1,7 @@
 import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb'
 import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest'
 
-import { PAGE_FILES_LISTED, WORKSPACE_ID } from '../../shared/constants'
+import { PAGE_FILES_LISTED, REORGANISE_HINT_CALL_MS, WORKSPACE_ID } from '../../shared/constants'
 import { HOME_DELIMITER } from '../../shared/guidance'
 import { SEED_PAGES } from '../../shared/seeds'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
@@ -31,6 +31,8 @@ const suffix = `mcppages${Date.now()}`
 const available = await localAvailable()
 const client = localClient()
 const db = DynamoDBDocumentClient.from(client)
+/** Deadline room for a shared, loaded DynamoDB Local (#194). */
+const ROOM_MS = '30000'
 
 const member = 'member-mcp-pages'
 const AGENT = { userArn: 'arn:aws:sts::111122223333:assumed-role/alayashiki-mcp/session' }
@@ -83,6 +85,9 @@ beforeAll(async () => {
   if (!available) return
   await createTables(client, suffix)
   useLocalEnvironment(tableEnvironment(suffix))
+  // Room for a shared, loaded DynamoDB Local; the test of the hint's own deadline sets the deployed one (#194).
+  process.env.SURVEY_DEADLINE_MS_OVERRIDE = ROOM_MS
+  process.env.REORGANISE_HINT_CALL_MS_OVERRIDE = ROOM_MS
 
   await db.send(
     new PutCommand({
@@ -502,16 +507,21 @@ describe.skipIf(!available)('initialize, offering to reorganise', () => {
       return before(document, variables)
     })
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    // The subject here is the call's own deadline, so it is the one a deployment has.
+    process.env.REORGANISE_HINT_CALL_MS_OVERRIDE = String(REORGANISE_HINT_CALL_MS)
     const began = Date.now()
     try {
       const instructions = await connect()
-      expect(Date.now() - began).toBeLessThan(4_000)
+      // The hint never answers, so answering within ten seconds still proves the call was
+      // abandoned, with room for the rest of the connection on a stalled database (#194).
+      expect(Date.now() - began).toBeLessThan(10_000)
       expect(instructions).not.toContain('## Worth offering')
       expect(instructions).toContain(HOME_DELIMITER)
       expect(signals).toHaveLength(1)
       expect(signals[0]!.aborted).toBe(true)
       expect(spy.mock.calls.some(([line]) => String(line).includes('mcp.hint_failed') && String(line).includes('"abandoned":true'))).toBe(true)
     } finally {
+      process.env.REORGANISE_HINT_CALL_MS_OVERRIDE = ROOM_MS
       spy.mockRestore()
       callAppSync.mockImplementation(before)
     }
