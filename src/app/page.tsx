@@ -22,7 +22,7 @@ import { Chrome } from '@/lib/chrome'
 import { client, fetchViewer } from '@/lib/client'
 import { useT } from '@/lib/locale'
 import { pageHref } from '@/lib/pages'
-import { safeNext } from '@/lib/return-to'
+import { continueTarget, safeNext } from '@/lib/return-to'
 import type { Viewer } from '@/lib/client'
 
 type Mode = 'signIn' | 'signUp'
@@ -326,8 +326,23 @@ export default function Home() {
       servedFrom !== relyingParty &&
       !servedFrom.endsWith(`.${relyingParty}`)
 
+    // Where the gate was sending them. Not followed automatically: if the
+    // server keeps refusing a session the browser accepts, that would loop (#200).
+    const carryOn =
+      typeof window === 'undefined'
+        ? null
+        : continueTarget(new URLSearchParams(window.location.search).get('next'), window.location.origin)
+
     return (
       <Chrome title={t('nav.accountScreen')}>
+        {carryOn ? (
+          <p>
+            {t('account.continueTo')}{' '}
+            {/* A plain anchor, not `Link`: a full load, like `arrive()`'s
+                `location.assign`, so the layout resolves the viewer afresh. */}
+            <a href={carryOn.href}>{carryOn.label}</a>
+          </p>
+        ) : null}
         {/* The workspace's own Home page, which every agent reads at the start
             of a session (#129). This screen is the account's, and stays so. */}
         {status.viewer ? (

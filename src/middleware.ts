@@ -15,22 +15,43 @@ import { nextParam } from '@/lib/return-to'
  * Doing it here rather than in each page is not only convenience: a rule each
  * page repeats is a rule the next page forgets, and the page somebody forgets
  * is the one nobody notices is open.
+ *
+ * The response Amplify is given is the one returned when the caller is let
+ * through, because refreshed tokens are written to it (#200). A session check
+ * that throws is logged and treated as signed out, so the gate stays closed
+ * without hiding why.
  */
 export async function middleware(request: NextRequest) {
+  // One response, handed to Amplify and returned if the caller is let through.
+  // When the access token has expired the adapter refreshes it and writes the
+  // new tokens to this response's cookies; returning a fresh `NextResponse.next()`
+  // drops them, and every later request asks Cognito to refresh again (#200).
+  const response = NextResponse.next()
   const signedIn = await runWithAmplifyServerContext({
-    nextServerContext: { request, response: NextResponse.next() },
+    nextServerContext: { request, response },
     operation: async (contextSpec) => {
       try {
         const session = await fetchAuthSession(contextSpec)
         // A session with no tokens is an anonymous caller, not an error.
         return session.tokens !== undefined
-      } catch {
+      } catch (cause) {
+        // A failure is not the same as being signed out, and nothing else
+        // would say it happened. Path only: the query names pages, and no
+        // token or cookie belongs in a log. The gate stays closed.
+        console.error(
+          JSON.stringify({
+            event: 'middleware.session_failed',
+            path: request.nextUrl.pathname,
+            name: cause instanceof Error ? cause.name : typeof cause,
+            message: cause instanceof Error ? cause.message : String(cause),
+          }),
+        )
         return false
       }
     },
   })
 
-  if (signedIn) return NextResponse.next()
+  if (signedIn) return response
 
   const home = new URL('/', request.url)
   // Where they were going, so signing in can finish the journey — the query
