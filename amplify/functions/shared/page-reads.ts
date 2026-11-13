@@ -151,8 +151,21 @@ export const beforeDeadline = async <T>(
   }
 }
 
-const deadlineOf = (bounds: CountBounds): number =>
-  bounds.deadline ?? Date.now() + COMMENTS_SINCE_BODY_DEADLINE_MS
+/**
+ * The count's allowance — placement's too, which shares it — or a test's own:
+ * a suite sharing one DynamoDB Local with every other file is slower than a
+ * deployment, and a deadline tuned for the second would make the first measure
+ * the machine rather than the count (#178). Never set in a deployment.
+ */
+const allowanceMs = (): number => {
+  const override = process.env.COMMENTS_SINCE_BODY_DEADLINE_MS_OVERRIDE
+  if (override === undefined) return COMMENTS_SINCE_BODY_DEADLINE_MS
+  const ms = Number(override)
+  return Number.isFinite(ms) && ms > 0 ? ms : COMMENTS_SINCE_BODY_DEADLINE_MS
+}
+
+// An explicit deadline wins: it carries an allowance already started.
+const deadlineOf = (bounds: CountBounds): number => bounds.deadline ?? Date.now() + allowanceMs()
 
 export const activeCommentsAfter = async (
   client: DynamoDBDocumentClient,

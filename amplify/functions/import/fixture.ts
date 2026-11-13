@@ -97,6 +97,8 @@ export const startDeployment = async (
     process.env.AWS_ENDPOINT_URL_S3 = fake.endpoint
     process.env.AWS_ENDPOINT_URL_DYNAMODB = proxy.endpoint
     process.env.IMPORT_SETTLE_MS_OVERRIDE = String(options.settleMs ?? 0)
+    // Room for a shared, loaded DynamoDB Local when the counts are compared (#178).
+    process.env.COMMENTS_SINCE_BODY_DEADLINE_MS_OVERRIDE = '30000'
   }
   use()
 
