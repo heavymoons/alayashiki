@@ -528,8 +528,10 @@ describe.skipIf(!available)('initialize, offering to reorganise', () => {
     const began = Date.now()
     try {
       const instructions = await connect()
-      // The hint never answers, so answering within ten seconds still proves the call was
-      // abandoned, with room for the rest of the connection on a stalled database (#194).
+      // The hint never answers, so answering at all proves the call was abandoned; ten seconds
+      // leaves the rest of the connection room on a stalled database (#194). When the cut-off
+      // falls — not a moment before REORGANISE_HINT_CALL_MS, and at it — is held on the clock
+      // in instructions.test.ts, where a late one cannot hide in this room.
       expect(Date.now() - began).toBeLessThan(10_000)
       expect(instructions).not.toContain('## Worth offering')
       expect(instructions).toContain(HOME_DELIMITER)
