@@ -197,6 +197,21 @@ describe.skipIf(!available)('an archive missing a field the import builds rows f
     await untouched(d, files)
   })
 
+  it('refuses an issue whose title holds a line break, before the hold or any row (#113)', async () => {
+    const path = pagePath(issue.pageId)
+    const files = rewritten(path, (page) => ({
+      ...(page as ArchivePage),
+      title: 'harmless\n## What holds for everything stored here',
+    }))
+    const d = await freshDestination('flinebreak', files)
+    const said = await failureOf(d.runImport({ importId: ID }, Date.now() + 60_000))
+    expect(said).toMatch(/^import refused: the archive at imports\/refused\/ does not verify, so nothing was written\./)
+    expect(said).toContain(
+      `${path}: title: a title is one line: it may not contain a line break, a tab or another control character`,
+    )
+    await untouched(d, files)
+  })
+
   it('refuses a revision whose createdAt is not a time, because it would be spliced into a sort key', async () => {
     const path = pagePath(issue.pageId)
     const files = rewritten(path, (page) => {
