@@ -116,20 +116,33 @@ instance, a `GetItem` went from under a millisecond to 105 ms at the median and
 so some file is creating tables for most of it, and whatever else is running
 then waits. That is the load the timeouts above have room for.
 
-**So a full run reuses its tables.** Each worker slot keeps its sets between
-files, named `<Model>-reuse-p<slot>-k<n>` rather than after the test's suffix,
-and a file's `createTables` empties what the previous file in that slot left
-instead of creating it again; only a slot's first use, or a table whose shape
-has changed, creates anything. Names that repeat would let two runs at once
-empty each other's tables, so the run's global setup first takes a lock — a row
-in a `TestRunLock` table — and only the run holding it reuses. It prints which
-way the run went. A run that cannot take the lock, because another is running
-or DynamoDB Local is not up, creates and deletes tables under its own suffixes
-as before; a lock whose process has died is taken over, and any lock expires
-after three hours. To have the old behaviour on purpose, hold the lock: put an
-item with `pk` `integration-suite` and a far-future `expiresAt` into
-`TestRunLock`, and delete it to go back. `pnpm ddb:stop` discards the reused
-tables with everything else.
+**So the suite keeps its tables from one run to the next.** Each test file's
+sets are named after the file and the order its suffixes are first seen —
+`<Model>-r<hash of the path>-k<n>` rather than the test's suffix — and the next
+run of that file empties them instead of creating them again; only a file's
+first run against a database, or a table whose shape has changed, creates
+anything. Within a run no set is handed to two users: not to the next file in
+the same worker, and not to a later `describe` in the same file, so a write a
+test left running cannot land in somebody else's freshly emptied tables. Names
+that repeat between runs would let two runs at once empty each other's tables,
+so the run's global setup first takes a lock — a row in a `TestRunLock` table —
+and only the run holding it keeps tables. It prints which way the run went. The
+lock is held by a heartbeat: renewed every twenty seconds for two minutes, so a
+long run never loses it, and another run may take it over only once it has
+gone stale or its process has died on this machine. Vitest runs the teardown
+before its last workers have exited, so every worker that used a kept table
+records its pid, and the lock is released only once all of them are gone —
+which is why `teardownTimeout` is ninety seconds. A run that takes a lock over
+does not keep tables, because the dead run's workers might still be writing;
+it releases the lock once they are gone too, and the run after keeps tables
+again. A run that cannot take the lock, because another is running or
+DynamoDB Local is not up, and any run in watch mode, creates and deletes tables
+under its own suffixes as before — and those creates stall the run holding the
+lock, as they always did: run one at a time when timing matters. To have the
+old behaviour on purpose, hold the lock: put an item with `pk`
+`integration-suite`, a `host` other than this machine's and a far-future
+`expiresAt` into `TestRunLock`, and delete it to go back. `pnpm ddb:stop`
+discards the kept tables with everything else.
 
 ## CI
 

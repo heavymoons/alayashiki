@@ -16,9 +16,14 @@ import { defineConfig } from 'vitest/config'
  * table in `amplify/testing/tables.ts` — fifteen of them, one at a time — before
  * the first test in that file runs, against the same instance every other file
  * is busy with. In a run that holds the lock `global-setup.ts` takes, that is
- * mostly emptying tables an earlier file in the same worker slot left behind;
- * without it, or the first time a slot is used, it is creating them, which is
- * what stalls everyone else (#194).
+ * mostly emptying the tables the same file left in the previous run; without
+ * it, or the first time a file runs against a database, it is creating them,
+ * which is what stalls everyone else (#194).
+ *
+ * The teardown budget is larger than Vitest's ten seconds because that
+ * teardown releases the lock only once every worker that used a kept table has
+ * exited, and Vitest gives a worker up to sixty seconds to stop before it kills
+ * it. Workers that exit when asked, which is all of them so far, cost nothing.
  *
  * And at most four files at once, because the database is what they wait on,
  * not the CPU (#194). More workers do not make one DynamoDB Local answer
@@ -36,6 +41,7 @@ export default defineConfig({
     exclude: ['node_modules/**', '.next/**', 'out/**', '.amplify/**'],
     testTimeout: 60_000,
     hookTimeout: 120_000,
+    teardownTimeout: 90_000,
     maxWorkers: MAX_WORKERS,
     globalSetup: ['amplify/testing/global-setup.ts'],
   },
