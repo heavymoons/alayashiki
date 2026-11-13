@@ -203,6 +203,17 @@ describe.skipIf(!available)('every tool, on its ordinary path', () => {
       changed: true,
     })
 
+    // list_pages contains finds the document by the middle of its title.
+    const contained: string[] = []
+    let cursor: string | undefined
+    do {
+      const page = await tool<Listed & { scanned: number }>('list_pages', { contains: title.slice(4).toUpperCase(), cursor })
+      expect(page.scanned).toBeGreaterThanOrEqual(page.pages.length)
+      contained.push(...page.pages.map((one) => one.pageId))
+      cursor = page.cursor
+    } while (cursor)
+    expect(contained).toEqual([created.pageId])
+
     // set_comment_status hides it.
     expect(
       await tool<{ changed: string[] }>('set_comment_status', {
@@ -259,6 +270,7 @@ describe.skipIf(!available)('the refusals an agent meets, with the code it branc
     expect(await refusal('set_comment_status', { pageId: page.pageId, commentSks: [], status: 'inactive' })).toBe('invalid')
     expect(await refusal('delete_page', { pageId: page.pageId, expectedRevisionId: page.revisionId })).toBe('conflict')
     expect(await refusal('list_pages', { list: 'recent', prefix: 'a' })).toBe('invalid')
+    expect(await refusal('list_pages', { contains: ' ' })).toBe('invalid')
     expect(await refusal('pages_linking', { keyword: '[[ ]]' })).toBe('invalid')
     expect(await refusal('list_keywords', { which: 'everything' })).toBe('invalid')
     expect(await refusal('page_history', { issueNumber: 0 })).toBe('invalid')

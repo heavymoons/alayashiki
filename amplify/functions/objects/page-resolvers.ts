@@ -747,13 +747,14 @@ export const DERIVED_LISTS = ['open_issues', 'closed_issues', 'recent', 'ancient
 type ListArgs = {
   list?: string | null
   prefix?: string | null
+  contains?: string | null
   type?: string | null
   limit?: number | null
   cursor?: string | null
 }
 
 /**
- * One of the derived lists, or the titles that begin with a prefix.
+ * One of the derived lists, or the titles that begin with a prefix or contain a string.
  *
  * - `open_issues` — the open issues, newest activity first
  * - `closed_issues` — the closed issues, newest activity first: what was done and decided
@@ -764,6 +765,9 @@ type ListArgs = {
  * - `unlinked` — the active documents no page links, newest change first:
  *   the ones to place in an index (#183); see `unlinkedDocuments`
  * - `prefix` instead of `list` — titles beginning with it, of one `type`
+ * - `contains` instead of `list` — titles containing it, of one `type`, in
+ *   title order (#196); filtered after reading, so a page can be short or
+ *   empty and still carry a cursor, and `scanned` says how many were read
  *
  * `recent` also answers with `since` on its first page: the place in the feed
  * its newest row sits, to hand to `listPageChanges` for what comes after. The
@@ -771,13 +775,22 @@ type ListArgs = {
  * from there without a gap (#123 §1).
  */
 const listDerivedPages = async (deps: PageResolverDeps, event: PageEvent<ListArgs>) => {
-  const { list, prefix } = event.arguments
+  const { list, prefix, contains } = event.arguments
   const hasPrefix = prefix !== null && prefix !== undefined
-  if (Boolean(list) === hasPrefix) {
-    throw invalid(`ask for one list (${DERIVED_LISTS.join(', ')}) or a title prefix, not both and not neither`)
+  const hasContains = contains !== null && contains !== undefined
+  if ([Boolean(list), hasPrefix, hasContains].filter(Boolean).length !== 1) {
+    throw invalid(
+      `ask for one list (${DERIVED_LISTS.join(', ')}), a title prefix or what a title contains — one of them, not more and not none`,
+    )
   }
-  const typed = list === 'ancient' || hasPrefix
-  if (event.arguments.type && !typed) throw invalid('type chooses between documents and issues only for ancient and prefix')
+  // Before the switch, whose prefix and contains cases are not lists to ask for by name.
+  if (list && !(DERIVED_LISTS as readonly string[]).includes(list)) {
+    throw invalid(`list is one of ${DERIVED_LISTS.join(', ')}; "${list}" is not`)
+  }
+  const typed = list === 'ancient' || hasPrefix || hasContains
+  if (event.arguments.type && !typed) {
+    throw invalid('type chooses between documents and issues only for ancient, prefix and contains')
+  }
   const type = pageType(event.arguments.type, 'document')
 
   if (list === 'unlinked') {
@@ -791,7 +804,7 @@ const listDerivedPages = async (deps: PageResolverDeps, event: PageEvent<ListArg
 
   let listing: PageListing
   let descending = false
-  switch (list ?? 'prefix') {
+  switch (list ?? (hasPrefix ? 'prefix' : 'contains')) {
     case 'open_issues':
       listing = { by: 'typeStatus', type: 'issue', status: 'active' }
       descending = true
@@ -815,6 +828,11 @@ const listDerivedPages = async (deps: PageResolverDeps, event: PageEvent<ListArg
       if (prefix!.trim() === '') throw invalid('a prefix needs at least one character')
       listing = { by: 'titlePrefix', type, prefix: prefix! }
       break
+    case 'contains':
+      // Normalised as the titles are, so a string of spaces is nothing to look for.
+      if (normalizeName(contains!) === '') throw invalid('contains needs at least one character')
+      listing = { by: 'titleContains', type, text: contains! }
+      break
     default:
       throw invalid(`list is one of ${DERIVED_LISTS.join(', ')}; "${list}" is not`)
   }
@@ -831,6 +849,7 @@ const listDerivedPages = async (deps: PageResolverDeps, event: PageEvent<ListArg
   return {
     pages: answer.pages.map(summary),
     cursor: answer.cursor,
+    scanned: answer.scanned,
     since:
       list === 'recent' && !event.arguments.cursor && newest
         ? sealCursor(ref, String(newest.wsUpdatedSk))

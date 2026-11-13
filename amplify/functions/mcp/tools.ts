@@ -177,10 +177,10 @@ const pageHistoryDocument = `query PageHistory(${REF_VARIABLES}, $newestFirst: B
   }
 }`
 
-const listPagesDocument = `query ListPages($list: String, $prefix: String, $type: String, $limit: Int,
-  $cursor: String, $actorId: String) {
-  listDerivedPages(list: $list, prefix: $prefix, type: $type, limit: $limit, cursor: $cursor,
-    actorId: $actorId) {
+const listPagesDocument = `query ListPages($list: String, $prefix: String, $contains: String, $type: String,
+  $limit: Int, $cursor: String, $actorId: String) {
+  listDerivedPages(list: $list, prefix: $prefix, contains: $contains, type: $type, limit: $limit,
+    cursor: $cursor, actorId: $actorId) {
     pages { ${SUMMARY} }
     cursor
     since
@@ -586,17 +586,23 @@ export const tools: Tool[] = [
       'carry a cursor; scanned says how many were checked. Not a full list: it reads indexes that lag ' +
       'writes, and pages changed while you walk it can be passed twice or not at all, so walk it again ' +
       'later, and a link made a moment ago may not show yet). Or pass prefix instead of ' +
-      'list: titles beginning with it, documents by default. type chooses between document and ' +
-      'issue only for ancient and prefix. The first page of recent also answers with since: hand ' +
-      'it to get_updates to hear what changes after it. cursor continues a list; since follows the ' +
+      'list: titles beginning with it, documents by default. Or contains: titles containing it ' +
+      'anywhere, in title order, documents by default — to find a page when you do not know its ' +
+      'keyword. Both ignore case and width, as titles do. contains reads up to limit titles a call ' +
+      'and returns only the matches, so a page can be short or empty and still carry a cursor; ' +
+      'scanned says how many were read, and you pass the cursor back until none comes. type chooses ' +
+      'between document and issue only for ancient, prefix and contains. The first page of recent ' +
+      'also answers with since: hand it to get_updates to hear what changes after it. cursor ' +
+      'continues a list; since follows the ' +
       'changes; they are not the same thing. ' +
       REFUSALS,
     inputSchema: {
       type: 'object',
       properties: {
-        list: { type: 'string', enum: [...LISTS], description: 'Which list. Leave it out to pass prefix.' },
+        list: { type: 'string', enum: [...LISTS], description: 'Which list. Leave it out to pass prefix or contains.' },
         prefix: { type: 'string', description: 'The first characters of a title, instead of list.' },
-        type: { type: 'string', enum: [...PAGE_TYPES], description: 'For ancient and prefix only.' },
+        contains: { type: 'string', description: 'Part of a title, anywhere in it, instead of list or prefix.' },
+        type: { type: 'string', enum: [...PAGE_TYPES], description: 'For ancient, prefix and contains only.' },
         limit: { type: 'integer', description: 'Up to 100. Defaults to 25.' },
         cursor: { type: 'string', description: 'The cursor a previous call of the same list returned.' },
       },

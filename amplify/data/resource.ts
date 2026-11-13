@@ -1351,7 +1351,10 @@ const schema = a
       cursor: a.string(),
       /** On the first page of `recent`: where to start `listPageChanges` for what comes after. */
       since: a.string(),
-      /** For `unlinked`: how many documents this call checked, of which `pages` are the ones nothing links. */
+      /**
+       * For `unlinked`: how many documents this call checked, of which `pages` are the ones nothing links. For
+       * `contains`: how many titles this call read, of which `pages` are the ones containing it.
+       */
       scanned: a.integer(),
     }),
 
@@ -1588,13 +1591,17 @@ const schema = a
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),
 
-    /** `open_issues`, `closed_issues`, `recent`, `ancient` or `longest` — or, with `prefix` instead, titles beginning with it. */
+    /**
+     * `open_issues`, `closed_issues`, `recent`, `ancient` or `longest` — or, with `prefix` instead, titles beginning
+     * with it, or with `contains`, titles containing it.
+     */
     listDerivedPages: a
       .query()
       .arguments({
         list: a.string(),
         prefix: a.string(),
-        /** For `ancient` and `prefix`: `document` (the default) or `issue`. */
+        contains: a.string(),
+        /** For `ancient`, `prefix` and `contains`: `document` (the default) or `issue`. */
         type: a.string(),
         limit: a.integer(),
         cursor: a.string(),

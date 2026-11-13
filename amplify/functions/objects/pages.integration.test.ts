@@ -690,6 +690,21 @@ describe.skipIf(!available)('the lists', () => {
 
     const titled = (await query('listDerivedPages', { prefix: prefix.toLowerCase() })) as unknown as Listed
     expect(titled.pages.map((page) => page.title)).toEqual([`${prefix} long`, `${prefix} short`])
+
+    // contains finds them by the middle of the title too, walked to the end.
+    const contained: string[] = []
+    let cursor: string | undefined
+    do {
+      const page = (await query('listDerivedPages', {
+        contains: `${prefix.slice(3)} L`,
+        limit: 100,
+        cursor,
+      })) as unknown as Listed & { scanned: number }
+      expect(page.scanned).toBeGreaterThanOrEqual(page.pages.length)
+      contained.push(...page.pages.map((one) => one.title))
+      cursor = page.cursor
+    } while (cursor)
+    expect(contained).toEqual([`${prefix} long`])
   })
 
   it('lists the closed issues, newest activity first, and not one that was reopened', async () => {
@@ -712,6 +727,10 @@ describe.skipIf(!available)('the lists', () => {
 
   it('refuses a list and a prefix together, neither, an unknown list, and a type where it chooses nothing', async () => {
     expect(await refusedWith(query('listDerivedPages', { list: 'recent', prefix: 'a' }))).toBe('invalid')
+    expect(await refusedWith(query('listDerivedPages', { list: 'recent', contains: 'a' }))).toBe('invalid')
+    expect(await refusedWith(query('listDerivedPages', { prefix: 'a', contains: 'a' }))).toBe('invalid')
+    expect(await refusedWith(query('listDerivedPages', { contains: '  ' }))).toBe('invalid')
+    expect(await refusedWith(query('listDerivedPages', { list: 'contains' }))).toBe('invalid')
     expect(await refusedWith(query('listDerivedPages', {}))).toBe('invalid')
     expect(await refusedWith(query('listDerivedPages', { list: 'popular' }))).toBe('invalid')
     expect(await refusedWith(query('listDerivedPages', { list: 'recent', type: 'issue' }))).toBe('invalid')
