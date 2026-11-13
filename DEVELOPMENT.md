@@ -93,16 +93,43 @@ are shorter than the default, not longer. They are the thirty seconds the object
 Lambda has for a whole invocation, which is what those tests are about, so they
 were left as that number rather than folded into the default.
 
-**The number of workers is not pinned.** vitest's default is
-`availableParallelism - 1`, and what that number does to these tests was
-measured: the slowest test carrying no timeout of its own took **713 ms with 4
-workers, 2065 ms with 9** (the default on a ten-core machine) **and 5081 ms with
-16** — past the old five-second budget, which is exactly how the suite used to
-fail. It rises with every worker added, because every worker is waiting on the
-same database. GitHub's `ubuntu-latest` runners have 4 vCPUs, so CI runs 3
-workers, inside the safest of those. **Raising it is the dangerous direction**:
-more workers do not make one database answer faster, they make each request
-wait longer for it.
+**At most four workers.** vitest's default is `availableParallelism - 1`, and
+what that number does to these tests was measured: the slowest test carrying
+no timeout of its own took **713 ms with 4 workers, 2065 ms with 9** (the
+default on a ten-core machine) **and 5081 ms with 16** — past the old
+five-second budget, which is exactly how the suite used to fail. It rises with
+every worker added, because every worker is waiting on the same database. So
+the config caps it at `min(4, availableParallelism - 1)` (#194): on a ten-core
+machine the default nine failed a test or a hook on every full run, and four,
+with tables still created per file, failed one run in two, in no more time —
+431–432 s against 437–543 s — since the database, not the CPU, is what the
+suite waits on. What failed at four is the next paragraph. GitHub's `ubuntu-latest` runners have
+4 vCPUs, so CI runs 3 workers, as before. **Raising it is the dangerous
+direction**: more workers do not make one database answer faster, they make
+each request wait longer for it.
+
+**Creating tables stops everyone.** While DynamoDB Local creates a table, it
+answers requests to every other table slowly: measured on an otherwise idle
+instance, a `GetItem` went from under a millisecond to 105 ms at the median and
+754 ms at worst for the 3.8 s one file's `createTables` takes, while
+`DeleteTable` cost nothing. A full run creates around a hundred sets of tables,
+so some file is creating tables for most of it, and whatever else is running
+then waits. That is the load the timeouts above have room for.
+
+**So a full run reuses its tables.** Each worker slot keeps its sets between
+files, named `<Model>-reuse-p<slot>-k<n>` rather than after the test's suffix,
+and a file's `createTables` empties what the previous file in that slot left
+instead of creating it again; only a slot's first use, or a table whose shape
+has changed, creates anything. Names that repeat would let two runs at once
+empty each other's tables, so the run's global setup first takes a lock — a row
+in a `TestRunLock` table — and only the run holding it reuses. It prints which
+way the run went. A run that cannot take the lock, because another is running
+or DynamoDB Local is not up, creates and deletes tables under its own suffixes
+as before; a lock whose process has died is taken over, and any lock expires
+after three hours. To have the old behaviour on purpose, hold the lock: put an
+item with `pk` `integration-suite` and a far-future `expiresAt` into
+`TestRunLock`, and delete it to go back. `pnpm ddb:stop` discards the reused
+tables with everything else.
 
 ## CI
 
