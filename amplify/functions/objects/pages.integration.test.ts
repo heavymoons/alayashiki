@@ -3,6 +3,7 @@ import type { QueryCommandInput } from '@aws-sdk/lib-dynamodb'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import {
+  COMMENTS_SINCE_BODY_DEADLINE_MS,
   DRIVE_PAGE_SIZE,
   INVOKE_PAYLOAD_LIMIT_BYTES,
   MAX_COMMENT_BYTES,
@@ -70,6 +71,12 @@ const refusedWith = async (pending: Promise<unknown>): Promise<string> => {
   throw new Error('it was not refused')
 }
 
+const ROOM_MS = '30000'
+/** For a test whose subject is the count's own deadline: the one a deployment has. */
+const atTheDeployedDeadline = () => {
+  process.env.COMMENTS_SINCE_BODY_DEADLINE_MS_OVERRIDE = String(COMMENTS_SINCE_BODY_DEADLINE_MS)
+}
+
 const unique = (label: string) => `${label} ${Math.random().toString(36).slice(2, 8)}`
 
 type Written = { pageId: string; revisionId: string; issueNumber?: number }
@@ -82,6 +89,8 @@ beforeAll(async () => {
   proxy = await startDdbProxy(LOCAL_ENDPOINT)
   useLocalEnvironment(env)
   process.env.AWS_ENDPOINT_URL_DYNAMODB = proxy.endpoint
+  // Room for a shared, loaded DynamoDB Local; the tests of the deadline itself set the deployed one (#178).
+  process.env.COMMENTS_SINCE_BODY_DEADLINE_MS_OVERRIDE = ROOM_MS
   ;({ handler } = (await import('./handler')) as never)
   await db.send(
     new PutCommand({
@@ -1168,6 +1177,7 @@ describe.skipIf(!available)('comments past the body, as the tables really behave
   afterEach(() => {
     vi.useRealTimers()
     proxy.rewriteRequest = undefined
+    process.env.COMMENTS_SINCE_BODY_DEADLINE_MS_OVERRIDE = ROOM_MS
   })
 
   it('still suggests the fold on the third comment while byPageActive has not caught up', async () => {
@@ -1328,6 +1338,7 @@ describe.skipIf(!available)('comments past the body, as the tables really behave
   ] as const) {
     it(`gives up when the read of ${which} before the count is slow, and answers the comment`, async () => {
       const page = await create(unique(`fold slow ${which}`), 'the plan', 'issue')
+      atTheDeployedDeadline()
       const { answered, took } = await slowRead(page.pageId, isTheRead, 3_000)
       expect(took).toBeLessThan(2_500)
       expect(answered.commentSk).toBeTruthy()
@@ -1339,6 +1350,7 @@ describe.skipIf(!available)('comments past the body, as the tables really behave
 
   it('spends the reads and the query out of one allowance, not one each', async () => {
     const page = await create(unique('fold one allowance'), 'the plan', 'issue')
+    atTheDeployedDeadline()
     // Each step alone is inside the deadline; together they are past it.
     proxy.onRequest = async (event) => {
       const slow =
@@ -1363,6 +1375,7 @@ describe.skipIf(!available)('comments past the body, as the tables really behave
 
   it('gives up on a slow count at its deadline, and answers the comment it has already written', async () => {
     const page = await create(unique('fold slow'), 'the plan', 'issue')
+    atTheDeployedDeadline()
     proxy.onRequest = async (event) => {
       if (event.operation === 'Query' && event.body?.Select === 'COUNT') await new Promise((done) => setTimeout(done, 3_000))
     }
@@ -1400,6 +1413,7 @@ describe.skipIf(!available)('placement, on a document just created', () => {
 
   afterEach(() => {
     proxy.onRequest = undefined
+    process.env.COMMENTS_SINCE_BODY_DEADLINE_MS_OVERRIDE = ROOM_MS
   })
 
   it('names a subject three other pages already link, with their newest titles, and not itself', async () => {
@@ -1445,6 +1459,8 @@ describe.skipIf(!available)('placement, on a document just created', () => {
   })
 
   it('writes the page and answers no placement when the reads are slow or fail', async () => {
+    // Placement reads under the count's deadline.
+    atTheDeployedDeadline()
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
       const isPostingRead = (event: { operation: string; body?: Record<string, unknown> }) =>
