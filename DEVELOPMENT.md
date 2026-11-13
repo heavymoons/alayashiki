@@ -93,16 +93,35 @@ are shorter than the default, not longer. They are the thirty seconds the object
 Lambda has for a whole invocation, which is what those tests are about, so they
 were left as that number rather than folded into the default.
 
-**The number of workers is not pinned.** vitest's default is
-`availableParallelism - 1`, and what that number does to these tests was
-measured: the slowest test carrying no timeout of its own took **713 ms with 4
-workers, 2065 ms with 9** (the default on a ten-core machine) **and 5081 ms with
-16** — past the old five-second budget, which is exactly how the suite used to
-fail. It rises with every worker added, because every worker is waiting on the
-same database. GitHub's `ubuntu-latest` runners have 4 vCPUs, so CI runs 3
-workers, inside the safest of those. **Raising it is the dangerous direction**:
-more workers do not make one database answer faster, they make each request
-wait longer for it.
+**At most four workers.** vitest's default is `availableParallelism - 1`, and
+what that number does to these tests was measured: the slowest test carrying
+no timeout of its own took **713 ms with 4 workers, 2065 ms with 9** (the
+default on a ten-core machine) **and 5081 ms with 16** — past the old
+five-second budget, which is exactly how the suite used to fail. It rises with
+every worker added, because every worker is waiting on the same database. So
+the config caps it at `min(4, availableParallelism - 1)` (#194). In full runs
+on a ten-core machine, nine ran out of a test's minute in three runs of four
+and of a hook's two minutes in two; four, in six runs, ran out of no hook's and
+of one test's. GitHub's `ubuntu-latest` runners have 4 vCPUs, so CI runs 3
+workers, as before.
+**Raising it is the dangerous direction**: more workers do not make one
+database answer faster, they make each request wait longer for it.
+
+**Creating tables stops everyone, and the cap does not change that.** While
+DynamoDB Local creates a table it answers requests to every other table slowly:
+measured on an otherwise idle instance, a `GetItem` went from under a
+millisecond to 105 ms at the median and 754 ms at worst for the 3.8 s one
+file's `createTables` takes, while `DeleteTable` cost nothing and the number of
+tables already there made no difference. A full run creates around a hundred
+sets, so some file is creating tables for most of it. A test of a deadline
+therefore holds its slow step up for far longer than it allows the answer —
+fifteen seconds against ten — so that what it proves is that the deadline
+decided, with room for the rest of the call to wait. Other tests with a
+wall-clock bound of their own can still run out of it in a full run; #194
+lists the ones seen. Every run creates its tables afresh, and the number of
+tables already there does not change what creating one costs, so a local run
+is as cold as CI's. Running the suite again is how to tell a stall from a
+fault: a test that fails alone is a fault.
 
 ## CI
 

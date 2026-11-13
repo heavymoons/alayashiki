@@ -72,6 +72,15 @@ const refusedWith = async (pending: Promise<unknown>): Promise<string> => {
 }
 
 const ROOM_MS = '30000'
+/**
+ * For a test of a deadline: a held-up step takes fifteen seconds, and the
+ * answer has to come in ten. What that proves is that the deadline decided,
+ * not the step. The room between the deadline and the bound is for the rest of
+ * the call, which in a full run waits whenever another file is creating tables
+ * (#194).
+ */
+const HELD_UP_MS = 15_000
+const ANSWERED_WITHIN_MS = 10_000
 /** For a test whose subject is the count's own deadline: the one a deployment has. */
 const atTheDeployedDeadline = () => {
   process.env.COMMENTS_SINCE_BODY_DEADLINE_MS_OVERRIDE = String(COMMENTS_SINCE_BODY_DEADLINE_MS)
@@ -170,7 +179,10 @@ describe.skipIf(!available)('every revision can be found and opened (#123 §8-2)
     // …and the revision itself still says what it changed.
     const opened = await query('readPage', { pageId: created.pageId, revisionId: edited.revisionId })
     expect(opened).toMatchObject({ content: 'after', parentRevisionId: created.revisionId })
-  })
+    // Fifty-five comments one after another: 13 ms each alone, two seconds each
+    // while another file is creating tables, so a full run can take it past the
+    // default minute (#194).
+  }, 180_000)
 
   it('pages through a long history with no row twice and none missed', async () => {
     const page = await create(unique('long history'), 'v1')
@@ -1339,8 +1351,8 @@ describe.skipIf(!available)('comments past the body, as the tables really behave
     it(`gives up when the read of ${which} before the count is slow, and answers the comment`, async () => {
       const page = await create(unique(`fold slow ${which}`), 'the plan', 'issue')
       atTheDeployedDeadline()
-      const { answered, took } = await slowRead(page.pageId, isTheRead, 3_000)
-      expect(took).toBeLessThan(2_500)
+      const { answered, took } = await slowRead(page.pageId, isTheRead, HELD_UP_MS)
+      expect(took).toBeLessThan(ANSWERED_WITHIN_MS)
       expect(answered.commentSk).toBeTruthy()
       expect(answered.commentsSinceBody).toBeNull()
       expect(answered.fold ?? undefined).toBeUndefined()
@@ -1351,7 +1363,11 @@ describe.skipIf(!available)('comments past the body, as the tables really behave
   it('spends the reads and the query out of one allowance, not one each', async () => {
     const page = await create(unique('fold one allowance'), 'the plan', 'issue')
     atTheDeployedDeadline()
-    // Each step alone is inside the deadline; together they are past it.
+    // Each step alone is inside the deadline; together they are past it. With
+    // an allowance each, all three would finish and the count would come back;
+    // with one, the count is cut off. So the proof is that no count came back —
+    // not a wall-clock bound, which three steps inside one deadline cannot tell
+    // apart from the rest of the call waiting on a loaded database (#194).
     proxy.onRequest = async (event) => {
       const slow =
         (event.operation === 'GetItem' && event.body?.ProjectionExpression === 'currentRevisionId') ||
@@ -1360,7 +1376,6 @@ describe.skipIf(!available)('comments past the body, as the tables really behave
       if (slow) await new Promise((done) => setTimeout(done, 450))
     }
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const began = Date.now()
     let answered: Commented
     try {
       answered = await comment(page.pageId, 'three slow steps')
@@ -1368,7 +1383,6 @@ describe.skipIf(!available)('comments past the body, as the tables really behave
       spy.mockRestore()
       proxy.onRequest = undefined
     }
-    expect(Date.now() - began).toBeLessThan(2_000)
     expect(answered.commentsSinceBody).toBeNull()
     expect(await onceInHistory(page.pageId, 'three slow steps')).toBe(1)
   })
@@ -1377,7 +1391,7 @@ describe.skipIf(!available)('comments past the body, as the tables really behave
     const page = await create(unique('fold slow'), 'the plan', 'issue')
     atTheDeployedDeadline()
     proxy.onRequest = async (event) => {
-      if (event.operation === 'Query' && event.body?.Select === 'COUNT') await new Promise((done) => setTimeout(done, 3_000))
+      if (event.operation === 'Query' && event.body?.Select === 'COUNT') await new Promise((done) => setTimeout(done, HELD_UP_MS))
     }
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const began = Date.now()
@@ -1389,7 +1403,7 @@ describe.skipIf(!available)('comments past the body, as the tables really behave
       proxy.onRequest = undefined
     }
     // The count's own bound, not the slow query, decided when this answered.
-    expect(Date.now() - began).toBeLessThan(2_500)
+    expect(Date.now() - began).toBeLessThan(ANSWERED_WITHIN_MS)
     expect(answered.commentSk).toBeTruthy()
     expect(answered.commentsSinceBody).toBeNull()
     expect(answered.fold ?? undefined).toBeUndefined()
@@ -1466,11 +1480,11 @@ describe.skipIf(!available)('placement, on a document just created', () => {
       const isPostingRead = (event: { operation: string; body?: Record<string, unknown> }) =>
         event.operation === 'Query' && event.body?.IndexName === 'byKeyword'
       proxy.onRequest = async (event) => {
-        if (isPostingRead(event)) await new Promise((done) => setTimeout(done, 3_000))
+        if (isPostingRead(event)) await new Promise((done) => setTimeout(done, HELD_UP_MS))
       }
       const began = Date.now()
       const slow = await make(unique('slow placement'), 'body')
-      expect(Date.now() - began).toBeLessThan(2_500)
+      expect(Date.now() - began).toBeLessThan(ANSWERED_WITHIN_MS)
       expect(slow.placement).toBeNull()
       expect(((await query('readPage', { pageId: slow.pageId })) as unknown as { content: string }).content).toBe('body')
 
