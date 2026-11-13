@@ -68,13 +68,34 @@ describe('the gate', () => {
     const location = new URL(response.headers.get('location')!)
     expect(location.searchParams.get('next')).toBe('/page?title=secret')
     expect(error).toHaveBeenCalledTimes(1)
-    expect(error).toHaveBeenCalledWith(
-      JSON.stringify({
-        event: 'middleware.session_failed',
-        path: '/page',
-        name: 'TooManyRequestsException',
-        message: 'Rate exceeded',
-      }),
+    expect(error).toHaveBeenCalledWith(JSON.stringify({ event: 'middleware.session_failed', kind: 'throttled' }))
+  })
+
+  it('logs nothing of an error or a request that carries secrets, only a fixed kind (#200 review)', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const token = 'eyJraWQiOiJzZWNyZXQifQ.eyJzdWIiOiJ1c2VyIn0.c2lnbmF0dXJl'
+    const leaky = Object.assign(
+      new Error(`refresh failed for https://cognito-idp.example.com/?refresh_token=${token} cookie=${token}`),
+      { name: `NotAuthorizedException: ${token}`, cause: { token } },
     )
+    fetchAuthSession.mockRejectedValue(leaky)
+
+    await middleware(request(`/${token}/page?title=secret&access_token=${token}`))
+    // And a thrown value that is not an Error at all.
+    fetchAuthSession.mockRejectedValue(`raw ${token}`)
+    await middleware(request('/pages'))
+
+    expect(error).toHaveBeenCalledTimes(2)
+    const logged = error.mock.calls.map((call) => call.map(String).join(' '))
+    for (const line of logged) {
+      expect(line).not.toContain(token)
+      expect(line).not.toContain('cognito-idp')
+      expect(line).not.toContain('secret')
+      expect(line).not.toContain('refresh_token')
+    }
+    expect(logged).toEqual([
+      JSON.stringify({ event: 'middleware.session_failed', kind: 'notAuthorized' }),
+      JSON.stringify({ event: 'middleware.session_failed', kind: 'other' }),
+    ])
   })
 })

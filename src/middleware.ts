@@ -4,6 +4,7 @@ import type { NextRequest } from 'next/server'
 
 import { runWithAmplifyServerContext } from '@/lib/amplify-server'
 import { nextParam } from '@/lib/return-to'
+import { sessionFailureKind } from '@/lib/session-failure'
 
 /**
  * Everything but the front door needs a session.
@@ -36,16 +37,10 @@ export async function middleware(request: NextRequest) {
         return session.tokens !== undefined
       } catch (cause) {
         // A failure is not the same as being signed out, and nothing else
-        // would say it happened. Path only: the query names pages, and no
-        // token or cookie belongs in a log. The gate stays closed.
-        console.error(
-          JSON.stringify({
-            event: 'middleware.session_failed',
-            path: request.nextUrl.pathname,
-            name: cause instanceof Error ? cause.name : typeof cause,
-            message: cause instanceof Error ? cause.message : String(cause),
-          }),
-        )
+        // would say it happened. A fixed word for what kind, and nothing of
+        // the error or the request: either can carry a token, a cookie or a
+        // URL (`session-failure.ts`). The gate stays closed.
+        console.error(JSON.stringify({ event: 'middleware.session_failed', kind: sessionFailureKind(cause) }))
         return false
       }
     },
