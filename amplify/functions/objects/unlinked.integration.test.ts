@@ -22,6 +22,15 @@ type Handler = (event: unknown) => Promise<Record<string, unknown>>
 let handler: Handler
 let proxy: DdbProxy
 const member = 'member-unlinked'
+/**
+ * For the deadline tests: a held-up query takes fifteen seconds, and the
+ * refusal has to come in ten, well past the three-second deadline. What that
+ * proves is that the deadline decided, not the query; the room is for the rest
+ * of the call, which in a full run waits whenever another file is creating
+ * tables (#194).
+ */
+const HELD_UP_MS = 15_000
+const ANSWERED_WITHIN_MS = 10_000
 
 const call = (typeName: 'Query' | 'Mutation', fieldName: string, args: Record<string, unknown>) =>
   handler({
@@ -133,7 +142,7 @@ describe.skipIf(!available)('the documents nothing links', () => {
   it('refuses, and lists none, when a check does not finish in time', async () => {
     use(wiki)
     proxy.onRequest = async (event) => {
-      if (event.operation === 'Query' && event.body?.IndexName === 'byKeyword') await new Promise((done) => setTimeout(done, 5_000))
+      if (event.operation === 'Query' && event.body?.IndexName === 'byKeyword') await new Promise((done) => setTimeout(done, HELD_UP_MS))
     }
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const began = Date.now()
@@ -142,7 +151,7 @@ describe.skipIf(!available)('the documents nothing links', () => {
     } finally {
       spy.mockRestore()
     }
-    expect(Date.now() - began).toBeLessThan(4_500)
+    expect(Date.now() - began).toBeLessThan(ANSWERED_WITHIN_MS)
   })
 
   /** The active-documents query, pointed at another partition: what a stale index image hands back. */
@@ -179,7 +188,7 @@ describe.skipIf(!available)('the documents nothing links', () => {
   it('refuses within its deadline when the first query is held up', async () => {
     use(wiki)
     proxy.onRequest = async (event) => {
-      if (event.operation === 'Query' && event.body?.IndexName === 'byTypeStatus') await new Promise((done) => setTimeout(done, 5_000))
+      if (event.operation === 'Query' && event.body?.IndexName === 'byTypeStatus') await new Promise((done) => setTimeout(done, HELD_UP_MS))
     }
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const began = Date.now()
@@ -188,7 +197,7 @@ describe.skipIf(!available)('the documents nothing links', () => {
     } finally {
       spy.mockRestore()
     }
-    expect(Date.now() - began).toBeLessThan(4_500)
+    expect(Date.now() - began).toBeLessThan(ANSWERED_WITHIN_MS)
   })
 
   it('reads on past rows that do not count to the link that does, instead of stalling on them', async () => {

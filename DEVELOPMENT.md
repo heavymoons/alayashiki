@@ -99,50 +99,29 @@ no timeout of its own took **713 ms with 4 workers, 2065 ms with 9** (the
 default on a ten-core machine) **and 5081 ms with 16** — past the old
 five-second budget, which is exactly how the suite used to fail. It rises with
 every worker added, because every worker is waiting on the same database. So
-the config caps it at `min(4, availableParallelism - 1)` (#194): on a ten-core
-machine the default nine failed a test or a hook on every full run, and four,
-with tables still created per file, failed one run in two, in no more time —
-431–432 s against 437–543 s — since the database, not the CPU, is what the
-suite waits on. What failed at four is the next paragraph. GitHub's `ubuntu-latest` runners have
-4 vCPUs, so CI runs 3 workers, as before. **Raising it is the dangerous
-direction**: more workers do not make one database answer faster, they make
-each request wait longer for it.
+the config caps it at `min(4, availableParallelism - 1)` (#194). In full runs
+on a ten-core machine, nine ran out of a test's minute in three runs of four
+and of a hook's two minutes in two; four, in six runs, ran out of no hook's and
+of one test's. GitHub's `ubuntu-latest` runners have 4 vCPUs, so CI runs 3
+workers, as before.
+**Raising it is the dangerous direction**: more workers do not make one
+database answer faster, they make each request wait longer for it.
 
-**Creating tables stops everyone.** While DynamoDB Local creates a table, it
-answers requests to every other table slowly: measured on an otherwise idle
-instance, a `GetItem` went from under a millisecond to 105 ms at the median and
-754 ms at worst for the 3.8 s one file's `createTables` takes, while
-`DeleteTable` cost nothing. A full run creates around a hundred sets of tables,
-so some file is creating tables for most of it, and whatever else is running
-then waits. That is the load the timeouts above have room for.
-
-**So the suite keeps its tables from one run to the next.** Each test file's
-sets are named after the file and the order its suffixes are first seen —
-`<Model>-r<hash of the path>-k<n>` rather than the test's suffix — and the next
-run of that file empties them instead of creating them again; only a file's
-first run against a database, or a table whose shape has changed, creates
-anything. Within a run no set is handed to two users: not to the next file in
-the same worker, and not to a later `describe` in the same file, so a write a
-test left running cannot land in somebody else's freshly emptied tables. Names
-that repeat between runs would let two runs at once empty each other's tables,
-so the run's global setup first takes a lock — a row in a `TestRunLock` table —
-and only the run holding it keeps tables. It prints which way the run went. The
-lock is held by a heartbeat: renewed every twenty seconds for two minutes, so a
-long run never loses it, and another run may take it over only once it has
-gone stale or its process has died on this machine. Vitest runs the teardown
-before its last workers have exited, so every worker that used a kept table
-records its pid, and the lock is released only once all of them are gone —
-which is why `teardownTimeout` is ninety seconds. A run that takes a lock over
-does not keep tables, because the dead run's workers might still be writing;
-it releases the lock once they are gone too, and the run after keeps tables
-again. A run that cannot take the lock, because another is running or
-DynamoDB Local is not up, and any run in watch mode, creates and deletes tables
-under its own suffixes as before — and those creates stall the run holding the
-lock, as they always did: run one at a time when timing matters. To have the
-old behaviour on purpose, hold the lock: put an item with `pk`
-`integration-suite`, a `host` other than this machine's and a far-future
-`expiresAt` into `TestRunLock`, and delete it to go back. `pnpm ddb:stop`
-discards the kept tables with everything else.
+**Creating tables stops everyone, and the cap does not change that.** While
+DynamoDB Local creates a table it answers requests to every other table slowly:
+measured on an otherwise idle instance, a `GetItem` went from under a
+millisecond to 105 ms at the median and 754 ms at worst for the 3.8 s one
+file's `createTables` takes, while `DeleteTable` cost nothing and the number of
+tables already there made no difference. A full run creates around a hundred
+sets, so some file is creating tables for most of it. A test of a deadline
+therefore holds its slow step up for far longer than it allows the answer —
+fifteen seconds against ten — so that what it proves is that the deadline
+decided, with room for the rest of the call to wait. Other tests with a
+wall-clock bound of their own can still run out of it in a full run; #194
+lists the ones seen. Every run creates its tables afresh, and the number of
+tables already there does not change what creating one costs, so a local run
+is as cold as CI's. Running the suite again is how to tell a stall from a
+fault: a test that fails alone is a fault.
 
 ## CI
 
