@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { REORGANISE_HINT_CALL_MS } from '../../shared/constants'
 import { HOME_DELIMITER } from '../../shared/guidance'
 
 /**
@@ -367,47 +366,5 @@ describe('what the identity query has to ask for to be told', () => {
     answeringAsAppSyncWould({ count: 20, complete: false })
     const { instructions } = await connectionInstructions(caller)
     expect(instructions).toContain('at least 20 people')
-  })
-})
-
-/**
- * The allowance on the hint call: a deployment's, unless a test sets its own
- * (#194). A call that never answers is abandoned when the allowance runs out,
- * and the log line names the allowance that was used.
- */
-describe('how long the hint call is given', () => {
-  const abandonedAfter = async (override: string | undefined, ms: number) => {
-    if (override === undefined) delete process.env.REORGANISE_HINT_CALL_MS_OVERRIDE
-    else process.env.REORGANISE_HINT_CALL_MS_OVERRIDE = override
-    answering()
-    const base = callAppSync.getMockImplementation()!
-    callAppSync.mockImplementation(async (query: string, variables: Record<string, unknown>) => {
-      if (query.includes('query SurveyHint')) return new Promise(() => {})
-      return base(query, variables)
-    })
-    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    vi.useFakeTimers()
-    try {
-      const done = connectionInstructions(caller)
-      await vi.advanceTimersByTimeAsync(ms)
-      await done
-      return spy.mock.calls.map(([line]) => String(line)).find((line) => line.includes('mcp.hint_failed'))
-    } finally {
-      vi.useRealTimers()
-      spy.mockRestore()
-      delete process.env.REORGANISE_HINT_CALL_MS_OVERRIDE
-    }
-  }
-
-  it('is the deployed one when nothing is set', async () => {
-    expect(await abandonedAfter(undefined, REORGANISE_HINT_CALL_MS)).toContain(`took longer than ${REORGANISE_HINT_CALL_MS} ms`)
-  })
-
-  it('is the override when it is a positive number', async () => {
-    expect(await abandonedAfter('50', 50)).toContain('took longer than 50 ms')
-  })
-
-  it.each(['0', '-5', 'soon', ''])('is the deployed one when the value is %j', async (value) => {
-    expect(await abandonedAfter(value, REORGANISE_HINT_CALL_MS)).toContain(`took longer than ${REORGANISE_HINT_CALL_MS} ms`)
   })
 })

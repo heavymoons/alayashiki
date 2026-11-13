@@ -1,7 +1,7 @@
 import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb'
 import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest'
 
-import { PAGE_FILES_LISTED, REORGANISE_HINT_CALL_MS, WORKSPACE_ID } from '../../shared/constants'
+import { PAGE_FILES_LISTED, WORKSPACE_ID } from '../../shared/constants'
 import { HOME_DELIMITER } from '../../shared/guidance'
 import { SEED_PAGES } from '../../shared/seeds'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
@@ -32,13 +32,28 @@ const available = await localAvailable()
 const client = localClient()
 const db = DynamoDBDocumentClient.from(client)
 /** Deadline room for a shared, loaded DynamoDB Local (#194). */
-const ROOM_MS = '30000'
+const ROOM_MS = 30_000
 
 const member = 'member-mcp-pages'
 const AGENT = { userArn: 'arn:aws:sts::111122223333:assumed-role/alayashiki-mcp/session' }
 
-const { callAppSync } = vi.hoisted(() => ({ callAppSync: vi.fn() }))
+const { callAppSync, hintCall } = vi.hoisted(() => ({ callAppSync: vi.fn(), hintCall: { ms: 30_000 } }))
 vi.mock('./appsync', () => ({ callAppSync }))
+/*
+ * The hint call's allowance, from here rather than from the handler (#194): the
+ * handler reads `REORGANISE_HINT_CALL_MS` as it calls, so a getter lets this
+ * suite give it room on a loaded database and hand the test of that deadline
+ * the deployed one, without anything in the handler being there for a test.
+ */
+vi.mock('../../shared/constants', async (original) => {
+  const actual = await original<typeof import('../../shared/constants')>()
+  return {
+    ...actual,
+    get REORGANISE_HINT_CALL_MS() {
+      return hintCall.ms
+    },
+  }
+})
 
 let objects: (event: unknown) => Promise<unknown>
 let dispatch: (request: unknown, caller: unknown, requestId: string, budget: number) => Promise<unknown>
@@ -86,8 +101,8 @@ beforeAll(async () => {
   await createTables(client, suffix)
   useLocalEnvironment(tableEnvironment(suffix))
   // Room for a shared, loaded DynamoDB Local; the test of the hint's own deadline sets the deployed one (#194).
-  process.env.SURVEY_DEADLINE_MS_OVERRIDE = ROOM_MS
-  process.env.REORGANISE_HINT_CALL_MS_OVERRIDE = ROOM_MS
+  process.env.SURVEY_DEADLINE_MS_OVERRIDE = String(ROOM_MS)
+  hintCall.ms = ROOM_MS
 
   await db.send(
     new PutCommand({
@@ -508,7 +523,8 @@ describe.skipIf(!available)('initialize, offering to reorganise', () => {
     })
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
     // The subject here is the call's own deadline, so it is the one a deployment has.
-    process.env.REORGANISE_HINT_CALL_MS_OVERRIDE = String(REORGANISE_HINT_CALL_MS)
+    hintCall.ms = (await vi.importActual<typeof import('../../shared/constants')>('../../shared/constants'))
+      .REORGANISE_HINT_CALL_MS
     const began = Date.now()
     try {
       const instructions = await connect()
@@ -521,7 +537,7 @@ describe.skipIf(!available)('initialize, offering to reorganise', () => {
       expect(signals[0]!.aborted).toBe(true)
       expect(spy.mock.calls.some(([line]) => String(line).includes('mcp.hint_failed') && String(line).includes('"abandoned":true'))).toBe(true)
     } finally {
-      process.env.REORGANISE_HINT_CALL_MS_OVERRIDE = ROOM_MS
+      hintCall.ms = ROOM_MS
       spy.mockRestore()
       callAppSync.mockImplementation(before)
     }

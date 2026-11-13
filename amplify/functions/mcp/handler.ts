@@ -199,25 +199,12 @@ const homeFor = async (caller: ToolContext): Promise<HomePart> => {
 }
 
 /**
- * The hint call's allowance — or a test's own: a suite sharing one DynamoDB
- * Local with every other file is slower than a deployment, and a deadline tuned
- * for the second would make the first measure the machine rather than the
- * hint (#194). Never set in a deployment.
- */
-const hintCallMs = (): number => {
-  const override = process.env.REORGANISE_HINT_CALL_MS_OVERRIDE
-  if (override === undefined) return REORGANISE_HINT_CALL_MS
-  const ms = Number(override)
-  return Number.isFinite(ms) && ms > 0 ? ms : REORGANISE_HINT_CALL_MS
-}
-
-/**
  * Whether to offer a reorganisation (#187), and in what words: the two survey
  * steps it rests on, read beside the other connection reads. A failure is
  * logged and the instructions go without it — an offer is the first thing to
  * give way, never a reason a session starts worse off.
  */
-const hintFor = async (caller: ToolContext, callMs = hintCallMs()): Promise<string | undefined> => {
+const hintFor = async (caller: ToolContext, callMs = REORGANISE_HINT_CALL_MS): Promise<string | undefined> => {
   // Its own deadline over the whole call (#188 review): the resolver bounds its
   // reads, but not the request to it, its signing, or the retries around it.
   const abort = new AbortController()
