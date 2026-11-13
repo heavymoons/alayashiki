@@ -951,6 +951,48 @@ describe.skipIf(!available)('the listings', () => {
     expect(ids(found.pages)).toEqual([a.pageId, b.pageId])
   })
 
+  /**
+   * #196. The filter runs after `Limit`, so the whole partition is walked a
+   * title at a time: a call that reads a title without the string answers
+   * nothing and still hands on a cursor, and the walk reaches every match.
+   */
+  it('byTitle answers what a title contains, within a type, normalised, by cursor', async () => {
+    const needle = unique('needle')
+    const wide = [...needle].map((char) => String.fromCharCode(char.charCodeAt(0) + 0xfee0)).join('')
+    const shouting = await pages.createPage(direct, { type: 'document', title: `Alpha ${needle.toUpperCase()} one`, content: 'x', ...who })
+    // Sorts before `widened`, so a walk reads it with a match still to come.
+    await pages.createPage(direct, { type: 'document', title: `Beta ${needle.slice(0, -1)} near`, content: 'x', ...who })
+    const widened = await pages.createPage(direct, { type: 'document', title: `Beta ${wide} two`, content: 'x', ...who })
+    const issue = await pages.createPage(direct, { type: 'issue', title: `Gamma ${needle} issue`, content: 'x', ...who })
+    const gone = await pages.createPage(direct, { type: 'document', title: `Delta ${needle} gone`, content: 'x', ...who })
+    await pages.deletePage(direct, { pageId: gone.pageId, expectedRevisionId: gone.revisionId, ...who })
+
+    const walk = async (type: 'document' | 'issue', text: string, limit: number) => {
+      const found: string[] = []
+      let emptyWithCursor = 0
+      let cursor: string | undefined
+      do {
+        const page = await reads.listPages(direct, {
+          workspaceRef: ref,
+          listing: { by: 'titleContains', type, text },
+          limit,
+          cursor,
+        })
+        expect(page.scanned).toBeLessThanOrEqual(limit)
+        if (page.pages.length === 0 && page.cursor) emptyWithCursor += 1
+        found.push(...ids(page.pages))
+        cursor = page.cursor
+      } while (cursor)
+      return { found, emptyWithCursor }
+    }
+
+    const documents = await walk('document', needle.slice(2).toUpperCase(), 1)
+    expect(documents.found).toEqual([shouting.pageId, widened.pageId])
+    expect(documents.emptyWithCursor).toBeGreaterThan(0)
+    expect((await walk('document', needle, 100)).found).toEqual([shouting.pageId, widened.pageId])
+    expect((await walk('issue', needle, 100)).found).toEqual([issue.pageId])
+  })
+
   it('byWanted holds a linked keyword exactly while no document has it', async () => {
     const wanted = unique('wanted')
     const wantedNow = async () =>

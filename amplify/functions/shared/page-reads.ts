@@ -867,6 +867,7 @@ export type PageListing =
   | { by: 'typeStatus'; type: PageType; status: PageStatus }
   | { by: 'size' }
   | { by: 'titlePrefix'; type: PageType; prefix: string }
+  | { by: 'titleContains'; type: PageType; text: string }
   | { by: 'updated' }
 
 const listingQuery = (listing: PageListing) => {
@@ -894,6 +895,14 @@ const listingQuery = (listing: PageListing) => {
           ':prefix': normalizeName(listing.prefix),
         },
       }
+    case 'titleContains':
+      // The whole partition: `listPages` keeps the titles that contain the
+      // text, since a FilterExpression may not name the index's sort key.
+      return {
+        IndexName: 'byTitle',
+        KeyConditionExpression: 'titlePk = :pk',
+        ExpressionAttributeValues: { ':pk': pageTitlePk(WORKSPACE_ID, listing.type) },
+      }
     case 'updated':
       return {
         IndexName: 'byWorkspaceUpdated',
@@ -910,6 +919,11 @@ const listingQuery = (listing: PageListing) => {
  * - `AncientPages`: `typeStatus` document/active, ascending
  * - `LongPages`: `size`, `descending`
  * - title completion: `titlePrefix`
+ * - titles containing a string (#196): `titleContains`, the same partition in
+ *   title order, the titles read kept only if they contain it — here, not in a
+ *   FilterExpression, which DynamoDB refuses on the index's own sort key. The
+ *   limit counts the titles read, so a page of answers can be short or empty
+ *   and still carry a cursor, and `scanned` says how many were read
  * - `RecentChanges`: `updated`, `descending` — tombstones included, since a
  *   feed that leaves out removals is not one a reader can keep up with
  */
@@ -922,7 +936,7 @@ export const listPages = async (
     limit?: number
     cursor?: string | null
   },
-): Promise<{ pages: Item[]; cursor?: string }> => {
+): Promise<{ pages: Item[]; scanned?: number; cursor?: string }> => {
   const start = startOf(args.workspaceRef, args.cursor)
   const result = await client.send(
     new QueryCommand({
@@ -934,7 +948,14 @@ export const listPages = async (
     }),
   )
   const cursor = cursorOf(args.workspaceRef, result.LastEvaluatedKey)
-  return { pages: result.Items ?? [], ...(cursor ? { cursor } : {}) }
+  const rows = result.Items ?? []
+  if (args.listing.by !== 'titleContains') return { pages: rows, ...(cursor ? { cursor } : {}) }
+  const text = normalizeName(args.listing.text)
+  return {
+    pages: rows.filter((row) => String(row.normalizedTitle).includes(text)),
+    scanned: rows.length,
+    ...(cursor ? { cursor } : {}),
+  }
 }
 
 /**
