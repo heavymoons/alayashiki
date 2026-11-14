@@ -417,3 +417,121 @@ describe('links into the workspace', () => {
     expect(ratio((chars) => '#'.repeat(chars))).toBeLessThan(20)
   })
 })
+
+/** The text a node draws, links and emphasis flattened. */
+const textOf = (node: ReactNode): string => {
+  if (node === null || node === undefined || typeof node === 'boolean') return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(textOf).join('')
+  return textOf((node as ReactElement<{ children?: ReactNode }>).props.children)
+}
+
+/** The blocks a body is drawn as: each block's tag, and its text — a list's, item by item. */
+const shapeOf = (text: string): [string, string | string[]][] => {
+  const root = Markdown({ text }) as ReactElement<{ children: ReactElement<{ children?: ReactNode }>[] }>
+  return root.props.children.map((block) => {
+    const tag = String(block.type)
+    if (tag === 'ul') {
+      const items = block.props.children as ReactElement<{ children?: ReactNode }>[]
+      return [tag, items.map((item) => textOf(item.props.children))]
+    }
+    return [tag, textOf(block.props.children)]
+  })
+}
+
+describe('how a block of text is drawn', () => {
+  it('draws a heading with a list straight under it as a heading and a list, the way agents write them', () => {
+    expect(shapeOf('## Status\n- one\n- two')).toEqual([
+      ['h3', 'Status'],
+      ['ul', ['one', 'two']],
+    ])
+  })
+
+  it('draws a heading with text straight under it as a heading and a paragraph', () => {
+    expect(shapeOf('### Title\nsome text\nmore')).toEqual([
+      ['h4', 'Title'],
+      ['p', 'some text\nmore'],
+    ])
+  })
+
+  it('draws the lines before a list as a paragraph, and the list after them', () => {
+    expect(shapeOf('Done today:\n- a\n- b')).toEqual([
+      ['p', 'Done today:'],
+      ['ul', ['a', 'b']],
+    ])
+  })
+
+  it('ends a list at a heading, and keeps any other line after an item in the list', () => {
+    expect(shapeOf('- a\n  continued\n## Next\n- b')).toEqual([
+      ['ul', ['a', '  continued']],
+      ['h3', 'Next'],
+      ['ul', ['b']],
+    ])
+  })
+
+  it('draws a block that is all heading, all list or all paragraph as it always did', () => {
+    expect(shapeOf('## Alone')).toEqual([['h3', 'Alone']])
+    expect(shapeOf('- x\n* y\nz')).toEqual([['ul', ['x', 'y', 'z']]])
+    expect(shapeOf('one\ntwo')).toEqual([['p', 'one\ntwo']])
+    expect(shapeOf('# A\n\n- b\n\nc')).toEqual([
+      ['h2', 'A'],
+      ['ul', ['b']],
+      ['p', 'c'],
+    ])
+  })
+
+  /**
+   * A code span that runs across lines (#207 review): the lines inside it are
+   * code, wherever they look like a heading or a list item, so nothing in them
+   * is cut out as one — and nothing in them is drawn as a link, as the index
+   * reads nothing in code.
+   */
+  it('does not cut a heading or a list out of a code span that runs across lines', () => {
+    const bodies = [
+      'a `x\n## [[Secret]]\ny` b',
+      'intro `x\n- [[Secret]] #31\n` end',
+      '## Title `x\n[[Secret]]` after',
+      'before\n`one\n## [[Secret]]\n- [[Other]]\ntwo`\n## [[After]]',
+    ]
+    for (const body of bodies) {
+      expect(new Set(drawn(body)), JSON.stringify(body)).toEqual(new Set(extractKeywords(body)))
+    }
+    expect(shapeOf('a `x\n## [[Secret]]\ny` b')).toEqual([['p', 'a x\n## [[Secret]]\ny b']])
+    expect(shapeOf('intro `x\n- [[Secret]]\n` end')).toEqual([['p', 'intro x\n- [[Secret]]\n end']])
+    // A heading a span continues out of is the paragraph the whole was before.
+    expect(shapeOf('## Title `x\n[[Secret]]` after')).toEqual([['p', '## Title x\n[[Secret]] after']])
+    // The code ends where its backtick does, and a heading after it is a heading again.
+    expect(shapeOf('before\n`one\n## [[Secret]]\n- [[Other]]\ntwo`\n## [[After]]')).toEqual([
+      ['p', 'before\none\n## [[Secret]]\n- [[Other]]\ntwo'],
+      ['h3', 'After'],
+    ])
+  })
+
+  /**
+   * How long it takes to read a block of many code spans over many lines
+   * (#207 review): testing every span at every line was lines times spans, and
+   * a body of short lines each holding code is an input anybody can save and
+   * every reader then pays for. Asserted as a ratio, as the inline rules are:
+   * eight times the lines is about eight times the time when it is linear, and
+   * sixty-four when it is the square.
+   */
+  it('grows with the lines and the code spans in a block, not with their product', () => {
+    const cost = (text: string) => {
+      const started = process.hrtime.bigint()
+      for (let i = 0; i < 5; i += 1) Markdown({ text })
+      return Number(process.hrtime.bigint() - started) / 1e6
+    }
+    const ratio = (shape: (lines: number) => string) => {
+      cost(shape(500))
+      const least = (lines: number) => Math.min(...Array.from({ length: 5 }, () => cost(shape(lines))))
+      return least(16_000) / Math.max(least(2_000), 0.01)
+    }
+    // A short closed span on every line, then spans that each run across one.
+    expect(ratio((lines) => 'a `b` c\n'.repeat(lines))).toBeLessThan(20)
+    expect(ratio((lines) => 'a `b\n## c` d\n'.repeat(lines / 2))).toBeLessThan(20)
+  })
+
+  it('leaves a heading inside a code block alone', () => {
+    expect(shapeOf('```\n## not a heading\n- nor a list\n```')).toEqual([['pre', '## not a heading\n- nor a list']])
+  })
+})
