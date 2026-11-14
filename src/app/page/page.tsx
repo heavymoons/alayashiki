@@ -29,6 +29,7 @@ import {
 import { unwrap, useListing } from '@/lib/use-listing'
 import { useViewer } from '@/lib/viewer'
 import { Byline } from '@/lib/byline-view'
+import { onlyWhileCurrent } from '@/lib/file-upload'
 import { PageFiles } from '@/lib/page-files'
 import { ReorganisePanel } from '@/lib/reorganise-panel'
 
@@ -85,7 +86,17 @@ const PageBody = () => {
    * when another page is opened, and replaced by the next upload's.
    */
   const [filesNotice, setFilesNotice] = useState<string | null>(null)
-  useEffect(() => setFilesNotice(null), [address])
+  /**
+   * Moved on by every address opened, and only by that: an upload begun here
+   * and answered after another page was opened is not that page's (#209
+   * review). Not `opened`, which every read of this page moves on too — a
+   * comment posted while a file is going up is still the same page.
+   */
+  const shownAddress = useRef(0)
+  useEffect(() => {
+    shownAddress.current += 1
+    setFilesNotice(null)
+  }, [address])
   /** A write from this screen is in flight: a status, a comment, hiding one. */
   const [acting, setActing] = useState(false)
   const [commentText, setCommentText] = useState('')
@@ -399,10 +410,14 @@ const PageBody = () => {
         files={view.files}
         filesCursor={view.filesCursor}
         notice={filesNotice}
-        onChanged={(notice) => {
-          setFilesNotice(notice)
-          setReloads((count) => count + 1)
-        }}
+        onChanged={onlyWhileCurrent(
+          () => shownAddress.current,
+          shownAddress.current,
+          (notice: string | null) => {
+            setFilesNotice(notice)
+            setReloads((count) => count + 1)
+          },
+        )}
       />
 
       <section className="comments">

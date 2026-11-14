@@ -23,7 +23,8 @@ import { MAX_PAGE_FILE_BYTES } from '@/../amplify/shared/constants'
 import { Byline } from './byline-view'
 import { client } from './client'
 import { formatMoment } from './dates'
-import { appendFiles, browserUploadHeaders, fileLinkText, formatSize, unconfirmedNotice } from './file-links'
+import { appendFiles, browserUploadHeaders, fileLinkText, formatSize } from './file-links'
+import { sendFile } from './file-upload'
 import { openFile } from './file-view'
 import { useLocale, useT } from './locale'
 
@@ -112,40 +113,32 @@ export const PageFiles = ({
     if (file.size > MAX_PAGE_FILE_BYTES) return setError(t('files.tooLarge'))
     setBusy(true)
     try {
-      const { data, errors } = await client.mutations.requestFileUpload({
-        pageId,
-        name: file.name,
-        ...(file.type ? { contentType: file.type } : {}),
-        sizeBytes: file.size,
-      })
-      if (errors?.length || !data) {
-        console.error('requestFileUpload failed', errors)
-        setError(errors?.[0]?.message ?? 'requestFileUpload failed')
-        return
-      }
-      const sent = await fetch(data.uploadUrl, {
-        method: 'PUT',
-        headers: browserUploadHeaders(data.uploadHeaders),
-        body: file,
-      })
-      if (!sent.ok) {
-        // The status only: S3's error body can quote the request back.
-        console.error('file upload failed', { fileId: data.fileId, status: sent.status })
-        setError(`${t('files.uploadFailed')} (${sent.status})`)
-        return
-      }
-      // Asked so the server sees the bytes and marks the file ready; the URL
-      // in the answer is not wanted here and is dropped.
-      const seen = await client.queries.fileUrl({ fileId: data.fileId })
-      if (seen.errors?.length) {
-        console.error('fileUrl after upload failed', { fileId: data.fileId, errors: seen.errors })
-      }
-      // Handed to the page and not set here: the read that follows takes this
-      // section down, and an error held in it went with it (#208).
-      onChanged(unconfirmedNotice(t('files.unconfirmed'), seen.errors))
-    } catch (cause) {
-      console.error('file upload threw', cause)
-      setError(cause instanceof Error ? cause.message : t('files.uploadFailed'))
+      const outcome = await sendFile(
+        {
+          request: () =>
+            client.mutations.requestFileUpload({
+              pageId,
+              name: file.name,
+              ...(file.type ? { contentType: file.type } : {}),
+              sizeBytes: file.size,
+            }),
+          put: (uploadUrl, uploadHeaders) =>
+            fetch(uploadUrl, {
+              method: 'PUT',
+              headers: browserUploadHeaders(uploadHeaders),
+              body: file,
+            }),
+          // Asked so the server sees the bytes and marks the file ready; the
+          // URL in the answer is not wanted here and is dropped.
+          confirm: (fileId) => client.queries.fileUrl({ fileId }),
+        },
+        { uploadFailed: t('files.uploadFailed'), unconfirmed: t('files.unconfirmed') },
+      )
+      // Once the bytes are sent the page is read again to list the file, with
+      // what to say handed to the page: the read takes this section down, and
+      // an error held in it went with it (#208).
+      if (outcome.kind === 'sent') onChanged(outcome.notice)
+      else setError(outcome.message)
     } finally {
       setBusy(false)
       setInputKey((key) => key + 1)
