@@ -417,3 +417,70 @@ describe('links into the workspace', () => {
     expect(ratio((chars) => '#'.repeat(chars))).toBeLessThan(20)
   })
 })
+
+/** The text a node draws, links and emphasis flattened. */
+const textOf = (node: ReactNode): string => {
+  if (node === null || node === undefined || typeof node === 'boolean') return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(textOf).join('')
+  return textOf((node as ReactElement<{ children?: ReactNode }>).props.children)
+}
+
+/** The blocks a body is drawn as: each block's tag, and its text — a list's, item by item. */
+const shapeOf = (text: string): [string, string | string[]][] => {
+  const root = Markdown({ text }) as ReactElement<{ children: ReactElement<{ children?: ReactNode }>[] }>
+  return root.props.children.map((block) => {
+    const tag = String(block.type)
+    if (tag === 'ul') {
+      const items = block.props.children as ReactElement<{ children?: ReactNode }>[]
+      return [tag, items.map((item) => textOf(item.props.children))]
+    }
+    return [tag, textOf(block.props.children)]
+  })
+}
+
+describe('how a block of text is drawn', () => {
+  it('draws a heading with a list straight under it as a heading and a list, the way agents write them', () => {
+    expect(shapeOf('## Status\n- one\n- two')).toEqual([
+      ['h3', 'Status'],
+      ['ul', ['one', 'two']],
+    ])
+  })
+
+  it('draws a heading with text straight under it as a heading and a paragraph', () => {
+    expect(shapeOf('### Title\nsome text\nmore')).toEqual([
+      ['h4', 'Title'],
+      ['p', 'some text\nmore'],
+    ])
+  })
+
+  it('draws the lines before a list as a paragraph, and the list after them', () => {
+    expect(shapeOf('Done today:\n- a\n- b')).toEqual([
+      ['p', 'Done today:'],
+      ['ul', ['a', 'b']],
+    ])
+  })
+
+  it('ends a list at a heading, and keeps any other line after an item in the list', () => {
+    expect(shapeOf('- a\n  continued\n## Next\n- b')).toEqual([
+      ['ul', ['a', '  continued']],
+      ['h3', 'Next'],
+      ['ul', ['b']],
+    ])
+  })
+
+  it('draws a block that is all heading, all list or all paragraph as it always did', () => {
+    expect(shapeOf('## Alone')).toEqual([['h3', 'Alone']])
+    expect(shapeOf('- x\n* y\nz')).toEqual([['ul', ['x', 'y', 'z']]])
+    expect(shapeOf('one\ntwo')).toEqual([['p', 'one\ntwo']])
+    expect(shapeOf('# A\n\n- b\n\nc')).toEqual([
+      ['h2', 'A'],
+      ['ul', ['b']],
+      ['p', 'c'],
+    ])
+  })
+
+  it('leaves a heading inside a code block alone', () => {
+    expect(shapeOf('```\n## not a heading\n- nor a list\n```')).toEqual([['pre', '## not a heading\n- nor a list']])
+  })
+})

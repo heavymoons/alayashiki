@@ -338,6 +338,38 @@ const blocksOf = (text: string): Block[] => {
   return blocks
 }
 
+const HEADING = /^(#{1,4})\s+(.*)$/
+const LIST_ITEM = /^[-*]\s+/
+
+type Segment = { kind: 'heading'; line: string } | { kind: 'list'; lines: string[] } | { kind: 'paragraph'; lines: string[] }
+
+/**
+ * A text block as the headings, paragraphs and lists it is made of.
+ *
+ * A block is cut only at blank lines, and what agents write rarely leaves one
+ * between a heading and the list under it: `## Status\n- one\n- two` was
+ * drawn as three bullets, the first reading `## Status`, and `## Title\ntext`
+ * as one paragraph starting with the hashes. So a heading line is a heading
+ * wherever in a block it stands, and the lines before a block's first list
+ * item are a paragraph of their own. Once a list has started, a line that is
+ * not a heading stays in it, one item per line, as every line of a list block
+ * always was — so a block that was all heading, all list or all paragraph is
+ * drawn exactly as before.
+ */
+const segmentsOf = (block: string): Segment[] => {
+  const segments: Segment[] = []
+  for (const line of block.split('\n')) {
+    const last = segments[segments.length - 1]
+    if (HEADING.test(line)) segments.push({ kind: 'heading', line })
+    else if (LIST_ITEM.test(line) || last?.kind === 'list') {
+      if (last?.kind === 'list') last.lines.push(line)
+      else segments.push({ kind: 'list', lines: [line] })
+    } else if (last?.kind === 'paragraph') last.lines.push(line)
+    else segments.push({ kind: 'paragraph', lines: [line] })
+  }
+  return segments
+}
+
 export const Markdown = ({
   text,
   missing,
@@ -349,25 +381,27 @@ export const Markdown = ({
   const blocks = blocksOf(text)
   return (
     <div className="prose">
-      {blocks.map((entry, i) => {
-        if (entry.kind === 'code') return <pre key={i}>{entry.code}</pre>
-        const block = entry.text
-        const heading = /^(#{1,4})\s+(.*)$/.exec(block)
-        if (heading) {
-          const level = heading[1]?.length ?? 1
-          const Tag = (['h2', 'h3', 'h4', 'h5'][level - 1] ?? 'h5') as 'h2'
-          return <Tag key={i}>{inline(heading[2] ?? '', `h${i}`, missing)}</Tag>
-        }
-        if (/^[-*]\s+/m.test(block)) {
-          return (
-            <ul key={i}>
-              {block.split('\n').map((line, j) => (
-                <li key={j}>{inline(line.replace(/^[-*]\s+/, ''), `l${i}-${j}`, missing)}</li>
-              ))}
-            </ul>
-          )
-        }
-        return <p key={i}>{inline(block, `p${i}`, missing)}</p>
+      {blocks.flatMap((entry, i) => {
+        if (entry.kind === 'code') return [<pre key={i}>{entry.code}</pre>]
+        return segmentsOf(entry.text).map((segment, s) => {
+          const key = `${i}-${s}`
+          if (segment.kind === 'heading') {
+            const heading = HEADING.exec(segment.line)!
+            const level = heading[1]?.length ?? 1
+            const Tag = (['h2', 'h3', 'h4', 'h5'][level - 1] ?? 'h5') as 'h2'
+            return <Tag key={key}>{inline(heading[2] ?? '', `h${key}`, missing)}</Tag>
+          }
+          if (segment.kind === 'list') {
+            return (
+              <ul key={key}>
+                {segment.lines.map((line, j) => (
+                  <li key={j}>{inline(line.replace(LIST_ITEM, ''), `l${key}-${j}`, missing)}</li>
+                ))}
+              </ul>
+            )
+          }
+          return <p key={key}>{inline(segment.lines.join('\n'), `p${key}`, missing)}</p>
+        })
       })}
     </div>
   )
