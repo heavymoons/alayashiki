@@ -20,6 +20,7 @@ import { BatchGetCommand, GetCommand, QueryCommand } from '@aws-sdk/lib-dynamodb
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb'
 
 import {
+  FOLD_SUGGESTED_AFTER,
   LAST_REVIEW_NO_GUIDE,
   PAGE_STATUSES,
   PAGE_TYPES,
@@ -28,6 +29,9 @@ import {
   SURVEY_DEADLINE_MS,
   SURVEY_ITEMS,
   SURVEY_KEYWORD_ROWS,
+  SURVEY_PAST_BODY_CHECKS,
+  SURVEY_PAST_BODY_COMMENT_ROWS,
+  SURVEY_PAST_BODY_ROWS,
   SURVEY_RECENT_DOCUMENTS,
   SURVEY_REVIEW_PAGES,
   SURVEY_REVIEW_ROWS,
@@ -43,6 +47,7 @@ import {
   pageTypeStatusPk,
   vocabularyPk,
   wantedPk,
+  workspacePageId,
 } from '../../shared/keys'
 import { SEED_SETS } from '../../shared/seeds'
 import { OUT_OF_TIME, beforeDeadline } from './page-reads'
@@ -83,7 +88,8 @@ export type WikiSurvey = { observedAt: string; indicators: SurveyIndicator[]; no
 const NOT_MEASURED: SurveyGap[] = [
   {
     name: 'commentsPastBody',
-    why: 'no index spans every page: read_page returns commentsSinceBody for each page you open',
+    why:
+      'beyond the pages pagesPastBody read, no index spans every page: read_page returns commentsSinceBody for each page you open',
   },
   { name: 'duplicateSubjects', why: 'telling two pages are about one subject needs their bodies read' },
   { name: 'staleContent', why: 'telling a page is out of date needs its body read against how things are now' },
@@ -474,6 +480,135 @@ export const surveyWiki = async (
         value: null,
         items: [{ label: 'newest comment on the guide', detail: newest }],
         note: 'a time a comment of its own was left, not necessarily a review',
+      },
+    ]
+  })
+
+  /*
+   * Active pages — open issues and documents — whose comments have run past
+   * their body (#170): what a reorganisation could propose to fold in, for
+   * whoever is asked to. Nothing here edits a page. Last, so the indicators
+   * before it keep their time.
+   *
+   * The index does the first cut: of the most recently changed active pages of
+   * each type, it hands back only those with at least `FOLD_SUGGESTED_AFTER`
+   * active comments in all — fewer than that cannot have so many past the body.
+   * Each of those, newest first and one after another, then costs two reads:
+   * its body's revision, and a count on `byPageActive`, which holds active
+   * comments only, so hidden ones and events never take up the rows read.
+   */
+  await step('pagesPastBody', async () => {
+    const lists: { type: string; rows: Item[]; more: boolean }[] = []
+    for (const type of PAGE_TYPES) {
+      const listed = await send((abortSignal) =>
+        client.send(
+          new QueryCommand({
+            TableName: table('PAGE_TABLE'),
+            IndexName: 'byTypeStatus',
+            KeyConditionExpression: 'typeStatusPk = :pk',
+            FilterExpression: 'activeCommentCount >= :least',
+            ExpressionAttributeValues: {
+              ':pk': pageTypeStatusPk(WORKSPACE_ID, type, 'active'),
+              ':least': FOLD_SUGGESTED_AFTER,
+            },
+            ScanIndexForward: false,
+            Limit: SURVEY_PAST_BODY_ROWS,
+          }),
+          { abortSignal },
+        ),
+      )
+      lists.push({ type, rows: listed.Items ?? [], more: listed.LastEvaluatedKey !== undefined })
+    }
+    const morePages = lists.filter((list) => list.more).map((list) => list.type)
+    // Newest first across both types, as the index orders each.
+    const candidates = lists
+      .flatMap((list) => list.rows)
+      .sort((a, b) => String(b.typeStatusSk).localeCompare(String(a.typeStatusSk)))
+    const toCheck = candidates.slice(0, SURVEY_PAST_BODY_CHECKS)
+
+    type Checked = { row: Item; count: number; whole: boolean }
+    const checked: Checked[] = []
+    for (const row of toCheck) {
+      const pageId = String(row.pageId)
+      const revisionId = String(row.currentRevisionId)
+      const opened = await beforeDeadline(deadline, (abortSignal) =>
+        client.send(
+          new GetCommand({
+            TableName: table('PAGE_REVISION_TABLE'),
+            Key: { workspacePageId: workspacePageId(WORKSPACE_ID, pageId), revisionId },
+            ProjectionExpression: 'createdAt',
+            ConsistentRead: true,
+          }),
+          { abortSignal },
+        ),
+      )
+      if (opened === OUT_OF_TIME) break
+      const revision = opened.Item
+      if (!revision) throw new Error(`page ${pageId} names a revision that is not there`)
+      const counted = await beforeDeadline(deadline, (abortSignal) =>
+        client.send(
+          new QueryCommand({
+            TableName: table('COMMENT_TABLE'),
+            IndexName: 'byPageActive',
+            KeyConditionExpression: 'activeCommentPk = :pk AND commentSk >= :from',
+            // One posted with the body says what the body is; it is not past it.
+            FilterExpression: 'attribute_not_exists(postedWithRevisionId) OR postedWithRevisionId <> :revision',
+            ExpressionAttributeValues: {
+              ':pk': activeCommentPk(WORKSPACE_ID, pageId),
+              ':from': String(revision.createdAt),
+              ':revision': revisionId,
+            },
+            Select: 'COUNT',
+            Limit: SURVEY_PAST_BODY_COMMENT_ROWS,
+          }),
+          { abortSignal },
+        ),
+      )
+      if (counted === OUT_OF_TIME) break
+      checked.push({ row, count: counted.Count ?? 0, whole: counted.LastEvaluatedKey === undefined })
+    }
+    if (toCheck.length > 0 && checked.length === 0) throw new OutOfTime()
+
+    const unchecked = toCheck.length - checked.length
+    const past = checked.filter((entry) => entry.count >= FOLD_SUGGESTED_AFTER).sort((a, b) => b.count - a.count)
+    const shown = past.slice(0, SURVEY_ITEMS)
+    const notes: string[] = []
+    if (past.length > shown.length) {
+      notes.push(`${past.length} pages are past their body; only the ${shown.length} with the most comments are listed`)
+    }
+    if (candidates.length > toCheck.length) {
+      notes.push(`${candidates.length - toCheck.length} more pages with ${FOLD_SUGGESTED_AFTER} or more comments were not checked: the bound is ${SURVEY_PAST_BODY_CHECKS}`)
+    }
+    if (unchecked > 0) notes.push(`${unchecked} of the ${toCheck.length} pages to check were not checked before the deadline`)
+    if (morePages.length > 0) {
+      notes.push(`only the ${SURVEY_PAST_BODY_ROWS} most recently changed active ${morePages.join(' and ')}s were read`)
+    }
+    return [
+      {
+        name: 'pagesPastBody',
+        value: past.length,
+        outOf: checked.length,
+        complete:
+          morePages.length === 0 &&
+          candidates.length === toCheck.length &&
+          unchecked === 0 &&
+          checked.every((entry) => entry.whole),
+        approximate: true,
+        scope:
+          `the ${SURVEY_PAST_BODY_ROWS} most recently changed active pages of each type, keeping those with ${FOLD_SUGGESTED_AFTER} or more active comments; ` +
+          `up to ${SURVEY_PAST_BODY_CHECKS} of them checked, up to ${SURVEY_PAST_BODY_COMMENT_ROWS} comments read for each`,
+        basis:
+          `active comments after each page's current body, as read_page counts commentsSinceBody; a page is counted from ${FOLD_SUGGESTED_AFTER}, where comment_on_page suggests folding them in. ` +
+          'Folding them into the body is an edit for whoever is asked to; nothing here changes a page',
+        items: shown.map((entry) => ({
+          label:
+            entry.row.type === 'issue'
+              ? `#${String(entry.row.issueNumber)} ${String(entry.row.title)}`
+              : String(entry.row.title),
+          value: entry.count,
+          detail: entry.whole ? null : 'at least: more comments past the body were not read',
+        })),
+        note: notes.length > 0 ? notes.join('; ') : null,
       },
     ]
   })

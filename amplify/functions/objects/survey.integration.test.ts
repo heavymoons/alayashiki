@@ -17,7 +17,9 @@ const db = DynamoDBDocumentClient.from(localClient())
 const stamp = Date.now()
 const empty = `svE${stamp}`
 const used = `svU${stamp}`
-const all = [empty, used]
+/** Its own wiki, so the pages it writes do not change what the others count. */
+const pastBody = `svP${stamp}`
+const all = [empty, used, pastBody]
 
 type Handler = (event: unknown) => Promise<Record<string, unknown>>
 let handler: Handler
@@ -202,6 +204,42 @@ describe.skipIf(!available)('surveying the wiki', () => {
     expect(review.note).toMatch(/a comment of its own/)
   })
 
+  it('names the pages whose comments ran past their body, and drops one once its body takes them in (#170)', async () => {
+    use(pastBody)
+    const log = (await write('Running log', 'the plan', 'issue')) as { pageId: string; revisionId: string }
+    const notes = (await write('Source notes', 'what was found')) as { pageId: string; revisionId: string }
+    for (let n = 0; n < 4; n += 1) await call('Mutation', 'commentOnPage', { pageId: log.pageId, body: `progress ${n}` })
+    for (let n = 0; n < 3; n += 1) await call('Mutation', 'commentOnPage', { pageId: notes.pageId, body: `found ${n}` })
+    // Three summaries posted with edits: three active comments, none past the body.
+    let edited = (await write('Tidied', 'v0')) as { pageId: string; revisionId: string }
+    for (let n = 1; n <= 3; n += 1) {
+      edited = (await call('Mutation', 'writePage', {
+        pageId: edited.pageId,
+        expectedRevisionId: edited.revisionId,
+        content: `v${n}`,
+        comment: `edit ${n}`,
+      })) as { pageId: string; revisionId: string }
+    }
+    // A hidden comment is not one past the body, and does not take up a row read.
+    const hidden = (await call('Mutation', 'commentOnPage', { pageId: notes.pageId, body: 'withdrawn' })) as { commentSk: string }
+    await call('Mutation', 'setCommentStatus', { pageId: notes.pageId, commentSks: [hidden.commentSk], status: 'inactive' })
+
+    const before = indicator(await survey(), 'pagesPastBody')!
+    expect(before).toMatchObject({ value: 2, approximate: true, complete: true })
+    expect(before.items).toEqual([
+      { label: expect.stringMatching(/^#\d+ Running log$/), value: 4, detail: null },
+      { label: 'Source notes', value: 3, detail: null },
+    ])
+
+    await call('Mutation', 'writePage', {
+      pageId: log.pageId,
+      expectedRevisionId: log.revisionId,
+      content: 'the plan, and where the progress has got to',
+    })
+    const after = indicator(await survey(), 'pagesPastBody')!
+    expect(after.items.map((item) => item.label)).toEqual(['Source notes'])
+  })
+
   it('says a count is not complete when it reached its bound, rather than reading on', async () => {
     use(used)
     proxy.rewriteRequest = (event, body) => {
@@ -262,7 +300,7 @@ describe.skipIf(!available)('surveying the wiki', () => {
     use(used)
     for (let n = 0; n < 8; n += 1) await write(`Filler ${n}`, `[[Wanted ${n}]]`)
     const answer = await survey()
-    expect(answer.indicators).toHaveLength(11)
+    expect(answer.indicators).toHaveLength(12)
     for (const entry of answer.indicators) expect(entry.items.length).toBeLessThanOrEqual(5)
   })
 })

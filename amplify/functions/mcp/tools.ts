@@ -211,7 +211,7 @@ const listKeywordsDocument = `query ListKeywords($which: String, $limit: Int, $c
 const surveyWikiDocument = `query SurveyWiki($actorId: String) {
   surveyWiki(actorId: $actorId) {
     observedAt
-    indicators { name value complete approximate scope basis items { label value detail } note }
+    indicators { name value complete approximate outOf scope basis items { label value detail } note }
     notMeasured { name why }
   }
 }`
