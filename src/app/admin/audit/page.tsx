@@ -128,13 +128,21 @@ export default function Audit() {
         {/* Written by the purge's own transaction, for the same reason: a record
             of a destruction that can fail to be written is not a record of it. */}
         <h2>Destroyed content</h2>
-        <p className="lede">Every purge, as it happened.</p>
+        {/* Nothing writes here since the purge went with the model before the
+            wiki (#159), so the list is history, and says so rather than reading
+            as a record still being kept (#143). */}
+        <p className="lede">
+          Every purge carried out before purging was removed. Nothing purges any more: deleting a page
+          keeps its revisions, its comments and its files, so no new row is written here, and what
+          should never have been stored is for rotating, not deleting — see{' '}
+          <em>Content that should never have been stored</em> in SETUP.
+        </p>
 
         {purges.reloading ? <p className="hint">{t('common.loading')}</p> : null}
         {/* Empty is "nothing destroyed" only at the end: a page can hold no rows
             and still have a cursor after it. */}
         {purges.items.length === 0 && purges.ended && !purges.reloading && !purges.shown.stale ? (
-          <p className="hint">Nothing has been destroyed here.</p>
+          <p className="hint">Nothing was destroyed here before purging was removed.</p>
         ) : null}
         <ul className="rows">
           {purges.items.map((entry) => (
