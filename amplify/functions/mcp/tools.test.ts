@@ -449,16 +449,22 @@ describe('placement, as write_page carries it', () => {
 })
 
 
-/** survey_wiki (#181): read only, no arguments, and said as observations with no verdict. */
+/** survey_wiki (#181): read only, said as observations with no verdict. */
 describe('survey_wiki', () => {
-  it('is read only, takes nothing, and says it gives no score and writes nothing', () => {
+  it('is read only, takes only an optional cursor, and says it gives no score and writes nothing', () => {
     const tool = toolByName.get('survey_wiki')!
     expect(tool.readOnly).toBe(true)
-    expect(tool.inputSchema).toEqual({ type: 'object', properties: {} })
+    expect(tool.inputSchema).toEqual({
+      type: 'object',
+      properties: { pastBodyCursor: { type: 'string', description: expect.any(String) } },
+    })
     expect(tool.description).toContain('It gives no score and no verdict, and writes nothing')
     // outOf too: an indicator that counts some of what it read says how many it read (#170).
     expect(MCP_DOCUMENTS.surveyWiki).toMatch(/indicators \{ name value complete approximate outOf scope basis/)
+    expect(MCP_DOCUMENTS.surveyWiki).toContain('note cursor }')
+    expect(MCP_DOCUMENTS.surveyWiki).toContain('surveyWiki(actorId: $actorId, pastBodyCursor: $pastBodyCursor)')
     expect(MCP_DOCUMENTS.surveyWiki).toContain('notMeasured { name why }')
+    expect(tool.description).toContain('pass it back as pastBodyCursor')
   })
 })
 

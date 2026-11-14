@@ -964,6 +964,35 @@ const listPageChanges = async (deps: PageResolverDeps, event: PageEvent<ChangesA
 const seedPages = async (deps: PageResolverDeps, event: PageEvent<Record<string, unknown>>) =>
   ensureSeedPages(deps.client, { actorId: deps.actorOf(event), agent: deps.agentOf(event) ?? null })
 
+type SurveyArgs = { hint?: boolean | null; pastBodyCursor?: string | null }
+
+/** The index key a pagesPastBody cursor carries: `<changed at>#<pageId>`. */
+const PAST_BODY_KEY = /^\d{4}-\d{2}-\d{2}T[^#\s]+#[^#\s]+$/
+
+/**
+ * `survey_wiki`: the whole survey; a connection's hint (#187); or, given the
+ * cursor `pagesPastBody` handed back (#210), that one step read on from it —
+ * nothing else is read again, so the answer is that indicator alone.
+ */
+const surveyField = async (deps: PageResolverDeps, args: SurveyArgs) => {
+  if (args.hint) return surveyWiki(deps.client, { only: REORGANISE_HINT_STEPS, deadlineMs: REORGANISE_HINT_DEADLINE_MS })
+  const workspaceRef = await deps.workspaceRef()
+  const seal = (before: string) => sealCursor(workspaceRef, { pastBodyBefore: before })
+  if (!args.pastBodyCursor) return surveyWiki(deps.client, { pastBody: { seal } })
+  // A new cursor has no older form to start over from: anything but one this
+  // step handed back — damaged, from another listing, of another shape — is refused.
+  const opened = openCursor(workspaceRef, args.pastBodyCursor)
+  const k = opened.kind === 'ours' ? opened.k : undefined
+  const before =
+    typeof k === 'object' && k !== null && Object.keys(k).length === 1
+      ? (k as { pastBodyBefore?: unknown }).pastBodyBefore
+      : undefined
+  if (typeof before !== 'string' || !PAST_BODY_KEY.test(before)) {
+    throw invalid('this cursor is not one pagesPastBody handed back; pass back the cursor from that indicator')
+  }
+  return surveyWiki(deps.client, { only: ['pagesPastBody'], pastBody: { before, seal } })
+}
+
 // ---------------------------------------------------------------------------
 // The router
 // ---------------------------------------------------------------------------
@@ -1010,12 +1039,7 @@ export const resolvePageField = async (deps: PageResolverDeps, event: PageEvent<
       case 'surveyWiki':
         // Read only, for any member: what a reorganisation would be proposed from (#181) —
         // or, for a connection's hint (#187), just its two steps under a short deadline.
-        return await surveyWiki(
-          deps.client,
-          (event.arguments as { hint?: boolean | null }).hint
-            ? { only: REORGANISE_HINT_STEPS, deadlineMs: REORGANISE_HINT_DEADLINE_MS }
-            : {},
-        )
+        return await surveyField(deps, event.arguments as SurveyArgs)
       case 'requestFileUpload':
         return await requestFileUpload(deps, event as unknown as PageEvent<UploadArgs>)
       case 'fileUrl':

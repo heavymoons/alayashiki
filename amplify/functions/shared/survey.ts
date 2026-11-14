@@ -78,7 +78,17 @@ export type SurveyIndicator = {
   basis: string
   items: SurveyItem[]
   note?: string | null
+  /** Where the next call picks up, when this indicator did not get to everything it would read (#210). */
+  cursor?: string | null
 }
+
+/**
+ * Picking `pagesPastBody` up where an earlier call left it (#210): the index
+ * key it reads below, and how the next one is handed back: put in this
+ * workspace's cursor envelope (`sealCursor`) by the caller, which knows the
+ * workspace. The envelope names the workspace; it is not a signature.
+ */
+export type PastBodyBounds = { before?: string; seal?: (before: string) => string }
 
 export type SurveyGap = { name: string; why: string }
 
@@ -120,7 +130,7 @@ const deadlineMs = (): number => {
 
 export const surveyWiki = async (
   client: DynamoDBDocumentClient,
-  bounds: { deadlineMs?: number; only?: readonly string[] } = {},
+  bounds: { deadlineMs?: number; only?: readonly string[]; pastBody?: PastBodyBounds } = {},
 ): Promise<WikiSurvey> => {
   const observedAt = new Date().toISOString()
   // A test's own deadline wins when it set one; otherwise the caller's, then the survey's.
@@ -496,20 +506,30 @@ export const surveyWiki = async (
    * Each of those, newest first and one after another, then costs two reads:
    * its body's revision, and a count on `byPageActive`, which holds active
    * comments only, so hidden ones and events never take up the rows read.
+   *
+   * What it did not get to, it hands back as a cursor: the index's own sort
+   * key, `<changed at>#<pageId>`, which no two active pages share — a page is
+   * in one type's partition, and its id is in the key — so "below this key" is
+   * one place in the order of both. The next call reads below it, and only
+   * this step. A type whose read stopped at its row bound is known only down to
+   * where it stopped; nothing below the newest such point is checked, or
+   * skipped, until a call reads below it.
    */
   await step('pagesPastBody', async () => {
-    const lists: { type: string; rows: Item[]; more: boolean }[] = []
+    const before = bounds.pastBody?.before
+    const lists: { type: string; rows: Item[]; stoppedAt?: string }[] = []
     for (const type of PAGE_TYPES) {
       const listed = await send((abortSignal) =>
         client.send(
           new QueryCommand({
             TableName: table('PAGE_TABLE'),
             IndexName: 'byTypeStatus',
-            KeyConditionExpression: 'typeStatusPk = :pk',
+            KeyConditionExpression: before ? 'typeStatusPk = :pk AND typeStatusSk < :before' : 'typeStatusPk = :pk',
             FilterExpression: 'activeCommentCount >= :least',
             ExpressionAttributeValues: {
               ':pk': pageTypeStatusPk(WORKSPACE_ID, type, 'active'),
               ':least': FOLD_SUGGESTED_AFTER,
+              ...(before ? { ':before': before } : {}),
             },
             ScanIndexForward: false,
             Limit: SURVEY_PAST_BODY_ROWS,
@@ -517,17 +537,26 @@ export const surveyWiki = async (
           { abortSignal },
         ),
       )
-      lists.push({ type, rows: listed.Items ?? [], more: listed.LastEvaluatedKey !== undefined })
+      const last = listed.LastEvaluatedKey as Item | undefined
+      lists.push({ type, rows: listed.Items ?? [], ...(last ? { stoppedAt: String(last.typeStatusSk) } : {}) })
     }
-    const morePages = lists.filter((list) => list.more).map((list) => list.type)
+    const morePages = lists.filter((list) => list.stoppedAt !== undefined).map((list) => list.type)
+    // Every row at or above the newest point a read stopped has been read, in both types.
+    const known = lists.reduce<string | undefined>(
+      (newest, list) => (list.stoppedAt !== undefined && (newest === undefined || list.stoppedAt > newest) ? list.stoppedAt : newest),
+      undefined,
+    )
     // Newest first across both types, as the index orders each.
     const candidates = lists
       .flatMap((list) => list.rows)
-      .sort((a, b) => String(b.typeStatusSk).localeCompare(String(a.typeStatusSk)))
-    const toCheck = candidates.slice(0, SURVEY_PAST_BODY_CHECKS)
+      // By code unit, as DynamoDB orders these ASCII keys, not by locale.
+      .sort((a, b) => (String(a.typeStatusSk) < String(b.typeStatusSk) ? 1 : -1))
+    const eligible = known === undefined ? candidates : candidates.filter((row) => String(row.typeStatusSk) >= known)
+    const toCheck = eligible.slice(0, SURVEY_PAST_BODY_CHECKS)
 
     type Checked = { row: Item; count: number; whole: boolean }
     const checked: Checked[] = []
+    let outOfTime = false
     for (const row of toCheck) {
       const pageId = String(row.pageId)
       const revisionId = String(row.currentRevisionId)
@@ -542,7 +571,10 @@ export const surveyWiki = async (
           { abortSignal },
         ),
       )
-      if (opened === OUT_OF_TIME) break
+      if (opened === OUT_OF_TIME) {
+        outOfTime = true
+        break
+      }
       const revision = opened.Item
       if (!revision) throw new Error(`page ${pageId} names a revision that is not there`)
       const counted = await beforeDeadline(deadline, (abortSignal) =>
@@ -564,43 +596,49 @@ export const surveyWiki = async (
           { abortSignal },
         ),
       )
-      if (counted === OUT_OF_TIME) break
+      if (counted === OUT_OF_TIME) {
+        outOfTime = true
+        break
+      }
       checked.push({ row, count: counted.Count ?? 0, whole: counted.LastEvaluatedKey === undefined })
+      // No more past their body than are listed: the cursor goes on below the
+      // last page checked, so one found and not listed would never be seen.
+      if (checked.filter((entry) => entry.count >= FOLD_SUGGESTED_AFTER).length >= SURVEY_ITEMS) break
     }
     if (toCheck.length > 0 && checked.length === 0) throw new OutOfTime()
 
-    const unchecked = toCheck.length - checked.length
+    // Where the next call reads from: below the last page checked while known
+    // ones are left; else below where a read stopped; else nowhere — all read.
+    const next =
+      checked.length < eligible.length
+        ? String(checked[checked.length - 1]!.row.typeStatusSk)
+        : known
+    // Every page found past its body is listed: checking stops at SURVEY_ITEMS of them.
     const past = checked.filter((entry) => entry.count >= FOLD_SUGGESTED_AFTER).sort((a, b) => b.count - a.count)
-    const shown = past.slice(0, SURVEY_ITEMS)
     const notes: string[] = []
-    if (past.length > shown.length) {
-      notes.push(`${past.length} pages are past their body; only the ${shown.length} with the most comments are listed`)
+    if (outOfTime) {
+      notes.push(`${toCheck.length - checked.length} of the ${toCheck.length} pages to check were not checked before the deadline`)
+    } else if (candidates.length > checked.length) {
+      notes.push(`${candidates.length - checked.length} more pages with ${FOLD_SUGGESTED_AFTER} or more comments were not checked in this call`)
     }
-    if (candidates.length > toCheck.length) {
-      notes.push(`${candidates.length - toCheck.length} more pages with ${FOLD_SUGGESTED_AFTER} or more comments were not checked: the bound is ${SURVEY_PAST_BODY_CHECKS}`)
-    }
-    if (unchecked > 0) notes.push(`${unchecked} of the ${toCheck.length} pages to check were not checked before the deadline`)
     if (morePages.length > 0) {
       notes.push(`only the ${SURVEY_PAST_BODY_ROWS} most recently changed active ${morePages.join(' and ')}s were read`)
     }
+    if (next !== undefined) notes.push('pass cursor to survey_wiki as pastBodyCursor for the rest')
     return [
       {
         name: 'pagesPastBody',
         value: past.length,
         outOf: checked.length,
-        complete:
-          morePages.length === 0 &&
-          candidates.length === toCheck.length &&
-          unchecked === 0 &&
-          checked.every((entry) => entry.whole),
+        complete: next === undefined && checked.every((entry) => entry.whole),
         approximate: true,
         scope:
-          `the ${SURVEY_PAST_BODY_ROWS} most recently changed active pages of each type, keeping those with ${FOLD_SUGGESTED_AFTER} or more active comments; ` +
-          `up to ${SURVEY_PAST_BODY_CHECKS} of them checked, up to ${SURVEY_PAST_BODY_COMMENT_ROWS} comments read for each`,
+          `${before ? 'past the cursor, ' : ''}the ${SURVEY_PAST_BODY_ROWS} most recently changed active pages of each type, keeping those with ${FOLD_SUGGESTED_AFTER} or more active comments; ` +
+          `up to ${SURVEY_PAST_BODY_CHECKS} of them checked, newest first, stopping once ${SURVEY_ITEMS} are past their body; up to ${SURVEY_PAST_BODY_COMMENT_ROWS} comments read for each`,
         basis:
           `active comments after each page's current body, as read_page counts commentsSinceBody; a page is counted from ${FOLD_SUGGESTED_AFTER}, where comment_on_page suggests folding them in. ` +
           'Folding them into the body is an edit for whoever is asked to; nothing here changes a page',
-        items: shown.map((entry) => ({
+        items: past.map((entry) => ({
           label:
             entry.row.type === 'issue'
               ? `#${String(entry.row.issueNumber)} ${String(entry.row.title)}`
@@ -609,6 +647,7 @@ export const surveyWiki = async (
           detail: entry.whole ? null : 'at least: more comments past the body were not read',
         })),
         note: notes.length > 0 ? notes.join('; ') : null,
+        cursor: next === undefined ? null : (bounds.pastBody?.seal ?? ((key: string) => key))(next),
       },
     ]
   })
@@ -619,6 +658,7 @@ export const surveyWiki = async (
     ...entry,
     note: entry.note ?? null,
     outOf: entry.outOf ?? null,
+    cursor: entry.cursor ?? null,
     items: entry.items.map((item) => ({ label: item.label, value: item.value ?? null, detail: item.detail ?? null })),
   }))
   return { observedAt, indicators: uniform, notMeasured }

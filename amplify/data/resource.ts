@@ -1396,6 +1396,8 @@ const schema = a
       basis: a.string().required(),
       items: a.ref('SurveyItem').array().required(),
       note: a.string(),
+      /** Where a further call picks the indicator up, when it did not get to everything (#210). */
+      cursor: a.string(),
     }),
 
     /** An indicator not measured, and why. */
@@ -1647,6 +1649,8 @@ const schema = a
         actorId: a.string(),
         /** Only these steps, under the hint's short deadline (#187): what a connection reads. */
         hint: a.boolean(),
+        /** The cursor `pagesPastBody` handed back: only that step, read on from there (#210). */
+        pastBodyCursor: a.string(),
       })
       .returns(a.ref('WikiSurvey'))
       .handler(a.handler.function(objects))
