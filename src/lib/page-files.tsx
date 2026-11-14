@@ -24,6 +24,8 @@ import { Byline } from './byline-view'
 import { client } from './client'
 import { formatMoment } from './dates'
 import { appendFiles, browserUploadHeaders, fileLinkText, formatSize } from './file-links'
+import { sendFile } from './file-upload'
+import type { PageUpload, UploadOutcome } from './file-upload'
 import { openFile } from './file-view'
 import { useLocale, useT } from './locale'
 
@@ -33,19 +35,29 @@ export const PageFiles = ({
   pageId,
   files,
   filesCursor,
-  onChanged,
+  upload: shown,
+  onUploadStarted,
 }: {
   pageId: string
   /** Null when the server could not read them. */
   files: readonly (PageFile | null | undefined)[] | null | undefined
   /** Where the rest of the files start, when `files` is not all of them. */
   filesCursor: string | null | undefined
-  /** Called after an upload, so the page is read again and lists it. */
-  onChanged: () => void
+  /**
+   * Whether an upload is out, and what the last one left to say — kept by the
+   * page, because any read of it takes this section down (#208, #209 review).
+   */
+  upload: PageUpload
+  /**
+   * Called when an upload starts, however it ends; what it returns is called
+   * with the outcome, which the page shows and — once the bytes are sent —
+   * reads itself again to list the file.
+   */
+  onUploadStarted: () => (outcome: UploadOutcome) => void
 }) => {
   const t = useT()
   const locale = useLocale()
-  const [busy, setBusy] = useState(false)
+  /** Not an upload's: a download, or reading more files. */
   const [error, setError] = useState<string | null>(null)
   /** Moved on after each upload, so the same file can be chosen again. */
   const [inputKey, setInputKey] = useState(0)
@@ -98,45 +110,41 @@ export const PageFiles = ({
 
   const upload = async (file: File) => {
     setError(null)
-    if (file.size === 0) return setError(t('files.empty'))
-    if (file.size > MAX_PAGE_FILE_BYTES) return setError(t('files.tooLarge'))
-    setBusy(true)
+    const finished = onUploadStarted()
     try {
-      const { data, errors } = await client.mutations.requestFileUpload({
-        pageId,
-        name: file.name,
-        ...(file.type ? { contentType: file.type } : {}),
-        sizeBytes: file.size,
-      })
-      if (errors?.length || !data) {
-        console.error('requestFileUpload failed', errors)
-        setError(errors?.[0]?.message ?? 'requestFileUpload failed')
-        return
-      }
-      const sent = await fetch(data.uploadUrl, {
-        method: 'PUT',
-        headers: browserUploadHeaders(data.uploadHeaders),
-        body: file,
-      })
-      if (!sent.ok) {
-        // The status only: S3's error body can quote the request back.
-        console.error('file upload failed', { fileId: data.fileId, status: sent.status })
-        setError(`${t('files.uploadFailed')} (${sent.status})`)
-        return
-      }
-      // Asked so the server sees the bytes and marks the file ready; the URL
-      // in the answer is not wanted here and is dropped.
-      const seen = await client.queries.fileUrl({ fileId: data.fileId })
-      if (seen.errors?.length) {
-        console.error('fileUrl after upload failed', { fileId: data.fileId, errors: seen.errors })
-        setError(seen.errors[0]?.message ?? 'fileUrl failed')
-      }
-      onChanged()
+      if (file.size === 0) return finished({ kind: 'stopped', message: t('files.empty') })
+      if (file.size > MAX_PAGE_FILE_BYTES) return finished({ kind: 'stopped', message: t('files.tooLarge') })
+      const outcome = await sendFile(
+        {
+          request: () =>
+            client.mutations.requestFileUpload({
+              pageId,
+              name: file.name,
+              ...(file.type ? { contentType: file.type } : {}),
+              sizeBytes: file.size,
+            }),
+          put: (uploadUrl, uploadHeaders) =>
+            fetch(uploadUrl, {
+              method: 'PUT',
+              headers: browserUploadHeaders(uploadHeaders),
+              body: file,
+            }),
+          // Asked so the server sees the bytes and marks the file ready; the
+          // URL in the answer is not wanted here and is dropped.
+          confirm: (fileId) => client.queries.fileUrl({ fileId }),
+        },
+        { uploadFailed: t('files.uploadFailed'), unconfirmed: t('files.unconfirmed') },
+      )
+      // Handed to the page, whatever it was: a read of the page may have taken
+      // this section down while the file was going up (#208, #209 review).
+      finished(outcome)
     } catch (cause) {
-      console.error('file upload threw', cause)
-      setError(cause instanceof Error ? cause.message : t('files.uploadFailed'))
+      // sendFile answers every step's failure itself; this is anything else,
+      // which would otherwise leave the page thinking an upload is still out.
+      console.error('upload threw', cause)
+      finished({ kind: 'stopped', message: cause instanceof Error ? cause.message : t('files.uploadFailed') })
     } finally {
-      setBusy(false)
+      // So the same file can be chosen again, even one refused before sending.
       setInputKey((key) => key + 1)
     }
   }
@@ -184,18 +192,19 @@ export const PageFiles = ({
       ) : null}
       <p className="hint">{t('files.inExport')}</p>
       <label>
-        {t(busy ? 'files.uploading' : 'files.upload')}
+        {t(shown.busy ? 'files.uploading' : 'files.upload')}
         <input
           key={inputKey}
           type="file"
-          disabled={busy}
+          disabled={shown.busy}
           onChange={(event) => {
             const file = event.target.files?.[0]
-            if (file) void upload(file)
+            if (file && !shown.busy) void upload(file)
           }}
         />
       </label>
       <p className="hint">{t('files.hint')}</p>
+      {shown.notice ? <p className="error">{shown.notice}</p> : null}
       {error ? <p className="error">{error}</p> : null}
     </section>
   )

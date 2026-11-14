@@ -29,6 +29,8 @@ import {
 import { unwrap, useListing } from '@/lib/use-listing'
 import { useViewer } from '@/lib/viewer'
 import { Byline } from '@/lib/byline-view'
+import { NO_UPLOAD, uploadStarter } from '@/lib/file-upload'
+import type { PageUpload } from '@/lib/file-upload'
 import { PageFiles } from '@/lib/page-files'
 import { ReorganisePanel } from '@/lib/reorganise-panel'
 
@@ -79,6 +81,28 @@ const PageBody = () => {
   const [error, setError] = useState<string | null>(null)
   /** Moved on after a write here, so the page is read again: the server does not send it back. */
   const [reloads, setReloads] = useState(0)
+  /**
+   * Whether an upload is out, and what the last one left to say. Here rather
+   * than in the files section, because any read of this page takes that
+   * section down (#208, #209 review); cleared when another page is opened,
+   * whose upload this is not.
+   */
+  const [filesUpload, setFilesUpload] = useState<PageUpload>(NO_UPLOAD)
+  /**
+   * Moved on by every address opened, and only by that: an upload begun here
+   * and answered after another page was opened is not that page's (#209
+   * review). Not `opened`, which every read of this page moves on too — a
+   * comment posted while a file is going up is still the same page.
+   */
+  const shownAddress = useRef(0)
+  useEffect(() => {
+    shownAddress.current += 1
+    setFilesUpload(NO_UPLOAD)
+  }, [address])
+  const startUpload = uploadStarter(() => shownAddress.current, shownAddress.current, {
+    show: setFilesUpload,
+    reload: () => setReloads((count) => count + 1),
+  })
   /** A write from this screen is in flight: a status, a comment, hiding one. */
   const [acting, setActing] = useState(false)
   const [commentText, setCommentText] = useState('')
@@ -391,7 +415,8 @@ const PageBody = () => {
         pageId={view.pageId}
         files={view.files}
         filesCursor={view.filesCursor}
-        onChanged={() => setReloads((count) => count + 1)}
+        upload={filesUpload}
+        onUploadStarted={startUpload}
       />
 
       <section className="comments">
