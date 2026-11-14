@@ -29,7 +29,7 @@ import {
 import { unwrap, useListing } from '@/lib/use-listing'
 import { useViewer } from '@/lib/viewer'
 import { Byline } from '@/lib/byline-view'
-import { uploadCallbacks } from '@/lib/file-upload'
+import { uploadStarter } from '@/lib/file-upload'
 import { PageFiles } from '@/lib/page-files'
 import { ReorganisePanel } from '@/lib/reorganise-panel'
 
@@ -98,9 +98,12 @@ const PageBody = () => {
     shownAddress.current += 1
     setFilesNotice(null)
   }, [address])
-  const uploads = uploadCallbacks(() => shownAddress.current, shownAddress.current, {
+  /** Moved on by every upload started here, across the reads that remount the files section (#209 review). */
+  const uploadsStarted = useRef(0)
+  const startUpload = uploadStarter(() => shownAddress.current, shownAddress.current, {
     setNotice: setFilesNotice,
     reload: () => setReloads((count) => count + 1),
+    uploads: uploadsStarted,
   })
   /** A write from this screen is in flight: a status, a comment, hiding one. */
   const [acting, setActing] = useState(false)
@@ -415,8 +418,7 @@ const PageBody = () => {
         files={view.files}
         filesCursor={view.filesCursor}
         notice={filesNotice}
-        onUploadStarted={uploads.started}
-        onChanged={uploads.sent}
+        onUploadStarted={startUpload}
       />
 
       <section className="comments">

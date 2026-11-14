@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { onlyWhileCurrent, sendFile, uploadCallbacks } from './file-upload'
+import { onlyWhileCurrent, sendFile, uploadStarter } from './file-upload'
 import type { UploadSteps } from './file-upload'
 import { translate } from './i18n'
 
@@ -131,50 +131,79 @@ describe('an answer that comes after the page was left (#209 review)', () => {
 })
 
 describe('the notice an upload leaves, as the page keeps it (#209 review)', () => {
-  // The page, faked: the notice it keeps, how often it was read again, and
-  // which address it shows. Each read takes the files section down, so what
-  // the section draws after one is only what the page hands it: `drawn`.
+  // The page, faked: the notice it keeps, how often it was read again, which
+  // address it shows, and the uploads it has counted. Each read takes the
+  // files section down, so what the section draws after one is only what the
+  // page hands it: `drawn`. `render` is the starter the page makes on every
+  // render, as page.tsx does — one read later, it is a new one.
   const page = () => {
     const state = { notice: null as string | null, reads: 0, shown: 1 }
-    const callbacks = () =>
-      uploadCallbacks(() => state.shown, state.shown, {
+    const uploads = { current: 0 }
+    const render = () =>
+      uploadStarter(() => state.shown, state.shown, {
         setNotice: (notice) => {
           state.notice = notice
         },
         reload: () => {
           state.reads += 1
         },
+        uploads,
       })
     const drawn = () => state.notice
-    return { state, callbacks, drawn }
+    return { state, render, drawn }
   }
 
   it('keeps what an upload said across the read that follows it', () => {
-    const { state, callbacks, drawn } = page()
-    callbacks().sent('sent, but confirming failed: Rate exceeded.')
+    const { state, render, drawn } = page()
+    render()()('sent, but confirming failed: Rate exceeded.')
     expect(state.reads).toBe(1)
     expect(drawn()).toBe('sent, but confirming failed: Rate exceeded.')
   })
 
   it('drops it when another upload starts, and it stays dropped through a later read', () => {
-    const { state, callbacks, drawn } = page()
-    callbacks().sent('sent, but confirming failed: Rate exceeded.')
+    const { state, render, drawn } = page()
+    render()()('sent, but confirming failed: Rate exceeded.')
     // The next upload stops before sending anything — an empty file, one too
     // large, requestFileUpload refused — so only its start reached the page.
-    callbacks().started()
+    render()()
     // A comment posted afterwards reads the page again, and the section is
     // drawn anew from what the page keeps.
     state.reads += 1
     expect(drawn()).toBeNull()
   })
 
+  it('keeps the latest upload’s notice when an earlier one, outrun by a read of the page, answers after it', () => {
+    const { state, render, drawn } = page()
+    // A starts; a comment posted meanwhile reads the page again, and the
+    // section drawn anew is no longer busy, so B starts while A is out.
+    const sentA = render()()
+    state.reads += 1
+    const sentB = render()()
+    sentB('B: confirming failed: Rate exceeded.')
+    sentA('A: confirming failed: Failed to fetch.')
+    expect(drawn()).toBe('B: confirming failed: Rate exceeded.')
+    // A's file is still listed: its answer reads the page again.
+    expect(state.reads).toBe(3)
+  })
+
+  it('leaves the notice to the latest upload when an earlier one answers while it is still out', () => {
+    const { render, drawn } = page()
+    const sentA = render()()
+    const sentB = render()()
+    sentA('A: confirming failed: Failed to fetch.')
+    expect(drawn()).toBeNull()
+    sentB(null)
+    expect(drawn()).toBeNull()
+  })
+
   it('touches nothing on the page opened since, from an upload begun on the one before', () => {
-    const { state, callbacks, drawn } = page()
-    const fromPageOne = callbacks()
+    const { state, render, drawn } = page()
+    const onPageOne = render()
+    const sentOnPageOne = onPageOne()
     state.shown += 1
-    callbacks().sent('about page two')
-    fromPageOne.started()
-    fromPageOne.sent('about page one')
+    render()()('about page two')
+    onPageOne()('started on page one, late')
+    sentOnPageOne('about page one')
     expect(state.reads).toBe(1)
     expect(drawn()).toBe('about page two')
   })

@@ -36,7 +36,6 @@ export const PageFiles = ({
   filesCursor,
   notice,
   onUploadStarted,
-  onChanged,
 }: {
   pageId: string
   /** Null when the server could not read them. */
@@ -46,16 +45,14 @@ export const PageFiles = ({
   /** What the last upload left to say, kept by the page across the read that follows it (#208). */
   notice?: string | null
   /**
-   * Called when another upload starts, however it ends: the notice is about
-   * the one before, and the page drops it where it keeps it (#209 review).
+   * Called when an upload starts, however it ends: the notice is about the one
+   * before, and the page drops it where it keeps it (#209 review). What it
+   * returns is called once the bytes are sent, so the page is read again and
+   * lists the file — with what to say once it has been, or null. The read takes
+   * this section down, so nothing held here would survive it; the page also
+   * knows whether a later upload has started since.
    */
-  onUploadStarted: () => void
-  /**
-   * Called after an upload, so the page is read again and lists it — with what
-   * to say once it has been, or null. The read takes this section down, so
-   * nothing held here would survive it.
-   */
-  onChanged: (notice: string | null) => void
+  onUploadStarted: () => (notice: string | null) => void
 }) => {
   const t = useT()
   const locale = useLocale()
@@ -112,7 +109,7 @@ export const PageFiles = ({
 
   const upload = async (file: File) => {
     setError(null)
-    onUploadStarted()
+    const sent = onUploadStarted()
     if (file.size === 0) return setError(t('files.empty'))
     if (file.size > MAX_PAGE_FILE_BYTES) return setError(t('files.tooLarge'))
     setBusy(true)
@@ -141,7 +138,7 @@ export const PageFiles = ({
       // Once the bytes are sent the page is read again to list the file, with
       // what to say handed to the page: the read takes this section down, and
       // an error held in it went with it (#208).
-      if (outcome.kind === 'sent') onChanged(outcome.notice)
+      if (outcome.kind === 'sent') sent(outcome.notice)
       else setError(outcome.message)
     } finally {
       setBusy(false)
