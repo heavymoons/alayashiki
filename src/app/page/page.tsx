@@ -29,7 +29,7 @@ import {
 import { unwrap, useListing } from '@/lib/use-listing'
 import { useViewer } from '@/lib/viewer'
 import { Byline } from '@/lib/byline-view'
-import { onlyWhileCurrent } from '@/lib/file-upload'
+import { uploadCallbacks } from '@/lib/file-upload'
 import { PageFiles } from '@/lib/page-files'
 import { ReorganisePanel } from '@/lib/reorganise-panel'
 
@@ -83,7 +83,8 @@ const PageBody = () => {
   /**
    * What the last upload left to say. Here rather than in the files section,
    * because the read after an upload takes that section down (#208); cleared
-   * when another page is opened, and replaced by the next upload's.
+   * when another page is opened or another upload starts, and replaced by
+   * that upload's.
    */
   const [filesNotice, setFilesNotice] = useState<string | null>(null)
   /**
@@ -97,6 +98,10 @@ const PageBody = () => {
     shownAddress.current += 1
     setFilesNotice(null)
   }, [address])
+  const uploads = uploadCallbacks(() => shownAddress.current, shownAddress.current, {
+    setNotice: setFilesNotice,
+    reload: () => setReloads((count) => count + 1),
+  })
   /** A write from this screen is in flight: a status, a comment, hiding one. */
   const [acting, setActing] = useState(false)
   const [commentText, setCommentText] = useState('')
@@ -410,14 +415,8 @@ const PageBody = () => {
         files={view.files}
         filesCursor={view.filesCursor}
         notice={filesNotice}
-        onChanged={onlyWhileCurrent(
-          () => shownAddress.current,
-          shownAddress.current,
-          (notice: string | null) => {
-            setFilesNotice(notice)
-            setReloads((count) => count + 1)
-          },
-        )}
+        onUploadStarted={uploads.started}
+        onChanged={uploads.sent}
       />
 
       <section className="comments">

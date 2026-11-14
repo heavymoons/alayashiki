@@ -95,3 +95,24 @@ export const onlyWhileCurrent = <A extends unknown[]>(
 ): ((...args: A) => void) => (...args: A) => {
   if (current() === token) then(...args)
 }
+
+/**
+ * What the page does when an upload on it starts and when its bytes are sent
+ * (#209 review), each dropped once another page is shown.
+ *
+ * The notice is the page's, not the files section's: the read after an upload
+ * takes the section down, so a notice dropped only inside it would come back
+ * on the next read — after a comment, say. Starting another upload drops it
+ * where it is kept.
+ */
+export const uploadCallbacks = (
+  current: () => number,
+  token: number,
+  page: { setNotice: (notice: string | null) => void; reload: () => void },
+) => ({
+  started: onlyWhileCurrent(current, token, () => page.setNotice(null)),
+  sent: onlyWhileCurrent(current, token, (notice: string | null) => {
+    page.setNotice(notice)
+    page.reload()
+  }),
+})

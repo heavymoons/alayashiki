@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { onlyWhileCurrent, sendFile } from './file-upload'
+import { onlyWhileCurrent, sendFile, uploadCallbacks } from './file-upload'
 import type { UploadSteps } from './file-upload'
 
 /**
@@ -94,5 +94,55 @@ describe('an answer that comes after the page was left (#209 review)', () => {
     // Page two's own callback is unaffected.
     onlyWhileCurrent(() => shown, shown, (notice: string | null) => seen.push(notice))('from page two')
     expect(seen).toEqual(['from page two'])
+  })
+})
+
+describe('the notice an upload leaves, as the page keeps it (#209 review)', () => {
+  // The page, faked: the notice it keeps, how often it was read again, and
+  // which address it shows. Each read takes the files section down, so what
+  // the section draws after one is only what the page hands it: `drawn`.
+  const page = () => {
+    const state = { notice: null as string | null, reads: 0, shown: 1 }
+    const callbacks = () =>
+      uploadCallbacks(() => state.shown, state.shown, {
+        setNotice: (notice) => {
+          state.notice = notice
+        },
+        reload: () => {
+          state.reads += 1
+        },
+      })
+    const drawn = () => state.notice
+    return { state, callbacks, drawn }
+  }
+
+  it('keeps what an upload said across the read that follows it', () => {
+    const { state, callbacks, drawn } = page()
+    callbacks().sent('sent, but confirming failed: Rate exceeded.')
+    expect(state.reads).toBe(1)
+    expect(drawn()).toBe('sent, but confirming failed: Rate exceeded.')
+  })
+
+  it('drops it when another upload starts, and it stays dropped through a later read', () => {
+    const { state, callbacks, drawn } = page()
+    callbacks().sent('sent, but confirming failed: Rate exceeded.')
+    // The next upload stops before sending anything — an empty file, one too
+    // large, requestFileUpload refused — so only its start reached the page.
+    callbacks().started()
+    // A comment posted afterwards reads the page again, and the section is
+    // drawn anew from what the page keeps.
+    state.reads += 1
+    expect(drawn()).toBeNull()
+  })
+
+  it('touches nothing on the page opened since, from an upload begun on the one before', () => {
+    const { state, callbacks, drawn } = page()
+    const fromPageOne = callbacks()
+    state.shown += 1
+    callbacks().sent('about page two')
+    fromPageOne.started()
+    fromPageOne.sent('about page one')
+    expect(state.reads).toBe(1)
+    expect(drawn()).toBe('about page two')
   })
 })

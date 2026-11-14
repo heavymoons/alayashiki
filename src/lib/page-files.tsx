@@ -35,6 +35,7 @@ export const PageFiles = ({
   files,
   filesCursor,
   notice,
+  onUploadStarted,
   onChanged,
 }: {
   pageId: string
@@ -44,6 +45,11 @@ export const PageFiles = ({
   filesCursor: string | null | undefined
   /** What the last upload left to say, kept by the page across the read that follows it (#208). */
   notice?: string | null
+  /**
+   * Called when another upload starts, however it ends: the notice is about
+   * the one before, and the page drops it where it keeps it (#209 review).
+   */
+  onUploadStarted: () => void
   /**
    * Called after an upload, so the page is read again and lists it — with what
    * to say once it has been, or null. The read takes this section down, so
@@ -55,8 +61,6 @@ export const PageFiles = ({
   const locale = useLocale()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  /** Set when another upload starts: the notice is about the one before. */
-  const [noticeDropped, setNoticeDropped] = useState(false)
   /** Moved on after each upload, so the same file can be chosen again. */
   const [inputKey, setInputKey] = useState(0)
   /** The files read with a cursor, after those `readPage` opened the page with. */
@@ -108,7 +112,7 @@ export const PageFiles = ({
 
   const upload = async (file: File) => {
     setError(null)
-    setNoticeDropped(true)
+    onUploadStarted()
     if (file.size === 0) return setError(t('files.empty'))
     if (file.size > MAX_PAGE_FILE_BYTES) return setError(t('files.tooLarge'))
     setBusy(true)
@@ -200,7 +204,7 @@ export const PageFiles = ({
         />
       </label>
       <p className="hint">{t('files.hint')}</p>
-      {notice && !noticeDropped ? <p className="error">{notice}</p> : null}
+      {notice ?<p className="error">{notice}</p> : null}
       {error ? <p className="error">{error}</p> : null}
     </section>
   )
