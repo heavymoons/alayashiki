@@ -30,6 +30,7 @@ import {
 import { callAppSync } from './appsync'
 import { toolContent } from './content'
 import { answerWithinBody, bufferedJson, payloadCost } from './limits'
+import { unknownToolMessage } from './retired'
 import { homeQuery, identityQuery, openIssuesQuery, seedPagesQuery, surveyHintQuery, toolByName, tools } from './tools'
 import type { ToolContext } from './tools'
 
@@ -492,7 +493,7 @@ export const dispatch = async (
     case 'tools/call': {
       const params = (request.params ?? {}) as { name?: string; arguments?: Record<string, unknown> }
       const tool = params.name ? toolByName.get(params.name) : undefined
-      if (!tool) return failure(id, -32601, `unknown tool ${params.name}`)
+      if (!tool) return failure(id, -32601, unknownToolMessage(params.name))
 
       const args = params.arguments ?? {}
       // How many bytes of each text argument arrived, so a body that came in
