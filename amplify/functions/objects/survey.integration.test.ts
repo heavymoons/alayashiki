@@ -46,6 +46,8 @@ type Indicator = {
   basis: string
   items: { label: string; value?: number | null; detail?: string | null }[]
   note?: string | null
+  outOf?: number | null
+  cursor?: string | null
 }
 type Survey = { observedAt: string; indicators: Indicator[]; notMeasured: { name: string; why: string }[] }
 const survey = async () => (await call('Query', 'surveyWiki', {})) as unknown as Survey
@@ -89,7 +91,8 @@ afterEach(() => {
 
 afterAll(async () => {
   if (!available) return
-  await proxy.close()
+  // Not there when setting up did not get that far; the tables made so far still go.
+  if (proxy) await proxy.close()
   for (const suffix of all) await dropTables(localClient(), suffix)
 })
 
@@ -224,9 +227,13 @@ describe.skipIf(!available)('surveying the wiki', () => {
     const hidden = (await call('Mutation', 'commentOnPage', { pageId: notes.pageId, body: 'withdrawn' })) as { commentSk: string }
     await call('Mutation', 'setCommentStatus', { pageId: notes.pageId, commentSks: [hidden.commentSk], status: 'inactive' })
 
+    // Only this test's pages are looked at: other tests may have left pages in this
+    // wiki, all changed before these, which are read first, newest first.
+    const own = (answer: Indicator) =>
+      answer.items.filter((item) => ['Running log', 'Source notes', 'Tidied'].includes(item.label.replace(/^#\d+ /, '')))
     const before = indicator(await survey(), 'pagesPastBody')!
-    expect(before).toMatchObject({ value: 2, approximate: true, complete: true })
-    expect(before.items).toEqual([
+    expect(before).toMatchObject({ approximate: true })
+    expect(own(before)).toEqual([
       { label: expect.stringMatching(/^#\d+ Running log$/), value: 4, detail: null },
       { label: 'Source notes', value: 3, detail: null },
     ])
@@ -237,7 +244,69 @@ describe.skipIf(!available)('surveying the wiki', () => {
       content: 'the plan, and where the progress has got to',
     })
     const after = indicator(await survey(), 'pagesPastBody')!
-    expect(after.items.map((item) => item.label)).toEqual(['Source notes'])
+    expect(own(after).map((item) => item.label)).toEqual(['Source notes'])
+  })
+
+  it('lists every page past its body once across calls by cursor, each call that step alone (#210)', async () => {
+    // The same wiki as the other pagesPastBody tests, in whatever order they run:
+    // what they left there may be listed too, and only these pages are checked for.
+    use(pastBody)
+    const titles: string[] = []
+    for (let n = 0; n < 12; n += 1) {
+      const title = `Walked ${String(n).padStart(2, '0')}`
+      titles.push(title)
+      const opened = (await write(title, 'the plan', n % 2 === 0 ? 'issue' : 'document')) as { pageId: string }
+      for (let c = 0; c < 3; c += 1) await call('Mutation', 'commentOnPage', { pageId: opened.pageId, body: `progress ${c}` })
+    }
+    // These twelve are the newest, so the first call stops at five of them.
+    const first = indicator(await survey(), 'pagesPastBody')!
+    expect(first).toMatchObject({ value: 5, outOf: 5, complete: false })
+    expect(first.cursor).toEqual(expect.any(String))
+
+    const listed = first.items.map((item) => item.label.replace(/^#\d+ /, ''))
+    let cursor = first.cursor
+    for (let call_ = 0; cursor && call_ < 10; call_ += 1) {
+      const rest = (await call('Query', 'surveyWiki', { pastBodyCursor: cursor })) as unknown as Survey
+      // That step alone: no other indicator read again, nothing named as not measured.
+      expect(rest.indicators.map((entry) => entry.name)).toEqual(['pagesPastBody'])
+      expect(rest.notMeasured).toEqual([])
+      listed.push(...rest.indicators[0]!.items.map((item) => item.label.replace(/^#\d+ /, '')))
+      cursor = rest.indicators[0]!.cursor
+    }
+    expect(cursor).toBeNull()
+    // Nothing listed twice, and each of these twelve listed once.
+    expect(new Set(listed).size).toBe(listed.length)
+    expect(listed.filter((label) => titles.includes(label)).sort()).toEqual(titles)
+  })
+
+  it('refuses a pastBodyCursor that is not one that step handed back, whatever else it is', async () => {
+    use(pastBody)
+    const refused = /^invalid: this cursor is not one pagesPastBody handed back/
+    // Six pages past their body, newer than any another test left: one more than a
+    // call lists, so the survey hands back a cursor to take apart whatever else is here.
+    for (let n = 0; n < 6; n += 1) {
+      const opened = (await write(`Refused ${n}`, 'the plan')) as { pageId: string }
+      for (let c = 0; c < 3; c += 1) await call('Mutation', 'commentOnPage', { pageId: opened.pageId, body: `progress ${c}` })
+    }
+    const first = indicator(await survey(), 'pagesPastBody')!
+    expect(first.cursor).toEqual(expect.any(String))
+    const envelope = JSON.parse(Buffer.from(first.cursor!.slice(1), 'base64').toString('utf8')) as { ref: string; k: unknown }
+    const reseal = (k: unknown) => '!' + Buffer.from(JSON.stringify({ ref: envelope.ref, k })).toString('base64')
+    // A cursor this workspace issued for another listing.
+    const listing = (await call('Query', 'listDerivedPages', { list: 'recent', limit: 1 })) as { cursor?: string | null }
+    expect(listing.cursor).toEqual(expect.any(String))
+    for (const cursor of [
+      listing.cursor!,
+      // Damaged, or never an envelope at all: no older form of this cursor exists to start over from.
+      'not-a-cursor',
+      first.cursor!.slice(0, -4),
+      // This step's envelope, holding something else.
+      reseal({ pastBodyBefore: 'not a key' }),
+      reseal({ pastBodyBefore: (envelope.k as { pastBodyBefore: string }).pastBodyBefore, more: 1 }),
+      reseal('2026-11-14T00:00:00.000Z#page'),
+    ]) {
+      await expect(call('Query', 'surveyWiki', { pastBodyCursor: cursor })).rejects.toThrow(refused)
+    }
   })
 
   it('says a count is not complete when it reached its bound, rather than reading on', async () => {

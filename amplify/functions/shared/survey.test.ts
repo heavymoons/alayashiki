@@ -32,10 +32,12 @@ const clientWith = (options: {
   commentAt?: string
   reviewPages?: (input: Input) => Record<string, unknown>
   /**
-   * What the index hands back, after its filter, when asked for active pages
-   * with enough comments: by type, and the types with more rows past the bound.
+   * The active partitions of `byTypeStatus`, by type, every row in them: the
+   * listing is answered as DynamoDB would — the key condition, then `Limit`
+   * rows read newest first, then the filter, and the last row read as
+   * `LastEvaluatedKey` when more are left.
    */
-  pastBody?: { document?: Record<string, unknown>[]; issue?: Record<string, unknown>[]; more?: string[] }
+  partitions?: { document?: Record<string, unknown>[]; issue?: Record<string, unknown>[] }
   /** The filtered listing queries, as asked. */
   listings?: Input[]
   /** A page's revision rows, by `revisionId`. */
@@ -91,10 +93,20 @@ const clientWith = (options: {
       if (input.IndexName === 'byTypeStatus') {
         if (String(input.FilterExpression ?? '').includes('activeCommentCount')) {
           options.listings?.push(input)
-          const pk = String((input.ExpressionAttributeValues as Record<string, unknown>)[':pk'])
-          const type = pk.includes('#TYPE#issue#') ? 'issue' : 'document'
-          const rows = options.pastBody?.[type] ?? []
-          return { Items: rows, ...(options.pastBody?.more?.includes(type) ? { LastEvaluatedKey: { pageId: 'next' } } : {}) }
+          const values = input.ExpressionAttributeValues as Record<string, unknown>
+          const type = String(values[':pk']).includes('#TYPE#issue#') ? 'issue' : 'document'
+          const before = values[':before'] as string | undefined
+          const keyed = [...(options.partitions?.[type] ?? [])]
+            .filter((row) => before === undefined || String(row.typeStatusSk) < before)
+            .sort((a, b) => (String(a.typeStatusSk) < String(b.typeStatusSk) ? 1 : -1))
+          const read = keyed.slice(0, Number(input.Limit))
+          const last = read[read.length - 1]
+          return {
+            Items: read.filter((row) => Number(row.activeCommentCount ?? 0) >= Number(values[':least'])),
+            ...(keyed.length > read.length && last
+              ? { LastEvaluatedKey: { pageId: last.pageId, typeStatusPk: values[':pk'], typeStatusSk: last.typeStatusSk } }
+              : {}),
+          }
         }
         return { Items: options.documents ?? [] }
       }
@@ -299,9 +311,22 @@ describe('the active pages whose comments ran past their body (#170)', () => {
     ...(type === 'issue' ? { issueNumber: Number(id.slice(1)) } : {}),
     currentRevisionId: `r-${id}`,
     activeCommentCount: 40,
-    typeStatusSk: `2026-11-14T00:${String(at).padStart(2, '0')}:00.000Z#${id}`,
+    typeStatusSk: `2026-11-14T01:${String(at).padStart(2, '0')}:00.000Z#${id}`,
     ...own,
   })
+  /** The rows, each in its type's partition. */
+  const partitionsOf = (rows: Record<string, unknown>[]) => ({
+    document: rows.filter((row) => row.type === 'document'),
+    issue: rows.filter((row) => row.type === 'issue'),
+  })
+  /** Rows the filter drops — too few comments — at an hour of the day, older than any `page` at 01:00 or later. */
+  const quiet = (prefix: string, type: 'issue' | 'document', count: number, hour = 0) =>
+    Array.from({ length: count }, (_, n) =>
+      page(`${prefix}${n}`, type, 0, {
+        activeCommentCount: 0,
+        typeStatusSk: `2026-11-14T${String(hour).padStart(2, '0')}:00:${String(n).padStart(2, '0')}.000Z#${prefix}${n}`,
+      }),
+    )
   const revisionsOf = (pages: Record<string, unknown>[]) =>
     Object.fromEntries(pages.map((row) => [String(row.currentRevisionId), { createdAt: `body-of-${String(row.pageId)}` }]))
   const pastBody = (answer: Awaited<ReturnType<typeof surveyWiki>>) =>
@@ -333,7 +358,7 @@ describe('the active pages whose comments ran past their body (#170)', () => {
     const countInputs: Input[] = []
     const { client } = clientWith({
       script: whole([]),
-      pastBody: { issue: [all[0]!, all[2]!], document: [all[1]!] },
+      partitions: partitionsOf(all),
       revisions: revisionsOf(all),
       commentCounts: (input) => {
         countInputs.push(input)
@@ -356,48 +381,58 @@ describe('the active pages whose comments ran past their body (#170)', () => {
     expect(values.map((entry) => entry[':from'])).toEqual(['body-of-i6', 'body-of-long', 'body-of-i8'])
   })
 
-  it('says only the five with most comments are listed when more are past their body', async () => {
+  it('stops checking once five are past their body, lists all five, and hands the rest on', async () => {
     const all = Array.from({ length: 7 }, (_, n) => page(`d${n}`, 'document', n))
     const { client } = clientWith({
       script: whole([]),
-      pastBody: { document: all },
+      partitions: partitionsOf(all),
       revisions: revisionsOf(all),
       commentCounts: countsOf(Object.fromEntries(all.map((row, n) => [String(row.pageId), 3 + n]))),
     })
     const found = pastBody(await surveyWiki(client))!
-    expect(found).toMatchObject({ value: 7, outOf: 7, complete: true })
+    // Newest first, d6 to d2: every one checked is listed, most comments first.
+    expect(found).toMatchObject({ value: 5, outOf: 5, complete: false })
     expect(found.items.map((item) => item.value)).toEqual([9, 8, 7, 6, 5])
-    expect(found.note).toBe('7 pages are past their body; only the 5 with the most comments are listed')
+    expect(found.cursor).toBe(String(all[2]!.typeStatusSk))
+    expect(found.note).toBe(
+      '2 more pages with 3 or more comments were not checked in this call; pass cursor to survey_wiki as pastBodyCursor for the rest',
+    )
   })
 
   it('says "at least" for a count that reached its rows, and which types had more pages than it read', async () => {
     const all = [page('i1', 'issue', 1)]
     const { client } = clientWith({
       script: whole([]),
-      pastBody: { issue: all, more: ['issue'] },
+      // Thirty older issues with too few comments: the read stops among them.
+      partitions: { issue: [...all, ...quiet('q', 'issue', 30)] },
       revisions: revisionsOf(all),
       commentCounts: countsOf({ i1: 100 }, ['i1']),
     })
     const found = pastBody(await surveyWiki(client))!
     expect(found).toMatchObject({ value: 1, complete: false })
     expect(found.items[0]).toEqual({ label: '#1 Page i1', value: 100, detail: 'at least: more comments past the body were not read' })
-    expect(found.note).toBe('only the 25 most recently changed active issues were read')
+    expect(found.note).toBe(
+      'only the 25 most recently changed active issues were read; pass cursor to survey_wiki as pastBodyCursor for the rest',
+    )
+    expect(found.cursor).toBe(`2026-11-14T00:00:06.000Z#q6`)
   })
 
   it('checks at most ten, newest first, one read at a time, and says how many it left', async () => {
     const all = Array.from({ length: 12 }, (_, n) => page(`d${n}`, 'document', n))
     const { client, reads, mostAtOnce } = clientWith({
       script: whole([]),
-      pastBody: { document: all },
+      partitions: partitionsOf(all),
       revisions: revisionsOf(all),
-      commentCounts: countsOf(Object.fromEntries(all.map((row) => [String(row.pageId), 4]))),
+      // Only the two newest are past their body: the rest are checked and not listed.
+      commentCounts: countsOf({ d11: 4, d10: 4 }),
       delayMs: 1,
     })
     const found = pastBody(await surveyWiki(client, { only: ['pagesPastBody'] }))!
-    expect(found).toMatchObject({ value: 10, outOf: 10, complete: false })
-    // The ten newest are checked; the two oldest, d1 and d0, are left.
-    expect(found.items.map((item) => item.label)).toEqual(['Page d11', 'Page d10', 'Page d9', 'Page d8', 'Page d7'])
-    expect(found.note).toContain('2 more pages with 3 or more comments were not checked: the bound is 10')
+    expect(found).toMatchObject({ value: 2, outOf: 10, complete: false })
+    // The ten newest are checked; the two oldest, d1 and d0, are left, below the last one checked.
+    expect(found.items.map((item) => item.label)).toEqual(['Page d11', 'Page d10'])
+    expect(found.note).toContain('2 more pages with 3 or more comments were not checked in this call')
+    expect(found.cursor).toBe(String(all[2]!.typeStatusSk))
     expect(reads).toHaveLength(2 + 2 * 10)
     expect(mostAtOnce()).toBe(1)
   })
@@ -406,25 +441,29 @@ describe('the active pages whose comments ran past their body (#170)', () => {
     const all = Array.from({ length: 10 }, (_, n) => page(`d${n}`, 'document', n))
     const { client } = clientWith({
       script: whole([]),
-      pastBody: { document: all },
+      partitions: partitionsOf(all),
       revisions: revisionsOf(all),
       commentCounts: countsOf(Object.fromEntries(all.map((row) => [String(row.pageId), 5]))),
-      // Two reads to list, then two per page: a few pages fit in the deadline.
-      delayMs: 25,
+      // Two reads to list, then two per page: about three pages fit in the deadline, fewer than five.
+      delayMs: 30,
     })
     const found = pastBody(await surveyWiki(client, { only: ['pagesPastBody'], deadlineMs: 250 }))!
     expect(found.complete).toBe(false)
     expect(found.outOf).toBeGreaterThan(0)
     expect(found.outOf).toBeLessThan(10)
     expect(found.value).toBe(found.outOf)
-    expect(found.note).toBe(`${10 - found.outOf!} of the 10 pages to check were not checked before the deadline`)
+    expect(found.note).toBe(
+      `${10 - found.outOf!} of the 10 pages to check were not checked before the deadline; pass cursor to survey_wiki as pastBodyCursor for the rest`,
+    )
+    // Newest first: the last one checked is the cursor, and those not reached are below it.
+    expect(found.cursor).toBe(String(all[10 - found.outOf!]!.typeStatusSk))
   })
 
   it('is not measured when the deadline came before any page was checked', async () => {
     const all = [page('i1', 'issue', 1)]
     const { client } = clientWith({
       script: whole([]),
-      pastBody: { issue: all },
+      partitions: partitionsOf(all),
       revisions: revisionsOf(all),
       delayMs: 60,
     })
@@ -433,6 +472,155 @@ describe('the active pages whose comments ran past their body (#170)', () => {
     expect(answer.notMeasured).toEqual([
       { name: 'pagesPastBody', why: 'out of time: the survey reached its deadline before this' },
     ])
+  })
+
+  /**
+   * Follows the cursor to the end, as an agent would: each call only this
+   * step, below the last. Answers which pages were counted, in order, which
+   * were listed back — all an agent sees — and the calls it took. `past` is
+   * how many comments each page has past its body; 3 for any not named.
+   */
+  const walk = async (
+    partitions: { document?: Record<string, unknown>[]; issue?: Record<string, unknown>[] },
+    revisions: Record<string, { createdAt: string }>,
+    first?: { deadlineMs: number; delayMs: number },
+    past: Record<string, number> = {},
+  ) => {
+    const counted: string[] = []
+    const listed: string[] = []
+    const listings: Input[] = []
+    const answers: NonNullable<ReturnType<typeof pastBody>>[] = []
+    let before: string | undefined
+    for (let call = 0; call < 50; call += 1) {
+      const slow = call === 0 && first !== undefined
+      const { client } = clientWith({
+        script: whole([]),
+        partitions,
+        revisions,
+        listings,
+        ...(slow ? { delayMs: first.delayMs } : {}),
+        commentCounts: (input) => {
+          const pageId = String((input.ExpressionAttributeValues as Record<string, unknown>)[':pk']).split('#').pop()!
+          counted.push(pageId)
+          return { Count: past[pageId] ?? 3 }
+        },
+      })
+      const found = pastBody(
+        await surveyWiki(client, {
+          only: ['pagesPastBody'],
+          ...(slow ? { deadlineMs: first.deadlineMs } : {}),
+          ...(before ? { pastBody: { before } } : {}),
+        }),
+      )!
+      answers.push(found)
+      listed.push(...found.items.map((item) => item.label.replace(/^#\d+ /, '').replace(/^Page /, '')))
+      if (!found.cursor) break
+      // Each cursor is below the one before: the walk always moves on.
+      if (before) expect(found.cursor < before).toBe(true)
+      before = found.cursor
+    }
+    return { counted, listed, listings, answers }
+  }
+  /** Every page that should be counted, newest first. */
+  const qualifying = (partitions: { document?: Record<string, unknown>[]; issue?: Record<string, unknown>[] }) =>
+    [...(partitions.document ?? []), ...(partitions.issue ?? [])]
+      .filter((row) => Number(row.activeCommentCount) >= 3)
+      .sort((a, b) => (String(a.typeStatusSk) < String(b.typeStatusSk) ? 1 : -1))
+      .map((row) => String(row.pageId))
+
+  it('reads on below the cursor by key, and lists every page past its body once, ending with no cursor', async () => {
+    const all = [
+      ...Array.from({ length: 8 }, (_, n) => page(`d${n}`, 'document', 2 * n)),
+      ...Array.from({ length: 7 }, (_, n) => page(`i${n + 1}`, 'issue', 2 * n + 1)),
+    ]
+    const partitions = partitionsOf(all)
+    const { counted, listed, listings, answers } = await walk(partitions, revisionsOf(all))
+    expect(counted).toEqual(qualifying(partitions))
+    // All fifteen are past their body: five a call, each listed.
+    expect(answers.map((answer) => answer.outOf)).toEqual([5, 5, 5])
+    expect([...listed].sort()).toEqual([...qualifying(partitions)].sort())
+    expect(answers[2]).toMatchObject({ cursor: null, complete: true })
+    expect(answers[1]!.scope).toMatch(/^past the cursor, /)
+    // Each call after the first asks the index for keys below the cursor the call before handed back.
+    expect(listings.slice(0, 2).every((input) => input.KeyConditionExpression === 'typeStatusPk = :pk')).toBe(true)
+    for (let call = 1; call < answers.length; call += 1) {
+      for (const input of listings.slice(2 * call, 2 * call + 2)) {
+        expect(input.KeyConditionExpression).toBe('typeStatusPk = :pk AND typeStatusSk < :before')
+        expect((input.ExpressionAttributeValues as Record<string, unknown>)[':before']).toBe(answers[call - 1]!.cursor)
+      }
+    }
+  })
+
+  it('lists every page past its body across calls, with others between and both types stopping at their bound', async () => {
+    // Each type: 40 rows, every one with enough comments to be read, past or not
+    // past its body by turns — more than one call checks, and both stop at 25 rows.
+    const documents = Array.from({ length: 40 }, (_, n) =>
+      page(`d${n}`, 'document', 0, { typeStatusSk: `2026-11-14T01:${String(n).padStart(2, '0')}:00.000Z#d${n}` }),
+    )
+    const issues = Array.from({ length: 40 }, (_, n) =>
+      page(`i${n + 1}`, 'issue', 0, { typeStatusSk: `2026-11-14T01:${String(n).padStart(2, '0')}:30.000Z#i${n + 1}` }),
+    )
+    const all = [...documents, ...issues]
+    // Past their body: every third page, and a run of seven together near the top.
+    const isPast = (n: number) => n % 3 === 0 || (n >= 30 && n < 37)
+    const past = Object.fromEntries(
+      all.map((row, n) => [String(row.pageId), isPast(n % 40) ? 4 + (n % 5) : 0]),
+    )
+    const expected = all.filter((row) => (past[String(row.pageId)] ?? 0) >= 3).map((row) => String(row.pageId))
+    expect(expected.length).toBeGreaterThan(6)
+    const { counted, listed, answers } = await walk({ document: documents, issue: issues }, revisionsOf(all), undefined, past)
+    // Listed, together, are exactly the pages past their body — none missed, none twice.
+    expect([...listed].sort()).toEqual([...expected].sort())
+    expect(new Set(counted).size).toBe(counted.length)
+    expect(counted.sort()).toEqual(all.map((row) => String(row.pageId)).sort())
+    expect(answers[answers.length - 1]).toMatchObject({ cursor: null })
+    for (const answer of answers) expect(answer.items.length).toBeLessThanOrEqual(5)
+  })
+
+  it('checks nothing below where one type’s read stopped, until a later call reads below it', async () => {
+    // Documents: one new candidate, then 30 quiet rows the read stops among (at 00:00:06).
+    // Issues: read whole, with a candidate older than that point and one newer.
+    const documents = [page('dnew', 'document', 59), ...quiet('q', 'document', 30, 0)]
+    const issues = [
+      page('i1', 'issue', 30),
+      page('i2', 'issue', 0, { typeStatusSk: '2026-11-13T23:00:00.000Z#i2' }),
+    ]
+    const partitions = { document: documents, issue: issues }
+    const { counted, answers } = await walk(partitions, revisionsOf([...documents, ...issues]))
+    // The first call counts only what is above the documents' stopping point: dnew and i1, not i2.
+    expect(answers[0]).toMatchObject({ outOf: 2, complete: false, cursor: '2026-11-14T00:00:06.000Z#q6' })
+    expect(counted).toEqual(['dnew', 'i1', 'i2'])
+    expect(answers[answers.length - 1]!.cursor).toBeNull()
+  })
+
+  it('moves on past rows the filter dropped, even when a whole read held no candidate', async () => {
+    // Twenty-five quiet documents first, then one with enough comments below them.
+    const documents = [
+      ...quiet('q', 'document', 25, 2),
+      page('old', 'document', 0, { typeStatusSk: '2026-11-14T00:30:00.000Z#old' }),
+    ]
+    const { counted, answers } = await walk({ document: documents }, revisionsOf(documents))
+    expect(answers[0]).toMatchObject({ value: 0, outOf: 0, complete: false })
+    expect(answers[0]!.cursor).toBe('2026-11-14T02:00:00.000Z#q0')
+    expect(counted).toEqual(['old'])
+  })
+
+  it('picks up after a deadline part way, counting the rest and none twice', async () => {
+    const all = Array.from({ length: 10 }, (_, n) => page(`d${n}`, 'document', n))
+    const partitions = partitionsOf(all)
+    const { counted, answers } = await walk(partitions, revisionsOf(all), { deadlineMs: 250, delayMs: 25 })
+    expect(answers[0]!.outOf).toBeLessThan(10)
+    expect(counted).toEqual(qualifying(partitions))
+    expect(answers[answers.length - 1]!.cursor).toBeNull()
+  })
+
+  it('hands the next key to the caller to seal, and reads the key it is given', async () => {
+    const all = Array.from({ length: 11 }, (_, n) => page(`d${n}`, 'document', n))
+    const { client } = clientWith({ script: whole([]), partitions: partitionsOf(all), revisions: revisionsOf(all) })
+    const found = pastBody(
+      await surveyWiki(client, { only: ['pagesPastBody'], pastBody: { seal: (key) => `sealed(${key})` } }),
+    )!
+    expect(found.cursor).toBe(`sealed(${String(all[1]!.typeStatusSk)})`)
   })
 
   it('says none, completely, when no active page has enough comments', async () => {

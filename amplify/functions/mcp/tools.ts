@@ -208,10 +208,10 @@ const listKeywordsDocument = `query ListKeywords($which: String, $limit: Int, $c
   }
 }`
 
-const surveyWikiDocument = `query SurveyWiki($actorId: String) {
-  surveyWiki(actorId: $actorId) {
+const surveyWikiDocument = `query SurveyWiki($actorId: String, $pastBodyCursor: String) {
+  surveyWiki(actorId: $actorId, pastBodyCursor: $pastBodyCursor) {
     observedAt
-    indicators { name value complete approximate outOf scope basis items { label value detail } note }
+    indicators { name value complete approximate outOf scope basis items { label value detail } note cursor }
     notMeasured { name why }
   }
 }`
@@ -648,11 +648,25 @@ export const tools: Tool[] = [
       'index that can lag or drift (approximate); notMeasured names what it did not or could not measure. It ' +
       'gives no score and no verdict, and writes nothing: use it to propose a structure with reasons when ' +
       'someone asks for the wiki to be reorganised, or when these numbers suggest offering to, and edit only ' +
-      'what they agree to. ' +
+      'what they agree to. pagesPastBody, the pages whose comments ran past their body, reads a bounded part ' +
+      'at a time: when it carries a cursor, pass it back as pastBodyCursor for the rest — that call answers ' +
+      'with that indicator alone. ' +
       REFUSALS,
-    inputSchema: { type: 'object', properties: {} },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pastBodyCursor: {
+          type: 'string',
+          description: 'The cursor of the pagesPastBody indicator, to read on from it. Omit for the whole survey.',
+        },
+      },
+    },
     readOnly: true,
-    handler: async (_args, ctx) => callAppSync(surveyWikiDocument, { actorId: ctx.actorId }),
+    handler: async (args, ctx) =>
+      callAppSync(surveyWikiDocument, {
+        actorId: ctx.actorId,
+        ...(typeof args.pastBodyCursor === 'string' ? { pastBodyCursor: args.pastBodyCursor } : {}),
+      }),
   },
   {
     name: 'list_keywords',
