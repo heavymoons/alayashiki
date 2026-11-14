@@ -649,6 +649,16 @@ export const SURVEY_ITEMS = 5
  */
 export const SURVEY_REVIEW_ROWS = 10
 export const SURVEY_REVIEW_PAGES = 3
+/**
+ * How far `pagesPastBody` reads (#170): the most recently changed active pages
+ * of each type the index looks through for ones with enough comments, how many
+ * of those it checks, and the active comments it reads for each. Checking a
+ * page is two reads, its body's revision and the count, one after another, so
+ * the whole step is at most one read per type more than twice `CHECKS`.
+ */
+export const SURVEY_PAST_BODY_ROWS = 25
+export const SURVEY_PAST_BODY_CHECKS = 10
+export const SURVEY_PAST_BODY_COMMENT_ROWS = 100
 
 /**
  * `list_pages`' `unlinked` (#183): the documents read and checked per call,

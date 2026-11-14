@@ -456,7 +456,8 @@ describe('survey_wiki', () => {
     expect(tool.readOnly).toBe(true)
     expect(tool.inputSchema).toEqual({ type: 'object', properties: {} })
     expect(tool.description).toContain('It gives no score and no verdict, and writes nothing')
-    expect(MCP_DOCUMENTS.surveyWiki).toMatch(/indicators \{ name value complete approximate scope basis/)
+    // outOf too: an indicator that counts some of what it read says how many it read (#170).
+    expect(MCP_DOCUMENTS.surveyWiki).toMatch(/indicators \{ name value complete approximate outOf scope basis/)
     expect(MCP_DOCUMENTS.surveyWiki).toContain('notMeasured { name why }')
   })
 })
