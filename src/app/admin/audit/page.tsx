@@ -133,8 +133,10 @@ export default function Audit() {
             as a record still being kept (#143). */}
         <p className="lede">
           Every purge carried out before purging was removed. Nothing purges any more: deleting a page
-          keeps its revisions, its comments and its files, so no new row is written here, and what
-          should never have been stored is for rotating, not deleting — see{' '}
+          keeps its revisions, its comments and its files, so no new row is written here. For what
+          should never have been stored — a credential, which is to be rotated; anything else in a
+          page, which no operation here removes; a file on a page, which only somebody with access to
+          the account can remove from the bucket — see{' '}
           <em>Content that should never have been stored</em> in SETUP.
         </p>
 
