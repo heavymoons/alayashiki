@@ -84,3 +84,22 @@ export const appendFiles = <T extends { fileId: string }>(
   }
   return added.length === 0 ? [...before] : [...before, ...added]
 }
+
+/**
+ * What to tell somebody whose upload sent its bytes but could not be
+ * confirmed (#208): the `fileUrl` asked after the `PUT` answered with errors.
+ * Null when it did not. `template` holds `{reason}`, which becomes the first
+ * error's message.
+ *
+ * The screen reads the page again after an upload, which takes the files
+ * section down and back up, so this is carried by the page rather than held in
+ * that section — or the reason would be gone before anybody saw it.
+ */
+export const unconfirmedNotice = (
+  template: string,
+  errors: readonly { message?: string | null }[] | null | undefined,
+): string | null => {
+  if (!errors?.length) return null
+  const reason = errors[0]?.message || 'fileUrl failed'
+  return template.replace('{reason}', () => reason)
+}

@@ -195,6 +195,8 @@ export const STRINGS = {
     'files.pending': 'Not uploaded yet',
     'files.pendingHint':
       'Its bytes have not been confirmed: the upload may still be under way, or was never finished. Downloading it checks again.',
+    'files.unconfirmed':
+      'The file’s bytes were sent, but confirming them failed: {reason}. It stays “not uploaded yet” until confirmed — downloading it checks again.',
     'files.empty': 'An empty file cannot be added.',
     'files.tooLarge': 'A file may be at most 25 MiB.',
     'files.linkText': 'To link it from the body:',
@@ -397,6 +399,8 @@ export const STRINGS = {
     'files.pending': 'まだアップロードされていません',
     'files.pendingHint':
       'まだ中身の到着を確認できていません。アップロード中か、途中で終わったままです。ダウンロードを押すと改めて確認します。',
+    'files.unconfirmed':
+      'ファイルの中身は送りましたが、到着の確認に失敗しました: {reason}。確認できるまで「まだアップロードされていません」のままです。ダウンロードを押すと改めて確認します。',
     'files.empty': '空のファイルは追加できません。',
     'files.tooLarge': 'ファイルは 25 MiB までです。',
     'files.linkText': '本文からリンクするには:',

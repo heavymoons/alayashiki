@@ -79,6 +79,13 @@ const PageBody = () => {
   const [error, setError] = useState<string | null>(null)
   /** Moved on after a write here, so the page is read again: the server does not send it back. */
   const [reloads, setReloads] = useState(0)
+  /**
+   * What the last upload left to say. Here rather than in the files section,
+   * because the read after an upload takes that section down (#208); cleared
+   * when another page is opened, and replaced by the next upload's.
+   */
+  const [filesNotice, setFilesNotice] = useState<string | null>(null)
+  useEffect(() => setFilesNotice(null), [address])
   /** A write from this screen is in flight: a status, a comment, hiding one. */
   const [acting, setActing] = useState(false)
   const [commentText, setCommentText] = useState('')
@@ -391,7 +398,11 @@ const PageBody = () => {
         pageId={view.pageId}
         files={view.files}
         filesCursor={view.filesCursor}
-        onChanged={() => setReloads((count) => count + 1)}
+        notice={filesNotice}
+        onChanged={(notice) => {
+          setFilesNotice(notice)
+          setReloads((count) => count + 1)
+        }}
       />
 
       <section className="comments">

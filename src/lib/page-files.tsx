@@ -23,7 +23,7 @@ import { MAX_PAGE_FILE_BYTES } from '@/../amplify/shared/constants'
 import { Byline } from './byline-view'
 import { client } from './client'
 import { formatMoment } from './dates'
-import { appendFiles, browserUploadHeaders, fileLinkText, formatSize } from './file-links'
+import { appendFiles, browserUploadHeaders, fileLinkText, formatSize, unconfirmedNotice } from './file-links'
 import { openFile } from './file-view'
 import { useLocale, useT } from './locale'
 
@@ -33,6 +33,7 @@ export const PageFiles = ({
   pageId,
   files,
   filesCursor,
+  notice,
   onChanged,
 }: {
   pageId: string
@@ -40,13 +41,21 @@ export const PageFiles = ({
   files: readonly (PageFile | null | undefined)[] | null | undefined
   /** Where the rest of the files start, when `files` is not all of them. */
   filesCursor: string | null | undefined
-  /** Called after an upload, so the page is read again and lists it. */
-  onChanged: () => void
+  /** What the last upload left to say, kept by the page across the read that follows it (#208). */
+  notice?: string | null
+  /**
+   * Called after an upload, so the page is read again and lists it — with what
+   * to say once it has been, or null. The read takes this section down, so
+   * nothing held here would survive it.
+   */
+  onChanged: (notice: string | null) => void
 }) => {
   const t = useT()
   const locale = useLocale()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  /** Set when another upload starts: the notice is about the one before. */
+  const [noticeDropped, setNoticeDropped] = useState(false)
   /** Moved on after each upload, so the same file can be chosen again. */
   const [inputKey, setInputKey] = useState(0)
   /** The files read with a cursor, after those `readPage` opened the page with. */
@@ -98,6 +107,7 @@ export const PageFiles = ({
 
   const upload = async (file: File) => {
     setError(null)
+    setNoticeDropped(true)
     if (file.size === 0) return setError(t('files.empty'))
     if (file.size > MAX_PAGE_FILE_BYTES) return setError(t('files.tooLarge'))
     setBusy(true)
@@ -129,9 +139,10 @@ export const PageFiles = ({
       const seen = await client.queries.fileUrl({ fileId: data.fileId })
       if (seen.errors?.length) {
         console.error('fileUrl after upload failed', { fileId: data.fileId, errors: seen.errors })
-        setError(seen.errors[0]?.message ?? 'fileUrl failed')
       }
-      onChanged()
+      // Handed to the page and not set here: the read that follows takes this
+      // section down, and an error held in it went with it (#208).
+      onChanged(unconfirmedNotice(t('files.unconfirmed'), seen.errors))
     } catch (cause) {
       console.error('file upload threw', cause)
       setError(cause instanceof Error ? cause.message : t('files.uploadFailed'))
@@ -196,6 +207,7 @@ export const PageFiles = ({
         />
       </label>
       <p className="hint">{t('files.hint')}</p>
+      {notice && !noticeDropped ? <p className="error">{notice}</p> : null}
       {error ? <p className="error">{error}</p> : null}
     </section>
   )

@@ -2,7 +2,7 @@ import { isValidElement } from 'react'
 import type { ReactElement } from 'react'
 import { describe, expect, it } from 'vitest'
 
-import { appendFiles, browserUploadHeaders, fileLinkText, formatSize, linkTargetAt } from './file-links'
+import { appendFiles, browserUploadHeaders, fileLinkText, formatSize, linkTargetAt, unconfirmedNotice } from './file-links'
 import { FileLink } from './file-view'
 import { inline } from './markdown'
 
@@ -109,5 +109,32 @@ describe('the next page of files, appended', () => {
     const before = [file('a')]
     appendFiles(before, [file('b')])
     expect(before).toEqual([file('a')])
+  })
+})
+
+describe('an upload whose bytes went but could not be confirmed (#208)', () => {
+  const template = 'sent, but confirming failed: {reason}.'
+
+  it('says nothing when the confirmation answered without errors', () => {
+    expect(unconfirmedNotice(template, undefined)).toBeNull()
+    expect(unconfirmedNotice(template, null)).toBeNull()
+    expect(unconfirmedNotice(template, [])).toBeNull()
+  })
+
+  it('names the first error the confirmation answered with', () => {
+    expect(unconfirmedNotice(template, [{ message: 'Rate exceeded' }, { message: 'second' }])).toBe(
+      'sent, but confirming failed: Rate exceeded.',
+    )
+  })
+
+  it('still says so when the error carries no message', () => {
+    expect(unconfirmedNotice(template, [{}])).toBe('sent, but confirming failed: fileUrl failed.')
+    expect(unconfirmedNotice(template, [{ message: '' }])).toBe('sent, but confirming failed: fileUrl failed.')
+  })
+
+  it('puts a reason holding $ in as it is', () => {
+    expect(unconfirmedNotice(template, [{ message: "costs $& and $'" }])).toBe(
+      "sent, but confirming failed: costs $& and $'.",
+    )
   })
 })
