@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { onlyWhileCurrent, sendFile, uploadCallbacks } from './file-upload'
 import type { UploadSteps } from './file-upload'
+import { translate } from './i18n'
 
 /**
  * What each answer of an upload's three steps leaves the screen to do (#208,
@@ -70,6 +71,38 @@ describe('an upload, step by step', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {})
     const { all } = steps({ confirm: async () => Promise.reject('gone') })
     expect(await sendFile(all, WORDS)).toEqual({ kind: 'sent', notice: 'sent, but confirming failed: fileUrl failed.' })
+  })
+})
+
+describe('what the screen says when confirming went unanswered, in each language (#209 review)', () => {
+  // `fileUrl` may have marked the file ready before its answer was lost, so
+  // the notice says the outcome is unknown — not that the file stays pending —
+  // and still names why the answer did not come.
+  const words = (locale: 'en' | 'ja') => ({
+    uploadFailed: translate('files.uploadFailed', locale),
+    unconfirmed: translate('files.unconfirmed', locale),
+  })
+
+  it.each([
+    ['en', 'not known', 'stays “not uploaded yet”'],
+    ['ja', '分かりません', '確認できるまで'],
+  ] as const)('in %s, keeps the reason and does not say the file stays pending', async (locale, unknown, claim) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const lost = steps({ confirm: async () => Promise.reject(new TypeError('Failed to fetch')) })
+    const refused = steps({ confirm: async () => ({ errors: [{ message: 'Rate exceeded' }] }) })
+    for (const [all, reason] of [
+      [lost.all, 'Failed to fetch'],
+      [refused.all, 'Rate exceeded'],
+    ] as const) {
+      const outcome = await sendFile(all, words(locale))
+      expect(outcome.kind).toBe('sent')
+      const notice = outcome.kind === 'sent' ? outcome.notice : null
+      expect(notice).toContain(reason)
+      expect(notice).toContain(unknown)
+      expect(notice).toContain(translate('files.pending', locale))
+      expect(notice).not.toContain(claim)
+      expect(notice).not.toContain('{reason}')
+    }
   })
 })
 

@@ -73,7 +73,8 @@ export const sendFile = async (
     if (seen.errors?.length) console.error('fileUrl after upload failed', { fileId: data.fileId, errors: seen.errors })
     return { kind: 'sent', notice: unconfirmedNotice(words.unconfirmed, seen.errors) }
   } catch (cause) {
-    // The bytes went; only hearing back that they had did not.
+    // The bytes went; only hearing back that they had did not. `fileUrl` may
+    // still have marked the file ready, so what the page reads next decides.
     console.error('fileUrl after upload threw', { fileId: data.fileId, cause })
     const message = cause instanceof Error && cause.message ? cause.message : 'fileUrl failed'
     return { kind: 'sent', notice: unconfirmedNotice(words.unconfirmed, [{ message }]) }
