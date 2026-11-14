@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { onlyWhileCurrent, sendFile, uploadStarter } from './file-upload'
-import type { UploadSteps } from './file-upload'
+import { NO_UPLOAD, onlyWhileCurrent, sendFile, uploadStarter } from './file-upload'
+import type { UploadOutcome, UploadSteps } from './file-upload'
 import { translate } from './i18n'
 
 /**
@@ -130,81 +130,92 @@ describe('an answer that comes after the page was left (#209 review)', () => {
   })
 })
 
-describe('the notice an upload leaves, as the page keeps it (#209 review)', () => {
-  // The page, faked: the notice it keeps, how often it was read again, which
-  // address it shows, and the uploads it has counted. Each read takes the
-  // files section down, so what the section draws after one is only what the
-  // page hands it: `drawn`. `render` is the starter the page makes on every
-  // render, as page.tsx does — one read later, it is a new one.
+describe('an upload, as the page keeps it across its reads (#208, #209 review)', () => {
+  // The page, faked as page.tsx keeps it: what it shows of its upload, how
+  // often it was read again, and which address it shows. Every read takes the
+  // files section down and draws it anew from what the page hands it, so
+  // `section` is all the section shows: the input, closed while an upload is
+  // out, and the notice. `render` is the starter the page makes on each render.
+  const UNCONFIRMED: UploadOutcome = { kind: 'sent', notice: 'sent, but confirming failed: Failed to fetch.' }
   const page = () => {
-    const state = { notice: null as string | null, reads: 0, shown: 1 }
-    const uploads = { current: 0 }
+    const state = { upload: NO_UPLOAD, reads: 0, shown: 1 }
     const render = () =>
       uploadStarter(() => state.shown, state.shown, {
-        setNotice: (notice) => {
-          state.notice = notice
+        show: (upload) => {
+          state.upload = upload
         },
         reload: () => {
           state.reads += 1
         },
-        uploads,
       })
-    const drawn = () => state.notice
-    return { state, render, drawn }
+    // A comment posted, a status changed: the page is read again.
+    const readAgain = () => {
+      state.reads += 1
+    }
+    // Another page opened: page.tsx moves the address on and starts over.
+    const open = () => {
+      state.shown += 1
+      state.upload = NO_UPLOAD
+    }
+    const section = () => ({ inputClosed: state.upload.busy, notice: state.upload.notice })
+    return { state, render, readAgain, open, section }
   }
 
-  it('keeps what an upload said across the read that follows it', () => {
-    const { state, render, drawn } = page()
-    render()()('sent, but confirming failed: Rate exceeded.')
-    expect(state.reads).toBe(1)
-    expect(drawn()).toBe('sent, but confirming failed: Rate exceeded.')
-  })
-
-  it('drops it when another upload starts, and it stays dropped through a later read', () => {
-    const { state, render, drawn } = page()
-    render()()('sent, but confirming failed: Rate exceeded.')
-    // The next upload stops before sending anything — an empty file, one too
-    // large, requestFileUpload refused — so only its start reached the page.
+  it('keeps the input closed through a read made while a file is going up, so a second one cannot start', () => {
+    const { render, readAgain, section } = page()
     render()()
-    // A comment posted afterwards reads the page again, and the section is
-    // drawn anew from what the page keeps.
-    state.reads += 1
-    expect(drawn()).toBeNull()
+    expect(section()).toEqual({ inputClosed: true, notice: null })
+    readAgain()
+    expect(section()).toEqual({ inputClosed: true, notice: null })
   })
 
-  it('keeps the latest upload’s notice when an earlier one, outrun by a read of the page, answers after it', () => {
-    const { state, render, drawn } = page()
-    // A starts; a comment posted meanwhile reads the page again, and the
-    // section drawn anew is no longer busy, so B starts while A is out.
-    const sentA = render()()
-    state.reads += 1
-    const sentB = render()()
-    sentB('B: confirming failed: Rate exceeded.')
-    sentA('A: confirming failed: Failed to fetch.')
-    expect(drawn()).toBe('B: confirming failed: Rate exceeded.')
-    // A's file is still listed: its answer reads the page again.
-    expect(state.reads).toBe(3)
+  it('shows why confirming failed even when the page was read meanwhile, and keeps it through later reads', () => {
+    const { state, render, readAgain, section } = page()
+    const finishedA = render()()
+    readAgain()
+    finishedA(UNCONFIRMED)
+    // Its own read, to list the file, then a comment's.
+    expect(state.reads).toBe(2)
+    readAgain()
+    expect(section()).toEqual({ inputClosed: false, notice: 'sent, but confirming failed: Failed to fetch.' })
   })
 
-  it('leaves the notice to the latest upload when an earlier one answers while it is still out', () => {
-    const { render, drawn } = page()
-    const sentA = render()()
-    const sentB = render()()
-    sentA('A: confirming failed: Failed to fetch.')
-    expect(drawn()).toBeNull()
-    sentB(null)
-    expect(drawn()).toBeNull()
+  it.each([
+    ['refused by the server', { kind: 'stopped', message: 'invalid: too large' }],
+    ['refused before sending', { kind: 'stopped', message: 'A file may be at most 25 MiB.' }],
+  ] as const)('shows why it stopped (%s) across a read, reading nothing itself', (_why, outcome) => {
+    const { state, render, readAgain, section } = page()
+    const finished = render()()
+    readAgain()
+    finished(outcome)
+    readAgain()
+    expect(state.reads).toBe(2)
+    expect(section()).toEqual({ inputClosed: false, notice: outcome.message })
   })
 
-  it('touches nothing on the page opened since, from an upload begun on the one before', () => {
-    const { state, render, drawn } = page()
+  it('drops the last notice when the next upload starts, however that one then ends', () => {
+    const { render, readAgain, section } = page()
+    render()()(UNCONFIRMED)
+    const finishedB = render()()
+    expect(section()).toEqual({ inputClosed: true, notice: null })
+    finishedB({ kind: 'sent', notice: null })
+    readAgain()
+    expect(section()).toEqual({ inputClosed: false, notice: null })
+  })
+
+  it('starts the page opened next with the input open, and an upload from the one before touches nothing there', () => {
+    const { state, render, open, section } = page()
     const onPageOne = render()
-    const sentOnPageOne = onPageOne()
-    state.shown += 1
-    render()()('about page two')
-    onPageOne()('started on page one, late')
-    sentOnPageOne('about page one')
+    const finishedOnPageOne = onPageOne()
+    open()
+    expect(section()).toEqual({ inputClosed: false, notice: null })
+    const finishedOnPageTwo = render()()
+    finishedOnPageOne(UNCONFIRMED)
+    onPageOne()
+    expect(section()).toEqual({ inputClosed: true, notice: null })
+    expect(state.reads).toBe(0)
+    finishedOnPageTwo({ kind: 'sent', notice: 'about page two' })
+    expect(section()).toEqual({ inputClosed: false, notice: 'about page two' })
     expect(state.reads).toBe(1)
-    expect(drawn()).toBe('about page two')
   })
 })

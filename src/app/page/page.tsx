@@ -29,7 +29,8 @@ import {
 import { unwrap, useListing } from '@/lib/use-listing'
 import { useViewer } from '@/lib/viewer'
 import { Byline } from '@/lib/byline-view'
-import { uploadStarter } from '@/lib/file-upload'
+import { NO_UPLOAD, uploadStarter } from '@/lib/file-upload'
+import type { PageUpload } from '@/lib/file-upload'
 import { PageFiles } from '@/lib/page-files'
 import { ReorganisePanel } from '@/lib/reorganise-panel'
 
@@ -81,12 +82,12 @@ const PageBody = () => {
   /** Moved on after a write here, so the page is read again: the server does not send it back. */
   const [reloads, setReloads] = useState(0)
   /**
-   * What the last upload left to say. Here rather than in the files section,
-   * because the read after an upload takes that section down (#208); cleared
-   * when another page is opened or another upload starts, and replaced by
-   * that upload's.
+   * Whether an upload is out, and what the last one left to say. Here rather
+   * than in the files section, because any read of this page takes that
+   * section down (#208, #209 review); cleared when another page is opened,
+   * whose upload this is not.
    */
-  const [filesNotice, setFilesNotice] = useState<string | null>(null)
+  const [filesUpload, setFilesUpload] = useState<PageUpload>(NO_UPLOAD)
   /**
    * Moved on by every address opened, and only by that: an upload begun here
    * and answered after another page was opened is not that page's (#209
@@ -96,14 +97,11 @@ const PageBody = () => {
   const shownAddress = useRef(0)
   useEffect(() => {
     shownAddress.current += 1
-    setFilesNotice(null)
+    setFilesUpload(NO_UPLOAD)
   }, [address])
-  /** Moved on by every upload started here, across the reads that remount the files section (#209 review). */
-  const uploadsStarted = useRef(0)
   const startUpload = uploadStarter(() => shownAddress.current, shownAddress.current, {
-    setNotice: setFilesNotice,
+    show: setFilesUpload,
     reload: () => setReloads((count) => count + 1),
-    uploads: uploadsStarted,
   })
   /** A write from this screen is in flight: a status, a comment, hiding one. */
   const [acting, setActing] = useState(false)
@@ -417,7 +415,7 @@ const PageBody = () => {
         pageId={view.pageId}
         files={view.files}
         filesCursor={view.filesCursor}
-        notice={filesNotice}
+        upload={filesUpload}
         onUploadStarted={startUpload}
       />
 

@@ -98,34 +98,32 @@ export const onlyWhileCurrent = <A extends unknown[]>(
 }
 
 /**
- * What the page does when an upload on it starts, and — through what that
- * returns — when its bytes are sent (#209 review). Both do nothing once
- * another page is shown.
+ * What the page shows of its upload: whether one is out, and what the last
+ * one left to say (null: nothing).
  *
- * The notice is the page's, not the files section's: the read after an upload
- * takes the section down, so a notice dropped only inside it would come back
- * on the next read — after a comment, say. Starting another upload drops it
- * where it is kept.
- *
- * Any read of the page — a comment posted while a file is going up — takes the
- * section down too, and the one drawn anew lets another upload start while the
- * first is still out. `started` counts them, in `uploads`, which the page keeps
- * across those reads: only the latest one started sets the notice, so an
- * earlier one answering late cannot put its notice over the latest one's. It
- * still reads the page again, so its file is listed.
+ * It is the page's, not the files section's (#208, #209 review). Any read of
+ * the page — the one after an upload, or one after a comment posted while a
+ * file is going up — takes the section down and draws it anew, and whatever
+ * the section held went with it: the reason it stopped, or that an upload was
+ * out at all, which let a second one start beside the first.
+ */
+export type PageUpload = { busy: boolean; notice: string | null }
+
+export const NO_UPLOAD: PageUpload = { busy: false, notice: null }
+
+/**
+ * Starts an upload on the page, and answers with what to call with its outcome
+ * (#209 review). Starting drops the notice the one before left; the outcome
+ * sets the next — the reason it stopped, or what to say once the page has been
+ * read again to list the file. Both do nothing once another page is shown.
  */
 export const uploadStarter =
-  (
-    current: () => number,
-    token: number,
-    page: { setNotice: (notice: string | null) => void; reload: () => void; uploads: { current: number } },
-  ) =>
-  (): ((notice: string | null) => void) => {
+  (current: () => number, token: number, page: { show: (upload: PageUpload) => void; reload: () => void }) =>
+  (): ((outcome: UploadOutcome) => void) => {
     if (current() !== token) return () => {}
-    const upload = (page.uploads.current += 1)
-    page.setNotice(null)
-    return onlyWhileCurrent(current, token, (notice: string | null) => {
-      if (page.uploads.current === upload) page.setNotice(notice)
-      page.reload()
+    page.show({ busy: true, notice: null })
+    return onlyWhileCurrent(current, token, (outcome: UploadOutcome) => {
+      page.show({ busy: false, notice: outcome.kind === 'sent' ? outcome.notice : outcome.message })
+      if (outcome.kind === 'sent') page.reload()
     })
   }

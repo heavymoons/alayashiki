@@ -25,6 +25,7 @@ import { client } from './client'
 import { formatMoment } from './dates'
 import { appendFiles, browserUploadHeaders, fileLinkText, formatSize } from './file-links'
 import { sendFile } from './file-upload'
+import type { PageUpload, UploadOutcome } from './file-upload'
 import { openFile } from './file-view'
 import { useLocale, useT } from './locale'
 
@@ -34,7 +35,7 @@ export const PageFiles = ({
   pageId,
   files,
   filesCursor,
-  notice,
+  upload: shown,
   onUploadStarted,
 }: {
   pageId: string
@@ -42,21 +43,21 @@ export const PageFiles = ({
   files: readonly (PageFile | null | undefined)[] | null | undefined
   /** Where the rest of the files start, when `files` is not all of them. */
   filesCursor: string | null | undefined
-  /** What the last upload left to say, kept by the page across the read that follows it (#208). */
-  notice?: string | null
   /**
-   * Called when an upload starts, however it ends: the notice is about the one
-   * before, and the page drops it where it keeps it (#209 review). What it
-   * returns is called once the bytes are sent, so the page is read again and
-   * lists the file — with what to say once it has been, or null. The read takes
-   * this section down, so nothing held here would survive it; the page also
-   * knows whether a later upload has started since.
+   * Whether an upload is out, and what the last one left to say — kept by the
+   * page, because any read of it takes this section down (#208, #209 review).
    */
-  onUploadStarted: () => (notice: string | null) => void
+  upload: PageUpload
+  /**
+   * Called when an upload starts, however it ends; what it returns is called
+   * with the outcome, which the page shows and — once the bytes are sent —
+   * reads itself again to list the file.
+   */
+  onUploadStarted: () => (outcome: UploadOutcome) => void
 }) => {
   const t = useT()
   const locale = useLocale()
-  const [busy, setBusy] = useState(false)
+  /** Not an upload's: a download, or reading more files. */
   const [error, setError] = useState<string | null>(null)
   /** Moved on after each upload, so the same file can be chosen again. */
   const [inputKey, setInputKey] = useState(0)
@@ -109,11 +110,10 @@ export const PageFiles = ({
 
   const upload = async (file: File) => {
     setError(null)
-    const sent = onUploadStarted()
-    if (file.size === 0) return setError(t('files.empty'))
-    if (file.size > MAX_PAGE_FILE_BYTES) return setError(t('files.tooLarge'))
-    setBusy(true)
+    const finished = onUploadStarted()
     try {
+      if (file.size === 0) return finished({ kind: 'stopped', message: t('files.empty') })
+      if (file.size > MAX_PAGE_FILE_BYTES) return finished({ kind: 'stopped', message: t('files.tooLarge') })
       const outcome = await sendFile(
         {
           request: () =>
@@ -135,13 +135,16 @@ export const PageFiles = ({
         },
         { uploadFailed: t('files.uploadFailed'), unconfirmed: t('files.unconfirmed') },
       )
-      // Once the bytes are sent the page is read again to list the file, with
-      // what to say handed to the page: the read takes this section down, and
-      // an error held in it went with it (#208).
-      if (outcome.kind === 'sent') sent(outcome.notice)
-      else setError(outcome.message)
+      // Handed to the page, whatever it was: a read of the page may have taken
+      // this section down while the file was going up (#208, #209 review).
+      finished(outcome)
+    } catch (cause) {
+      // sendFile answers every step's failure itself; this is anything else,
+      // which would otherwise leave the page thinking an upload is still out.
+      console.error('upload threw', cause)
+      finished({ kind: 'stopped', message: cause instanceof Error ? cause.message : t('files.uploadFailed') })
     } finally {
-      setBusy(false)
+      // So the same file can be chosen again, even one refused before sending.
       setInputKey((key) => key + 1)
     }
   }
@@ -189,19 +192,19 @@ export const PageFiles = ({
       ) : null}
       <p className="hint">{t('files.inExport')}</p>
       <label>
-        {t(busy ? 'files.uploading' : 'files.upload')}
+        {t(shown.busy ? 'files.uploading' : 'files.upload')}
         <input
           key={inputKey}
           type="file"
-          disabled={busy}
+          disabled={shown.busy}
           onChange={(event) => {
             const file = event.target.files?.[0]
-            if (file) void upload(file)
+            if (file && !shown.busy) void upload(file)
           }}
         />
       </label>
       <p className="hint">{t('files.hint')}</p>
-      {notice ?<p className="error">{notice}</p> : null}
+      {shown.notice ? <p className="error">{shown.notice}</p> : null}
       {error ? <p className="error">{error}</p> : null}
     </section>
   )
