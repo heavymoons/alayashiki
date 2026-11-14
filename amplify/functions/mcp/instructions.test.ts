@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { REORGANISE_HINT_CALL_MS } from '../../shared/constants'
 import { HOME_DELIMITER } from '../../shared/guidance'
 
 /**
@@ -366,5 +367,52 @@ describe('what the identity query has to ask for to be told', () => {
     answeringAsAppSyncWould({ count: 20, complete: false })
     const { instructions } = await connectionInstructions(caller)
     expect(instructions).toContain('at least 20 people')
+  })
+})
+
+/**
+ * The hint call's own deadline, on the clock rather than on a database (#194
+ * review): held until just before `REORGANISE_HINT_CALL_MS`, abandoned at it,
+ * and the connection answered without the offer. A cut-off that came seconds
+ * late would pass a wall-clock bound on a loaded suite; it does not pass this.
+ */
+describe('a hint call that never answers', () => {
+  it('is held until its deadline, then abandoned, and the connection goes on without it', async () => {
+    answering()
+    const answer = callAppSync.getMockImplementation()!
+    const signals: AbortSignal[] = []
+    callAppSync.mockImplementation(async (query: string, variables: Record<string, unknown>, options?: { signal?: AbortSignal }) => {
+      if (query.includes('query SurveyHint')) {
+        if (options?.signal) signals.push(options.signal)
+        // A hung endpoint that ignores its signal: only the race can end the wait.
+        return new Promise(() => {})
+      }
+      return answer(query, variables)
+    })
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      let answered = false
+      const connecting = connectionInstructions(caller).then((result) => {
+        answered = true
+        return result
+      })
+
+      await vi.advanceTimersByTimeAsync(REORGANISE_HINT_CALL_MS - 1)
+      expect(signals).toHaveLength(1)
+      expect(signals[0]!.aborted).toBe(false)
+      expect(answered).toBe(false)
+
+      await vi.advanceTimersByTimeAsync(1)
+      const { instructions } = await connecting
+      expect(signals[0]!.aborted).toBe(true)
+      expect(instructions).not.toContain('## Worth offering')
+      expect(instructions).toContain(HOME_DELIMITER)
+      const failed = error.mock.calls.map(([line]) => String(line)).find((line) => line.includes('mcp.hint_failed'))
+      expect(failed).toContain('"abandoned":true')
+    } finally {
+      vi.useRealTimers()
+      error.mockRestore()
+    }
   })
 })

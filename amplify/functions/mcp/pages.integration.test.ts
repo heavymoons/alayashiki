@@ -31,12 +31,29 @@ const suffix = `mcppages${Date.now()}`
 const available = await localAvailable()
 const client = localClient()
 const db = DynamoDBDocumentClient.from(client)
+/** Deadline room for a shared, loaded DynamoDB Local (#194). */
+const ROOM_MS = 30_000
 
 const member = 'member-mcp-pages'
 const AGENT = { userArn: 'arn:aws:sts::111122223333:assumed-role/alayashiki-mcp/session' }
 
-const { callAppSync } = vi.hoisted(() => ({ callAppSync: vi.fn() }))
+const { callAppSync, hintCall } = vi.hoisted(() => ({ callAppSync: vi.fn(), hintCall: { ms: 30_000 } }))
 vi.mock('./appsync', () => ({ callAppSync }))
+/*
+ * The hint call's allowance, from here rather than from the handler (#194): the
+ * handler reads `REORGANISE_HINT_CALL_MS` as it calls, so a getter lets this
+ * suite give it room on a loaded database and hand the test of that deadline
+ * the deployed one, without anything in the handler being there for a test.
+ */
+vi.mock('../../shared/constants', async (original) => {
+  const actual = await original<typeof import('../../shared/constants')>()
+  return {
+    ...actual,
+    get REORGANISE_HINT_CALL_MS() {
+      return hintCall.ms
+    },
+  }
+})
 
 let objects: (event: unknown) => Promise<unknown>
 let dispatch: (request: unknown, caller: unknown, requestId: string, budget: number) => Promise<unknown>
@@ -83,6 +100,9 @@ beforeAll(async () => {
   if (!available) return
   await createTables(client, suffix)
   useLocalEnvironment(tableEnvironment(suffix))
+  // Room for a shared, loaded DynamoDB Local; the test of the hint's own deadline sets the deployed one (#194).
+  process.env.SURVEY_DEADLINE_MS_OVERRIDE = String(ROOM_MS)
+  hintCall.ms = ROOM_MS
 
   await db.send(
     new PutCommand({
@@ -502,16 +522,24 @@ describe.skipIf(!available)('initialize, offering to reorganise', () => {
       return before(document, variables)
     })
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    // The subject here is the call's own deadline, so it is the one a deployment has.
+    hintCall.ms = (await vi.importActual<typeof import('../../shared/constants')>('../../shared/constants'))
+      .REORGANISE_HINT_CALL_MS
     const began = Date.now()
     try {
       const instructions = await connect()
-      expect(Date.now() - began).toBeLessThan(4_000)
+      // The hint never answers, so answering at all proves the call was abandoned; ten seconds
+      // leaves the rest of the connection room on a stalled database (#194). When the cut-off
+      // falls — not a moment before REORGANISE_HINT_CALL_MS, and at it — is held on the clock
+      // in instructions.test.ts, where a late one cannot hide in this room.
+      expect(Date.now() - began).toBeLessThan(10_000)
       expect(instructions).not.toContain('## Worth offering')
       expect(instructions).toContain(HOME_DELIMITER)
       expect(signals).toHaveLength(1)
       expect(signals[0]!.aborted).toBe(true)
       expect(spy.mock.calls.some(([line]) => String(line).includes('mcp.hint_failed') && String(line).includes('"abandoned":true'))).toBe(true)
     } finally {
+      hintCall.ms = ROOM_MS
       spy.mockRestore()
       callAppSync.mockImplementation(before)
     }
