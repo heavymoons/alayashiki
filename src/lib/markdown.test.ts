@@ -507,6 +507,30 @@ describe('how a block of text is drawn', () => {
     ])
   })
 
+  /**
+   * How long it takes to read a block of many code spans over many lines
+   * (#207 review): testing every span at every line was lines times spans, and
+   * a body of short lines each holding code is an input anybody can save and
+   * every reader then pays for. Asserted as a ratio, as the inline rules are:
+   * eight times the lines is about eight times the time when it is linear, and
+   * sixty-four when it is the square.
+   */
+  it('grows with the lines and the code spans in a block, not with their product', () => {
+    const cost = (text: string) => {
+      const started = process.hrtime.bigint()
+      for (let i = 0; i < 5; i += 1) Markdown({ text })
+      return Number(process.hrtime.bigint() - started) / 1e6
+    }
+    const ratio = (shape: (lines: number) => string) => {
+      cost(shape(500))
+      const least = (lines: number) => Math.min(...Array.from({ length: 5 }, () => cost(shape(lines))))
+      return least(16_000) / Math.max(least(2_000), 0.01)
+    }
+    // A short closed span on every line, then spans that each run across one.
+    expect(ratio((lines) => 'a `b` c\n'.repeat(lines))).toBeLessThan(20)
+    expect(ratio((lines) => 'a `b\n## c` d\n'.repeat(lines / 2))).toBeLessThan(20)
+  })
+
   it('leaves a heading inside a code block alone', () => {
     expect(shapeOf('```\n## not a heading\n- nor a list\n```')).toEqual([['pre', '## not a heading\n- nor a list']])
   })

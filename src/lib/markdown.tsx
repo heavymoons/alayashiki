@@ -386,11 +386,17 @@ const codeSpansOf = (block: string): [number, number][] => {
  */
 const segmentsOf = (block: string): Segment[] => {
   const segments: Segment[] = []
+  // The spans come in order and never overlap, and lines start further on
+  // each time, so one cursor walks both: a span is passed once it has closed
+  // before a line starts, and never looked at again (#207 review — testing
+  // every span at every line was lines times spans).
   const spans = codeSpansOf(block)
+  let span = 0
   let start = 0
   for (const line of block.split('\n')) {
     const last = segments[segments.length - 1]
-    const inCode = spans.some(([open, close]) => open < start && start <= close)
+    while (span < spans.length && spans[span]![1] < start) span += 1
+    const inCode = span < spans.length && spans[span]![0] < start && start <= spans[span]![1]
     start += line.length + 1
     if (inCode && last) {
       if (last.kind === 'heading') segments[segments.length - 1] = { kind: 'paragraph', lines: [last.line, line] }
