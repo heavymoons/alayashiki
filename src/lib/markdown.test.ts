@@ -480,6 +480,33 @@ describe('how a block of text is drawn', () => {
     ])
   })
 
+  /**
+   * A code span that runs across lines (#207 review): the lines inside it are
+   * code, wherever they look like a heading or a list item, so nothing in them
+   * is cut out as one — and nothing in them is drawn as a link, as the index
+   * reads nothing in code.
+   */
+  it('does not cut a heading or a list out of a code span that runs across lines', () => {
+    const bodies = [
+      'a `x\n## [[Secret]]\ny` b',
+      'intro `x\n- [[Secret]] #31\n` end',
+      '## Title `x\n[[Secret]]` after',
+      'before\n`one\n## [[Secret]]\n- [[Other]]\ntwo`\n## [[After]]',
+    ]
+    for (const body of bodies) {
+      expect(new Set(drawn(body)), JSON.stringify(body)).toEqual(new Set(extractKeywords(body)))
+    }
+    expect(shapeOf('a `x\n## [[Secret]]\ny` b')).toEqual([['p', 'a x\n## [[Secret]]\ny b']])
+    expect(shapeOf('intro `x\n- [[Secret]]\n` end')).toEqual([['p', 'intro x\n- [[Secret]]\n end']])
+    // A heading a span continues out of is the paragraph the whole was before.
+    expect(shapeOf('## Title `x\n[[Secret]]` after')).toEqual([['p', '## Title x\n[[Secret]] after']])
+    // The code ends where its backtick does, and a heading after it is a heading again.
+    expect(shapeOf('before\n`one\n## [[Secret]]\n- [[Other]]\ntwo`\n## [[After]]')).toEqual([
+      ['p', 'before\none\n## [[Secret]]\n- [[Other]]\ntwo'],
+      ['h3', 'After'],
+    ])
+  })
+
   it('leaves a heading inside a code block alone', () => {
     expect(shapeOf('```\n## not a heading\n- nor a list\n```')).toEqual([['pre', '## not a heading\n- nor a list']])
   })

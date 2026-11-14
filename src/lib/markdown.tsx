@@ -344,6 +344,28 @@ const LIST_ITEM = /^[-*]\s+/
 type Segment = { kind: 'heading'; line: string } | { kind: 'list'; lines: string[] } | { kind: 'paragraph'; lines: string[] }
 
 /**
+ * Where `inline` would draw code in a block: the offsets of each span's two
+ * backticks. Its rule exactly — a backtick is closed by the next one, so long
+ * as at least one character stands between them; an empty pair is text, and
+ * its second backtick may open a span of its own.
+ */
+const codeSpansOf = (block: string): [number, number][] => {
+  const spans: [number, number][] = []
+  let at = block.indexOf('`')
+  while (at !== -1) {
+    const close = block.indexOf('`', at + 1)
+    if (close === -1) break
+    if (close > at + 1) {
+      spans.push([at, close])
+      at = block.indexOf('`', close + 1)
+    } else {
+      at = close
+    }
+  }
+  return spans
+}
+
+/**
  * A text block as the headings, paragraphs and lists it is made of.
  *
  * A block is cut only at blank lines, and what agents write rarely leaves one
@@ -355,12 +377,25 @@ type Segment = { kind: 'heading'; line: string } | { kind: 'list'; lines: string
  * not a heading stays in it, one item per line, as every line of a list block
  * always was — so a block that was all heading, all list or all paragraph is
  * drawn exactly as before.
+ *
+ * A line that starts inside a code span is never where a heading or a list
+ * begins (#207 review): `` a `x\n## [[Secret]]\ny` b `` is one paragraph with
+ * code in it, as it was before this and as the index reads it, not a heading
+ * linking Secret. Such a line stays in whatever came before it — a heading it
+ * continues becomes the paragraph the whole was before.
  */
 const segmentsOf = (block: string): Segment[] => {
   const segments: Segment[] = []
+  const spans = codeSpansOf(block)
+  let start = 0
   for (const line of block.split('\n')) {
     const last = segments[segments.length - 1]
-    if (HEADING.test(line)) segments.push({ kind: 'heading', line })
+    const inCode = spans.some(([open, close]) => open < start && start <= close)
+    start += line.length + 1
+    if (inCode && last) {
+      if (last.kind === 'heading') segments[segments.length - 1] = { kind: 'paragraph', lines: [last.line, line] }
+      else last.lines.push(line)
+    } else if (HEADING.test(line)) segments.push({ kind: 'heading', line })
     else if (LIST_ITEM.test(line) || last?.kind === 'list') {
       if (last?.kind === 'list') last.lines.push(line)
       else segments.push({ kind: 'list', lines: [line] })
