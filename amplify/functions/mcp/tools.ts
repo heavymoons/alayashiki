@@ -266,12 +266,9 @@ export const openIssuesQuery = listPagesDocument
 export const skillsQuery = listPagesDocument
 
 /** `Home`, as `initialize` hands it over. */
-/**
- * Whether `Home` is there, for `initialize` (#216): the instructions say what
- * Home is and when to read it rather than carry it, so only its id is asked for.
- */
+/** `Home`'s body, for `initialize` to carry as much of as fits (#218). */
 export const homeQuery = `query Home(${REF_VARIABLES}, $actorId: String) {
-  readPage(${REF_ARGUMENTS}, actorId: $actorId) { pageId }
+  readPage(${REF_ARGUMENTS}, actorId: $actorId) { content }
 }`
 
 /** The two steps a connection's offer to reorganise rests on (#187), under their short deadline. */

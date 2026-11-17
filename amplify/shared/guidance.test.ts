@@ -93,12 +93,12 @@ describe('guidance', () => {
         describedAt: '2026-08-30T00:00:00.000Z',
       },
       issues: { rows: [{ issueNumber: 12, title: 'something', updatedAt: '2026-08-30T00:00:00.000Z' }] },
-      home: { present: true },
+      home: { content: 'the conventions here' },
     })
 
     expect(rendered.indexOf('ref-1')).toBeLessThan(rendered.indexOf('## Rules, in short'))
-    expect(rendered.indexOf('## Rules, in short')).toBeLessThan(rendered.indexOf('## Home'))
-    expect(rendered.indexOf('## Home')).toBeLessThan(rendered.indexOf('## Open issues'))
+    expect(rendered.indexOf('## Rules, in short')).toBeLessThan(rendered.indexOf('## Open issues'))
+    expect(rendered.indexOf('## Open issues')).toBeLessThan(rendered.indexOf('## Home'))
   })
 
   it('tells an agent both what to do and what it costs', () => {
@@ -341,15 +341,68 @@ describe('reorganisationHint', () => {
     expect(reorganisationHint(undefined, now)).toBeUndefined()
   })
 
-  it('comes last when there is one, and nowhere when not', async () => {
+  it('comes after the skills and before Home when there is one, and nowhere when not', async () => {
     const { reorganisationHint, renderInstructions } = await import('./guidance')
     const hint = reorganisationHint(survey({}), now)!
-    const parts = { issues: { rows: [] }, home: { present: true as const } }
+    const parts = { issues: { rows: [] }, home: { content: 'home body' } }
     const offered = renderInstructions({ ...parts, hint })
     expect(offered).toContain(hint)
-    // Last since #216: an offer is the first thing to give way, and the rules come first.
+    // After the skills and before Home (#218): an offer is the first thing to give way.
     expect(offered.indexOf('## Shared skills')).toBeLessThan(offered.indexOf('## Worth offering'))
+    expect(offered.indexOf('## Worth offering')).toBeLessThan(offered.indexOf('## Home'))
     expect(renderInstructions(parts)).not.toContain('## Worth offering')
+  })
+
+  /**
+   * The offer and a Home too long to fit (#219 review). An earlier rule dropped the offer
+   * whenever Home could not be shown whole, which is every workspace with a long Home — the
+   * seeded one included — so the offer was never made there. It stands now, and Home is what
+   * is cut, with what is not shown named; it gives way only to keep Home's minimum.
+   */
+  it.each([
+    ['the seeded Home', async () => (await import('./seeds')).SEED_PAGES[0]!.content],
+    ['a Home as long as the one measured in production', async () => 'あ'.repeat(1_060)],
+  ])('is still made with %s, and Home is cut and says what it left out', async (_name, homeOf) => {
+    const { reorganisationHint, renderInstructions } = await import('./guidance')
+    const { MAX_INITIALIZE_UNITS, MIN_HOME_UNITS } = await import('./constants')
+    const hint = reorganisationHint(survey({}), now)!
+    const content = await homeOf()
+    const parts = {
+      identity: { workspaceRef: 'r', label: 'pages', purpose: 'project', projectScope: [], describedAt: 'x' },
+      issues: { rows: [] },
+      skills: { rows: [] },
+      home: { content },
+    }
+    const offered = renderInstructions({ ...parts, hint })
+    expect(offered).toContain(hint)
+    expect(offered.length).toBeLessThanOrEqual(MAX_INITIALIZE_UNITS)
+    const home = offered.slice(offered.indexOf('## Home'))
+    expect(home.length).toBeGreaterThanOrEqual(MIN_HOME_UNITS - 2)
+    expect(home).toContain('--- End of what is shown: Home continues. ---')
+    expect(home).toMatch(/Not shown: \d+ of Home's \d+ characters/)
+    expect(home).toContain('read_page({title: "Home"})')
+  })
+
+  it('gives way when keeping it would leave Home less than its minimum', async () => {
+    const { reorganisationHint, renderInstructions } = await import('./guidance')
+    const { MIN_HOME_UNITS } = await import('./constants')
+    const hint = reorganisationHint(survey({}), now)!
+    const scope = Array.from({ length: 50 }, (_, i) => `${String(i).padStart(2, '0')}-p${'件'.repeat(12)}`)
+    const rendered = renderInstructions({
+      identity: { workspaceRef: 'r', label: '長'.repeat(64), purpose: 'project', projectScope: scope, describedAt: 'x' },
+      issues: { rows: [], cursor: '!c' },
+      skills: {
+        rows: Array.from({ length: 3 }, (_, i) => ({
+          pageId: `0000000${i}-1111-2222-3333-444444444444`,
+          title: `Skill:${'技'.repeat(200)}`,
+          snippet: `--- name: s description: ${'説明'.repeat(200)} ---`,
+        })),
+      },
+      home: { content: 'あ'.repeat(5_000) },
+      hint,
+    })
+    expect(rendered).not.toContain('## Worth offering')
+    expect(rendered.slice(rendered.indexOf('## Home')).length).toBeGreaterThanOrEqual(MIN_HOME_UNITS - 2)
   })
 
   it('says, when there is no guide at all, that there is nowhere yet to quiet it, and how that changes', async () => {
@@ -458,11 +511,11 @@ describe('the rules, in full and in short', () => {
     }
   })
 
-  it('says Home is read at the start of work, and never that it is sent, in either delivery', async () => {
+  it('says a connection carries as much of Home as fits, and never that it is sent whole, in either delivery', async () => {
     const { agentsBlockText, instructionsText } = await import('./guidance')
     for (const text of [instructionsText(), agentsBlockText()]) {
       expect(text).not.toContain('Home is sent on every connection')
-      expect(text).toContain("A connection does not carry Home's body; read it with read_page when you start work in a workspace.")
+      expect(text).toContain('A connection carries as much of Home as fits and says what it left out; read the rest with read_page.')
     }
   })
 })

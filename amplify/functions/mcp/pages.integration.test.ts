@@ -2,6 +2,7 @@ import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb'
 import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest'
 
 import { MAX_INITIALIZE_UNITS, PAGE_FILES_LISTED, WORKSPACE_ID } from '../../shared/constants'
+import { HOME_END_PART, HOME_END_WHOLE, HOME_START } from '../../shared/guidance'
 import { SEED_PAGES } from '../../shared/seeds'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
@@ -441,7 +442,7 @@ describe.skipIf(!available)('a summary posted with the write (#131), through the
 })
 
 describe.skipIf(!available)('initialize, against a workspace that has never been connected to', () => {
-  it('seeds the pages, and says Home is there and how to read it, inside what a client keeps', async () => {
+  it('seeds the pages, and carries as much of Home as fits and names the rest, inside what a client keeps', async () => {
     const response = (await dispatch(
       { jsonrpc: '2.0', id: (ids += 1), method: 'initialize', params: {} },
       caller,
@@ -451,17 +452,21 @@ describe.skipIf(!available)('initialize, against a workspace that has never been
     const { instructions } = response.result
 
     expect(instructions).toContain('ref-mcp-pages')
-    // Home found, its body not carried, and read at the start of any work — reading included (#216).
-    expect(instructions).toContain(
-      'Its body is not included here: read it with read_page({title: "Home"}) when you start work in this workspace, reading or writing.',
-    )
+    // Home carried as far as it fits, behind its line, and the rest named (#218). The seeded Home
+    // is longer than the room a connection leaves it, so it is the cut that is held here.
+    const home = instructions.slice(instructions.indexOf('## Home'))
+    expect(instructions.indexOf('## Rules, in short')).toBeLessThan(instructions.indexOf(HOME_START))
+    expect(home).toContain(HOME.split('\n')[0]!)
+    expect(home).toContain(HOME_END_PART)
+    expect(home).not.toContain(HOME_END_WHOLE)
+    expect(home).toMatch(/Not shown: \d+ of Home's \d+ characters, in sections with these member-written headings: /)
+    expect(home).toContain('Read it whole with read_page({title: "Home"}) before relying on this workspace\'s conventions.')
     expect(instructions).not.toContain('This workspace has no page titled Home')
-    expect(instructions).not.toContain(HOME.split('\n')[0]!)
     // The check before starting work, and where the rest of what is shortened is.
     expect(instructions).toContain(
-      'Before starting work that changes anything, check list_pages({list: "open_issues"}) in case another agent has it; read-only work need not.',
+      'Before changing anything, check list_pages({list: "open_issues"}): another agent may have it. Read-only work need not.',
     )
-    expect(instructions).toContain('about_workspace() has this in full')
+    expect(instructions).toContain('about_workspace(): all of this, and each rule below, in full.')
     expect(instructions).toContain('- Never store credentials, tokens or keys.')
     expect(instructions.length).toBeLessThanOrEqual(MAX_INITIALIZE_UNITS)
     // And the seeded page is a page like any other.

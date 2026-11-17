@@ -54,7 +54,7 @@ beforeEach(() => {
       }
     }
     if (query.includes('listDerivedPages(')) return { listDerivedPages: { pages: [], cursor: null } }
-    if (query.includes('readPage(')) return { readPage: { pageId: 'p-home' } }
+    if (query.includes('readPage(')) return { readPage: { content: 'Home' } }
     throw new Error(`an unexpected document: ${query.slice(0, 40)}`)
   })
 })

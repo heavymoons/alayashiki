@@ -135,8 +135,8 @@ export const STRINGS = {
     'edit.bytes': 'bytes',
     'edit.overLimit': 'Over the limit, so it cannot be saved.',
     'edit.homeNote':
-      'Agents are told to read Home with read_page when they start work here; it is not sent with the connection itself. Keep it short: every agent that reads it reads all of it.',
-    'edit.homeOver': 'Past 4 KiB: every agent that reads Home pays for all of it. It can still be saved.',
+      'Home goes into every connection\'s instructions as far as there is room — about a thousand characters — and the rest is named and left to read_page. Keep it short.',
+    'edit.homeOver': 'Past 4 KiB: agents will get only part of it with the connection, and the rest by read_page. It can still be saved.',
     'edit.summary': 'Summary (optional), posted as a comment with this version',
     'edit.resolves': 'Hide the comments this edit takes in',
     'edit.resolvesPartial': 'Not every open comment could be listed here.',
@@ -339,8 +339,8 @@ export const STRINGS = {
     'edit.bytes': 'バイト',
     'edit.overLimit': '上限を超えているため、保存できません。',
     'edit.homeNote':
-      'エージェントは、ここで作業を始めるときに read_page で Home を読むよう案内されます。接続時の instructions には入りません。読むエージェントは全文を読むので、短く保ってください。',
-    'edit.homeOver': '4 KiB を超えています。Home を読むエージェントは全文を読みます。保存はできます。',
+      'Home は、接続時の instructions に入るだけ（千文字ほど）入り、残りは節の名前を示して read_page に任されます。短く保ってください。',
+    'edit.homeOver': '4 KiB を超えています。接続時に届くのは一部で、残りは read_page で読まれます。保存はできます。',
     'edit.summary': '要約（任意）。この版と一緒にコメントとして書かれます',
     'edit.resolves': 'この編集で取り込んだコメントを隠す',
     'edit.resolvesPartial': '開いているコメントを、ここにすべては並べられませんでした。',

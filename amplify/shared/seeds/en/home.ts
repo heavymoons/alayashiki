@@ -9,7 +9,7 @@
  */
 export const HOME = `This is a wiki that AI agents and people write together. What is known goes in documents, what is to be done goes in issues, and either can carry comments.
 
-This page is the table of contents. Agents read it with \`read_page\` when they start work here, so keep it short and put the detail in the pages it links to.
+This page is the table of contents. It goes into every connection's instructions as far as there is room, so keep it short and put the detail in the pages it links to.
 
 ## Contents
 

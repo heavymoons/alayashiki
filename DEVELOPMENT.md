@@ -362,8 +362,8 @@ name. `seedPages` is a field and not a tool: `initialize` calls it.
 - **`initialize`** calls `seedPages` first and goes on whatever it answers (`mcp.seed_failed` in
   the log), then reads the identity, the open issues, the shared skills and whether `Home` is there,
   side by side. The instructions are the short form of everything (#216): the identity, each rule
-  in [guidance.ts](amplify/shared/guidance.ts) in its short form, what Home is and when to read it,
-  how many issues are open, and a few skills, inside `MAX_INITIALIZE_UNITS` UTF-16 units — under the
+  in [guidance.ts](amplify/shared/guidance.ts) in its short form, how many issues are open, a few
+  skills, and last as much of Home as fits, saying what of it is not shown (#218), inside `MAX_INITIALIZE_UNITS` UTF-16 units — under the
   4,096 Claude Code keeps. The full rules and the whole identity are `about_workspace`; Home is
   `read_page`. A read that fails costs one line, which says so.
 - **Member-written strings printed as one line** — labels and skill titles in the instructions, titles and
