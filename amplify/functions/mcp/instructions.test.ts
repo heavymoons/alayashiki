@@ -506,6 +506,32 @@ describe('shared skills', () => {
     expect(section.indexOf('- Skill:github-pr-triage')).toBeLessThan(section.indexOf('worth keeping as a skill'))
   })
 
+  it('says where what a use shows a skill lacks goes, without a note for every use or rerunning the work', async () => {
+    answering({ skills: () => ({ pages: [TRIAGE], cursor: null }) })
+    const { instructions } = await connectionInstructions(caller)
+    const section = instructions.slice(instructions.indexOf('## Shared skills'), instructions.indexOf('## What alayashiki is'))
+    expect(section).toContain('What using a skill shows it lacks belongs on that skill')
+    // Against what is already there, so a second copy of a point is not made.
+    expect(section).toContain("Check it against the skill's current text and comments first")
+    expect(section).toContain('do not run the work again to find more')
+    // Clear changes are edits; uncertain ones are notes naming the revision read.
+    expect(section).toContain('Edit in a change that is clearly right')
+    expect(section).toContain("with what you saw and the revision you read (read_page's revisionId)")
+    expect(section).toContain('A use that went as written needs no note')
+    // Nothing here folds or hides another member's comments.
+    expect(section).toContain("other people's comments stay as they are unless the person or this workspace asks otherwise")
+    expect(section).not.toContain('resolvesComments')
+    // After how skills come to be, which it builds on.
+    expect(section.indexOf('worth keeping as a skill')).toBeLessThan(section.indexOf('What using a skill shows'))
+  })
+
+  it('says nothing about using a skill when there are none to use', async () => {
+    answering()
+    const { instructions } = await connectionInstructions(caller)
+    expect(instructions).toContain('There are none yet.')
+    expect(instructions).not.toContain('What using a skill shows')
+  })
+
   it('says the listing failed, keeps everything else, and says so in the log', async () => {
     const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     answering({
