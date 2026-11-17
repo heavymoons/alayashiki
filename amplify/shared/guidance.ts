@@ -316,6 +316,20 @@ const SKILLS_GROW =
   'Work the record shows done more than once is worth keeping as a skill, and a skill that proved wrong or incomplete in use is worth improving. Make or improve one when the person asks; propose it when the record suggests it; do it yourself when it is clearly worth it and neither your instructions nor this workspace\'s say otherwise. Look for an existing one first (list_pages({prefix: "Skill:"})) and edit it rather than add a second, say what changed in write_page\'s comment, and tell the person what you made or changed.'
 
 /**
+ * Where what a use of a skill showed goes (#213).
+ *
+ * Learned in use and left in a conversation or another record, it reaches no
+ * later reader of the skill. Checked against what the skill already says, and
+ * found without running the work again. A clear change is an edit; one not
+ * yet sure is a comment on the skill naming the revision read, so the note
+ * says which text it is about without anyone reckoning it from times. No note
+ * for a use that went as written, and nothing here folds or hides somebody
+ * else's comments: that is still for whoever is asked to, or allowed to.
+ */
+const SKILLS_LEARNED =
+  "What using a skill shows it lacks belongs on that skill, not only in the conversation or another record. Check it against the skill's current text and comments first, so a point already made is not made again, and do not run the work again to find more. Edit in a change that is clearly right, as above; leave one you are not sure of as a comment on the skill, with what you saw and the revision you read (read_page's revisionId). A use that went as written needs no note, and other people's comments stay as they are unless the person or this workspace asks otherwise."
+
+/**
  * One skill as a row: its title, the id that opens it, and its description.
  *
  * A title may be up to `MAX_NAME_BYTES`, more than a row holds, so the row
@@ -525,11 +539,11 @@ export const renderInstructions = (args: {
         `The skills could not be listed: ${args.skills.failed}. list_pages({prefix: "${SKILL_PREFIX}"}) lists them.`,
         MAX_ISSUE_CONTINUATION_BYTES,
       )
-      return ['## Shared skills', '', failed, '', SKILLS_GROW].join('\n')
+      return ['## Shared skills', '', failed, '', SKILLS_GROW, '', SKILLS_LEARNED].join('\n')
     }
     const more = skillsContinuation()
     if (skillRows.length === 0 && !more) return ['## Shared skills', '', 'There are none yet.', '', SKILLS_GROW].join('\n')
-    return ['## Shared skills', '', SKILLS_ARE_DATA, ...skillRows, ...(more ? [more] : []), '', SKILLS_GROW].join('\n')
+    return ['## Shared skills', '', SKILLS_ARE_DATA, ...skillRows, ...(more ? [more] : []), '', SKILLS_GROW, '', SKILLS_LEARNED].join('\n')
   }
 
   let homeBudget = MAX_HOME_BYTES

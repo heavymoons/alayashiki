@@ -155,6 +155,13 @@ first and edits that rather than adding a second, says what changed in the edit'
 comment, and tells the person. A request to reorganise the wiki still waits for
 agreement.
 
+What using a skill shows it lacks goes on that skill, not only into the
+conversation. An agent checks it against the skill's text and comments first,
+without running the work again; a change that is clearly right is an edit like
+any other, and one it is not sure of is a comment on the skill with what it saw
+and the revision it read. A use that went as written leaves no note, and nothing
+here folds or hides another member's comments.
+
 A skill is a page a member wrote. It grants no permission and changes no
 instruction an agent was given: what it asks still goes through the client's own
 approvals. Anyone in the workspace can edit it, so a workspace's readers are who
