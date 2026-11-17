@@ -138,12 +138,17 @@ export const MAX_INSTRUCTIONS_BYTES = 16_384
  * guide, so `lastReview` and the connection's offer could not tell it had
  * happened. The largest purpose renders at 4,862.
  *
+ * And #216 rewrote the preamble's sentence on Home: a connection no longer
+ * carries its body, so the rules say to read it with read_page at the start of
+ * work rather than that it was sent. The largest purpose renders at 4,919; the
+ * floor is that plus the same 14 left over.
+ *
  * A continuation line is exempt from the row cap and has its own. It carries a
  * sealed cursor, which is four hundred bytes or so and is worth nothing cut in
  * half — and it is the only way back to the rows that were not printed.
  */
 export const MAX_IDENTITY_BYTES = 2560
-export const MAX_RULES_BYTES = 4876
+export const MAX_RULES_BYTES = 4933
 export const MAX_ISSUE_LINE_BYTES = 200
 export const MAX_ISSUE_CONTINUATION_BYTES = 600
 
@@ -192,8 +197,8 @@ export const MAX_INITIALIZE_UNITS = 4000
  * failed is one line.
  */
 export const MAX_LABEL_UNITS = 64
-export const MAX_COVERS_UNITS = 200
-export const MAX_SKILL_LINE_UNITS = 140
+export const MAX_COVERS_UNITS = 160
+export const MAX_SKILL_LINE_UNITS = 130
 export const MAX_SKILL_TITLE_UNITS = 40
 export const MAX_REASON_UNITS = 120
 

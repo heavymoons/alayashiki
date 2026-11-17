@@ -72,13 +72,15 @@ The rest is one call away rather than sent:
 | What | Where |
 | --- | --- |
 | Every rule in full, with its reasons, and the whole identity — every project a workspace covers, and a label that had to be shortened | `about_workspace` |
-| This workspace's own conventions | `read_page({title: "Home"})` — the instructions say to read it before writing, and whenever its conventions bear on the work |
+| This workspace's own conventions | `read_page({title: "Home"})` — the instructions say to read it when work in the workspace starts, reading or writing, since what it says cannot be judged relevant before it is read |
 | The open issues | `list_pages({list: "open_issues"})` |
 | Every shared skill | `list_pages({prefix: "Skill:"})` |
 
 Before #216 Home's body came with the connection, cut at 4 KiB, and on Claude
 Code it — and the rules after the first 4,096 units — never arrived. Now nothing
-is cut, and nothing claims to have been sent that was not.
+is cut, and nothing claims to have been sent that was not. **An AGENTS.md block
+pasted before then says "Home is sent on every connection"; it no longer is.**
+The instructions say so too, and regenerating the block (below) corrects it.
 
 **That delivery is advisory.** A client may ignore instructions, and some do. To
 make it more than a suggestion, put the same rules where your agent reads them

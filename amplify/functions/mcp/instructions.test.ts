@@ -164,14 +164,15 @@ describe('seeding, before anything is read', () => {
 })
 
 describe('Home', () => {
-  it('is said to be there and not included, and when to read it, without its body', async () => {
+  it('is said to be there and not included, and to be read at the start of any work, reading included', async () => {
     answering()
     const { instructions } = await connectionInstructions(caller)
     const home = instructions.slice(instructions.indexOf('## Home'), instructions.indexOf('## Open issues'))
-    expect(home).toContain('written by members, and is not included here')
-    expect(home).toContain('read_page({title: "Home"}) before writing here, and whenever its conventions may bear on the work')
-    // Nothing claims it was handed over whole.
-    expect(instructions).not.toContain('Home is sent on every connection')
+    expect(home).toContain('Its body is not included here')
+    // Not "when it may bear on the work": that cannot be told before reading it (#216 review).
+    expect(home).toContain('read it with read_page({title: "Home"}) when you start work in this workspace, reading or writing')
+    // And a block pasted before this, which says it was sent, is said to be wrong.
+    expect(home).toContain('An older AGENTS.md block saying Home is sent on every connection is wrong now.')
   })
 
   it('is checked by its title, asking for its id and not its body', async () => {
@@ -193,7 +194,7 @@ describe('Home', () => {
     })
     const { instructions } = await connectionInstructions(caller)
     expect(instructions).toContain('This workspace has no page titled Home')
-    expect(instructions).not.toContain('is not included here')
+    expect(instructions).not.toContain('Its body is not included here')
   })
 })
 
@@ -210,7 +211,7 @@ describe('when one of the reads fails', () => {
     expect(instructions).toContain('The open issues could not be read: AppSync said no')
     expect(instructions).toContain(IDENTITY.workspaceRef)
     expect(instructions).toContain('## Rules, in short')
-    expect(instructions).toContain('is not included here')
+    expect(instructions).toContain('Its body is not included here')
     logged.mockRestore()
   })
 

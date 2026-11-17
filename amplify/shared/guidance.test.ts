@@ -457,9 +457,11 @@ describe('the rules, in full and in short', () => {
     }
   })
 
-  it('does not say Home is sent with a connection, where the server says the rules', async () => {
-    const { instructionsText, renderInstructions } = await import('./guidance')
-    expect(instructionsText()).not.toContain('Home is sent on every connection')
-    expect(renderInstructions({ issues: { rows: [] }, home: { present: true } })).not.toContain('Home is sent')
+  it('says Home is read at the start of work, and never that it is sent, in either delivery', async () => {
+    const { agentsBlockText, instructionsText } = await import('./guidance')
+    for (const text of [instructionsText(), agentsBlockText()]) {
+      expect(text).not.toContain('Home is sent on every connection')
+      expect(text).toContain("A connection does not carry Home's body; read it with read_page when you start work in a workspace.")
+    }
   })
 })

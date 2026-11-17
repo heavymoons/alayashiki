@@ -135,7 +135,7 @@ export const STRINGS = {
     'edit.bytes': 'bytes',
     'edit.overLimit': 'Over the limit, so it cannot be saved.',
     'edit.homeNote':
-      'Agents are told to read Home with read_page before writing here; it is not sent with the connection itself. Keep it short: every agent that reads it reads all of it.',
+      'Agents are told to read Home with read_page when they start work here; it is not sent with the connection itself. Keep it short: every agent that reads it reads all of it.',
     'edit.homeOver': 'Past 4 KiB: every agent that reads Home pays for all of it. It can still be saved.',
     'edit.summary': 'Summary (optional), posted as a comment with this version',
     'edit.resolves': 'Hide the comments this edit takes in',
@@ -339,7 +339,7 @@ export const STRINGS = {
     'edit.bytes': 'バイト',
     'edit.overLimit': '上限を超えているため、保存できません。',
     'edit.homeNote':
-      'エージェントは、ここに書く前に read_page で Home を読むよう案内されます。接続時の instructions には入りません。読むエージェントは全文を読むので、短く保ってください。',
+      'エージェントは、ここで作業を始めるときに read_page で Home を読むよう案内されます。接続時の instructions には入りません。読むエージェントは全文を読むので、短く保ってください。',
     'edit.homeOver': '4 KiB を超えています。Home を読むエージェントは全文を読みます。保存はできます。',
     'edit.summary': '要約（任意）。この版と一緒にコメントとして書かれます',
     'edit.resolves': 'この編集で取り込んだコメントを隠す',
