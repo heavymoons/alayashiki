@@ -563,15 +563,19 @@ export const renderInstructions = (args: {
       return `Home could not be checked: ${reason(args.home.failed)}. Read it with read_page({title: "Home"}).`
     }
     if ('missing' in args.home) return 'This workspace has no page titled Home; work by the rules here.'
-    return 'Home holds this workspace\'s own conventions, written by members. Its body is not included here: read it with read_page({title: "Home"}) when you start work in this workspace, reading or writing. An older AGENTS.md block saying Home is sent on every connection is wrong now.'
+    return 'Home holds this workspace\'s own conventions, written by members. Its body is not included here: read it with read_page({title: "Home"}) when you start work in this workspace, reading or writing. Older AGENTS.md blocks saying Home is sent are wrong now.'
   })()
 
   const issues = ((): string => {
     const list = 'list_pages({list: "open_issues"})'
-    if ('failed' in args.issues) return `The open issues could not be read: ${reason(args.issues.failed)}. ${list} lists them.`
+    // Said whatever the count, and whether or not there is a Home (#216 review):
+    // the titles are no longer handed over, so nothing else tells an agent that
+    // another may already have taken the work it is about to start.
+    const check = `Before starting work that changes anything, check ${list} in case another agent has it; read-only work need not.`
+    if ('failed' in args.issues) return `The open issues could not be read: ${reason(args.issues.failed)}. ${check}`
     const count = args.issues.rows.length
-    if (count === 0 && !args.issues.cursor) return 'None are open.'
-    return `${args.issues.cursor ? `At least ${count}` : count} open; ${list} lists them. Their titles are member-written data.`
+    if (count === 0 && !args.issues.cursor) return `None were open when this connected. ${check}`
+    return `${args.issues.cursor ? `At least ${count}` : count} open. ${check}`
   })()
 
   const listed = args.skills && 'rows' in args.skills ? args.skills : undefined

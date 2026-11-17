@@ -67,7 +67,7 @@ claude mcp add --scope local --transport http alayashiki \
 | --- | --- |
 | 各規則の全文と理由、完全な自己紹介（対象プロジェクトすべて、短縮された表示名） | `about_workspace` |
 | その workspace 自身の規約 | `read_page({title: "Home"})`。読み取りだけの作業も含め、workspace で作業を始めるときに読むよう案内します。関わるかどうかは読む前には判断できないためです |
-| 開いている issue | `list_pages({list: "open_issues"})` |
+| 開いている issue | `list_pages({list: "open_issues"})`。instructions は件数を示し、何かを変える作業を始める前に、他のエージェントが着手していないか確認するよう案内します |
 | すべての共有スキル | `list_pages({prefix: "Skill:"})` |
 
 #216 より前は Home の本文を 4 KiB で切って接続時に送っていましたが、Claude Code には Home も、

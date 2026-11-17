@@ -119,7 +119,7 @@ describe.each(SCRIPTS)('the largest payload, in $name', ({ label, pad, unit }) =
 
   it('keeps the way to Home, the issues and every skill', () => {
     expect(rendered).toContain('read_page({title: "Home"})')
-    expect(rendered).toContain('At least 10 open; list_pages({list: "open_issues"}) lists them.')
+    expect(rendered).toContain('At least 10 open. Before starting work that changes anything, check list_pages({list: "open_issues"})')
     expect(rendered).toContain('- … more: list_pages({prefix: "Skill:"})')
     const rows = rendered.split('\n').filter((line) => line.startsWith('- Skill:'))
     expect(rows.length).toBeGreaterThan(0)

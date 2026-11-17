@@ -73,7 +73,7 @@ The rest is one call away rather than sent:
 | --- | --- |
 | Every rule in full, with its reasons, and the whole identity — every project a workspace covers, and a label that had to be shortened | `about_workspace` |
 | This workspace's own conventions | `read_page({title: "Home"})` — the instructions say to read it when work in the workspace starts, reading or writing, since what it says cannot be judged relevant before it is read |
-| The open issues | `list_pages({list: "open_issues"})` |
+| The open issues | `list_pages({list: "open_issues"})` — the instructions give the count, and say to check them before starting work that changes anything, in case another agent has it |
 | Every shared skill | `list_pages({prefix: "Skill:"})` |
 
 Before #216 Home's body came with the connection, cut at 4 KiB, and on Claude

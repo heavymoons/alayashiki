@@ -108,8 +108,48 @@ describe('what arrives first', () => {
   it('counts the open issues and says how to list them, rather than printing their titles', async () => {
     answering()
     const { instructions } = await connectionInstructions(caller)
-    expect(instructions).toContain('2 open; list_pages({list: "open_issues"}) lists them.')
+    expect(instructions).toContain('## Open issues\n\n2 open. ')
+    expect(instructions).toContain('list_pages({list: "open_issues"})')
     expect(instructions).not.toContain('answer the review')
+  })
+
+  /**
+   * The titles used to arrive with the connection, so an agent saw what others
+   * had taken before it started; now only the count does (#216 review). The
+   * check before starting is said in every state the section can be in, and
+   * whether or not there is a Home — and only for work that changes things,
+   * so a read-only task costs no listing.
+   */
+  it.each([
+    ['some open', { issues: () => ISSUES }],
+    ['more than were read', { issues: () => ({ ...ISSUES, cursor: '!more' }) }],
+    ['none open', { issues: () => ({ pages: [], cursor: null }) }],
+    [
+      'the listing failed',
+      {
+        issues: () => {
+          throw new Error('AppSync said no')
+        },
+      },
+    ],
+    [
+      'no Home',
+      {
+        home: () => {
+          throw new Error('notFound: no document is titled "Home"')
+        },
+      },
+    ],
+  ] as const)('says to check the open issues before starting work that changes anything — %s', async (_state, answers) => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    answering(answers)
+    const { instructions } = await connectionInstructions(caller)
+    const section = instructions.slice(instructions.indexOf('## Open issues'), instructions.indexOf('## Shared skills'))
+    expect(section).toContain(
+      'Before starting work that changes anything, check list_pages({list: "open_issues"}) in case another agent has it; read-only work need not.',
+    )
+    expect(instructions.length).toBeLessThanOrEqual(MAX_INITIALIZE_UNITS)
+    logged.mockRestore()
   })
 
   it('asks for ten open issues, newest activity first', async () => {
@@ -124,14 +164,14 @@ describe('what arrives first', () => {
   it('says "at least" when there are more than it read, and offers no cursor', async () => {
     answering({ issues: () => ({ ...ISSUES, cursor: '!cursor-for-more' }) })
     const { instructions } = await connectionInstructions(caller)
-    expect(instructions).toContain('At least 2 open; list_pages({list: "open_issues"}) lists them.')
+    expect(instructions).toContain('## Open issues\n\nAt least 2 open. ')
     expect(instructions).not.toContain('!cursor-for-more')
   })
 
   it('says none are open when none are', async () => {
     answering({ issues: () => ({ pages: [], cursor: null }) })
     const { instructions } = await connectionInstructions(caller)
-    expect(instructions).toContain('## Open issues\n\nNone are open.')
+    expect(instructions).toContain('## Open issues\n\nNone were open when this connected. ')
   })
 })
 
@@ -172,7 +212,7 @@ describe('Home', () => {
     // Not "when it may bear on the work": that cannot be told before reading it (#216 review).
     expect(home).toContain('read it with read_page({title: "Home"}) when you start work in this workspace, reading or writing')
     // And a block pasted before this, which says it was sent, is said to be wrong.
-    expect(home).toContain('An older AGENTS.md block saying Home is sent on every connection is wrong now.')
+    expect(home).toContain('Older AGENTS.md blocks saying Home is sent are wrong now.')
   })
 
   it('is checked by its title, asking for its id and not its body', async () => {
@@ -226,7 +266,7 @@ describe('when one of the reads fails', () => {
 
     expect(instructions).toContain('Home could not be checked: AppSync 502')
     expect(instructions).not.toContain('has no page titled Home')
-    expect(instructions).toContain('2 open;')
+    expect(instructions).toContain('2 open.')
     expect(logged.mock.calls.map(([line]) => String(line)).join('\n')).toContain('mcp.home_failed')
     logged.mockRestore()
   })
