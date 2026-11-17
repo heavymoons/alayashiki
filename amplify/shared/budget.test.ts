@@ -201,6 +201,69 @@ describe('the largest payload, with shared skills listed', () => {
 })
 
 /**
+ * Skill rows given way to the budget while the listing had more (#213 review).
+ *
+ * The cursor leads past the five rows it came with, so a row dropped from
+ * those is reached only by listing from the start. With the cursor offered
+ * instead, the dropped ones would be skipped for good.
+ */
+describe('skill rows the budget dropped, with a cursor to the rest', () => {
+  const SKILLS = {
+    rows: Array.from({ length: SKILLS_SHOWN }, (_, i) => ({
+      title: `Skill:row-${i}`,
+      snippet: `--- name: row-${i} description: ${'Steps for a task done more than once. '.repeat(6)} ---`,
+    })),
+    cursor: CURSOR,
+  }
+  const parts = {
+    identity: IDENTITY,
+    issues: { rows: [], cursor: null },
+    home: { content: 'Home' },
+    skills: SKILLS,
+    now: NOW,
+  }
+  const renderUnder = async (ceiling: number) => {
+    vi.resetModules()
+    vi.doMock('./constants', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('./constants')>()),
+      MAX_INSTRUCTIONS_BYTES: ceiling,
+    }))
+    const { renderInstructions: render } = await import('./guidance')
+    const rendered = render(parts)
+    vi.doUnmock('./constants')
+    vi.resetModules()
+    return rendered
+  }
+  const skillLines = (text: string) => text.split('\n').filter((line) => line.startsWith('- Skill:'))
+
+  it('offers the cursor when every row it came with is shown', () => {
+    const whole = renderInstructions(parts)
+    expect(skillLines(whole)).toHaveLength(SKILLS_SHOWN)
+    expect(whole).toContain(`list_pages({prefix: "Skill:", cursor: "${CURSOR}"})`)
+  })
+
+  it('drops rows from the end, and then offers the listing from the start rather than the cursor past them', async () => {
+    const whole = renderInstructions(parts)
+    const ceiling = bytes(whole) - 300
+    const rendered = await renderUnder(ceiling)
+    expect(bytes(rendered)).toBeLessThanOrEqual(ceiling)
+
+    const shown = skillLines(rendered)
+    expect(shown.length).toBeGreaterThan(0)
+    expect(shown.length).toBeLessThan(SKILLS_SHOWN)
+    expect(shown[0]).toContain('Skill:row-0')
+    expect(rendered).not.toContain(`Skill:row-${SKILLS_SHOWN - 1}`)
+
+    expect(rendered).toContain('- … more: list_pages({prefix: "Skill:"})')
+    // The cursor leads past the rows that were dropped: it is not offered for them.
+    expect(rendered).not.toContain(CURSOR)
+    // How skills grow is still said, and the rules are still whole.
+    expect(rendered).toContain('worth keeping as a skill')
+    expect(rendered).toContain('Never store credentials')
+  })
+})
+
+/**
  * A workspace described before the limit existed.
  *
  * Nothing can be done to its scope that leaves it usable — half a list of

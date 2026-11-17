@@ -484,13 +484,29 @@ describe('shared skills', () => {
     expect(instructions).toContain('list_pages({prefix: "Skill:", cursor: "!more-skills"})')
   })
 
-  it('says nothing about skills when there are none', async () => {
+  it('says there are none yet, and how one comes to be, when there are none', async () => {
     answering()
     const { instructions } = await connectionInstructions(caller)
-    expect(instructions).not.toContain('## Shared skills')
+    const section = instructions.slice(instructions.indexOf('## Shared skills'), instructions.indexOf('## What alayashiki is'))
+    expect(section).toContain('There are none yet.')
+    expect(section).not.toContain('- Skill:')
+    expect(section).toContain('worth keeping as a skill')
   })
 
-  it('goes on without the section when the listing fails, and says so in the log', async () => {
+  it('names all three ways a skill comes to be or improves, and where a second one would come from', async () => {
+    answering({ skills: () => ({ pages: [TRIAGE], cursor: null }) })
+    const { instructions } = await connectionInstructions(caller)
+    const section = instructions.slice(instructions.indexOf('## Shared skills'), instructions.indexOf('## What alayashiki is'))
+    expect(section).toContain('when the person asks')
+    expect(section).toContain('propose it when the record suggests it')
+    expect(section).toContain("do it yourself when it is clearly worth it and neither your instructions nor this workspace's say otherwise")
+    expect(section).toContain('edit it rather than add a second')
+    expect(section).toContain('tell the person what you made or changed')
+    // The listing comes first, how skills grow after it.
+    expect(section.indexOf('- Skill:github-pr-triage')).toBeLessThan(section.indexOf('worth keeping as a skill'))
+  })
+
+  it('says the listing failed, keeps everything else, and says so in the log', async () => {
     const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     answering({
       skills: () => {
@@ -498,7 +514,9 @@ describe('shared skills', () => {
       },
     })
     const { instructions } = await connectionInstructions(caller)
-    expect(instructions).not.toContain('## Shared skills')
+    // Said as a failure, not as a workspace with none.
+    expect(instructions).toContain('The skills could not be listed: the title index said no.')
+    expect(instructions).not.toContain('There are none yet.')
     expect(instructions).toContain('## Open issues')
     expect(instructions).toContain(HOME_DELIMITER)
     expect(logged.mock.calls.map(([line]) => String(line)).join('\n')).toContain('mcp.skills_failed')

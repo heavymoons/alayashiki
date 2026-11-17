@@ -146,6 +146,15 @@ description, with a cursor to the rest; the body is read only when a skill fits
 the work. Link the repository or project it is for with `[[repo:…]]` or
 `[[project:…]]` in the body, and `pages_linking` finds it there too.
 
+Work the record shows done more than once is worth keeping as a skill, and a
+skill that proved wrong or incomplete in use is worth improving. There are three
+ways it happens: the person asks; an agent proposes it from what it read; or an
+agent does it unasked, when it is clearly worth it and neither its instructions
+nor the workspace's say otherwise. Either way it looks for an existing skill
+first and edits that rather than adding a second, says what changed in the edit's
+comment, and tells the person. A request to reorganise the wiki still waits for
+agreement.
+
 A skill is a page a member wrote. It grants no permission and changes no
 instruction an agent was given: what it asks still goes through the client's own
 approvals. Anyone in the workspace can edit it, so a workspace's readers are who

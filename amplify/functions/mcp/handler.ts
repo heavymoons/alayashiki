@@ -186,11 +186,10 @@ type SkillSummary = { title: string; status: string; snippet?: string | null }
  * each with the snippet the index row already carries — no body is read here.
  *
  * Retired ones are left out of the lines but not out of the count of what was
- * read, so the cursor still leads on. A failure is logged and the section is
- * left out: like the offer to reorganise, it is something a session can do
- * without, and a prefix listing reaches the same pages.
+ * read, so the cursor still leads on. A failure is logged and said in one line,
+ * with the listing that reaches the same pages.
  */
-const skillsFor = async (caller: ToolContext): Promise<SkillsPart | undefined> => {
+const skillsFor = async (caller: ToolContext): Promise<SkillsPart> => {
   try {
     const { listDerivedPages } = await callAppSync<{
       listDerivedPages: { pages: SkillSummary[]; cursor?: string | null }
@@ -201,7 +200,7 @@ const skillsFor = async (caller: ToolContext): Promise<SkillsPart | undefined> =
     }
   } catch (error) {
     console.error(JSON.stringify({ event: 'mcp.skills_failed', message: messageOf(error) }))
-    return undefined
+    return { failed: messageOf(error) }
   }
 }
 
@@ -290,7 +289,7 @@ export const connectionInstructions = async (
   ])
   return {
     identity,
-    instructions: renderInstructions({ identity, issues, home, ...(skills ? { skills } : {}), ...(hint ? { hint } : {}) }),
+    instructions: renderInstructions({ identity, issues, home, skills, ...(hint ? { hint } : {}) }),
   }
 }
 
