@@ -70,5 +70,5 @@ When the workspace is new, the server puts six pages in place: [[Home]], [[Rules
 - Once all six are there, seeding is finished. After that, a page that was deleted or renamed is not made again.
 - A page deleted before seeding finished is put back the next time an agent connects.
 
-The body of [[Home]] is handed to every agent that connects. What is too long is cut, and the rest can be read with \`read_page\`.
+The body of [[Home]] is not handed over when an agent connects. The connection's instructions tell it to read Home with \`read_page\` when it starts work.
 `

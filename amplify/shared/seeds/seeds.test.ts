@@ -122,9 +122,9 @@ describe('the Japanese seed pages', () => {
     ])
   })
 
-  it('keep Home well inside what initialize can deliver', () => {
-    // Home is handed to every connection inside the instructions' byte budget
-    // (#123 §3); what does not fit is cut. Kept under 4 KiB so it arrives whole.
+  it('keep Home short, since every agent that starts work here reads all of it', () => {
+    // Since #216 Home is read with read_page at the start of work rather than
+    // handed over with the connection; under 4 KiB is what the editor warns past.
     const home = JA.find((page) => page.title === 'Home')!
     expect(utf8ByteLength(home.content)).toBeLessThan(4 * 1024)
     // And under the 3 KB the guide gives as the point to review it at (#169):

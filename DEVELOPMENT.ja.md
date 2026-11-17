@@ -335,11 +335,12 @@ GraphQL フィールド1つに対応し、[tools.ts](amplify/functions/mcp/tools
   `PAGE_FIELDS_CARRYING_LATELY` です。作業中にエージェントがするページの書き込み4つと、`pagesLinking`。
   `tools.test.ts` が `MCP_DOCUMENTS` を歩いて、この一覧と、それを選ぶ文書とを揃えます。
 - **`initialize`** は最初に `seedPages` を呼び、その答えがどうでも先へ進みます（ログは
-  `mcp.seed_failed`）。次に、自己紹介、開いている issue、`Home` を並べて読みます。instructions は
-  自己紹介、開いている issue、[guidance.ts](amplify/shared/guidance.ts) の規則、メンバーが書いたと示す
-  区切りの行の後ろの `Home` の本文の順で、`MAX_INSTRUCTIONS_BYTES` に収めます。読めなかったものは、
-  その節が1行でそう書きます。
-- **メンバーが書いた文字列を1行で出すとき**——instructions の issue のタイトル、フックのタイトルと
+  `mcp.seed_failed`）。次に、自己紹介、開いている issue、共有スキル、`Home` の有無を並べて読みます。
+  instructions はすべての短縮形です（#216）。自己紹介、[guidance.ts](amplify/shared/guidance.ts) の各規則の
+  短縮形、Home が何でいつ読むか、開いている issue の数、いくつかのスキルを、Claude Code が保持する 4,096 未満の
+  `MAX_INITIALIZE_UNITS`（UTF-16 単位）に収めます。規則の全文と完全な自己紹介は `about_workspace`、Home は
+  `read_page` で読みます。読めなかったものは、その節が1行でそう書きます。
+- **メンバーが書いた文字列を1行で出すとき**——instructions の表示名とスキルのタイトル、フックのタイトルと
   snippet——は [content.ts](amplify/shared/content.ts) の `oneLine` を通します。フックは単独で
   インストールされるので、その写しを持っています（#113）。タイトル自体も1行です。`titleProblem` が
   制御文字を拒否し、live の書き込みにも import にも効きます。

@@ -138,12 +138,17 @@ export const MAX_INSTRUCTIONS_BYTES = 16_384
  * guide, so `lastReview` and the connection's offer could not tell it had
  * happened. The largest purpose renders at 4,862.
  *
+ * And #216 rewrote the preamble's sentence on Home: a connection no longer
+ * carries its body, so the rules say to read it with read_page at the start of
+ * work rather than that it was sent. The largest purpose renders at 4,919; the
+ * floor is that plus the same 14 left over.
+ *
  * A continuation line is exempt from the row cap and has its own. It carries a
  * sealed cursor, which is four hundred bytes or so and is worth nothing cut in
  * half — and it is the only way back to the rows that were not printed.
  */
 export const MAX_IDENTITY_BYTES = 2560
-export const MAX_RULES_BYTES = 4876
+export const MAX_RULES_BYTES = 4933
 export const MAX_ISSUE_LINE_BYTES = 200
 export const MAX_ISSUE_CONTINUATION_BYTES = 600
 
@@ -152,25 +157,58 @@ export const OPEN_ISSUES_SHOWN = 10
 
 /**
  * Shared skills in `initialize` (#213): pages titled `Skill:<name>`, each a
- * line of its title and the start of its description, and the rest by cursor.
+ * line of its title, the page id that opens it and the start of its
+ * description, and the listing that reaches the rest.
  *
  * Read from the title index's prefix listing, which carries a snippet and no
  * body, so the cost is one bounded query and these lines; a body is read only
- * when a skill fits the work. Five lines at `MAX_SKILL_LINE_BYTES` and the
- * section's own words come to about 1,700 bytes, which `Home` gives way to
- * first and the issue rows after it, as for the rest of the payload.
+ * when a skill fits the work. Three since #216: the instructions have to fit
+ * what a client keeps, and three lines and the call to list them all is what
+ * the room left beside the rules holds.
  */
 export const SKILL_PREFIX = 'Skill:'
-export const SKILLS_SHOWN = 5
-export const MAX_SKILL_LINE_BYTES = 200
+export const SKILLS_SHOWN = 3
 
 /**
- * How much of `Home`'s body `initialize` carries.
+ * What `initialize.instructions` may come to, in UTF-16 code units (#216).
  *
- * Home is meant to be short — it says so itself, because it is sent on every
- * connection — and four kibibytes is a page of conventions with room to spare.
- * Past it the body is cut and the reader is told to read the rest with
- * `read_page`, rather than the rest of the instructions paying for it.
+ * Claude Code keeps the first 4,096 units of a server's instructions and
+ * drops the rest behind "… [truncated]", so a payload longer than that loses
+ * whatever stands after the cut — the safety rules and Home, as measured on a
+ * real connection. This is under it, by enough that the instructions are never
+ * the ones cut. Units rather than bytes because that is what the client
+ * counts: a kanji is one unit and three bytes, an emoji two units and four.
+ *
+ * What does not fit is reachable, not dropped: the rules in full and the whole
+ * identity from `about_workspace`, Home from `read_page`, the issues and the
+ * skills from `list_pages`.
+ */
+export const MAX_INITIALIZE_UNITS = 4000
+
+/**
+ * The parts of those instructions a member's words can make long, in units.
+ *
+ * A label is at most 64 characters when written, which is up to 128 units in
+ * emoji, so it is cut here and the full one is in `about_workspace`. Project
+ * names are shown whole or not at all, up to `MAX_COVERS_UNITS` of them; a
+ * shortened name would be another project's. A skill line carries its page id
+ * whole, and its title is held to `MAX_SKILL_TITLE_UNITS` so the description
+ * has the rest. A reason a read
+ * failed is one line.
+ */
+export const MAX_LABEL_UNITS = 64
+export const MAX_COVERS_UNITS = 160
+export const MAX_SKILL_LINE_UNITS = 130
+export const MAX_SKILL_TITLE_UNITS = 40
+export const MAX_REASON_UNITS = 120
+
+/**
+ * How long `Home` may grow before the editor warns.
+ *
+ * Since #216 `initialize` does not carry Home; it tells agents to read it with
+ * read_page before writing, and every agent that does reads all of it. Four
+ * kibibytes is a page of conventions with room to spare, and past it the
+ * editor says so without refusing the save.
  */
 export const MAX_HOME_BYTES = 4096
 

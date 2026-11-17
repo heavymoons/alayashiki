@@ -60,9 +60,27 @@ revisions under your name.
 ## Make the usage natural
 
 Connecting is enough to be told the rules — the server sends them in its
-`initialize` response, along with this workspace's own conventions and the tag
-vocabulary in use, so a session starts oriented without anyone remembering to
-ask.
+`initialize` response, so a session starts oriented without anyone remembering
+to ask.
+
+What it sends is short on purpose. Claude Code keeps the first 4,096 UTF-16
+units of a server's instructions and drops the rest, so every client gets the
+same text, held under that: which workspace this is, every rule in a line, what
+Home is and when to read it, how many issues are open, and a few shared skills.
+The rest is one call away rather than sent:
+
+| What | Where |
+| --- | --- |
+| Every rule in full, with its reasons, and the whole identity — every project a workspace covers, and a label that had to be shortened | `about_workspace` |
+| This workspace's own conventions | `read_page({title: "Home"})` — the instructions say to read it when work in the workspace starts, reading or writing, since what it says cannot be judged relevant before it is read |
+| The open issues | `list_pages({list: "open_issues"})` — the instructions give the count, and say to check them before starting work that changes anything, in case another agent has it |
+| Every shared skill | `list_pages({prefix: "Skill:"})` |
+
+Before #216 Home's body came with the connection, cut at 4 KiB, and on Claude
+Code it — and the rules after the first 4,096 units — never arrived. Now nothing
+is cut, and nothing claims to have been sent that was not. **An AGENTS.md block
+pasted before then says "Home is sent on every connection"; it no longer is.**
+The instructions say so too, and regenerating the block (below) corrects it.
 
 **That delivery is advisory.** A client may ignore instructions, and some do. To
 make it more than a suggestion, put the same rules where your agent reads them
@@ -141,8 +159,9 @@ than one agent — can be kept as a document titled `Skill:<name>` whose body is
 SKILL.md as it is: frontmatter with `name` and a `description` that says when to
 use it, then the steps.
 
-Every connection lists up to five of them, each by title, the page id that opens
-it and the start of its description, with a way on to the rest; the body is read
+Every connection lists up to three of them, each by title, the page id that
+opens it and the start of its description, with the listing that reaches the
+rest; the body is read
 only when a skill fits the work. Link the repository or project it is for with `[[repo:…]]` or
 `[[project:…]]` in the body, and `pages_linking` finds it there too.
 

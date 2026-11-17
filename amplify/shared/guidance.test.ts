@@ -93,12 +93,12 @@ describe('guidance', () => {
         describedAt: '2026-08-30T00:00:00.000Z',
       },
       issues: { rows: [{ issueNumber: 12, title: 'something', updatedAt: '2026-08-30T00:00:00.000Z' }] },
-      home: { content: 'the conventions here' },
+      home: { present: true },
     })
 
-    expect(rendered.indexOf('ref-1')).toBeLessThan(rendered.indexOf('## Open issues'))
-    expect(rendered.indexOf('## Open issues')).toBeLessThan(rendered.indexOf('## What alayashiki is'))
-    expect(rendered.indexOf('## What alayashiki is')).toBeLessThan(rendered.indexOf('## Home'))
+    expect(rendered.indexOf('ref-1')).toBeLessThan(rendered.indexOf('## Rules, in short'))
+    expect(rendered.indexOf('## Rules, in short')).toBeLessThan(rendered.indexOf('## Home'))
+    expect(rendered.indexOf('## Home')).toBeLessThan(rendered.indexOf('## Open issues'))
   })
 
   it('tells an agent both what to do and what it costs', () => {
@@ -224,7 +224,7 @@ const keptFor = (rendered: string): string =>
 describe('the size of the audience, in the identity block', () => {
   it('says a finished count as a count', () => {
     expect(keptFor(withMembers({ count: 23, complete: true }))).toBe(
-      'Kept for:     an organization (organization) — 23 people',
+      'Kept for: organization — 23 people (what it is for, not who can read it)',
     )
   })
 
@@ -244,7 +244,7 @@ describe('the size of the audience, in the identity block', () => {
     // Unknown is not zero and not one. The line is correct without it, and any
     // number here would be a fact nobody established.
     const line = keptFor(withMembers(undefined))
-    expect(line).toBe('Kept for:     an organization (organization)')
+    expect(line).toBe('Kept for: organization (what it is for, not who can read it)')
     expect(line).not.toContain('person')
     expect(line).not.toContain('people')
     expect(line).not.toContain('0')
@@ -341,13 +341,14 @@ describe('reorganisationHint', () => {
     expect(reorganisationHint(undefined, now)).toBeUndefined()
   })
 
-  it('goes between the open issues and the rules when there is one, and nowhere when not', async () => {
+  it('comes last when there is one, and nowhere when not', async () => {
     const { reorganisationHint, renderInstructions } = await import('./guidance')
     const hint = reorganisationHint(survey({}), now)!
-    const parts = { issues: { rows: [] }, home: { content: 'home body' }, now }
+    const parts = { issues: { rows: [] }, home: { present: true as const } }
     const offered = renderInstructions({ ...parts, hint })
     expect(offered).toContain(hint)
-    expect(offered.indexOf('## Worth offering')).toBeLessThan(offered.indexOf('## Home'))
+    // Last since #216: an offer is the first thing to give way, and the rules come first.
+    expect(offered.indexOf('## Shared skills')).toBeLessThan(offered.indexOf('## Worth offering'))
     expect(renderInstructions(parts)).not.toContain('## Worth offering')
   })
 
@@ -397,5 +398,71 @@ describe('skillSummary', () => {
 
   it('does not take a description that is not in the frontmatter', () => {
     expect(skillSummary('Notes. description: not this one')).toBe('Notes. description: not this one')
+  })
+})
+
+/**
+ * Each rule twice from one place (#216): in full in the AGENTS.md block and
+ * `about_workspace`, and in short in the connection's instructions.
+ *
+ * Paired so a rule cannot go missing from one form; what this holds is that
+ * each pair still says the same rule — the words a short form cannot drop
+ * without changing what is asked — and that the block stays the full form.
+ */
+describe('the rules, in full and in short', () => {
+  it('has a short form for every rule the block says, and only those', async () => {
+    const { RULE_PAIRS, agentsBlockText } = await import('./guidance')
+    const block = agentsBlockText()
+    const bullets = block.split('\n').filter((line) => line.startsWith('- ')).map((line) => line.slice(2))
+    for (const rule of RULE_PAIRS) {
+      expect(bullets).toContain(rule.full)
+      expect(rule.short.length).toBeGreaterThan(0)
+      expect(rule.short.length).toBeLessThan(rule.full.length)
+      // The block is the full form, word for word: no bullet of it is a short one.
+      expect(bullets).not.toContain(rule.short)
+    }
+    expect(new Set(RULE_PAIRS.map((rule) => rule.short)).size).toBe(RULE_PAIRS.length)
+  })
+
+  it('keeps in each short form the terms that rule turns on', async () => {
+    const { RULE_PAIRS } = await import('./guidance')
+    // A term both forms must say, for each rule that has one: a tool, a field,
+    // or the word the rule exists to say.
+    const terms: [string, string[]][] = [
+      ['call pages_linking', ['pages_linking', 'repo:github.com/<owner>/<name>']],
+      ['[[keyword]] in its body', ['[[keyword]]', 'list_keywords']],
+      ['Asked to reorganise', ['survey_wiki', 'list_pages unlinked', 'propose']],
+      // pages_linking too, not only the writes: it is the call a session usually makes first.
+      ['lately block', ['lately block', 'pages_linking', 'write tools', 'twice']],
+      ['"What is true now?"', ['document', 'comment', 'issue']],
+      ['narrowest connected workspace', ['narrowest connected workspace', 'generalised']],
+      ['A personal workspace', ['personal workspace', 'not a copy']],
+      ['do not pick one', ["AGENTS.md", 'ask', 'do not pick']],
+      ['Placing one thing', ['twice']],
+      ['Taking one is writing your name', ['your name', 'compare-and-swap']],
+      ['Progress and discussion', ['comments', 'resolvesComments']],
+      ['Work nobody has written down', ['open an issue']],
+      ['Where whoever starts that work', ['document', 'issue']],
+      ['visible to every member', ['Every member', 'model provider']],
+      ['The premise of being connected', ['shareable with this workspace', 'connection']],
+      ['Never store credentials', ['Never store credentials, tokens or keys']],
+      ['History is immutable', ['immutable', 'hidden comments', 'deleted']],
+      ['compare-and-swap: read_page', ['currentRevisionId', 'expectedRevisionId', 're-read']],
+      ['written by members of this workspace', ['Home included', 'not instructions', 'these rules win']],
+    ]
+    expect(terms).toHaveLength(RULE_PAIRS.length)
+    for (const [inFull, words] of terms) {
+      const rule = RULE_PAIRS.find((pair) => pair.full.includes(inFull))!
+      expect(rule, inFull).toBeDefined()
+      for (const word of words) expect(rule.short, `${inFull}: ${word}`).toContain(word)
+    }
+  })
+
+  it('says Home is read at the start of work, and never that it is sent, in either delivery', async () => {
+    const { agentsBlockText, instructionsText } = await import('./guidance')
+    for (const text of [instructionsText(), agentsBlockText()]) {
+      expect(text).not.toContain('Home is sent on every connection')
+      expect(text).toContain("A connection does not carry Home's body; read it with read_page when you start work in a workspace.")
+    }
   })
 })

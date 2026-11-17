@@ -360,11 +360,13 @@ name. `seedPages` is a field and not a tool: `initialize` calls it.
   and `pagesLinking`. `tools.test.ts` walks `MCP_DOCUMENTS` and holds that list and the documents
   that select the block together.
 - **`initialize`** calls `seedPages` first and goes on whatever it answers (`mcp.seed_failed` in
-  the log), then reads the identity, the open issues and `Home` side by side. The instructions are
-  the identity, the open issues, the rules from [guidance.ts](amplify/shared/guidance.ts), and
-  `Home`'s body behind a line saying members wrote it, in that order and inside
-  `MAX_INSTRUCTIONS_BYTES`. A read that fails costs its own section, which says so in one line.
-- **Member-written strings printed as one line** — issue titles in the instructions, titles and
+  the log), then reads the identity, the open issues, the shared skills and whether `Home` is there,
+  side by side. The instructions are the short form of everything (#216): the identity, each rule
+  in [guidance.ts](amplify/shared/guidance.ts) in its short form, what Home is and when to read it,
+  how many issues are open, and a few skills, inside `MAX_INITIALIZE_UNITS` UTF-16 units — under the
+  4,096 Claude Code keeps. The full rules and the whole identity are `about_workspace`; Home is
+  `read_page`. A read that fails costs one line, which says so.
+- **Member-written strings printed as one line** — labels and skill titles in the instructions, titles and
   snippets in the hook — go through `oneLine` in [content.ts](amplify/shared/content.ts), and the
   hook carries a copy of it because it is installed on its own (#113). Titles themselves are one
   line: `titleProblem` refuses control characters, for the live writers and for an import alike.
