@@ -432,7 +432,8 @@ describe('the rules, in full and in short', () => {
       ['call pages_linking', ['pages_linking', 'repo:github.com/<owner>/<name>']],
       ['[[keyword]] in its body', ['[[keyword]]', 'list_keywords']],
       ['Asked to reorganise', ['survey_wiki', 'list_pages unlinked', 'propose']],
-      ['lately block', ['lately block', 'twice']],
+      // pages_linking too, not only the writes: it is the call a session usually makes first.
+      ['lately block', ['lately block', 'pages_linking', 'write tools', 'twice']],
       ['"What is true now?"', ['document', 'comment', 'issue']],
       ['narrowest connected workspace', ['narrowest connected workspace', 'generalised']],
       ['A personal workspace', ['personal workspace', 'not a copy']],
