@@ -337,7 +337,7 @@ GraphQL フィールド1つに対応し、[tools.ts](amplify/functions/mcp/tools
 - **`initialize`** は最初に `seedPages` を呼び、その答えがどうでも先へ進みます（ログは
   `mcp.seed_failed`）。次に、自己紹介、開いている issue、共有スキル、`Home` の有無を並べて読みます。
   instructions はすべての短縮形です（#216）。自己紹介、[guidance.ts](amplify/shared/guidance.ts) の各規則の
-  短縮形、Home が何でいつ読むか、開いている issue の数、いくつかのスキルを、Claude Code が保持する 4,096 未満の
+  短縮形、開いている issue の数、いくつかのスキル、最後に入るだけの Home（入らない分は示す、#218）を、Claude Code が保持する 4,096 未満の
   `MAX_INITIALIZE_UNITS`（UTF-16 単位）に収めます。規則の全文と完全な自己紹介は `about_workspace`、Home は
   `read_page` で読みます。読めなかったものは、その節が1行でそう書きます。
 - **メンバーが書いた文字列を1行で出すとき**——instructions の表示名とスキルのタイトル、フックのタイトルと

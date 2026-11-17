@@ -203,6 +203,17 @@ export const MAX_SKILL_TITLE_UNITS = 40
 export const MAX_REASON_UNITS = 120
 
 /**
+ * Home in the instructions (#218): what it takes is what the rest leaves, and
+ * the rest always leaves at least `MIN_HOME_UNITS` — room for the lines around
+ * Home and for saying what of it is not shown. When Home does not fit whole,
+ * the sections it leaves out are named, each cut to `MAX_HOME_HEADING_UNITS`
+ * and all of them to `MAX_HOME_UNSHOWN_UNITS`.
+ */
+export const MIN_HOME_UNITS = 600
+export const MAX_HOME_HEADING_UNITS = 40
+export const MAX_HOME_UNSHOWN_UNITS = 240
+
+/**
  * How long `Home` may grow before the editor warns.
  *
  * Since #216 `initialize` does not carry Home; it tells agents to read it with

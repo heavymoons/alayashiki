@@ -205,8 +205,8 @@ const skillsFor = async (caller: ToolContext): Promise<SkillsPart> => {
 }
 
 /**
- * Whether there is a `Home`, or why that could not be told (#216): its body is
- * read with read_page when the work calls for it, not carried here.
+ * `Home`'s body, or that there is none, or why it could not be read: the
+ * instructions carry as much of it as fits (#218), and say what they leave out.
  *
  * None is an answer, not a failure: the person running the workspace may have
  * deleted it, and the resolver says so as `notFound:`. Anything else is a read
@@ -214,8 +214,11 @@ const skillsFor = async (caller: ToolContext): Promise<SkillsPart> => {
  */
 const homeFor = async (caller: ToolContext): Promise<HomePart> => {
   try {
-    await callAppSync<{ readPage: { pageId: string } }>(homeQuery, { title: 'Home', actorId: caller.actorId })
-    return { present: true }
+    const { readPage } = await callAppSync<{ readPage: { content: string } }>(homeQuery, {
+      title: 'Home',
+      actorId: caller.actorId,
+    })
+    return { content: readPage.content }
   } catch (error) {
     const message = messageOf(error)
     if (message.startsWith('notFound:')) return { missing: true }

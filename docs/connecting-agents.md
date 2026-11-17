@@ -65,22 +65,25 @@ to ask.
 
 What it sends is short on purpose. Claude Code keeps the first 4,096 UTF-16
 units of a server's instructions and drops the rest, so every client gets the
-same text, held under that: which workspace this is, every rule in a line, what
-Home is and when to read it, how many issues are open, and a few shared skills.
+same text, held under 4,000: which workspace this is, every rule in a line, how
+many issues are open and to check them before changing anything, a few shared
+skills, and last **as much of Home as fits** (#218), behind a line saying members
+wrote it and the rules above win. When Home does not all fit, the instructions
+say how much is not shown and which sections, and to read it whole with
+`read_page({title: "Home"})`; they never show part of it as all of it. Keep Home
+short — about a thousand characters fits on a typical connection.
+
 The rest is one call away rather than sent:
 
 | What | Where |
 | --- | --- |
 | Every rule in full, with its reasons, and the whole identity — every project a workspace covers, and a label that had to be shortened | `about_workspace` |
-| This workspace's own conventions | `read_page({title: "Home"})` — the instructions say to read it when work in the workspace starts, reading or writing, since what it says cannot be judged relevant before it is read |
-| The open issues | `list_pages({list: "open_issues"})` — the instructions give the count, and say to check them before starting work that changes anything, in case another agent has it |
+| What of Home did not fit | `read_page({title: "Home"})` |
+| The open issues | `list_pages({list: "open_issues"})` — the instructions give the count, and say to check them before changing anything, in case another agent has it |
 | Every shared skill | `list_pages({prefix: "Skill:"})` |
 
-Before #216 Home's body came with the connection, cut at 4 KiB, and on Claude
-Code it — and the rules after the first 4,096 units — never arrived. Now nothing
-is cut, and nothing claims to have been sent that was not. **An AGENTS.md block
-pasted before then says "Home is sent on every connection"; it no longer is.**
-The instructions say so too, and regenerating the block (below) corrects it.
+An agent told only to read Home was measured not to (#218), which is why its
+text is carried rather than pointed at.
 
 **That delivery is advisory.** A client may ignore instructions, and some do. To
 make it more than a suggestion, put the same rules where your agent reads them

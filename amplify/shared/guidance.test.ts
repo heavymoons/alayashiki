@@ -93,12 +93,12 @@ describe('guidance', () => {
         describedAt: '2026-08-30T00:00:00.000Z',
       },
       issues: { rows: [{ issueNumber: 12, title: 'something', updatedAt: '2026-08-30T00:00:00.000Z' }] },
-      home: { present: true },
+      home: { content: 'the conventions here' },
     })
 
     expect(rendered.indexOf('ref-1')).toBeLessThan(rendered.indexOf('## Rules, in short'))
-    expect(rendered.indexOf('## Rules, in short')).toBeLessThan(rendered.indexOf('## Home'))
-    expect(rendered.indexOf('## Home')).toBeLessThan(rendered.indexOf('## Open issues'))
+    expect(rendered.indexOf('## Rules, in short')).toBeLessThan(rendered.indexOf('## Open issues'))
+    expect(rendered.indexOf('## Open issues')).toBeLessThan(rendered.indexOf('## Home'))
   })
 
   it('tells an agent both what to do and what it costs', () => {
@@ -344,11 +344,12 @@ describe('reorganisationHint', () => {
   it('comes last when there is one, and nowhere when not', async () => {
     const { reorganisationHint, renderInstructions } = await import('./guidance')
     const hint = reorganisationHint(survey({}), now)!
-    const parts = { issues: { rows: [] }, home: { present: true as const } }
+    const parts = { issues: { rows: [] }, home: { content: 'home body' } }
     const offered = renderInstructions({ ...parts, hint })
     expect(offered).toContain(hint)
-    // Last since #216: an offer is the first thing to give way, and the rules come first.
+    // After the skills and before Home (#218): an offer is the first thing to give way.
     expect(offered.indexOf('## Shared skills')).toBeLessThan(offered.indexOf('## Worth offering'))
+    expect(offered.indexOf('## Worth offering')).toBeLessThan(offered.indexOf('## Home'))
     expect(renderInstructions(parts)).not.toContain('## Worth offering')
   })
 
@@ -458,11 +459,11 @@ describe('the rules, in full and in short', () => {
     }
   })
 
-  it('says Home is read at the start of work, and never that it is sent, in either delivery', async () => {
+  it('says a connection carries as much of Home as fits, and never that it is sent whole, in either delivery', async () => {
     const { agentsBlockText, instructionsText } = await import('./guidance')
     for (const text of [instructionsText(), agentsBlockText()]) {
       expect(text).not.toContain('Home is sent on every connection')
-      expect(text).toContain("A connection does not carry Home's body; read it with read_page when you start work in a workspace.")
+      expect(text).toContain('A connection carries as much of Home as fits and says what it left out; read the rest with read_page.')
     }
   })
 })
