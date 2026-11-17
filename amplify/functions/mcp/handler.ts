@@ -6,12 +6,14 @@ import {
   MCP_CALL_RESERVE_MS,
   MCP_REPLY_RESERVE_MS,
   OPEN_ISSUES_SHOWN,
+  SKILL_PREFIX,
+  SKILLS_SHOWN,
   WORKSPACE_ID,
   REORGANISE_HINT_CALL_MS,
 } from '../../shared/constants'
 import { oneLine, utf8ByteLength } from '../../shared/content'
 import { MAX_LABEL_BYTES, renderInstructions, reorganisationHint } from '../../shared/guidance'
-import type { HintSurvey, HomePart, IssuesPart, WorkspaceIdentity } from '../../shared/guidance'
+import type { HintSurvey, HomePart, IssuesPart, SkillsPart, WorkspaceIdentity } from '../../shared/guidance'
 import {
   RATE_LIMIT_PER_MINUTE,
   rateWindowOf,
@@ -31,7 +33,7 @@ import { callAppSync } from './appsync'
 import { toolContent } from './content'
 import { answerWithinBody, bufferedJson, payloadCost } from './limits'
 import { unknownToolMessage } from './retired'
-import { homeQuery, identityQuery, openIssuesQuery, seedPagesQuery, surveyHintQuery, toolByName, tools } from './tools'
+import { homeQuery, identityQuery, openIssuesQuery, seedPagesQuery, skillsQuery, surveyHintQuery, toolByName, tools } from './tools'
 import type { ToolContext } from './tools'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
@@ -177,6 +179,31 @@ const openIssuesFor = async (caller: ToolContext): Promise<IssuesPart> => {
   }
 }
 
+type SkillSummary = { pageId: string; title: string; status: string; snippet?: string | null }
+
+/**
+ * The shared skills (#213): `Skill:` documents by title, from the title index,
+ * each with the snippet the index row already carries — no body is read here.
+ *
+ * Retired ones are left out of the lines but not out of the count of what was
+ * read, so the cursor still leads on. A failure is logged and said in one line,
+ * with the listing that reaches the same pages.
+ */
+const skillsFor = async (caller: ToolContext): Promise<SkillsPart> => {
+  try {
+    const { listDerivedPages } = await callAppSync<{
+      listDerivedPages: { pages: SkillSummary[]; cursor?: string | null }
+    }>(skillsQuery, { prefix: SKILL_PREFIX, limit: SKILLS_SHOWN, actorId: caller.actorId })
+    return {
+      rows: listDerivedPages.pages.filter((page) => page.status === 'active'),
+      cursor: listDerivedPages.cursor,
+    }
+  } catch (error) {
+    console.error(JSON.stringify({ event: 'mcp.skills_failed', message: messageOf(error) }))
+    return { failed: messageOf(error) }
+  }
+}
+
 /**
  * `Home`'s body, or that there is none, or why it could not be read.
  *
@@ -240,10 +267,10 @@ const hintFor = async (caller: ToolContext, callMs = REORGANISE_HINT_CALL_MS): P
  * itself.
  *
  * Seeding first, and awaited, because the `Home` read depends on it; then the
- * three reads side by side, each catching its own failure so that the others
+ * other reads side by side, each catching its own failure so that the others
  * still reach the session. `renderInstructions` puts them in their order —
- * identity, open issues, rules, Home — and says in one line whatever could not
- * be read.
+ * identity, open issues, shared skills, rules, Home — and says in one line
+ * whatever could not be read.
  *
  * Exported so a test can drive all of it through the boundary it actually
  * crosses — the AppSync call — rather than re-assembling the parts itself and
@@ -253,13 +280,17 @@ export const connectionInstructions = async (
   caller: ToolContext,
 ): Promise<{ identity: WorkspaceIdentity | undefined; instructions: string }> => {
   await seed(caller)
-  const [identity, issues, home, hint] = await Promise.all([
+  const [identity, issues, home, hint, skills] = await Promise.all([
     identityFor(caller),
     openIssuesFor(caller),
     homeFor(caller),
     hintFor(caller),
+    skillsFor(caller),
   ])
-  return { identity, instructions: renderInstructions({ identity, issues, home, ...(hint ? { hint } : {}) }) }
+  return {
+    identity,
+    instructions: renderInstructions({ identity, issues, home, skills, ...(hint ? { hint } : {}) }),
+  }
 }
 
 /**

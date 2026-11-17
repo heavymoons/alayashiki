@@ -151,6 +151,20 @@ export const MAX_ISSUE_CONTINUATION_BYTES = 600
 export const OPEN_ISSUES_SHOWN = 10
 
 /**
+ * Shared skills in `initialize` (#213): pages titled `Skill:<name>`, each a
+ * line of its title and the start of its description, and the rest by cursor.
+ *
+ * Read from the title index's prefix listing, which carries a snippet and no
+ * body, so the cost is one bounded query and these lines; a body is read only
+ * when a skill fits the work. Five lines at `MAX_SKILL_LINE_BYTES` and the
+ * section's own words come to about 1,700 bytes, which `Home` gives way to
+ * first and the issue rows after it, as for the rest of the payload.
+ */
+export const SKILL_PREFIX = 'Skill:'
+export const SKILLS_SHOWN = 5
+export const MAX_SKILL_LINE_BYTES = 200
+
+/**
  * How much of `Home`'s body `initialize` carries.
  *
  * Home is meant to be short — it says so itself, because it is sent on every

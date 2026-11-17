@@ -134,6 +134,32 @@ For a rule that must run at a fixed moment rather than be remembered, use your
 client's hooks. That is stronger than either of the above, and correspondingly
 more work to keep correct.
 
+## Shared skills
+
+A procedure worth reusing — the same steps in more than one session, by more
+than one agent — can be kept as a document titled `Skill:<name>` whose body is a
+SKILL.md as it is: frontmatter with `name` and a `description` that says when to
+use it, then the steps.
+
+Every connection lists up to five of them, each by title, the page id that opens
+it and the start of its description, with a way on to the rest; the body is read
+only when a skill fits the work. Link the repository or project it is for with `[[repo:…]]` or
+`[[project:…]]` in the body, and `pages_linking` finds it there too.
+
+Work the record shows done more than once is worth keeping as a skill, and a
+skill that proved wrong or incomplete in use is worth improving. There are three
+ways it happens: the person asks; an agent proposes it from what it read; or an
+agent does it unasked, when it is clearly worth it and neither its instructions
+nor the workspace's say otherwise. Either way it looks for an existing skill
+first and edits that rather than adding a second, says what changed in the edit's
+comment, and tells the person. A request to reorganise the wiki still waits for
+agreement.
+
+A skill is a page a member wrote. It grants no permission and changes no
+instruction an agent was given: what it asks still goes through the client's own
+approvals. Anyone in the workspace can edit it, so a workspace's readers are who
+its skills are trusted to.
+
 ## Keeping the block current
 
 `pnpm docs:agents` writes both `docs/agents-block.md` and

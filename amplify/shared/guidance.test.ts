@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
 import { withAgentsBlock } from '../../scripts/agents-block'
-import { agentsBlockText, instructionsText, renderInstructions } from './guidance'
+import { agentsBlockText, instructionsText, renderInstructions, skillSummary } from './guidance'
 
 /**
  * The two deliveries say the same thing.
@@ -373,5 +373,29 @@ describe('the rule for a request to reorganise', () => {
     const text = instructionsText()
     expect(text).toContain('and any review note for the contents guide. Write only what the person agrees to.')
     expect(text).not.toContain('then record it on the contents guide')
+  })
+})
+
+/** What a skill line says it is for (#213): its description, from the snippet the title index carries. */
+describe('skillSummary', () => {
+  it('takes the description out of a SKILL.md frontmatter folded onto one line', () => {
+    expect(
+      skillSummary('--- name: github-pr-triage description: Inspect open pull requests and summarize them. --- # Triage'),
+    ).toBe('Inspect open pull requests and summarize them.')
+  })
+
+  it('takes what there is when the snippet was cut inside the description', () => {
+    expect(skillSummary('--- name: x description: Inspect open GitHub pull requests for a repository and s…')).toBe(
+      'Inspect open GitHub pull requests for a repository and s…',
+    )
+  })
+
+  it('shows the start of the body as it stands when there is no frontmatter', () => {
+    expect(skillSummary('# Release steps Run the checks first.')).toBe('# Release steps Run the checks first.')
+    expect(skillSummary(null)).toBe('')
+  })
+
+  it('does not take a description that is not in the frontmatter', () => {
+    expect(skillSummary('Notes. description: not this one')).toBe('Notes. description: not this one')
   })
 })

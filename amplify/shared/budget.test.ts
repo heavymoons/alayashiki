@@ -9,11 +9,14 @@ import {
   MAX_NAME_BYTES,
   MAX_PAGE_CONTENT_BYTES,
   MAX_RULES_BYTES,
+  MAX_SKILL_LINE_BYTES,
   MAX_WORKSPACE_DESCRIPTION_BYTES,
   OPEN_ISSUES_SHOWN,
+  SKILLS_SHOWN,
 } from './constants'
-import { MAX_PROJECT_SCOPE, descriptionBytes, validateWorkspaceDescription } from './decisions'
+import { MAX_PROJECT_SCOPE, descriptionBytes, sealCursor, validateWorkspaceDescription } from './decisions'
 import { HOME_DELIMITER, renderInstructions } from './guidance'
+import { pageTitlePk } from './keys'
 
 /**
  * What the largest input anybody may legitimately supply renders to.
@@ -158,6 +161,112 @@ describe('the caps that make that arithmetic hold', () => {
 })
 
 /**
+ * The same, with the shared skills at their cap too (#213).
+ *
+ * Every other part at its cap leaves too little room for five skill lines
+ * beside them, so this is the case where something gives way today: `Home`,
+ * which is the one part a reader can fetch again whole. The skills and the
+ * issues are kept, and so are identity and rules.
+ */
+describe('the largest payload, with shared skills listed', () => {
+  const SKILLS = {
+    rows: Array.from({ length: SKILLS_SHOWN }, (_, i) => ({
+      pageId: `0000000${i}-1111-2222-3333-444444444444`,
+      title: `Skill:${i}-${'技'.repeat(60)}`,
+      snippet: `--- name: s${i} description: ${'説明🌸'.repeat(200)} ---`,
+    })),
+    cursor: CURSOR,
+  }
+  const rendered = renderInstructions({ identity: IDENTITY, issues: ISSUES, home: HOME, skills: SKILLS, now: NOW })
+  const lines = rendered.split('\n').filter((line) => line.startsWith('- Skill:'))
+
+  it('fits what a client will carry', () => {
+    expect(bytes(rendered)).toBeLessThanOrEqual(MAX_INSTRUCTIONS_BYTES)
+  })
+
+  it('keeps every skill line inside its cap, every issue, and both continuations', () => {
+    expect(lines).toHaveLength(SKILLS_SHOWN)
+    for (const line of lines) {
+      expect(bytes(line)).toBeLessThanOrEqual(MAX_SKILL_LINE_BYTES)
+      expect(line).not.toContain('�')
+    }
+    for (const row of ISSUES.rows) expect(rendered).toContain(`#${row.issueNumber} `)
+    expect(rendered).toContain(`list_pages({prefix: "Skill:", cursor: "${CURSOR}"})`)
+    expect(rendered).toContain(`list_pages({list: "open_issues", cursor: "${CURSOR}"})`)
+  })
+
+  it('gives Home way first, and keeps identity and rules', () => {
+    expect(rendered).toContain('read_page({title: "Home"})')
+    expect(rendered).toContain('Never store credentials')
+    for (const project of SCOPE) expect(rendered).toContain(project)
+  })
+})
+
+/**
+ * Skill rows given way to the budget while the listing had more (#213 review).
+ *
+ * The cursor leads past the five rows it came with, so a row dropped from
+ * those is reached only by listing from the start. With the cursor offered
+ * instead, the dropped ones would be skipped for good.
+ */
+describe('skill rows the budget dropped, with a cursor to the rest', () => {
+  const SKILLS = {
+    rows: Array.from({ length: SKILLS_SHOWN }, (_, i) => ({
+      pageId: `p-row-${i}`,
+      title: `Skill:row-${i}`,
+      snippet: `--- name: row-${i} description: ${'Steps for a task done more than once. '.repeat(6)} ---`,
+    })),
+    cursor: CURSOR,
+  }
+  const parts = {
+    identity: IDENTITY,
+    issues: { rows: [], cursor: null },
+    home: { content: 'Home' },
+    skills: SKILLS,
+    now: NOW,
+  }
+  const renderUnder = async (ceiling: number) => {
+    vi.resetModules()
+    vi.doMock('./constants', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('./constants')>()),
+      MAX_INSTRUCTIONS_BYTES: ceiling,
+    }))
+    const { renderInstructions: render } = await import('./guidance')
+    const rendered = render(parts)
+    vi.doUnmock('./constants')
+    vi.resetModules()
+    return rendered
+  }
+  const skillLines = (text: string) => text.split('\n').filter((line) => line.startsWith('- Skill:'))
+
+  it('offers the cursor when every row it came with is shown', () => {
+    const whole = renderInstructions(parts)
+    expect(skillLines(whole)).toHaveLength(SKILLS_SHOWN)
+    expect(whole).toContain(`list_pages({prefix: "Skill:", cursor: "${CURSOR}"})`)
+  })
+
+  it('drops rows from the end, and then offers the listing from the start rather than the cursor past them', async () => {
+    const whole = renderInstructions(parts)
+    const ceiling = bytes(whole) - 300
+    const rendered = await renderUnder(ceiling)
+    expect(bytes(rendered)).toBeLessThanOrEqual(ceiling)
+
+    const shown = skillLines(rendered)
+    expect(shown.length).toBeGreaterThan(0)
+    expect(shown.length).toBeLessThan(SKILLS_SHOWN)
+    expect(shown[0]).toContain('Skill:row-0')
+    expect(rendered).not.toContain(`Skill:row-${SKILLS_SHOWN - 1}`)
+
+    expect(rendered).toContain('- … more: list_pages({prefix: "Skill:"})')
+    // The cursor leads past the rows that were dropped: it is not offered for them.
+    expect(rendered).not.toContain(CURSOR)
+    // How skills grow is still said, and the rules are still whole.
+    expect(rendered).toContain('worth keeping as a skill')
+    expect(rendered).toContain('Never store credentials')
+  })
+})
+
+/**
  * A workspace described before the limit existed.
  *
  * Nothing can be done to its scope that leaves it usable — half a list of
@@ -249,5 +358,52 @@ describe('a payload larger than the ceiling', () => {
     // Home is still named, and still says where the rest is.
     expect(rendered).toContain(HOME_DELIMITER)
     expect(rendered).toContain('read_page({title: "Home"})')
+  })
+})
+
+/**
+ * A skill whose title is as long as a title may be (#214 review).
+ *
+ * `MAX_NAME_BYTES` is more than a row holds, so the title shown is cut. The
+ * row still carries what opens the page, and the cursor past it, which is
+ * built from that title, is never offered cut short.
+ */
+describe('a skill titled at the name limit', () => {
+  const WORKSPACE_ID = 'ws-default'
+  const PAGE_ID = '01b56bd9-1472-4ee0-8169-236f48cd588e'
+  const TITLE = `Skill:${'長'.repeat(Math.floor((MAX_NAME_BYTES - bytes('Skill:')) / 3))}`
+  // What the title index hands back after the last row: the table key and the index key.
+  const TITLE_CURSOR = sealCursor(IDENTITY.workspaceRef, {
+    workspaceId: WORKSPACE_ID,
+    pageId: PAGE_ID,
+    titlePk: pageTitlePk(WORKSPACE_ID, 'document'),
+    normalizedTitle: TITLE.toLowerCase(),
+  })
+  const rendered = renderInstructions({
+    identity: IDENTITY,
+    issues: { rows: [], cursor: null },
+    home: { content: 'Home' },
+    skills: { rows: [{ pageId: PAGE_ID, title: TITLE, snippet: '--- name: long description: Steps. ---' }], cursor: TITLE_CURSOR },
+    now: NOW,
+  })
+  const line = rendered.split('\n').find((text) => text.startsWith('- Skill:'))!
+
+  it('is a title the rest of the system would accept, and a cursor longer than its line allows', () => {
+    expect(bytes(TITLE)).toBeLessThanOrEqual(MAX_NAME_BYTES)
+    expect(bytes(TITLE)).toBeGreaterThan(MAX_NAME_BYTES - 4)
+    expect(bytes(TITLE_CURSOR)).toBeGreaterThan(MAX_ISSUE_CONTINUATION_BYTES)
+  })
+
+  it('shows the title cut to its row, and the page id whole, so the row still opens the skill', () => {
+    expect(bytes(line)).toBeLessThanOrEqual(MAX_SKILL_LINE_BYTES)
+    expect(line).not.toContain(TITLE)
+    expect(line).toContain(`(pageId: ${PAGE_ID})`)
+    expect(line).not.toContain('�')
+    expect(rendered).toContain('read_page({pageId})')
+  })
+
+  it('offers the listing from the start rather than a cursor cut short', () => {
+    expect(rendered).toContain('- … more: list_pages({prefix: "Skill:"})')
+    expect(rendered).not.toContain('cursor: "!')
   })
 })
