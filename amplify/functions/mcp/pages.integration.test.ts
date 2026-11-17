@@ -2,7 +2,6 @@ import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb'
 import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest'
 
 import { PAGE_FILES_LISTED, WORKSPACE_ID } from '../../shared/constants'
-import { HOME_DELIMITER } from '../../shared/guidance'
 import { SEED_PAGES } from '../../shared/seeds'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
@@ -442,7 +441,7 @@ describe.skipIf(!available)('a summary posted with the write (#131), through the
 })
 
 describe.skipIf(!available)('initialize, against a workspace that has never been connected to', () => {
-  it('seeds the pages, and hands over Home behind the line that says whose it is', async () => {
+  it('seeds the pages, and says Home is there and how to read it, inside what a client keeps', async () => {
     const response = (await dispatch(
       { jsonrpc: '2.0', id: (ids += 1), method: 'initialize', params: {} },
       caller,
@@ -452,9 +451,9 @@ describe.skipIf(!available)('initialize, against a workspace that has never been
     const { instructions } = response.result
 
     expect(instructions).toContain('ref-mcp-pages')
-    expect(instructions).toContain(HOME_DELIMITER)
-    expect(instructions).toContain(HOME.split('\n')[0]!)
-    expect(Buffer.byteLength(instructions, 'utf8')).toBeLessThanOrEqual(16_384)
+    expect(instructions).toContain('read_page({title: "Home"}) before writing here')
+    expect(instructions).not.toContain(HOME.split('\n')[0]!)
+    expect(instructions.length).toBeLessThanOrEqual(4_000)
     // And the seeded page is a page like any other.
     expect((await tool<Opened>('read_page', { title: 'Home' })).content).toBe(HOME)
   })
@@ -483,8 +482,8 @@ describe.skipIf(!available)('initialize, offering to reorganise', () => {
     expect(offered).toContain('## Worth offering')
     expect(offered).toMatch(/of the 20 most recently changed documents had no page linking them, by keyword tallies that can lag or drift/)
     expect(offered).toContain('This is not a task — if it does not fit, say nothing.')
-    expect(offered.indexOf('## Worth offering')).toBeLessThan(offered.indexOf(HOME_DELIMITER))
-    expect(Buffer.byteLength(offered, 'utf8')).toBeLessThanOrEqual(16_384)
+    expect(offered.indexOf('## Rules, in short')).toBeLessThan(offered.indexOf('## Worth offering'))
+    expect(offered.length).toBeLessThanOrEqual(4_000)
 
     const guide = await tool<Opened & { pageId: string }>('read_page', { title: 'Growing the contents' })
     await tool('comment_on_page', { pageId: guide.pageId, body: 'reviewed: leaving the notes as they are for now' })
@@ -502,7 +501,7 @@ describe.skipIf(!available)('initialize, offering to reorganise', () => {
     try {
       const instructions = await connect()
       expect(instructions).not.toContain('## Worth offering')
-      expect(instructions).toContain(HOME_DELIMITER)
+      expect(instructions).toContain('## Rules, in short')
       expect(spy.mock.calls.some(([line]) => String(line).includes('mcp.hint_failed'))).toBe(true)
     } finally {
       spy.mockRestore()
@@ -534,7 +533,7 @@ describe.skipIf(!available)('initialize, offering to reorganise', () => {
       // in instructions.test.ts, where a late one cannot hide in this room.
       expect(Date.now() - began).toBeLessThan(10_000)
       expect(instructions).not.toContain('## Worth offering')
-      expect(instructions).toContain(HOME_DELIMITER)
+      expect(instructions).toContain('## Rules, in short')
       expect(signals).toHaveLength(1)
       expect(signals[0]!.aborted).toBe(true)
       expect(spy.mock.calls.some(([line]) => String(line).includes('mcp.hint_failed') && String(line).includes('"abandoned":true'))).toBe(true)

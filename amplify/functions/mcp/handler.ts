@@ -205,7 +205,8 @@ const skillsFor = async (caller: ToolContext): Promise<SkillsPart> => {
 }
 
 /**
- * `Home`'s body, or that there is none, or why it could not be read.
+ * Whether there is a `Home`, or why that could not be told (#216): its body is
+ * read with read_page when the work calls for it, not carried here.
  *
  * None is an answer, not a failure: the person running the workspace may have
  * deleted it, and the resolver says so as `notFound:`. Anything else is a read
@@ -213,11 +214,8 @@ const skillsFor = async (caller: ToolContext): Promise<SkillsPart> => {
  */
 const homeFor = async (caller: ToolContext): Promise<HomePart> => {
   try {
-    const { readPage } = await callAppSync<{ readPage: { content: string } }>(homeQuery, {
-      title: 'Home',
-      actorId: caller.actorId,
-    })
-    return { content: readPage.content }
+    await callAppSync<{ readPage: { pageId: string } }>(homeQuery, { title: 'Home', actorId: caller.actorId })
+    return { present: true }
   } catch (error) {
     const message = messageOf(error)
     if (message.startsWith('notFound:')) return { missing: true }
@@ -269,8 +267,8 @@ const hintFor = async (caller: ToolContext, callMs = REORGANISE_HINT_CALL_MS): P
  * Seeding first, and awaited, because the `Home` read depends on it; then the
  * other reads side by side, each catching its own failure so that the others
  * still reach the session. `renderInstructions` puts them in their order —
- * identity, open issues, shared skills, rules, Home — and says in one line
- * whatever could not be read.
+ * identity, the rules in short, Home, open issues, shared skills — inside what
+ * a client keeps (#216), and says in one line whatever could not be read.
  *
  * Exported so a test can drive all of it through the boundary it actually
  * crosses — the AppSync call — rather than re-assembling the parts itself and

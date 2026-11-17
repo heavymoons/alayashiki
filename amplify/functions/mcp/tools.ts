@@ -10,6 +10,8 @@ import {
   PAGE_TYPES,
 } from '../../shared/constants'
 import { FILE_LINK_SCHEME } from '../../shared/files'
+import { aboutText } from '../../shared/guidance'
+import type { WorkspaceIdentity } from '../../shared/guidance'
 import { callAppSync } from './appsync'
 
 export type ToolContext = { actorId: string; agent: string }
@@ -264,7 +266,13 @@ export const openIssuesQuery = listPagesDocument
 export const skillsQuery = listPagesDocument
 
 /** `Home`, as `initialize` hands it over. */
-export const homeQuery = readPageDocument
+/**
+ * Whether `Home` is there, for `initialize` (#216): the instructions say what
+ * Home is and when to read it rather than carry it, so only its id is asked for.
+ */
+export const homeQuery = `query Home(${REF_VARIABLES}, $actorId: String) {
+  readPage(${REF_ARGUMENTS}, actorId: $actorId) { pageId }
+}`
 
 /** The two steps a connection's offer to reorganise rests on (#187), under their short deadline. */
 export const surveyHintQuery = `query SurveyHint($actorId: String, $hint: Boolean) {
@@ -639,6 +647,38 @@ export const tools: Tool[] = [
     readOnly: true,
     handler: async (args, ctx, _budget, askForLately) =>
       carrying(pagesLinkingDocument, { ...args, actorId: ctx.actorId }, askForLately),
+  },
+  {
+    name: 'about_workspace',
+    description:
+      'What the connection\'s instructions say in short, in full: this workspace\'s whole identity — its ref, ' +
+      'label, what it is kept for, how many people are in it and every project it covers — and every rule with ' +
+      'its reasons, the same rules a repository\'s AGENTS.md block carries, and how shared skills are used and ' +
+      'grow. Call it when the instructions say something was shortened, when deciding where something belongs ' +
+      'needs the projects a workspace covers, or when a rule there leaves you unsure. One read, the same answer ' +
+      'for every member, and it writes nothing. Home is not in it: read_page({title: "Home"}) reads that. ' +
+      REFUSALS,
+    inputSchema: { type: 'object', properties: {} },
+    readOnly: true,
+    handler: async (_args, ctx) => {
+      const { readWorkspaceIdentity: identity } = await callAppSync<{ readWorkspaceIdentity: WorkspaceIdentity | null }>(
+        identityQuery,
+        { actorId: ctx.actorId },
+      )
+      return {
+        identity: identity
+          ? {
+              workspaceRef: identity.workspaceRef ?? null,
+              label: identity.label ?? null,
+              purpose: identity.purpose ?? null,
+              projectScope: identity.projectScope ?? [],
+              describedAt: identity.describedAt ?? null,
+              members: identity.members ?? null,
+            }
+          : null,
+        text: aboutText(identity ?? undefined),
+      }
+    },
   },
   {
     name: 'survey_wiki',

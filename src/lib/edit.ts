@@ -48,7 +48,7 @@ export const changedFields = (opened: Fields, draft: Fields): Partial<Fields> =>
   return changed
 }
 
-/** Home goes into every agent's instructions, cut at `MAX_HOME_BYTES`. */
+/** Home, which agents are told to read before writing (#216); kept short, warned past `MAX_HOME_BYTES`. */
 const HOME = normalizeName('Home')
 export const isHome = (fields: Pick<Fields, 'type' | 'title'>): boolean =>
   fields.type === 'document' && normalizeName(fields.title) === HOME

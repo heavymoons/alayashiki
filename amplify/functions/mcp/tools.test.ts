@@ -34,9 +34,13 @@ const CALLS: Record<string, Record<string, unknown>> = {
   survey_wiki: {},
   upload_file: { pageId: 'p-1', name: 'shot.png', contentType: 'image/png', sizeBytes: 10 },
   file_url: { fileId: '00000000-0000-4000-8000-000000000000' },
+  about_workspace: {},
 }
 
-/** Which field each tool is (#127 §1). `seedPages` is not one: `initialize` calls it. */
+/**
+ * Which field each tool is (#127 §1). `seedPages` is not one: `initialize` calls it.
+ * `about_workspace` (#216) is the one that is not a page field: it reads the workspace's identity.
+ */
 const FIELD: Record<string, string> = {
   read_page: 'readPage',
   write_page: 'writePage',
@@ -52,6 +56,7 @@ const FIELD: Record<string, string> = {
   upload_file: 'requestFileUpload',
   file_url: 'fileUrl',
   survey_wiki: 'surveyWiki',
+  about_workspace: 'readWorkspaceIdentity',
 }
 
 const sent = async (name: string, askForLately?: boolean) => {
@@ -66,14 +71,16 @@ beforeEach(() => {
 })
 
 describe('the tools an agent is offered', () => {
-  it('are the eleven page tools, the two file tools and survey_wiki, and nothing else', () => {
+  it('are the eleven page tools, the two file tools, survey_wiki and about_workspace, and nothing else', () => {
     // The old tools and these are never offered side by side (Requirements R1):
     // two ways to write the same thing is how half of it ends up in each.
     expect(tools.map((tool) => tool.name).sort()).toEqual(Object.keys(FIELD).sort())
   })
 
   it('are one for each page field but seeding, which is not anybody\'s call to make', () => {
-    expect(Object.values(FIELD).sort()).toEqual(PAGE_FIELDS.filter((field) => field !== 'seedPages').sort())
+    expect(Object.values(FIELD).filter((field) => field !== 'readWorkspaceIdentity').sort()).toEqual(
+      PAGE_FIELDS.filter((field) => field !== 'seedPages').sort(),
+    )
     expect(seedPagesQuery).toContain('seedPages(')
   })
 
@@ -90,6 +97,7 @@ describe('the tools an agent is offered', () => {
     ['list_keywords', true],
     ['get_updates', true],
     ['file_url', true],
+    ['about_workspace', true],
     ['upload_file', false],
     ['write_page', false],
     ['comment_on_page', false],
@@ -334,6 +342,7 @@ describe('what each tool tells an agent', () => {
     ],
     ['pages_linking', ['before you start', 'repo:github.com/<owner>/<name>', 'cursor']],
     ['list_keywords', ['vocabulary', 'wanted']],
+    ['about_workspace', ['whole identity', 'every rule with its reasons', 'AGENTS.md block', 'shortened', 'writes nothing', 'read_page({title: "Home"})']],
     ['get_updates', ['since', 'deleted: true', 'list_pages({list: "recent", limit: 1})']],
     [
       'upload_file',

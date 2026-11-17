@@ -61,3 +61,24 @@ export const oneLine = (text: string, budget?: number): string => {
   const flat = text.replace(LINE_BREAKING, ' ').replace(/\s+/g, ' ').trim()
   return budget === undefined ? flat : clampBytes(flat, budget)
 }
+
+/**
+ * Cuts text to a budget of UTF-16 code units — what JavaScript's `length`
+ * counts — without splitting a surrogate pair (#216).
+ *
+ * The unit a client counts in when it cuts what a server says: Claude Code
+ * keeps the first 4,096 of these of a server's instructions. Bytes are what a
+ * store and a wire are charged in; this is what a reader keeps, and the two
+ * part company at the first kanji (one unit, three bytes) and the first emoji
+ * (two units, four bytes).
+ */
+export const clampUnits = (text: string, budget: number): string => {
+  if (text.length <= budget) return text
+  const room = budget - '\u2026'.length
+  let kept = ''
+  for (const character of text) {
+    if (kept.length + character.length > room) break
+    kept += character
+  }
+  return `${kept}\u2026`
+}

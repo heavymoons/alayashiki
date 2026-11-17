@@ -236,7 +236,7 @@ describe.skipIf(!available)('counting the people in a workspace', () => {
       .split('\n')
       .find((line) => line.startsWith('Kept for:'))
     // Unknown is not zero and not one, so the line says nothing about people.
-    expect(keptFor).toBe('Kept for:     an organization (organization)')
+    expect(keptFor).toBe('Kept for: organization (what it is for, not who can read it)')
   })
 
   it('answers the same on both paths', async () => {
