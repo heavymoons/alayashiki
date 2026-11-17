@@ -634,8 +634,8 @@ const homeSection = (home: HomePart, room: number): { text: string; cut: boolean
  *
  * Each part arrives already read, or as the reason it could not be, and a
  * failure costs one line. What gives way: the offer first, then skill rows from
- * the end, until Home has at least `MIN_HOME_UNITS`; then Home itself. Identity
- * and rules never do.
+ * the end, but only until Home has at least `MIN_HOME_UNITS`; past that it is
+ * Home that is cut, with what is not shown named. Identity and rules never do.
  */
 export const renderInstructions = (args: {
   identity?: WorkspaceIdentity
@@ -703,8 +703,10 @@ export const renderInstructions = (args: {
   const roomFor = () => MAX_INITIALIZE_UNITS - before().length - 2
   if (roomFor() < MIN_HOME_UNITS) hint = ''
   while (roomFor() < MIN_HOME_UNITS && skillRows.length > 0) skillRows.pop()
-  // And the offer also gives way to Home itself: one that would leave Home cut is not made.
-  if (hint && 'content' in args.home && homeSection(args.home, roomFor()).cut) hint = ''
+  // Only that: an offer stands until a review is recorded, and is made only when what it rests
+  // on was measured, so while it stands it is worth more than the tail of a Home whose missing
+  // sections the notice names. Dropping it whenever Home is cut would drop it from every
+  // workspace whose Home is long — the seeded one among them (#219 review).
 
   return [before(), homeSection(args.home, roomFor()).text].join('\n\n')
 }
