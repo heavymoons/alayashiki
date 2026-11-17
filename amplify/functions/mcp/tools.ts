@@ -260,6 +260,9 @@ export const identityQuery = `query Identity($actorId: String) {
 /** The open issues `initialize` lists, newest activity first. */
 export const openIssuesQuery = listPagesDocument
 
+/** The shared skills `initialize` lists (#213): the `Skill:` titles, by the title index. */
+export const skillsQuery = listPagesDocument
+
 /** `Home`, as `initialize` hands it over. */
 export const homeQuery = readPageDocument
 

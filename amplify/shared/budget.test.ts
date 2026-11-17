@@ -9,8 +9,10 @@ import {
   MAX_NAME_BYTES,
   MAX_PAGE_CONTENT_BYTES,
   MAX_RULES_BYTES,
+  MAX_SKILL_LINE_BYTES,
   MAX_WORKSPACE_DESCRIPTION_BYTES,
   OPEN_ISSUES_SHOWN,
+  SKILLS_SHOWN,
 } from './constants'
 import { MAX_PROJECT_SCOPE, descriptionBytes, validateWorkspaceDescription } from './decisions'
 import { HOME_DELIMITER, renderInstructions } from './guidance'
@@ -154,6 +156,47 @@ describe('the caps that make that arithmetic hold', () => {
     expect(MAX_IDENTITY_BYTES + MAX_RULES_BYTES + issues + MAX_HOME_BYTES + around * 3).toBeLessThanOrEqual(
       MAX_INSTRUCTIONS_BYTES,
     )
+  })
+})
+
+/**
+ * The same, with the shared skills at their cap too (#213).
+ *
+ * Every other part at its cap leaves too little room for five skill lines
+ * beside them, so this is the case where something gives way today: `Home`,
+ * which is the one part a reader can fetch again whole. The skills and the
+ * issues are kept, and so are identity and rules.
+ */
+describe('the largest payload, with shared skills listed', () => {
+  const SKILLS = {
+    rows: Array.from({ length: SKILLS_SHOWN }, (_, i) => ({
+      title: `Skill:${i}-${'技'.repeat(60)}`,
+      snippet: `--- name: s${i} description: ${'説明🌸'.repeat(200)} ---`,
+    })),
+    cursor: CURSOR,
+  }
+  const rendered = renderInstructions({ identity: IDENTITY, issues: ISSUES, home: HOME, skills: SKILLS, now: NOW })
+  const lines = rendered.split('\n').filter((line) => line.startsWith('- Skill:'))
+
+  it('fits what a client will carry', () => {
+    expect(bytes(rendered)).toBeLessThanOrEqual(MAX_INSTRUCTIONS_BYTES)
+  })
+
+  it('keeps every skill line inside its cap, every issue, and both continuations', () => {
+    expect(lines).toHaveLength(SKILLS_SHOWN)
+    for (const line of lines) {
+      expect(bytes(line)).toBeLessThanOrEqual(MAX_SKILL_LINE_BYTES)
+      expect(line).not.toContain('�')
+    }
+    for (const row of ISSUES.rows) expect(rendered).toContain(`#${row.issueNumber} `)
+    expect(rendered).toContain(`list_pages({prefix: "Skill:", cursor: "${CURSOR}"})`)
+    expect(rendered).toContain(`list_pages({list: "open_issues", cursor: "${CURSOR}"})`)
+  })
+
+  it('gives Home way first, and keeps identity and rules', () => {
+    expect(rendered).toContain('read_page({title: "Home"})')
+    expect(rendered).toContain('Never store credentials')
+    for (const project of SCOPE) expect(rendered).toContain(project)
   })
 })
 
