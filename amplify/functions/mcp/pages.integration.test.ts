@@ -1,7 +1,7 @@
 import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb'
 import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest'
 
-import { PAGE_FILES_LISTED, WORKSPACE_ID } from '../../shared/constants'
+import { MAX_INITIALIZE_UNITS, PAGE_FILES_LISTED, WORKSPACE_ID } from '../../shared/constants'
 import { SEED_PAGES } from '../../shared/seeds'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
@@ -451,9 +451,19 @@ describe.skipIf(!available)('initialize, against a workspace that has never been
     const { instructions } = response.result
 
     expect(instructions).toContain('ref-mcp-pages')
-    expect(instructions).toContain('read_page({title: "Home"}) before writing here')
+    // Home found, its body not carried, and read at the start of any work — reading included (#216).
+    expect(instructions).toContain(
+      'Its body is not included here: read it with read_page({title: "Home"}) when you start work in this workspace, reading or writing.',
+    )
+    expect(instructions).not.toContain('This workspace has no page titled Home')
     expect(instructions).not.toContain(HOME.split('\n')[0]!)
-    expect(instructions.length).toBeLessThanOrEqual(4_000)
+    // The check before starting work, and where the rest of what is shortened is.
+    expect(instructions).toContain(
+      'Before starting work that changes anything, check list_pages({list: "open_issues"}) in case another agent has it; read-only work need not.',
+    )
+    expect(instructions).toContain('about_workspace() has this in full')
+    expect(instructions).toContain('- Never store credentials, tokens or keys.')
+    expect(instructions.length).toBeLessThanOrEqual(MAX_INITIALIZE_UNITS)
     // And the seeded page is a page like any other.
     expect((await tool<Opened>('read_page', { title: 'Home' })).content).toBe(HOME)
   })
@@ -483,7 +493,7 @@ describe.skipIf(!available)('initialize, offering to reorganise', () => {
     expect(offered).toMatch(/of the 20 most recently changed documents had no page linking them, by keyword tallies that can lag or drift/)
     expect(offered).toContain('This is not a task — if it does not fit, say nothing.')
     expect(offered.indexOf('## Rules, in short')).toBeLessThan(offered.indexOf('## Worth offering'))
-    expect(offered.length).toBeLessThanOrEqual(4_000)
+    expect(offered.length).toBeLessThanOrEqual(MAX_INITIALIZE_UNITS)
 
     const guide = await tool<Opened & { pageId: string }>('read_page', { title: 'Growing the contents' })
     await tool('comment_on_page', { pageId: guide.pageId, body: 'reviewed: leaving the notes as they are for now' })
