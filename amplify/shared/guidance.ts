@@ -572,8 +572,10 @@ const homeSection = (home: HomePart, room: number): { text: string; cut: boolean
     const from = sections.filter((section) => section.start + 1 > shown)
     const within = [...sections].reverse().find((section) => section.start < shown && section.start + 1 <= shown)
     const named = [
-      ...(within && shown < body.length && !from.includes(within) ? [`the rest of "${within.heading}"`] : []),
-      ...from.map((section) => `"${section.heading}"`),
+      // A heading is member-written: quoted as a JSON string, so a quote in it is
+      // escaped and cannot end the name and go on as the server's words (#218 review).
+      ...(within && shown < body.length && !from.includes(within) ? [`the rest of ${JSON.stringify(within.heading)}`] : []),
+      ...from.map((section) => JSON.stringify(section.heading)),
     ]
     // As many names as fit, and how many more: never a list that looks complete when it is not.
     const kept: string[] = []
@@ -582,7 +584,10 @@ const homeSection = (home: HomePart, room: number): { text: string; cut: boolean
       kept.push(name)
     }
     const rest = named.length - kept.length
-    const list = named.length > 0 ? `, in ${[...kept, ...(rest > 0 ? [`${rest} more section${rest === 1 ? '' : 's'}`] : [])].join(', ')}` : ''
+    const list =
+      named.length > 0
+        ? `, in sections with these member-written headings: ${[...kept, ...(rest > 0 ? [`${rest} more section${rest === 1 ? '' : 's'}`] : [])].join(', ')}`
+        : ''
     // Characters as a reader counts them, not UTF-16 units: an emoji is one.
     const characters = (text: string) => Array.from(text).length
     const all = characters(body)

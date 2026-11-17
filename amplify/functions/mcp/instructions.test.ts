@@ -235,7 +235,7 @@ describe('Home', () => {
     expect(instructions.length).toBeLessThanOrEqual(MAX_INITIALIZE_UNITS)
     expect(home).toContain(HOME_END_PART)
     expect(home).not.toContain(HOME_END_WHOLE)
-    expect(home).toMatch(/Not shown: \d+ of Home's \d+ characters, in /)
+    expect(home).toMatch(/Not shown: \d+ of Home's \d+ characters, in sections with these member-written headings: /)
     // The sections it did not reach are named, not assumed unimportant.
     expect(home).toContain('"どこに何を書くか"')
     expect(home).toContain('Read it whole with read_page({title: "Home"}) before relying on this workspace\'s conventions.')

@@ -459,7 +459,7 @@ describe.skipIf(!available)('initialize, against a workspace that has never been
     expect(home).toContain(HOME.split('\n')[0]!)
     expect(home).toContain(HOME_END_PART)
     expect(home).not.toContain(HOME_END_WHOLE)
-    expect(home).toMatch(/Not shown: \d+ of Home's \d+ characters, in /)
+    expect(home).toMatch(/Not shown: \d+ of Home's \d+ characters, in sections with these member-written headings: /)
     expect(home).toContain('Read it whole with read_page({title: "Home"}) before relying on this workspace\'s conventions.')
     expect(instructions).not.toContain('This workspace has no page titled Home')
     // The check before starting work, and where the rest of what is shortened is.
