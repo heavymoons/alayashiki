@@ -141,9 +141,9 @@ than one agent — can be kept as a document titled `Skill:<name>` whose body is
 SKILL.md as it is: frontmatter with `name` and a `description` that says when to
 use it, then the steps.
 
-Every connection lists up to five of them, each by title and the start of its
-description, with a cursor to the rest; the body is read only when a skill fits
-the work. Link the repository or project it is for with `[[repo:…]]` or
+Every connection lists up to five of them, each by title, the page id that opens
+it and the start of its description, with a way on to the rest; the body is read
+only when a skill fits the work. Link the repository or project it is for with `[[repo:…]]` or
 `[[project:…]]` in the body, and `pages_linking` finds it there too.
 
 Work the record shows done more than once is worth keeping as a skill, and a

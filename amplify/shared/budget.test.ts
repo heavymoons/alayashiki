@@ -14,8 +14,9 @@ import {
   OPEN_ISSUES_SHOWN,
   SKILLS_SHOWN,
 } from './constants'
-import { MAX_PROJECT_SCOPE, descriptionBytes, validateWorkspaceDescription } from './decisions'
+import { MAX_PROJECT_SCOPE, descriptionBytes, sealCursor, validateWorkspaceDescription } from './decisions'
 import { HOME_DELIMITER, renderInstructions } from './guidance'
+import { pageTitlePk } from './keys'
 
 /**
  * What the largest input anybody may legitimately supply renders to.
@@ -170,6 +171,7 @@ describe('the caps that make that arithmetic hold', () => {
 describe('the largest payload, with shared skills listed', () => {
   const SKILLS = {
     rows: Array.from({ length: SKILLS_SHOWN }, (_, i) => ({
+      pageId: `0000000${i}-1111-2222-3333-444444444444`,
       title: `Skill:${i}-${'技'.repeat(60)}`,
       snippet: `--- name: s${i} description: ${'説明🌸'.repeat(200)} ---`,
     })),
@@ -210,6 +212,7 @@ describe('the largest payload, with shared skills listed', () => {
 describe('skill rows the budget dropped, with a cursor to the rest', () => {
   const SKILLS = {
     rows: Array.from({ length: SKILLS_SHOWN }, (_, i) => ({
+      pageId: `p-row-${i}`,
       title: `Skill:row-${i}`,
       snippet: `--- name: row-${i} description: ${'Steps for a task done more than once. '.repeat(6)} ---`,
     })),
@@ -355,5 +358,52 @@ describe('a payload larger than the ceiling', () => {
     // Home is still named, and still says where the rest is.
     expect(rendered).toContain(HOME_DELIMITER)
     expect(rendered).toContain('read_page({title: "Home"})')
+  })
+})
+
+/**
+ * A skill whose title is as long as a title may be (#214 review).
+ *
+ * `MAX_NAME_BYTES` is more than a row holds, so the title shown is cut. The
+ * row still carries what opens the page, and the cursor past it, which is
+ * built from that title, is never offered cut short.
+ */
+describe('a skill titled at the name limit', () => {
+  const WORKSPACE_ID = 'ws-default'
+  const PAGE_ID = '01b56bd9-1472-4ee0-8169-236f48cd588e'
+  const TITLE = `Skill:${'長'.repeat(Math.floor((MAX_NAME_BYTES - bytes('Skill:')) / 3))}`
+  // What the title index hands back after the last row: the table key and the index key.
+  const TITLE_CURSOR = sealCursor(IDENTITY.workspaceRef, {
+    workspaceId: WORKSPACE_ID,
+    pageId: PAGE_ID,
+    titlePk: pageTitlePk(WORKSPACE_ID, 'document'),
+    normalizedTitle: TITLE.toLowerCase(),
+  })
+  const rendered = renderInstructions({
+    identity: IDENTITY,
+    issues: { rows: [], cursor: null },
+    home: { content: 'Home' },
+    skills: { rows: [{ pageId: PAGE_ID, title: TITLE, snippet: '--- name: long description: Steps. ---' }], cursor: TITLE_CURSOR },
+    now: NOW,
+  })
+  const line = rendered.split('\n').find((text) => text.startsWith('- Skill:'))!
+
+  it('is a title the rest of the system would accept, and a cursor longer than its line allows', () => {
+    expect(bytes(TITLE)).toBeLessThanOrEqual(MAX_NAME_BYTES)
+    expect(bytes(TITLE)).toBeGreaterThan(MAX_NAME_BYTES - 4)
+    expect(bytes(TITLE_CURSOR)).toBeGreaterThan(MAX_ISSUE_CONTINUATION_BYTES)
+  })
+
+  it('shows the title cut to its row, and the page id whole, so the row still opens the skill', () => {
+    expect(bytes(line)).toBeLessThanOrEqual(MAX_SKILL_LINE_BYTES)
+    expect(line).not.toContain(TITLE)
+    expect(line).toContain(`(pageId: ${PAGE_ID})`)
+    expect(line).not.toContain('�')
+    expect(rendered).toContain('read_page({pageId})')
+  })
+
+  it('offers the listing from the start rather than a cursor cut short', () => {
+    expect(rendered).toContain('- … more: list_pages({prefix: "Skill:"})')
+    expect(rendered).not.toContain('cursor: "!')
   })
 })

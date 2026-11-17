@@ -179,7 +179,7 @@ const openIssuesFor = async (caller: ToolContext): Promise<IssuesPart> => {
   }
 }
 
-type SkillSummary = { title: string; status: string; snippet?: string | null }
+type SkillSummary = { pageId: string; title: string; status: string; snippet?: string | null }
 
 /**
  * The shared skills (#213): `Skill:` documents by title, from the title index,
