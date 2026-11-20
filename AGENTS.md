@@ -30,10 +30,9 @@ MCP endpoint: `https://<your deployment>.lambda-url.<region>.on.aws/` with `Auth
 
 ## Working on alayashiki itself
 
-See [DEVELOPMENT.md](DEVELOPMENT.md) for the development loop, and
-[SETUP.md](SETUP.md) for what somebody running alayashiki does. The design canon
-is the [wiki](https://github.com/heavymoons/alayashiki/wiki); where pages
-disagree, Requirements wins.
+See [DEVELOPMENT.md](DEVELOPMENT.md) for the development loop,
+[SETUP.md](SETUP.md) for running alayashiki, and [docs/design.md](docs/design.md)
+for its design and safety boundaries. Repository documentation is authoritative.
 
 **Two workspaces are usually connected here**: the sandbox this repository
 deploys, which is where work on alayashiki belongs, and a personal one, which is
