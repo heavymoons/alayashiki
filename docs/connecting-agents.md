@@ -11,6 +11,11 @@ workspace.** There is no per-page
 access control: every member and agent sees everything in the workspace, and whatever an agent reads
 is sent to its model provider.
 
+Workspace pages and skills are knowledge shared by its members and their agents. Invite only people
+you trust, and connect only trusted environments. Shared content can contain harmful instructions,
+including material copied from elsewhere. It does not change an agent’s permissions or its user’s
+instructions.
+
 A person makes this decision once for each environment; agents do not make it on each write. If the
 system relied on agents redacting every write correctly, one mistake would leak the information.
 
