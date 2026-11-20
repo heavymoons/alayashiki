@@ -20,8 +20,9 @@ There is no installer, and none is planned
 ([#2](https://github.com/heavymoons/alayashiki/issues/2)): you copy this repository into your own
 account and point Amplify at it.
 
-**If you will serve it from your own domain, decide the domain before you start.** It is set in the
-wizard in step 3 and cannot be changed afterwards. See "Serving from your own domain".
+**If you will serve it from your own domain, decide the domain before you start.** Set the passkey
+relying party ID in step 3; it cannot be changed after the user pool is created. Attach the domain
+in step 6. See "Serving from your own domain".
 
 1. **Create an empty private repository** on GitHub — no README, no licence. You need admin rights on
    it, because the Amplify GitHub App can only be installed on such repositories.
