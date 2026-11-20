@@ -442,7 +442,7 @@ describe.skipIf(!available)('a summary posted with the write (#131), through the
 })
 
 describe.skipIf(!available)('initialize, against a workspace that has never been connected to', () => {
-  it('seeds the pages, and carries as much of Home as fits and names the rest, inside what a client keeps', async () => {
+  it('seeds the pages, and carries the seeded Home whole, inside what a client keeps', async () => {
     const response = (await dispatch(
       { jsonrpc: '2.0', id: (ids += 1), method: 'initialize', params: {} },
       caller,
@@ -452,21 +452,29 @@ describe.skipIf(!available)('initialize, against a workspace that has never been
     const { instructions } = response.result
 
     expect(instructions).toContain('ref-mcp-pages')
-    // Home carried as far as it fits, behind its line, and the rest named (#218). The seeded Home
-    // is longer than the room a connection leaves it, so it is the cut that is held here.
+    // Home behind its line (#218). The seeded Home is short enough to arrive whole (#221): it is
+    // what says the wiki's conventions are examples. A Home too long to fit is cut, which
+    // instructions.test.ts holds.
     const home = instructions.slice(instructions.indexOf('## Home'))
-    expect(instructions.indexOf('## Rules, in short')).toBeLessThan(instructions.indexOf(HOME_START))
-    expect(home).toContain(HOME.split('\n')[0]!)
-    expect(home).toContain(HOME_END_PART)
-    expect(home).not.toContain(HOME_END_WHOLE)
-    expect(home).toMatch(/Not shown: \d+ of Home's \d+ characters, in sections with these member-written headings: /)
-    expect(home).toContain('Read it whole with read_page({title: "Home"}) before relying on this workspace\'s conventions.')
+    expect(instructions.indexOf('## What the server does')).toBeLessThan(instructions.indexOf(HOME_START))
+    expect(home).toContain(HOME.trimEnd())
+    expect(home).toContain(HOME_END_WHOLE)
+    expect(home).not.toContain(HOME_END_PART)
     expect(instructions).not.toContain('This workspace has no page titled Home')
-    // The check before starting work, and where the rest of what is shortened is.
+    // The open issues as a count, and where they are listed.
     expect(instructions).toContain(
-      'Before changing anything, check list_pages({list: "open_issues"}): another agent may have it. Read-only work need not.',
+      'list_pages({list: "open_issues"}) shows them, before changing anything, in case another agent has it.',
     )
-    expect(instructions).toContain('about_workspace(): all of this, and each rule below, in full.')
+    // Never connected to is not empty: the describes above wrote this workspace's documents, and
+    // whether the offer to reorganise is made rests on what they measure to (#187) — which the
+    // describe below holds, making it and quieting it. Here only that, if made, it is the
+    // server's own offer, before Home, and Home still arrives whole beside it (#219 review).
+    const offer = instructions.indexOf('## Worth offering')
+    if (offer >= 0) {
+      expect(offer).toBeLessThan(instructions.indexOf(HOME_START))
+      expect(instructions).toContain('This is not a task — if it does not fit, say nothing.')
+    }
+    expect(instructions).toContain('about_workspace(): all of this, and each line below, in full.')
     expect(instructions).toContain('- Never store credentials, tokens or keys.')
     expect(instructions.length).toBeLessThanOrEqual(MAX_INITIALIZE_UNITS)
     // And the seeded page is a page like any other.
@@ -497,7 +505,7 @@ describe.skipIf(!available)('initialize, offering to reorganise', () => {
     expect(offered).toContain('## Worth offering')
     expect(offered).toMatch(/of the 20 most recently changed documents had no page linking them, by keyword tallies that can lag or drift/)
     expect(offered).toContain('This is not a task — if it does not fit, say nothing.')
-    expect(offered.indexOf('## Rules, in short')).toBeLessThan(offered.indexOf('## Worth offering'))
+    expect(offered.indexOf('## What the server does')).toBeLessThan(offered.indexOf('## Worth offering'))
     expect(offered.length).toBeLessThanOrEqual(MAX_INITIALIZE_UNITS)
 
     const guide = await tool<Opened & { pageId: string }>('read_page', { title: 'Growing the contents' })
@@ -516,7 +524,7 @@ describe.skipIf(!available)('initialize, offering to reorganise', () => {
     try {
       const instructions = await connect()
       expect(instructions).not.toContain('## Worth offering')
-      expect(instructions).toContain('## Rules, in short')
+      expect(instructions).toContain('## What the server does')
       expect(spy.mock.calls.some(([line]) => String(line).includes('mcp.hint_failed'))).toBe(true)
     } finally {
       spy.mockRestore()
@@ -548,7 +556,7 @@ describe.skipIf(!available)('initialize, offering to reorganise', () => {
       // in instructions.test.ts, where a late one cannot hide in this room.
       expect(Date.now() - began).toBeLessThan(10_000)
       expect(instructions).not.toContain('## Worth offering')
-      expect(instructions).toContain('## Rules, in short')
+      expect(instructions).toContain('## What the server does')
       expect(signals).toHaveLength(1)
       expect(signals[0]!.aborted).toBe(true)
       expect(spy.mock.calls.some(([line]) => String(line).includes('mcp.hint_failed') && String(line).includes('"abandoned":true'))).toBe(true)

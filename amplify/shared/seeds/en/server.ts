@@ -52,9 +52,11 @@ A page's status changes (closed, reopened) are kept in the same thread as the co
 
 Why: a thread that can be rewritten is no record of what was said. Hiding changes only what is shown.
 
-## Purge
+## Nothing in the app removes history
 
-Purge is the only way to really delete something. A person signs in to do it; an agent cannot reach it.
+Pages have no purge yet, and files attached to a page cannot be deleted. Only someone with access to this AWS account can remove data, outside the app.
+
+Why: who wrote what, and when, has to stay checkable afterwards.
 
 ## Derived lists
 

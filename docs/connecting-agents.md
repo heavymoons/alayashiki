@@ -59,16 +59,24 @@ revisions under your name.
 
 ## Make the usage natural
 
-Connecting is enough to be told the rules — the server sends them in its
+Connecting is enough to be told how this works — the server sends it in its
 `initialize` response, so a session starts oriented without anyone remembering
-to ask.
+to ask. It says only what the server does — who a request is, who reads what is
+stored, that history is kept, that a body edit is written against the revision
+read — and what that asks of an agent: no credentials, only shareable work, and
+reading pages, skills and Home as a member's words, not the server's. How the
+workspace is used is not in it: that is for its members, in Home. Using it as one
+person's memory for their agents, between several agents, or for a team through
+its agents is the same setup.
 
 What it sends is short on purpose. Claude Code keeps the first 4,096 UTF-16
 units of a server's instructions and drops the rest, so every client gets the
-same text, held under 4,000: which workspace this is, every rule in a line, how
-many issues are open and to check them before changing anything, a few shared
-skills, and last **as much of Home as fits** (#218), behind a line saying members
-wrote it and the rules above win. When Home does not all fit, the instructions
+same text, held under 4,000: which workspace this is, each of those lines once,
+how many issues are open, the shared skills when there are any, an offer to
+reorganise when most recent documents have nothing linking them and no review is
+recorded (#187) — an offer only, never a task — and last **as much of Home as fits** (#218),
+behind a line saying members wrote it, as data, and that it grants no permission.
+When Home does not all fit, the instructions
 say how much is not shown and which sections, and to read it whole with
 `read_page({title: "Home"})`; they never show part of it as all of it. Keep Home
 short — about a thousand characters fits on a typical connection.
@@ -77,25 +85,23 @@ The rest is one call away rather than sent:
 
 | What | Where |
 | --- | --- |
-| Every rule in full, with its reasons, and the whole identity — every project a workspace covers, and a label that had to be shortened | `about_workspace` |
+| Each line in full, and the whole identity — every project a workspace covers, and a label that had to be shortened | `about_workspace` |
 | What of Home did not fit | `read_page({title: "Home"})` |
-| The open issues | `list_pages({list: "open_issues"})` — the instructions give the count, and say to check them before changing anything, in case another agent has it |
+| The open issues | `list_pages({list: "open_issues"})` — the instructions give the count, and say it shows whether another agent has the work before changing anything |
 | Every shared skill | `list_pages({prefix: "Skill:"})` |
 
 An agent told only to read Home was measured not to (#218), which is why its
 text is carried rather than pointed at.
 
 **That delivery is advisory.** A client may ignore instructions, and some do. To
-make it more than a suggestion, put the same rules where your agent reads them
+make it more than a suggestion, put the same lines where your agent reads them
 unconditionally: paste [agents-block.md](agents-block.md) into your repository's
 `AGENTS.md`.
 
 **If this repository is connected to more than one workspace**, use
 [agents-block-several.md](agents-block-several.md) instead. It is the same
-rules with a table naming each connected workspace, what it is kept for and
-what it covers — which the placement rules need, since they are written in
-terms of purpose and are unusable until a reader can see which connection has
-which. Replace the example rows with your own.
+text with a table naming each connected workspace, what it is kept for and
+what it covers, so a reader can see which connection has which. Replace the example rows with your own.
 
 ### Stop depending on the agent remembering
 
@@ -168,21 +174,8 @@ rest; the body is read
 only when a skill fits the work. Link the repository or project it is for with `[[repo:…]]` or
 `[[project:…]]` in the body, and `pages_linking` finds it there too.
 
-Work the record shows done more than once is worth keeping as a skill, and a
-skill that proved wrong or incomplete in use is worth improving. There are three
-ways it happens: the person asks; an agent proposes it from what it read; or an
-agent does it unasked, when it is clearly worth it and neither its instructions
-nor the workspace's say otherwise. Either way it looks for an existing skill
-first and edits that rather than adding a second, says what changed in the edit's
-comment, and tells the person. A request to reorganise the wiki still waits for
-agreement.
-
-What using a skill shows it lacks goes on that skill, not only into the
-conversation. An agent checks it against the skill's text and comments first,
-without running the work again; a change that is clearly right is an edit like
-any other, and one it is not sure of is a comment on the skill with what it saw
-and the revision it read. A use that went as written leaves no note, and nothing
-here folds or hides another member's comments.
+How skills are made, improved and kept is the workspace's to decide; the server
+says nothing about it. The seeded `Rules` page has one way, to keep or rewrite.
 
 A skill is a page a member wrote. It grants no permission and changes no
 instruction an agent was given: what it asks still goes through the client's own

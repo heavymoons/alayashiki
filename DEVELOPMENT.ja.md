@@ -46,7 +46,7 @@ pnpm build    # next build。Amplify Hosting が配信する、サーバーで�
 なく、[amplify.yml](amplify.yml) がそれを Amplify Hosting に渡して動かします。`pnpm build` と `pnpm lint` は
 `amplify_outputs.json` を読みます。sandbox が書き出しますが、無いときは [CI](#ci) と同じように
 [.github/ci/outputs.json](.github/ci/outputs.json) をその場所にコピーします。Web UI のサーバー側がしてよい
-ことは [README](README.ja.md#構成) にあります。呼び出した人自身のトークンで、誰が尋ねているかを読むことだけです。
+ことは [下の「構成と、アクセスが決まる場所」](#構成とアクセスが決まる場所) にあります。呼び出した人自身のトークンで、誰が尋ねているかを読むことだけです。
 
 ## データベースを必要とするテスト
 
@@ -316,6 +316,46 @@ User Pool が呼ぶ関数は data 参照を持たない形で auth スタック�
 これは設計そのものとも一致します。書き込みは data API を通り、トリガーは MCP ハンドラと同じく
 その API のクライアントである、という形です。
 
+## 構成と、アクセスが決まる場所
+
+```text
+amplify/
+  auth/          Cognito と、bootstrap を予約・確定する2つのトリガー
+  data/          スキーマ: 14 model とその index。生成operationは持たない
+  shared/        index キーの生成関数とデプロイ定数。全 Lambda が共有する
+src/app/         Web UI。Amplify Hosting がサーバーで描画する Next.js アプリ
+src/middleware.ts  セッションの無いリクエストをサインインの画面へ送る
+```
+
+**Web サーバーは「誰が尋ねているか」を読み、「何をしてよいか」は data API が決めます。** Web UI がサーバーで
+することは2つで、どちらも呼び出した人自身の Cognito トークン（cookie にあるもの）で行います。middleware
+はセッションがあることを確かめ、ルートの layout は data API に呼び出した人が誰かを尋ねます（`getViewer`。
+その人の member 行、role、言語）。サーバーは自分の credentials を持たず、ほかのデータを取りに行かず、
+アクセスの判断もしません。ブラウザは Cognito トークンを、ページから読める cookie（`httpOnly` ではない）
+に持ちます。AWS credentials は持ちません。
+
+**ある操作をしてよいかは、1か所で決まります。data API の resolver です。** Web UI からでもエージェント
+からでも、データの操作はすべて同じ AppSync API に届きます。resolver は呼び出した人の `Member` 行を読み、
+active であることと、その操作をしてよいことを確かめます。2つの呼び出し側は、届き方が違います。
+
+- **Web UI** は、ブラウザから、その人の Cognito トークンで AppSync を直接呼びます。
+- **MCP エンドポイント**（`amplify/functions/mcp`、Lambda Function URL）は、まず入口で、DynamoDB を見て
+  呼び出し側を確かめます。API キーのハッシュが、失効しておらず期限も切れていないキーを指すこと、
+  そのキーの member が active であることです。満たさない要求はそこで拒み、ほかのどこにも届きません。
+  `ping` や `tools/list` のようなプロトコルそのもののメッセージは、その入口で AppSync を使わずに答えます。
+  ツールの呼び出しは、関数自身の IAM role で署名して AppSync へ進み、キーの持ち主の member を
+  `actorId` で名指しします。
+
+誰の要求かは、resolver が AppSync から渡される identity で決めます（`amplify/shared/decisions.ts` の
+`attributedActor`）。Cognito の呼び出し側ならトークンの subject で、`actorId` の引数は捨てます。IAM で
+認証された呼び出し側には subject が無いので、`actorId` の引数をそのまま受け取ります。どの role が署名したかは、
+resolver では確かめません。そもそもどの IAM principal が API に届けるかは IAM が決めます。スキーマが
+許しているのは、query と mutation を許された MCP の関数と、mutation を許された2つの Cognito トリガーです。
+トリガーの分は、`amplify/backend.ts` が明示的な deny で、それぞれが呼ぶフィールドだけに絞っています
+（`amplify/auth/trigger-operations.ts`）。同じ AWS アカウントの中で、
+この API への `appsync:GraphQL` を許された principal なら、同じような呼び出しに署名できます。
+その先は、resolver が人に対するのと同じように判断します。
+
 ## MCP の面
 
 エージェントは [amplify/functions/mcp/](amplify/functions/mcp/) から alayashiki に届き、#127 から先は
@@ -335,10 +375,11 @@ GraphQL フィールド1つに対応し、[tools.ts](amplify/functions/mcp/tools
   `PAGE_FIELDS_CARRYING_LATELY` です。作業中にエージェントがするページの書き込み4つと、`pagesLinking`。
   `tools.test.ts` が `MCP_DOCUMENTS` を歩いて、この一覧と、それを選ぶ文書とを揃えます。
 - **`initialize`** は最初に `seedPages` を呼び、その答えがどうでも先へ進みます（ログは
-  `mcp.seed_failed`）。次に、自己紹介、開いている issue、共有スキル、`Home` の有無を並べて読みます。
-  instructions はすべての短縮形です（#216）。自己紹介、[guidance.ts](amplify/shared/guidance.ts) の各規則の
-  短縮形、開いている issue の数、いくつかのスキル、最後に入るだけの Home（入らない分は示す、#218）を、Claude Code が保持する 4,096 未満の
-  `MAX_INITIALIZE_UNITS`（UTF-16 単位）に収めます。規則の全文と完全な自己紹介は `about_workspace`、Home は
+  `mcp.seed_failed`）。次に、自己紹介、開いている issue、共有スキル、整理の提案が拠る survey の2項目（#187）、`Home` の有無を並べて読みます。
+  instructions はすべての短縮形です（#216）。自己紹介、[guidance.ts](amplify/shared/guidance.ts) の各行の
+  短縮形（サーバーがしていることと、それが求めること。workspace の使い方は Home のものなので含めない、#221）、
+  開いている issue の数、共有スキルがあればその一覧、提案があればその提案、最後に入るだけの Home（入らない分は示す、#218）を、Claude Code が保持する 4,096 未満の
+  `MAX_INITIALIZE_UNITS`（UTF-16 単位）に収めます。各行の全文と完全な自己紹介は `about_workspace`、Home は
   `read_page` で読みます。読めなかったものは、その節が1行でそう書きます。
 - **メンバーが書いた文字列を1行で出すとき**——instructions の表示名とスキルのタイトル、フックのタイトルと
   snippet——は [content.ts](amplify/shared/content.ts) の `oneLine` を通します。フックは単独で

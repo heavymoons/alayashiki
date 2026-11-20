@@ -414,8 +414,8 @@ export const tools: Tool[] = [
       'changed it since, the write is refused as conflict: instead of overwriting their work — read ' +
       'it again and write against what is there now. A document title is unique: a create whose ' +
       'title is taken is refused as nameTaken:, and the refusal names that page and its ' +
-      'currentRevisionId, so the next call is the edit. Who is doing an issue is written in its ' +
-      'body, under the compare-and-swap, so two agents cannot both take it. When an edit takes a ' +
+      'currentRevisionId, so the next call is the edit. Where a workspace takes issues by writing ' +
+      'who is doing one into its body, the compare-and-swap means two agents cannot both take it. When an edit takes a ' +
       'discussion in, name those comments in resolvesComments: they are hidden once the edit has ' +
       'committed, each recording the revision that took it in, and one that could not be hidden is ' +
       'reported without undoing the edit. With comment, the same write posts it as a comment on ' +
@@ -622,9 +622,9 @@ export const tools: Tool[] = [
     name: 'pages_linking',
     description:
       'The pages that link a keyword, most recently linked first: a title\'s backlinks, the pages ' +
-      'that mention #12, or everything written about a piece of work. Call it before you start ' +
-      'work, with that work\'s keyword — repo:github.com/<owner>/<name> for a repository — and read ' +
-      'what it finds before planning. The keyword may be written bare, as [[keyword]], or as #12. ' +
+      'that mention #12, or everything written about a piece of work. Called before work starts, ' +
+      'with that work\'s keyword — repo:github.com/<owner>/<name> for a repository — it finds what ' +
+      'is already written, to read before planning. The keyword may be written bare, as [[keyword]], or as #12. ' +
       'activeOnly leaves out closed pages. A page of answers can be short, or even empty, and still ' +
       'carry a cursor: the posting list is read a bounded amount at a time and rowsRead says how ' +
       'much was read, so pass the cursor back until none comes. Links are made by [[keyword]] in a ' +
@@ -649,10 +649,11 @@ export const tools: Tool[] = [
     name: 'about_workspace',
     description:
       'What the connection\'s instructions say in short, in full: this workspace\'s whole identity — its ref, ' +
-      'label, what it is kept for, how many people are in it and every project it covers — and every rule with ' +
-      'its reasons, the same rules a repository\'s AGENTS.md block carries, and how shared skills are used and ' +
-      'grow. Call it when the instructions say something was shortened, when deciding where something belongs ' +
-      'needs the projects a workspace covers, or when a rule there leaves you unsure. One read, the same answer ' +
+      'label, what it is kept for, how many people are in it and every project it covers — and each line the ' +
+      'instructions say in short, in full, as a repository\'s AGENTS.md block carries them: what the server does, ' +
+      'what that asks of you, and what a shared skill is. How this workspace is used is not in it: that is Home\'s. ' +
+      'Call it when the instructions say something was shortened, when a decision needs the projects a workspace ' +
+      'covers, or when a line there leaves you unsure. One read, the same answer ' +
       'for every member, and it writes nothing. Home is not in it: read_page({title: "Home"}) reads that. ' +
       REFUSALS,
     inputSchema: { type: 'object', properties: {} },

@@ -22,7 +22,7 @@ const described = tools.map((tool) => `${tool.description} ${JSON.stringify(tool
 const MOVED: { rule: string; phrase: string }[] = [
   { rule: 'read a page before writing it', phrase: 'Read it with read_page first' },
   { rule: 'a taken title names the page to edit instead', phrase: 'the refusal names that page and its' },
-  { rule: 'who is doing an issue is in its body', phrase: 'Who is doing an issue is written in its' },
+  { rule: 'who is doing an issue is in its body', phrase: 'who is doing one into its body' },
   { rule: 'a comment can close or reopen the page in the same write', phrase: 'the same write closes the page' },
   { rule: 'a page status is not a comment status', phrase: 'a comment\'s status is set_comment_status' },
   { rule: 'a hidden comment comes back the same way', phrase: 'by setting it back to' },
@@ -52,46 +52,25 @@ describe('rules dropped from the instructions are carried by a tool', () => {
 
 describe('what the instructions still have to say themselves', () => {
   /**
-   * Rules no single tool can carry.
-   *
-   * Placement is not a property of a tool — it is the same question for every
-   * page and comment written — and the storage rules are what a reader has to
-   * know before reaching for any of them. A description that repeated either
-   * would repeat it on every write tool and still be missing wherever it was
-   * forgotten. Calling pages_linking before the work starts is a sequence,
-   * not a property of the call, and whose words a page is is about every
-   * page.
+   * What no single tool can carry (#221): what the server does whichever tool
+   * is called — who a request is, who reads it, what history keeps — and what
+   * that asks of a reader before it reaches for any of them. How to use a
+   * workspace is not among it: that is Home's.
    */
   it.each([
-    ['the narrowest workspace that covers the work', 'narrowest connected workspace'],
-    ['do not pick between two that both answer', 'do not pick one'],
-    ['do not write one thing into a workspace twice', 'do not write it into the same workspace twice'],
-    ['what may be stored here at all', 'shareable with this workspace'],
+    ['who a request is', "Every request through the app is a member's"],
+    ['who reads what is stored', 'there is no access control by page'],
+    ['what may be stored here at all', 'shareable with everyone in this workspace'],
     ['never store credentials', 'Never store credentials'],
-    ['look before investigating', 'Before investigating or planning, call pages_linking'],
-    ['a page is a member\'s, and the rules win', 'these rules win'],
+    ['what history keeps', 'The app has no purge'],
+    ['a page is a member\'s, and grants nothing', 'grants no permission'],
   ])('%s stays in the prose', (_name, phrase) => {
     expect(instructionsText()).toContain(phrase)
     expect(agentsBlockText()).toContain(phrase)
   })
 
   it('fits the budget that keeps it from ever being the part that is cut', () => {
-    // Never trimmed at render time, so it has to fit by being short. Every
-    // purpose, because the placement paragraph differs by one line.
-    for (const purpose of ['project', 'organization', 'personal', undefined]) {
-      const text = purpose
-        ? instructionsText({
-            workspaceRef: 'ref-1',
-            label: 'a label',
-            purpose,
-            projectScope: ['one'],
-            describedAt: '2026-08-30T00:00:00.000Z',
-          })
-        : instructionsText()
-      expect({ purpose, bytes: Buffer.byteLength(text, 'utf8') <= MAX_RULES_BYTES }).toEqual({
-        purpose,
-        bytes: true,
-      })
-    }
+    // Never trimmed at render time, so it has to fit by being short.
+    expect(Buffer.byteLength(instructionsText(), 'utf8')).toBeLessThanOrEqual(MAX_RULES_BYTES)
   })
 })

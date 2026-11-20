@@ -48,7 +48,7 @@ normalization, the inline-storage boundary — and the backend definition's type
 [amplify.yml](amplify.yml) hands to Amplify Hosting to run — not a set of static files. It and
 `pnpm lint` read `amplify_outputs.json`: a sandbox writes one, and without one copy
 [.github/ci/outputs.json](.github/ci/outputs.json) into place as [CI](#ci) does. What the server
-side of the web UI may do is in the [README](README.md#layout): read who is asking, with their own
+side of the web UI may do is in the [layout below](#layout-and-where-access-is-decided): read who is asking, with their own
 token, and nothing more.
 
 ## Tests that need a database
@@ -340,6 +340,47 @@ the user pool invokes belongs in the auth stack without data references.
 This is also what the design asks for on its own terms: writes go through the data API, and a
 trigger is a client of it in the same way the MCP handler will be.
 
+## Layout, and where access is decided
+
+```text
+amplify/
+  auth/          Cognito, and the two triggers that claim and complete the bootstrap
+  data/          the schema: fourteen models, their indexes, no generated operations
+  shared/        index key builders and deployment constants, shared by every Lambda
+src/app/         the web UI, a Next.js app that Amplify Hosting renders on the server
+src/middleware.ts  sends a request with no session to the sign-in page
+```
+
+**The web server reads who is asking; the data API decides what they may do.** On the server the
+web UI does two things, both with the caller's own Cognito token from their cookies: the middleware
+checks that there is a session, and the root layout asks the data API who the caller is
+(`getViewer`: their member row, role and language). It has no credentials of its own, fetches no
+other data and makes no access decision. The browser holds the Cognito tokens in cookies the page
+can read (not `httpOnly`), and never AWS credentials.
+
+**What an operation may do is decided in one place: the data API's resolvers.** Every data
+operation, from the web UI or from an agent, reaches the same AppSync API, and its resolver reads
+the caller's `Member` row and checks that they are active and allowed to do this. The two callers
+arrive differently:
+
+- **The web UI** calls AppSync directly from the browser with the person's Cognito token.
+- **The MCP endpoint** (`amplify/functions/mcp`, a Lambda Function URL) checks the caller at its
+  door first, against DynamoDB: the API key's hash must name a key that is neither revoked nor
+  expired, and its member must be active. A request that fails is refused there and reaches nothing
+  else. Messages of the protocol itself, such as `ping` and `tools/list`, are answered at that
+  door without AppSync. A tool call goes on to AppSync signed with the function's own IAM role,
+  naming the key's member as `actorId`.
+
+Whose request it is, the resolvers take from the identity AppSync hands them
+(`attributedActor` in `amplify/shared/decisions.ts`). For a Cognito caller it is the token's subject,
+and any `actorId` argument is ignored. For an IAM-authorized caller, which has no subject, the
+`actorId` argument is taken as given; the resolver does not check which role signed. Which IAM
+principals can reach the API at all is decided by IAM: the schema grants the MCP function queries and
+mutations, and the two Cognito triggers mutations, which `amplify/backend.ts` narrows with an
+explicit deny to the fields each one calls (`amplify/auth/trigger-operations.ts`); any principal in
+the same AWS account allowed `appsync:GraphQL` on this API could sign such a call too.
+From there the resolver decides as it does for a person.
+
 ## The MCP surface
 
 An agent reaches alayashiki through [amplify/functions/mcp/](amplify/functions/mcp/), and since
@@ -360,12 +401,15 @@ name. `seedPages` is a field and not a tool: `initialize` calls it.
   and `pagesLinking`. `tools.test.ts` walks `MCP_DOCUMENTS` and holds that list and the documents
   that select the block together.
 - **`initialize`** calls `seedPages` first and goes on whatever it answers (`mcp.seed_failed` in
-  the log), then reads the identity, the open issues, the shared skills and whether `Home` is there,
-  side by side. The instructions are the short form of everything (#216): the identity, each rule
-  in [guidance.ts](amplify/shared/guidance.ts) in its short form, how many issues are open, a few
-  skills, and last as much of Home as fits, saying what of it is not shown (#218), inside `MAX_INITIALIZE_UNITS` UTF-16 units — under the
-  4,096 Claude Code keeps. The full rules and the whole identity are `about_workspace`; Home is
-  `read_page`. A read that fails costs one line, which says so.
+  the log), then reads the identity, the open issues, the shared skills, the two survey steps the
+  offer to reorganise rests on (#187), and whether `Home` is there, side by side.
+  The instructions are the short form of everything (#216): the identity, each line in
+  [guidance.ts](amplify/shared/guidance.ts) in its short form — what the server does and what that
+  asks, and nothing about how to use a workspace, which is Home's (#221) — how many issues are
+  open, the shared skills when there are any, the offer when there is one, and last as much of Home as fits, saying what of it is not shown (#218), inside
+  `MAX_INITIALIZE_UNITS` UTF-16 units — under the 4,096 Claude Code keeps. The lines in full and
+  the whole identity are `about_workspace`; Home is `read_page`. A read that fails costs one line,
+  which says so.
 - **Member-written strings printed as one line** — labels and skill titles in the instructions, titles and
   snippets in the hook — go through `oneLine` in [content.ts](amplify/shared/content.ts), and the
   hook carries a copy of it because it is installed on its own (#113). Titles themselves are one

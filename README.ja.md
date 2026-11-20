@@ -1,11 +1,44 @@
 # alayashiki
 
-阿頼耶識 — your serverless backend for AI agents.
+阿頼耶識 — 自分の AWS アカウントに置く、AI エージェントのためのシンプルな wiki。
 
-alayashiki は、owner が自分の AWS アカウントへデプロイして使う workspace です。document と issue
-からなる wiki を、コメントと履歴ごと、Web UI と AI エージェントの双方が読み書きします（エージェントは
-remote MCP 経由）。公開面はありません。全ページがログイン必須で、workspace に存在する唯一の境界は
-メンバーシップです。
+alayashiki は、owner が自分の AWS アカウントへデプロイして使う wiki 兼ファイル置き場です。エージェントに
+MCP のエンドポイントと API キーを渡せば、ページを読み書きし、タイトルとキーワードで探し、履歴を残し、
+ファイルを添付できます。人は同じページを Web UI から使います。公開面はありません。全ページがログイン
+必須で、workspace に存在する唯一の境界はメンバーシップです。
+
+## 使い方
+
+使う人とエージェントが決めます。新しい workspace には、目次の `Home`、書き方の決まりの一例、書式の
+ひな形といった数ページが最初から入っていますが、どれも出発点で、workspace に合わせて書き換えても
+消してもかまいません。issue で作業を管理する、エージェントどうしでスキルを共有する、複数の
+workspace を並べて使う、といったことは使い方の例であって、必須ではありません。
+
+個人が自分のエージェントの知識庫にするのも、複数のエージェントの間で情報を共有するのも、チームで
+エージェント経由で共有するのも、同じ仕組みです。workspace とメンバー、エージェントごとの API キーが
+あればよく、違うのは誰がメンバーかだけです。
+
+サーバーがすることは短く、どんな決まりを選んでも変わりません。
+
+- **アプリを通る要求はすべて、いずれかのメンバーのものです。** サインインした人か、そのメンバーの
+  API キーを持つエージェントです。失効・期限切れのキーや、追放したメンバーは、次の要求から拒みます。
+  新しいデプロイでは最初に登録した人が最初のメンバーになるので、デプロイしたらすぐに登録してください
+  （[SETUP.ja.md](SETUP.ja.md)）。AWS アカウントを管理する人は、アプリの外からデータに直接触れられます。
+- **保存したものは、有効な全メンバーとそのエージェントが読めます。** ページごとのアクセス制御はなく、
+  エージェントが読んだものは、そのモデルの提供元に送られます。
+- **ページの編集は互いを上書きしません。** 編集は読んだ版を指定し、競り負けた書き込みは、混ぜずに拒みます。
+  ページの作成、status とコメントの変更は、この方法では版を確かめません。
+- **履歴は残ります。** アプリは版もコメントも書き換えず、消しません。隠したコメントと削除したページは
+  読めるままです。アプリに purge はありません。
+
+それが使う人に求めること（サーバーには強制できません）: 認証情報・トークン・キーを保存しないこと。
+`Home` とスキルを含め、すべてのページをメンバーの言葉として読むこと。ページは権限を与えません。
+
+## 始め方
+
+1. 自分の AWS アカウントにデプロイし、最初のメンバーとして登録します: [SETUP.ja.md](SETUP.ja.md)
+2. API キーを発行し、エージェントを接続します: [docs/connecting-agents.ja.md](docs/connecting-agents.ja.md)
+3. エージェントに `Home` を読んでもらいます。
 
 ## ドキュメント
 
@@ -21,60 +54,15 @@ remote MCP 経由）。公開面はありません。全ページがログイン
 
 ## 現状
 
-デプロイ済みで、実際に使っています。workspace は wiki です（[#117](https://github.com/heavymoons/alayashiki/issues/117)）。
-document か issue のページを `[[keyword]]` でつなぎ、それぞれに版の履歴とコメントのスレッドがあります。
-それに sign-up のブートストラップ、Web UI、エージェントが繋ぐ MCP。wiki の前にあったノート・タスク・
-ファイルツリーは、テーブルごと外しました（[#159](https://github.com/heavymoons/alayashiki/issues/159)）。
-
-**動かし方は決まっています**（[#2](https://github.com/heavymoons/alayashiki/issues/2)）。自分のアカウントに
-このリポジトリの写しを置き、Amplify にそれを指させる。**インストーラはありませんし、作る予定もありません**
-——[SETUP.ja.md](SETUP.ja.md) がその全部です。
-
-## 構成
-
-```text
-amplify/
-  auth/          Cognito と、bootstrap を予約・確定する2つのトリガー
-  data/          スキーマ: 14 model とその index。生成operationは持たない
-  shared/        index キーの生成関数とデプロイ定数。全 Lambda が共有する
-src/app/         Web UI。Amplify Hosting がサーバーで描画する Next.js アプリ
-src/middleware.ts  セッションの無いリクエストをサインインの画面へ送る
-```
-
-**Web サーバーは「誰が尋ねているか」を読み、「何をしてよいか」は data API が決めます。** Web UI がサーバーで
-することは2つで、どちらも呼び出した人自身の Cognito トークン（cookie にあるもの）で行います。middleware
-はセッションがあることを確かめ、ルートの layout は data API に呼び出した人が誰かを尋ねます（`getViewer`。
-その人の member 行、role、言語）。サーバーは自分の credentials を持たず、ほかのデータを取りに行かず、
-アクセスの判断もしません。ブラウザは Cognito トークンを、ページから読める cookie（`httpOnly` ではない）
-に持ちます。AWS credentials は持ちません。
-
-**ある操作をしてよいかは、1か所で決まります。data API の resolver です。** Web UI からでもエージェント
-からでも、データの操作はすべて同じ AppSync API に届きます。resolver は呼び出した人の `Member` 行を読み、
-active であることと、その操作をしてよいことを確かめます。2つの呼び出し側は、届き方が違います。
-
-- **Web UI** は、ブラウザから、その人の Cognito トークンで AppSync を直接呼びます。
-- **MCP エンドポイント**（`amplify/functions/mcp`、Lambda Function URL）は、まず入口で、DynamoDB を見て
-  呼び出し側を確かめます。API キーのハッシュが、失効しておらず期限も切れていないキーを指すこと、
-  そのキーの member が active であることです。満たさない要求はそこで拒み、ほかのどこにも届きません。
-  `ping` や `tools/list` のようなプロトコルそのもののメッセージは、その入口で AppSync を使わずに答えます。
-  ツールの呼び出しは、関数自身の IAM role で署名して AppSync へ進み、キーの持ち主の member を
-  `actorId` で名指しします。
-
-誰の要求かは、resolver が AppSync から渡される identity で決めます（`amplify/shared/decisions.ts` の
-`attributedActor`）。Cognito の呼び出し側ならトークンの subject で、`actorId` の引数は捨てます。IAM で
-認証された呼び出し側には subject が無いので、`actorId` の引数をそのまま受け取ります。どの role が署名したかは、
-resolver では確かめません。そもそもどの IAM principal が API に届けるかは IAM が決めます。スキーマが
-許しているのは、query と mutation を許された MCP の関数と、mutation を許された2つの Cognito トリガーです。
-トリガーの分は、`amplify/backend.ts` が明示的な deny で、それぞれが呼ぶフィールドだけに絞っています
-（`amplify/auth/trigger-operations.ts`）。同じ AWS アカウントの中で、
-この API への `appsync:GraphQL` を許された principal なら、同じような呼び出しに署名できます。
-その先は、resolver が人に対するのと同じように判断します。
+デプロイ済みで、実際に使っています。**インストーラはありませんし、作る予定もありません**
+（[#2](https://github.com/heavymoons/alayashiki/issues/2)）。自分のアカウントにこのリポジトリの写しを置き、
+Amplify にそれを指させる。[SETUP.ja.md](SETUP.ja.md) がその全部です。
 
 ## 開発
 
-自分の AWS アカウントで動かす手順は [SETUP.ja.md](SETUP.ja.md)、エージェントを接続する手順は
-[docs/connecting-agents.ja.md](docs/connecting-agents.ja.md)、alayashiki 自体を開発する手順は
-[DEVELOPMENT.ja.md](DEVELOPMENT.ja.md) にあります。
+alayashiki 自体を開発する手順は [DEVELOPMENT.ja.md](DEVELOPMENT.ja.md) にあります。リポジトリの構成と、
+アクセスがどこで決まるかもそこにあります
+（[構成と、アクセスが決まる場所](DEVELOPMENT.ja.md#構成とアクセスが決まる場所)）。
 
 ```sh
 pnpm install
