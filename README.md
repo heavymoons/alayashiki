@@ -47,7 +47,8 @@ There is no installer, and none is planned
 
 ## Documentation
 
-Documentation lives in this repository. The [Wiki](https://github.com/heavymoons/alayashiki/wiki)
+Documentation lives in this repository. The current design and its safety properties are in
+[docs/design.md](docs/design.md). The [Wiki](https://github.com/heavymoons/alayashiki/wiki)
 is being updated to point here ([#225](https://github.com/heavymoons/alayashiki/issues/225)); some
 of its design pages describe an older version. Work is tracked in
 [Issues](https://github.com/heavymoons/alayashiki/issues).
