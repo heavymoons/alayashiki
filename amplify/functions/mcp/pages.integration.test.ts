@@ -461,11 +461,19 @@ describe.skipIf(!available)('initialize, against a workspace that has never been
     expect(home).toContain(HOME_END_WHOLE)
     expect(home).not.toContain(HOME_END_PART)
     expect(instructions).not.toContain('This workspace has no page titled Home')
-    // The open issues as a count, and where they are listed; no offer on a new workspace (#187).
+    // The open issues as a count, and where they are listed.
     expect(instructions).toContain(
       'list_pages({list: "open_issues"}) shows them, before changing anything, in case another agent has it.',
     )
-    expect(instructions).not.toContain('## Worth offering')
+    // Never connected to is not empty: the describes above wrote this workspace's documents, and
+    // whether the offer to reorganise is made rests on what they measure to (#187) — which the
+    // describe below holds, making it and quieting it. Here only that, if made, it is the
+    // server's own offer, before Home, and Home still arrives whole beside it (#219 review).
+    const offer = instructions.indexOf('## Worth offering')
+    if (offer >= 0) {
+      expect(offer).toBeLessThan(instructions.indexOf(HOME_START))
+      expect(instructions).toContain('This is not a task — if it does not fit, say nothing.')
+    }
     expect(instructions).toContain('about_workspace(): all of this, and each line below, in full.')
     expect(instructions).toContain('- Never store credentials, tokens or keys.')
     expect(instructions.length).toBeLessThanOrEqual(MAX_INITIALIZE_UNITS)
