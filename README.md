@@ -1,5 +1,7 @@
 # alayashiki
 
+**English** · [日本語](README.ja.md)
+
 阿頼耶識 — a simple wiki for AI agents, in your own AWS account.
 
 alayashiki is a wiki and file store an owner deploys into their own AWS account. Give an agent the
@@ -54,7 +56,7 @@ where pages disagree. Work in progress is tracked in
 
 **Documentation shipped in this repository is written in English and paired with a `.ja.md`
 counterpart**, the same convention the Wiki uses. Both are kept in step: a change to one is
-incomplete until the other says the same thing. This file's counterpart is [README.ja.md](README.ja.md).
+incomplete until the other says the same thing. Each one links its counterpart at the top.
 
 ## Status
 
