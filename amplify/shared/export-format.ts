@@ -79,25 +79,59 @@ import { extractKeywords, keywordRefusal } from './wikitext'
  */
 export const FORMAT_VERSION = 4
 
+/**
+ * Version 5 is version 4 with redacted history (#231): a past revision or a
+ * comment whose words were taken out, carried as the record it still is —
+ * `redactedAt`, `redactedByActorId`, and an empty title and body. A version-4
+ * reader would take those fields as unknown and import the empty records as
+ * an edit that blanked a page and a comment hidden with nothing in it, the
+ * redaction lost. Under version 5 that reader refuses the archive instead.
+ *
+ * Written only when the archive holds a redaction; then whether `seedLocale`
+ * is there is what the workspace says, rather than what the version says.
+ */
+export const REDACTION_FORMAT_VERSION = 5
+
 /** Version 3: pages and the files on them (#165), and no seed language. */
 export const FILES_FORMAT_VERSION = 3
 
 /** The version before files were carried (#124), still read as an archive with none. */
 export const PAGES_ONLY_FORMAT_VERSION = 2
 
-/** Every version this reader takes. The export writes `FILES_FORMAT_VERSION` or `FORMAT_VERSION`. */
-export const READABLE_FORMAT_VERSIONS: readonly number[] = [PAGES_ONLY_FORMAT_VERSION, FILES_FORMAT_VERSION, FORMAT_VERSION]
+/**
+ * Every version this reader takes. The export writes `FILES_FORMAT_VERSION`,
+ * `FORMAT_VERSION` or `REDACTION_FORMAT_VERSION`.
+ */
+export const READABLE_FORMAT_VERSIONS: readonly number[] = [
+  PAGES_ONLY_FORMAT_VERSION,
+  FILES_FORMAT_VERSION,
+  FORMAT_VERSION,
+  REDACTION_FORMAT_VERSION,
+]
 
 /** Whether an archive of this version carries `files.json` and the bytes it names. */
 export const carriesFiles = (formatVersion: unknown): boolean =>
-  formatVersion === FILES_FORMAT_VERSION || formatVersion === FORMAT_VERSION
+  formatVersion === FILES_FORMAT_VERSION ||
+  formatVersion === FORMAT_VERSION ||
+  formatVersion === REDACTION_FORMAT_VERSION
 
-/** Whether an archive of this version carries a seed language: version 4 always does, and no other may. */
-export const carriesSeedLocale = (formatVersion: unknown): boolean => formatVersion === FORMAT_VERSION
+/**
+ * Whether an archive of this version may carry a seed language: version 4
+ * always does, version 5 when the seeding is unfinished, and no other may.
+ */
+export const carriesSeedLocale = (formatVersion: unknown): boolean =>
+  formatVersion === FORMAT_VERSION || formatVersion === REDACTION_FORMAT_VERSION
 
-/** The version an archive whose `workspace.json` is this is written in. */
-export const formatVersionFor = (workspace: ArchiveWorkspace): number =>
-  workspace.seedLocale === undefined ? FILES_FORMAT_VERSION : FORMAT_VERSION
+/** Whether an archive of this version may carry a redacted revision or comment (#231). */
+export const carriesRedactions = (formatVersion: unknown): boolean => formatVersion === REDACTION_FORMAT_VERSION
+
+/**
+ * The version an archive whose `workspace.json` is this is written in, given
+ * whether any page in it carries a redaction. The lowest that holds it, so an
+ * archive with nothing redacted is byte for byte what it was before #231.
+ */
+export const formatVersionFor = (workspace: ArchiveWorkspace, redacted = false): number =>
+  redacted ? REDACTION_FORMAT_VERSION : workspace.seedLocale === undefined ? FILES_FORMAT_VERSION : FORMAT_VERSION
 
 /** The version every archive of objects, tasks and files was written in, before the wiki. */
 export const PRE_WIKI_FORMAT_VERSION = 1
@@ -200,7 +234,22 @@ export type ArchiveRevision = {
   createdAt: string
   createdByActorId: string
   createdByAgent?: string
+  /**
+   * Version 5 on: when this past revision's title and body were taken out, and
+   * by whom (#231). Both or neither; with them the title and body are empty,
+   * and the revision is never the page's current one.
+   */
+  redactedAt?: string
+  redactedByActorId?: string
 }
+
+/** Whether a revision or a comment in an archive is one whose words were taken out (#231). */
+export const isRedacted = (record: { redactedAt?: string } | null | undefined): boolean =>
+  record?.redactedAt !== undefined
+
+/** Whether anything in a page's record is redacted, which is what makes its archive version 5. */
+export const pageHasRedaction = (page: Pick<ArchivePage, 'revisions' | 'comments'>): boolean =>
+  page.revisions.some(isRedacted) || page.comments.some(isRedacted)
 
 /**
  * One row of a page's thread: a comment, or an event recording a status
@@ -223,6 +272,12 @@ export type ArchiveComment = {
   hiddenByActorId?: string
   restoredAt?: string
   restoredByActorId?: string
+  /**
+   * Version 5 on: when this comment's body was taken out, and by whom (#231).
+   * Both or neither; with them it is a comment, inactive, its body empty.
+   */
+  redactedAt?: string
+  redactedByActorId?: string
   /** An event's. */
   fromStatus?: string
   toStatus?: string
@@ -507,6 +562,8 @@ export const pageShapeProblems = (value: unknown): string[] => {
     revision.time('createdAt')
     revision.id('createdByActorId')
     revision.text('createdByAgent', false)
+    revision.time('redactedAt', false)
+    revision.id('redactedByActorId', false)
   })
 
   const comments = page.list('comments') ?? []
@@ -533,6 +590,8 @@ export const pageShapeProblems = (value: unknown): string[] => {
     comment.id('hiddenByActorId', false)
     comment.time('restoredAt', false)
     comment.id('restoredByActorId', false)
+    comment.time('redactedAt', false)
+    comment.id('redactedByActorId', false)
     comment.oneOf('fromStatus', PAGE_STATUSES, isEvent)
     comment.oneOf('toStatus', PAGE_STATUSES, isEvent)
   })
@@ -623,7 +682,9 @@ export const workspaceShapeProblems = (value: unknown): string[] => {
  * carries `seedLocale`, and no `seeds` row. An earlier version carries no
  * `seedLocale` — a reader of that version would ignore one, which is the
  * mistake version 4 exists to prevent, so an archive that claims an older
- * version and has one is not what any export writes.
+ * version and has one is not what any export writes. Version 5 (#231) is
+ * written for its redactions whatever the seeding, so it carries `seedLocale`
+ * when the seeding is unfinished and not otherwise.
  */
 const seedLocaleProblems = (formatVersion: unknown, workspace: unknown, sequences: unknown): string[] => {
   if (!isRecord(workspace)) return []
@@ -632,8 +693,11 @@ const seedLocaleProblems = (formatVersion: unknown, workspace: unknown, sequence
     return has ? [`seedLocale is there, and a version-${String(formatVersion)} archive carries no seed language`] : []
   }
   const problems: string[] = []
-  if (!has) problems.push(`a version-${String(formatVersion)} archive carries seedLocale, and this one has none`)
-  if (Array.isArray(sequences) && sequences.some((row) => isRecord(row) && row.name === SEED_SEQUENCE)) {
+  if (!has && formatVersion === FORMAT_VERSION) {
+    problems.push(`a version-${String(formatVersion)} archive carries seedLocale, and this one has none`)
+  }
+  const unfinished = has || formatVersion === FORMAT_VERSION
+  if (unfinished && Array.isArray(sequences) && sequences.some((row) => isRecord(row) && row.name === SEED_SEQUENCE)) {
     problems.push(
       `seedLocale is there beside a ${SEED_SEQUENCE} row: a version-${String(formatVersion)} archive is of a seeding not yet finished`,
     )
@@ -764,6 +828,11 @@ export const notCarriedShapeProblems = (value: unknown): string[] => {
  *    any. Two events can carry the same time when a second change landed in
  *    the millisecond of the first, and then their order is their random ids;
  *    so among the events sharing the latest time, one of them has to say it.
+ * 6. A redaction is as the one write that makes it leaves it (#231):
+ *    `redactedAt` and `redactedByActorId` together; a redacted revision a
+ *    past one, its title and body empty; a redacted comment a comment,
+ *    inactive, its body empty. Whether the version may carry one at all is
+ *    the archive's question, not the page's (`verifyArchive`).
  */
 export const pageProblems = (page: ArchivePage): string[] => {
   const shape = pageShapeProblems(page)
@@ -771,6 +840,32 @@ export const pageProblems = (page: ArchivePage): string[] => {
 
   const problems: string[] = []
   if (page.type === 'issue' && page.issueNumber === undefined) problems.push('an issue with no issueNumber')
+
+  // 6. Redactions.
+  const paired = (label: string, record: { redactedAt?: string; redactedByActorId?: string }) => {
+    if ((record.redactedAt === undefined) !== (record.redactedByActorId === undefined)) {
+      problems.push(`${label} has one of redactedAt and redactedByActorId without the other`)
+    }
+  }
+  for (const revision of page.revisions) {
+    const label = `revision ${revision.revisionId}`
+    paired(label, revision)
+    if (!isRedacted(revision)) continue
+    if (revision.revisionId === page.currentRevisionId) {
+      problems.push(`${label} is redacted, and it is the current revision: only a past one can be`)
+    }
+    if (revision.title !== '' || revision.content !== '') {
+      problems.push(`${label} is redacted, and still has a title or a body`)
+    }
+  }
+  for (const comment of page.comments) {
+    const label = `${comment.kind === 'event' ? 'event' : 'comment'} ${comment.commentId}`
+    paired(label, comment)
+    if (!isRedacted(comment)) continue
+    if (comment.kind !== 'comment') problems.push(`${label} is redacted, and only a comment can be`)
+    else if (comment.status !== 'inactive') problems.push(`${label} is redacted, and is ${comment.status}, not inactive`)
+    if (comment.body !== '') problems.push(`${label} is redacted, and still has a body`)
+  }
 
   // 1. One closed chain.
   const byId = new Map<string, ArchiveRevision>()
@@ -1064,7 +1159,8 @@ const KEPT_WITH_FILES = new Set([...KEPT, FILES_PATH, FILES_NOT_CARRIED_PATH])
  * 4. Every page passes `pageProblems`: every field there and of its type, one
  *    closed chain, keywords that are its body's, every `resolvedRevisionId`
  *    one of its revisions, comment counts that are its comments, and a status
- *    its latest event agrees with.
+ *    its latest event agrees with, and redactions as the write that makes one
+ *    leaves them — which only a version-5 archive may carry (#231).
  * 5. The names are exactly the ones the pages call for (`nameProblems`).
  * 6. The sequences are ones this format knows, and the issue counter is not
  *    below any issue number (`sequenceProblems`).
@@ -1225,6 +1321,16 @@ export const verifyArchive = async (read: ArchiveReader, options: VerifyOptions 
     }
     const page = value as unknown as ArchivePage
     for (const problem of pageProblems(page)) report(path, problem)
+    // An older reader would take a redacted record for an edit that blanked a
+    // page, or a comment hidden with nothing in it (#231).
+    if (
+      !carriesRedactions(manifest.formatVersion) &&
+      Array.isArray(page.revisions) &&
+      Array.isArray(page.comments) &&
+      pageHasRedaction(page)
+    ) {
+      report(path, `a redaction is there, and a version-${String(manifest.formatVersion)} archive carries none`)
+    }
     if (page.deletedAt) tally.deletedPages += 1
     if (Array.isArray(page.revisions)) tally.revisions += page.revisions.length
     for (const comment of Array.isArray(page.comments) ? page.comments : []) {

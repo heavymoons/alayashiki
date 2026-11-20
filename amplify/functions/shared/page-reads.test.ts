@@ -1,4 +1,4 @@
-import { GetCommand, QueryCommand } from '@aws-sdk/lib-dynamodb'
+import { BatchGetCommand, GetCommand, QueryCommand } from '@aws-sdk/lib-dynamodb'
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
@@ -102,18 +102,43 @@ describe("a page's history", () => {
   })
   const at = (second: number) => `2026-10-29T00:00:${String(second).padStart(2, '0')}.000Z`
 
-  /** A table that answers queries the way DynamoDB does, sorted on its sort key. */
-  const pagingClient = (revisions: Row[], comments: Row[]) => {
+  /**
+   * A table that answers queries the way DynamoDB does, sorted on its sort key.
+   *
+   * `lagging` is the table as it is now, when what `revisions` and `comments`
+   * hold is what an index or an eventually consistent read still answers with
+   * (#231): a strong read — a `BatchGet`, or a query with `ConsistentRead` —
+   * gets `now`, and everything else the rows a moment behind.
+   */
+  const pagingClient = (revisions: Row[], comments: Row[], lagging?: { page: Row; now: { revisions: Row[]; comments: Row[] } }) => {
     const asked: QueryCommand[] = []
+    const strong: unknown[] = []
     const client = {
       send: async (command: unknown) => {
+        if (command instanceof GetCommand && command.input.TableName === 'PAGE_TABLE-unit') {
+          strong.push(command)
+          return { Item: lagging?.page ?? { workspaceId: 'ws-default', pageId: 'page-1' } }
+        }
+        if (command instanceof BatchGetCommand) {
+          strong.push(command)
+          const tableName = Object.keys(command.input.RequestItems!)[0]!
+          const request = command.input.RequestItems![tableName]!
+          const isRevisions = tableName === 'PAGE_REVISION_TABLE-unit'
+          const idKey = isRevisions ? 'revisionId' : 'commentSk'
+          const rows = lagging ? (isRevisions ? lagging.now.revisions : lagging.now.comments) : []
+          const keys = (request.Keys ?? []).map((key) => key[idKey])
+          return { Responses: { [tableName]: rows.filter((row) => keys.includes(row[idKey])) } }
+        }
         if (!(command instanceof QueryCommand)) throw new Error('unexpected command')
         asked.push(command)
         const input = command.input
         const isRevisions = input.TableName === 'PAGE_REVISION_TABLE-unit'
         const sortKey = isRevisions ? 'createdAt' : 'commentSk'
         const idKey = isRevisions ? 'revisionId' : 'commentSk'
-        const rows = [...(isRevisions ? revisions : comments)].sort((a, b) =>
+        const fresh = lagging !== undefined && input.ConsistentRead === true && !input.IndexName
+        const rows = [
+          ...(fresh ? (isRevisions ? lagging!.now.revisions : lagging!.now.comments) : isRevisions ? revisions : comments),
+        ].sort((a, b) =>
           String(a[sortKey]).localeCompare(String(b[sortKey])),
         )
         if (input.ScanIndexForward === false) rows.reverse()
@@ -146,7 +171,7 @@ describe("a page's history", () => {
         }
       },
     } as unknown as DynamoDBDocumentClient
-    return { client, asked }
+    return { client, asked, strong }
   }
 
   // Revisions at 1, 2, 3, 4 and 9; comments at 5, 6, 7 and 8 — so with two
@@ -289,5 +314,122 @@ describe("a page's history", () => {
     const rest = await listRevisions(client, { workspaceRef: ref, pageId: 'page-1', limit: 3, cursor: listed.cursor })
     expect(rest.revisions.map((row) => row.revisionId)).toEqual(['rev-4', 'rev-9'])
     expect(rest.cursor).toBeUndefined()
+  })
+
+  /**
+   * Straight after a redaction (#231), with the index and the table's
+   * eventually consistent reads a moment behind: they still hold the old
+   * title and the old comment body, and the table itself does not.
+   */
+  describe('straight after a redaction, with the index behind', () => {
+    const redactedAt = at(20)
+    const stale = {
+      revisions: [{ ...revision(1, at(1)), title: 'the secret title' }, revision(2, at(2))],
+      comments: [comment(3, at(3), { body: 'the secret body' }), comment(4, at(4))],
+    }
+    const now = {
+      revisions: [
+        { ...revision(1, at(1)), title: '', contentBytes: 0, content: '', redactedAt, redactedByActorId: 'admin-1' },
+        revision(2, at(2)),
+      ],
+      comments: [
+        comment(3, at(3), { body: '', status: 'inactive', redactedAt, redactedByActorId: 'admin-1' }),
+        comment(4, at(4)),
+      ],
+    }
+    const page = { workspaceId: 'ws-default', pageId: 'page-1', historyRedactedAt: redactedAt }
+
+    it('never returns what was redacted, and says it was', async () => {
+      const { client } = pagingClient(stale.revisions, stale.comments, { page, now })
+      const { entries } = await pageHistory(client, { workspaceRef: ref, pageId: 'page-1' })
+      expect(JSON.stringify(entries)).not.toMatch(/secret/)
+      const first = entries.find((entry) => 'revisionId' in entry && entry.revisionId === 'rev-1')!
+      expect(first).toMatchObject({ title: '', contentBytes: 0, redactedAt, redactedByActorId: 'admin-1' })
+      const third = entries.find((entry) => 'commentId' in entry && entry.commentId === 'c-3')!
+      expect(third).toMatchObject({ body: '', status: 'inactive', redactedAt })
+      // What was not redacted is as it was.
+      expect(entries.find((entry) => 'revisionId' in entry && entry.revisionId === 'rev-2')).toMatchObject({ title: 'T' })
+    })
+
+    it('reads the comments strongly, and the revisions it returns by key', async () => {
+      const { client, asked, strong } = pagingClient(stale.revisions, stale.comments, { page, now })
+      await pageHistory(client, { workspaceRef: ref, pageId: 'page-1' })
+      const commentQuery = asked.find((command) => command.input.TableName === 'COMMENT_TABLE-unit')!
+      expect(commentQuery.input.ConsistentRead).toBe(true)
+      const checked = strong.find((command) => command instanceof BatchGetCommand) as BatchGetCommand
+      const request = checked.input.RequestItems!['PAGE_REVISION_TABLE-unit']!
+      expect(request.ConsistentRead).toBe(true)
+      expect(request.Keys!.map((key) => key.revisionId)).toEqual(['rev-1', 'rev-2'])
+    })
+
+    it('adds nothing to the history of a page that was never redacted', async () => {
+      const { client, asked, strong } = pagingClient(revisions, comments)
+      await pageHistory(client, { workspaceRef: ref, pageId: 'page-1' })
+      expect(strong.filter((command) => command instanceof BatchGetCommand)).toHaveLength(0)
+      expect(asked.every((command) => command.input.ConsistentRead !== true)).toBe(true)
+    })
+  })
+})
+
+/**
+ * Opening a page straight after a comment on it was redacted (#231):
+ * `byPageActive` may still offer the comment, body and all, and the table no
+ * longer has it active.
+ */
+describe('opening a page straight after a redaction, with byPageActive behind', () => {
+  const redactedAt = '2026-11-21T10:00:00.000Z'
+  const row = (n: number, over: Record<string, unknown> = {}) => ({
+    workspacePageId: 'ws-default#page-1',
+    activeCommentPk: 'ws-default#page-1#active',
+    commentSk: `2026-11-20T00:00:0${n}.000Z#c-${n}`,
+    commentId: `c-${n}`,
+    createdAt: `2026-11-20T00:00:0${n}.000Z`,
+    createdByActorId: 'member-2',
+    kind: 'comment',
+    status: 'active',
+    body: `comment ${n}`,
+    ...over,
+  })
+
+  const client = (page: Record<string, unknown>) => {
+    const asked: unknown[] = []
+    const send = async (command: unknown) => {
+      asked.push(command)
+      if (command instanceof GetCommand && command.input.TableName === 'PAGE_TABLE-unit') return { Item: page }
+      if (command instanceof GetCommand) return { Item: { revisionId: 'rev-9', content: 'body', createdAt: '2026-11-19T00:00:00.000Z' } }
+      // The index, a moment behind: it still has comment 1 active, with its old body.
+      if (command instanceof QueryCommand) return { Items: [row(1, { body: 'the secret body' }), row(2)] }
+      if (command instanceof BatchGetCommand) {
+        // The table now: comment 1 was redacted.
+        return {
+          Responses: {
+            'COMMENT_TABLE-unit': [
+              { commentSk: row(1).commentSk, redactedAt, redactedByActorId: 'admin-1' },
+              { commentSk: row(2).commentSk },
+            ],
+          },
+        }
+      }
+      throw new Error('unexpected command')
+    }
+    return { client: { send } as unknown as DynamoDBDocumentClient, asked }
+  }
+
+  it('does not return a comment the table has redacted', async () => {
+    const page = { workspaceId: 'w', pageId: 'page-1', currentRevisionId: 'rev-9', historyRedactedAt: redactedAt }
+    const { client: reader, asked } = client(page)
+    const opened = await readPage(reader, { workspaceRef: 'ref-unit', pageId: 'page-1' })
+    expect(JSON.stringify(opened)).not.toMatch(/secret/)
+    expect(opened!.activeComments.map((comment) => comment.commentId)).toEqual(['c-2'])
+    const checked = asked.find((command) => command instanceof BatchGetCommand) as BatchGetCommand
+    expect(checked.input.RequestItems!['COMMENT_TABLE-unit']!.ConsistentRead).toBe(true)
+  })
+
+  it('checks nothing more on a page that was never redacted', async () => {
+    const page = { workspaceId: 'w', pageId: 'page-1', currentRevisionId: 'rev-9' }
+    const { client: reader, asked } = client(page)
+    const opened = await readPage(reader, { workspaceRef: 'ref-unit', pageId: 'page-1' })
+    expect(opened!.activeComments).toHaveLength(2)
+    expect(asked.some((command) => command instanceof BatchGetCommand)).toBe(false)
   })
 })

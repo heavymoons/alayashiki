@@ -335,7 +335,9 @@ has been offered only the page tools: `read_page`, `write_page`, `comment_on_pag
 `pages_linking`, `list_keywords` and `get_updates`. #163 added the two file tools, `upload_file` and
 `file_url`, and #181 added `survey_wiki`, a read-only survey of the wiki that a reorganization
 proposal is based on: it is bounded, reports each indicator with its scope, basis and completeness,
-and gives no score. Each tool is one GraphQL field in
+and gives no score. #231 added `redact_page_history`, an administrator's redaction of past revisions
+and comments; it is the one tool whose resolver is also handed the authenticated key's hash, so its
+transaction can check the key is still valid. Each tool is one GraphQL field in
 [page-resolvers.ts](amplify/functions/objects/page-resolvers.ts), sent as a hand-written document
 from [tools.ts](amplify/functions/mcp/tools.ts) and registered in `MCP_DOCUMENTS` under that field's
 name. `seedPages` is a field but not a tool: `initialize` calls it.
@@ -444,7 +446,8 @@ sandbox, where `pnpm sandbox:delete` needs to delete the tables. So it is left o
 too, and the table manager applies it in place: no key or index changes, and nothing is replaced.
 It is how an incorrect write or delete is undone. It is billed by table size, which for one person
 costs cents a month. It does not replace exports: it lives in the same account and is deleted along
-with the tables when the app or the sandbox is deleted.
+with the tables when the app or the sandbox is deleted. It also keeps what a redaction (#231) took
+out, until the window passes it: a restore to a time before the redaction brings the text back.
 
 **How far back you can go depends on when it was enabled.** Each table can be restored to any second
 within its own window: from when recovery was enabled on it (or 35 days ago, once it has been on
@@ -629,6 +632,14 @@ is unfinished** (#174):
 - The verifier checks the two together: version 4 has `seedLocale` and no `seeds` row, and no
   earlier version has `seedLocale`.
 
+**An archive that holds a redaction is version 5** (#231), whatever the seeding. A redacted past
+revision is carried with `redactedAt`, `redactedByActorId` and an empty title and body, and a
+redacted comment as an inactive comment with an empty body. A version-4 reader would import those as
+an edit that blanked the page and a comment hidden with nothing in it, so the version is one it
+refuses. An archive with nothing redacted is written as before. The verifier refuses a redaction in
+an archive below version 5, and one on a current revision or with its text still there. An archive
+taken before a redaction still holds the text, and redacting does not change it.
+
 **A version-1 archive (objects, tasks and files) cannot be imported** into a deployment that uses
 pages: there is no path from that model to this one. If you want to keep one as files, take it with
 the old exporter before upgrading.
@@ -746,7 +757,7 @@ the first check and the hold. If the second check fails, the import releases the
 the archive in place**: failing to start is no reason to delete someone's backup.
 
 Before any of that, the archive itself is verified, by the same `verifyArchive` that
-`pnpm export:verify` runs, and its `formatVersion` must be 2, 3 or 4; version 1 is refused with the
+`pnpm export:verify` runs, and its `formatVersion` must be 2, 3, 4 or 5; version 1 is refused with the
 reason, and any other version as unknown. Both checks happen before the hold is taken, so either
 refusal leaves the deployment untouched.
 
@@ -815,7 +826,7 @@ finds any, it names them and stops, keeping its hold and its archive.
 
 | | |
 | --- | --- |
-| **Carried** | Every page, deleted ones included, with its whole revision history and bodies; every comment and event, hidden ones included; when each page started linking each keyword; every file on a page whose bytes are in the bucket, with those bytes, including those of deleted pages; the name rows; the issue counter, whether seeding finished, and the language it is in (`seedLocale`, #174); the audit record; the workspace's description — label, purpose, project scope |
+| **Carried** | Every page, deleted ones included, with its whole revision history and bodies; every comment and event, hidden ones included; redacted revisions and comments as who and when, without their text (#231); when each page started linking each keyword; every file on a page whose bytes are in the bucket, with those bytes, including those of deleted pages; the name rows; the issue counter, whether seeding finished, and the language it is in (`seedLocale`, #174); the audit record; the workspace's description — label, purpose, project scope |
 | **Rebuilt** | Every index key; a page's snippet, size, cached keywords and comment counts; the posting list (`PageKeyword`), from each page's current revision; the keyword tallies (`KeywordStat`) — all by the import itself |
 | **Not carried** | A file whose bytes were never uploaded, and a `ready` one whose bytes were gone when the export was told to finish without it (both listed in `files-not-carried.json`); the pre-wiki model, whose tables are gone (#159); members and the record of who belonged; API keys; the bootstrap; the workspace's `ref`, `treeVersion` and admin count; every other piece of operating state |
 

@@ -263,9 +263,32 @@ history means nothing can be removed without leaving a trace.
 
 ## Content that should never have been stored
 
-A revision is never withdrawn, and a deleted page keeps its revisions. **Pages cannot be purged yet**
-([#86](https://github.com/heavymoons/alayashiki/issues/86)); the purge for pre-wiki files was removed
-along with those files ([#159](https://github.com/heavymoons/alayashiki/issues/159)).
+A deleted page keeps its revisions, and hiding a comment keeps its text. **Pages cannot be purged
+yet** ([#86](https://github.com/heavymoons/alayashiki/issues/86)); the purge for pre-wiki files was
+removed along with those files ([#159](https://github.com/heavymoons/alayashiki/issues/159)).
+
+**An admin can redact past revisions and comments**
+([#231](https://github.com/heavymoons/alayashiki/issues/231)), from a page's history screen in the
+web app or with the MCP tool `redact_page_history`, up to 25 at a time. A redacted revision loses its
+title and body, and a redacted comment its body; each keeps who wrote it and when, and who redacted
+it and when. It cannot be undone in the app. **The current revision cannot be redacted**: edit the
+page first so its body and title no longer hold the text, then redact the revisions that did.
+Status changes are not redacted, since they hold no text.
+
+Redaction removes the text from those records only, and **is not a guarantee that the text is gone
+everywhere**. It does not reach:
+
+- copies in the current body or title, in later revisions, or in other comments and pages;
+- the names of keywords the text linked to;
+- exports already taken and archives already downloaded;
+- DynamoDB point-in-time recovery, which keeps earlier states of the tables for up to 35 days;
+- logs, and agents and their model providers that read it before;
+- files on the page, which cannot be deleted at all (below).
+
+The app's own reads stop returning the removed text as soon as the redaction succeeds, even while an
+index is still catching up. The page also moves up the change feed (`get_updates`), but that is a
+notice, not a guarantee: the feed is ordered by time, so a reader can still miss it when writers'
+clocks disagree or the feed's index is behind. To be sure, read the page's history again.
 
 **Rotate any credential that was written into alayashiki**: revoke it and replace it with a new one. By the
 time anyone notices, agents, model providers and session transcripts already hold copies, and
@@ -278,8 +301,8 @@ until then every member and agent can download it. Download URLs expire after fi
 upload URLs after fifteen, and neither is stored.
 
 **`/admin/audit` still lists every purge carried out in the past**, alongside membership changes:
-who, when, which object, and which job. Nothing deletes a row from it, and the function that reads
-it cannot write.
+who, when, which object, and which job. Redactions are recorded there too. Nothing deletes a row
+from it, and the function that reads it cannot write.
 
 ## Forgotten passwords
 

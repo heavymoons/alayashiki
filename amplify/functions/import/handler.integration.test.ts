@@ -5,6 +5,7 @@ import { UpdateCommand } from '@aws-sdk/lib-dynamodb'
 import { MAX_PAGE_CONTENT_BYTES, WORKSPACE_ID } from '../../shared/constants'
 import { MANIFEST_PATH, WORKSPACE_PATH, pagePath, serialise, sha256Hex } from '../../shared/export-format'
 import type { ArchivePage, ArchiveSequence, ArchiveWorkspace, Manifest } from '../../shared/export-format'
+import { workspacePageId } from '../../shared/keys'
 import { SEED_PAGES, SEED_SETS } from '../../shared/seeds'
 import { localAvailable } from '../../testing/local'
 import {
@@ -518,6 +519,95 @@ describe.skipIf(!available)('a seeding left unfinished, carried across', () => {
       expect(JSON.stringify(verified.problems)).toContain('seedLocale is \\"fr\\"')
     } finally {
       await from.close()
+    }
+  }, 240_000)
+})
+
+/**
+ * A past revision and a comment whose words were taken out, carried across
+ * (#231).
+ *
+ * The redaction is put on the rows by hand, as the one write that makes it
+ * leaves them: the revision's title and body empty and its size 0, the
+ * comment — hidden first — with an empty body. What is checked is that the
+ * archive says so in version 5, that the far side holds the same records,
+ * empty, under its own owner and in no active count, and that exporting
+ * those again gives the same archive.
+ */
+describe.skipIf(!available)('history with a redaction in it, carried across', () => {
+  it('is written as version 5 only once something is redacted, and comes back the same', async () => {
+    const from = await startDeployment('rdfrom', 'member-source')
+    const to = await startDeployment('rdto', 'member-destination')
+    try {
+      const page = await createPage(from, 'Notes', 'the key is hunter2')
+      const edited = await editPage(from, page, { content: 'the key is in the vault' })
+      const said = await commentOn(from, page.pageId, 'it was hunter2')
+      await commentOn(from, page.pageId, 'still here')
+      await setCommentStatus(from, page.pageId, [said], 'inactive')
+      await describeWorkspaceRow(from, { label: 'mine', purpose: 'personal', projectScope: [] })
+
+      // Nothing redacted yet: the version an archive was written in before #231.
+      const plain = await exportToCompletion(from)
+      expect(json<Manifest>(archiveOf(from, plain.exportId), MANIFEST_PATH).formatVersion).toBe(3)
+      await deleteToCompletion(from, plain.exportId)
+
+      from.use()
+      const at = '2026-10-10T00:00:00.000Z'
+      const key = workspacePageId(WORKSPACE_ID, page.pageId)
+      await from.db.send(
+        new UpdateCommand({
+          TableName: from.table('PageRevision'),
+          Key: { workspacePageId: key, revisionId: page.revisionId },
+          UpdateExpression: 'SET content = :empty, title = :empty, contentBytes = :zero, redactedAt = :at, redactedByActorId = :by',
+          ExpressionAttributeValues: { ':empty': '', ':zero': 0, ':at': at, ':by': from.owner },
+        }),
+      )
+      await from.db.send(
+        new UpdateCommand({
+          TableName: from.table('Comment'),
+          Key: { workspacePageId: key, commentSk: said },
+          UpdateExpression: 'SET body = :empty, redactedAt = :at, redactedByActorId = :by',
+          ExpressionAttributeValues: { ':empty': '', ':at': at, ':by': from.owner },
+        }),
+      )
+
+      const { exportId } = await exportToCompletion(from)
+      const first = archiveOf(from, exportId)
+      expect((await verifyFiles(first)).problems).toEqual([])
+      expect(json<Manifest>(first, MANIFEST_PATH).formatVersion).toBe(5)
+      const archived = json<ArchivePage>(first, pagePath(page.pageId))
+      expect(archived.revisions[0]).toMatchObject({
+        revisionId: page.revisionId,
+        title: '',
+        content: '',
+        redactedAt: at,
+        redactedByActorId: from.owner,
+      })
+      expect(archived.revisions[1]).not.toHaveProperty('redactedAt')
+      expect(archived.comments).toContainEqual(
+        expect.objectContaining({ body: '', status: 'inactive', redactedAt: at, redactedByActorId: from.owner }),
+      )
+      expect(archived).toMatchObject({ currentRevisionId: edited.revisionId, commentCount: 2, activeCommentCount: 1 })
+
+      await placeArchive(first, to, 'redacted')
+      await importToCompletion(to, 'redacted')
+
+      const revision = (await scanAll(to, 'PageRevision')).find((row) => row.revisionId === page.revisionId)
+      expect(revision).toMatchObject({ content: '', title: '', contentBytes: 0, redactedAt: at, redactedByActorId: to.owner })
+      const comment = (await scanAll(to, 'Comment')).find((row) => row.commentSk === said)
+      expect(comment).toMatchObject({ body: '', status: 'inactive', redactedAt: at, redactedByActorId: to.owner })
+      expect(comment).not.toHaveProperty('activeCommentPk')
+      const row = (await scanAll(to, 'Page')).find((item) => item.pageId === page.pageId)
+      expect(row).toMatchObject({ commentCount: 2, activeCommentCount: 1, currentRevisionId: edited.revisionId })
+
+      const again = await exportToCompletion(to)
+      const second = archiveOf(to, again.exportId)
+      expect(json<Manifest>(second, MANIFEST_PATH).formatVersion).toBe(5)
+      expect(comparable(second, pagePath(page.pageId), to.owner)).toEqual(comparable(first, pagePath(page.pageId), from.owner))
+      await deleteToCompletion(to, again.exportId)
+    } finally {
+      await from.close()
+      await to.close()
     }
   }, 240_000)
 })

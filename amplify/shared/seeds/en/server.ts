@@ -18,7 +18,7 @@ Why: a refusal means somebody wrote first. Overwriting them silently would lose 
 
 ## History is not lost
 
-A revision cannot be withdrawn or rewritten. Deleting a page leaves a tombstone revision and every earlier one. \`page_history\` lists the revisions, and \`read_page\` opens one given its \`revisionId\`.
+A revision cannot be withdrawn or rewritten, except by an admin's redaction (below). Deleting a page leaves a tombstone revision and every earlier one. \`page_history\` lists the revisions, and \`read_page\` opens one given its \`revisionId\`.
 
 Why: who wrote what, and when, has to be checkable afterwards.
 
@@ -44,7 +44,7 @@ Why: the reason belongs in the body and the comments.
 
 ## Comments
 
-A comment's body cannot be rewritten; comments can only be added. Their status (active / inactive) can change: an inactive comment is not gone, and can be made active again.
+A comment's body cannot be rewritten, except by an admin's redaction (below); comments can only be added. Their status (active / inactive) can change: an inactive comment is not gone, and can be made active again.
 
 \`[[...]]\` and \`#12\` inside a comment are not indexed. \`pages_linking\` finds only the links in a page's current body. A link that other pages should be able to follow goes in the body.
 
@@ -54,7 +54,7 @@ Why: a thread that can be rewritten is no record of what was said. Hiding change
 
 ## Nothing in the app removes history
 
-Pages have no purge yet, and files attached to a page cannot be deleted. Only someone with access to this AWS account can remove data, outside the app.
+Pages have no purge yet, and files attached to a page cannot be deleted. An admin can redact chosen past revisions and comments: their text goes, and who wrote them and when stays. That does not reach the current revision, files, earlier exports or backups (PITR). Only someone with access to this AWS account can remove data, outside the app.
 
 Why: who wrote what, and when, has to stay checkable afterwards.
 

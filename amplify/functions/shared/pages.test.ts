@@ -8,6 +8,7 @@ import {
   MAX_COMMENT_BYTES,
   MAX_KEYWORDS_PER_PAGE,
   MAX_PAGE_CONTENT_BYTES,
+  MAX_REDACTION_TARGETS,
   MAX_TRANSACT_ACTIONS,
 } from '../../shared/constants'
 import {
@@ -23,8 +24,11 @@ import {
   editSteps,
   hideSteps,
   pageBudgetRefusal,
+  redactSteps,
+  redactionTargets,
   restoreSteps,
   statusSteps,
+  strictlyAfter,
   validateContent,
   validateTitle,
   validateWriteComment,
@@ -800,8 +804,9 @@ describe('showing a hidden comment again', () => {
 
   it('holds that it is a hidden comment, so showing twice counts once and an event is never shown', () => {
     const { update } = built()
+    // Nor a redacted one (#231): its body is gone, and it stays hidden for good.
     expect(update.ConditionExpression).toBe(
-      'attribute_exists(commentSk) AND kind = :comment AND #status = :inactive',
+      'attribute_exists(commentSk) AND kind = :comment AND #status = :inactive AND attribute_not_exists(redactedAt)',
     )
     expect(update.ExpressionAttributeValues).toMatchObject({ ':comment': 'comment', ':inactive': 'inactive' })
   })
@@ -873,6 +878,230 @@ describe('the count of writes on a page', () => {
   it('is left alone by the keyword catch-up', () => {
     for (const batch of convergenceBatches({ pageId: 'page-1', revisionId: 'rev-1', target: ['a'], actual: [], linkedAt: now })) {
       expect(JSON.stringify(batch.actions)).not.toContain('writeCount')
+    }
+  })
+
+  it('is moved by a redaction, which writes the page row too (#231)', () => {
+    process.env.MEMBER_TABLE ??= 'MEMBER_TABLE-unit'
+    process.env.AUDIT_EVENT_TABLE ??= 'AUDIT_EVENT_TABLE-unit'
+    const steps = redactSteps({
+      pageId: 'page-1', deleted: false, revisionIds: ['rev-1'], comments: [], now, clock: now, eventId: 'e-1',
+      redactor: { actorId: 'admin-1', caller: { via: 'session' } },
+    })
+    expect(adds(pageStepOf(steps))).toBe(true)
+  })
+})
+
+/**
+ * What one redaction sends (#231), read off what the builder assembles.
+ *
+ * The transaction is the whole of the guarantee — who may, with which key,
+ * against which state — so what these hold is its conditions, its updates and
+ * its size, and that nothing it writes carries a body, a title or the key.
+ */
+describe('a redaction', () => {
+  beforeAll(() => {
+    for (const variable of ['MEMBER_TABLE', 'API_KEY_TABLE', 'AUDIT_EVENT_TABLE']) {
+      process.env[variable] ??= `${variable}-unit`
+    }
+  })
+
+  const admin = { actorId: 'admin-1', caller: { via: 'session' as const } }
+  const agent = { actorId: 'admin-1', caller: { via: 'key' as const, tokenHash: 'hash-of-the-key' } }
+  const build = (over: Partial<Parameters<typeof redactSteps>[0]> = {}) =>
+    redactSteps({
+      pageId: 'page-1',
+      deleted: false,
+      revisionIds: ['rev-1', 'rev-2'],
+      comments: [
+        { commentSk: 'sk-active', status: 'active' },
+        { commentSk: 'sk-hidden', status: 'inactive' },
+      ],
+      redactor: admin,
+      now,
+      clock: now,
+      eventId: 'event-1',
+      ...over,
+    })
+  const byRole = (steps: readonly Step[], role: string) => steps.filter((step) => step.role === role)
+
+  describe('the targets it names', () => {
+    it('are deduplicated, and counted together against the limit', () => {
+      expect(redactionTargets({ revisionIds: ['a', 'a', 'b'], commentSks: ['c', 'c'] })).toEqual({
+        revisionIds: ['a', 'b'],
+        commentSks: ['c'],
+      })
+      const revisionIds = Array.from({ length: MAX_REDACTION_TARGETS - 1 }, (_, i) => `r-${i}`)
+      expect(() => redactionTargets({ revisionIds, commentSks: ['c'] })).not.toThrow()
+      expect(() => redactionTargets({ revisionIds, commentSks: ['c', 'd'] })).toThrow(
+        new RegExp(`at most ${MAX_REDACTION_TARGETS}.*names ${MAX_REDACTION_TARGETS + 1}`),
+      )
+    })
+
+    it('are at least one, and none of them empty', () => {
+      for (const args of [{}, { revisionIds: [], commentSks: [] }, { revisionIds: null, commentSks: null }]) {
+        expect(() => redactionTargets(args)).toThrow(/name at least one/)
+      }
+      expect(() => redactionTargets({ revisionIds: [' '] })).toThrow(/revisionId is empty/)
+      expect(() => redactionTargets({ commentSks: [null] })).toThrow(/commentSk is empty/)
+      try {
+        redactionTargets({})
+      } catch (error) {
+        expect(error).toBeInstanceOf(PageRefusal)
+        expect((error as PageRefusal).code).toBe('invalid')
+      }
+    })
+  })
+
+  it('checks the member is still an active administrator, in the transaction', () => {
+    const [member] = byRole(build(), 'member')
+    expect(member!.action.ConditionCheck).toMatchObject({
+      TableName: 'MEMBER_TABLE-unit',
+      Key: { memberId: 'admin-1' },
+      ConditionExpression: '#role = :admin AND #status = :active',
+      ExpressionAttributeValues: { ':admin': 'admin', ':active': 'active' },
+    })
+  })
+
+  it('checks an agent\'s key is still unrevoked, unexpired and the actor\'s — and only an agent\'s', () => {
+    expect(byRole(build(), 'apiKey')).toEqual([])
+    const [key] = byRole(build({ redactor: agent, clock: '2026-10-28T00:00:00.000Z' }), 'apiKey')
+    const check = key!.action.ConditionCheck!
+    expect(check.Key).toEqual({ tokenHash: 'hash-of-the-key' })
+    expect(check.ConditionExpression).toBe(
+      'attribute_exists(tokenHash) AND attribute_not_exists(revokedAt) AND memberId = :actor' +
+        ' AND (attribute_not_exists(expiresAt) OR expiresAt > :clock)',
+    )
+    expect(check.ExpressionAttributeValues).toEqual({ ':actor': 'admin-1', ':clock': '2026-10-28T00:00:00.000Z' })
+    // Nothing of the key's row comes back into an error.
+    expect(check).not.toHaveProperty('ReturnValuesOnConditionCheckFailure')
+  })
+
+  it('holds that no transfer has the workspace', () => {
+    const [workspace] = byRole(build(), 'workspace')
+    expect(workspace!.action.ConditionCheck!.ConditionExpression).toContain('attribute_not_exists(transferId)')
+  })
+
+  it('writes the page once: live, strictly forward, no target current, marked, and the active comments it takes away', () => {
+    const pages = byRole(build(), 'page')
+    expect(pages).toHaveLength(1)
+    const update = pages[0]!.action.Update!
+    // Strictly: a redaction at the page's own time would leave its feed key
+    // where it was, and a reader at that key would not hear of it.
+    expect(update.ConditionExpression).toBe(
+      'attribute_exists(pageId) AND attribute_not_exists(deletedAt) AND attribute_not_exists(purgeState)' +
+        ' AND (attribute_not_exists(updatedAt) OR updatedAt < :now) AND NOT (currentRevisionId IN (:r0, :r1))',
+    )
+    expect(update.UpdateExpression).toBe(
+      'SET updatedAt = :now, wsUpdatedSk = :wsSk, historyRedactedAt = :now, typeStatusSk = :tsSk' +
+        ' ADD activeCommentCount :minus, writeCount :one',
+    )
+    expect(update.ExpressionAttributeValues).toMatchObject({ ':r0': 'rev-1', ':r1': 'rev-2', ':minus': -1, ':one': 1 })
+  })
+
+  it('moves no listing key of a deleted page, and holds only that it is not being purged', () => {
+    const update = byRole(build({ deleted: true, comments: [] }), 'page')[0]!.action.Update!
+    expect(update.UpdateExpression).toBe(
+      'SET updatedAt = :now, wsUpdatedSk = :wsSk, historyRedactedAt = :now ADD writeCount :one',
+    )
+    expect(update.ConditionExpression).toMatch(/^attribute_exists\(pageId\) AND attribute_not_exists\(purgeState\) AND /)
+    expect(update.ExpressionAttributeValues).not.toHaveProperty(':tsSk')
+    expect(update.ExpressionAttributeValues).not.toHaveProperty(':minus')
+  })
+
+  it('empties each revision\'s body and title, once', () => {
+    const revisions = byRole(build(), 'revision')
+    expect(revisions).toHaveLength(2)
+    const update = revisions[0]!.action.Update!
+    expect(update.Key).toEqual({ workspacePageId: 'ws-default#page-1', revisionId: 'rev-1' })
+    expect(update.UpdateExpression).toBe(
+      'SET content = :empty, title = :empty, contentBytes = :zero, redactedAt = :now, redactedByActorId = :actor',
+    )
+    expect(update.ConditionExpression).toBe('attribute_exists(revisionId) AND attribute_not_exists(redactedAt)')
+    expect(update.ExpressionAttributeValues).toEqual({ ':empty': '', ':zero': 0, ':now': now, ':actor': 'admin-1' })
+  })
+
+  it('empties each comment and hides it for good, holding the status it was read in', () => {
+    const comments = byRole(build(), 'comment')
+    expect(comments).toHaveLength(2)
+    for (const [step, read] of [
+      [comments[0]!, 'active'],
+      [comments[1]!, 'inactive'],
+    ] as const) {
+      const update = step.action.Update!
+      expect(update.UpdateExpression).toBe(
+        'SET body = :empty, #status = :inactive, redactedAt = :now, redactedByActorId = :actor REMOVE activeCommentPk',
+      )
+      expect(update.ConditionExpression).toBe(
+        'attribute_exists(commentSk) AND kind = :comment AND #status = :read AND attribute_not_exists(redactedAt)',
+      )
+      expect(update.ExpressionAttributeValues![':read']).toBe(read)
+    }
+  })
+
+  it('leaves an audit row of who, which page and how many — never a body, a title or the key', () => {
+    const steps = build({ redactor: agent })
+    const [audit] = byRole(steps, 'audit')
+    expect(audit!.action.Put!.Item).toMatchObject({
+      action: 'redact',
+      actorId: 'admin-1',
+      objectId: 'page-1',
+      note: 'redacted 2 past revisions and 2 comments',
+      eventSk: `${now}#event-1`,
+    })
+    // The key is in its own check and nowhere else.
+    const mentions = steps.filter((step) => JSON.stringify(step).includes('hash-of-the-key'))
+    expect(mentions.map((step) => step.role)).toEqual(['apiKey'])
+  })
+
+  it('is the checks alone when nothing is left to redact, and writes nothing', () => {
+    expect(build({ revisionIds: [], comments: [] }).map((step) => step.role)).toEqual(['member', 'workspace'])
+    expect(build({ revisionIds: [], comments: [], redactor: agent }).map((step) => step.role)).toEqual([
+      'member',
+      'apiKey',
+      'workspace',
+    ])
+  })
+
+  it('fits one transaction at the limit, with room to spare', () => {
+    const steps = build({
+      redactor: agent,
+      revisionIds: Array.from({ length: 15 }, (_, i) => `r-${i}`),
+      comments: Array.from({ length: MAX_REDACTION_TARGETS - 15 }, (_, i) => ({ commentSk: `c-${i}`, status: 'active' as const })),
+    })
+    expect(steps).toHaveLength(5 + MAX_REDACTION_TARGETS)
+    expect(pageBudgetRefusal(steps.length, 'redact')).toBeNull()
+  })
+})
+
+/**
+ * A redaction's place in the feed (#231): `get_updates` reads `wsUpdatedSk >
+ * since`, so a redaction that kept the page's own time would keep its key,
+ * and a reader whose cursor is that row would never hear of it.
+ */
+describe("a redaction's time", () => {
+  const page = '2026-11-21T10:00:00.500Z'
+
+  it('is the clock when the clock is later', () => {
+    expect(strictlyAfter('2026-11-21T10:00:01.000Z', page)).toBe('2026-11-21T10:00:01.000Z')
+  })
+
+  it('is a millisecond past the page in the same millisecond', () => {
+    expect(strictlyAfter(page, page)).toBe('2026-11-21T10:00:00.501Z')
+  })
+
+  it('is a millisecond past the page when the clock has stepped back', () => {
+    expect(strictlyAfter('2026-11-21T09:59:59.000Z', page)).toBe('2026-11-21T10:00:00.501Z')
+  })
+
+  it('is the clock for a page with no time', () => {
+    expect(strictlyAfter(page, undefined)).toBe(page)
+  })
+
+  it('always gives the page a feed key past the one it had', () => {
+    for (const clock of [page, '2026-11-21T09:00:00.000Z', '2026-11-21T10:00:00.499Z']) {
+      const before = `${page}#page-1`
+      expect(`${strictlyAfter(clock, page)}#page-1` > before, clock).toBe(true)
     }
   })
 })

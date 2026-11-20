@@ -45,6 +45,30 @@ export const attributedActor = (
 }
 
 /**
+ * How a redaction's caller is checked inside its own transaction (#231).
+ *
+ * A signed-in person is their `Member` row, and any `credential` they send is
+ * discarded — as `actorId` is — because a browser has no business naming an
+ * API key. The MCP handler, the one IAM caller, must name the key it
+ * authenticated with (its `tokenHash`), so the transaction can hold that the
+ * key is still unrevoked, unexpired and the actor's: without it there is no
+ * key to hold, and the call is refused rather than trusted. Nothing else here
+ * takes a credential; every other operation keeps the trust it had (#140).
+ */
+export type RedactionCaller = { via: 'session' } | { via: 'key'; tokenHash: string }
+
+export const redactionCaller = (
+  identity: { sub?: string; userArn?: string } | null | undefined,
+  credential: string | null | undefined,
+): RedactionCaller | null => {
+  if (identity?.sub) return { via: 'session' }
+  if (identity?.userArn && typeof credential === 'string' && credential !== '') {
+    return { via: 'key', tokenHash: credential }
+  }
+  return null
+}
+
+/**
  * A cursor, sealed with the deployment that issued it.
  *
  * Every deployment calls its workspace `ws-default` and its cursors are plain

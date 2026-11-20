@@ -488,13 +488,15 @@ export const COLLISION_BASE_DELAY_MS = 25
 export const COLLISION_MAX_DELAY_MS = 1000
 
 /**
- * What an audit row records. One value, and it is the one act that destroys.
+ * What an audit row records: the acts that take something out of history.
  *
  * Deletion is not here and does not belong here: a tombstone adds a revision
  * saying who wrote it, and history already answers "who deleted this". Purge
- * is the act that leaves nothing behind to be asked.
+ * (the model before the wiki, removed in #159) and redaction (#231) are the
+ * acts that leave nothing behind to be asked — a redacted revision or comment
+ * keeps who and when, and loses what it said.
  */
-export const AUDIT_ACTIONS = ['purge'] as const
+export const AUDIT_ACTIONS = ['purge', 'redact'] as const
 export type AuditAction = (typeof AUDIT_ACTIONS)[number]
 
 /**
@@ -567,6 +569,17 @@ export const TRANSFER_LEASE_MS = 20 * 60 * 1000
 
 /** What one `TransactWriteItems` will accept. AWS's number, not ours. */
 export const MAX_TRANSACT_ACTIONS = 100
+
+/**
+ * How many past revisions and comments one redaction may name, together (#231).
+ *
+ * All of them go in one transaction beside at most five fixed actions — the
+ * member, the API key, the workspace, the page and the audit row — so the
+ * limit is far under `MAX_TRANSACT_ACTIONS`; it is small because a redaction
+ * is something an administrator names one record at a time, and a long list
+ * is more likely a mistake than a need.
+ */
+export const MAX_REDACTION_TARGETS = 25
 
 /**
  * How many tally corrections share one transaction with the fence that guards

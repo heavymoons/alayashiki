@@ -132,6 +132,19 @@ export const STRINGS = {
     'history.postedWith': 'Written with a version',
     'history.openPosted': 'Open that version',
     'history.showChange': 'What it changed',
+    'history.redacted': 'redacted',
+    'history.redactedBy': 'Its text was removed by',
+    'history.redactedBody': 'This version was redacted: its title and body are no longer kept.',
+    'history.redactedCompare':
+      'One of these versions was redacted, so there is nothing to compare it with. Open the other on its own.',
+    'history.redactSelect': 'Redact',
+    'history.redact': 'Redact selected ({count})',
+    'history.redactPick':
+      'Choose past versions and comments to redact, up to {max} at a time. The current version cannot be: edit the page to replace it first.',
+    'history.redactConfirm':
+      'Redact {count} item(s)? Their title, body and comment text are removed for good, keeping only who wrote them and when; this cannot be undone in the app. It does not reach copies in the current page, later versions or other pages, exports and backups already made (including point-in-time recovery), logs, agents that read them, or attached files.',
+    'history.redactNow': 'Redact permanently',
+    'history.redactCancel': 'Cancel',
     'keywords.vocabulary': 'In use',
     'keywords.wanted': 'Not written yet',
     'keywords.linking': 'Pages linking',
@@ -365,6 +378,19 @@ export const STRINGS = {
     'history.postedWith': '版と一緒に書かれたコメント',
     'history.openPosted': 'その版を開く',
     'history.showChange': '変更点',
+    'history.redacted': '消去済み',
+    'history.redactedBy': '中身を消去した人',
+    'history.redactedBody': 'この版は消去されています。タイトルと本文は残っていません。',
+    'history.redactedCompare':
+      'どちらかの版が消去されているため、比較できません。もう一方の版は単独で開いてください。',
+    'history.redactSelect': '消去',
+    'history.redact': '選んだものを消去する（{count}）',
+    'history.redactPick':
+      '消去する過去の版とコメントを選んでください（一度に {max} 件まで）。現在の版は選べません。先にページを編集して置き換えてください。',
+    'history.redactConfirm':
+      '{count} 件を消去しますか？ タイトル・本文・コメントの本文が完全に取り除かれ、書いた人と日時だけが残ります。アプリ上で元に戻すことはできません。現在のページ・後の版・ほかのページにある複製、作成済みのエクスポートやバックアップ（ポイントインタイムリカバリを含む）、ログ、それを読んだエージェント、添付ファイルには及びません。',
+    'history.redactNow': '完全に消去する',
+    'history.redactCancel': 'キャンセル',
     'keywords.vocabulary': '使われているキーワード',
     'keywords.wanted': '書かれていないキーワード',
     'keywords.linking': 'リンクしているページ',

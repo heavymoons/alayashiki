@@ -26,6 +26,7 @@ const CALLS: Record<string, Record<string, unknown>> = {
   set_page_status: { issueNumber: 12, status: 'inactive' },
   set_comment_status: { pageId: 'p-1', commentSks: ['c-1'], status: 'inactive' },
   delete_page: { pageId: 'p-1', expectedRevisionId: 'r-1' },
+  redact_page_history: { pageId: 'p-1', revisionIds: ['r-1'], commentSks: ['c-1'] },
   page_history: { pageId: 'p-1' },
   list_pages: { list: 'open_issues' },
   pages_linking: { keyword: 'repo:github.com/acme/b' },
@@ -48,6 +49,7 @@ const FIELD: Record<string, string> = {
   set_page_status: 'setPageStatus',
   set_comment_status: 'setCommentStatus',
   delete_page: 'deletePage',
+  redact_page_history: 'redactPageHistory',
   page_history: 'pageHistory',
   list_pages: 'listDerivedPages',
   pages_linking: 'pagesLinking',
@@ -71,7 +73,7 @@ beforeEach(() => {
 })
 
 describe('the tools an agent is offered', () => {
-  it('are the eleven page tools, the two file tools, survey_wiki and about_workspace, and nothing else', () => {
+  it('are the twelve page tools, the two file tools, survey_wiki and about_workspace, and nothing else', () => {
     // The old tools and these are never offered side by side (Requirements R1):
     // two ways to write the same thing is how half of it ends up in each.
     expect(tools.map((tool) => tool.name).sort()).toEqual(Object.keys(FIELD).sort())
@@ -104,6 +106,7 @@ describe('the tools an agent is offered', () => {
     ['set_page_status', false],
     ['set_comment_status', false],
     ['delete_page', false],
+    ['redact_page_history', false],
   ])('%s is read-only: %s', (name, readOnly) => {
     expect(toolByName.get(name)!.readOnly).toBe(readOnly)
   })
@@ -335,6 +338,23 @@ describe('what each tool tells an agent', () => {
     ['set_page_status', ['without a comment', 'set_comment_status']],
     ['set_comment_status', ['not of the page', 'back to active', 'page_history']],
     ['delete_page', ['page_history', 'read_page with a revisionId']],
+    [
+      'redact_page_history',
+      [
+        'active administrator of this workspace only',
+        'forbidden:',
+        'API key that is no longer valid',
+        'Past revisions only',
+        'edit the page first with write_page',
+        'An event, a status change, is refused too',
+        'at most 25 together',
+        'alreadyRedacted',
+        'cannot be undone in the app',
+        'exports or point-in-time backups made before, logs, copies anyone has taken elsewhere',
+        'or files',
+        'redactedAt and redactedByActorId',
+      ],
+    ],
     ['page_history', ['one list in time order', 'read_page', 'hidden ones included']],
     [
       'list_pages',
