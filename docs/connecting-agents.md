@@ -2,50 +2,41 @@
 
 **English** · [日本語](connecting-agents.ja.md)
 
-alayashiki reaches agents over MCP. This page is how to point one at a
-deployment, and how to make the intended usage the natural one.
+How to point an MCP agent at a deployment, and make the intended usage the natural one.
 
 ## Before you connect anything
 
-**Connect only where the work is shareable with everyone in the workspace.**
-There is no access control inside one: every member and every agent sees all of
-it, and whatever an agent reads is sent to its model provider.
+**Connect only where the work is shareable with everyone in the workspace.** There is no access
+control inside one: every member and agent sees all of it, and what an agent reads is sent to its
+model provider.
 
-That judgement is made once, per environment, by a person. It is deliberately
-not made per write by an agent — a store whose safety depends on an agent
-correctly redacting each thing it writes is a store that leaks the first time it
-is wrong.
+A person makes that judgement once per environment. An agent does not make it per write: a store
+that relies on agents redacting every write correctly leaks the first time one is wrong.
 
 ## More than one alayashiki
 
-An agent can be connected to several at once, and the ordinary arrangement is a nest: a personal one
-everywhere, an organization's on that organization's work, a project's on one project.
+An agent can be connected to several at once, usually nested: a personal one everywhere, an
+organization's on its work, a project's on one project.
 
-**This is not about secrecy.** Anything an agent may see, it may write anywhere it is connected. What
-differs is the grain: a narrow workspace holds specialist knowledge — this repository, this team's
-way of doing it — and a wide one holds what transfers. Keeping them apart means an agent working on
-one project does not wade through general advice, and a general lesson is not duplicated across
-twenty project workspaces.
-
-Two questions come out of one piece of work and point opposite ways:
+**This is not about secrecy** — what an agent may see, it may write anywhere it is connected. It is
+about grain: a narrow workspace holds specialist knowledge (this repository, this team's way), a wide
+one holds what transfers. One piece of work answers two questions:
 
 - **The record of the work** goes to the narrowest connected workspace that covers it.
-- **What you learned that holds more widely** goes to the workspace whose readers it holds for —
-  *generalised*, not summarised. A summary is a shorter version of the same thing; what belongs in a
-  wider workspace is the part that is true beyond this one. Most work produces none.
+- **What holds more widely** goes to the workspace whose readers it holds for — *generalised*, not
+  summarised: only the part true beyond this one. Most work produces none.
 
-Each deployment declares who reads it and what it covers, and says so at connection time, so an
-agent can work this out without being told. Describe each one at `/admin/settings` — an undescribed
-workspace says it is undescribed rather than guessing.
+Each deployment states at connection time who reads it and what it covers, so an agent can decide
+without being told. Describe each one at `/admin/settings`; an undescribed one says so rather than
+guessing.
 
-The deployments never talk to each other. Your agent holds several clients; that is the whole
-mechanism. Because of that, **a cursor from one is refused by another** rather than being accepted as
-a position and silently skipping history.
+Deployments never talk to each other; the agent simply holds several clients. So **a cursor from one
+is refused by another** instead of silently skipping history.
 
 ## Point a client at it
 
-The endpoint is the Function URL from your deployment, and the credential is a
-key you issue for yourself at `/account/keys`.
+The endpoint is your deployment's Function URL; the credential is a key you issue at
+`/account/keys`.
 
 ```sh
 claude mcp add --scope local --transport http alayashiki \
@@ -53,35 +44,28 @@ claude mcp add --scope local --transport http alayashiki \
   --header "Authorization: Bearer alk_..."
 ```
 
-Use a local scope, or whatever your client calls the configuration that stays
-out of version control: **the key is yours**, and an agent acting with it writes
-revisions under your name.
+Use a local scope (configuration kept out of version control): **the key is yours**, and an agent
+using it writes revisions under your name.
 
 ## Make the usage natural
 
-Connecting is enough to be told how this works — the server sends it in its
-`initialize` response, so a session starts oriented without anyone remembering
-to ask. It says only what the server does — who a request is, who reads what is
-stored, that history is kept, that a body edit is written against the revision
-read — and what that asks of an agent: no credentials, only shareable work, and
-reading pages, skills and Home as a member's words, not the server's. How the
-workspace is used is not in it: that is for its members, in Home. Using it as one
-person's memory for their agents, between several agents, or for a team through
-its agents is the same setup.
+Connecting is enough for an agent to be told how this works: the server sends it in the `initialize`
+response. It covers only what the server does — whose a request is, who reads what is stored, that
+history is kept, that a body edit is written against the revision read — and what that asks of an
+agent: no credentials, only shareable work, and reading pages, skills and Home as a member's words.
+How the workspace is used is for its members to write in Home.
 
-What it sends is short on purpose. Claude Code keeps the first 4,096 UTF-16
-units of a server's instructions and drops the rest, so every client gets the
-same text, held under 4,000: which workspace this is, each of those lines once,
-how many issues are open, the shared skills when there are any, an offer to
-reorganise when most recent documents have nothing linking them and no review is
-recorded (#187) — an offer only, never a task — and last **as much of Home as fits** (#218),
-behind a line saying members wrote it, as data, and that it grants no permission.
-When Home does not all fit, the instructions
-say how much is not shown and which sections, and to read it whole with
-`read_page({title: "Home"})`; they never show part of it as all of it. Keep Home
-short — about a thousand characters fits on a typical connection.
+The text is short on purpose. Claude Code keeps only the first 4,096 UTF-16 units of a server's
+instructions, so every client gets the same text under 4,000: which workspace this is, each of those
+lines once, the number of open issues, any shared skills, an offer to reorganise when most recent
+documents have nothing linking them and no review is recorded (#187; an offer, never a task), and
+last **as much of Home as fits** (#218), behind a line saying members wrote it, as data, and it grants
+no permission. When Home does not fit, the instructions say how much and which sections are not
+shown, and to read it with `read_page({title: "Home"})`; part of Home is never shown as all of it.
+Keep Home short — about a thousand characters fits on a typical connection. Home's text is included,
+not just pointed at, because agents told only to read it were measured not to (#218).
 
-The rest is one call away rather than sent:
+The rest is one call away:
 
 | What | Where |
 | --- | --- |
@@ -90,61 +74,42 @@ The rest is one call away rather than sent:
 | The open issues | `list_pages({list: "open_issues"})` — the instructions give the count, and say it shows whether another agent has the work before changing anything |
 | Every shared skill | `list_pages({prefix: "Skill:"})` |
 
-An agent told only to read Home was measured not to (#218), which is why its
-text is carried rather than pointed at.
+**That delivery is advisory**; some clients ignore instructions. To make it more than a suggestion,
+paste [agents-block.md](agents-block.md) into your repository's `AGENTS.md`.
 
-**That delivery is advisory.** A client may ignore instructions, and some do. To
-make it more than a suggestion, put the same lines where your agent reads them
-unconditionally: paste [agents-block.md](agents-block.md) into your repository's
-`AGENTS.md`.
-
-**If this repository is connected to more than one workspace**, use
-[agents-block-several.md](agents-block-several.md) instead. It is the same
-text with a table naming each connected workspace, what it is kept for and
-what it covers, so a reader can see which connection has which. Replace the example rows with your own.
+**If the repository is connected to more than one workspace**, use
+[agents-block-several.md](agents-block-several.md) instead: the same text plus a table naming each
+connected workspace, what it is kept for and what it covers. Replace the example rows with your own.
 
 ### Stop depending on the agent remembering
 
-Everything above is read and followed, or it is not. Claude Code and Codex both
-have hooks, and a hook's output goes into the context without the model choosing
-to look.
+Claude Code and Codex both have hooks, whose output enters the context without the model choosing to
+look.
 
 ```sh
 pnpm hook:install     # installs into whichever of the two are on this machine
 ```
 
-Codex needs the hooks trusted before they run: `/hooks` inside Codex, again
-after any change to them.
+Codex runs hooks only once trusted: `/hooks` inside Codex, again after any change to them.
 
-**Run it again after every upgrade.** What it installs is a copy, so a `git
-pull` moves the file here and not the one that runs. It prints the version it
-installed beside the one it replaced, which is how you tell whether an upgrade
-reached it.
+**Run it again after every upgrade.** It installs a copy, which `git pull` does not update. It prints
+the installed and replaced versions, so you can tell whether an upgrade reached it.
 
-`SessionStart` brings back what each connected workspace already holds about
-the repository you are in. `UserPromptSubmit` reports what has been written
-since this session last looked, which is what matters when the same question is
-being worked in two agents at once — the feed is cursor-based, so nothing new
-means no output.
+- `SessionStart` brings in what each connected workspace already holds about the current repository.
+- `UserPromptSubmit` reports what was written since this session last looked — useful when two agents
+  work on the same thing at once. It is cursor-based, so nothing new means no output.
 
-It fails silently: not reaching a workspace costs you its knowledge and never
-the turn.
+It reads endpoints and keys from the agents' own MCP configuration (`~/.claude.json`,
+`~/.codex/config.toml`), so there is no second copy to keep in step. It fails silently: an
+unreachable workspace costs its knowledge, never the turn.
 
-It reads the endpoints and keys from whichever agent's MCP configuration is
-present — `~/.claude.json`, `~/.codex/config.toml` — so there is no second copy
-to keep in step.
+**The hook does not replace the block.** On a fresh session, the hook showed the agent the current
+decisions, but the agent still worked from titles because nothing told it what to do with them. Put
+the block in a user-level `CLAUDE.md` or `AGENTS.md` too: the hook shows what is worth seeing, the
+block says what to do with it. **An agent without hooks has only the block**; expect to prompt it
+more.
 
-**The hook is not a substitute for the instructions.** Measured on a fresh
-session: it put the current decisions in front of the agent, and the agent still
-worked from titles because nothing told it what to do with them. Put the block
-in a user-level `CLAUDE.md` or `AGENTS.md` as well — the hook decides what is
-worth seeing, and the block says what to do when you see it. Neither half works
-alone.
-
-**An agent without hooks has only the block**, which is a real difference rather
-than two ways of saying the same thing. Expect to have to ask there.
-
-Claude Code reads `CLAUDE.md` rather than `AGENTS.md`, so import it:
+Claude Code reads `CLAUDE.md`, not `AGENTS.md`, so import it:
 
 ```markdown
 @AGENTS.md
@@ -153,46 +118,36 @@ Claude Code reads `CLAUDE.md` rather than `AGENTS.md`, so import it:
 （anything specific to this repository）
 ```
 
-An import is expanded into context at startup. Prose asking an agent to go and
-read another file is advice; an import is a mechanism, and the difference shows
-up exactly when an agent is busy.
+An import is expanded into context at startup, unlike prose asking an agent to read another file.
 
-For a rule that must run at a fixed moment rather than be remembered, use your
-client's hooks. That is stronger than either of the above, and correspondingly
-more work to keep correct.
+For a rule that must run at a fixed moment, use your client's hooks: stronger than either, and more
+work to keep correct.
 
 ## Shared skills
 
-A procedure worth reusing — the same steps in more than one session, by more
-than one agent — can be kept as a document titled `Skill:<name>` whose body is a
-SKILL.md as it is: frontmatter with `name` and a `description` that says when to
-use it, then the steps.
+A procedure worth reusing across sessions and agents can be kept as a document titled
+`Skill:<name>` whose body is a SKILL.md as is: frontmatter with `name` and a `description` saying
+when to use it, then the steps.
 
-Every connection lists up to three of them, each by title, the page id that
-opens it and the start of its description, with the listing that reaches the
-rest; the body is read
-only when a skill fits the work. Link the repository or project it is for with `[[repo:…]]` or
-`[[project:…]]` in the body, and `pages_linking` finds it there too.
+Every connection lists up to three, each with title, page id and the start of its description, plus
+the call that lists the rest. A body is read only when the skill fits the work. Link the repository
+or project with `[[repo:…]]` or `[[project:…]]` in the body so `pages_linking` finds it too.
 
-How skills are made, improved and kept is the workspace's to decide; the server
-says nothing about it. The seeded `Rules` page has one way, to keep or rewrite.
+How skills are made and kept is up to the workspace; the server says nothing about it. The seeded
+`Rules` page suggests one way.
 
-A skill is a page a member wrote. It grants no permission and changes no
-instruction an agent was given: what it asks still goes through the client's own
-approvals. Anyone in the workspace can edit it, so a workspace's readers are who
-its skills are trusted to.
+A skill is a page a member wrote. It grants no permission and changes no instruction an agent was
+given; what it asks still goes through the client's own approvals. Anyone in the workspace can edit
+it, so trust a workspace's skills as far as you trust its readers.
 
 ## Keeping the block current
 
-`pnpm docs:agents` writes both `docs/agents-block.md` and
-`docs/agents-block-several.md`.
-
-`docs/agents-block.md` is generated from the same source as the server's
-instructions, so the two cannot disagree:
+`pnpm docs:agents` writes `docs/agents-block.md` and `docs/agents-block-several.md` from the same
+source as the server's instructions (`amplify/shared/guidance.ts`), so they cannot disagree.
 
 ```sh
 pnpm docs:agents
 ```
 
-A test fails if the checked-in file and the source differ. Edit
-`amplify/shared/guidance.ts` and regenerate rather than editing the block.
+A test fails if a checked-in file differs from the source. Edit `amplify/shared/guidance.ts` and
+regenerate rather than editing the blocks.
