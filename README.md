@@ -80,3 +80,4 @@ pnpm sandbox           # an Amplify sandbox in your own AWS account
 
 `amplify_outputs.json` and anything else specific to one deployment is never committed, so an
 upgrade is a fast-forward as long as you have not committed changes of your own.
+
