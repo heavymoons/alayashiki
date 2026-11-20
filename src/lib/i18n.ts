@@ -27,7 +27,30 @@ export const STRINGS = {
     'auth.signOut': 'Sign out',
     'auth.noSession': 'No session in this tab. A session lasts until the tab is closed.',
     'auth.waiting':
-      'Your account is waiting for an administrator to approve it. No confirmation mail is sent — approval happens inside the workspace.',
+      'Your address is confirmed. An administrator still has to approve you before you can use this workspace; until then nothing here, wiki or API keys, is open to you.',
+    'auth.waitingUnverified':
+      'Your address is not verified yet. Verify it below first: an administrator can approve you only after that.',
+    'auth.registerLede':
+      'Registering mails a confirmation code to your address. The first person to confirm their address and sign in becomes this workspace’s administrator; everyone after waits for an administrator to approve them.',
+    'auth.confirmTitle': 'Confirm your address',
+    'auth.confirmLead':
+      'Enter the confirmation code sent to {address}. You cannot sign in until you do.',
+    'auth.confirmResendHint':
+      'If no code arrived, it has expired, or you registered before codes were mailed, send it again.',
+    'auth.code': 'Confirmation code',
+    'auth.confirm': 'Confirm',
+    'auth.resend': 'Send the code again',
+    'auth.resent': 'A new code is on its way to {address}.',
+    'auth.confirmed': 'Your address is confirmed. Sign in to continue.',
+    'auth.becameAdmin': 'You are the first member of this workspace, and its administrator.',
+    'account.verifyTitle': 'Verify your address',
+    'account.verifyHint':
+      'Your address is not verified. Until it is, an administrator cannot approve you, and a forgotten password cannot be recovered. Send a code to it and enter the code here.',
+    'account.verifySend': 'Send a code',
+    'account.verifyCode': 'code',
+    'account.verify': 'Verify',
+    'account.verifySent': 'A code is on its way to your address.',
+    'account.verified': 'Your address is verified. Password recovery works from now on.',
     'common.loading': 'Loading…',
     'common.save': 'Save',
     'common.cancel': 'Cancel',
@@ -202,21 +225,27 @@ export const STRINGS = {
     'files.linkText': 'To link it from the body:',
     'files.hint':
       'Up to 25 MiB. Every member and their agents can download it, and files cannot be deleted yet — never add a secret.',
-    'members.unverified': 'Unverified',
+    'members.verified': 'Email confirmed',
+    'members.unverified': 'Not confirmed',
+    'members.unverifiedReason':
+      'Cannot be approved until they verify this address while signed in.',
     'members.warnLead':
-      'The address of a person waiting is whatever they typed when signing up. Nobody has verified it.',
+      'A confirmed address shows only that the person receives mail there. It is not proof of who they are.',
     'members.warnAnyone':
-      'Anyone can sign up with any address, including that of someone you were about to invite.',
+      'Anyone can register, and an address that merely looks like a colleague’s confirms just as easily.',
     'members.warnConfirm':
       'Before approving, confirm through a channel you already trust — in person, a call, a chat account you know is theirs — that this person made this request with this address.',
     'members.warnAccess':
-      'Approving gives full read and write access to the workspace and lets them issue API keys.',
+      'Approving gives read and write access to everything in the workspace and lets them issue API keys.',
     'members.confirmAsk':
-      'Approve {address}? It is unverified — confirm with them through another channel first.',
+      'Approve {address}? Confirm with them through another channel first that this request is theirs.',
     'members.approve': 'Approve',
     'members.approveCancel': 'Cancel',
     'members.pendingHint':
-      'Until approved, an account holds no token and reaches nothing. No mail is sent, and that also means nothing here proves who a waiting address belongs to.',
+      'Listed here are people who have confirmed their address and are not members yet. Until approved, they reach nothing here.',
+    'members.noneWaiting': 'Nobody is waiting.',
+    'members.noneYet':
+      'Nobody waiting in what has been read so far, but there may be more. Load more to check.',
   },
   ja: {
     'nav.account': 'アカウント',
@@ -231,7 +260,30 @@ export const STRINGS = {
     'auth.signOut': 'サインアウト',
     'auth.noSession': 'このタブにセッションがありません。セッションはタブを閉じるまで続きます。',
     'auth.waiting':
-      'このアカウントは管理者の承認待ちです。確認メールは送られません。承認はワークスペースの内側で行われます。',
+      'メールアドレスの確認は済んでいます。このワークスペースを使うには、さらに管理者の承認が必要です。承認されるまでは、wiki も API キーも使えません。',
+    'auth.waitingUnverified':
+      'メールアドレスがまだ確認されていません。まず下で確認してください。管理者が承認できるのは、その後です。',
+    'auth.registerLede':
+      '登録すると、メールアドレスに確認コードが届きます。最初にアドレスを確認してサインインした人が、このワークスペースの管理者になります。それ以降の人は、管理者の承認を待ちます。',
+    'auth.confirmTitle': 'メールアドレスを確認する',
+    'auth.confirmLead':
+      '{address} に送った確認コードを入力してください。入力するまでサインインできません。',
+    'auth.confirmResendHint':
+      'コードが届かない、期限が切れた、または確認コードが送られるようになる前に登録した場合は、もう一度送ってください。',
+    'auth.code': '確認コード',
+    'auth.confirm': '確認する',
+    'auth.resend': 'コードをもう一度送る',
+    'auth.resent': '{address} に新しいコードを送りました。',
+    'auth.confirmed': 'メールアドレスを確認しました。サインインして続けてください。',
+    'auth.becameAdmin': 'あなたがこのワークスペースの最初のメンバーで、管理者です。',
+    'account.verifyTitle': 'メールアドレスを確認する',
+    'account.verifyHint':
+      'メールアドレスがまだ確認されていません。確認するまでは、管理者があなたを承認できず、パスワードを忘れても再設定できません。コードを送り、届いたコードをここに入力してください。',
+    'account.verifySend': 'コードを送る',
+    'account.verifyCode': 'コード',
+    'account.verify': '確認する',
+    'account.verifySent': 'メールアドレスにコードを送りました。',
+    'account.verified': 'メールアドレスを確認しました。これからはパスワードを再設定できます。',
     'common.loading': '読み込み中…',
     'common.save': '保存',
     'common.cancel': 'キャンセル',
@@ -406,21 +458,27 @@ export const STRINGS = {
     'files.linkText': '本文からリンクするには:',
     'files.hint':
       '25 MiB まで。メンバー全員とそのエージェントがダウンロードでき、ファイルはまだ消せません。秘密のものは決して追加しないでください。',
-    'members.unverified': '未検証',
+    'members.verified': 'メール確認済み',
+    'members.unverified': '未確認',
+    'members.unverifiedReason':
+      '本人がサインインしてこのアドレスを確認するまで、承認できません。',
     'members.warnLead':
-      '承認待ちのアドレスは、サインアップした本人が入力したものです。誰も確かめていません。',
+      'アドレスが確認済みでも、分かるのはその人がそのアドレスでメールを受け取れることだけです。本人であることの証明にはなりません。',
     'members.warnAnyone':
-      'アドレスは誰でも自由に指定して登録できます。これから招こうとしていた人のアドレスでも同じです。',
+      '登録は誰でもでき、同僚のアドレスに似せただけのアドレスでも同じように確認できます。',
     'members.warnConfirm':
       '承認する前に、すでに信頼している別の手段（対面、電話、本人のものと分かっているチャットアカウントなど）で、この人がこのアドレスで申請したことを確認してください。',
     'members.warnAccess':
-      '承認すると、workspace の全データを読み書きでき、API キーも発行できるようになります。',
+      '承認すると、ワークスペースのすべてを読み書きでき、API キーも発行できるようになります。',
     'members.confirmAsk':
-      '{address} を承認しますか？ このアドレスは未検証です。先に別の手段で本人に確認してください。',
+      '{address} を承認しますか？ 先に別の手段で、この申請が本人のものか確認してください。',
     'members.approve': '承認する',
     'members.approveCancel': 'やめる',
     'members.pendingHint':
-      '承認されるまで、このアカウントはトークンを持たず、何にも届きません。メールは送られません。つまりここでは、承認待ちのアドレスが誰のものかは何も証明されていません。',
+      'ここには、メールアドレスを確認済みで、まだメンバーでない人が並びます。承認されるまで、その人はここで何も使えません。',
+    'members.noneWaiting': '承認を待っている人はいません。',
+    'members.noneYet':
+      'これまでに読んだ範囲には承認待ちの人がいませんが、続きがある可能性があります。続きを読み込んで確認してください。',
   },
 } as const
 

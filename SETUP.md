@@ -95,21 +95,23 @@ the domain itself to Amplify in step 6. See "Serving from your own domain".
    `tools/list` and `initialize` answer without reading the tables. Getting Home's body back shows
    that the resolvers and tables work.
 
-**Steps 5 and 9 are all the checking you need.** Registering shows that Cognito, the sign-up triggers
+**Steps 5 and 9 are all the checking you need.** Registering shows that Cognito, its mail
 and DynamoDB work; `read_page` shows that the Function URL, the resolvers and the tables work. If the site does
 not come up, the Amplify build log says why. The cause is almost always the build spec (step 3a).
 
 ## Claiming the workspace
 
-Open the deployed site and register. **The first account to register becomes the administrator; no
-later account is confirmed automatically.** The claim is a conditional write, so if two people
-register at the same moment, only one of them becomes the administrator. If the first attempt fails
-partway, the claim expires after five minutes and the next person to register becomes the
-administrator. There is nothing to reset.
+Open the deployed site and register. Cognito mails a confirmation code to the address; enter it, and
+you are signed in. **The first person to confirm their address and sign in becomes the
+administrator.** Signing in creates the workspace and your `Member` row, with the role `admin`. The
+claim is conditional, so if two people get there at the same moment only one of them becomes the
+administrator. Everyone after that waits for approval.
 
 Passwords need at least six characters, with no rules about character types.
 
-Registering creates the workspace and your `Member` row, with the role `admin`, in one transaction.
+**Cognito's built-in email sending has a low daily limit.** It is meant for a handful of
+registrations and password resets, not for a large team. A code that does not arrive can be sent
+again from the confirmation screen. The user pool can be set to send through Amazon SES instead.
 
 ### Passkeys and the domain they are bound to
 
@@ -222,18 +224,30 @@ whole template.
 
 ## Admitting someone else
 
-Everyone after the first person registers the same way and then waits for approval. **They cannot
-sign in at all until an admin approves them**, because they receive no token. No email or code is
-sent.
+Everyone after the first person registers the same way: they enter the code mailed to them, and can
+then sign in. **Until an admin approves them they have no membership and reach nothing** — no pages,
+no API keys.
 
-An admin approves them at **`/admin/members`**. Approval creates their `Member` row with the role
-`member`, and is recorded in `/admin/audit`.
+An admin approves them at **`/admin/members`**. It lists people who have confirmed their address and
+are not members yet, and shows whether each address is verified. **Only a verified address can be
+approved.** At approval the server checks again that the account is confirmed and that the address
+is verified and is still the one shown, then creates their `Member` row with the role `member` and
+records it in `/admin/audit`.
 
-**The address in the waiting list is unverified and chosen by the registrant.** Anyone can register
-as a colleague you are about to invite, and since the address is the username, the real colleague
-then cannot register with it. Before approving, confirm the person's identity through a channel you
-already trust; the screen reminds you to. A proper fix (invitations or proof of address ownership)
-is tracked in [#114](https://github.com/heavymoons/alayashiki/issues/114).
+**A verified address shows only that the person receives mail there, not who they are.** An address
+that merely looks like a colleague's verifies just as easily. Before approving, confirm the person's
+identity through a channel you already trust; the screen reminds you to.
+
+**Registering with someone else's address is still possible** (a Cognito limitation). Without the
+code, that account is never confirmed, never listed and cannot be approved. But while it exists, the
+real owner cannot register with that address. Cognito does not remove unconfirmed accounts on its
+own, so someone with access to the AWS account has to delete it, in the Cognito console or with
+`aws cognito-idp admin-delete-user` ([#114](https://github.com/heavymoons/alayashiki/issues/114)).
+
+**People who registered before codes were mailed** do one of two things. If their account was never
+confirmed, signing in takes them to the code screen: they choose "Send the code again" and enter
+it. If it was confirmed without a verified address, they appear in the list as not verified; once
+signed in, they verify their address from the front page, and then they can be approved.
 
 On the same page an admin can promote, demote and ban members. The last administrator cannot be
 demoted or banned; the check runs in the same transaction as the change, so two admins cannot demote
@@ -267,14 +281,12 @@ upload URLs after fifteen, and neither is stored.
 who, when, which object, and which job. Nothing deletes a row from it, and the function that reads
 it cannot write.
 
-## Email verification is deliberately off
+## Forgotten passwords
 
-Cognito has no auto-verified attributes. If it mailed confirmation codes, registrants could confirm
-themselves and skip approval.
-
-As a result, an approved member's address starts out unverified, and **password reset does not work
-for an unverified address**. Once signed in, a member can verify it from the front page. An admin can
-also set a password directly for someone who is locked out:
+Entering the code mailed at registration verifies the address, so **"I have forgotten my password" on
+the sign-in screen works for it**: Cognito mails a code to reset the password. It does not work for
+an unverified address; a member whose address is not verified can verify it from the front page
+while signed in. An admin can also set a password directly for someone who is locked out:
 
 ```sh
 POOL_ID=$(aws cognito-idp list-user-pools --max-results 60 \

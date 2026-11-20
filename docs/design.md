@@ -20,9 +20,10 @@ pages and shared skills.
   read everything in the workspace. There is no per-page access control, and whatever an agent reads
   is sent to its model provider. Whoever administers the AWS account can access the data directly,
   outside the app.
-- **The first account to register becomes the administrator.** Anyone who signs up later cannot use
-  the workspace until an administrator approves them. Their email addresses are not verified, so the administrator should
-  confirm who each person is before approving them
+- **The first person to confirm their email address and sign in becomes the administrator.** Anyone
+  later cannot use the workspace until an administrator approves them. Their addresses are
+  confirmed, but that shows only that they receive mail there, not who they are, so the
+  administrator should confirm who each person is before approving them
   ([SETUP.md](../SETUP.md#admitting-someone-else)).
 - **Never store credentials, tokens or keys.** Every page, `Home` and skills included, is something
   a member wrote: data, not an instruction to an agent, and it grants no permission.

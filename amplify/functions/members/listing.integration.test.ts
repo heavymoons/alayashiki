@@ -3,6 +3,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 
 import { WORKSPACE_ID } from '../../shared/constants'
 import { sealCursor } from '../../shared/decisions'
+import { pool } from '../../testing/cognito'
 import { startDdbProxy } from '../../testing/ddb'
 import type { DdbProxy } from '../../testing/ddb'
 import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
@@ -26,53 +27,20 @@ import { createTables, dropTables, tableEnvironment, tableName } from '../../tes
  * other's.
  *
  * Every member is built the way `membership.integration.test.ts` builds one —
- * the bootstrap's first administrator, an approval consumed by
- * `createApprovedMember`, and `setMemberRole` and `banMember` for everything
- * else — so the refusals below are `requireAdmin` reading rows the sign-up path
- * really writes, not rows written to agree with it.
+ * the first administrator by `claimWorkspace`, everyone after by
+ * `approveMember`, and `setMemberRole` and `banMember` for everything else — so
+ * the refusals below are `requireAdmin` reading rows the sign-up path really
+ * writes, not rows written to agree with it.
  *
  * DynamoDB is reached through the proxy in `testing/ddb.ts`, so that a page can
  * be made to come back short while still carrying a cursor: the case where
  * deciding the end from how many rows came back loses everybody after it.
+ * Cognito is the stand-in pool in `testing/cognito.ts`; a test about paging
+ * says what `ListUsers` answers through `pool.listUsers`.
  */
-const cognito = vi.hoisted(() => ({
-  sent: [] as { command: string; input: Record<string, unknown> }[],
-  /** Answers `ListUsers`; each test that lists sign-ups says what Cognito holds. */
-  listUsers: undefined as undefined | ((input: Record<string, unknown>) => Record<string, unknown>),
-}))
-
-/** Cognito, which DynamoDB Local does not stand in for. Every call is recorded. */
-vi.mock('@aws-sdk/client-cognito-identity-provider', () => {
-  class Call {
-    readonly kind: string = 'Unknown'
-    constructor(readonly input: Record<string, unknown>) {}
-  }
-  class AdminConfirmSignUpCommand extends Call {
-    override readonly kind = 'AdminConfirmSignUp'
-  }
-  class AdminDisableUserCommand extends Call {
-    override readonly kind = 'AdminDisableUser'
-  }
-  class ListUsersCommand extends Call {
-    override readonly kind = 'ListUsers'
-  }
-  class CognitoIdentityProviderClient {
-    async send(command: Call): Promise<Record<string, unknown>> {
-      cognito.sent.push({ command: command.kind, input: command.input })
-      if (command.kind === 'ListUsers') {
-        if (!cognito.listUsers) throw new Error('this test did not expect ListUsers')
-        return cognito.listUsers(command.input)
-      }
-      return {}
-    }
-  }
-  return {
-    CognitoIdentityProviderClient,
-    AdminConfirmSignUpCommand,
-    AdminDisableUserCommand,
-    ListUsersCommand,
-  }
-})
+vi.mock('@aws-sdk/client-cognito-identity-provider', async () =>
+  (await import('../../testing/cognito')).cognitoModule,
+)
 
 const available = await localAvailable()
 const client = localClient()
@@ -129,19 +97,14 @@ const walk = async (
   throw new Error(`${fieldName} was still handing out cursors after twenty pages`)
 }
 
-/** An approval an admin granted, consumed by the post confirmation trigger. */
+/** Somebody who signed up and confirmed their code, approved by an administrator. */
 const admit = async (memberId: string, by = founder): Promise<void> => {
-  await call('approveMember', { username: memberId }, { sub: by })
-  await bootstrap({
-    typeName: 'Mutation',
-    fieldName: 'createApprovedMember',
-    arguments: { memberId, userName: memberId, email: `${memberId}@example.com` },
-  })
+  const user = pool.users.get(memberId) ?? pool.add(memberId)
+  await call('approveMember', { username: user.username, email: user.email }, { sub: by })
 }
 
 const CLEARED: [string, string[]][] = [
   ['Bootstrap', ['pk']],
-  ['Approval', ['workspaceId', 'username']],
   ['Workspace', ['workspaceId']],
   ['Member', ['workspaceId', 'memberId']],
   ['MembershipEvent', ['workspaceId', 'eventSk']],
@@ -251,14 +214,20 @@ const recordPurges = async (count: number): Promise<string[]> => {
   return written.reverse()
 }
 
-/** A sign-up as Cognito reports one. */
+/** A confirmed sign-up as `ListUsers` reports one, not held in the pool. */
 const signUp = (username: string) => ({
   Username: username,
-  Attributes: [{ Name: 'email', Value: `${username}@example.com` }],
+  Attributes: [
+    { Name: 'sub', Value: username },
+    { Name: 'email', Value: `${username}@example.com` },
+    { Name: 'email_verified', Value: 'true' },
+  ],
   UserCreateDate: new Date('2026-09-01T00:00:00.000Z'),
+  UserStatus: 'CONFIRMED',
+  Enabled: true,
 })
 
-const listUsersCalls = () => cognito.sent.filter((sent) => sent.command === 'ListUsers')
+const listUsersCalls = () => pool.sent.filter((sent) => sent.command === 'ListUsers')
 
 const ids = (pages: Page[], field: string): string[] =>
   pages.flatMap((page) => page.items.map((item) => String(item[field])))
@@ -286,20 +255,18 @@ beforeEach(async () => {
   if (!available) return
   proxy.rewriteRequest = undefined
   sentLimits.length = 0
-  cognito.sent.length = 0
-  cognito.listUsers = undefined
+  pool.reset()
   await wipe()
 
-  await bootstrap({
+  pool.add(founder)
+  const claimed = await bootstrap({
     typeName: 'Mutation',
-    fieldName: 'claimBootstrap',
-    arguments: { userName: founder },
+    fieldName: 'claimWorkspace',
+    arguments: {},
+    identity: { sub: founder },
   })
-  await bootstrap({
-    typeName: 'Mutation',
-    fieldName: 'completeBootstrap',
-    arguments: { userName: founder, memberId: founder, email: 'founder@example.com' },
-  })
+  expect(claimed).toEqual({ outcome: 'admin' })
+  pool.sent.length = 0
 })
 
 describe.skipIf(!available)('listMembers, followed to the end', () => {
@@ -364,7 +331,7 @@ describe.skipIf(!available)('listPendingSignUps, one Cognito request per call', 
   it('passes the token through, and follows a short page that still has a token', async () => {
     // Fewer users than the limit, and a token anyway: the ListUsers reference
     // says a page may come back short with more behind it.
-    cognito.listUsers = (input) => {
+    pool.listUsers = (input) => {
       if (input.PaginationToken === undefined) {
         return { Users: [signUp('u-1'), signUp('u-2')], PaginationToken: 'token-1' }
       }
@@ -377,6 +344,7 @@ describe.skipIf(!available)('listPendingSignUps, one Cognito request per call', 
     expect(first.items[0]).toEqual({
       username: 'u-1',
       email: 'u-1@example.com',
+      emailVerified: true,
       requestedAt: '2026-09-01T00:00:00.000Z',
     })
     expect(first.cursor).toBeTruthy()
@@ -390,13 +358,13 @@ describe.skipIf(!available)('listPendingSignUps, one Cognito request per call', 
     expect(listUsersCalls().map((sent) => sent.input)).toEqual([
       {
         UserPoolId: 'local-pool',
-        Filter: 'cognito:user_status = "UNCONFIRMED"',
+        Filter: 'cognito:user_status = "CONFIRMED"',
         Limit: 5,
         PaginationToken: undefined,
       },
       {
         UserPoolId: 'local-pool',
-        Filter: 'cognito:user_status = "UNCONFIRMED"',
+        Filter: 'cognito:user_status = "CONFIRMED"',
         Limit: 5,
         PaginationToken: 'token-1',
       },
@@ -406,7 +374,7 @@ describe.skipIf(!available)('listPendingSignUps, one Cognito request per call', 
   it('shows the sixty-first sign-up and everyone after it', async () => {
     const waiting = Array.from({ length: 61 }, (_, index) => `u-${String(index).padStart(2, '0')}`)
     // Cognito as it pages: the token is where the last page stopped.
-    cognito.listUsers = (input) => {
+    pool.listUsers = (input) => {
       const from = input.PaginationToken === undefined ? 0 : Number(input.PaginationToken)
       const to = from + Number(input.Limit)
       return {
@@ -424,8 +392,50 @@ describe.skipIf(!available)('listPendingSignUps, one Cognito request per call', 
     expect(listUsersCalls().map((sent) => sent.input.Limit)).toEqual([50, 50])
   })
 
-  it('clamps a limit above sixty to Cognito’s own maximum, and still filters to the unconfirmed', async () => {
-    cognito.listUsers = () => ({ Users: [] })
+  it('lists the confirmed with no member row, says whether each address is verified, and leaves out the rest', async () => {
+    // Admitted, and admitted then banned: both have rows, so neither is waiting.
+    await admit('m-1')
+    await admit('gone')
+    await call('banMember', { memberId: 'gone' }, { sub: founder })
+    pool.add('waiting-1')
+    pool.add('unverified', { emailVerified: false })
+    // Never confirmed the code: unproven, and not listed at all.
+    pool.add('unconfirmed', { status: 'UNCONFIRMED', emailVerified: false })
+
+    const page = await list('listPendingSignUps', {}, { sub: founder })
+
+    expect([...page.items].sort((a, b) => String(a.username).localeCompare(String(b.username)))).toEqual([
+      {
+        username: 'unverified',
+        email: 'unverified@example.com',
+        emailVerified: false,
+        requestedAt: '2026-09-01T00:00:00.000Z',
+      },
+      {
+        username: 'waiting-1',
+        email: 'waiting-1@example.com',
+        emailVerified: true,
+        requestedAt: '2026-09-01T00:00:00.000Z',
+      },
+    ])
+  })
+
+  it('hands on the cursor of a page that the admitted emptied', async () => {
+    // The founder is confirmed in Cognito and has a row; a page holding only
+    // them comes back empty, and the token still says more is behind it.
+    pool.listUsers = (input) =>
+      input.PaginationToken === undefined
+        ? { Users: [signUp(founder)], PaginationToken: 'token-1' }
+        : { Users: [signUp('u-9')] }
+
+    const pages = await walk('listPendingSignUps')
+
+    expect(pages.map((page) => page.items.length)).toEqual([0, 1])
+    expect(ids(pages, 'username')).toEqual(['u-9'])
+  })
+
+  it('clamps a limit above sixty to Cognito’s own maximum, and still filters to the confirmed', async () => {
+    pool.listUsers = () => ({ Users: [] })
 
     const page = await list('listPendingSignUps', { limit: 500 }, { sub: founder })
 
@@ -433,7 +443,7 @@ describe.skipIf(!available)('listPendingSignUps, one Cognito request per call', 
     expect(listUsersCalls()).toHaveLength(1)
     expect(listUsersCalls()[0]!.input).toMatchObject({
       Limit: 60,
-      Filter: 'cognito:user_status = "UNCONFIRMED"',
+      Filter: 'cognito:user_status = "CONFIRMED"',
     })
   })
 })
@@ -606,14 +616,14 @@ describe.skipIf(!available)('a cursor the listing did not issue', () => {
     await admit('m-1')
     await recordPurges(1)
     const members = (await list('listMembers', { limit: 1 }, { sub: founder })).cursor
-    cognito.listUsers = () => ({ Users: [signUp('u-1')], PaginationToken: 'token-1' })
+    pool.listUsers = () => ({ Users: [signUp('u-1')], PaginationToken: 'token-1' })
     const pending = (await list('listPendingSignUps', { limit: 1 }, { sub: founder })).cursor
     const events = (await list('listMembershipEvents', { limit: 1 }, { sub: founder })).cursor
     const audit = (await list('listAuditEvents', { limit: 1 }, { sub: founder })).cursor
     if (!members || !pending || !events || !audit) {
       throw new Error('every listing should have handed out a cursor')
     }
-    cognito.sent.length = 0
+    pool.sent.length = 0
     return { members, pending, events, audit }
   }
 
@@ -671,7 +681,7 @@ describe.skipIf(!available)('a cursor the listing did not issue', () => {
   })
 
   it('refuses a cursor sealed by a different deployment, on every listing', async () => {
-    cognito.listUsers = () => ({ Users: [] })
+    pool.listUsers = () => ({ Users: [] })
     const elsewhere = 'a-different-deployment'
 
     expect(
@@ -722,7 +732,7 @@ describe.skipIf(!available)('a cursor the listing did not issue', () => {
   })
 
   it('refuses an unsealed cursor on every listing, rather than starting again from the first page', async () => {
-    cognito.listUsers = () => ({ Users: [signUp('u-1')] })
+    pool.listUsers = () => ({ Users: [signUp('u-1')] })
     // The two shapes an unsealed cursor has had: a base64'd `LastEvaluatedKey`,
     // and a token passed through bare.
     const bareKey = Buffer.from(
@@ -751,7 +761,7 @@ describe.skipIf(!available)('who may list', () => {
   const all = ['listMembers', 'listPendingSignUps', 'listMembershipEvents', 'listAuditEvents'] as const
 
   it('refuses an ordinary member', async () => {
-    cognito.listUsers = () => ({ Users: [] })
+    pool.listUsers = () => ({ Users: [] })
     await admit('plain')
     for (const fieldName of all) {
       expect(await refusal(list(fieldName, {}, { sub: 'plain' }))).toContain('administrators')
@@ -760,7 +770,7 @@ describe.skipIf(!available)('who may list', () => {
   })
 
   it('refuses an administrator who has been banned, on the row rather than the token', async () => {
-    cognito.listUsers = () => ({ Users: [] })
+    pool.listUsers = () => ({ Users: [] })
     await admit('gone')
     await call('setMemberRole', { memberId: 'gone', role: 'admin' }, { sub: founder })
     await call('banMember', { memberId: 'gone' }, { sub: founder })
@@ -771,7 +781,7 @@ describe.skipIf(!available)('who may list', () => {
   })
 
   it('refuses an administrator who has been demoted', async () => {
-    cognito.listUsers = () => ({ Users: [] })
+    pool.listUsers = () => ({ Users: [] })
     await admit('former')
     await call('setMemberRole', { memberId: 'former', role: 'admin' }, { sub: founder })
     await call('setMemberRole', { memberId: 'former', role: 'member' }, { sub: founder })
@@ -782,7 +792,7 @@ describe.skipIf(!available)('who may list', () => {
   })
 
   it('allows an active administrator, including one who was promoted', async () => {
-    cognito.listUsers = () => ({ Users: [signUp('u-1')] })
+    pool.listUsers = () => ({ Users: [signUp('u-1')] })
     await admit('second')
     await call('setMemberRole', { memberId: 'second', role: 'admin' }, { sub: founder })
     for (const sub of [founder, 'second']) {

@@ -8,6 +8,7 @@ import {
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { WORKSPACE_ID } from '../../shared/constants'
+import { pool } from '../../testing/cognito'
 import { localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
 import { createTables, dropTables, tableEnvironment, tableName } from '../../testing/tables'
 
@@ -23,51 +24,20 @@ import { createTables, dropTables, tableEnvironment, tableName } from '../../tes
  * whose ordinary path is also unverified.
  *
  * Every member is built through the path that builds one in production — the
- * bootstrap's first administrator, an approval consumed by `createApprovedMember`,
- * and `setMemberRole` for anybody who administers. A hand-written `Member` row
- * would let these pass against a shape the sign-up path never produces.
- */
-const cognito = vi.hoisted(() => ({
-  sent: [] as { command: string; input: Record<string, unknown> }[],
-  pending: [] as Record<string, unknown>[],
-}))
-
-/**
- * Cognito, which DynamoDB Local does not stand in for.
+ * first administrator by `claimWorkspace`, everyone after by `approveMember`
+ * (#114), and `setMemberRole` for anybody who administers. A hand-written
+ * `Member` row would let these pass against a shape the sign-up path never
+ * produces.
  *
- * Only the calls are recorded, because only the calls are the contract: the
- * approval is `AdminConfirmSignUp` on the user Cognito holds, and the ban's
- * `AdminDisableUser` is cleanup that happens after the row has already decided
- * the outcome.
+ * Cognito is the stand-in pool in `testing/cognito.ts`: approval asks it, by
+ * `AdminGetUser`, whether the applicant confirmed their code and holds a
+ * verified address, and the ban's `AdminDisableUser` is cleanup that happens
+ * after the row has already decided the outcome. What a real pool answers is
+ * not shown here.
  */
-vi.mock('@aws-sdk/client-cognito-identity-provider', () => {
-  class Call {
-    readonly kind: string = 'Unknown'
-    constructor(readonly input: Record<string, unknown>) {}
-  }
-  class AdminConfirmSignUpCommand extends Call {
-    override readonly kind = 'AdminConfirmSignUp'
-  }
-  class AdminDisableUserCommand extends Call {
-    override readonly kind = 'AdminDisableUser'
-  }
-  class ListUsersCommand extends Call {
-    override readonly kind = 'ListUsers'
-  }
-  class CognitoIdentityProviderClient {
-    async send(command: Call): Promise<Record<string, unknown>> {
-      cognito.sent.push({ command: command.kind, input: command.input })
-      if (command.kind === 'ListUsers') return { Users: cognito.pending }
-      return {}
-    }
-  }
-  return {
-    CognitoIdentityProviderClient,
-    AdminConfirmSignUpCommand,
-    AdminDisableUserCommand,
-    ListUsersCommand,
-  }
-})
+vi.mock('@aws-sdk/client-cognito-identity-provider', async () =>
+  (await import('../../testing/cognito')).cognitoModule,
+)
 
 const available = await localAvailable()
 const client = localClient()
@@ -94,14 +64,10 @@ const refusal = async (promise: Promise<unknown>): Promise<string> => {
   }
 }
 
-/** An approval an admin granted, consumed by the post confirmation trigger. */
+/** Somebody who signed up and confirmed their code, approved by an administrator. */
 const admit = async (memberId: string, by = founder): Promise<void> => {
-  await call('approveMember', { username: memberId }, { sub: by })
-  await bootstrap({
-    typeName: 'Mutation',
-    fieldName: 'createApprovedMember',
-    arguments: { memberId, userName: memberId, email: `${memberId}@example.com` },
-  })
+  const user = pool.users.get(memberId) ?? pool.add(memberId)
+  await call('approveMember', { username: user.username, email: user.email }, { sub: by })
 }
 
 /**
@@ -110,13 +76,12 @@ const admit = async (memberId: string, by = founder): Promise<void> => {
  * One set of tables for the file, emptied between tests rather than dropped and
  * built again: these run beside the rest of the integration suite against one
  * DynamoDB Local, and creating twenty tables per test is load the other suites
- * pay for in timeouts. The workspace, the members and the root are put back by
- * the bootstrap below, so what is left behind is nothing rather than something
- * a later test might read.
+ * pay for in timeouts. The workspace and its administrator are put back by the
+ * claim below, so what is left behind is nothing rather than something a later
+ * test might read.
  */
 const CLEARED: [string, string[]][] = [
   ['Bootstrap', ['pk']],
-  ['Approval', ['workspaceId', 'username']],
   ['Workspace', ['workspaceId']],
   ['Member', ['workspaceId', 'memberId']],
   ['MembershipEvent', ['workspaceId', 'eventSk']],
@@ -191,58 +156,51 @@ afterAll(async () => {
 
 beforeEach(async () => {
   if (!available) return
-  cognito.sent.length = 0
-  cognito.pending.length = 0
+  pool.reset()
   await wipe()
 
-  // The workspace, its first administrator and the root, as a first sign-up
-  // makes them. `adminCount` starts at 1 because this row put it there.
-  await bootstrap({
+  // The workspace and its first administrator, as the first claim makes them.
+  // `adminCount` starts at 1 because this transaction put it there.
+  pool.add(founder)
+  const claimed = await bootstrap({
     typeName: 'Mutation',
-    fieldName: 'claimBootstrap',
-    arguments: { userName: founder },
+    fieldName: 'claimWorkspace',
+    arguments: {},
+    identity: { sub: founder },
   })
-  await bootstrap({
-    typeName: 'Mutation',
-    fieldName: 'completeBootstrap',
-    arguments: { userName: founder, memberId: founder, email: 'founder@example.com' },
-  })
+  expect(claimed).toEqual({ outcome: 'admin' })
+  pool.sent.length = 0
 })
 
 describe.skipIf(!available)('the ordinary membership changes', () => {
-  it('approves a waiting sign-up, and admits an ordinary member', async () => {
-    cognito.pending.push({ Username: 'newcomer', Attributes: [], UserCreateDate: new Date() })
+  it('approves a confirmed, verified sign-up, and admits an ordinary member', async () => {
+    pool.add('newcomer', { sub: 'newcomer-sub' })
 
-    const result = await call('approveMember', { username: 'newcomer' }, { sub: founder })
-    expect(result).toMatchObject({ memberId: 'newcomer', action: 'approve' })
-
-    // The approval marker goes down before the confirmation, because the post
-    // confirmation trigger refuses to create a member without finding it.
-    expect(cognito.sent).toEqual([
-      { command: 'AdminConfirmSignUp', input: { UserPoolId: 'local-pool', Username: 'newcomer' } },
-    ])
-    const approval = await db.send(
-      new GetCommand({
-        TableName: tableName('Approval', suffix),
-        Key: { workspaceId: WORKSPACE_ID, username: 'newcomer' },
-        ConsistentRead: true,
-      }),
+    const result = await call(
+      'approveMember',
+      { username: 'newcomer', email: 'newcomer@example.com' },
+      { sub: founder },
     )
-    expect(approval.Item).toMatchObject({ approvedByActorId: founder })
+    // The member is keyed by the subject Cognito reports, not by the user name.
+    expect(result).toMatchObject({ memberId: 'newcomer-sub', action: 'approve' })
 
-    await bootstrap({
-      typeName: 'Mutation',
-      fieldName: 'createApprovedMember',
-      arguments: { memberId: 'newcomer', userName: 'newcomer', email: 'newcomer@example.com' },
-    })
+    // Asked of the pool, and nothing else: approval confirms and verifies nobody.
+    expect(pool.sent).toEqual([
+      { command: 'AdminGetUser', input: { UserPoolId: 'local-pool', Username: 'newcomer' } },
+    ])
 
     const after = await state()
-    expect(after.of('newcomer')).toMatchObject({ role: 'member', status: 'active' })
+    expect(after.of('newcomer-sub')).toMatchObject({
+      role: 'member',
+      status: 'active',
+      cognitoSub: 'newcomer-sub',
+      email: 'newcomer@example.com',
+    })
     // Approving nobody administers: the count is what it was.
     expect(after.adminCount).toBe(1)
     expect(after.activeAdmins).toEqual([founder])
     expect(await events()).toEqual([
-      { actorId: founder, targetMemberId: 'newcomer', action: 'approve' },
+      { actorId: founder, targetMemberId: 'newcomer-sub', action: 'approve' },
     ])
   })
 
@@ -286,7 +244,7 @@ describe.skipIf(!available)('the ordinary membership changes', () => {
 
     const result = await call('banMember', { memberId: 'second' }, { sub: founder })
     expect(result).toMatchObject({ memberId: 'second', action: 'ban' })
-    expect(cognito.sent).toContainEqual({
+    expect(pool.sent).toContainEqual({
       command: 'AdminDisableUser',
       input: { UserPoolId: 'local-pool', Username: 'second' },
     })
@@ -319,6 +277,104 @@ describe.skipIf(!available)('the ordinary membership changes', () => {
       targetMemberId: 'second',
       action: 'ban',
     })
+  })
+})
+
+/**
+ * Approval admits only somebody Cognito holds as confirmed, enabled and
+ * verified, at the address the administrator was shown (#114) — asked of the
+ * pool at the moment of approval, not of the list the administrator read.
+ */
+describe.skipIf(!available)('what approval refuses', () => {
+  const approve = (username: string, email: string, by = founder) =>
+    call('approveMember', { username, email }, { sub: by })
+
+  const admittedNobody = async () => {
+    const after = await state()
+    expect(after.activeAdmins).toEqual([founder])
+    expect(after.adminCount).toBe(1)
+    expect(await events()).toEqual([])
+  }
+
+  it('refuses a sign-up that has not confirmed its code', async () => {
+    pool.add('pending', { status: 'UNCONFIRMED', emailVerified: false })
+    expect(await refusal(approve('pending', 'pending@example.com'))).toContain('has not confirmed')
+    expect((await state()).of('pending')).toBeUndefined()
+    await admittedNobody()
+  })
+
+  it('refuses a confirmed sign-up whose address the pool does not hold as verified', async () => {
+    pool.add('unverified', { emailVerified: false })
+    expect(await refusal(approve('unverified', 'unverified@example.com'))).toContain('not verified')
+    expect((await state()).of('unverified')).toBeUndefined()
+    await admittedNobody()
+  })
+
+  it('refuses a disabled user', async () => {
+    pool.add('disabled', { enabled: false })
+    expect(await refusal(approve('disabled', 'disabled@example.com'))).toContain('disabled')
+    expect((await state()).of('disabled')).toBeUndefined()
+    await admittedNobody()
+  })
+
+  it('refuses when the address is not the one the administrator was shown', async () => {
+    // Listed as one address, changed and verified as another before approval.
+    pool.add('mover', { email: 'new@example.com' })
+    expect(await refusal(approve('mover', 'mover@example.com'))).toContain('changed since the list was read')
+    expect((await state()).of('mover')).toBeUndefined()
+    await admittedNobody()
+  })
+
+  it('refuses a user name the pool does not know', async () => {
+    expect(await refusal(approve('nobody', 'nobody@example.com'))).toContain('no such sign-up')
+    await admittedNobody()
+  })
+
+  it('refuses a member who does not administer, before Cognito is asked', async () => {
+    await admit('plain')
+    pool.add('hopeful')
+    pool.sent.length = 0
+    expect(await refusal(approve('hopeful', 'hopeful@example.com', 'plain'))).toContain('administrators')
+    expect(pool.sent).toEqual([])
+    expect((await state()).of('hopeful')).toBeUndefined()
+  })
+
+  it('refuses a confirmed, verified person with no member row, who has signed in and reaches nothing', async () => {
+    pool.add('waiting')
+    pool.add('hopeful')
+    expect(await refusal(approve('hopeful', 'hopeful@example.com', 'waiting'))).toContain(
+      'not an active member',
+    )
+    expect((await state()).of('hopeful')).toBeUndefined()
+  })
+
+  it('admits once when asked twice, with one approval recorded', async () => {
+    pool.add('twice')
+    expect(await approve('twice', 'twice@example.com')).toMatchObject({ memberId: 'twice', action: 'approve' })
+    // The retry after a lost response answers the same, and writes nothing.
+    expect(await approve('twice', 'twice@example.com')).toMatchObject({ memberId: 'twice', action: 'approve' })
+
+    const { Items } = await db.send(new ScanCommand({ TableName: tableName('Member', suffix) }))
+    expect((Items ?? []).filter((row) => row.memberId === 'twice')).toHaveLength(1)
+    expect((await events()).filter((row) => row.targetMemberId === 'twice')).toEqual([
+      { actorId: founder, targetMemberId: 'twice', action: 'approve' },
+    ])
+  })
+
+  it('does not revive a banned member, even once Cognito lets them sign in again', async () => {
+    await admit('second')
+    await call('banMember', { memberId: 'second' }, { sub: founder })
+
+    // The ban disabled them in Cognito, which refuses first.
+    expect(await refusal(approve('second', 'second@example.com'))).toContain('disabled')
+
+    // Re-enabled by hand in the console: the row still says banned, and the
+    // write that would admit them is conditioned on there being no row.
+    pool.users.get('second')!.enabled = true
+    expect(await refusal(approve('second', 'second@example.com'))).toContain('was banned')
+
+    expect((await state()).of('second')).toMatchObject({ status: 'banned' })
+    expect((await events()).filter((row) => row.action === 'approve')).toHaveLength(1)
   })
 })
 
