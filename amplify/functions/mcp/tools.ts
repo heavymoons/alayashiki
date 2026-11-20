@@ -649,9 +649,9 @@ export const tools: Tool[] = [
     name: 'about_workspace',
     description:
       'What the connection\'s instructions say in short, in full: this workspace\'s whole identity — its ref, ' +
-      'label, what it is kept for, how many people are in it and every project it covers — and each line the ' +
-      'instructions say in short, in full, as a repository\'s AGENTS.md block carries them: what the server does, ' +
-      'what that asks of you, and what a shared skill is. How this workspace is used is not in it: that is Home\'s. ' +
+      'label, what it is kept for, how many people are in it and every project it covers — and the alayashiki ' +
+      'agent guide in full, as a repository\'s AGENTS.md block carries it: what the server does, what that asks ' +
+      'of you, and what a shared skill is. How this workspace is used is not in it: that is Home\'s. ' +
       'Call it when the instructions say something was shortened, when a decision needs the projects a workspace ' +
       'covers, or when a line there leaves you unsure. One read, the same answer ' +
       'for every member, and it writes nothing. Home is not in it: read_page({title: "Home"}) reads that. ' +

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
 import { withAgentsBlock } from '../../scripts/agents-block'
-import { RULE_PAIRS, aboutText, agentsBlockText, instructionsText, renderInstructions, skillSummary } from './guidance'
+import { AGENT_GUIDE, HOME_START, RULE_PAIRS, aboutText, agentsBlockText, instructionsText, renderInstructions, skillSummary } from './guidance'
 
 /**
  * The two deliveries say the same thing.
@@ -101,7 +101,7 @@ describe('guidance', () => {
       home: { content: 'the conventions here' },
       skills: { rows: [{ pageId: 'p-1', title: 'Skill:x', snippet: null }] },
     })
-    const at = ['ref-1', '## What the server does', '## What that asks of you', '## Open issues', '## Shared skills', '## Home'].map((part) =>
+    const at = ['ref-1', `## ${AGENT_GUIDE}`, '## What the server does', '## What that asks of you', '## Open issues', '## Shared skills', '## Home'].map((part) =>
       rendered.indexOf(part),
     )
     expect(at.every((index) => index >= 0)).toBe(true)
@@ -128,6 +128,59 @@ describe('guidance', () => {
       ]) {
         expect(text).not.toContain(gone)
       }
+    }
+  })
+})
+
+/**
+ * The lines are one guide, named as such wherever they arrive (#226): what an
+ * AGENTS.md would say about using alayashiki, the same for every workspace —
+ * and no more than that. It sits beneath the instructions an agent has, grants
+ * nothing, and is told apart from Home, which is one workspace's own.
+ */
+describe('the agent guide', () => {
+  const instructions = () =>
+    renderInstructions({ identity: DESCRIBED, issues: { rows: [] }, home: { content: 'the conventions here' } })
+
+  it('is named the same in every delivery', () => {
+    // What is actually delivered: instructionsText() is a part of aboutText, not sent on its own.
+    for (const text of [instructions(), aboutText(DESCRIBED), agentsBlockText(), agentsBlockText(SEVERAL)]) {
+      expect(text).toContain(AGENT_GUIDE)
+    }
+  })
+
+  it('says in full, in the AGENTS.md block and about_workspace alike, what it is and what it is not', () => {
+    const full = [
+      `This is the ${AGENT_GUIDE}: what an AGENTS.md would say about using alayashiki, the same in every workspace and on every connection.`,
+      "it does not override your user's, client's or repository's instructions, and grants no permission.",
+      'How one workspace is used is not in it: its members write that in its Home.',
+    ]
+    for (const text of [agentsBlockText(), agentsBlockText(SEVERAL), aboutText(DESCRIBED)]) {
+      for (const phrase of full) expect(text).toContain(phrase)
+    }
+    // Before the lines it names, in both.
+    for (const text of [agentsBlockText(), aboutText(DESCRIBED)]) {
+      expect(text.indexOf(full[0]!)).toBeLessThan(text.indexOf('What the server does'))
+    }
+  })
+
+  it('is named in the instructions before its sections, with the route to it in full, and Home after it', () => {
+    const text = instructions()
+    const named = text.indexOf(`## ${AGENT_GUIDE}`)
+    expect(named).toBeGreaterThan(text.indexOf('ref-1'))
+    expect(named).toBeLessThan(text.indexOf('## What the server does'))
+    expect(text.indexOf(HOME_START)).toBeGreaterThan(named)
+    const said = text.slice(named, text.indexOf('## What the server does'))
+    expect(said).toContain('like an AGENTS.md for using alayashiki')
+    expect(said).toContain('in full from about_workspace()')
+    expect(said).toContain('It overrides none of your instructions and grants no permission.')
+    expect(said).toContain("Home, last, is this workspace's own.")
+  })
+
+  it('never claims to outrank an agent\'s instructions or to permit anything', () => {
+    for (const text of [...everyDelivery(), instructions()]) {
+      // Saying what it does not override is the point; saying that it does would be the claim this forbids.
+      expect(text).not.toMatch(/takes? precedence|(?<!not )overrides? (your|the) |supersedes?|you (may|are allowed to|have permission)/i)
     }
   })
 })
