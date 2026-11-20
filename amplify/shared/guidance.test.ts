@@ -143,7 +143,10 @@ describe('the agent guide', () => {
     renderInstructions({ identity: DESCRIBED, issues: { rows: [] }, home: { content: 'the conventions here' } })
 
   it('is named the same in every delivery', () => {
-    for (const text of [...everyDelivery(), instructions()]) expect(text).toContain(AGENT_GUIDE)
+    // What is actually delivered: instructionsText() is a part of aboutText, not sent on its own.
+    for (const text of [instructions(), aboutText(DESCRIBED), agentsBlockText(), agentsBlockText(SEVERAL)]) {
+      expect(text).toContain(AGENT_GUIDE)
+    }
   })
 
   it('says in full, in the AGENTS.md block and about_workspace alike, what it is and what it is not', () => {
