@@ -3,32 +3,33 @@
 [English](DEVELOPMENT.md) · **日本語**
 
 alayashiki 自体を開発するための手順です。
-alayashiki を**使う**側の手順は [SETUP.ja.md](SETUP.ja.md) にあります。
+alayashiki を変更せずに**動かしたい**ときは [SETUP.ja.md](SETUP.ja.md) を見てください。
 
-> これらの手順は、まだ実 AWS アカウントで通しで実行していません。壊れた箇所は報告してください。
+> これらの手順は、まだ実際の AWS アカウントで最初から最後まで通して実行していません。うまくいかない箇所が
+> あれば報告してください。
 
 ## 必要なもの
 
 - Node 22 以上と pnpm
-- CLI から使える AWS 認証情報（`aws sts get-caller-identity` が応答すること）。sandbox は、その認証情報が
-  解決するアカウントとリージョンへデプロイされます
-- `jq`（以下のコマンドで使用）
+- CLI から使える AWS 認証情報（`aws sts get-caller-identity` が成功すること）。sandbox は、その認証情報が
+  指すアカウントとリージョンにデプロイされます
+- `jq`（以下のコマンドで使います）
 
 ## 依存関係の解決方針
 
-- **esbuild を直接の devDependency に置く。** Amplify は各関数のバンドルを `pnpm exec -- esbuild` の
-  呼び出しで行いますが、pnpm の隔離された `node_modules` は推移的依存の bin をリンクしません。
-  無いとデプロイが `Command "esbuild" not found` → `FailedToBundleAsset` で失敗します
-- **`pnpm.onlyBuiltDependencies` で esbuild の build script を許可する。** プラットフォーム
-  バイナリを配置するのがこの build script です。pnpm は既定でブロックするので省略できません。
-  許可リスト形式なので、他のパッケージの postinstall が勝手に走ることもありません
-- **`pnpm.overrides` で esbuild を `^0.28.1` に固定する。** 推移的依存が要求する範囲より上へ
-  引き上げます。それ未満は GHSA-gv7w-rqvm-qjhr と GHSA-g7r4-m6w7-qqqr を抱えます
-- **`.npmrc` に `auto-install-peers=true`** を置き、peer 範囲を警告ではなく解決させます
+- **esbuild を devDependency として直接入れる。** Amplify は各関数を `pnpm exec -- esbuild` を実行して
+  バンドルしますが、pnpm の隔離された `node_modules` は、推移的依存の実行ファイルをリンクしません。
+  直接入れないと、デプロイが `FailedToBundleAsset` で失敗し、`Command "esbuild" not found` と表示されます
+- **`pnpm.onlyBuiltDependencies` で esbuild のビルドスクリプトを許可する。** このスクリプトがプラット
+  フォーム用のバイナリを配置します。pnpm は既定でパッケージのビルドスクリプトを止めるので、この設定は
+  省けません。許可リストなので、ほかのパッケージの postinstall がうっかり実行されることはありません
+- **`pnpm.overrides` で esbuild を `^0.28.1` に固定する。** 推移的依存が求めるバージョンより新しいもの
+  です。これより古いバージョンには GHSA-gv7w-rqvm-qjhr と GHSA-g7r4-m6w7-qqqr の脆弱性があります
+- **`.npmrc` で `auto-install-peers=true` を設定する。** peer 依存を、警告を出すだけにせず、指定された範囲で解決します
 
-AWS SDK のバージョンは通常のアプリより重要です。Amplify のバンドラは `@aws-sdk/*` を Lambda の
-成果物へインライン化し、ランタイム同梱版に依存しないため、宣言したバージョンがそのまま動きます。
-関数は `runtime: 22` を明示しています。
+AWS SDK のバージョンは、通常のアプリよりも重要です。Amplify のバンドラは `@aws-sdk/*` を、ランタイム
+同梱のものに頼らず Lambda の成果物に埋め込むので、依存関係に指定したバージョンがそのまま本番で動きます。関数は
+`runtime: 22` を明示しています。
 
 ## 開発ループ
 
@@ -39,21 +40,22 @@ pnpm lint     # eslint と tsc --noEmit
 pnpm build    # next build。Amplify Hosting が配信する、サーバーで描画する Web UI
 ```
 
-`pnpm test` と `pnpm lint` は AWS を必要としません。純粋な部分（index キーの形、正規化、inline 保存の
-境界）と、backend 定義の型を検証します。
+`pnpm test` と `pnpm lint` は AWS を使いません。純粋なロジック（インデックスキーの形、正規化、インライン
+保存の境界）と、バックエンド定義の型を検証します。
 
-`pnpm build` は `next build` で、作るのは `.next` にあるサーバー用のビルドです。静的なファイルの集まりでは
-なく、[amplify.yml](amplify.yml) がそれを Amplify Hosting に渡して動かします。`pnpm build` と `pnpm lint` は
-`amplify_outputs.json` を読みます。sandbox が書き出しますが、無いときは [CI](#ci) と同じように
-[.github/ci/outputs.json](.github/ci/outputs.json) をその場所にコピーします。Web UI のサーバー側がしてよい
-ことは [下の「構成と、アクセスが決まる場所」](#構成とアクセスが決まる場所) にあります。呼び出した人自身のトークンで、誰が尋ねているかを読むことだけです。
+`pnpm build` は `next build` を実行し、静的ファイルの集まりではなく、サーバー用のビルドを `.next` に
+作ります。[amplify.yml](amplify.yml) がそれを Amplify Hosting に渡して実行させます。`pnpm build` と
+`pnpm lint` は `amplify_outputs.json` を読みます。このファイルは sandbox が書き出します。無いときは、
+[CI](#ci) と同じように [.github/ci/outputs.json](.github/ci/outputs.json) をその場所にコピーしてください。
+Web UI のサーバー側にできることは、[下の「構成と、アクセスが決まる場所」](#構成とアクセスが決まる場所)
+にあるとおり、呼び出した人自身のトークンを使って、その人が誰かを確かめることだけです。
 
 ## データベースを必要とするテスト
 
-大半のテストは何も必要としません。`*.integration.test.ts` は、実際のハンドラの
-モジュールを DynamoDB Local に対して動かします。ここで確かめているのは**条件が
-実際に何をするか**（古いリビジョンへの書き込みを本当に拒否するか、childCount が
-非空ディレクトリを守るか）で、モックはまさにそこを自由に間違えられるためです。
+大半のテストは何も必要としません。`*.integration.test.ts` という名前のテストは、実際のハンドラの
+モジュールを DynamoDB Local に対して実行します。条件式が実際にどう動くか（compare-and-swap
+が古い版を前提にした書き込みを本当に拒否するか、document のタイトルが重複しないか）を確かめるためで、
+モックではまさにその動きを正しく再現できないおそれがあります。
 
 ```sh
 pnpm ddb:start          # docker、インメモリ、共有データベース
@@ -61,129 +63,122 @@ pnpm test:integration
 pnpm ddb:stop
 ```
 
-**`-sharedDb` は省略できません。** DynamoDB Local は既定でアクセスキーとリージョン
-ごとに別のデータベースを持つため、これが無いとテストが作ったテーブルはハンドラから
-見えず、すべての呼び出しが「Cannot do operations on a non-existent table」で失敗します。
+**`-sharedDb` は必須です。** DynamoDB Local は既定で、アクセスキーとリージョンごとに別々のデータベースを
+持ちます。このフラグが無いと、テストが作ったテーブルがハンドラから見えず、すべての呼び出しが
+「Cannot do operations on a non-existent table」で失敗します。
 
-テーブル定義は [amplify/testing/tables.ts](amplify/testing/tables.ts) にあり、データ
-スキーマのキー構成と index を書き写したものです。二重管理であり、リスクは実在します。
-片方で index を動かしてもう片方を忘れると、本番に無い形に対してテストが通ります。
+テーブルは [amplify/testing/tables.ts](amplify/testing/tables.ts) で定義しています。データスキーマの
+キー構成とインデックスを書き写したもので、二重管理になっています。これは実際に問題を起こし得ます。片方だけ
+インデックスを変えると、本番には無い構成に対してテストが通ってしまいます。
 
-`pnpm test` はこれらを除外するので、Docker の無い環境でも他は全部動きます。
+`pnpm test` はこれらのテストを除外するので、Docker の無いマシンでも、ほかのテストはすべて実行できます。
 
 **1つのテストにかけてよい時間。** `pnpm test:integration` は
-[vitest.integration.config.ts](vitest.integration.config.ts) の下で動き、テストに
-60秒、hook に120秒を与えます（vitest 自身の既定は5秒と10秒）。これらのテストは
-ソケット越しにデータベースと話し、しかもその1インスタンスを、その時点で動いている
-全ファイルが共有しています。5秒は純粋関数のための予算です。その下では、暇な
-マシンでは通り、負荷の高いマシンでは落ちていました。どちらのときもコードに問題は
-ありません。hook がさらに長いのは、各ファイルの `beforeAll` が最初のテストの前に
-全テーブルを1つずつ作るからです。**60秒より長く要るテストだけが、自分でそう
-書きます**（一部のテストに添えてある `120_000` 以上がそれです）。そうでない
-テストは timeout を持ちません。唯一の例外は向きが逆です。
+[vitest.integration.config.ts](vitest.integration.config.ts) の設定で実行され、テストに60秒、hook に
+120秒を与えます（vitest 自体の既定は5秒と10秒）。これらのテストはソケット経由でデータベースとやり取り
+し、その時点で実行中のすべてのファイルが1つのインスタンスを共有します。5秒は純粋関数を想定した時間です。
+5秒のままでは、空いているマシンでは通り、負荷の高いマシンでは落ちていました。どちらの場合もコードに
+問題はありませんでした。hook の時間がさらに長いのは、各ファイルの `beforeAll` が、最初のテストの前に
+すべてのテーブルを1つずつ作るからです。**60秒より長くかかるテストだけが、自分で timeout を指定します**
+（一部のテストに付いている `120_000` 以上の値がそれです）。それ以外のテストは timeout を指定しません。
+例外は1つだけで、既定より短い値を指定しています。
 [lately.integration.test.ts](amplify/functions/objects/lately.integration.test.ts)
-の `30_000` 3つは既定より長いのではなく短い指定です。objects Lambda が1回の呼び出し
-全体に持つ30秒であり、それがこれらのテストの主題なので、既定に吸収せずその数の
-まま残しています。
+にある3つの `30_000` です。これは objects Lambda が1回の呼び出し全体に使える30秒で、これらのテストが
+確かめているのはまさにその時間なので、既定の値にまとめずにそのまま残しています。
 
-**worker は最大4つです。** vitest の既定は `availableParallelism - 1` で、
-その数がこれらのテストに何をするかは測ってあります。自前の timeout を持たない
-テストのうち最も遅いものが、**4 workers で 713 ms、9 で 2065 ms**（10コアの
-マシンでの既定）、**16 で 5081 ms** でした。最後は旧来の5秒の予算を超えており、
-まさにこれがかつての失敗の形です。全 worker が同じデータベースを待つので、
-worker を足すたびに伸びます。そこで設定で `min(4, availableParallelism - 1)` に
-抑えています（#194）。10コアのマシンでの全体実行では、9では4回中3回でテストが
-1分を、2回で hook が2分を使い切りました。4では6回のうち、hook が使い切ったことは
-なく、テストが使い切ったのは1回でした。GitHub の `ubuntu-latest` は 4 vCPU なので、
-CI は今までどおり 3 workers で動きます。**上げる方向が危険です。** worker を増やしてもデータベースが
-速く答えるようにはならず、1つ1つの要求が長く待つようになるだけです。
+**worker は最大4つです。** vitest の既定は `availableParallelism - 1` で、これがテストにどう影響するかを
+測りました。自前の timeout を持たないテストのうち最も遅いものは、**4 workers で 713 ms、9 で 2065 ms**
+（10コアのマシンでの既定）、**16 で 5081 ms** でした。最後の値は以前の5秒を超えており、これがまさに
+かつての失敗の原因でした。すべての worker が同じデータベースを待つので、worker を増やすほど遅くなります。
+そこで設定で `min(4, availableParallelism - 1)` に抑えています（#194）。10コアのマシンでの全体実行では、
+worker が9のとき、4回中3回でテストが1分を、2回で hook が2分を超えました。4のときは6回実行して、hook が
+超えたことはなく、テストが超えたのは1回でした。GitHub の `ubuntu-latest` は 4 vCPU なので、CI は
+これまでどおり 3 workers で動きます。**上限を上げると、かえって危険です。** worker を増やしても1つの
+データベースの応答は速くならず、1つ1つの要求の待ち時間が長くなるだけです。
 
-**テーブルを作っている間は全員が止まり、上限を設けてもそれは変わりません。**
-DynamoDB Local はテーブルを作っている間、他のどのテーブルへの要求にも遅く答え
-ます。他に何も動いていないインスタンスで測ると、1ファイルの `createTables` に
-かかる 3.8 s の間、`GetItem` が1ミリ秒未満から中央値 105 ms、最悪 754 ms に
-なりました。`DeleteTable` では何も起きず、既にあるテーブルの数も影響しません
-でした。全体実行では表の一式がおよそ100回作られるので、ほとんどの時間どこかの
-ファイルがテーブルを作っています。そのため期限のテストは、遅い段階を、答えに
-許す時間よりずっと長く止めます（15秒に対して10秒）。そうすれば、証明している
-のは「期限が決めた」ことになり、呼び出しの残りが待つ余裕も残ります。それ以外の、
-自前の壁時計の上限を持つテストは、全体実行ではそれを超えることがあります。見えた
-ものは #194 に挙げています。どの実行もテーブルを新しく作り、既にあるテーブルの
-数は作る費用を変えないので、手元の実行は CI と同じだけ冷えています。待ちによる
-失敗か不具合かは、もう一度流せば分かります。単独で落ちるなら不具合です。
+**テーブルの作成中はすべてのテストが遅くなり、worker の上限を設けてもそれは変わりません。**
+DynamoDB Local は、テーブルを作っている間、ほかのどのテーブルへの要求にも遅く応答します。ほかに何も
+動いていないインスタンスで測ったところ、1ファイルの `createTables` にかかる 3.8 s の間、`GetItem` は
+1ミリ秒未満から、中央値 105 ms、最悪 754 ms になりました。`DeleteTable` ではこうした影響は無く、既存の
+テーブルの数も関係ありませんでした。全体実行ではテーブル一式をおよそ100回作るので、実行時間の大半で、
+どこかのファイルがテーブルを作っています。そのため、期限を確かめるテストでは、遅い処理を、応答を待つ
+時間よりずっと長く止めます（10秒に対して15秒）。こうすると、期限で打ち切られたことを確かめられ、呼び出しの
+ほかの部分が待たされても余裕が残ります。自前の実時間の上限を持つほかのテストは、全体実行ではその上限を
+超えることがあります。実際に見られたものは #194 に挙げています。どの実行もテーブルを新しく作り、既存の
+テーブルの数は作成にかかる時間に影響しないので、手元での実行も CI と同じく何も無い状態から始まります。
+待ちによる失敗か不具合かは、もう一度実行すれば分かります。単独で実行しても落ちるなら不具合です。
 
 ## CI
 
-[.github/workflows/check.yml](.github/workflows/check.yml) は `main` への push と
-すべての pull request で、5つの job として動きます。
+[.github/workflows/check.yml](.github/workflows/check.yml) は、`main` への push とすべての pull request で、
+次の5つの job を実行します。
 
 - `unit` — `pnpm test`
 - `lint` — `pnpm lint`
 - `build` — `pnpm build`
-- `audit` — `pnpm audit:critical`、および結果にかかわらず件数の出力。スクリプト名が
-  `audit` ではなく `audit:critical` なのは、`pnpm audit` が組み込みコマンドで、同名の
-  スクリプトを隠してしまうためです
-- `integration` — `pnpm ddb:start`、DynamoDB Local が応答するまでの待機、
-  `pnpm test:integration`、そして何があっても `pnpm ddb:stop`
+- `audit` — `pnpm audit:critical` と、その結果にかかわらず全件数の表示。スクリプト名を `audit` ではなく
+  `audit:critical` にしているのは、`pnpm audit` が組み込みコマンドで、同じ名前のスクリプトが隠れて
+  しまうためです
+- `integration` — `pnpm ddb:start`、DynamoDB Local が応答するまでの待機、`pnpm test:integration`、
+  そして結果にかかわらず `pnpm ddb:stop`
 
-**これらの名前が required check です。** branch protection は名前で参照するので、
-job の名前を変えると、何も失敗しないまま merge が待つ対象から外れます。どの job も
-Node のバージョンを [.nvmrc](.nvmrc) から取り、`--frozen-lockfile` でインストールします。
+**これらの job 名が required check です。** branch protection は job を名前で参照するので、job の名前を
+変えると、何のエラーも出ないまま、merge の前に通る必要がある check から外れてしまいます。どの job も Node の
+バージョンを [.nvmrc](.nvmrc) から取り、`--frozen-lockfile` でインストールします。
 
-`integration` には、省けそうに見えて省けないものが2つあります。**データベースは
-`services:` コンテナではなく step で起動します。** イメージは自分では `-sharedDb` を
-付けず、`services:` からコンテナへ引数を渡す方法は GitHub のドキュメントに書かれて
-いません。全テストが依存するフラグを、それに賭けることはしません。**そして
-テストの前に、データベースが応答するまで待ちます。** 誰も待ち受けていないとき、
-このテスト群は失敗せず skip します。1秒早く始まった実行は統合テストを全件 skip と
-報告し、何も確かめないまま緑になります。待機は60秒で諦めます。
+`integration` には、省けそうに見えて省けないものが2つあります。**データベースは `services:` コンテナでは
+なく step として起動します。** イメージは `-sharedDb` を自動では付けず、`services:` のコンテナに引数を
+渡す方法は GitHub のドキュメントにありません。すべてのテストが必要とするフラグを、ドキュメントに無い方法で
+渡すことはしません。**また、テストの前にデータベースが応答するまで待ちます。** データベースが応答しないと、
+このテスト群は失敗せずに skip されます。1秒早く始まった実行は、統合テストをすべて skip したと報告し、
+何も確かめないまま成功扱いになってしまいます。待機は60秒で打ち切ります。
 
-`lint` と `build` は最初に [.github/ci/outputs.json](.github/ci/outputs.json) を
-`amplify_outputs.json` にコピーします。アプリがこのファイルを import しているのに、
-checkout には存在しないからです。値はプレースホルダです。コードが名前で読んでいる
-プロパティだけを持たせてあるので、変更が別のプロパティを読み始めると `lint` が
-`Property '…' does not exist` で落ちます。そのプロパティをそこへ足してください。
+`lint` と `build` は、最初に [.github/ci/outputs.json](.github/ci/outputs.json) を `amplify_outputs.json`
+にコピーします。アプリはこのファイルを import していますが、checkout した直後には存在しないからです。
+値はプレースホルダです。コードが名前で読んでいるプロパティだけを入れてあるので、変更で別のプロパティを
+読むようになると、`lint` が `Property '…' does not exist` で失敗します。そのときは、そのプロパティをこの
+ファイルに追加してください。
 
-## `pnpm audit` が言うことと、それにどう対応するか
+## `pnpm audit` の結果と、その扱い
 
-このリポジトリの `pnpm audit` は一定数の警告を常に報告しますが、その数は「侵入経路の数」
-ではありません。ほぼすべてが `@aws-amplify/backend-cli` の依存グラフ — コード生成器、
-スキーマ取り込み、CDK ツールキット — の中にあり、それらは開発機か Amplify のビルドで動く
-だけで、デプロイされた Lambda やブラウザが読むものの中では動きません。
+このリポジトリで `pnpm audit` を実行すると、常に一定数の警告が出ますが、その数は攻撃に使える経路の数では
+ありません。ほぼすべては `@aws-amplify/backend-cli` の依存関係（コード生成器、スキーマの読み込みツール、CDK
+ツールキット）の中にあります。これらは開発者のマシンか Amplify のビルドで動くだけで、デプロイされた
+Lambda やブラウザが読み込むものの中では動きません。
 
-**ゲートは `critical` で、そこはゼロに保ちます。** high と moderate で落とす job は、
-足した日から赤のままになります（修正版が公開されていないものがあるため）。常に赤い check は
-誰も読みません。なので CI の `pnpm audit` は critical で落ち、残りは出力するだけです。
-新しい critical が出たら、それは何かが起きたということです。
+**CI を失敗させる基準は `critical` で、このリポジトリはその件数を0に保ちます。** high や moderate で
+失敗する job にすると、修正版が公開されていないものもあるため、追加した日から失敗し続けることになります。
+常に失敗している check は誰も見なくなります。そこで CI の job は critical で失敗させ、それ以外は表示する
+だけにしています。新しい critical が出たら、何かが変わったということです。
 
 ### 保留しているものと、その理由
 
-下のすべては `@aws-amplify/backend-cli` か `@aws-amplify/backend`（`ampx` とその
-コード生成）経由でしか到達せず、入力はこのリポジトリが書いたもの — 自前の GraphQL
-スキーマ、自前の設定 — だけです。メンバーや訪問者が渡せるものを解析する経路はありません。
+以下はすべて `@aws-amplify/backend-cli` か `@aws-amplify/backend`（`ampx` とそのコード生成）を通して
+しか使われず、どれも、このリポジトリで書いた入力（自前の GraphQL スキーマと設定）しか処理しません。
+メンバーや訪問者が渡せるものを解析するものはありません。
 
 | package | 入っている版 | advisory が要求する版 | 保留の理由 |
 | --- | --- | --- | --- |
-| `braces` | 3.0.3 | — | **修正版が存在しない。** 3.0.3 が最新で、advisory はそれを含む。CDK ツールキット配下の `micromatch` → `fast-glob` 経由 |
-| `immutable` | 3.7.6 | 3.8.4 | Amplify の model generator 内、`@ardatan/relay-compiler` の transitive 依存へのマイナー更新。デプロイなしでは検証できず、生成器が読むのは自前のスキーマ |
-| `lodash` | 4.17.23 | 4.18.0 | 同じ経路、`@graphql-codegen/plugin-helpers` 経由。4.18 は 4.17 が数年続いた後の最初のマイナーで、advisory は `_.template` が悪意ある文字列をコンパイルする話 |
-| `mysql2` | 3.9.9 | 3.22.0 | データソースが MySQL/Postgres のプロジェクト向けの Amplify SQL スキーマ取り込み。このプロジェクトにそれは無く、コードが動かない。advisory は MySQL サーバーがクライアントに何をできるかの話 |
-| `csv-parse` | 5.6.0 | 7.0.2 | 同じ取り込み系。修正版はメジャー2つ先 |
-| `@graphql-tools/utils` | 1つが 12.0.0 | 12.0.1 | 4つのメジャー系列に6コピー入っており、脆弱なものは `appsync-modelgen-plugin` 経由 |
+| `braces` | 3.0.3 | — | **修正版が存在しない。** 3.0.3 が最新版で、advisory はこの版も対象にしている。CDK ツールキット配下の `micromatch` → `fast-glob` から使われる |
+| `immutable` | 3.7.6 | 3.8.4 | Amplify の model generator 内にある、`@ardatan/relay-compiler` の推移的依存のマイナー更新。デプロイしないと更新を検証できず、generator が読むのは自前のスキーマ |
+| `lodash` | 4.17.23 | 4.18.0 | 同じ経路で、`@graphql-codegen/plugin-helpers` から使われる。4.18 は何年も続いた 4.17 の後の最初のマイナー版で、advisory は `_.template` が悪意のある文字列をコンパイルするという内容 |
+| `mysql2` | 3.9.9 | 3.22.0 | データソースが MySQL か Postgres のプロジェクト向けの、Amplify の SQL スキーマ読み込みツール。このプロジェクトにはそうしたデータソースが無いので、コードは動かない。advisory は、MySQL サーバーがクライアントに何をできるかという内容 |
+| `csv-parse` | 5.6.0 | 7.0.2 | 同じ読み込みツール。修正版はメジャー版で2つ先 |
+| `@graphql-tools/utils` | 1つが 12.0.0 | 12.0.1 | 4つのメジャー系列にわたって6つのコピーが入っており、脆弱なものは `appsync-modelgen-plugin` から使われる |
 
-どの行も判断は同じです。デプロイのツールチェーンへの版上げは、**ここでは何もテストしない**
-変更（CI は `ampx` を実行せず、どのテストも実行しない）であり、相手は到達しない advisory
-です。取ることは、存在しないリスクのために検証できないデプロイを賭けることになります。
+どの行の判断も同じです。デプロイ用ツールチェーンのバージョンを上げるのは、**ここでは何もテストしない**
+変更です（CI も、どのテストも `ampx` を実行しません）。しかも、advisory が指摘するコードはどの経路からも
+実行されません。更新すれば、存在しないリスクを避けるために、誰も検証できないデプロイを抱えることになります。
 
-`handlebars` だけは例外で、[package.json](package.json) の override で固定しています。
-修正が同じマイナー内のパッチで、critical 2件がこれで消えたためです。
+`handlebars` だけは例外で、[package.json](package.json) の override で固定しています。同じマイナー版の
+中のパッチで修正され、critical 2件がこれで解消したためです。
 
 ### 次に見直すとき
 
-`pnpm audit` を実行して上の表と比べます。表に**無い**ものが新しいもので、新しいものへの
-最初の問いは「2つの世界のどちらにあるか」です — デプロイされた関数とブラウザの bundle か、
-`ampx` とテストランナーか。`pnpm why <package>` が答え、その答えが、緊急なのか表に
-加えるものなのかを決めます。
+`pnpm audit` を実行して、上の表と比べます。表に**無い**ものは新しい警告です。新しい警告についてまず
+確かめるのは、それがどちら側にあるかです。デプロイされた関数とブラウザ向けのバンドルか、`ampx` と
+テストランナーか。`pnpm why <package>` で分かり、その答えで、急ぐべきものか、表に加えるものかが
+決まります。
 
 ## sandbox
 
@@ -191,25 +186,25 @@ checkout には存在しないからです。値はプレースホルダです�
 pnpm sandbox
 ```
 
-`ampx sandbox` は個人用のスタックをアカウントへデプロイし、以後は変更を監視して再デプロイします。
-`amplify_outputs.json` を書き出しますが、これはデプロイ出力なので commit しません。リポジトリではなく
-デプロイに属するものです。
+`ampx sandbox` は、個人用のスタックを自分のアカウントにデプロイし、その後は変更を監視して再デプロイします。
+`amplify_outputs.json` を書き出しますが、これはデプロイの出力なので commit しません。リポジトリではなく、
+自分のデプロイ環境に属するものです。
 
-そのアカウント・リージョンで最初の sandbox は CDK の bootstrap も行うため、その1回だけ数分余計に
-かかります。
+あるアカウントとリージョンで最初に sandbox を作るときは CDK の bootstrap も行うため、その1回だけ数分
+余計にかかります。
 
-削除:
+削除するには、次を実行します。
 
 ```sh
 pnpm sandbox:delete
 ```
 
-スタックと、その中のすべて（workspace のデータを含む）を削除します。
+スタックと、その中のすべて（ワークスペースのデータを含む）が削除されます。
 
 ## デプロイせずに CloudFormation を見る
 
-デプロイ時にしか読まれないインフラ — lifecycle ルール、ログ保持期間、アラーム — は、アカウントを
-使わずに確認できます。テンプレートをローカルで synth して中身を見ます。
+デプロイ時にしか読まれないインフラ（ライフサイクルルール、保持期間、アラーム）は、テンプレートを
+ローカルで合成（synth）して中身を見れば、AWS アカウントを使わずに確認できます。
 
 ```sh
 CDK_OUTDIR=/tmp/synth \
@@ -217,212 +212,223 @@ CDK_CONTEXT_JSON='{"amplify-backend-namespace":"alayashiki","amplify-backend-nam
 npx tsx amplify/backend.ts
 ```
 
-`CDK_OUTDIR` が設定されていると CDK は終了時に synth し、テンプレートがそのディレクトリに出ます。
+`CDK_OUTDIR` が設定されているので、CDK は終了時に synth を行い、テンプレートをそのディレクトリに出力します。
 
-**何を見ているかを決めるのは `amplify-backend-type` で、意味があるのは `branch` です。** `sandbox`
-の synth は実デプロイには無い removal policy や auto-delete ハンドラを描くので、「スタック削除後に
-何が残るか」を sandbox のテンプレートで確認すると、違うテンプレートを確認したことになります。
+**どのテンプレートになるかは `amplify-backend-type` で決まり、確認すべきなのは `branch` です。**
+`sandbox` で synth すると、実際のデプロイ環境には無い削除ポリシーや自動削除のハンドラが含まれます。
+そのため、スタックを削除したときに何が残るかを sandbox のテンプレートで確かめても、実際のデプロイ環境とは
+違うテンプレートを見ていることになります。
 
-これは render であってデプロイではありません。CloudFormation に何を要求するかは分かりますが、
-アカウントがそれを許すかは分かりません。
+これはテンプレートを生成するだけで、デプロイはしません。CloudFormation に何を作らせようとしているかは
+分かりますが、アカウントがそれを許可するかどうかは分かりません。
 
 ## sandbox スタックが詰まったとき
 
-**初回の**作成に失敗したスタックは `CREATE_FAILED` のまま残り、更新できません。次の実行は
-`NoStack: CloudFormationStack object does not hold a stack` を返します。CDK のバグに見えますが
-違います。削除してからやり直してください。
+**最初の**作成に失敗したスタックは `CREATE_FAILED` のまま残り、更新できません。次に実行すると
+`NoStack: CloudFormationStack object does not hold a stack` が出ます。CDK のバグのように見えますが、
+そうではありません。スタックを削除してから、もう一度デプロイしてください。
 
 ```sh
 pnpm sandbox:delete
 ```
 
-失敗の理由は CLI の出力ではなく CloudFormation にあります。親スタックが失敗した nested stack を
-指し、その nested stack のイベントに実際のメッセージが載っています。
+失敗の理由は、CLI の出力ではなく CloudFormation にあります。親スタックに、失敗した nested stack の名前が
+出ており、その nested stack のイベントに実際のメッセージがあります。
 
 ```sh
 aws cloudformation describe-stack-events --stack-name <nested-stack-arn> \
   --query 'StackEvents[?ResourceStatus==`CREATE_FAILED`].{Logical:LogicalResourceId,Reason:ResourceStatusReason}'
 ```
 
-## パスキーと、束縛されるドメイン
+## パスキーと、紐づくドメイン
 
-User Pool は `webAuthnRelyingPartyId` を持ちます。これは**アプリが配信されるドメインと一致している
-必要があります**。あるドメインで登録したパスキーは、別のドメインでは提示されません。値は
-`ALAYASHIKI_WEBAUTHN_RP_ID` から取り、既定は `localhost`（`pnpm dev` の sandbox 用）。実デプロイでは
-自分のドメインを、tracked な値ではなくデプロイ時引数として渡します。
+User Pool には `webAuthnRelyingPartyId` を設定します。これは**アプリを配信するドメインと同じでなければ
+なりません**。あるドメインで登録したパスキーは、別のドメインでは使えません。値は
+`ALAYASHIKI_WEBAUTHN_RP_ID` から取り、既定は `localhost` です。これは `pnpm dev` で使う sandbox に必要な
+値です。実際のデプロイ環境では、自分のドメインを、リポジトリで管理する値ではなく、デプロイ時の引数として
+渡します。
 
-変更前に知っておくべき点が3つあります。
+変更する前に知っておくべきこと:
 
-- パスキーには **Essentials tier** が必要で、Lite より料金が上がります
+- パスキーには **Essentials tier** が必要で、Lite より料金が高くなります
 - この設定を返すのは `aws cognito-idp get-user-pool-mfa-config` で、**`describe-user-pool` ではありません**。
-  後者は設定の有無にかかわらず null を返します
-- 既存 User Pool への**更新としては受け付けられません**。CloudFormation が
-  `User pool attributes cannot be changed after a user pool has been created` で失敗し、sandbox の
-  作り直しが必要になります。新規デプロイでは起きません。**これは本番のデプロイでも同じ**で、そこでの
-  pool 作り直しは**全アカウントの喪失**を意味します。`SETUP` が relying party を最初のデプロイより前に
-  決めさせているのはそのためです
-- 変更すると **stack と pool が食い違った状態で残ります**。既存の sandbox に新しい relying party を
-  デプロイしたところ、上記のとおり失敗した**にもかかわらず pool の WebAuthn 設定は変わっていました** —
-  `get-user-pool-mfa-config` は新しい値を返し、CloudFormation は失敗を報告していました。**何が有効かを
-  知る必要があるときは、template ではなく pool を読んでください**
+  後者は、設定の有無にかかわらず null を返します
+- この設定は、既存の User Pool への**更新としては受け付けられません**。CloudFormation が
+  `User pool attributes cannot be changed after a user pool has been created` で失敗し、sandbox を
+  作り直す必要があります。新しく作るデプロイ環境では問題ありません。**実際のデプロイ環境でも同じ**で、
+  そこで User Pool を作り直すと**すべてのアカウントが失われます**。`SETUP` で relying party を最初の
+  デプロイより前に決めるようにしているのはそのためです
+- 変更すると、**スタックと User Pool の状態が食い違ったまま残ります**。既存の sandbox に新しい relying
+  party をデプロイしたところ、上のとおり失敗した**のに、User Pool の WebAuthn の設定は変わっていました**。
+  `get-user-pool-mfa-config` は新しい値を返し、CloudFormation は失敗を報告していました。**実際にどの設定が
+  有効かを知りたいときは、テンプレートではなく User Pool を確認してください**
 
 ## bootstrap を実際に動かす
 
-予約（claim）と承認ゲートはユニットテストが届かない部分です。sandbox を立ち上げ、アプリをそこへ
-向けて、ブラウザから登録してください。
+予約（claim）と承認の仕組みは、ユニットテストでは確かめられません。sandbox を起動し、それに接続した
+アプリを動かして、ブラウザから登録してください。
 
 ```sh
 pnpm sandbox   # amplify_outputs.json を書き出す。アプリはビルド時にこれを読む
 pnpm dev
 ```
 
-最初の登録はそのままサインインでき、`admin` として返るはずです。2つ目のアドレスは「承認待ち」と
-表示され、サインインできないままになります。その承認は、管理画面ができるまで
-[SETUP.ja.md](SETUP.ja.md) の CLI コマンドで行います。
+最初の登録はそのままサインインでき、`admin` として返るはずです。2つ目のメールアドレスでは承認待ちと
+表示され、サインインできないままになります。承認は、[SETUP.ja.md](SETUP.ja.md#2人目以降を受け入れる)
+のとおり `/admin/members` で行います。
 
-**予約は1デプロイに1回だけです。** 完了した bootstrap は claim 条件のどちらの枝にも一致しないため、
-最初の登録に何があっても2番目が admin になることはありません。やり直すには sandbox を削除して
-デプロイし直します。
+**予約できるのは、1つのデプロイ環境につき1回だけです。** bootstrap が完了すると、claim の条件のどちらの
+分岐にも一致しなくなるので、最初の登録がその後どうなっても、2番目の登録が管理者になることはありません。
+やり直すには、sandbox を削除してデプロイし直します。
 
-トリガーの挙動は CloudWatch Logs に出ます（`bootstrap.claim.reserved` / `bootstrap.claim.declined` /
-`bootstrap.completed` / `membership.created` を JSON 1行で記録）。
+トリガーの動作は CloudWatch Logs で確認できます。結果ごとに JSON を1行記録します
+（`bootstrap.claim.reserved` / `bootstrap.claim.declined` / `bootstrap.completed` / `membership.created`）。
 
 ## Cognito トリガーが DynamoDB を触らない理由
 
-そのままだと次の3本の参照が閉路になり、CloudFormation が
-`CloudformationStackCircularDependencyError` で拒否します。
+そのままでは、次の3つの参照が循環し、CloudFormation が `CloudformationStackCircularDependencyError` で
+拒否します。
 
-1. **data → auth**: AppSync が User Pool を認可に使うので、data スタックが auth スタックを参照する。
+1. **data → auth**: AppSync API は User Pool で認可するので、data スタックが auth スタックを参照します。
    これは外せません。`defaultAuthorizationMode: 'userPool'` とはそういう意味です
-2. **auth → トリガー**: User Pool が呼び出す Lambda を参照する
-3. **トリガー → data**: `grantReadWriteData` や `addEnvironment` で渡すテーブル名は、data スタックの
+2. **auth → トリガー**: User Pool は、呼び出す Lambda を参照します
+3. **トリガー → data**: `grantReadWriteData` や、`addEnvironment` で渡すテーブル名は、data スタックの
    リソースへの参照です
 
-外せるのは3本目だけで、**関数を別スタックへ移しても消えません**。auth トリガーを data スタックへ
-置けば、閉路が `auth ↔ data` の直結になるだけです。
+外せるのは3つ目だけですが、**関数を別のスタックに移してもこの参照は消えません**。auth トリガーを data スタックに置いても、
+循環が `auth ↔ data` の直接の循環になるだけです。
 
-そこでトリガーは data への参照を一切持ちません。カスタムミューテーション（`claimBootstrap` /
-`completeBootstrap` / `createApprovedMember`）を呼び、エンドポイントは**実行時に SSM 経由**で
-受け取ります。これが CloudFormation 参照ではないからこそ、Amplify はこの仕組みを持っています。
-`getAmplifyDataClientConfig(process.env)` がそれを読み、data クライアントは関数自身の IAM ロールで
-署名します。付与はスキーマレベルです（`allow.resource(...)` はカスタムオペレーションに書けません）。
-3つのミューテーションは自前のルールを持たないので、呼べるのはこの2つの関数だけです。
+そこで、トリガーは data への参照を一切持ちません。カスタムミューテーション（`claimBootstrap` /
+`completeBootstrap` / `createApprovedMember`）を呼び、エンドポイントは**実行時に SSM から**受け取ります。
+Amplify がこの仕組みを用意しているのは、まさにこれが CloudFormation の参照ではないからです。
+`getAmplifyDataClientConfig(process.env)` がそれを読み、data クライアントは関数自身の IAM ロールで署名
+します。権限はスキーマ単位で与えます（`allow.resource(...)` はカスタムオペレーションには書けません）。
+3つのミューテーションには個別のルールが無いので、呼び出せるのはこの2つの関数だけです。
 
-ミューテーションの背後で実際の `TransactWriteItems` を行うのが
-[amplify/functions/bootstrap/](amplify/functions/bootstrap/) です。テーブルと同じ data スタックに
-あるため、権限付与もテーブル名も同一スタック内の参照で済みます。今後テーブルを書く関数はここへ、
-User Pool が呼ぶ関数は data 参照を持たない形で auth スタックへ置いてください。
+ミューテーションの裏で実際に `TransactWriteItems` を行うのは
+[amplify/functions/bootstrap/](amplify/functions/bootstrap/) です。テーブルと同じ data スタックにあるので、
+権限の付与もテーブル名も、同じスタック内の参照で済みます。今後テーブルに書き込む関数はここに置き、
+User Pool が呼び出す関数は、data への参照を持たない形で auth スタックに置いてください。
 
-これは設計そのものとも一致します。書き込みは data API を通り、トリガーは MCP ハンドラと同じく
-その API のクライアントである、という形です。
+これは設計の考え方とも一致しています。書き込みは data API を通り、トリガーは MCP ハンドラと同じく、その
+API のクライアントです。
 
 ## 構成と、アクセスが決まる場所
 
 ```text
 amplify/
   auth/          Cognito と、bootstrap を予約・確定する2つのトリガー
-  data/          スキーマ: 14 model とその index。生成operationは持たない
+  data/          スキーマ: 15 model とその index。生成operationは持たない
   shared/        index キーの生成関数とデプロイ定数。全 Lambda が共有する
 src/app/         Web UI。Amplify Hosting がサーバーで描画する Next.js アプリ
 src/middleware.ts  セッションの無いリクエストをサインインの画面へ送る
 ```
 
-**Web サーバーは「誰が尋ねているか」を読み、「何をしてよいか」は data API が決めます。** Web UI がサーバーで
-することは2つで、どちらも呼び出した人自身の Cognito トークン（cookie にあるもの）で行います。middleware
-はセッションがあることを確かめ、ルートの layout は data API に呼び出した人が誰かを尋ねます（`getViewer`。
-その人の member 行、role、言語）。サーバーは自分の credentials を持たず、ほかのデータを取りに行かず、
-アクセスの判断もしません。ブラウザは Cognito トークンを、ページから読める cookie（`httpOnly` ではない）
-に持ちます。AWS credentials は持ちません。
+**Web サーバーは呼び出した人が誰かを確かめるだけで、何をしてよいかは data API が決めます。** Web UI が
+サーバー上で行うことは2つで、どちらも cookie にある、呼び出した人自身の Cognito トークンを使います。
+middleware はセッションがあることを確かめ、ルートの layout は data API に、呼び出した人が誰かを問い合わせ
+ます（`getViewer`。その人のメンバー行、役割、言語）。サーバーは自分の認証情報を持たず、ほかのデータを
+取得せず、アクセスの判断もしません。ブラウザは、ページから読める cookie（`httpOnly` ではない）に Cognito
+トークンを保持し、AWS の認証情報は持ちません。
 
-**ある操作をしてよいかは、1か所で決まります。data API の resolver です。** Web UI からでもエージェント
-からでも、データの操作はすべて同じ AppSync API に届きます。resolver は呼び出した人の `Member` 行を読み、
-active であることと、その操作をしてよいことを確かめます。2つの呼び出し側は、届き方が違います。
+**操作が許されるかどうかは、1か所で決まります。data API のリゾルバーです。** Web UI からでもエージェント
+からでも、データの操作はすべて同じ AppSync API に届き、リゾルバーが呼び出した人の `Member` 行を読んで、
+有効なメンバーであることと、その操作が許されていることを確かめます。呼び出し元は2種類あり、API に届く
+経路が違います。
 
-- **Web UI** は、ブラウザから、その人の Cognito トークンで AppSync を直接呼びます。
-- **MCP エンドポイント**（`amplify/functions/mcp`、Lambda Function URL）は、まず入口で、DynamoDB を見て
-  呼び出し側を確かめます。API キーのハッシュが、失効しておらず期限も切れていないキーを指すこと、
-  そのキーの member が active であることです。満たさない要求はそこで拒み、ほかのどこにも届きません。
-  `ping` や `tools/list` のようなプロトコルそのもののメッセージは、その入口で AppSync を使わずに答えます。
-  ツールの呼び出しは、関数自身の IAM role で署名して AppSync へ進み、キーの持ち主の member を
-  `actorId` で名指しします。
+- **Web UI** は、ブラウザから、その人の Cognito トークンで AppSync を直接呼び出します。
+- **MCP エンドポイント**（`amplify/functions/mcp`、Lambda Function URL）は、まず入口で DynamoDB を参照して
+  呼び出し元を確かめます。API キーのハッシュが、失効も期限切れもしていないキーに一致し、そのキーの
+  メンバーが有効であることです。条件を満たさない要求はそこで拒否し、その先には進めません。`ping` や
+  `tools/list` のようなプロトコル自体のメッセージには、AppSync を使わずに入口で応答します。ツールの
+  呼び出しは、関数自身の IAM ロールで署名して AppSync に送り、キーのメンバーを `actorId` として指定します。
 
-誰の要求かは、resolver が AppSync から渡される identity で決めます（`amplify/shared/decisions.ts` の
-`attributedActor`）。Cognito の呼び出し側ならトークンの subject で、`actorId` の引数は捨てます。IAM で
-認証された呼び出し側には subject が無いので、`actorId` の引数をそのまま受け取ります。どの role が署名したかは、
-resolver では確かめません。そもそもどの IAM principal が API に届けるかは IAM が決めます。スキーマが
-許しているのは、query と mutation を許された MCP の関数と、mutation を許された2つの Cognito トリガーです。
-トリガーの分は、`amplify/backend.ts` が明示的な deny で、それぞれが呼ぶフィールドだけに絞っています
-（`amplify/auth/trigger-operations.ts`）。同じ AWS アカウントの中で、
-この API への `appsync:GraphQL` を許された principal なら、同じような呼び出しに署名できます。
-その先は、resolver が人に対するのと同じように判断します。
+誰の要求かは、AppSync が渡す identity からリゾルバーが判断します（`amplify/shared/decisions.ts` の
+`attributedActor`）。Cognito の呼び出し元ならトークンの subject を使い、`actorId` 引数は無視します。IAM で
+認証された呼び出し元には subject が無いので、`actorId` 引数をそのまま受け入れます。どのロールが署名したか
+は、リゾルバーでは確かめません。そもそもどの IAM プリンシパルが API を呼べるかは IAM が決めます。スキーマ
+は、MCP の関数に query と mutation を、2つの Cognito トリガーに mutation を許可しており、トリガーの権限は
+`amplify/backend.ts` が明示的な deny で、それぞれが呼ぶフィールドだけに絞っています
+（`amplify/auth/trigger-operations.ts`）。同じ AWS アカウント内で、この API への `appsync:GraphQL` を
+許可されたプリンシパルであれば、同じような呼び出しに署名できます。
+その後は、人からの要求と同じようにリゾルバーが判断します。
 
-## MCP の面
+## MCP で提供するもの
 
-エージェントは [amplify/functions/mcp/](amplify/functions/mcp/) から alayashiki に届き、#127 から先は
-ページのツールだけが出ています。`read_page`、`write_page`、`comment_on_page`、`set_page_status`、
+エージェントは [amplify/functions/mcp/](amplify/functions/mcp/) を通して alayashiki を使います。#127 以降、
+提供するのはページのツールだけです。`read_page`、`write_page`、`comment_on_page`、`set_page_status`、
 `set_comment_status`、`delete_page`、`page_history`、`list_pages`、`pages_linking`、`list_keywords`、
-`get_updates` の11個と、#163 から加わったファイルのツール `upload_file` と `file_url`、#181 から加わった
-`survey_wiki` です。`survey_wiki` は、整理を提案する材料を読むだけのツールです。読み取りには上限があり、
-指標ごとに観測範囲・根拠・読み切ったかどうかを添えて返し、点数は付けません。どれも [page-resolvers.ts](amplify/functions/objects/page-resolvers.ts) の
-GraphQL フィールド1つに対応し、[tools.ts](amplify/functions/mcp/tools.ts) の手書きの文書で送られ、
-`MCP_DOCUMENTS` にそのフィールド名で登録されています。`seedPages` はフィールドですがツールではなく、
-`initialize` が呼びます。
+`get_updates` の11個に、#163 でファイルのツール `upload_file` と `file_url` が、#181 で `survey_wiki` が
+加わりました。`survey_wiki` は、wiki の整理を提案するための材料を集める読み取り専用のツールです。読む量には
+上限があり、指標ごとに対象範囲・根拠・読み切ったかどうかを示し、点数は付けません。どのツールも
+[page-resolvers.ts](amplify/functions/objects/page-resolvers.ts) の GraphQL フィールド1つに対応し、
+[tools.ts](amplify/functions/mcp/tools.ts) にある手書きの GraphQL ドキュメントとして送られ、そのフィールド名
+で `MCP_DOCUMENTS` に登録されています。`seedPages` はフィールドですがツールではなく、`initialize` が
+呼び出します。
 
-- **オブジェクトの resolver は外しました**（[#159](https://github.com/heavymoons/alayashiki/issues/159)）。
-  `objects` 関数が答えるのはページのフィールドだけで、API からも Web の画面からも、wiki より前の
-  モデルのテーブルはもう読みません。
-- **`lately` が付くのは5つのフィールド**、[decisions.ts](amplify/shared/decisions.ts) の
-  `PAGE_FIELDS_CARRYING_LATELY` です。作業中にエージェントがするページの書き込み4つと、`pagesLinking`。
-  `tools.test.ts` が `MCP_DOCUMENTS` を歩いて、この一覧と、それを選ぶ文書とを揃えます。
-- **`initialize`** は最初に `seedPages` を呼び、その答えがどうでも先へ進みます（ログは
-  `mcp.seed_failed`）。次に、自己紹介、開いている issue、共有スキル、整理の提案が拠る survey の2項目（#187）、`Home` の有無を並べて読みます。
-  instructions はすべての短縮形です（#216）。自己紹介、[guidance.ts](amplify/shared/guidance.ts) の各行の
-  短縮形（サーバーがしていることと、それが求めること。workspace の使い方は Home のものなので含めない、#221）、
-  開いている issue の数、共有スキルがあればその一覧、提案があればその提案、最後に入るだけの Home（入らない分は示す、#218）を、Claude Code が保持する 4,096 未満の
-  `MAX_INITIALIZE_UNITS`（UTF-16 単位）に収めます。各行の全文と完全な自己紹介は `about_workspace`、Home は
-  `read_page` で読みます。読めなかったものは、その節が1行でそう書きます。
-- **メンバーが書いた文字列を1行で出すとき**——instructions の表示名とスキルのタイトル、フックのタイトルと
-  snippet——は [content.ts](amplify/shared/content.ts) の `oneLine` を通します。フックは単独で
-  インストールされるので、その写しを持っています（#113）。タイトル自体も1行です。`titleProblem` が
-  制御文字を拒否し、live の書き込みにも import にも効きます。
+- **オブジェクトのリゾルバーは削除しました**（[#159](https://github.com/heavymoons/alayashiki/issues/159)）。
+  `objects` 関数はページのフィールドにしか応答せず、API からも Web UI からも、wiki 以前のモデルの
+  テーブルはもう読みません。
+- **`lately` を返すのは5つのフィールドです。** [decisions.ts](amplify/shared/decisions.ts) の
+  `PAGE_FIELDS_CARRYING_LATELY` にある、エージェントが作業中に行う4種類のページの書き込みと、
+  `pagesLinking` です。`tools.test.ts` は `MCP_DOCUMENTS` をすべて調べ、この一覧と、`lately` を選択する
+  ドキュメントが一致していることを確かめます。
+- **`initialize`** は、まず `seedPages` を呼び、その結果にかかわらず先へ進みます（ログには
+  `mcp.seed_failed`）。続いて、自己紹介、開いている issue、共有スキル、整理の提案の根拠になる survey の
+  2つの段階（#187）、`Home` があるかどうかを、まとめて読みます。
+  instructions は、これらをすべて短くまとめたものです（#216）。自己紹介、[guidance.ts](amplify/shared/guidance.ts)
+  の各行の短縮版（サーバーが行うことと、それがエージェントに求めること。ワークスペースの使い方は Home に
+  書くものなので含めません、#221）、開いている issue の数、共有スキル（あれば）、整理の提案（あれば）、
+  最後に収まる範囲の Home（表示しきれない部分があればそう示します、#218）を、`MAX_INITIALIZE_UNITS`
+  （UTF-16 単位）以内に収めます。この上限は、Claude Code が保持する 4,096 より小さい値です。各行の全文と自己紹介の
+  全体は `about_workspace` で、Home は `read_page` で読めます。読み込みに失敗した項目は、失敗したことを
+  示す1行になります。
+- **メンバーが書いた文字列を1行で表示するとき**（instructions のラベルとスキルのタイトル、hook のタイトル
+  と snippet）は、[content.ts](amplify/shared/content.ts) の `oneLine` を通します。hook は単独で
+  インストールされるので、`oneLine` の複製を自分で持っています（#113）。タイトル自体も1行です。`titleProblem` が制御
+  文字を拒否し、通常の書き込みにもインポートにも適用されます。
 
-`amplify/functions/mcp/pages.integration.test.ts` は、すべてのツールを JSON-RPC の要求から DynamoDB
-Local まで通して戻します。AppSync の代わりに、各文書が選んだものだけを残す中継を置いています。
+`amplify/functions/mcp/pages.integration.test.ts` は、すべてのツールを、JSON-RPC の要求から DynamoDB
+Local まで通して往復させます。AppSync の代わりに、各ドキュメントが選択したフィールドだけを返す代替実装を
+使います。
 
 ## ページのファイル
 
-ページにはファイルを付けられます（#163）。スクリーンショット、ログ、PDF など、1つ 25 MiB まで。行は
-`PageFile`（キーは `workspaceId` と `fileId`、ページごとの一覧は `byPage`）で、バイト列はバケットの
-`files/{fileId}` に置きます。キーは id だけなので、objects 関数の権限はこの prefix ひとつです。名前・型・
-大きさの規則は [shared/files.ts](amplify/shared/files.ts)、行と URL は
+ページにはファイルを添付できます（#163）。スクリーンショット、ログ、PDF など、1つ 25 MiB までです。行は
+`PageFile`（キーは `workspaceId` と `fileId`、ページごとの一覧は `byPage`）で、中身はバケットの
+`files/{fileId}` に置きます。キーには id しか含めないので、objects 関数に与える権限はこの prefix 1つで
+済みます。名前・種類・サイズの規則は [shared/files.ts](amplify/shared/files.ts)、行と URL の扱いは
 [functions/shared/files.ts](amplify/functions/shared/files.ts) にあります。
 
-- **アップロードは呼び出し2回と `PUT` 1回です。** `requestFileUpload`（ツールでは `upload_file`）が
-  メンバー、ページ（削除済みなら `gone:`）、import の hold（`importing:`）、名前・型・大きさ（`invalid:`）を
-  確かめ、`pending` の行を書き、15分有効の presigned `PUT` と、付けるべきヘッダーを返します。
-  `Content-Type`、`Content-Length`、`If-None-Match: *` を署名に含めるので、別のバイト列、別の大きさ、
-  2回目の上書きは S3 自身が拒みます。次の `fileUrl`（`file_url`）がオブジェクトを見ます。無ければ
-  `notFound:`、大きさが違えば `invalid:` で行は pending のまま、宣言どおりなら `ready` に進め、5分有効の
-  presigned `GET` を、保存した名前の attachment として返します。
-- **URL は保存せず、ログにも出しません。** 行にもログ行にも残しません。ログにはファイルの id と大きさだけを
-  出します。URL はどれも、メンバーを確かめた後に、その要求のために作ります。
-- **無いキーは 404 ではなく 403 で返ります。** objects 関数が持つのは `files/*` への `s3:PutObject` と
-  `s3:GetObject` だけで、バケットへの権限は無いので、`HeadObject` は「無い」と「許されていない」を区別
-  できません。どちらも「まだアップロードされていない」として扱い、状態コードをログに出します
-  （`file.not_uploaded`）。
-- **本文からは `[表示名](alayashiki-file:<fileId>)` でファイルを参照します。** 画面では押したときに URL を
-  取りに行くボタンになり、索引には何も入りません。`/page` はページのファイルを一覧し、ブラウザから
-  バケットへ直接アップロードします（`connect-src` はすでに `https://*.amazonaws.com` を許しています）。
-- **ファイルを消す手段はまだありません。** `files/` に効くライフサイクルの規則も無いので、バイト列は誰かが
-  手で消すまで残ります。ページを削除しても、そのファイルの行とバイト列は残り、`fileUrl` は `gone:` で断ります。
-- **archive はファイルを運びます**（#165）。中身ごと運ぶので、import したページの
-  `[表示名](alayashiki-file:…)` は、その先でも同じファイルを指します。中身がアップロードされなかった
-  `pending` のファイルは運びません——運ぶものが無いからです——`files-not-carried.json` に名前を残します。
-  中身が無くなった `ready` のファイルは、無いまま終えるよう言われない限り export を止めます。
-  [workspace を持ち出して持ち帰る](#workspace-を持ち出して持ち帰る) を見てください。
+- **アップロードは、2回の呼び出しと1回の `PUT` で行います。** `requestFileUpload`（ツールでは
+  `upload_file`）が、メンバー、ページ（削除済みなら `gone:`）、インポートによる保留（`importing:`）、
+  名前・種類・サイズ（`invalid:`）を確かめ、`pending` の行を書き込み、15分間有効な署名付き `PUT` URL と、
+  一緒に送るヘッダーを返します。`Content-Type`、`Content-Length`、`If-None-Match: *` を署名に含めるので、
+  別の中身、別のサイズ、最初のアップロードへの上書きは S3 自身が拒否します。次に `fileUrl`（`file_url`）
+  がオブジェクトを確認します。無ければ `notFound:`、サイズが違えば `invalid:` を返して行は pending のまま
+  にし、要求時に指定したサイズなら `ready` に進めて、5分間有効な署名付き `GET` URL を返します。ダウンロードは、
+  保存した名前の添付ファイルとして行われます。
+- **URL は保存せず、ログにも出しません。** 行にもログにも残さず、ログにはファイルの id とサイズだけを
+  記録します。URL はすべて、メンバーを確かめた後に、その要求のためだけに作ります。
+- **存在しないキーには 404 ではなく 403 が返ります。** objects 関数が持つのは `files/*` に対する
+  `s3:PutObject` と `s3:GetObject` だけで、バケット自体への権限は無いため、`HeadObject` は「存在しない」と
+  「許可されていない」を区別できません。どちらも「まだアップロードされていない」として扱い、ステータス
+  コードをログに記録します（`file.not_uploaded`）。
+- **本文からは `[表示名](alayashiki-file:<fileId>)` でファイルにリンクします。** 画面では、押すと URL を
+  取りに行くボタンとして表示され、索引には何も登録されません。`/page` はページのファイルを一覧し、
+  ブラウザからバケットへ直接アップロードします（`connect-src` はすでに `https://*.amazonaws.com` を許可
+  しています）。
+- **ファイルを削除する機能はまだありません。** `files/` に適用されるライフサイクルルールも無いので、中身は
+  誰かが手動で消すまで残ります。ページを削除しても、そのファイルの行と中身は残り、`fileUrl` は `gone:` で
+  拒否します。
+- **アーカイブにはファイルも含まれます**（#165）。中身ごと含めるので、インポートしたページの
+  `[表示名](alayashiki-file:…)` は、インポート先でも同じファイルを指します。中身が一度もアップロード
+  されなかった `pending` のファイルは、含めるものが無いので含めず、`files-not-carried.json` に記録します。
+  中身が失われた `ready` のファイルがあると、そのファイル無しで終えるよう指定しない限り、エクスポートは
+  止まります。[ワークスペースを持ち出して持ち帰る](#ワークスペースを持ち出して持ち帰る) を見てください。
 
-`amplify/functions/objects/files.integration.test.ts` が DynamoDB Local と偽のバケットで一巡を通し、
-`amplify/functions/shared/files.test.ts` が署名した URL をオフラインで読みます。
+`amplify/functions/objects/files.integration.test.ts` が DynamoDB Local と偽のバケットで一連の流れを
+確かめ、`amplify/functions/shared/files.test.ts` が署名付き URL をオフラインで検証します。
 
 ## スキーマ変更の代償
 
@@ -433,47 +439,48 @@ git pull
 pnpm install
 ```
 
-**スキーマ変更の一部はテーブルを作り直し、データも消えます。** DynamoDB はキースキーマをその場で
-変更できないため、model の `.identifier([...])` 変更・model のリネーム・キーフィールドの型変更は、
-テーブルの削除と再作成になります。secondary index の追加・削除はその場で適用されますが、一度に
-処理できる index 変更は1つで、大きな backfill には時間がかかります。第一slice の実装中は sandbox の
-データを使い捨てと考え、キーの形を変えたら作り直してください。
+**スキーマ変更の中には、テーブルを作り直してデータも失うものがあります。** DynamoDB はキースキーマを
+その場で変更できないので、モデルの `.identifier([...])` の変更、モデル名の変更、キーフィールドの型の変更は、
+テーブルの削除と再作成になります。セカンダリインデックスの追加・削除はその場で適用されますが、一度に
+処理できるインデックスの変更は1つで、大量のバックフィルには時間がかかります。最初の段階（first slice）の
+実装中は、sandbox のデータは使い捨てと考え、キーの形を変えたら作り直してください。
 
-**model を外すと、そのテーブルが行ごと消えます。** sandbox でもブランチでも同じです。model のテーブルは
-`Custom::AmplifyDynamoDBTable` で、削除保護が無ければ削除の設定は `DESTROY` です。wiki より前のモデルの
-13 のテーブルはこうして消しました（[#159](https://github.com/heavymoons/alayashiki/issues/159)）——
-データを移し終えたあとに、それだけの変更として。その変更のテンプレートの差分が、その13のテーブルだけ
-であることを読めるようにするためです。
+**モデルを削除すると、そのテーブルが行ごと消えます。** branch でも sandbox でも同じです。モデルのテーブル
+は `Custom::AmplifyDynamoDBTable` で、削除保護が無ければ削除ポリシーは `DESTROY` です。wiki 以前のモデルの
+13個のテーブルは、こうして削除しました（[#159](https://github.com/heavymoons/alayashiki/issues/159)）。
+データを移し終えてから、テーブルの削除だけを含む単独の変更として行い、テンプレートの差分がその13個の
+テーブルだけであることを確認できるようにしました。
 
-**テーブルには削除保護を付けず、バケットはアプリより長く残します。** 両者をあえて違う設定にしています。
-`defineStorage` に `keepOnDelete` を渡しているので、アプリを削除してもファイルのバイト列と `exports/` の
-archive は残ります。archive は、新しい deployment へ読み戻せる唯一のものです。テーブル側に削除保護を
-付ければ、上のテーブル置換を「行の喪失」ではなく「デプロイの失敗」に変えられます。その価値はあります。
-一方で、このリポジトリが文書化している撤去手順——コンソールでアプリを削除する——が途中で止まり、誰も
-消せないスタックが残ります。さらに、ここには branch にだけ付けて sandbox には付けない確実な方法が
-ありません。sandbox では `pnpm sandbox:delete` がテーブルを消せる必要があります。そのため付けていません。
+**テーブルには削除保護を付けず、バケットはアプリを削除しても残します。** この違いは意図したものです。
+`defineStorage` に `keepOnDelete` を指定しているので、アプリを削除しても、ファイルの中身と `exports/` に
+あるアーカイブは残ります。新しいデプロイ環境にインポートできるのは、アーカイブだけです。テーブルに削除保護を
+付ければ、上で述べたテーブルの作り直しが、行の消失ではなくデプロイの失敗になるので、それなりの価値は
+あります。しかしその一方で、このリポジトリが案内している撤去手順（コンソールでアプリを削除する）が途中で
+止まり、誰も削除できないスタックが残ります。また、branch にだけ付けて sandbox には付けない確実な方法が、
+ここにはありません。sandbox では、`pnpm sandbox:delete` がテーブルを削除できる必要があります。そのため、
+削除保護は付けていません。
 
-**すべてのテーブルに point-in-time recovery を付けています**（[#85](https://github.com/heavymoons/alayashiki/issues/85)）。
-`backend.ts` が、スキーマにあるすべてのテーブルに有効にするので、後から足したモデルも対象になります。
-テーブルの管理の仕組みは、これをその場で当てます。キーも索引も変わらず、テーブルは作り直されません。
-誤った書き込みや削除は、これで戻します。料金はテーブルの大きさで決まり、1人で使う量なら月に数セント
-です。export の代わりにはなりません。同じアカウントの中にあり、アプリや sandbox を削除すると、テーブルと
+**すべてのテーブルで point-in-time recovery（PITR）を有効にしています**（[#85](https://github.com/heavymoons/alayashiki/issues/85)）。
+`backend.ts` がスキーマにあるすべてのテーブルで有効にするので、後から追加したモデルも対象になります。
+Amplify のテーブル管理機能はこれをその場で適用し、キーもインデックスも変わらず、テーブルの作り直しも起きません。
+誤った書き込みや削除は、これで元に戻します。料金はテーブルのサイズで決まり、1人で使う程度なら月に数セント
+です。エクスポートの代わりにはなりません。PITR のバックアップは同じアカウント内にあり、アプリや sandbox を削除するとテーブルと
 一緒に消えるからです。
 
-**どこまで戻せるかは、有効にした時点で決まります。** 各テーブルを戻せるのは、そのテーブルの範囲の中の
-秒です。範囲は、有効にした時点（有効にしてから35日が過ぎた後は、35日前）から、数分前までです。有効に
-するデプロイの直後には、それより前へは戻れません。何かを計画する前に、テーブルごとの範囲を確かめて
-ください。
+**どこまで戻せるかは、有効にした時期で決まります。** 各テーブルは、そのテーブル固有の期間内の、任意の
+1秒の時点に戻せます。期間は、有効にした時点（有効にしてから35日以上たっていれば35日前）から、数分前まで
+です。有効にするデプロイの直後は、それより前には戻せません。復元の手順を決める前に、テーブルごとの期間を
+確かめてください。
 
 ```sh
 aws dynamodb describe-continuous-backups --table-name <そのモデルに Amplify がデプロイしたテーブル> \
   --query 'ContinuousBackupsDescription.PointInTimeRecoveryDescription.[PointInTimeRecoveryStatus,EarliestRestorableDateTime,LatestRestorableDateTime]'
 ```
 
-**対象はテーブルだけです。** ページのファイルのバイト列は、バケットの `files/` の下にあり、PITR は届き
-ません。その以前の版を残すのは、バケットのバージョニングです。今は、それを消すものはありません。
+**対象はテーブルだけです。** ページのファイルの中身はバケットの `files/` にあり、PITR の対象外です。それらの
+以前の版はバケットのバージョニングが保持しており、今のところそれを消すものはありません。
 
-**戻すと、元のテーブルの横に新しいテーブルができます。** 動いているテーブルを巻き戻すわけではありません。
+**復元すると、元のテーブルの横に新しいテーブルができます。** 動いているテーブルが巻き戻るわけではありません。
 
 ```sh
 aws dynamodb restore-table-to-point-in-time \
@@ -481,83 +488,87 @@ aws dynamodb restore-table-to-point-in-time \
   --target-table-name <新しい名前> --restore-date-time <戻したい時点>
 ```
 
-**そこからの復旧は、行を1つずつ書き戻すことではなく、テーブルをまたいだ計画です。** テーブルは互いに
-対応しています。
+**復元したテーブルから復旧するときは、行を1つずつ書き戻すのではなく、関連するすべてのテーブルの整合性を
+考慮する必要があります。** テーブルは互いに依存しています。
 
-- `Page` の行は、`PageRevision` の現在の版を指し、`Comment` の件数を数えています。
+- `Page` の行は、`PageRevision` にある現在の版を指し、`Comment` にあるコメントの件数を持っています。
 - `PageName` は、タイトルからページを指します。
-- `PageKeyword` と `KeywordStat` は、現在の版のリンクを索引しています。
-- `Sequence` は、払い出したどの番号よりも大きい issue の採番を持っています。
-- `PageFile` の行には、`files/` の下のバイト列が要ります。
+- `PageKeyword` と `KeywordStat` は、現在の版にあるリンクの索引です。
+- `Sequence` は issue の採番を持ち、その値はこれまでに発行したどの番号よりも大きくなっています。
+- `PageFile` の行には、`files/` にある中身が必要です。
 
-行を1つだけ書き戻すと、無い版を指すページ、違うページを指すタイトル、同じ番号を二度払い出す採番が残り
-かねません。そのため、次の順に進めます。
+行を1つだけ書き戻すと、存在しない版を指すページ、違うページを指すタイトル、同じ番号を二度発行する採番が
+残るおそれがあります。そのため、次の順に進めます。
 
-1. 戻す時点を決め、関わる**すべての**テーブルの範囲に、その時点が入っていることを確かめる。
-2. それぞれのテーブルを、同じ時点の新しいテーブルとして戻す。
-3. 動いているテーブルと比べ、何が変わったかを洗い出す。どのページか、どの名前か、採番の値はいくつか、
-   どのファイルか（そのバイト列がバケットに残っているか）。
-4. できるところはアプリを通して直す。たとえば、戻した版の本文で `write_page` する、消したページを同じ
-   名前で作り直す、など。そうすれば、テーブルどうしの整合はサーバーが保ちます。直接行を書くのは、その
-   ような経路が無いところだけにし、その場合は関わる行をすべて一緒に書く。
-5. 使い終わったら、戻したテーブルは消す。ほかのテーブルと同じく、料金がかかります。
+1. 戻す時点を決め、関係する**すべての**テーブルの期間に、その時点が入っていることを確かめる。
+2. それらのテーブルを、すべて同じ時点に、新しいテーブルとして復元する。
+3. 稼働中のテーブルと比べ、何が変わったかを洗い出す。どのページか、どの名前か、採番の値はいくつか、
+   どのファイルか（その中身がバケットに残っているか）。
+4. できるところはアプリを通して直す。たとえば、復元した版の本文で `write_page` する、削除したページを
+   同じ名前で作り直す、など。こうすれば、テーブル間の整合はサーバーが保ちます。直接行を書き込むのは、
+   そうした方法が無いところだけにし、その場合は関係する行をすべてまとめて書き込む。
+5. 終わったら、復元したテーブルを削除する。ほかのテーブルと同じく料金がかかります。
 
-アプリが読むのは Amplify がデプロイしたテーブルのままで、戻したテーブルを指すものはありません。
+アプリは引き続き Amplify がデプロイしたテーブルを読み、復元したテーブルを参照するものはありません。
 
-[amplify/data/resource.ts](amplify/data/resource.ts) を触るときは、次の2つを忘れないでください。
+[amplify/data/resource.ts](amplify/data/resource.ts) を編集するときは、次の3つの規則に気をつけてください。
 
-- **全 model が全生成 operation を無効化する。** 生成ミューテーションは行を直接書き、facet・tag・履歴の
-  整合を保つ transaction を迂回します。生成クエリは `Member.status` を参照できないため、ban された
-  メンバーの ban 前トークンに答え続けます
-- **カスタムクエリが最低1本必要。** 生成 operation を全て無効化した状態で mutation しか無いと
-  `Query` ルートが存在せず、AppSync が `There is no top level schema object defined` で拒否します。
-  その1本が `getViewer` で、これはどのみち必要です（認証済みの全経路が呼び出し元の `Member` 行を
-  必要とするため）
-- **各 index は自分のキーフィールドを持つ。** sparse index が項目を落とすのは*その index 自身の*キーが
-  無いときだけなので、2つの index が1つのキーフィールドを共有すると正しく動きません
+- **すべてのモデルで、自動生成される操作をすべて無効にする。** 生成されたミューテーションは行を直接
+  書き込み、ファセット・タグ・履歴の整合を保つトランザクションを迂回します。生成されたクエリは
+  `Member.status` を参照できないので、利用停止されたメンバーが利用停止の前に得たトークンにも応答し続けて
+  しまいます
+- **カスタムクエリが最低1つ必要。** 自動生成の操作をすべて無効にし、ミューテーションしか無いスキーマには
+  `Query` ルートが無く、AppSync が `There is no top level schema object defined` で拒否します。
+  そのクエリが `getViewer` で、これはどのみち必要です（認証済みのすべての経路で、呼び出した人の `Member`
+  行が必要なため）
+- **各インデックスは自分専用のキーフィールドを持つ。** sparse index が項目を除外するのは、*そのインデックス
+  自身の*キーが無いときだけなので、2つのインデックスが1つのキーフィールドを共有すると正しく動きません
 
-**admin でないメンバーが `Member` の行についてできることは2つで、どちらも意図したものです**
-（[#157](https://github.com/heavymoons/alayashiki/issues/157)）。`setMyDisplayName`（preferences の
-関数、`setMyLocale` の隣）は、呼び出し元自身の `displayName` を書きます。キーは Cognito の subject で、
-有効なメンバーであることを書き込みの条件にします。前後の空白を除き、1行で、64文字以内・128バイト以内、
-空なら名前を消します。`listMemberNames`（viewer の関数、`getViewer` の隣）は、有効なメンバーなら誰にでも、
-全メンバーの `memberId` と `displayName` を返します。BAN されたメンバーも含めます（書いたものが履歴に
-残っているため）。メールアドレス・役割・状態は `ProjectionExpression` で読みもしません。カーソルは出さず、
-パーティション全体を1回で返します。封をしたカーソルには workspace の ref が要り、それは viewer に
-ほかの理由の無い `Workspace` への書き込みになるからです。どちらも新しい IAM 権限は要りませんでした。
-viewer は `Member` に `grantReadData`（`Query` を含む）を、preferences は `UpdateItem` を、もともと
-持っています。ほかのメンバーについてのそれ以外は、admin 用の `listMembers` のままです。名前は Web の
-画面のためのもので、MCP ではエージェントに今までどおり ID が届きます。
+**管理者でないメンバーが `Member` の行に対してできることは2つで、どちらも意図したものです**
+（[#157](https://github.com/heavymoons/alayashiki/issues/157)）。`setMyDisplayName`（preferences 関数の中、
+`setMyLocale` の隣）は、呼び出した人自身の `displayName` を書き込みます。キーは Cognito の subject で、
+有効なメンバーであることを書き込みの条件にします。前後の空白を除いた1行で、64文字以内かつ128バイト以内
+です。空にすると表示名を削除します。`listMemberNames`（viewer 関数の中、`getViewer` の隣）は、有効な
+メンバーであれば誰にでも、全メンバーの `memberId` と `displayName` を返します。利用停止されたメンバーも
+含みます（書いた内容が履歴に残っているため）。メールアドレス・役割・状態は、`ProjectionExpression` に
+よって読み出しもしません。カーソルは返さず、パーティション全体を1回の応答で返します。封印したカーソル
+（sealed cursor）を作るにはワークスペースの ref が必要で、それには `Workspace` への書き込みが伴いますが、
+viewer にはほかにその権限を与える理由が無いからです。どちらも新しい IAM 権限は不要でした。viewer はもともと `Member` に対する
+`grantReadData`（`Query` を含む）を、preferences は `UpdateItem` を持っています。ほかのメンバーに関する
+それ以外の情報は、引き続き管理者用の `listMembers` で扱います。表示名は Web 画面のためのもので、MCP では、
+これまでどおりエージェントに id を渡します。
 
-## workspace を持ち出して持ち帰る
+## ワークスペースを持ち出して持ち帰る
 
-個人用の workspace は、自分のバケットへ書き出し、ただのファイルとして持ち出し、**何も入っていない**
-deployment へ読み戻せます。その両半分が `export-workspace` と `import-workspace` です。どちらにも
-スケジュールを与えていません——どちらも archive がバケットにあるあいだ `Workspace` 行に
-**transfer hold** を置き、hold は誰かが指させる時点で行う判断だからです。
+個人用のワークスペースは、専用のバケットに書き出し、普通のファイルとして持ち出して、何も入っていない
+デプロイ環境に読み戻せます。`export-workspace` と `import-workspace` がその2つの部分で、どちらも定期実行は
+しません。どちらも、アーカイブがバケットにある間は `Workspace` 行に**転送保留（transfer hold）**を設定
+します。保留をかけるかどうかと、いつかけるかは、人が決めることだからです。
 
-どちらも手で起動し、どちらも **`complete: true` と答えるまで**起動します。1回の run は Lambda の15分
-より短い budget で働き、尽きたら次の単位——1ページ、長いページならその一部——の手前で止まり、止まった step を添えて
-`complete: false` と答えます。もう一度起動すればそこから続きます。途中で止まった run はエラーでは
-ありませんし、後始末も要りません。
+どちらも手動で起動し、**`complete: true` が返るまで**繰り返し起動します。1回の実行は Lambda の上限の15分
+より短い持ち時間で動き、使い切ると次の区切り（1ページ、長いページならその一部）で止まって、止まった段階
+（step）とともに `complete: false` を返します。もう一度起動すると、そこから続きを実行します。途中で
+止まった実行はエラーではなく、後始末も必要ありません。
 
-**どの関数を起動するか。** 物理的な関数名は Amplify が付けるので、このリポジトリにある名前は
-**打ち込むもの**ではなく**探す手掛かり**です——以下の `<Amplify が … に付けた関数名>` はそれを指します。
+**どの関数を起動するか。** Amplify は関数ごとに独自の物理名を付けるので、このリポジトリにある名前は、
+そのまま入力するものではなく、探すための手がかりです。以下の `<Amplify が … に付けた関数名>` は、その
+物理名を表します。
 
 ```sh
 aws lambda list-functions --query 'Functions[].FunctionName' --output text \
   | tr '\t' '\n' | grep -iE 'export|import'
 ```
 
-以下の起動はすべて `--cli-binary-format raw-in-base64-out` を付けます。付けないと AWS CLI v2 は
+以下の起動ではすべて `--cli-binary-format raw-in-base64-out` を指定します。指定しないと、AWS CLI v2 が
 `--payload` を base64 として読むからです。
 
-**`--cli-read-timeout 0` も付けます。これらは同期呼び出しで、CLI は既定で60秒しか応答を待たない
-からです。** どちらも13分の予算で走り、import の初回はそのうち最初の1分を待機だけに使うので、
-既定のままでは関数がまだ働いている最中に CLI が諦めます。諦めるのは応答であって処理ではありません。
-関数はクライアントが何をしようと自分の終わりまで走ります。とくに効くのは初回の export で、その応答が
-以後の起動に必要な `exportId` を運んでいます。取り逃したときは `{"mode":"export"}` をもう一度起動
-すれば、いま workspace を握っている export を名指して拒否されるので、その名前が id です。
+**`--cli-read-timeout 0` も指定します。これらは同期的に呼び出され、CLI は既定では60秒で応答の待機を
+やめるからです。** どちらも13分の持ち時間で動き、インポートの初回の起動は最初の1分を待機だけに使うので、
+既定のままでは、関数がまだ動いている間に CLI が待機をやめてしまいます。失われるのは応答だけで、処理は
+失われません。関数はクライアントの状態にかかわらず最後まで動きます。これが最も問題になるのは最初の
+エクスポートで、その応答には、以後のすべての起動に必要な `exportId` が含まれています。応答を受け取り
+損ねた場合は、`{"mode":"export"}` でもう一度起動すると、ワークスペースを保留しているエクスポートの名前を
+示して拒否されます。その名前が id です。
 
 ### 書き出す
 
@@ -567,9 +578,9 @@ aws lambda invoke --function-name <Amplify が export-workspace に付けた関�
   --cli-binary-format raw-in-base64-out --payload '{"mode":"export"}' /dev/stdout
 ```
 
-これが hold を取り、`exportId` を発行します。id は返り値の中にあります。**2回目以降は必ずその id を
-渡します。** id の無い payload は「新しい export を始める」という意味で、最初の起動がまだ握っている
-hold に拒まれるからです。
+これで保留が設定され、`exportId` が発行されます。id は応答に含まれています。**2回目以降の起動では、必ず
+その id を渡します。** id の無い payload は「新しいエクスポートを始める」という意味になり、最初の
+エクスポートがまだ保持している保留によって拒否されるからです。
 
 ```sh
 aws lambda invoke --function-name <Amplify が export-workspace に付けた関数名> \
@@ -578,79 +589,90 @@ aws lambda invoke --function-name <Amplify が export-workspace に付けた関�
   --payload '{"mode":"export","exportId":"<exportId>"}' /dev/stdout
 ```
 
-返り値が `"complete": true` と `"phase": "exported"` になるまで繰り返します。manifest は最後に書かれ、
-**その存在こそが「この archive は完全である」と言うもの**です。そのうえで持ち帰り、検証します。
+応答が `"complete": true` と `"phase": "exported"` になるまで繰り返します。manifest は最後に書き込まれるので、
+manifest があれば、アーカイブはすべてそろっています。そのうえで手元にダウンロードし、検証
+します。
 
 ```sh
 aws s3 sync s3://<bucket>/exports/<exportId>/ ./backup/
 pnpm export:verify ./backup
 ```
 
-終了コードは、健全で欠けの無い archive なら `0`、どこかがおかしければ `1`（問題をすべて挙げます）、
-ディレクトリを渡さなければ `2`、そして**健全だが欠けのある archive なら `3`** です。欠けのある archive とは、
-export が一部の `ready` のファイル無しで終えるよう言われたもの（後述）で、`INCOMPLETE` とそれぞれの
-ファイルを表示します。`pnpm export:verify ./backup --accept-missing` はそれを受け入れて `0` で終わります。
-アップロードされなかったファイルは情報として挙げるだけで、終了コードは変えません。
+終了コードは、問題が無く欠けも無いアーカイブなら `0`、何か問題があれば `1`（問題をすべて表示します）、
+ディレクトリを指定しなかったときは `2`、**問題は無いが欠けがあるアーカイブなら `3`** です。欠けがある
+アーカイブとは、一部の `ready` のファイル無しで終えるよう指定されたエクスポート（後述）のもので、
+`INCOMPLETE` と、欠けているファイルをそれぞれ表示します。`pnpm export:verify ./backup --accept-missing` は、
+そうしたアーカイブを受け入れて `0` で終了します。一度もアップロードされなかったファイルは、情報として
+表示するだけで、終了コードには影響しません。
 
-**`export:verify` に AWS 認証情報は要りません。ネットワークにも出ません。**
+**`export:verify` は AWS の認証情報を使わず、ネットワークにも接続しません。**
 [amplify/shared/export-format.ts](amplify/shared/export-format.ts) の `verifyArchive` を、ディスク上の
-ファイルに対して走らせるだけです——**import が1行でも書く前に走らせるのと同じ関数**で、そこに意味が
-あります。ここを通る複製は、import が受け取る複製です。manifest が挙げる全ファイルを読んでサイズと
-SHA-256 を照合し、そのうえでファイルの意味を確かめます。各ページの版が現在の版から1本の鎖になって
-いること、キーワードが現在の本文の宣言するものであること、版に取り込まれたコメントが指す版をその
-ページが持っていること、コメント数が実際のコメントと合うこと、最後の status の変更がページの status と
-合うこと。名前の行がページの求めるものと過不足なく一致すること。`Sequence` の行が形式の知っている
-ものだけで、issue の採番がどの issue 番号より小さくないこと。`files.json` の各行が writer の作りうる
-ファイルで、archive が運ぶページに付いていて、重複せず、宣言どおりの大きさで中身が manifest に載っている
-こと、そして `files/` の下にどの行も指さないものが無いこと。`files-not-carried.json` の各行が、運んだ
-ファイルと重ならず、中身が manifest に載っておらず、archive が運ぶページに付いていて、status に合う理由を
-持っていること。manifest の count が実際に見つけたものと
-合うこと。ファイルの中身もほかのものと同じく SHA-256 を照合するので、複製のファイルが欠けていないことを
-言うのはこの検査です。sync でついてくる `progress.json` は export 自身の栞であり、どの manifest にも載っておらず、
-どちらの側も読みません。
+ファイルに対して実行するだけです。インポートが1行も書き込む前に実行するのと同じ関数なので、ここで
+検証に通るコピーは、インポートでも受け入れられます。manifest にあるすべてのファイルを読んで
+サイズと SHA-256 を照合し、そのうえで内容の整合を確かめます。
 
-**archive とは何か。** 形式の版 3 はページとそのファイルを運び、wiki 以前のモデルは何も運びません
-（#124、#165）。`pages/` の下にページごとに1ファイル——ページ、本文を含む版の鎖の全部、出来事と隠した
-コメントを含むスレッドの全部、各キーワードにリンクし始めた時刻——そして `files.json`（`PageFile` の行、
-`fileId` の順）と `files/{fileId}` の下の各ファイルの中身、`files-not-carried.json`（使える中身が見つから
-なかった行と、その理由）、`names.json`（`PageName` の行）、
-`sequence.json`（`Sequence` の行すべて。欠番を含む issue の採番と、種ページを作り終えたことを言う
-`seeds`）、`workspace.json`、`audit.json`、人が読むための `markdown/` です。**版 2——ファイルの無い
-ページだけの archive——は今も読めます。** ファイルの無い archive として扱うので、#165 より前に取った
-archive は今までどおり import できます。**export が書くのは版 3 です。seed が終わっていない workspace
-だけは版 4 で書きます**（#174）。
-- 版 4 は、版 3 に `workspace.json` の `seedLocale`（その seed を書いている言語）を足したものです。
-- #174 より前の reader はこの項目を無視するので、seed を別の言語で仕上げてしまうおそれがあります。
-  そのため、その reader が拒否する版にしています。それ以外の archive は版 3 のままで、今までどおり
-  import できます。
-- 検証では、この2つを組で確かめます。版 4 には `seedLocale` があって `seeds` 行が無く、それより前の版には
-  `seedLocale` がありません。
+- 各ページの版が現在の版から1本の鎖になっていること、キーワードが現在の本文にあるリンクと一致すること、
+  版で解決済みにしたコメントについて、その版がページに存在すること、コメント数が実際のコメントと
+  一致すること、最後の status の変更がページの status と一致すること
+- 名前の行が、ページに必要なものと過不足なく一致すること
+- `Sequence` の行がこの形式で定義された種類だけで、issue の採番がどの issue 番号よりも小さくないこと
+- `files.json` の各行が、書き込み処理で作られうるファイルで、アーカイブに含まれるページに付いており、
+  重複せず、行に記録したサイズで中身が manifest に載っていること。また、`files/` の下にあるものすべてに、
+  対応する行があること
+- `files-not-carried.json` の各行が、含まれているファイルと重複せず、中身が manifest に載っておらず、
+  アーカイブに含まれるページに付いており、status に合った理由を持っていること
+- manifest の件数が、実際に見つかったものと一致すること
 
-**版 1 の archive——
-オブジェクト・タスク・ファイル——は、ページを持つ deployment には import できません。** そのモデルから
-このモデルへの道は作りません。ファイルとして手元に残したいなら、上げる前に今の exporter で取って
-おいてください。
+ファイルの中身も、ほかのものと同じく SHA-256 を照合します。コピーのファイルが壊れていないことを確かめ
+られるのは、この検査です。sync で一緒に取得される `progress.json` は、エクスポートが進み具合を記録する
+ためのファイルで、どの manifest にも載っておらず、検証でもインポートでも読みません。
 
-**どのファイルを運ぶか。** ページの後に、`PageFile` の行を1つずつ見ます。`ready` のファイルは、
-`files/{fileId}` から中身を読み、SHA-256 を計算して archive に書きます。`pending` でも、宣言どおりの
-大きさの中身があれば——アップロードしたが `fileUrl` を誰も呼んでいないもの——運び、archive の中では
-`ready` です。元の行は変えません。import の後は、運んだファイルはすべて `ready` で、`readyAt` は元のもの
-です（元で `pending` だったものにはありません）。ページを読み終えた後に作られたページに付いたファイルは、
-ページと食い違う名前と同じく export を失敗させます。export し直してください。
+**アーカイブの中身。** 形式のバージョン 3 は、ページとそのファイルを含み、wiki 以前のモデルのものは何も
+含みません（#124、#165）。内容は次のとおりです。`pages/` の下にページごとに1ファイル（ページ本体、本文を
+含む版の鎖全体、出来事と非表示のコメントを含むスレッド全体、各キーワードへのリンクを始めた時刻）、
+`files.json`（`PageFile` の行、`fileId` 順）と `files/{fileId}` にある各ファイルの中身、
+`files-not-carried.json`（エクスポートで使える中身が見つからなかった行と、その理由）、`names.json`
+（`PageName` の行）、`sequence.json`（`Sequence` の行すべて。欠番を含む issue の採番と、初期ページを作り
+終えたことを示す `seeds`）、`workspace.json`、`audit.json`、そして人が読むための `markdown/` の下の
+Markdown です。**バージョン 2（ファイルの無い、ページだけのアーカイブ）も引き続き読めます。** ファイルの
+無いアーカイブとして扱うので、#165 より前に取ったアーカイブも、これまでどおりインポートできます。
+**エクスポートが書き出すのはバージョン 3 で、初期ページの作成が終わっていないワークスペースだけは
+バージョン 4 になります**（#174）。
 
-それ以外の行は運ばず、`files-not-carried.json` に `{ fileId, pageId, name, sizeBytes, status, reason, foundBytes? }`
-として名前を残します。
+- バージョン 4 は、バージョン 3 の `workspace.json` に `seedLocale`（初期ページを作成している言語）を
+  加えたものです。
+- #174 より前の読み込み処理はこの項目を無視するので、初期ページの作成を別の言語で仕上げてしまうおそれが
+  あります。そのため、古い読み込み処理が拒否するバージョンにしています。それ以外のアーカイブはバージョン 3
+  のままで、これまでどおりインポートできます。
+- 検証では、この2つを組み合わせて確かめます。バージョン 4 には `seedLocale` があって `seeds` 行が無く、
+  それより前のバージョンには `seedLocale` がありません。
 
-- **中身の無い `pending`**（アップロードを求めて送らなかったもの）は理由 `never-uploaded`、大きさの違う
-  中身があるものは `size-mismatch` です。使えるファイルだったことが一度も無いので、情報として残すだけで
-  何も止めません。
-- **中身が無くなった**（`missing`）**か大きさの違う**（`size-mismatch`、`foundBytes` 付き）**`ready` の
-  ファイル**は、使えたファイルです。それを欠いた archive は、完全なバックアップに見えてそうではありません。
-  **既定では export は終わりません。** 全行を見終えたところで
-  `export failed: N file(s) marked ready have no usable bytes in the bucket` で失敗し、それぞれのファイルの
-  id・名前・大きさ・ページとその題名・理由を挙げ、ファイルごとに `export.file_missing` を1行ログに出します。
-  hold と export の栞は残り、manifest はありません。もう一度起動しても同じことを言います。そこからは、
-  中身を戻して export を `delete` し、export し直すか、欠けを記録してこの export を終えるかです。
+**バージョン 1 のアーカイブ（オブジェクト・タスク・ファイル）は、ページを使うデプロイ環境にはインポート
+できません。** そのモデルからこのモデルへ移す方法はありません。ファイルとして残したい場合は、アップグレード
+する前に、旧版の exporter で取っておいてください。
+
+**どのファイルを含めるか。** ページの後で、`PageFile` の行を1つずつ確認します。`ready` のファイルは、
+`files/{fileId}` から中身を読み、SHA-256 を計算してアーカイブに書き込みます。`pending` のファイルでも、
+行に記録したサイズの中身がある場合（アップロードされたが、誰も `fileUrl` を呼んでいないもの）は含め、
+アーカイブ内では `ready` にします。元の行は変更しません。インポート後は、含めたファイルはすべて `ready`
+になり、`readyAt` は元のものを引き継ぎます（元で `pending` だったものには `readyAt` がありません）。
+エクスポートがページを読み終えた後に作られたページのファイルがあると、ページと食い違う名前があるときと
+同じく、エクスポートは失敗します。エクスポートをやり直してください。
+
+それ以外の行は含めず、`files-not-carried.json` に `{ fileId, pageId, name, sizeBytes, status, reason, foundBytes? }`
+として記録します。
+
+- **中身の無い `pending` のファイル**（アップロードを要求したが送らなかったもの）の理由は
+  `never-uploaded`、サイズの違う中身があるものは `size-mismatch` です。一度も使えるファイルにならなかった
+  ので、情報として記録するだけで、エクスポートは止めません。
+- **中身が失われた**（`missing`）**か、サイズが違う**（`size-mismatch`、`foundBytes` 付き）**`ready` の
+  ファイル**は、使えるファイルでした。それが欠けたアーカイブは、完全なバックアップに見えて実はそうでは
+  ありません。**そのため、既定ではエクスポートを完了しません。** すべての行を確認し終えた時点で
+  `export failed: N file(s) marked ready have no usable bytes in the bucket` で失敗し、該当するファイル
+  それぞれの id・名前・サイズ・ページとそのタイトル・理由を示し、ファイルごとに `export.file_missing` を
+  ログに1行出力します。保留とエクスポートの進み具合は残り、manifest は書き込まれないので、もう一度起動
+  しても同じ結果になります。ここからは、中身を戻してからエクスポートを `delete` してやり直すか、欠けを
+  記録したうえでこのエクスポートを完了させるかのどちらかです。
 
   ```sh
   aws lambda invoke --function-name <Amplify が export-workspace に付けた関数名> \
@@ -659,30 +681,31 @@ archive は今までどおり import できます。**export が書くのは版 
     --payload '{"mode":"export","exportId":"<exportId>","acceptMissingFiles":true}' /dev/stdout
   ```
 
-  `acceptMissingFiles` は export を始めるときにも渡せ、一度渡せばその export の終わりまで効きます。
+  `acceptMissingFiles` はエクスポートを始めるときにも指定でき、一度指定すると、そのエクスポートが終わる
+  まで有効です。
 
-manifest はそれを数えます。`counts.filesNotCarried` は `files-not-carried.json` の全行、`counts.filesMissing`
-はそのうちの `ready` のもので、`acceptMissingFiles` を渡さない限り 0 です。終わった export の返り値は
-それらを `filesNotCarried` として挙げ、`export:verify` は `filesMissing` が 0 より大きい archive を
-**欠けがある**（終了コード `3`）と言います。
+manifest はこれらの件数を記録します。`counts.filesNotCarried` は `files-not-carried.json` の全行の数、
+`counts.filesMissing` はそのうち `ready` のものの数で、`acceptMissingFiles` を指定しない限り 0 です。
+完了したエクスポートの応答はこれらを `filesNotCarried` として示し、`export:verify` は `filesMissing` が
+0 より大きいアーカイブを**欠けがある**（終了コード `3`）と判定します。
 
-**export が読んでいるあいだも書き込みは止めませんし、止める必要もありません。** 各ページは1つの状態と
-して読みます——ページの行、版・コメント・キーワードの行、そしてもう一度ページの行。ページへの書き込みは
-どれも行の `writeCount` を1つ増やすので、そのあいだに書かれたページは最初から読み直します。5回続けて
-書かれたページは「writes keep landing」で export を失敗させ、あとでやり直します。通り過ぎたあとに
-作成・改名・削除されたページは、ページと食い違う名前として現れ、これも export を失敗させます。
-どちらでも、始めた archive を健全なものとして仕上げることはありません。`delete` を起動して export し
-直してください。
+**エクスポートの読み込み中も書き込みは止めませんし、止める必要もありません。** 各ページは、一貫した
+状態で読みます。ページの行、次に版・コメント・キーワードの行、そしてもう一度ページの行を読みます。
+ページへの書き込みはどれも、行の `writeCount` を増やすので、その間に書き込まれたページは最初から読み直し
+ます。5回続けて読み直しの間に書き込まれたページがあると、エクスポートは「writes keep landing」で失敗する
+ので、時間をおいてやり直してください。読み終えた後に作成・名前変更・削除されたページは、ページと食い違う
+名前として見つかり、これもエクスポートを失敗させます。どちらの場合も、途中まで作ったアーカイブを正常な
+ものとして完成させることはありません。`delete` を起動してから、エクスポートをやり直してください。
 
-**何かを取る前・書く前に拒むのは1つで、purpose が `personal` であることです。** archive は
-「1人が自分の workspace を持ち帰った複製」です。共有 workspace の中身は、1人のメンバーが持ち出せる
-ものではありません。（以前は、wiki より前のモデルの purge が開いているあいだも拒んでいました。その
-purge は外しました、#159。）
+**何かを保留したり書き込んだりする前に確かめる条件が1つあります。ワークスペースの purpose が `personal`
+であることです。** アーカイブは、1人が自分のワークスペースを持ち帰るためのコピーです。共有ワークスペースの
+内容は、1人のメンバーが持ち出してよいものではありません。（以前は、wiki 以前のモデルの完全削除（purge）が
+進行中の間もエクスポートを拒否していましたが、その purge は削除しました。#159）
 
-### archive をバケットから取り除く
+### アーカイブをバケットから取り除く
 
-`exported` になっても hold は残ります。外すのは専用の mode で、
-同じように `complete: true` と答えるまで起動します。
+`exported` になっても保留は残ります。保留を外すには専用の mode を使い、同じように `complete: true` が
+返るまで起動します。
 
 ```sh
 aws lambda invoke --function-name <Amplify が export-workspace に付けた関数名> \
@@ -691,26 +714,28 @@ aws lambda invoke --function-name <Amplify が export-workspace に付けた関�
   --payload '{"mode":"delete","exportId":"<exportId>"}' /dev/stdout
 ```
 
-**`aws s3 rm` では消えません。** このバケットは versioning が有効で——署名付き PUT は窓が開いている
-あいだ再送できるので、キーだけではバイト列を特定できません——素の delete は archive のバイト列を
-delete marker の下の noncurrent version として残します。誰もそこを見に行かず、ページの purge が
-できたとき（#86）、それは**archive に残った1つを除いて**全部の複製を壊すことになります。`delete` は version と delete
-marker の両方を列挙して version id ごとに消し、列挙が空で返ったときにだけ hold を外します。どの時点
-からでも再開できます。どこまで進んだかを言うのは archive ではなく hold の phase だからです。
+**`aws s3 rm` では代わりになりません。** このバケットはバージョニングが有効です（署名付き PUT は有効期限内
+なら再送できるので、キーだけでは中身を特定できません）。通常の削除では、アーカイブの中身がすべて削除
+マーカーの下に古いバージョン（noncurrent version）として残り、誰もそこを確認しません。将来ページの完全
+削除（purge）を追加すると（#86）、purge はそこに残ったコピーだけを残して、ほかのすべてのコピーを消すことになります。
+`delete` はバージョン*と*削除マーカーの両方を一覧して、それぞれをバージョン id で削除し、一覧が空になった
+ときにだけ保留を外します。どの時点からでも再開できます。どこまで進んだかを示すのはアーカイブではなく、
+保留に記録された phase だからです。
 
-**archive が手元のディスクに来て検証も通ったら、バケットから消してください。** 置きっぱなしの archive は
-誰も面倒を見ていない workspace の複製で、workspace を hold したままにします。
+**アーカイブを手元のディスクに保存して検証が通ったら、バケットから削除してください。** 残したままの
+アーカイブは、誰も管理していないワークスペースのコピーであり、ワークスペースも保留されたままになります。
 
-### archive を読み戻す
+### アーカイブを読み戻す
 
-import は archive が運ぶ id をそのまま復元するので、**自分のものを何も持っていない** deployment にしか
-入れられません。[SETUP.ja.md](SETUP.ja.md) のとおりに新しい deployment を作り、最初の1人として
-sign-up し——それが owner であり唯一のメンバーである状態です——何も置かずにおきます。**import は
-種ページを置く（`seedPages`）より前に行います。** 種ページを置いた deployment にはページと `seeds` の
-行があるので空ではなく、import は拒まれます。元の deployment が種ページを置き終えていれば archive は
-その `seeds` の行を運び、そのあとの種ページの初期化は何も作りません——元で削除・改名された種ページは
-そのままです。運んでいなければ、そのあとの初期化はタイトルの欠けている種ページだけを作ります。
-そのうえで:
+インポートはアーカイブにある id をそのまま復元するので、データが何も無いデプロイ環境にしかインポート
+できません。[SETUP.ja.md](SETUP.ja.md) の手順で新しいデプロイ環境を作り、最初のユーザーとしてサインアップ
+します。これで、あなたがその環境の運用者（自分の AWS アカウントに alayashiki を導入した人）であり、唯一の
+メンバーになります。それ以外には何も追加しないでください。**インポートは、初期ページを作る（`seedPages`）前に
+行ってください。** 初期ページを作ったデプロイ環境にはページと `seeds` の行があるので空ではなく、インポートは
+拒否されます。元の環境で初期ページの作成が終わっていれば、アーカイブには元の `seeds` の行が含まれ、その後の
+初期ページの作成では何も作られません。元の環境で削除や名前変更をした初期ページは、そのままになります。
+`seeds` の行が無ければ、その後の作成では、タイトルが欠けている初期ページだけが作られます。そのうえで、
+次を実行します。
 
 ```sh
 aws s3 sync ./backup/ s3://<bucket>/imports/<importId>/
@@ -719,127 +744,137 @@ aws lambda invoke --function-name <Amplify が import-workspace に付けた関�
   --cli-binary-format raw-in-base64-out --payload '{"importId":"<importId>"}' /dev/stdout
 ```
 
-`importId` は自分で決めます。archive を置いた prefix の名前そのもので、英数字とハイフンだけで作ります。
-この id は「読む prefix」と「最後に空にする prefix」に埋め込まれるからです。`complete: true` と答える
-まで起動します。そこまで来れば archive はバケットから取り除かれ、workspace の hold も外れています。
+`importId` は自分で決めます。アーカイブをコピーした prefix の名前そのもので、英数字とハイフンだけを使い
+ます。この id は、インポートが読み込み、最後に空にする prefix に埋め込まれるからです。`complete: true` が
+返るまで起動します。そこまで来れば、アーカイブはバケットから取り除かれ、ワークスペースの保留も外れて
+います。
 
-そのあとに走らせるものはありません。キーワードの集計（`KeywordStat`）は事実ではなく数なので archive
-には入らず、import 自身が、書いた posting list と document のタイトルから作り直します。
+その後に実行するものはありません。キーワードの集計（`KeywordStat`）はほかの行から数えた件数なのでアーカイブには
+含まれず、インポート自身が、書き込んだ posting の行と document のタイトルから作り直します。
 
-**拒否は2つ、どちらも2回訊かれます。** import には **active なメンバーがちょうど1人**であることが
-要ります——archive の全 actor をその1人に書き換えるので、「その1人」が要るのです——そして
-**deployment が空である**ことが要ります。ページの7テーブルと `PageFile` のどれにも行が無いことです。id が archive
-から来るからです。どちらも hold を
-取る**前**に訊きます。拒否が何も残さないためです。そしてどちらも hold の**あと**にもう一度訊きます。
-最初に訊いてから hold までのあいだに、誰かが sign-up したりページを書いたりできるからです。2回目で
-拒否したときは hold を返し、**archive には手を触れません**——始められないことは、誰かのバックアップを
-消す理由になりません。
+**拒否の条件は2つで、どちらも2回確認します。** インポートには、**有効なメンバーがちょうど1人**いることが
+必要です（アーカイブにあるすべての actor をその1人に書き換えるため、その1人がいなければなりません）。
+また、**デプロイ環境が空**であることも必要です。7つのページ用テーブルと `PageFile` のどれにも行が無い
+ことで、これは id をアーカイブから持ち込むからです。どちらも保留を設定する**前**に確認し、拒否しても何も
+残らないようにします。そして保留を設定した**後**にもう一度確認します。最初の確認から保留までの間に、誰かが
+サインアップしたりページを書いたりする可能性があるからです。2回目の確認で拒否したときは保留を外し、
+**アーカイブには手を付けません**。始められなかったことは、誰かのバックアップを消す理由にはなりません。
 
-それより前に、archive 自体が検証されます——`pnpm export:verify` が走らせるのと同じ `verifyArchive`
-です——`formatVersion` は 2 か 3 である必要があり、版 1 は理由を添えて、それ以外は知らない版として
-拒みます。どちらも hold を取る前に訊くので、どちらで拒まれても deployment には何も起きません。
+それより前に、アーカイブそのものを検証します（`pnpm export:verify` が実行するのと同じ `verifyArchive`
+です）。`formatVersion` は 2、3、4 のいずれかである必要があり、バージョン 1 は理由を示して、それ以外は
+未知のバージョンとして拒否します。どちらの確認も保留を設定する前に行うので、どちらで拒否されても
+デプロイ環境には何も起きません。
 
-**`export:verify` との違いが1つあります。ここではファイルの中身を hash しません。** 1つ 25 MiB までの
-ファイルの中身をすべて hash すると、1回の呼び出しで15分を超えるおそれがあります。そこで hold の前には、
-各ファイルの中身が manifest の言う大きさであることだけを確かめます。ファイルを1つずつ訊くのではなく
-`imports/<importId>/files/` を一覧して（`ListObjectsV2`、1ページ分の大きさをまとめて）確かめ、**この
-検査は途中から続けられます**。ページごとに栞——continuation token と、見つけたもの——を manifest の
-SHA-256 と一緒に `imports/<importId>/import-preflight.json` に保存し、時間が尽きた呼び出しは
-`{"complete": false, "phase": "checking", "step": "checking", "filesChecked": …, "filesToCheck": …}` と答えます。
-**何も hold せず、deployment には何も書きません。** もう一度起動すれば token の続きから進みます。hold を
-取るのは検査が終わってからです。無いファイルや大きさの違うファイルは、名前を挙げて——
-`files/<fileId> ("<name>" on page <pageId>): listed in the manifest but not in the archive`——やはり hold の
-前に拒みます。archive を直してもう一度起動すれば、検査は最初からやり直します。途中で archive を置き換えた
-ときも同じです。SHA-256 の違う manifest は別の archive だからです。栞のファイルは archive の隣にあり、
-cleanup がほかと一緒に消します。中身は、`Sequence` の行の後、監査記録の前の `files` の段で、書き込む直前に読み、manifest の
-SHA-256 と照らします。合わなければ「not the ones the archive was made with」で import をそこで止め、
-そのファイルは何も書かず、hold も持ったままです。export したときの archive を置き直して、もう一度起動して
-ください。つまり完全な検査は今も2回行います。アップロードする前の `pnpm export:verify` と、書き込む
-瞬間の import です。中身は SHA-256 と `If-None-Match: *` を付けて `files/{fileId}` に置き、その後に行を
-`ready`、owner が書いたものとして書きます。そのキーにすでにある中身は、大きさと hash が archive のもの
-と同じときだけこの import のものとみなし、それ以外は上書きせずに import を止めます。
+**`export:verify` との違いが1つあります。ここではファイルの中身のハッシュを計算しません。** 1つ 25 MiB
+までのファイルの中身をすべてハッシュすると、1回の呼び出しが15分を超えるおそれがあります。そこで保留の前
+には、各ファイルの中身が manifest に書かれたサイズで存在することだけを確かめます。ファイルを1つずつ
+問い合わせるのではなく、`imports/<importId>/files/` を一覧して（`ListObjectsV2` で、1ページ分のサイズを
+まとめて）確かめます。**この検査は途中から再開できます。** 1ページごとに、進み具合（continuation token と、
+それまでに見つかったもの）を manifest の SHA-256 と一緒に `imports/<importId>/import-preflight.json` に
+保存し、時間切れになった呼び出しは
+`{"complete": false, "phase": "checking", "step": "checking", "filesChecked": …, "filesToCheck": …}` を
+返します。このとき**何も保留せず、デプロイ環境にも何も書き込みません。** もう一度起動すれば、token の続き
+から進みます。保留を設定するのは、検査が終わってからです。存在しないファイルやサイズの違うファイルは、
+名前を示して（`files/<fileId> ("<name>" on page <pageId>): listed in the manifest but not in the archive`）、
+やはり保留の前に拒否します。アーカイブを直してもう一度起動すれば、検査は最初からやり直しになります。
+途中でアーカイブを置き換えた場合も同じです。SHA-256 の違う manifest は、別のアーカイブだからです。進み具合
+のファイルはアーカイブの隣にあり、後片付けのときにほかと一緒に削除されます。
 
-**運ばなかったファイルを記録した archive は、そのまま import します。** それらには何も書きません——書く
-中身が無いからです。hold の後の返り値にはすべて `filesNotCarried` として挙げ、import を始めたときと復元を
-終えたときに、ファイルごとに `import.file_not_carried` を1行ログに出します。その中の `ready` のものは、
-export したときに失うことを受け入れたファイルです。
+各ファイルの中身は、その後、`Sequence` の行の後、監査記録の前にある `files` の段階で、書き込む直前に読み
+込み、manifest の SHA-256 と照合します。一致しなければ「not the ones the archive was made with」で
+インポートをそこで止め、そのファイルについては何も書き込まず、保留もそのまま保持します。エクスポートした
+ときのままのアーカイブを置き直して、もう一度起動してください。つまり、完全な検査は今も2回行われます。
+アップロード前の `pnpm export:verify` と、書き込む時点のインポートです。ファイルの中身は SHA-256 と
+`If-None-Match: *` を付けて `files/{fileId}` に書き込み、その後で行を、`ready` の状態で、運用者が書いた
+ものとして書き込みます。そのキーにすでに中身がある場合は、サイズとハッシュがアーカイブと一致するときだけこの
+インポートで書いたものとみなし、それ以外は上書きせずにインポートを止めます。
 
-**abort はありません。** export は `delete` で捨てられますが、import に相当するものはありません。
-中途半端に復元された deployment を安全にするのは「hold を外すこと」ではないからです。途中で続けられなく
-なったら、**deployment を作り直します。** 最後の step まで archive には何も起きないので、新しい
-deployment へもう一度 import できます。
+**含まれていないファイルを記録したアーカイブも、そのままインポートします。** それらのファイルについては、
+書き込む中身が無いので何も書き込みません。保留を設定した後の応答にはすべて `filesNotCarried` として示し、
+インポートの開始時と復元の完了時に、ファイルごとに `import.file_not_carried` をログに1行出力します。その中の
+`ready` のものは、エクスポートしたときに、失うことを本人が受け入れたファイルです。
 
-### import が走っているあいだ
+**中止の手段はありません。** エクスポートは `delete` で取りやめられますが、インポートにはそれに当たるものが
+ありません。中途半端に復元されたデプロイ環境は、保留を外しても安全にはならないからです。インポートを完了
+できなくなったら、そのデプロイ環境を削除して新しく作り直してください。最後の段階までアーカイブには手を
+付けないので、新しい環境にもう一度インポートできます。
 
-import が workspace を握っているあいだ、**通常の書き込みも拒まれます。** ページの書き込み、issue の
-採番、種ページの `seeds` の行のどれも、書く前にそれを訊きます。メッセージはその import と、
-何を起動すればよいかを言います。これは用心ではなく完了条件そのものです——import 中に書かれたページは
-どの archive にも無く、そのまま進めば import は archive を消し、hold を外し、「誰も export していない
-ものが入った workspace を復元した」と報告することになります。
+### インポートの実行中
 
-**だから import が hold を取って最初にすることは待つことです。** ページの書き込みは、import が workspace を
-握っているかどうかをトランザクションの中ではなく、送る前に訊きます。**hold が存在する直前にその問いを
-通過した request は、まだ途中にいます。** 着地していない書き込みは、import がどれだけ遅く確かめても
-見えません。これを縛るのは writer 自身の寿命です。ページを書く関数にはどれも `WRITE_REQUEST_TIMEOUT_SECONDS` しか与えて
-いないので、`IMPORT_SETTLE_MS`——その2倍で、時計のずれと、Lambda が殺された時点で既に線上にあった
-request のぶんの余裕です——だけ待てば「もう走っている writer はいない」が希望ではなく事実になります。
-**その後で初めて**「この deployment は空か」を訊きます。逆順にはしません。待ちは hold を取った時刻から
-数えるので、budget が尽きて途中で返った起動が待ちを最初からやり直すことはありません。返り値が、いつ
-戻ってくればよいかを言います。
+インポートがワークスペースを保留している間は、通常の書き込みも拒否され、そのインポートと、何を起動すれば
+よいかを示すメッセージが返ります。ページの書き込み、issue の採番、初期ページ作成時の `seeds` の行のいずれ
+も、書き込む前にこれを確認します。これは念のための用心ではなく、完了の条件そのものです。インポート中に
+書き込まれたページはどのアーカイブにも無く、そのまま進めば、インポートはアーカイブを削除し、保留を外し、
+誰もエクスポートしていないものを含むワークスペースを「復元した」と報告することになります。
 
-待ったかどうかによらず、**最後の問いは deployment 自身に訊きます。** archive を消す前に、import は
-「archive が運んでいないページ・名前・採番・集計・ファイルの行」と「復元したあとに書かれたページ」を探し、見つけたらそれを名指して、hold も archive も持ったまま
-止まります。
+**そのため、インポートが保留を設定して最初に行うのは、待つことです。** ページの書き込みは、インポートが
+ワークスペースを保留しているかどうかを、トランザクションの中ではなく、送信する前に確認します。そのため、
+保留が設定される直前に確認を通過した要求は、まだ処理の途中かもしれません。まだ反映されていない書き込みは、
+インポートがどれだけ後で確認しても見えません。この状態が続く時間は、書き込む関数の実行時間の上限で決まります。ページを
+書き込む関数にはどれも `WRITE_REQUEST_TIMEOUT_SECONDS` までの時間しか与えていないので、`IMPORT_SETTLE_MS`
+（その2倍。時計のずれと、Lambda が強制終了された時点ですでに送信中だった要求のための余裕）だけ待てば、
+「まだ動いている書き込み処理は無い」ことが、期待ではなく事実になります。**その後で初めて**、デプロイ環境が
+空かどうかを確認します。この順序を逆にすることはありません。待ち時間は保留を設定した時刻から数えるので、
+待っている途中で持ち時間を使い切って返った起動が、待ちを最初からやり直すことはありません。応答には、何分に
+起動し直せばよいかが示されます。
+
+待ったかどうかにかかわらず、**最後の確認は、推測ではなくデプロイ環境そのものを調べて行います。** アーカイブ
+を削除する前に、インポートは、アーカイブに含まれていないページ・名前・採番・集計・ファイルの行や、復元後に
+誰かが書き込んだページを探します。見つかれば、それを示したうえで、保留もアーカイブも残したまま止まります。
 
 ### 移るもの、移らないもの
 
 | | |
 | --- | --- |
-| **移る** | 削除したものを含むすべてのページと、その本文を含む版の履歴の全部／隠したものを含むすべてのコメントと出来事／各ページが各キーワードにリンクし始めた時刻／中身がバケットにあるページのファイルと、その中身（削除したページのものも）／名前の行／issue の採番と、種ページを置き終えたかどうか、その言語（`seedLocale`、#174）／監査記録／workspace が自分を何と呼んでいるか（label・purpose・扱うプロジェクト） |
-| **作り直す** | すべての index キー／ページの snippet・サイズ・キーワードの cache・コメント数／posting list（`PageKeyword`、各ページの現在の版から）／キーワードの集計（`KeywordStat`）——すべて import 自身が |
-| **移らない** | 中身がアップロードされなかったファイルと、無いまま終えるよう言われた export で中身が無くなっていた `ready` のファイル（どちらも `files-not-carried.json` に名前を残す）／wiki 以前のモデル（テーブルごと外しました、#159）／メンバーと、誰が属していたかの記録／API key／bootstrap／workspace の `ref`・`treeVersion`・admin 数／その他すべての運用状態 |
+| **移る** | 削除したものを含むすべてのページと、その本文を含む版の履歴の全部／非表示のものを含むすべてのコメントと出来事／各ページが各キーワードにリンクし始めた時刻／中身がバケットにあるページのファイルと、その中身（削除したページのものも）／名前の行／issue の採番と、初期ページの作成が終わったかどうか、その言語（`seedLocale`、#174）／監査記録／ワークスペースの説明（ラベル・purpose・扱うプロジェクト） |
+| **作り直す** | すべてのインデックスキー／ページの snippet・サイズ・キーワードのキャッシュ・コメント数／posting の一覧（`PageKeyword`、各ページの現在の版から）／キーワードの集計（`KeywordStat`）——すべてインポート自身が作り直す |
+| **移らない** | 中身が一度もアップロードされなかったファイルと、ファイル無しで終えるよう指定されたエクスポートの時点で中身が失われていた `ready` のファイル（どちらも `files-not-carried.json` に記録）／wiki 以前のモデル（テーブルごと削除済み、#159）／メンバーと、誰が属していたかの記録／API キー／bootstrap／ワークスペースの `ref`・`treeVersion`・管理者の数／その他すべての運用上の状態 |
 
-**archive は、DynamoDB が持つ行そのものではなく論理形です。** 2行目はまるごとそのことです。index キーは
-archive に書きません。`wsUpdatedSk`・`typeStatusPk`・`keywordPk` などは、writer が使うのと同じキー生成関数から
-作り直します。そうすることで、ストレージの移行を「これまでに作られたすべての archive」ではなく
-**exporter が吸収**します。コメント数は複製せず、import が書いたコメントから数えます——archive が元の数を
-運ぶのは、verifier がそれをコメントと突き合わせるためだけです。
+**アーカイブは、DynamoDB が保持している行そのものではなく、論理的な形式です。** 表の2行目は、すべてこの
+ためです。インデックスのキーはアーカイブに書き込みません。`wsUpdatedSk`・`typeStatusPk`・`keywordPk` など
+は、書き込み処理が使うのと同じキー生成関数で作り直します。こうすることで、ストレージの移行を、これまでに
+作られたすべてのアーカイブではなく、exporter の側で吸収できます。コメント数はコピーせず、インポートが
+書き込んだコメントから数え直します。アーカイブが元の数を含んでいるのは、検証時に実際のコメントと突き合わ
+せるためだけです。
 
-**3行目は、復元された deployment を正直に保つためのものです。** 新しい deployment は自分の user pool と
-1人のメンバーを持つので、archive のメンバーが収まる先はありません。`ref`・`treeVersion`・admin 数は
-移る先自身のもので、触りません。ここは archive の出てきた deployment ではなく、それを名乗ってはいけない
-からです。
+**表の3行目は、復元したデプロイ環境が、元のデプロイ環境を名乗らないようにするためのものです。** 新しい環境は独自の
+User Pool と1人のメンバーを持つので、アーカイブにいたメンバーを割り当てる先がありません。`ref`・
+`treeVersion`・管理者の数はその環境自身のもので、変更しません。アーカイブの元になったデプロイ環境では
+ないので、それを名乗ってはならないからです。
 
-**API key は移りません。** import のあとに発行し直してください。
+**API キーも移りません。** インポートの後に発行し直してください。
 
-**復元された workspace の既知の性質。** どれも「あとで直すバグ」ではなく、archive が正直に言えること
-そのものです。
+**復元したワークスペースの既知の性質。** どれも後で直すべきバグではなく、アーカイブに記録できる内容から
+決まるものです。
 
-- **actor は全員 owner になります。** ページを作った人・最後に編集した人、版やコメントを書いた人、
-  コメントを隠した人・戻した人、ファイルを付けた人、監査イベントが名指す人は、すべてこの deployment の唯一のメンバーに
-  なります。元の id は manifest に残り——export が言えた範囲の role・status・表示名・メールを添えて——
-  そこに留まります。新しい user pool には、それが解決する先がありません
-- **キーワードの行が追いついていなかったページは、追いついた状態で着きます。** posting list は各ページの
-  現在の版から作り直し、元でまだ索引されていなかったキーワードには現在の版の時刻を与えます。追いつく
-  処理そのものが与えたはずの時刻です
-- **ファイルはすべて `ready` です。** 元で `pending` のままで中身があったファイルは、`readyAt` 無しの
-  `ready` として着きます
-- **集計は、いま残っているリンクで並びます。** 動いている集計は、リンクが外されたあとも最後にリンク
-  された時刻を覚えています。作り直した集計には残っているリンクしか無いので、その中で最も新しいものを
-  使います
+- **actor はすべて運用者になります。** ページを作った人・最後に編集した人、版やコメントを書いた人、
+  コメントを非表示にした人・再表示した人、ファイルを添付した人、監査イベントに記録された人は、すべてこの
+  デプロイ環境の唯一のメンバーになります。元の id は manifest に残り、エクスポートで分かった範囲の役割・
+  状態・表示名・メールアドレスも添えられますが、残るのは manifest の中だけです。新しい User Pool には、
+  それらに対応する相手がいないからです
+- **キーワードの行の更新が追いついていなかったページは、追いついた状態で復元されます。** posting の一覧は
+  各ページの現在の版から作り直し、元でまだ索引されていなかったキーワードには、現在の版の時刻を付けます。
+  追いつく処理自体が付けたはずの時刻です
+- **ファイルはすべて `ready` になります。** 元で `pending` のままで中身があったファイルは、`readyAt` の
+  無い `ready` として復元されます
+- **集計は、今あるリンクに基づいて並びます。** 動いている環境の集計は、リンクが外された後も、その
+  キーワードが最後にリンクされた時刻を覚えています。作り直した集計には今あるリンクしか無いので、その中で
+  最も新しい時刻を使います
 
-**再開を安全にしているのは、どちらの側の栞でもありません。** export の `progress.json` は自分の ETag に
-対して保存されるので、1つの export の2つの起動が両方とも書き続けることはありません。しかし archive が
-完全だと言うのは、最後に書かれる manifest です。import は栞を `import-progress.json` という自分の名前で
-持ちますが、理由は単純です——sync は export の `progress.json` も連れてくるので、同じ名前なら import は
-export の栞を自分のものとして読んでしまいます。栞を失っても失うのは import ではなく最初からの歩き直し
-だけです。**どの step も、deployment に実際に何があるかを強整合で読んで判定し、この import が書いたで
-あろうものと完全に一致したときにだけ先へ進みます。** 一致しなければ、上書きせずに run を止めます。
+**再開を安全にしているのは、どちらの側の進み具合の記録でもありません。** エクスポートの `progress.json` は
+自分の ETag を条件に保存されるので、1つのエクスポートの2つの起動が両方とも書き込みを続けることはありません。
+しかし、アーカイブがそろっていることを示すのは、最後に書かれる manifest です。インポートは進み具合を
+`import-progress.json` という別の名前で保存します。理由は単純で、sync するとエクスポートの `progress.json`
+も一緒に来るので、同じ名前だとインポートがエクスポートの進み具合を自分のものとして読んでしまうからです。
+これが失われても、最初からたどり直す手間が増えるだけで、インポートが失敗するわけではありません。**どの段階も、デプロイ
+環境に実際にあるものを強い整合性で読んで判断し、このインポートが書いたはずのものと完全に一致したときにだけ
+先へ進みます。** 一致しなければ、上書きせずに実行を止めます。
 
 ## 設計の場所
 
-ドキュメントの正本はこのリポジトリにあります。[Wiki](https://github.com/heavymoons/alayashiki/wiki)
-はここへの案内に更新中で（[#225](https://github.com/heavymoons/alayashiki/issues/225)）、古い設計も残っています。
-作業は [Issues](https://github.com/heavymoons/alayashiki/issues) で追跡します。
+ドキュメントの正本はこのリポジトリで、現在の設計は [docs/design.ja.md](docs/design.ja.md) にあります。
+[Wiki](https://github.com/heavymoons/alayashiki/wiki) からは、これらのドキュメントを案内しています。作業は
+[Issues](https://github.com/heavymoons/alayashiki/issues) で管理しています。
 
-このリポジトリのドキュメントは英語を正本とし、`.ja.md` を対で置きます。片方だけの変更は未完了です。
+このリポジトリのドキュメントは英語版を正本とし、対になる日本語版を `.ja.md` として併記しています。片方を
+変更したら、もう片方も同じ内容にするまで完了ではありません。

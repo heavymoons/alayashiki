@@ -99,7 +99,7 @@ describe('what arrives first', () => {
     expect(instructions).toContain('Label: acme-b')
     expect(instructions).toContain('Kept for: project')
     expect(instructions).toContain('Covers: acme-b')
-    expect(instructions).toContain('about_workspace(): all of this, and each line below, in full.')
+    expect(instructions).toContain('about_workspace() returns all of this, and each line below, in full.')
   })
 
   it('says every line, each in its short form', async () => {
@@ -118,10 +118,10 @@ describe('what arrives first', () => {
 
   /**
    * The titles used to arrive with the connection, so an agent saw what others
-   * had taken before it started; now only the count does (#216 review). The
-   * check before starting is said in every state the section can be in, and
-   * whether or not there is a Home — and only for work that changes things,
-   * so a read-only task costs no listing.
+   * had taken before it started; now only the count does (#216 review). Where
+   * the open issues are listed, and that they may include work another agent is
+   * doing, is said in every state the section can be in, and whether or not
+   * there is a Home — as what the listing shows, not as a step (#221).
    */
   it.each([
     ['some open', { issues: () => ISSUES }],
@@ -143,13 +143,13 @@ describe('what arrives first', () => {
         },
       },
     ],
-  ] as const)('says to check the open issues before starting work that changes anything — %s', async (_state, answers) => {
+  ] as const)('says where the open issues are listed — %s', async (_state, answers) => {
     const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     answering(answers)
     const { instructions } = await connectionInstructions(caller)
     const section = instructions.slice(instructions.indexOf('## Open issues'), instructions.indexOf('## Home'))
     expect(section).toContain(
-      'list_pages({list: "open_issues"}) shows them, before changing anything, in case another agent has it.',
+      'list_pages({list: "open_issues"}) lists open issues, including work another agent may already be doing.',
     )
     expect(instructions.length).toBeLessThanOrEqual(MAX_INITIALIZE_UNITS)
     logged.mockRestore()

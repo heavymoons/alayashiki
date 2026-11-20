@@ -2,30 +2,31 @@
 
 **English** · [日本語](SETUP.ja.md)
 
-How an owner brings alayashiki up in their own AWS account. To work *on* alayashiki instead, see
-[DEVELOPMENT.md](DEVELOPMENT.md).
+This guide is for the owner: the person who deploys alayashiki into their own AWS account. To work
+*on* alayashiki itself, see [DEVELOPMENT.md](DEVELOPMENT.md).
 
 ## What you need
 
 - An AWS account with billing enabled.
-- A GitHub account, for your own private copy of this repository.
+- A GitHub account, to hold your own private copy of this repository.
 - `git` and the GitHub CLI, for steps 1 and 2.
 
-After step 2 you need only the Amplify console and a browser. AWS CloudShell has both tools and your
-signed-in credentials, if you would rather install nothing. Members need only a browser.
+After step 2 you need only the Amplify console and a browser. If you would rather install nothing,
+AWS CloudShell has both tools and is already signed in with your credentials. Members need only a
+browser.
 
 ## Deploy
 
 There is no installer, and none is planned
 ([#2](https://github.com/heavymoons/alayashiki/issues/2)): you copy this repository into your own
-account and point Amplify at it.
+GitHub account and connect Amplify to the copy.
 
-**If you will serve it from your own domain, decide the domain before you start.** Set the passkey
-relying party ID in step 3; it cannot be changed after the user pool is created. Attach the domain
-in step 6. See "Serving from your own domain".
+**If you will serve it from your own domain, choose the domain before you start.** You set the
+passkey relying party ID in step 3, and it cannot be changed once the user pool exists. You add
+the domain itself to Amplify in step 6. See "Serving from your own domain".
 
-1. **Create an empty private repository** on GitHub — no README, no licence. You need admin rights on
-   it, because the Amplify GitHub App can only be installed on such repositories.
+1. **Create an empty private repository** on GitHub, with no README and no licence. You need admin
+   rights on it, because the Amplify GitHub App can only be installed on repositories you administer.
 
    ```sh
    gh repo create <your-copy> --private        # or use the web UI
@@ -41,19 +42,19 @@ in step 6. See "Serving from your own domain".
    git push -u origin main
    ```
 
-   Do not use GitHub's *Use this template*: it drops the history, and later upgrades fail as
-   unrelated histories. A fork cannot be made private.
+   Do not use GitHub's *Use this template*: it drops the history, so later upgrades fail with
+   "unrelated histories". A fork cannot be made private.
 
-3. **Amplify console → Create new app → GitHub**, authorise it if needed, and pick your copy and the
-   branch to deploy. Connecting from the console creates the IAM service role and runs the CDK
-   bootstrap for you.
+3. **In the Amplify console, choose Create new app → GitHub**, authorise it if asked, and pick your
+   copy and the branch to deploy. When you connect from the console, Amplify creates the IAM service
+   role and runs the CDK bootstrap.
 
-   **Do not finish the wizard yet** — finishing it starts the first build.
+   **Do not finish the wizard yet**: finishing it starts the first build.
 
    **a. Check the build settings.** The console should show the repository's `amplify.yml`, which
    deploys the backend before building the site (the site reads `amplify_outputs.json` at build
-   time). If the console offers its own build spec instead, stop: the site would point at nothing.
-   Leave the detected framework as it is.
+   time). If the console offers its own build spec instead, stop: with that spec the site would have
+   no backend to connect to. Leave the detected framework as it is.
 
    **b. Set environment variables under Advanced settings.**
 
@@ -61,140 +62,144 @@ in step 6. See "Serving from your own domain".
    ALAYASHIKI_WEBAUTHN_RP_ID    alayashiki.example.com
    ```
 
-   Only if you serve from your own domain: the bare domain (no scheme or path) that passkeys are
-   bound to. **It must be set here** — the first build creates the Cognito user pool and fixes it.
-   Leave it unset on the `amplifyapp.com` address; the backend works it out.
+   Set this only if you serve from your own domain. It is the bare domain (no scheme or path) that
+   passkeys are bound to. **It must be set here**: the first build creates the Cognito user pool and
+   fixes the value. On the `amplifyapp.com` address, leave it unset; the backend determines it.
 
    ```text
    ALAYASHIKI_ALARM_EMAIL       you@example.com
    ```
 
-   Where alarms are mailed. Without it the alarms are still created but mail nobody. This one can be
-   set or changed at any later deploy. See "Knowing when something has stopped".
+   The address alarms are mailed to. Without it the alarms are still created, but no email is sent.
+   You can set or change this one at any later deploy. See "Knowing when something has stopped".
 
-4. **Finish the wizard.** The first build is slower because it bootstraps CDK in this account and
+4. **Finish the wizard.** The first build takes longer because it bootstraps CDK in this account and
    region.
 
-5. **Open the site** at the address Amplify gives the branch, and register — see "Claiming the
+5. **Open the site** at the address Amplify assigns to the branch, and register. See "Claiming the
    workspace".
 
-6. **Attach your domain**, if you have one, and wait for it to validate.
+6. **Add your domain** to Amplify, if you have one, and wait for it to be validated.
 
-7. **Describe the workspace** at `/admin/settings`, and check the passkey domain it reports before
+7. **Describe the workspace** at `/admin/settings`, and check the passkey domain shown there before
    anyone adds a passkey.
 
 8. **Confirm the alarm subscription**, if you set `ALAYASHIKI_ALARM_EMAIL`. AWS mails a confirmation
-   link after the first deploy; **until it is opened, no alarm is delivered.**
+   link after the first deploy; **until someone opens it, no alarm is delivered.**
 
-9. **If you want the starting pages in Japanese, choose 日本語 at `/account` first** — see "The
+9. **If you want the starting pages in Japanese, choose 日本語 at `/account` first.** See "The
    starting pages, and their language".
 
-   Then **issue an API key** at `/account/keys`, point an MCP client at the Function URL shown there,
-   **and call `read_page({title: "Home"})`.** A successful connection proves little: `tools/list`
-   and `initialize` answer without reading the tables. Getting Home's body back proves the resolvers
-   and tables work.
+   Then **issue an API key** at `/account/keys`, connect an MCP client to the Function URL shown
+   there, **and call `read_page({title: "Home"})`.** Connecting successfully proves little, because
+   `tools/list` and `initialize` answer without reading the tables. Getting Home's body back shows
+   that the resolvers and tables work.
 
-**Steps 5 and 9 are the whole check.** Registering exercises Cognito, the sign-up triggers and
-DynamoDB; `read_page` exercises the Function URL, the resolvers and the tables. If the site does not
-come up, the Amplify build log says why — almost always the build spec (step 3a).
+**Steps 5 and 9 are all the checking you need.** Registering shows that Cognito, the sign-up triggers
+and DynamoDB work; `read_page` shows that the Function URL, the resolvers and the tables work. If the site does
+not come up, the Amplify build log says why. The cause is almost always the build spec (step 3a).
 
 ## Claiming the workspace
 
 Open the deployed site and register. **The first account to register becomes the administrator; no
-one after it is auto-confirmed.** The claim is a conditional write, so two simultaneous registrations
-cannot both win. If the first attempt fails midway, the claim lapses after five minutes and the next
-registration claims it — there is nothing to reset.
+later account is confirmed automatically.** The claim is a conditional write, so if two people
+register at the same moment, only one of them becomes the administrator. If the first attempt fails
+partway, the claim expires after five minutes and the next person to register becomes the
+administrator. There is nothing to reset.
 
-Passwords need at least six characters. There are no character-class requirements.
+Passwords need at least six characters, with no rules about character types.
 
-Registering creates the workspace and your `Member` row as `admin` in one transaction.
+Registering creates the workspace and your `Member` row, with the role `admin`, in one transaction.
 
 ### Passkeys and the domain they are bound to
 
 A passkey is bound to a domain. On the Amplify default domain there is **nothing to configure**: the
-backend derives it from the build (`main.<appId>.amplifyapp.com` for a branch called `main`). A local
-sandbox uses `localhost`.
+backend derives the domain from the build (`main.<appId>.amplifyapp.com` for a branch called
+`main`). A local sandbox uses `localhost`.
 
 **Check `/admin/settings` before anyone registers a passkey.** Amplify's default subdomain comes from
-the branch's *display name*, which can differ from the branch name the build sees. While there are no
-accounts, a wrong value costs only a redeploy.
+the branch's *display name*, which can differ from the branch name the build sees. While no accounts
+exist, a wrong value can be fixed with a redeploy.
 
-**Add a passkey once you are signed in.** Cognito requires a signed-in session to register one, so:
-register with a password, add a passkey, then sign in with it.
+**Add a passkey after you sign in.** Cognito only lets a signed-in session register a passkey, so the
+order is: register with a password, add a passkey, then sign in with the passkey from then on.
 
 ### Serving from your own domain — decide this before the first deploy
 
 The relying party (a domain, with no scheme or path) is fixed when the user pool is created and
 cannot be changed afterwards. Set it as `ALAYASHIKI_WEBAUTHN_RP_ID` in step 3b, and confirm it in
-step 7 before adding any passkey.
+step 7 before anyone adds a passkey.
 
 - **Use the host the site is served from**, e.g. `alayashiki.example.com`.
-- Use the registrable parent (`example.com`) only if *this one* deployment is served from several
-  hosts under it. A relying party may be the host or a registrable suffix of it, not the reverse.
-- **Do not use the parent just because you run several alayashiki under it.** Deployments sharing a
-  relying party have their passkeys offered at each other, where they fail. Deployments under
-  different parents never collide.
+- Use the registrable parent domain (`example.com`) only if *this one* deployment is served from
+  several hosts under it. A relying party may be the host itself or a registrable suffix of it, not
+  the other way round.
+- **Do not use the parent just because you run several alayashiki under it.** When deployments share
+  a relying party, browsers offer each one's passkeys on the others, and signing in with them fails. Deployments
+  under different parents never collide.
 
-A custom domain is not detected automatically: it is attached after the first deploy, attaching it
-does not rebuild the backend, and a branch can have several.
+The backend cannot detect a custom domain on its own: you add it after the first deploy,
+adding it does not rebuild the backend, and a branch can have several.
 
 ## Say what this workspace is for
 
-At **`/admin/settings`**, describe the workspace. Until you do, connecting agents are told it is
-undescribed and to treat it as their only one.
+Describe the workspace at **`/admin/settings`**. Until you do, alayashiki tells connecting agents
+that it has no description and that they should treat it as their only workspace.
 
-Three fields, saved together:
+There are three fields, saved together:
 
-- **Label** — a name for people, shown as `alayashiki (your-label)` in an MCP client's list. It may
-  change.
-- **Who reads it** — a project, an organization, or you alone. This decides where a thing belongs; it
-  is a separate question from what the workspace covers.
-- **Projects it covers** — bare names, one per line. Empty means all work.
+- **Label** — a name for people, shown as `alayashiki (your-label)` in an MCP client's list. You can
+  change it.
+- **Who reads it** — a project, an organization, or only you. Agents use this to decide where to write
+  something; it is a separate setting from which work the workspace covers.
+- **Projects it covers** — project names only, one per line. Leave it empty to cover all work.
 
-The label and each project name must be one line. Saving refuses line breaks, tabs and other control
-characters anywhere in them; ordinary spaces around the label are trimmed. Values stored by an earlier
-version are kept unchanged (so old backups still restore) and made safe when shown: the label is
-folded onto one line, and if a project name cannot be shown on one line as it is, no projects are
-shown and agents are told to ask a person, until you save the project names again.
+The label and each project name must fit on one line. Saving rejects line breaks, tabs and other
+control characters anywhere in them, and trims ordinary spaces around the label. Values stored by an
+earlier version are kept as they are (so old backups still restore) and made safe when shown: the
+label is folded onto one line, and if any project name cannot be shown on one line as it is, no
+projects are shown and agents are told to ask a person, until an admin saves the project names
+again.
 
-The workspace also has a **ref**, generated once and never changed, which cursors and cross-workspace
-references use — renaming the label breaks nothing.
+The workspace also has a **ref**, generated once and never changed, which cursors and references
+between workspaces use. Renaming the label breaks nothing.
 
-**Changes take effect on an agent's next connection.** If you run several alayashiki, the description
-is what lets them work together — see [connecting agents](docs/connecting-agents.md).
+**Changes take effect the next time an agent connects.** If you run several alayashiki, agents use
+this description to decide which one to use for what. See [connecting agents](docs/connecting-agents.md).
 
 ## The starting pages, and their language
 
 A new workspace starts with six pages ([#174](https://github.com/heavymoons/alayashiki/issues/174)),
-in **English** (`Home`, `Rules`, `What the server decides`, `Template:issue`, `Template:subject`,
-`Growing the contents`) or **Japanese** (`Home`, `規約`, `サーバが決めていること`, `Template:issue`,
-`Template:主題`, `目次の育て方`).
+either in **English** (`Home`, `Rules`, `What the server decides`, `Template:issue`,
+`Template:subject`, `Growing the contents`) or in **Japanese** (`Home`, `規約`, `サーバが決めていること`,
+`Template:issue`, `Template:主題`, `目次の育て方`).
 
-- **The language is decided once, when the first agent connects**: the language the connecting
-  member saved at `/account`, or English if none. The browser's language is not used. To get
-  Japanese, choose it at `/account` before issuing the first key.
-- **It is stored as `seedLocale` on the `Workspace` row** before the first page is written. An
-  export of a workspace whose seeding is unfinished carries it in `workspace.json` (archive version
-  4, which older deployments refuse). If seeding stops halfway, the next connection continues in the
-  same language, whoever connects — the six pages are never mixed.
-- **Existing pages take precedence.** A seeding that stopped before the language was stored (any from
-  before this version, which were all Japanese, or one imported from an archive without it) is
-  finished in the set its pages belong to: a title only one set has, or a `Home` linking one set's
-  pages.
-- **When it cannot tell without guessing, it makes nothing** — pages from both sets, a stored
-  language that disagrees with the pages or is not `en`/`ja`, or no `Workspace` row. The log says
-  `seeds.locale_refused` and why, on every connection, until a person finishes the pages by hand or
-  sets `seedLocale` correctly.
-- **Nothing is overwritten.** A page someone already wrote under one of these titles is kept. A
-  workspace that finished seeding before this existed is left as it is. There is no switch to change
-  the language later; edit the pages instead.
-- **Each member's screens follow their own language**; pages stay in the language they were written
-  in. The new-page screen finds the document template as either `Template:subject` or `Template:主題`.
+- **The language is decided once, when the first agent connects.** It is the language the connecting
+  member saved at `/account`, or English if they saved none. The browser's language is not used. To
+  get Japanese, choose it at `/account` before issuing the first key.
+- **It is stored as `seedLocale` on the `Workspace` row** before the first page is written. If a
+  workspace is exported before seeding finishes, `workspace.json` includes it (archive version 4,
+  which older deployments refuse). If seeding stops halfway, the next connection continues in the
+  same language, whoever makes it, so the six pages are never mixed.
+- **Existing pages take precedence.** If seeding stopped before the language was stored (any seeding
+  from before this version, which was always Japanese, or a workspace imported from an archive
+  without it), the rest are created in the same set as the existing pages, judged by a title only one
+  set has, or by a `Home` that links to one set's pages.
+- **When it cannot tell without guessing, it creates nothing.** That happens when there are pages from
+  both sets, when the stored language disagrees with the pages or is not `en`/`ja`, or when there is
+  no `Workspace` row. The log records `seeds.locale_refused` and the reason on every connection,
+  until a person finishes the pages by hand or sets `seedLocale` correctly.
+- **Nothing is overwritten.** A page someone has already written under one of these titles is kept.
+  A workspace that finished seeding before this behaviour existed is left as it is. There is no
+  setting to change the language later; edit the pages instead.
+- **Each member's screens follow their own language**, while pages stay in the language they were
+  written in. The new-page screen finds the document template under either `Template:subject` or
+  `Template:主題`.
 
 ### In another language
 
-There are no other seed sets. **Ask an agent to translate the pages** once they are in place, for
-example:
+There are no starting pages in other languages. Once the pages exist, **ask an agent to translate
+them**, for example:
 
 > Translate the pages `Rules`, `What the server decides`, `Template:issue`, `Template:subject`,
 > `Growing the contents` and `Home` into <language>. Read each with `read_page` and write it back
@@ -209,63 +214,67 @@ example:
 > what is in the box below" as they are, with your translation beside them. Put a one-line summary
 > of each change in `comment`.
 
-**Then check it yourself; nothing verifies a translation.** In particular, `What the server decides`
-must still describe what the server does. `page_history` keeps every original, so you can compare
-and restore. The phrase "copy what is in the box below" (or `下の枠の中を写して`) must stay: the
-new-page screen takes only the box after it, and without it a new page starts from the whole
-template.
+**Then check the result yourself; nothing verifies a translation.** In particular, `What the server
+decides` must still describe what the server actually does. `page_history` keeps every original, so
+you can compare and restore. The phrase "copy what is in the box below" (or `下の枠の中を写して`) must
+stay: the new-page screen takes only the box after it, and without it a new page starts with the
+whole template.
 
 ## Admitting someone else
 
-Everyone after the first registers the same way and waits for approval. **They cannot sign in at all
-until an admin approves them** — they receive no token. No mail or code is involved.
+Everyone after the first person registers the same way and then waits for approval. **They cannot
+sign in at all until an admin approves them**, because they receive no token. No email or code is
+sent.
 
-An admin approves them at **`/admin/members`**. Approval creates their `Member` row as `member` and
-is recorded in `/admin/audit`.
+An admin approves them at **`/admin/members`**. Approval creates their `Member` row with the role
+`member`, and is recorded in `/admin/audit`.
 
-**The address in the waiting list is unverified and self-chosen.** Anyone can register as a colleague
-you are about to invite, and since the address is the username, the real colleague then cannot
-register with it. Confirm identity through a channel you already trust before approving; the screen
-asks you to. A real fix (invitations or proof of ownership) is tracked in
-[#114](https://github.com/heavymoons/alayashiki/issues/114).
+**The address in the waiting list is unverified and chosen by the registrant.** Anyone can register
+as a colleague you are about to invite, and since the address is the username, the real colleague
+then cannot register with it. Before approving, confirm the person's identity through a channel you
+already trust; the screen reminds you to. A proper fix (invitations or proof of address ownership)
+is tracked in [#114](https://github.com/heavymoons/alayashiki/issues/114).
 
-The same page promotes, demotes and bans. The last administrator cannot be demoted or banned; the
-check runs in the same transaction as the change, so two admins cannot demote each other at once.
+On the same page an admin can promote, demote and ban members. The last administrator cannot be
+demoted or banned; the check runs in the same transaction as the change, so two admins cannot demote
+each other at the same time.
 
-**Members may set a display name at `/account`.** Other members see it on pages and history instead
-of "member" and the head of the id. It is the only member detail every member can read; address, role
-and ban status stay on `/admin/members`. A banned member's name still shows on what they wrote. Agents
-see ids.
+**Members can set a display name at `/account`.** Other members see it on pages and in history,
+instead of "member" followed by the start of the id. It is the only member detail every member can
+read; address, role and ban status appear only on `/admin/members`. A banned member's name still
+shows on what they wrote. Agents see ids.
 
-Membership is the only boundary. Inside a workspace every member and agent sees everything, and
-history ensures nothing can be removed without a trace.
+Membership is the only access boundary. Inside a workspace every member and agent sees everything, and the
+history means nothing can be removed without leaving a trace.
 
 ## Content that should never have been stored
 
-A revision is never withdrawn, and a deleted page keeps its revisions. **Pages have no purge yet**
+A revision is never withdrawn, and a deleted page keeps its revisions. **Pages cannot be purged yet**
 ([#86](https://github.com/heavymoons/alayashiki/issues/86)); the purge for pre-wiki files was removed
-with them ([#159](https://github.com/heavymoons/alayashiki/issues/159)).
+along with those files ([#159](https://github.com/heavymoons/alayashiki/issues/159)).
 
-**Rotate any credential that reaches alayashiki.** By the time it is noticed, agents, model providers
-and session transcripts already hold copies; deleting this one would not undo that.
+**Rotate any credential that was written into alayashiki**: revoke it and replace it with a new one. By the
+time anyone notices, agents, model providers and session transcripts already hold copies, and
+deleting the copy here would not undo that.
 
 **Files on a page cannot be deleted yet** (#163). Nothing in the app removes a `PageFile` row or the
-bytes under `files/` in the bucket — not even deleting the page — and no lifecycle rule covers that
-prefix. Someone with account access must remove such a file from the bucket by hand; until then every
-member and agent can download it. Download URLs last five minutes, upload URLs fifteen, and neither
-is stored.
+bytes under `files/` in the bucket, not even deleting the page, and no lifecycle rule covers that
+prefix. Someone with access to the AWS account must remove such a file from the bucket by hand;
+until then every member and agent can download it. Download URLs expire after five minutes and
+upload URLs after fifteen, and neither is stored.
 
-**`/admin/audit` still lists every purge carried out before**, beside membership changes: who, when,
-which object, and the job. Nothing deletes a row from it, and its reader cannot write.
+**`/admin/audit` still lists every purge carried out in the past**, alongside membership changes:
+who, when, which object, and which job. Nothing deletes a row from it, and the function that reads
+it cannot write.
 
 ## Email verification is deliberately off
 
-Cognito has no auto-verified attributes; if it mailed confirmation codes, registrants could confirm
-themselves and bypass approval.
+Cognito has no auto-verified attributes. If it mailed confirmation codes, registrants could confirm
+themselves and skip approval.
 
-As a result an approved member's address starts unverified, and **password reset does not work for an
-unverified address**. The front page offers verification once signed in. An admin can also set a
-password directly for someone locked out:
+As a result, an approved member's address starts out unverified, and **password reset does not work
+for an unverified address**. Once signed in, a member can verify it from the front page. An admin can
+also set a password directly for someone who is locked out:
 
 ```sh
 POOL_ID=$(aws cognito-idp list-user-pools --max-results 60 \
@@ -277,33 +286,33 @@ aws cognito-idp admin-set-user-password \
 
 ## Knowing when something has stopped
 
-Three CloudWatch alarms watch `reconcile`, the hourly sweep that catches up keyword rows left behind
-by page writes and checks keyword tallies against them. It is the only thing here that runs on its
-own.
+Three CloudWatch alarms watch `reconcile`, the hourly sweep that brings each page's keyword rows
+up to its current revision and checks the keyword counts against them. It is the only part of alayashiki
+that runs on its own.
 
-- **`ReconcileInvocationFailed`** — the function itself failed (bad deploy, missing permission, error
-  before the handler ran).
-- **`ReconcilePassFailed`** — one of the sweep's two passes failed and was contained; the other ran.
-  Details are in the `reconcile.pass_failed` log line. **This matters most**: a contained failure
-  raises no Lambda error, so nothing else reports it.
-- **`ReconcileNotRunning`** — no `reconcile.finished` line in three hours (schedule disabled,
-  throttling, trigger lost in a deploy).
+- **`ReconcileInvocationFailed`** — the function itself failed (a bad deploy, a missing permission,
+  or an error before the handler ran).
+- **`ReconcilePassFailed`** — one of the sweep's two passes failed and the function handled the
+  error; the other still ran. Details are in the `reconcile.pass_failed` log line. **This is the one
+  that matters most**: a handled failure raises no Lambda error, so nothing else reports it.
+- **`ReconcileNotRunning`** — no `reconcile.finished` line for three hours (the schedule was
+  disabled, the function was throttled, or a deploy lost the trigger).
 
-**With `ALAYASHIKI_ALARM_EMAIL` set, alarms are mailed there** through an SNS topic; use a group or
-forwarding address for several people. Without it the alarms still go red in the console, but no one
-is told.
+**If `ALAYASHIKI_ALARM_EMAIL` is set, alarms are mailed to it** through an SNS topic; to reach
+several people, use a group or forwarding address. Without it the alarms still go into alarm
+state in the console, but no one is notified.
 
-**The subscription stays `PendingConfirmation` until someone opens the confirmation link**, and until
-then no alarm is delivered. Check it:
+**The subscription stays `PendingConfirmation` until someone opens the confirmation link**, and no
+alarm is delivered until then. To check it:
 
 ```sh
 aws sns list-subscriptions --query \
   'Subscriptions[?Protocol==`email`].{Endpoint:Endpoint,Arn:SubscriptionArn}'
 ```
 
-Changing the address later needs the same again: update the variable, deploy, confirm.
+Changing the address later takes the same steps: update the variable, deploy, and confirm.
 
-**Logs of every function are kept for one month**, set by one constant in
+**Logs from every function are kept for one month**, set by a single constant in
 `amplify/shared/logging.ts`.
 
 ## Upgrading
@@ -316,77 +325,81 @@ git push                       # Amplify builds it
 pnpm hook:install              # the hook is a copy; this updates it
 ```
 
-The merge is always a fast-forward: nothing owner-specific is tracked in the repository. Your
-configuration lives in deploy-time variables, infrastructure settings and the admin UI. Bootstrap
-does not run again, so an upgrade cannot create a second admin.
+Nothing specific to your deployment is tracked in the repository, so the merge is a fast-forward as
+long as you have not committed changes of your own. Your configuration is stored in deploy-time
+variables, infrastructure settings and the admin screens. Bootstrap does not run again, so an
+upgrade cannot create a second admin.
 
-**Run `pnpm hook:install` on every machine that uses the hook**, not only the one that deploys. It
-copies the hook into `~/.claude` and `~/.codex/hooks`, which `git pull` does not reach. It prints the
-installed and replaced versions, and is safe to rerun.
+**Run `pnpm hook:install` on every machine that uses the hook**, not only the one you deploy from. It
+copies the hook into `~/.claude` and `~/.codex/hooks`, which `git pull` does not update. It prints
+the installed and replaced versions, and is safe to rerun.
 
 **Old hooks do not break.** Version 4 calls `list_pages`, `pages_linking` and `get_updates`. Version 3
 or earlier still calls `orient`, `find_context` and the old `get_updates`; it prints "… could not be
 read" and the session continues. Reinstalling removes the message.
 
-**New seed pages reach only workspaces seeded after them**
+**New starting pages are created only in workspaces seeded after they were added**
 ([#169](https://github.com/heavymoons/alayashiki/issues/169)); an upgrade never rewrites your `Home`
-or any existing page. A workspace started before `目次の育て方` (the guide to keeping `Home` a short
-table of contents with index pages under it) does not get it. To add it, by hand or via an agent:
+or any existing page. A workspace started before `目次の育て方` existed (the guide to keeping `Home` a
+short table of contents, with index pages under it) does not have it. To add it, yourself or through
+an agent:
 
 1. Create a document `目次の育て方` with the body of `amplify/shared/seeds/toc-guide.ts` — or, in
    English, `Growing the contents` from `amplify/shared/seeds/en/toc-guide.ts` — adapted as you like.
-2. Read `Home` and add a line pointing to it, writing against the revision you read.
+2. Read `Home` and add a line linking to `目次の育て方`, writing against the revision you read.
 
-Nothing depends on it. The accompanying `Template:主題` change (asking for a source, the date checked
-and whether it was confirmed) is likewise optional.
+Nothing depends on it. The `Template:主題` change that came with it (asking for a source, the date
+checked and whether it was confirmed) is likewise optional.
 
 ### Upgrading to the page model
 
-From the release that moves the MCP tools onto pages (#127), **data in the old object model is no
-longer reachable from MCP.** Notes, tasks, findings, work logs and files written before it stay in
-their tables and on the web screens, but agents see only pages. **Nothing converts the old data**;
+From the release that switches the MCP tools to pages (#127), **data in the old object model can no
+longer be reached through MCP.** Notes, tasks, findings, work logs and files written before then stay
+in their tables and on the web screens, but agents see only pages. **Nothing converts the old data**;
 read what you need and write it again as pages.
 
 - **The next release removes the old screens and operations**
   ([#159](https://github.com/heavymoons/alayashiki/issues/159)): `/notes`, `/tasks`, `/files`,
   `/search`, `/guides`, the object fields of the API, the `artifacts` and `backfill-blobs`
   functions, and the sweep's passes over old bytes and tasks. **Read what you need on those screens
-  before upgrading past it.** The tables and their rows stay until the following release.
+  before upgrading to it.** The tables and their rows remain until the release after.
 - **The release after that deletes the old tables, irreversibly.** Thirteen models leave the schema —
   `Object`, `ObjectRevision`, `TaskFacet`, `FileFacet`, `Artifact`, `ObjectBlob`, `ObjectTag`,
   `FindingCurrent`, `TagPair`, `TagStat`, `BackfillState`, `SweepCursor` and `CleanupJob` — and their
   tables are deleted with every row: no deletion protection, no point-in-time recovery, no export.
   **Take out what you want before deploying it.** The other fourteen tables are untouched.
-- In both, the bucket and its bytes under `committed/`, `content/`, `pending/` and `ephemeral/` stay
-  until someone removes them.
+- In both releases, the bucket and its bytes under `committed/`, `content/`, `pending/` and
+  `ephemeral/` remain until someone removes them.
 
-**Replace old tool names wherever agents read them.** A `CLAUDE.md` or `AGENTS.md` that names
-`find_context`, `record_finding`, `capture` or another old tool now sends agents to "unknown tool".
-Paste the current block from `pnpm docs:agents` over the old one, and fix hand-written instructions.
+**Replace old tool names in every file agents read.** A `CLAUDE.md` or `AGENTS.md` that names
+`find_context`, `record_finding`, `capture` or another old tool now leads agents to an "unknown tool"
+error. Paste the current block from `pnpm docs:agents` over the old one, and fix any hand-written
+instructions.
 
 ## Removing it
 
-Delete the app in the Amplify console. That removes the backend stack and everything in it — the
-workspace, its history, the accounts. **There is no undo.**
+Delete the app in the Amplify console. That removes the backend stack and everything in it: the
+workspace, its history and the accounts. **There is no undo.**
 
-**Export first.** `export-workspace` writes the whole workspace into the bucket — every page
-(deleted ones too) with its full revision history and thread, the names, and the issue counter. `aws
-s3 sync` copies the archive to your disk, and `pnpm export:verify` checks it offline. The archive
-can be read into a new deployment with `import-workspace`, **before that deployment's seed pages are
-placed** (`seedPages`); a seeded deployment refuses an import.
+**Export first.** `export-workspace` writes the whole workspace into the bucket: every page (deleted
+ones too) with its full revision history and thread, the names, and the issue counter. `aws s3 sync`
+copies the archive to your disk, and `pnpm export:verify` checks it offline. The archive can be imported
+into a new deployment with `import-workspace`, **before that deployment's starting pages are
+created** (`seedPages`); a deployment that already has them refuses an import.
 
-Page files come along with their bytes, except ones never uploaded. A file whose bytes are missing
-from the bucket stops the export, naming it, unless you pass `acceptMissingFiles` — then `pnpm
-export:verify` reports the archive incomplete and exits `3`. Members and API keys do not come along.
-The steps are in [DEVELOPMENT.md](DEVELOPMENT.md#taking-a-workspace-out-and-bringing-it-back).
+Page files are included with their bytes, except ones that were never uploaded. If a file's bytes are
+missing from the bucket, the export stops and names the file, unless you pass `acceptMissingFiles`;
+then `pnpm export:verify` reports the archive as incomplete and exits with `3`. Members and API keys
+are not included. The steps are in
+[DEVELOPMENT.md](DEVELOPMENT.md#taking-a-workspace-out-and-bringing-it-back).
 
-**Pre-wiki archives (format version 1) cannot be read back**; a current deployment refuses them by
-name. If you want such a copy, take it with your current exporter before upgrading.
+**Pre-wiki archives (format version 1) cannot be imported**; a current deployment refuses them and
+says why. If you want such a copy, take it with your current exporter before upgrading.
 
-**The archive lives in the app's bucket, so export before deleting the app.** The bucket is kept when
-the app is deleted, along with archives under `exports/`, page files under `files/`, and pre-wiki
-bytes and long bodies. The rows are still gone; the bucket only keeps a deleted app from taking your
-archive with it. It keeps costing storage until you empty and remove it, and redeploying the same app
-and branch may need its name — rename or remove it first.
+**The archive is stored in the app's bucket, so export before deleting the app.** The bucket is kept
+when the app is deleted, along with archives under `exports/`, page files under `files/`, and pre-wiki
+bytes and long bodies. The rows are still deleted; the bucket is kept only so that deleting the
+app does not delete your archive too. The bucket keeps costing storage until you empty and remove it, and
+redeploying the same app and branch may need the same bucket name, so rename or remove it first.
 
-A sandbox is removed with `pnpm sandbox:delete` — see [DEVELOPMENT.md](DEVELOPMENT.md).
+A sandbox is removed with `pnpm sandbox:delete`; see [DEVELOPMENT.md](DEVELOPMENT.md).
