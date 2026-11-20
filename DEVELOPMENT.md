@@ -889,11 +889,10 @@ Anything else stops the run rather than writing over it.
 
 ## Where the design lives
 
-The [Wiki](https://github.com/heavymoons/alayashiki/wiki) is authoritative, and
-[Requirements](https://github.com/heavymoons/alayashiki/wiki/Requirements) wins where pages
-disagree. Implementation work is tracked in
-[#1](https://github.com/heavymoons/alayashiki/issues/1), whose checklist is the working definition
-of done for the first slice.
+The repository is the source of truth for documentation. The
+[Wiki](https://github.com/heavymoons/alayashiki/wiki) is being updated to point here
+([#225](https://github.com/heavymoons/alayashiki/issues/225)); some of its design pages describe an
+older version. Work is tracked in [Issues](https://github.com/heavymoons/alayashiki/issues).
 
 Documentation in this repository is written in English and paired with a `.ja.md` counterpart. A
 change to one is incomplete until the other says the same thing.

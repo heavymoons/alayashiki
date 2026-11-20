@@ -47,10 +47,10 @@ There is no installer, and none is planned
 
 ## Documentation
 
-Design lives in the [Wiki](https://github.com/heavymoons/alayashiki/wiki); start with
-[Requirements](https://github.com/heavymoons/alayashiki/wiki/Requirements)
-([日本語](https://github.com/heavymoons/alayashiki/wiki/Requirements.ja)), which wins where pages
-disagree. Work is tracked in [Issues](https://github.com/heavymoons/alayashiki/issues).
+Documentation lives in this repository. The [Wiki](https://github.com/heavymoons/alayashiki/wiki)
+is being updated to point here ([#225](https://github.com/heavymoons/alayashiki/issues/225)); some
+of its design pages describe an older version. Work is tracked in
+[Issues](https://github.com/heavymoons/alayashiki/issues).
 
 Documentation in this repository is in English with a `.ja.md` counterpart, linked at the top of
 each. A change to one is incomplete until the other matches.

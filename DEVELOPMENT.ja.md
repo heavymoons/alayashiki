@@ -840,9 +840,8 @@ export の栞を自分のものとして読んでしまいます。栞を失っ�
 
 ## 設計の場所
 
-正本は [Wiki](https://github.com/heavymoons/alayashiki/wiki) で、ページ間が矛盾する場合は
-[Requirements](https://github.com/heavymoons/alayashiki/wiki/Requirements) が優先します。実装作業は
-[#1](https://github.com/heavymoons/alayashiki/issues/1) で追跡しており、そのチェックリストが第一slice の
-完了条件です。
+ドキュメントの正本はこのリポジトリにあります。[Wiki](https://github.com/heavymoons/alayashiki/wiki)
+はここへの案内に更新中で（[#225](https://github.com/heavymoons/alayashiki/issues/225)）、古い設計も残っています。
+作業は [Issues](https://github.com/heavymoons/alayashiki/issues) で追跡します。
 
 このリポジトリのドキュメントは英語を正本とし、`.ja.md` を対で置きます。片方だけの変更は未完了です。

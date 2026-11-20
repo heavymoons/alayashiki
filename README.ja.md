@@ -45,10 +45,9 @@ workspace の唯一の境界はメンバーシップです。
 
 ## ドキュメント
 
-設計は [Wiki](https://github.com/heavymoons/alayashiki/wiki) にあります。
-[Requirements](https://github.com/heavymoons/alayashiki/wiki/Requirements)
-（[日本語](https://github.com/heavymoons/alayashiki/wiki/Requirements.ja)）から読み始めてください。
-ページ間で食い違うときは Requirements が優先します。作業は
+ドキュメントの正本はこのリポジトリにあります。[Wiki](https://github.com/heavymoons/alayashiki/wiki)
+はここへの案内に更新中です（[#225](https://github.com/heavymoons/alayashiki/issues/225)）。Wiki の設計ページには
+古い内容が残っています。作業は
 [Issues](https://github.com/heavymoons/alayashiki/issues) で追跡しています。
 
 このリポジトリのドキュメントは英語を正本とし、`.ja.md` を対で置きます。冒頭から互いに移れます。
