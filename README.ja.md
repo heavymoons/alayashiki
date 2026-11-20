@@ -45,7 +45,8 @@ workspace の唯一の境界はメンバーシップです。
 
 ## ドキュメント
 
-ドキュメントの正本はこのリポジトリにあります。[Wiki](https://github.com/heavymoons/alayashiki/wiki)
+ドキュメントの正本はこのリポジトリにあります。現在の設計と安全上の性質は
+[docs/design.ja.md](docs/design.ja.md) にあります。[Wiki](https://github.com/heavymoons/alayashiki/wiki)
 はここへの案内に更新中です（[#225](https://github.com/heavymoons/alayashiki/issues/225)）。Wiki の設計ページには
 古い内容が残っています。作業は
 [Issues](https://github.com/heavymoons/alayashiki/issues) で追跡しています。
