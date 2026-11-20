@@ -4,8 +4,11 @@ import {
   FILES_FORMAT_VERSION,
   FORMAT_VERSION,
   PRE_WIKI_REFUSAL,
+  REDACTION_FORMAT_VERSION,
   formatVersionFor,
   isMissingFile,
+  isRedacted,
+  pageHasRedaction,
   READABLE_FORMAT_VERSIONS,
   markdownIndex,
   nameProblems,
@@ -270,12 +273,12 @@ describe('verifyArchive', () => {
 
   it('refuses a format version it does not know', async () => {
     const files = build(undefined, (_files, manifest) => {
-      manifest.formatVersion = FORMAT_VERSION + 1
+      manifest.formatVersion = REDACTION_FORMAT_VERSION + 1
     })
     expect(await problemsOf(files)).toEqual([
       expect.objectContaining({
         path: 'manifest.json',
-        problem: expect.stringMatching(/^formatVersion 5 is not one this reader knows \(it reads 2 and 3 and 4\)/),
+        problem: expect.stringMatching(/^formatVersion 6 is not one this reader knows \(it reads 2 and 3 and 4 and 5\)/),
       }),
     ])
   })
@@ -536,10 +539,11 @@ describe('files, in version 3 (#165)', () => {
       change(all, manifest)
     })
 
-  it('writes version 3, or 4 with a seed language, and reads 2, 3 and 4', () => {
+  it('writes version 3, 4 with a seed language or 5 with a redaction, and reads 2 to 5', () => {
     expect(FILES_FORMAT_VERSION).toBe(3)
     expect(FORMAT_VERSION).toBe(4)
-    expect(READABLE_FORMAT_VERSIONS).toEqual([2, 3, 4])
+    expect(REDACTION_FORMAT_VERSION).toBe(5)
+    expect(READABLE_FORMAT_VERSIONS).toEqual([2, 3, 4, 5])
   })
 
   it('passes a version-3 archive with its files.json and each file’s bytes listed', async () => {
@@ -1128,5 +1132,180 @@ describe('version 4 and seedLocale (#174)', () => {
 
   it('passes a version-3 archive without one, as every archive before #174 is', async () => {
     expect(await problemsOf(archive(3, {}, false))).toEqual([])
+  })
+})
+
+/**
+ * Version 5: past revisions and comments whose words were taken out (#231).
+ *
+ * A version-4 reader would take the two fields as unknown and import an empty
+ * revision as an edit that blanked the page, and an empty comment as one
+ * hidden with nothing in it. So the fields mean version 5, and a redacted
+ * record is held to what the one write that makes it leaves behind.
+ */
+describe('version 5 and redactions (#231)', () => {
+  const AT = '2026-10-09T00:00:00.000Z'
+
+  /** The document with its first revision and its hidden comment redacted, as the write leaves them. */
+  const redact = (page: ArchivePage) => {
+    Object.assign(page.revisions[0]!, { title: '', content: '', redactedAt: AT, redactedByActorId: 'a' })
+    Object.assign(page.comments[0]!, { body: '', redactedAt: AT, redactedByActorId: 'a' })
+  }
+
+  /** The base archive as version `version`, the document changed by `change` after `redact`. */
+  const archive = (version: number, change: (page: ArchivePage) => void = () => undefined) =>
+    build(
+      basePages().map((page) => {
+        if (page.pageId === 'p-doc') {
+          redact(page)
+          change(page)
+        }
+        return page
+      }),
+      (_files, manifest) => {
+        manifest.formatVersion = version
+      },
+    )
+
+  const pageProblemsOf = async (files: Files) =>
+    (await problemsOf(files)).filter((problem) => problem.path === pagePath('p-doc')).map((problem) => problem.problem)
+
+  it('is written only when something is redacted, whatever the seeding', () => {
+    expect(formatVersionFor({ label: 'me' }, false)).toBe(3)
+    expect(formatVersionFor({ label: 'me', seedLocale: 'ja' }, false)).toBe(4)
+    expect(formatVersionFor({ label: 'me' }, true)).toBe(5)
+    expect(formatVersionFor({ label: 'me', seedLocale: 'ja' }, true)).toBe(5)
+    // What every reader before #231 took: it says "not one this reader knows" to anything else.
+    expect([2, 3, 4]).not.toContain(formatVersionFor({}, true))
+  })
+
+  it('says which pages hold a redaction', () => {
+    const page = document()
+    expect(pageHasRedaction(page)).toBe(false)
+    redact(page)
+    expect(pageHasRedaction(page)).toBe(true)
+    expect(isRedacted(page.revisions[0]!)).toBe(true)
+    expect(isRedacted(page.revisions[1]!)).toBe(false)
+  })
+
+  it('passes a version-5 archive with a redacted past revision and a redacted comment', async () => {
+    expect(await problemsOf(archive(5))).toEqual([])
+  })
+
+  it('passes a version-5 archive with nothing redacted', async () => {
+    const files = build(undefined, (_files, manifest) => {
+      manifest.formatVersion = 5
+    })
+    expect(await problemsOf(files)).toEqual([])
+  })
+
+  it('refuses a redaction in an archive that claims an older version', async () => {
+    for (const version of [3, 4]) {
+      expect(await problemsOf(archive(version))).toEqual(
+        expect.arrayContaining([
+          { path: pagePath('p-doc'), problem: `a redaction is there, and a version-${version} archive carries none` },
+        ]),
+      )
+    }
+  })
+
+  it('refuses a redacted current revision', async () => {
+    const problems = await pageProblemsOf(
+      archive(5, (page) => {
+        Object.assign(page.revisions[1]!, { title: '', content: '', redactedAt: AT, redactedByActorId: 'a' })
+      }),
+    )
+    expect(problems).toContain('revision r2 is redacted, and it is the current revision: only a past one can be')
+  })
+
+  it('refuses a redacted revision that still has its title or its body', async () => {
+    for (const left of [{ title: 'Home' }, { content: 'first' }]) {
+      expect(await pageProblemsOf(archive(5, (page) => Object.assign(page.revisions[0]!, left)))).toEqual([
+        'revision r1 is redacted, and still has a title or a body',
+      ])
+    }
+  })
+
+  it('refuses redactedAt without redactedByActorId, and the other way round', async () => {
+    expect(await pageProblemsOf(archive(5, (page) => delete page.revisions[0]!.redactedByActorId))).toEqual([
+      'revision r1 has one of redactedAt and redactedByActorId without the other',
+    ])
+    expect(await pageProblemsOf(archive(5, (page) => delete page.comments[0]!.redactedAt))).toEqual([
+      'comment c1 has one of redactedAt and redactedByActorId without the other',
+    ])
+  })
+
+  it('refuses a redacted comment that is active, or still has its body', async () => {
+    expect(
+      await pageProblemsOf(
+        archive(5, (page) => {
+          // Both active now, and the counts the page carries agree: the redaction is the one problem.
+          page.comments[0]!.status = 'active'
+          page.activeCommentCount = 2
+        }),
+      ),
+    ).toEqual(['comment c1 is redacted, and is active, not inactive'])
+    expect(
+      await pageProblemsOf(
+        archive(5, (page) => {
+          page.comments[0]!.body = 'taken in'
+        }),
+      ),
+    ).toEqual(['comment c1 is redacted, and still has a body'])
+  })
+
+  it('refuses a redacted event', async () => {
+    const files = build(
+      basePages().map((page) => {
+        if (page.pageId === 'p-issue') Object.assign(page.comments[0]!, { body: '', redactedAt: AT, redactedByActorId: 'a' })
+        return page
+      }),
+      (_files, manifest) => {
+        manifest.formatVersion = 5
+      },
+    )
+    expect((await problemsOf(files)).map((problem) => problem.problem)).toEqual([
+      'event e1 is redacted, and only a comment can be',
+    ])
+  })
+
+  it('refuses a redactedAt that is not a time, and a redactedByActorId that is not an id', async () => {
+    expect(
+      await pageProblemsOf(
+        archive(5, (page) => {
+          page.revisions[0]!.redactedAt = 'yesterday'
+        }),
+      ),
+    ).toEqual(['revision r1: redactedAt is "yesterday", not an ISO 8601 time'])
+    expect(
+      await pageProblemsOf(
+        archive(5, (page) => {
+          page.comments[0]!.redactedByActorId = ''
+        }),
+      ),
+    ).toEqual(['comment c1: redactedByActorId is "", not a non-empty string'])
+  })
+
+  it('carries a seed language when the seeding is unfinished, and not beside a seeds row', async () => {
+    const seeding = (workspace: Record<string, unknown>, keepSeeds: boolean) =>
+      build(
+        basePages().map((page) => {
+          if (page.pageId === 'p-doc') redact(page)
+          return page
+        }),
+        (files, manifest) => {
+          manifest.formatVersion = 5
+          files.set('workspace.json', Buffer.from(serialise({ label: 'me', purpose: 'personal', ...workspace })))
+          const sequences = baseSequences().filter((row) => keepSeeds || row.name !== 'seeds')
+          files.set('sequence.json', Buffer.from(serialise(sequences)))
+          manifest.counts.sequences = sequences.length
+        },
+      )
+    expect(await problemsOf(seeding({ seedLocale: 'ja' }, false))).toEqual([])
+    expect(await problemsOf(seeding({}, true))).toEqual([])
+    expect(await problemsOf(seeding({}, false))).toEqual([])
+    expect(await problemsOf(seeding({ seedLocale: 'ja' }, true))).toEqual([
+      expect.objectContaining({ path: 'workspace.json', problem: expect.stringMatching(/beside a seeds row/) }),
+    ])
   })
 })

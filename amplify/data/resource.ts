@@ -251,8 +251,10 @@ const schema = a
      * The shape follows `MembershipEvent`, which answers the same kind of
      * question about who was let in, and it is read the same way: `listAuditEvents`
      * is the mirror of `listMembershipEvents`, and `/admin/audit` shows both.
-     * The purge request is the only writer — a deletion is a tombstone, and the
-     * revision that carries it already records who and when.
+     * The purge request and a redaction (#231) are its writers — the
+     * redaction's row in the same transaction as what it empties, counts and
+     * never contents — while a deletion is a tombstone, and the revision that
+     * carries it already records who and when.
      *
      * **Nothing in this system deletes a row here.** The purge worker walks an
      * object's revisions, its tags, its blobs and its artifacts; it never
@@ -348,6 +350,12 @@ const schema = a
         deletedAt: a.string(),
         /** Reserved for the purge (#86). Every write is already conditioned on its absence. */
         purgeState: a.string(),
+        /**
+         * When something in this page's history was last redacted (#231). Set
+         * in the redaction's own transaction; a read of the history that sees
+         * it checks what an index offered against the table before returning it.
+         */
+        historyRedactedAt: a.string(),
         // The change feed. Survives deletion, as the object feed does.
         wsUpdatedPk: a.string(),
         wsUpdatedSk: a.string(),
@@ -363,8 +371,8 @@ const schema = a
         indexPendingSk: a.string(),
         /**
          * How many transactions have written this row: one more for every
-         * create, edit, status change, comment, hide, restore and delete, and
-         * nothing for the keyword catch-up. Absent counts as zero.
+         * create, edit, status change, comment, hide, restore, delete and
+         * redaction, and nothing for the keyword catch-up. Absent counts as zero.
          *
          * The export reads the page before and after its revisions and
          * comments, and keeps what it read only when the two counts agree
@@ -409,8 +417,10 @@ const schema = a
 
     /**
      * A page's history. Immutable, like `ObjectRevision`, and for the same
-     * reason: nothing deletes one, and the only edit the design allows is the
-     * purge's redaction, which adds `redactedAt` beside what it removes.
+     * reason: nothing deletes one, and the only edit the design allows is a
+     * redaction, which adds `redactedAt` beside what it removes — an
+     * administrator's, of a past revision (#231), empties `content` and
+     * `title` and keeps who wrote it and when.
      *
      * The body is always in the item — there is no bucket — and is capped at
      * `MAX_PAGE_CONTENT_BYTES` to fit.
@@ -510,6 +520,13 @@ const schema = a
         createdByActorId: a.string().required(),
         createdByAgent: a.string(),
         createdAt: a.string().required(),
+        /**
+         * Set once, by an administrator's redaction (#231): the body is then
+         * empty and the comment inactive for good — it cannot be shown again.
+         * Who wrote it and when stay.
+         */
+        redactedAt: a.string(),
+        redactedByActorId: a.string(),
         /** Present only while the comment is active. */
         activeCommentPk: a.string(),
         actorPk: a.string(),
@@ -1069,7 +1086,7 @@ const schema = a
     // A page is named by exactly one of `pageId`, `title` (a document's) or
     // `issueNumber` (an issue's). A refusal is an error whose message starts
     // with its code and a colon: `conflict:`, `nameTaken:`, `notFound:`,
-    // `gone:`, `invalid:`, `importing:`.
+    // `gone:`, `invalid:`, `importing:` — and, for redaction alone, `forbidden:`.
     //
     // Named apart from the models where a model would generate the same name:
     // `Page` generates `listPages`, and a custom field of that name would take
@@ -1156,6 +1173,8 @@ const schema = a
       revisionType: a.string(),
       revisionCreatedAt: a.string(),
       revisionCreatedByActorId: a.string(),
+      /** Set when the revision opened was redacted (#231): its `content` is then empty. */
+      redactedAt: a.string(),
       content: a.string().required(),
       contentBytes: a.integer().required(),
       /**
@@ -1296,6 +1315,21 @@ const schema = a
       restoredByActorId: a.string(),
       fromStatus: a.string(),
       toStatus: a.string(),
+      /**
+       * A revision's or comment's: who redacted it, and when (#231). Its body —
+       * and a revision's title — is then empty, and `contentBytes` zero; who
+       * wrote it and when stay.
+       */
+      redactedAt: a.string(),
+      redactedByActorId: a.string(),
+    }),
+
+    /** What a redaction did (#231). The ones named that already were redacted are counted, not written again. */
+    PageRedactionResult: a.customType({
+      pageId: a.string().required(),
+      redactedRevisionIds: a.string().array().required(),
+      redactedCommentSks: a.string().array().required(),
+      alreadyRedacted: a.integer().required(),
     }),
 
     PageHistory: a.customType({
@@ -1553,6 +1587,31 @@ const schema = a
         agent: a.string(),
       })
       .returns(a.ref('PageDeleteResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Redacts past revisions and comments of one page, all or none (#231):
+     * an active administrator's alone, checked inside the same transaction.
+     * The current revision is refused — edit the page first — and so is an
+     * event. `forbidden:` is a caller who is not an active administrator, or
+     * an agent whose key is no longer valid.
+     *
+     * `credential` is the MCP handler's alone: the `tokenHash` of the key it
+     * authenticated, held unrevoked and unexpired in the transaction. A
+     * signed-in person's is discarded, as their `actorId` is.
+     */
+    redactPageHistory: a
+      .mutation()
+      .arguments({
+        pageId: a.string().required(),
+        revisionIds: a.string().array(),
+        commentSks: a.string().array(),
+        actorId: a.string(),
+        agent: a.string(),
+        credential: a.string(),
+      })
+      .returns(a.ref('PageRedactionResult'))
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),
 

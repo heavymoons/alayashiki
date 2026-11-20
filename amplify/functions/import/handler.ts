@@ -1074,6 +1074,10 @@ const revisionRow = (page: ArchivePage, revision: ArchiveRevision, owner: string
     createdByActorId: owner,
     createdByAgent: revision.createdByAgent,
     createdAt: revision.createdAt,
+    // A redacted revision's title and body are already empty in the archive,
+    // so its `contentBytes` above is 0, as the redaction left it (#231).
+    redactedAt: revision.redactedAt,
+    redactedByActorId: revision.redactedByActorId ? owner : undefined,
     actorPk: actorPk(WORKSPACE_ID, owner),
     actorSk: actorSk(revision.createdAt, revision.revisionId),
     __typename: 'PageRevision',
@@ -1095,6 +1099,10 @@ const commentRow = (page: ArchivePage, comment: ArchiveComment, owner: string): 
     hiddenAt: comment.hiddenAt,
     restoredByActorId: comment.restoredByActorId ? owner : undefined,
     restoredAt: comment.restoredAt,
+    // Inactive, as the verifier holds every redacted comment to be (#231), so
+    // it is in no active count and not in `byPageActive`.
+    redactedByActorId: comment.redactedByActorId ? owner : undefined,
+    redactedAt: comment.redactedAt,
     fromStatus: comment.fromStatus,
     toStatus: comment.toStatus,
     createdByActorId: owner,

@@ -32,8 +32,12 @@ pages and shared skills.
 
 - **The app keeps history.** It never removes revisions or comments; hidden comments and deleted
   pages remain readable. There is no purge yet
-  ([#86](https://github.com/heavymoons/alayashiki/issues/86)). If a credential was stored, it must
-  be revoked and replaced ([SETUP.md](../SETUP.md#content-that-should-never-have-been-stored)).
+  ([#86](https://github.com/heavymoons/alayashiki/issues/86)). The one exception is redaction
+  ([#231](https://github.com/heavymoons/alayashiki/issues/231)): an admin can take the title and body
+  out of past revisions and the body out of comments, keeping who and when. It never touches the
+  current revision, and it is not an erasure: copies elsewhere, earlier exports, backups and logs
+  keep the text. If a credential was stored, it must be revoked and replaced
+  ([SETUP.md](../SETUP.md#content-that-should-never-have-been-stored)).
 - **A body edit names the revision it was based on.** If someone else saved a newer revision first,
   the edit is refused rather than merged (compare-and-swap).
 

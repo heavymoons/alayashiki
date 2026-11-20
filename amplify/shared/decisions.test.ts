@@ -26,6 +26,7 @@ import {
   localeFromAcceptLanguage,
   normalizeProjectScope,
   openCursor,
+  redactionCaller,
   scopeFromForm,
   sealCursor,
   validateDisplayName,
@@ -51,6 +52,31 @@ describe('attribution', () => {
   it('refuses a caller that is neither', () => {
     expect(attributedActor(null, 'member-2')).toBeNull()
     expect(attributedActor(iam, undefined)).toBeNull()
+  })
+})
+
+/**
+ * Which key a redaction is held to (#231). The same trust as attribution: a
+ * browser's claim about a key is discarded, and only the MCP handler — the
+ * one IAM caller — names one, which it must.
+ */
+describe('the caller a redaction checks', () => {
+  it('is a signed-in person\'s session, whatever key they name', () => {
+    expect(redactionCaller(cognito, 'somebody-elses-hash')).toEqual({ via: 'session' })
+    expect(redactionCaller(cognito, undefined)).toEqual({ via: 'session' })
+    // The subject decides even beside an IAM identity, as it does for the actor.
+    expect(redactionCaller({ ...cognito, ...iam }, 'hash')).toEqual({ via: 'session' })
+  })
+
+  it('is the key the MCP handler names, and only one it names', () => {
+    expect(redactionCaller(iam, 'hash-1')).toEqual({ via: 'key', tokenHash: 'hash-1' })
+    for (const credential of [undefined, null, '']) expect(redactionCaller(iam, credential)).toBeNull()
+  })
+
+  it('is nobody without an identity', () => {
+    expect(redactionCaller(null, 'hash-1')).toBeNull()
+    expect(redactionCaller(undefined, 'hash-1')).toBeNull()
+    expect(redactionCaller({}, 'hash-1')).toBeNull()
   })
 })
 

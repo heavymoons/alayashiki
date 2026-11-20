@@ -149,3 +149,58 @@ describe('listDerivedPages arguments', () => {
     expect(prefixed.scanned).toBeUndefined()
   })
 })
+
+/**
+ * Who `redactPageHistory` refuses before anything of the page is read (#231).
+ *
+ * The transaction is the authority — the integration tests hold that — and
+ * this is the early answer: a member who is not an administrator is told
+ * `forbidden:` rather than which of the ids they named exist, and an IAM
+ * caller that did not name its key is refused rather than trusted.
+ */
+describe('redactPageHistory, before anything is read', () => {
+  const sent: unknown[] = []
+  const deps = (role: string): PageResolverDeps => ({
+    client: {
+      send: vi.fn(async (command: unknown) => {
+        sent.push(command)
+        return {}
+      }),
+    } as unknown as DynamoDBDocumentClient,
+    requireMember: async () => ({ memberId: 'actor', role, status: 'active' }),
+    actorOf: () => 'actor',
+    agentOf: () => undefined,
+    workspaceRef: async () => 'ref-unit',
+  })
+  const AGENT = { userArn: 'arn:aws:sts::111122223333:assumed-role/alayashiki-mcp/session' }
+  const redact = (role: string, args: Record<string, unknown>, identity: Record<string, string> = { sub: 'actor' }) =>
+    resolvePageField(deps(role), { fieldName: 'redactPageHistory', arguments: args, identity } as unknown as PageEvent<never>)
+
+  beforeEach(() => {
+    sent.length = 0
+  })
+
+  it('refuses a member who is not an administrator as forbidden', async () => {
+    await expect(redact('member', { pageId: 'p-1', revisionIds: ['r-1'] })).rejects.toThrow(/^forbidden: /)
+    expect(sent).toEqual([])
+  })
+
+  it('refuses an agent that names no key, or an empty one, as forbidden', async () => {
+    await expect(redact('admin', { pageId: 'p-1', revisionIds: ['r-1'] }, AGENT)).rejects.toThrow(/^forbidden: /)
+    await expect(redact('admin', { pageId: 'p-1', revisionIds: ['r-1'], credential: '' }, AGENT)).rejects.toThrow(
+      /^forbidden: /,
+    )
+    expect(sent).toEqual([])
+  })
+
+  it.each([
+    [{ pageId: '', revisionIds: ['r-1'] }],
+    [{ pageId: 'p-1' }],
+    [{ pageId: 'p-1', revisionIds: [], commentSks: [] }],
+    [{ pageId: 'p-1', revisionIds: [''] }],
+    [{ pageId: 'p-1', revisionIds: Array.from({ length: 20 }, (_, i) => `r-${i}`), commentSks: Array.from({ length: 6 }, (_, i) => `c-${i}`) }],
+  ])('refuses %j as invalid, before reading anything', async (args) => {
+    await expect(redact('admin', args)).rejects.toThrow(/^invalid: /)
+    expect(sent).toEqual([])
+  })
+})

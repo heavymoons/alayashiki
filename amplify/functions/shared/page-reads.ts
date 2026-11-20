@@ -411,6 +411,80 @@ export const placementOf = async (
 }
 
 /**
+ * Whether anything in this page's history was ever redacted (#231), from the
+ * page row read strongly.
+ *
+ * A redaction empties the rows themselves, but an index — `byPageTime` with a
+ * revision's title, `byPageActive` with a comment's body — or an eventually
+ * consistent query of the table may still answer with what was there a moment
+ * before. For an ordinary write that is a moment behind and allowed to be;
+ * for a redaction it is the removed text shown again. So a read that could
+ * carry such text asks this first, and only for a page that says yes does it
+ * check what it is about to return against the table (`redactedNow`). The
+ * marker is set in the redaction's own transaction, so a strong read of the
+ * page that does not see it was made before the redaction committed, and
+ * what the read returns is what the history was when it began.
+ */
+const historyRedacted = async (client: DynamoDBDocumentClient, pageId: string): Promise<boolean> => {
+  const { Item } = await client.send(
+    new GetCommand({
+      TableName: table('PAGE_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, pageId },
+      ProjectionExpression: 'historyRedactedAt',
+      ConsistentRead: true,
+    }),
+  )
+  return typeof Item?.historyRedactedAt === 'string'
+}
+
+/**
+ * The redaction each row has in the table now, read strongly by key: what an
+ * index offered is a candidate, and this is what is returned (#231).
+ *
+ * Keyed by `revisionId` or `commentSk`. A key DynamoDB will not read fails the
+ * call (`batchGetAll`) rather than letting a row through unchecked.
+ */
+const redactedNow = async (
+  client: DynamoDBDocumentClient,
+  tableVariable: 'PAGE_REVISION_TABLE' | 'COMMENT_TABLE',
+  pageId: string,
+  ids: readonly string[],
+): Promise<Map<string, { redactedAt: string; redactedByActorId?: string }>> => {
+  const idName = tableVariable === 'PAGE_REVISION_TABLE' ? 'revisionId' : 'commentSk'
+  const partition = workspacePageId(WORKSPACE_ID, pageId)
+  const found = await batchGetAll(
+    [...new Set(ids)].map((id) => ({ workspacePageId: partition, [idName]: id })),
+    async (keys) => {
+      const response = await client.send(
+        new BatchGetCommand({
+          RequestItems: {
+            [table(tableVariable)]: {
+              Keys: keys,
+              ConsistentRead: true,
+              ProjectionExpression: `${idName}, redactedAt, redactedByActorId`,
+            },
+          },
+        }),
+      )
+      return {
+        found: response.Responses?.[table(tableVariable)] ?? [],
+        unprocessed: (response.UnprocessedKeys?.[table(tableVariable)]?.Keys ?? []) as Item[],
+      }
+    },
+    'rows checked for redaction',
+  )
+  const redacted = new Map<string, { redactedAt: string; redactedByActorId?: string }>()
+  for (const row of found) {
+    if (typeof row.redactedAt !== 'string') continue
+    redacted.set(String(row[idName]), {
+      redactedAt: row.redactedAt,
+      ...(typeof row.redactedByActorId === 'string' ? { redactedByActorId: row.redactedByActorId } : {}),
+    })
+  }
+  return redacted
+}
+
+/**
  * A page as it opens: its row, a revision's body, and its active comments —
  * as many of those as fit in `PAGE_READ_BUDGET_BYTES`, and a cursor to the rest.
  *
@@ -529,7 +603,26 @@ export const readPage = async (
     start = result.LastEvaluatedKey
   } while (start)
 
+  // The cursor is the last row read for this answer, before the check below
+  // takes any out, so that following it always moves past them.
   const last = activeComments[activeComments.length - 1]
+  // `byPageActive` may still hold a comment redacted a moment ago, body and
+  // all (#231): on a page that has had a redaction, each is checked against
+  // the table, and one redacted there is not returned.
+  if (typeof page.historyRedactedAt === 'string' && activeComments.length > 0) {
+    const redacted = await redactedNow(
+      client,
+      'COMMENT_TABLE',
+      pageId,
+      activeComments.map((comment) => String(comment.commentSk)),
+    )
+    if (redacted.size > 0) {
+      console.log(JSON.stringify({ event: 'page.redacted_held_back', pageId, from: 'byPageActive', rows: redacted.size }))
+    }
+    for (let index = activeComments.length - 1; index >= 0; index -= 1) {
+      if (redacted.has(String(activeComments[index]!.commentSk))) activeComments.splice(index, 1)
+    }
+  }
   return {
     page,
     revision,
@@ -586,6 +679,8 @@ const REVISION_FIELDS: Record<string, string> = {
   '#title': 'title',
   '#type': 'type',
   '#bytes': 'contentBytes',
+  '#redactedAt': 'redactedAt',
+  '#redactedBy': 'redactedByActorId',
 }
 const REVISION_PROJECTION = Object.keys(REVISION_FIELDS).join(', ')
 
@@ -656,6 +751,10 @@ export const listRevisions = async (
  * comment hidden, shown and hidden again has both, and the later of
  * `hiddenAt` and `restoredAt` is the one its `status` follows. An event is a
  * status change, from and to.
+ *
+ * A revision or a comment an administrator redacted (#231) says so, with
+ * who and when: its body — and a revision's title — is empty, and that is
+ * what it now says rather than what was written.
  */
 export type HistoryEntry =
   | {
@@ -668,6 +767,8 @@ export type HistoryEntry =
       contentBytes: number
       createdByActorId: string
       createdByAgent?: string
+      redactedAt?: string
+      redactedByActorId?: string
     }
   | {
       entry: 'comment' | 'event'
@@ -686,6 +787,8 @@ export type HistoryEntry =
       toStatus?: PageStatus
       createdByActorId: string
       createdByAgent?: string
+      redactedAt?: string
+      redactedByActorId?: string
     }
 
 const optional = (item: Item, field: string): string | undefined =>
@@ -695,6 +798,8 @@ const historyEntry = (item: Item, from: 'revisions' | 'comments'): HistoryEntry 
   const agent = optional(item, 'createdByAgent')
   if (from === 'revisions') {
     const parent = optional(item, 'parentRevisionId')
+    const redactedAt = optional(item, 'redactedAt')
+    const redactedBy = optional(item, 'redactedByActorId')
     return {
       entry: 'revision',
       at: String(item.createdAt),
@@ -705,6 +810,8 @@ const historyEntry = (item: Item, from: 'revisions' | 'comments'): HistoryEntry 
       contentBytes: Number(item.contentBytes ?? 0),
       createdByActorId: String(item.createdByActorId),
       ...(agent ? { createdByAgent: agent } : {}),
+      ...(redactedAt ? { redactedAt } : {}),
+      ...(redactedBy ? { redactedByActorId: redactedBy } : {}),
     }
   }
   const pick = (field: string) => {
@@ -726,6 +833,8 @@ const historyEntry = (item: Item, from: 'revisions' | 'comments'): HistoryEntry 
     ...pick('restoredByActorId'),
     ...pick('fromStatus'),
     ...pick('toStatus'),
+    ...pick('redactedAt'),
+    ...pick('redactedByActorId'),
     createdByActorId: String(item.createdByActorId),
     ...(agent ? { createdByAgent: agent } : {}),
   } as HistoryEntry
@@ -775,6 +884,8 @@ export const pageHistory = async (
     }
     from = k.positions as AnchorPositions
   }
+  // Asked before either stream is read (#231): see `historyRedacted`.
+  const redactedPage = await historyRedacted(client, args.pageId)
 
   const read = new Map<string, { item: Item; from: 'revisions' | 'comments' }>()
   const pager: AnchorPager = async (stream, startKey) => {
@@ -805,6 +916,9 @@ export const pageHistory = async (
         ScanIndexForward: !descending,
         Limit: DRIVE_PAGE_SIZE,
         ...(startKey ? { ExclusiveStartKey: startKey } : {}),
+        // The table itself, so strongly when it matters: on a page that has
+        // had a redaction, a comment's body is returned as the table has it now.
+        ...(redactedPage ? { ConsistentRead: true } : {}),
       }),
     )
     return {
@@ -846,6 +960,34 @@ export const pageHistory = async (
     if (entries.length > 0 && used + bytes > PAGE_READ_BUDGET_BYTES) break
     entries.push(entry)
     used += bytes
+  }
+  // `byPageTime` carries each revision's title, and may still carry one that
+  // was redacted a moment ago (#231). On a page that has had a redaction, each
+  // revision returned is checked against the table, and one redacted there is
+  // returned as redacted, whatever the index said.
+  const revisionEntries = entries.filter(
+    (entry): entry is Extract<HistoryEntry, { entry: 'revision' }> => entry.entry === 'revision',
+  )
+  if (redactedPage && revisionEntries.length > 0) {
+    const redacted = await redactedNow(
+      client,
+      'PAGE_REVISION_TABLE',
+      args.pageId,
+      revisionEntries.map((entry) => entry.revisionId),
+    )
+    let held = 0
+    for (const entry of revisionEntries) {
+      const now = redacted.get(entry.revisionId)
+      if (!now) continue
+      if (entry.redactedAt === undefined) held += 1
+      entry.title = ''
+      entry.contentBytes = 0
+      entry.redactedAt = now.redactedAt
+      if (now.redactedByActorId) entry.redactedByActorId = now.redactedByActorId
+    }
+    if (held > 0) {
+      console.log(JSON.stringify({ event: 'page.redacted_held_back', pageId: args.pageId, from: 'byPageTime', rows: held }))
+    }
   }
   const cutShort = entries.length < taken.length
   const after = {

@@ -546,6 +546,10 @@ export const dispatch = async (
           { actorId: caller.actorId, agent: caller.agent },
           budgetRemaining,
           askForLately,
+          // The key's hash, to the one tool whose resolver holds the key in its
+          // own transaction (#231), and to no other. Never in a log line: those
+          // name the key by `keyId`.
+          tool.takesCredential ? hashApiKey(caller.token) : undefined,
         )
         console.log(
           JSON.stringify({

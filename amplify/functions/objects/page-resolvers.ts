@@ -21,7 +21,8 @@
  *
  * **How a refusal reads.** A `PageRefusal` becomes an error whose message
  * starts with its code — `conflict: …`, `nameTaken: …`, `notFound: …`, `gone:
- * …`, `invalid: …`, `importing: …` — the shape `conflict: …` already has
+ * …`, `invalid: …`, `importing: …`, and for redaction alone `forbidden: …` —
+ * the shape `conflict: …` already has
  * everywhere else here, so a caller can branch on the word before the colon.
  */
 import { GetCommand, QueryCommand } from '@aws-sdk/lib-dynamodb'
@@ -43,7 +44,7 @@ import {
   WORKSPACE_ID,
 } from '../../shared/constants'
 import type { PageStatus, PageType } from '../../shared/constants'
-import { openCursor, packPageLately, pageBelongsInLately, sealCursor } from '../../shared/decisions'
+import { openCursor, packPageLately, pageBelongsInLately, redactionCaller, sealCursor } from '../../shared/decisions'
 import type { PageLately, PageLatelyRow } from '../../shared/decisions'
 import { utf8ByteLength } from '../../shared/content'
 import { normalizeName, vocabularyPk, wsUpdatedPk } from '../../shared/keys'
@@ -69,6 +70,7 @@ import {
   deletePage as removePage,
   editPage,
   hideComments,
+  redactPageHistory as redactHistory,
   restoreComments,
   setPageStatus as changeStatus,
 } from '../shared/pages'
@@ -119,6 +121,7 @@ export const PAGE_FIELDS = [
   'pageHistory',
   'pagesLinking',
   'readPage',
+  'redactPageHistory',
   'requestFileUpload',
   'seedPages',
   'setCommentStatus',
@@ -345,6 +348,8 @@ const readPage = async (deps: PageResolverDeps, event: PageEvent<ReadArgs>) => {
     revisionType: revision ? text(revision, 'type') : undefined,
     revisionCreatedAt: revision ? text(revision, 'createdAt') : undefined,
     revisionCreatedByActorId: revision ? text(revision, 'createdByActorId') : undefined,
+    // Of whichever revision this body is; only a past one can be redacted (#231).
+    redactedAt: text(opened.revision, 'redactedAt'),
     content,
     contentBytes: utf8ByteLength(content),
     commentsSinceBody,
@@ -720,6 +725,47 @@ const deletePage = async (deps: PageResolverDeps, event: PageEvent<DeleteArgs>) 
   })
 }
 
+type RedactArgs = {
+  pageId: string
+  revisionIds?: (string | null)[] | null
+  commentSks?: (string | null)[] | null
+  credential?: string | null
+}
+
+/**
+ * Redacts past revisions and comments of a page (#231): an administrator's,
+ * and nobody else's.
+ *
+ * Refused here, before anything of the page is read, when the row
+ * `requireMember` read says the caller is not an administrator — so a member
+ * is told `forbidden:` rather than learning which of the ids they named exist.
+ * That is the early answer, not the authority: the transaction holds the
+ * `Member` row itself, and for an agent the key it authenticated with, so a
+ * demotion, a ban or a revocation landing after this look still refuses.
+ *
+ * Named by `pageId` alone: a document's title or an issue's number is a
+ * name that can move to another page, and what is redacted cannot be put back.
+ */
+const redactPageHistory = async (deps: PageResolverDeps, event: PageEvent<RedactArgs>, member: unknown) => {
+  const role = (member as { role?: unknown } | undefined)?.role
+  if (typeof role === 'string' && role !== 'admin') {
+    throw new PageRefusal('forbidden', 'only an active administrator of this workspace can redact history')
+  }
+  const caller = redactionCaller(event.identity, event.arguments.credential)
+  if (!caller) {
+    throw new PageRefusal('forbidden', 'a redaction through an API key has to name the key it was authenticated with')
+  }
+  const pageId = event.arguments.pageId ?? ''
+  if (pageId.trim() === '') throw invalid('pageId is empty; pass the id of the page whose history to redact')
+  return redactHistory(deps.client, {
+    pageId,
+    revisionIds: event.arguments.revisionIds ?? null,
+    commentSks: event.arguments.commentSks ?? null,
+    actorId: deps.actorOf(event),
+    caller,
+  })
+}
+
 type HistoryArgs = PageRef & { newestFirst?: boolean | null; limit?: number | null; cursor?: string | null }
 
 /**
@@ -1009,9 +1055,11 @@ const asError = (error: PageRefusal): Error => new Error(`${error.code}: ${error
  * that did not answer — and the field is what a reader of the log needs first.
  */
 export const resolvePageField = async (deps: PageResolverDeps, event: PageEvent<never>): Promise<unknown> => {
-  await deps.requireMember(event)
+  const member = await deps.requireMember(event)
   try {
     switch (event.fieldName) {
+      case 'redactPageHistory':
+        return await redactPageHistory(deps, event as unknown as PageEvent<RedactArgs>, member)
       case 'readPage':
         return await readPage(deps, event as unknown as PageEvent<ReadArgs>)
       case 'writePage':

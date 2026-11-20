@@ -29,6 +29,7 @@ import {
   nameShapeProblems,
   pageMarkdown,
   pageFileShapeProblems,
+  pageHasRedaction,
   pageMarkdownPath,
   pagePath,
   pageProblems,
@@ -396,6 +397,12 @@ type Progress = {
    * build from before it, which wrote no seed language either.
    */
   seedsFinished?: boolean
+  /**
+   * Set once a page written holds a redacted revision or comment, which makes
+   * the archive version 5 (#231). Absent on a place saved by a build from
+   * before it, which wrote no redaction either.
+   */
+  redacted?: boolean
   /** The version this archive is written in, decided with `workspace.json`. Absent until then. */
   formatVersion?: number
   files: Record<string, { size: number; sha256: string }>
@@ -672,6 +679,8 @@ const archivePageOf = (row: Record<string, unknown>, rows: Record<Stage, Record<
       createdAt: String(revision.createdAt),
       createdByActorId: String(revision.createdByActorId),
       createdByAgent: optional(revision.createdByAgent),
+      redactedAt: optional(revision.redactedAt),
+      redactedByActorId: optional(revision.redactedByActorId),
     }),
   )
 
@@ -690,6 +699,8 @@ const archivePageOf = (row: Record<string, unknown>, rows: Record<Stage, Record<
       hiddenByActorId: optional(comment.hiddenByActorId),
       restoredAt: optional(comment.restoredAt),
       restoredByActorId: optional(comment.restoredByActorId),
+      redactedAt: optional(comment.redactedAt),
+      redactedByActorId: optional(comment.redactedByActorId),
       fromStatus: optional(comment.fromStatus),
       toStatus: optional(comment.toStatus),
     }),
@@ -891,11 +902,16 @@ const exportPage = async (
     })
     const actors = new Set(progress.actors)
     for (const id of [archived.createdByActorId, archived.lastEditedByActorId]) if (id) actors.add(id)
-    for (const revision of archived.revisions) actors.add(revision.createdByActorId)
+    for (const revision of archived.revisions) {
+      for (const id of [revision.createdByActorId, revision.redactedByActorId]) if (id) actors.add(id)
+    }
     for (const comment of archived.comments) {
-      for (const id of [comment.createdByActorId, comment.hiddenByActorId, comment.restoredByActorId]) if (id) actors.add(id)
+      for (const id of [comment.createdByActorId, comment.hiddenByActorId, comment.restoredByActorId, comment.redactedByActorId]) {
+        if (id) actors.add(id)
+      }
     }
     progress.actors = [...actors].sort()
+    if (pageHasRedaction(archived)) progress.redacted = true
     progress.counts.pages += 1
     if (archived.deletedAt) progress.counts.deletedPages += 1
     progress.counts.revisions += archived.revisions.length
@@ -1528,7 +1544,8 @@ const proceed = async (
       // needs it — and the one case an archive is written as version 4 (#174).
       seedLocale: progress.seedsFinished === false ? optional(workspace.seedLocale) : undefined,
     })
-    progress.formatVersion = formatVersionFor(archivedWorkspace)
+    // Every page is written by now, so whether any held a redaction is known.
+    progress.formatVersion = formatVersionFor(archivedWorkspace, progress.redacted === true)
     const events: ArchiveAuditEvent[] = (await queryAll('AUDIT_EVENT_TABLE', { workspaceId: WORKSPACE_ID })).map(
       (row) =>
         compact({
@@ -1605,7 +1622,7 @@ const proceed = async (
 
   const paths = Object.keys(progress.files).sort()
   const manifest: Manifest = {
-    formatVersion: progress.formatVersion ?? formatVersionFor({}),
+    formatVersion: progress.formatVersion ?? formatVersionFor({}, progress.redacted === true),
     exportId: progress.exportId,
     exportedAt: progress.startedAt,
     completedAt: new Date().toISOString(),

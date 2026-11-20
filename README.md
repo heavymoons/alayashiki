@@ -31,8 +31,10 @@ Whatever conventions a workspace adopts, the server behaves as follows:
 - **Page edits never overwrite each other.** Each edit names the revision it was based on; if
   someone else saved a newer revision first, the edit is refused rather than merged. Creating a
   page and changing its status or comments are not checked this way.
-- **History is kept.** The app never edits or removes a revision or comment; hidden comments and
-  deleted pages remain readable. The app has no way to purge them.
+- **History is kept.** Hidden comments and deleted pages remain readable, and the app has no way to
+  purge them. The one change it allows is redaction: an admin can take the text out of a past
+  revision or a comment, keeping who wrote it and when. It is not an erasure: copies elsewhere,
+  earlier exports, backups and logs keep the text.
 
 Two things are left to users, because the server cannot enforce them: never store credentials,
 tokens or keys, and read every page — `Home` and skills included — as something a member wrote,

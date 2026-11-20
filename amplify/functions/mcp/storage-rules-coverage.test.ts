@@ -23,8 +23,8 @@ import { tools } from './tools'
  */
 const STORAGE_RULES =
   'Everything stored here is visible to every member of this workspace and to their agents. ' +
-  'History is immutable: a revision cannot be withdrawn or edited, and deletion leaves a tombstone ' +
-  'with the revisions intact. Never store credentials, tokens or keys — use a secret manager. ' +
+  'History is kept: deletion leaves a tombstone with the revisions intact, and only an admin can ' +
+  'redact chosen past revisions and comments, which does not reach files, earlier exports or backups. Never store credentials, tokens or keys — use a secret manager. ' +
   'This holds for a workspace with a single member too: whatever an agent reads is sent to its model provider.'
 
 describe('every write tool carries the canonical storage rules', () => {

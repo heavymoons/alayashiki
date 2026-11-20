@@ -210,12 +210,14 @@ describe('what the server says about itself', () => {
   it('says history is kept without promising more than the app does', () => {
     // There is no purge (#86): saying a signed-in person can purge sends a
     // reader looking for a way out that does not exist. And the app is not the
-    // account: whoever administers it can remove data.
+    // account: whoever administers it can remove data. The one edit there is,
+    // an admin's redaction (#231), is said with what it does not reach.
     for (const text of everyDelivery()) {
-      expect(text.toLowerCase()).not.toMatch(/can purge|purge is the only|history is immutable/)
+      expect(text.toLowerCase()).not.toMatch(/can purge|purge is the only|history is immutable|never edits or removes/)
     }
     for (const text of [instructionsText(), agentsBlockText()]) {
-      expect(text).toContain('the app never edits or removes a revision or a comment')
+      expect(text).toContain('An admin can redact chosen past revisions and comments')
+      expect(text).toContain('does not reach files, earlier exports or PITR backups')
       expect(text).toContain('The app has no purge; only someone with access to the AWS account can remove data.')
     }
   })
@@ -578,7 +580,7 @@ describe('the lines, in full and in short', () => {
     const terms: [string, string[]][] = [
       ["Every request through the app is a member's", ["member's", 'API key', 'revoked key', 'banned member']],
       ['can read everything in it', ['Every member', 'model provider']],
-      ['History is kept', ['History is kept', 'hidden comments', 'deleted pages', 'no purge']],
+      ['History is kept', ['History is kept', 'hidden comments', 'deleted pages', 'admin', 'redact', 'not files or backups', 'no purge']],
       ["Editing a page's body takes the revision you read", ['currentRevisionId', 'expectedRevisionId', 're-read']],
       ['Never store credentials', ['Never store credentials, tokens or keys']],
       ['Connect only where the work is shareable', ['shareable with everyone in this workspace']],

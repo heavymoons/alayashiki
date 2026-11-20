@@ -267,18 +267,45 @@ for (const [variable, model] of Object.entries(objectTables)) {
 
 /**
  * A page's history, granted by name: write a revision, read one, read a page's
- * history and somebody's recent ones.
+ * history and somebody's recent ones — and redact a past one (#231).
  *
  * Not through the loop above, because `grantReadWriteData` includes
- * `DeleteItem` and `UpdateItem`, and the canon says nothing deletes a revision
- * or edits one. The one edit there will ever be is the purge's redaction (#86),
- * which brings its own grant when it arrives.
+ * `DeleteItem`, and the canon says nothing deletes a revision. `UpdateItem` is
+ * here for the one edit there is, an administrator's redaction, which empties
+ * a past revision's body and title inside a transaction that holds the caller
+ * an active administrator; nothing else in this function updates a revision.
  */
 backend.objects.addEnvironment('PAGE_REVISION_TABLE', tables['PageRevision']!.tableName)
 backend.objects.resources.lambda.addToRolePolicy(
   new PolicyStatement({
-    actions: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:Query'],
+    actions: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:Query', 'dynamodb:UpdateItem'],
     resources: [tables['PageRevision']!.tableArn],
+  }),
+)
+
+/**
+ * What a redaction holds inside its own transaction and does not otherwise
+ * touch (#231): the caller's `Member` row (granted below), the API key an agent
+ * authenticated with, and the audit row it leaves.
+ *
+ * `ConditionCheckItem` alone on `ApiKey`: a check that the key is still
+ * unrevoked, unexpired and the actor's, which reads nothing back — this
+ * function never reads, lists or writes a key. `PutItem` alone on
+ * `AuditEvent`: the record of a redaction is added and never changed or
+ * removed, here or anywhere.
+ */
+backend.objects.addEnvironment('API_KEY_TABLE', tables['ApiKey']!.tableName)
+backend.objects.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:ConditionCheckItem'],
+    resources: [tables['ApiKey']!.tableArn],
+  }),
+)
+backend.objects.addEnvironment('AUDIT_EVENT_TABLE', tables['AuditEvent']!.tableName)
+backend.objects.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:PutItem'],
+    resources: [tables['AuditEvent']!.tableArn],
   }),
 )
 grantIndexQuery(backend.objects.resources.lambda, 'PageRevision')
@@ -296,11 +323,13 @@ grantIndexQuery(backend.objects.resources.lambda, 'PageRevision')
  * rather than the shape that is wanted: `GetItem` is the caller's own row, by
  * key. A `grantReadWriteData` here would decide what a *compromise* of this
  * function could reach, and the answer would be the authorisation table.
+ * `ConditionCheckItem` is the same row asked inside a redaction's transaction
+ * (#231) — still an active administrator — and writes nothing.
  */
 backend.objects.addEnvironment('MEMBER_TABLE', tables['Member']!.tableName)
 backend.objects.resources.lambda.addToRolePolicy(
   new PolicyStatement({
-    actions: ['dynamodb:GetItem'],
+    actions: ['dynamodb:GetItem', 'dynamodb:ConditionCheckItem'],
     resources: [tables['Member']!.tableArn],
   }),
 )

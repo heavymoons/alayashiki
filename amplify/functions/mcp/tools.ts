@@ -5,6 +5,7 @@ import {
   MAX_FILE_NAME_BYTES,
   MAX_PAGE_CONTENT_BYTES,
   MAX_PAGE_FILE_BYTES,
+  MAX_REDACTION_TARGETS,
   PAGE_FILES_LISTED,
   PAGE_STATUSES,
   PAGE_TYPES,
@@ -42,7 +43,19 @@ export type Tool = {
      * gets.
      */
     askForLately?: boolean,
+    /**
+     * The `tokenHash` of the key this request authenticated with, for a tool
+     * that says `takesCredential` and for no other (#231).
+     *
+     * A parameter for the reason `budgetRemaining` is one — the context is
+     * spread into GraphQL variables, and this must reach one document only —
+     * and never an argument: an agent does not name the key it acts with, the
+     * handler does. It is a credential's hash, and is never logged.
+     */
+    credential?: string,
   ) => Promise<unknown>
+  /** Whether `dispatch` hands this tool the authenticated key's hash. Only redaction's resolver checks the key itself. */
+  takesCredential?: true
 }
 
 /**
@@ -53,8 +66,8 @@ export type Tool = {
  */
 const STORAGE_RULES =
   'Everything stored here is visible to every member of this workspace and to their agents. ' +
-  'History is immutable: a revision cannot be withdrawn or edited, and deletion leaves a tombstone ' +
-  'with the revisions intact. Never store credentials, tokens or keys — use a secret manager. ' +
+  'History is kept: deletion leaves a tombstone with the revisions intact, and only an admin can ' +
+  'redact chosen past revisions and comments, which does not reach files, earlier exports or backups. Never store credentials, tokens or keys — use a secret manager. ' +
   'This holds for a workspace with a single member too: whatever an agent reads is sent to its model provider.'
 
 /**
@@ -109,7 +122,7 @@ const readPageDocument = `query ReadPage(${REF_VARIABLES}, $revisionId: String, 
   readPage(${REF_ARGUMENTS}, revisionId: $revisionId, commentsCursor: $commentsCursor,
     filesCursor: $filesCursor, actorId: $actorId) {
     pageId type status title issueNumber keywords currentRevisionId revisionId
-    revisionTitle revisionType revisionCreatedAt revisionCreatedByActorId
+    revisionTitle revisionType revisionCreatedAt revisionCreatedByActorId redactedAt
     content contentBytes commentsSinceBody createdAt updatedAt createdByActorId lastEditedByActorId deletedAt
     activeComments { commentId commentSk body createdAt createdByActorId createdByAgent postedWithRevisionId }
     commentsCursor hiddenCommentCount hiddenCommentsReadWith indexed
@@ -173,9 +186,22 @@ const pageHistoryDocument = `query PageHistory(${REF_VARIABLES}, $newestFirst: B
     entries {
       entry at createdByActorId createdByAgent revisionId parentRevisionId title type contentBytes
       commentId commentSk body status resolvedRevisionId postedWithRevisionId hiddenAt hiddenByActorId
-      restoredAt restoredByActorId fromStatus toStatus
+      restoredAt restoredByActorId fromStatus toStatus redactedAt redactedByActorId
     }
     cursor
+  }
+}`
+
+/**
+ * A redaction (#231), with the key the request authenticated with as
+ * `credential`. Sent by `redact_page_history` alone: no other document
+ * declares it, and no other tool is handed it (`Tool.takesCredential`).
+ */
+const redactPageHistoryDocument = `mutation RedactPageHistory($pageId: String!, $revisionIds: [String],
+  $commentSks: [String], $actorId: String, $agent: String, $credential: String) {
+  redactPageHistory(pageId: $pageId, revisionIds: $revisionIds, commentSks: $commentSks, actorId: $actorId,
+    agent: $agent, credential: $credential) {
+    pageId redactedRevisionIds redactedCommentSks alreadyRedacted
   }
 }`
 
@@ -305,6 +331,7 @@ export const MCP_DOCUMENTS: Record<string, string> = {
   pagesLinking: pagesLinkingDocument,
   readPage: readPageDocument,
   readWorkspaceIdentity: identityQuery,
+  redactPageHistory: redactPageHistoryDocument,
   requestFileUpload: requestFileUploadDocument,
   seedPages: seedPagesQuery,
   setCommentStatus: setCommentStatusDocument,
@@ -558,11 +585,62 @@ export const tools: Tool[] = [
     handler: async (args, ctx) => callAppSync(deletePageDocument, { ...args, ...ctx }),
   },
   {
+    name: 'redact_page_history',
+    description:
+      'Redact past revisions and comments of one page, all of them in one write or none of them. For an ' +
+      'active administrator of this workspace only: anyone else is refused as forbidden:, and so is an API key ' +
+      'that is no longer valid. A redacted revision keeps who wrote it and when, and loses its body and title; a ' +
+      'redacted comment keeps who and when, loses its body, and is hidden for good — it cannot be shown again. ' +
+      'page_history marks each with redactedAt and redactedByActorId. Past revisions only: the current one is ' +
+      'refused as invalid: — edit the page first with write_page, so that what it says is in a past revision, ' +
+      'then redact that one. An event, a status change, is refused too. Name the page by pageId, and the ' +
+      `revisionIds (from page_history) and commentSks, at most ${MAX_REDACTION_TARGETS} together; one already ` +
+      'redacted is counted in alreadyRedacted and left as it is, so sending the same call again is safe. It ' +
+      'cannot be undone in the app. It takes the text out of this workspace\'s own records and nowhere else: not ' +
+      'out of exports or point-in-time backups made before, logs, copies anyone has taken elsewhere, other ' +
+      'revisions or comments that repeat it, or files. While an export or an import holds the workspace it is ' +
+      'refused. ' +
+      REFUSALS +
+      'forbidden: is a caller this is not for. ' +
+      STORAGE_RULES,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pageId: { type: 'string', description: 'The page, by its id. A deleted page is named this way too.' },
+        revisionIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Past revisions to redact, by revisionId from page_history. Never the current one.',
+        },
+        commentSks: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Comments to redact, by commentSk from read_page or page_history.',
+        },
+      },
+      required: ['pageId'],
+    },
+    readOnly: false,
+    takesCredential: true,
+    // The three arguments by name, not spread: nothing an agent passes can
+    // stand in for the credential the handler supplies.
+    handler: async (args, ctx, _budget, _askForLately, credential) =>
+      callAppSync(redactPageHistoryDocument, {
+        pageId: args.pageId,
+        revisionIds: args.revisionIds,
+        commentSks: args.commentSks,
+        ...ctx,
+        credential,
+      }),
+  },
+  {
     name: 'page_history',
     description:
       "Everything that happened to one page, as one list in time order: its revisions (who, when, " +
       'how many bytes, never the body), its comments with their bodies — hidden ones included, with ' +
-      'their status and who hid or restored them — and its status changes. Oldest first unless ' +
+      'their status and who hid or restored them — and its status changes. A revision or comment an ' +
+      'administrator redacted carries redactedAt and redactedByActorId, and its body — a revision\'s title too ' +
+      '— is empty: it says who wrote it and when, and no longer what. Oldest first unless ' +
       'newestFirst. To read an old body, pass a revisionId from here to read_page. A deleted page ' +
       'is reached by pageId. Pass the returned cursor back, on the same page, to continue; only a ' +
       'missing cursor means there is no more. ' +

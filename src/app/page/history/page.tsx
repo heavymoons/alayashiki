@@ -14,16 +14,28 @@ import { useLocale, useT } from '@/lib/locale'
 import { Markdown } from '@/lib/markdown'
 import { ListFooter } from '@/lib/page-list'
 import { pageHref } from '@/lib/pages'
+import {
+  canRedact,
+  comparable,
+  MAX_REDACTION_TARGETS,
+  newestRevisionId,
+  redactionArgs,
+  redactionKey,
+} from '@/lib/redaction'
 import { unwrap, useListing } from '@/lib/use-listing'
 import { useViewer } from '@/lib/viewer'
 import { Byline } from '@/lib/byline-view'
 
 type Entry = NonNullable<Schema['PageHistoryEntry']['type']>
 
-/** The body of one version, as `readPage` answered it for that revision. */
-type Version = { revisionId: string; content: string; at?: string | null }
+/** A version's body as `readPage` answered it: empty, with `redactedAt`, once redacted (#231). */
+type Body = { content: string; redactedAt?: string | null }
 
-type Comparison = { from: Version; to: Version; diff: LineDiff }
+/** The body of one version, as `readPage` answered it for that revision. */
+type Version = Body & { revisionId: string; at?: string | null }
+
+/** Two versions and their diff — null when either is redacted, and there is nothing to compare. */
+type Comparison = { from: Version; to: Version; diff: LineDiff | null }
 
 
 export default function HistoryScreen() {
@@ -59,8 +71,15 @@ const HistoryBody = () => {
   const [comparison, setComparison] = useState<Comparison | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  /** Bodies already read, by revision: a version does not change, so it is read once. */
-  const bodies = useRef(new Map<string, string>())
+  /** Rows an administrator chose to redact, by `redactionKey`. */
+  const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set())
+  /** The second step of redacting: the warning is on screen, and one more click sends it. */
+  const [confirmingRedaction, setConfirmingRedaction] = useState(false)
+  /**
+   * Bodies already read, by revision: a version does not change, so it is read
+   * once — until a redaction succeeds, which empties this.
+   */
+  const bodies = useRef(new Map<string, Body>())
   /**
    * The page whose history is on screen. The screen is reused when the id in
    * the query changes, so a version or a comparison read for the previous one
@@ -78,6 +97,8 @@ const HistoryBody = () => {
     setFrom(null)
     setTo(null)
     setComparison(null)
+    setSelected(new Set())
+    setConfirmingRedaction(false)
     void reload(async (cursor) => {
       const data = unwrap(
         'pageHistory',
@@ -104,7 +125,7 @@ const HistoryBody = () => {
     try {
       const data = unwrap('readPage', await client.queries.readPage({ pageId, revisionId }))
       if (!current()) return
-      bodies.current.set(revisionId, data.content)
+      bodies.current.set(revisionId, { content: data.content, redactedAt: data.redactedAt })
       await showChange(revisionId, data.parentRevisionId ?? null, data.revisionCreatedAt ?? data.updatedAt)
     } catch (cause) {
       console.error('reading the asked revision failed', cause)
@@ -114,12 +135,13 @@ const HistoryBody = () => {
     }
   }
 
-  const body = async (revisionId: string): Promise<string> => {
+  const body = async (revisionId: string): Promise<Body> => {
     const known = bodies.current.get(revisionId)
     if (known !== undefined) return known
     const data = unwrap('readPage', await client.queries.readPage({ pageId, revisionId }))
-    bodies.current.set(revisionId, data.content)
-    return data.content
+    const read = { content: data.content, redactedAt: data.redactedAt }
+    bodies.current.set(revisionId, read)
+    return read
   }
 
   const open = async (revisionId: string, at?: string | null) => {
@@ -127,8 +149,8 @@ const HistoryBody = () => {
     setError(null)
     setBusy(true)
     try {
-      const content = await body(revisionId)
-      if (current()) setViewing({ revisionId, content, at })
+      const read = await body(revisionId)
+      if (current()) setViewing({ ...read, revisionId, at })
     } catch (cause) {
       console.error('reading a version failed', cause)
       if (current()) setError(cause instanceof Error ? cause.message : 'readPage failed')
@@ -145,9 +167,10 @@ const HistoryBody = () => {
       const [before, after] = await Promise.all([body(from), body(to)])
       if (!current()) return
       setComparison({
-        from: { revisionId: from, content: before },
-        to: { revisionId: to, content: after },
-        diff: diffLines(before, after),
+        from: { ...before, revisionId: from },
+        to: { ...after, revisionId: to },
+        // Never a diff against a redacted side: its empty body is not what it said.
+        diff: comparable(before, after) ? diffLines(before.content, after.content) : null,
       })
     } catch (cause) {
       console.error('comparing versions failed', cause)
@@ -164,6 +187,45 @@ const HistoryBody = () => {
   const showChange = async (revisionId: string, parentRevisionId: string | null, at?: string | null) => {
     if (parentRevisionId) await compare(parentRevisionId, revisionId)
     else await open(revisionId, at)
+  }
+
+  /**
+   * Sends the selection, after the second click. The history is read again
+   * whether it worked or not: a refusal may mean the rows have changed since.
+   */
+  const redact = async () => {
+    const current = () => shownPage.current === pageId
+    setError(null)
+    setBusy(true)
+    try {
+      unwrap('redactPageHistory', await client.mutations.redactPageHistory(redactionArgs(pageId, selected)))
+      if (!current()) return
+      // What was read before is what was just removed: read it again if asked.
+      bodies.current = new Map()
+      setViewing(null)
+      setComparison(null)
+      setSelected(new Set())
+    } catch (cause) {
+      console.error('redacting history failed', cause)
+      if (current()) setError(cause instanceof Error ? cause.message : 'redactPageHistory failed')
+    } finally {
+      if (current()) {
+        setConfirmingRedaction(false)
+        setBusy(false)
+        history.retry()
+      }
+    }
+  }
+
+  /** Choosing again takes the confirmation back: it named the selection as it was. */
+  const toggle = (key: string) => {
+    setConfirmingRedaction(false)
+    setSelected((before) => {
+      const next = new Set(before)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
   }
 
   if (!viewer) {
@@ -186,7 +248,12 @@ const HistoryBody = () => {
   const entries = history.items
   const revisions = entries.filter((entry) => entry.entry === 'revision')
   // The newest version's title is what the page is called, or was when it went.
-  const title = revisions[0]?.title ?? pageId
+  // A redacted revision's title is empty; the current one never is redacted.
+  const title = revisions[0]?.title || pageId
+  const currentRevisionId = newestRevisionId(entries)
+  // Which controls are worth showing, not permission: the server checks the role.
+  const isAdmin = viewer.role === 'admin'
+  const full = selected.size >= MAX_REDACTION_TARGETS
 
   return (
     <Chrome title={`${t('page.history')}: ${title}`} wide>
@@ -207,6 +274,33 @@ const HistoryBody = () => {
         <span className="hint">{t('history.pick')}</span>
       </div>
 
+      {isAdmin ? (
+        <div className="row wrap">
+          {confirmingRedaction ? (
+            <>
+              <span className="warn">{fill(t('history.redactConfirm'), '{count}', selected.size)}</span>
+              <button type="button" disabled={busy || selected.size === 0} onClick={() => void redact()}>
+                {t('history.redactNow')}
+              </button>
+              <button type="button" disabled={busy} onClick={() => setConfirmingRedaction(false)}>
+                {t('history.redactCancel')}
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                disabled={busy || selected.size === 0}
+                onClick={() => setConfirmingRedaction(true)}
+              >
+                {fill(t('history.redact'), '{count}', selected.size)}
+              </button>
+              <span className="hint">{fill(t('history.redactPick'), '{max}', MAX_REDACTION_TARGETS)}</span>
+            </>
+          )}
+        </div>
+      ) : null}
+
       {comparison ? (
         <section className="detail">
           <div className="bar">
@@ -215,7 +309,11 @@ const HistoryBody = () => {
               {t('common.close')}
             </button>
           </div>
-          <DiffView before={comparison.from.content} after={comparison.to.content} diff={comparison.diff} />
+          {comparison.diff ? (
+            <DiffView before={comparison.from.content} after={comparison.to.content} diff={comparison.diff} />
+          ) : (
+            <p className="hint">{t('history.redactedCompare')}</p>
+          )}
         </section>
       ) : null}
 
@@ -229,7 +327,11 @@ const HistoryBody = () => {
               {t('common.close')}
             </button>
           </div>
-          <Markdown text={viewing.content} />
+          {viewing.redactedAt ? (
+            <p className="hint">{t('history.redactedBody')}</p>
+          ) : (
+            <Markdown text={viewing.content} />
+          )}
         </section>
       ) : null}
 
@@ -239,6 +341,16 @@ const HistoryBody = () => {
         {entries.map((entry, i) => (
           <li key={`${entry.entry}-${entry.revisionId ?? entry.commentSk ?? ''}-${entry.at}-${i}`}>
             <div className="row wrap hint">
+              {isAdmin ? (
+                <RedactPick
+                  entry={entry}
+                  currentRevisionId={currentRevisionId}
+                  selected={selected}
+                  full={full}
+                  busy={busy}
+                  onToggle={toggle}
+                />
+              ) : null}
               <span className="badge">
                 {t(
                   entry.entry === 'revision'
@@ -250,12 +362,20 @@ const HistoryBody = () => {
               </span>
               <time>{formatMoment(entry.at, locale)}</time>
               <Byline actorId={entry.createdByActorId} agent={entry.createdByAgent} />
+              {entry.entry === 'revision' && entry.revisionId === currentRevisionId ? (
+                <span className="badge">{t('history.current')}</span>
+              ) : null}
             </div>
+            {entry.redactedAt ? <Redacted at={entry.redactedAt} by={entry.redactedByActorId} /> : null}
             {entry.entry === 'revision' && entry.revisionId ? (
               <div className="row wrap">
-                <span>
-                  {entry.title} <span className="hint">({entry.type}, {entry.contentBytes ?? 0} bytes)</span>
-                </span>
+                {entry.redactedAt ? (
+                  <span className="hint">({entry.type})</span>
+                ) : (
+                  <span>
+                    {entry.title} <span className="hint">({entry.type}, {entry.contentBytes ?? 0} bytes)</span>
+                  </span>
+                )}
                 <button type="button" disabled={busy} onClick={() => void open(entry.revisionId!, entry.at)}>
                   {t('history.open')}
                 </button>
@@ -281,8 +401,11 @@ const HistoryBody = () => {
             ) : null}
             {entry.entry === 'comment' ? (
               <>
-                {entry.status === 'inactive' ? <span className="badge">{t('history.hidden')}</span> : null}
-                <Markdown text={entry.body ?? ''} />
+                {/* A redacted comment is inactive too, but not merely hidden: no text is left to show again. */}
+                {entry.status === 'inactive' && !entry.redactedAt ? (
+                  <span className="badge">{t('history.hidden')}</span>
+                ) : null}
+                {entry.redactedAt ? null : <Markdown text={entry.body ?? ''} />}
                 {entry.postedWithRevisionId ? (
                   <PostedWith
                     revisionId={entry.postedWithRevisionId}
@@ -304,6 +427,61 @@ const HistoryBody = () => {
       </ul>
       <ListFooter listing={history} />
     </Chrome>
+  )
+}
+
+/**
+ * A placeholder filled by a function, not a replacement string, so a `$` in
+ * the value is never read as a pattern (see `confirmText`).
+ */
+const fill = (template: string, name: string, value: string | number): string =>
+  template.replace(name, () => String(value))
+
+/**
+ * An administrator's choice of one row to redact, for a row that may be: a
+ * past revision or a comment, not redacted already. Nothing for any other.
+ */
+const RedactPick = ({
+  entry,
+  currentRevisionId,
+  selected,
+  full,
+  busy,
+  onToggle,
+}: {
+  entry: Entry
+  currentRevisionId: string | null
+  selected: ReadonlySet<string>
+  full: boolean
+  busy: boolean
+  onToggle: (key: string) => void
+}) => {
+  const t = useT()
+  const key = redactionKey(entry)
+  if (key === null || !canRedact(entry, currentRevisionId)) return null
+  const chosen = selected.has(key)
+  return (
+    <label className="pick">
+      <input type="checkbox" checked={chosen} disabled={busy || (full && !chosen)} onChange={() => onToggle(key)} />
+      {t('history.redactSelect')}
+    </label>
+  )
+}
+
+/**
+ * Who redacted a revision or a comment, and when (#231): all that is kept of
+ * what it said. Shown apart from "hidden", which can be undone and keeps the text.
+ */
+const Redacted = ({ at, by }: { at: string; by?: string | null }) => {
+  const t = useT()
+  const locale = useLocale()
+  return (
+    <div className="row wrap hint">
+      <span className="badge inactive">{t('history.redacted')}</span>
+      <span>{t('history.redactedBy')}</span>
+      <Byline actorId={by} />
+      <time>{formatMoment(at, locale)}</time>
+    </div>
   )
 }
 

@@ -30,6 +30,7 @@ import {
   KEYWORD_BATCH_ACTIONS,
   MAX_COMMENT_BYTES,
   MAX_PAGE_CONTENT_BYTES,
+  MAX_REDACTION_TARGETS,
   MAX_TRANSACT_ACTIONS,
   TALLY_CHUNK_ITEMS,
   WORKSPACE_ID,
@@ -60,6 +61,7 @@ import {
   wsUpdatedSk,
   titleProblem,
 } from '../../shared/keys'
+import type { RedactionCaller } from '../../shared/decisions'
 import { keywordStatIndexKeys } from '../../shared/keyword-stats'
 import { extractKeywords, keywordRefusal } from '../../shared/wikitext'
 import { isCollision, isItemCollision, retryingCollisions } from './conflict'
@@ -84,9 +86,10 @@ export type Action = NonNullable<TransactWriteCommandInput['TransactItems']>[num
  * again and decide again. `nameTaken` is a document title some other page
  * already answers to, which reading again will not change. `gone` is a page
  * that was deleted, `notFound` one that never was, and `importing` an import
- * restoring the workspace.
+ * restoring the workspace. `forbidden` is a caller this operation is not for:
+ * only redaction (#231) is held to more than an active membership.
  */
-export type PageRefusalCode = 'invalid' | 'conflict' | 'nameTaken' | 'notFound' | 'gone' | 'importing'
+export type PageRefusalCode = 'invalid' | 'conflict' | 'nameTaken' | 'notFound' | 'gone' | 'importing' | 'forbidden'
 
 export class PageRefusal extends Error {
   constructor(
@@ -105,7 +108,19 @@ export class PageRefusal extends Error {
  * call site, every action carries its role, and the first one whose condition
  * failed says what happened.
  */
-export type Role = 'revision' | 'page' | 'newName' | 'oldName' | 'event' | 'comment' | 'keywordStat'
+export type Role =
+  | 'revision'
+  | 'page'
+  | 'newName'
+  | 'oldName'
+  | 'event'
+  | 'comment'
+  | 'keywordStat'
+  // Redaction's checks (#231): who asks, with which key, and that no transfer holds the workspace.
+  | 'member'
+  | 'apiKey'
+  | 'workspace'
+  | 'audit'
 export type Step = { role: Role; action: Action }
 
 /**
@@ -290,6 +305,28 @@ const NOT_BACKWARDS = '(attribute_not_exists(updatedAt) OR updatedAt <= :now)'
 /** The time a write uses: the clock, or the page's own time if that is later. */
 const notBefore = (clock: string, updatedAt: string | undefined): string =>
   updatedAt !== undefined && updatedAt > clock ? updatedAt : clock
+
+/**
+ * A redaction's time (#231): the clock, or a millisecond past the page's own
+ * time if the clock is not already later.
+ *
+ * `notBefore` lets a write keep the page's time, and so its `wsUpdatedSk`,
+ * when it lands in the same millisecond or the clock has stepped back; a
+ * reader of `get_updates` whose cursor is that very row (`> since`) would then
+ * not hear of it. For an edit that is a known edge; for a redaction it is the
+ * notice a reader keeping a copy gets, so the page's own row always moves.
+ * Held in the transaction by `STRICTLY_FORWARD`. It does not order this row
+ * after another page's written by a clock that runs ahead, or one an index has
+ * not caught up with: the feed is time-ordered, not a sequence.
+ */
+export const strictlyAfter = (clock: string, updatedAt: string | undefined): string => {
+  if (updatedAt === undefined || clock > updatedAt) return clock
+  const at = Date.parse(updatedAt)
+  return Number.isNaN(at) ? clock : new Date(at + 1).toISOString()
+}
+
+/** `NOT_BACKWARDS`, but never the same time either: what makes `strictlyAfter` hold. */
+const STRICTLY_FORWARD = '(attribute_not_exists(updatedAt) OR updatedAt < :now)'
 
 /**
  * How a write refused by its time alone is told apart from a real conflict.
@@ -549,8 +586,9 @@ const LIVE = 'attribute_not_exists(deletedAt) AND attribute_not_exists(purgeStat
  * comment changed underneath. A counter that only ever goes up cannot come back
  * to a value it had, so two equal readings mean nothing committed between them.
  *
- * Added by all seven transactions that carry a `page` step — create, edit,
- * status, comment, hide, restore, delete — and by nothing else. The keyword
+ * Added by all eight transactions that carry a `page` step — create, edit,
+ * status, comment, hide, restore, delete and redact (#231) — and by nothing
+ * else. The keyword
  * catch-up leaves it alone: it writes `indexedRevisionId` and the posting rows,
  * neither of which an archive carries, so reading across one is harmless. A
  * row written before this existed has none, which counts as zero.
@@ -1027,7 +1065,10 @@ export const restoreSteps = (args: { pageId: string; commentSk: string; who: Who
           ' REMOVE hiddenByActorId, hiddenAt, resolvedRevisionId',
         // Inactive, and a comment. The first is what makes showing twice count
         // once; an event was never active, so there is nothing to show again.
-        ConditionExpression: 'attribute_exists(commentSk) AND kind = :comment AND #status = :inactive',
+        // And not redacted (#231): its body is gone, and an empty comment
+        // shown again would read as one somebody posted saying nothing.
+        ConditionExpression:
+          'attribute_exists(commentSk) AND kind = :comment AND #status = :inactive AND attribute_not_exists(redactedAt)',
         ExpressionAttributeNames: { '#status': 'status' },
         ExpressionAttributeValues: {
           ':active': 'active',
@@ -2048,6 +2089,9 @@ export const restoreComments = async (
           if (textOf(item, 'kind') !== 'comment') {
             return new PageRefusal('invalid', `${sk} is an event, not a comment, and is never shown`)
           }
+          if (textOf(item, 'redactedAt') !== undefined) {
+            return new PageRefusal('invalid', `${sk} was redacted: its body is gone, and it cannot be shown again`)
+          }
           return new PageRefusal('conflict', ALREADY_ACTIVE)
         },
       )
@@ -2106,4 +2150,436 @@ export const deletePage = async (
     page.type === 'document' ? [page.normalizedTitle] : [],
   )
   return { pageId: page.pageId, revisionId, updatedAt: now, indexed }
+}
+
+// ---------------------------------------------------------------------------
+// Redaction (#231)
+// ---------------------------------------------------------------------------
+
+/**
+ * The past revisions and comments one redaction names, deduplicated and held
+ * to `MAX_REDACTION_TARGETS` together.
+ *
+ * Refused before anything is read: a call naming nothing has nothing to do,
+ * and one naming more than the limit is more likely a mistake than a need.
+ * Naming the same one twice is the same request, and is counted once.
+ */
+export const redactionTargets = (args: {
+  revisionIds?: readonly (string | null)[] | null
+  commentSks?: readonly (string | null)[] | null
+}): { revisionIds: string[]; commentSks: string[] } => {
+  const named = (values: readonly (string | null)[] | null | undefined, what: string): string[] => {
+    const kept = new Set<string>()
+    for (const value of values ?? []) {
+      if (typeof value !== 'string' || value.trim() === '') throw new PageRefusal('invalid', `a ${what} is empty`)
+      kept.add(value)
+    }
+    return [...kept]
+  }
+  const revisionIds = named(args.revisionIds, 'revisionId')
+  const commentSks = named(args.commentSks, 'commentSk')
+  const total = revisionIds.length + commentSks.length
+  if (total === 0) {
+    throw new PageRefusal('invalid', 'name at least one past revision (revisionIds) or comment (commentSks) to redact')
+  }
+  if (total > MAX_REDACTION_TARGETS) {
+    throw new PageRefusal(
+      'invalid',
+      `one redaction may name at most ${MAX_REDACTION_TARGETS} revisions and comments together; this one names` +
+        ` ${total}. Redact them in several calls`,
+    )
+  }
+  return { revisionIds, commentSks }
+}
+
+/** Who a redaction is checked as, inside its own transaction. */
+export type Redactor = { actorId: string; caller: RedactionCaller }
+
+/** A comment about to be redacted, with the status it was read in — which the transaction holds. */
+export type RedactedComment = { commentSk: string; status: PageStatus }
+
+/**
+ * One redaction, as one transaction: who asks, with which key, that no
+ * transfer holds the workspace, the page, every revision and comment named,
+ * and the audit row — or, with nothing left to redact, the checks alone.
+ *
+ * **The checks are inside, not before.** A demotion, a ban or a revoked key
+ * landing between a look and the write would otherwise let a redaction
+ * through that its caller could no longer make, and a redaction cannot be
+ * taken back. So the `Member` row must still say active administrator, the
+ * key — for an agent — must still be unrevoked, unexpired and that member's,
+ * and the `Workspace` row must still have no transfer: an export's archive is
+ * a copy of the history, and a redaction made while one is held would leave
+ * what it removed in the copy. This is the one page transaction that names
+ * the `Workspace` row (see `importGate` for why the others do not); a
+ * redaction is rare enough that what it collides with is retried.
+ *
+ * **The page is one action**, whatever is redacted: one transaction may name
+ * a row once, so the count of active comments goes down by the number of
+ * active ones redacted in the same update that holds the revisions named are
+ * none of them current. It moves up the feed as every other change does, so a
+ * reader keeping a copy hears that something in this page's history changed;
+ * that does not reach a copy already taken.
+ *
+ * **A revision keeps who and when, and loses what it said**: its body and
+ * title become empty and its size zero. Its type, its parent and its place in
+ * the history stay, so the history still reads in order. A comment becomes
+ * inactive with an empty body, and leaves `byPageActive`. Each holds that it
+ * is not already redacted, and a comment the status it was read in, so a hide
+ * landing in between is counted once rather than twice.
+ *
+ * The audit row says who, when, which page and how many — never a body, a
+ * title or the key.
+ */
+export const redactSteps = (args: {
+  pageId: string
+  /** Whether the page was read deleted: a deleted page has no listing keys to move. */
+  deleted: boolean
+  revisionIds: readonly string[]
+  comments: readonly RedactedComment[]
+  redactor: Redactor
+  now: string
+  /** The clock, unadjusted by the page's own time: what a key's expiry is compared with. */
+  clock: string
+  eventId: string
+}): Step[] => {
+  const { pageId, now, redactor } = args
+  const key = workspacePageId(WORKSPACE_ID, pageId)
+  const checks: Step[] = [
+    {
+      role: 'member',
+      action: {
+        ConditionCheck: {
+          TableName: table('MEMBER_TABLE'),
+          Key: { workspaceId: WORKSPACE_ID, memberId: redactor.actorId },
+          ConditionExpression: '#role = :admin AND #status = :active',
+          ExpressionAttributeNames: { '#role': 'role', '#status': 'status' },
+          ExpressionAttributeValues: { ':admin': 'admin', ':active': 'active' },
+        },
+      },
+    },
+    ...(redactor.caller.via === 'key'
+      ? [
+          {
+            role: 'apiKey',
+            action: {
+              ConditionCheck: {
+                TableName: table('API_KEY_TABLE'),
+                Key: { tokenHash: redactor.caller.tokenHash },
+                // No `ReturnValuesOnConditionCheckFailure`: the row is the
+                // key's, and nothing of it belongs in an error.
+                ConditionExpression:
+                  'attribute_exists(tokenHash) AND attribute_not_exists(revokedAt) AND memberId = :actor' +
+                  ' AND (attribute_not_exists(expiresAt) OR expiresAt > :clock)',
+                ExpressionAttributeValues: { ':actor': redactor.actorId, ':clock': args.clock },
+              },
+            },
+          } satisfies Step,
+        ]
+      : []),
+    {
+      role: 'workspace',
+      action: {
+        ConditionCheck: {
+          TableName: table('WORKSPACE_TABLE'),
+          Key: { workspaceId: WORKSPACE_ID },
+          ConditionExpression: 'attribute_exists(workspaceId) AND attribute_not_exists(transferId)',
+          ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
+        },
+      },
+    },
+  ]
+  if (args.revisionIds.length === 0 && args.comments.length === 0) return checks
+
+  const active = args.comments.filter((comment) => comment.status === 'active').length
+  const current = args.revisionIds.map((_, index) => `:r${index}`)
+  // `historyRedactedAt` is what tells a read of this page's history that a
+  // copy in an index may still hold what was removed (`historyRedacted` in
+  // page-reads.ts). It is set in the transaction that removes it, so a strong
+  // read of the page that does not see it was made before the removal.
+  const set = [
+    'updatedAt = :now',
+    'wsUpdatedSk = :wsSk',
+    'historyRedactedAt = :now',
+    ...(args.deleted ? [] : ['typeStatusSk = :tsSk']),
+  ]
+  const values: Record<string, unknown> = {
+    ':now': now,
+    ':wsSk': wsUpdatedSk(now, pageId),
+    ...(args.deleted ? {} : { ':tsSk': pageTypeStatusSk(now, pageId) }),
+    ':one': 1,
+    ...(active > 0 ? { ':minus': -active } : {}),
+    ...Object.fromEntries(args.revisionIds.map((revisionId, index) => [`:r${index}`, revisionId])),
+  }
+  const marked = { ':now': now, ':actor': redactor.actorId, ':empty': '' }
+
+  return [
+    ...checks,
+    {
+      role: 'page',
+      action: {
+        Update: {
+          TableName: table('PAGE_TABLE'),
+          Key: pageKey(pageId),
+          UpdateExpression:
+            `SET ${set.join(', ')} ADD ` + (active > 0 ? 'activeCommentCount :minus, ' : '') + COUNT_WRITE,
+          // A live page is held live, so a deletion landing in between is read
+          // again rather than given a listing key it no longer has.
+          ConditionExpression:
+            `attribute_exists(pageId) AND ${args.deleted ? 'attribute_not_exists(purgeState)' : LIVE}` +
+            ` AND ${STRICTLY_FORWARD}` +
+            (current.length > 0 ? ` AND NOT (currentRevisionId IN (${current.join(', ')}))` : ''),
+          ExpressionAttributeValues: values,
+          ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
+        },
+      },
+    },
+    ...args.revisionIds.map(
+      (revisionId): Step => ({
+        role: 'revision',
+        action: {
+          Update: {
+            TableName: table('PAGE_REVISION_TABLE'),
+            Key: { workspacePageId: key, revisionId },
+            UpdateExpression:
+              'SET content = :empty, title = :empty, contentBytes = :zero, redactedAt = :now,' +
+              ' redactedByActorId = :actor',
+            // There, and not already redacted. Its key is in this page's
+            // partition, so another page's revision is never reached.
+            ConditionExpression: 'attribute_exists(revisionId) AND attribute_not_exists(redactedAt)',
+            ExpressionAttributeValues: { ...marked, ':zero': 0 },
+          },
+        },
+      }),
+    ),
+    ...args.comments.map(
+      (comment): Step => ({
+        role: 'comment',
+        action: {
+          Update: {
+            TableName: table('COMMENT_TABLE'),
+            Key: { workspacePageId: key, commentSk: comment.commentSk },
+            UpdateExpression:
+              'SET body = :empty, #status = :inactive, redactedAt = :now, redactedByActorId = :actor' +
+              ' REMOVE activeCommentPk',
+            ConditionExpression:
+              'attribute_exists(commentSk) AND kind = :comment AND #status = :read AND attribute_not_exists(redactedAt)',
+            ExpressionAttributeNames: { '#status': 'status' },
+            ExpressionAttributeValues: {
+              ...marked,
+              ':inactive': 'inactive',
+              ':comment': 'comment',
+              ':read': comment.status,
+            },
+          },
+        },
+      }),
+    ),
+    {
+      role: 'audit',
+      action: {
+        Put: {
+          TableName: table('AUDIT_EVENT_TABLE'),
+          Item: {
+            workspaceId: WORKSPACE_ID,
+            eventSk: `${now}#${args.eventId}`,
+            eventId: args.eventId,
+            occurredAt: now,
+            actorId: redactor.actorId,
+            action: 'redact',
+            objectId: pageId,
+            note: redactionNote(args.revisionIds.length, args.comments.length),
+            __typename: 'AuditEvent',
+          },
+          ConditionExpression: 'attribute_not_exists(eventSk)',
+        },
+      },
+    },
+  ]
+}
+
+/** What the audit row says was redacted: how many of each, and nothing they said. */
+export const redactionNote = (revisions: number, comments: number): string =>
+  `redacted ${revisions} past revision${revisions === 1 ? '' : 's'} and ${comments}` +
+  ` comment${comments === 1 ? '' : 's'}`
+
+/** What a redaction did. `alreadyRedacted` counts the ones named that had been, and were left as they were. */
+export type RedactionResult = {
+  pageId: string
+  redactedRevisionIds: string[]
+  redactedCommentSks: string[]
+  alreadyRedacted: number
+}
+
+/** How a redaction that lost a race on what it read is told apart from a refusal, and read again. */
+const RACED = "this page's history changed while the redaction was on its way; send it again"
+
+const currentRefused = (revisionId: string): PageRefusal =>
+  new PageRefusal(
+    'invalid',
+    `${revisionId} is this page's current revision, which a redaction never touches: edit the page first,` +
+      ' so that what it says is in a past revision, and then redact that one',
+  )
+
+/**
+ * Redacts past revisions and comments of one page (#231), all of them or none.
+ *
+ * Every target is read first, strongly: a revision that is the page's current
+ * one is refused — edit the page first — and so is one this page does not
+ * have, a comment it does not have, and an event, which records a status
+ * change rather than anything somebody said. One already redacted is left as
+ * it is and counted, so asking again after an answer that was lost is not an
+ * error; when every one named already is, nothing is written, but the caller
+ * is still checked.
+ *
+ * Then `redactSteps`, in one transaction. A target whose state moved after it
+ * was read — a hide, a second redaction, the page's time moving on — is read
+ * again and decided again, up to `CLOCK_ATTEMPTS` times in all, as an edit
+ * refused by time alone is. What the checks refuse is said: `forbidden` for a
+ * caller who is not (any more) an active administrator, or whose key is no
+ * longer valid — without saying which of revoked, expired or another
+ * member's — and `importing` or `conflict` for a transfer holding the
+ * workspace. A deleted page's past revisions may be redacted; a page being
+ * purged is `gone`.
+ *
+ * Keyword rows are not touched, and need not be: they are the current
+ * revision's, which a redaction never is.
+ */
+export const redactPageHistory = async (
+  client: DynamoDBDocumentClient,
+  args: {
+    pageId: string
+    revisionIds?: readonly (string | null)[] | null
+    commentSks?: readonly (string | null)[] | null
+    now?: string
+  } & Redactor,
+): Promise<RedactionResult> => {
+  const targets = redactionTargets(args)
+  const named = new Set(targets.revisionIds)
+  const gate = importGate(client)
+  const partition = workspacePageId(WORKSPACE_ID, args.pageId)
+
+  for (let attempt = 1; ; attempt += 1) {
+    const { Item: page } = await client.send(
+      new GetCommand({ TableName: table('PAGE_TABLE'), Key: pageKey(args.pageId), ConsistentRead: true }),
+    )
+    if (!page) throw new PageRefusal('notFound', `no page has the id ${args.pageId}`)
+    if (page.purgeState !== undefined) throw new PageRefusal('gone', 'this page is being purged')
+    const currentRevisionId = String(page.currentRevisionId)
+    if (named.has(currentRevisionId)) throw currentRefused(currentRevisionId)
+
+    const [revisions, comments] = await Promise.all([
+      Promise.all(
+        targets.revisionIds.map(async (revisionId) => {
+          const { Item } = await client.send(
+            new GetCommand({
+              TableName: table('PAGE_REVISION_TABLE'),
+              Key: { workspacePageId: partition, revisionId },
+              ProjectionExpression: 'revisionId, redactedAt',
+              ConsistentRead: true,
+            }),
+          )
+          if (!Item) throw new PageRefusal('notFound', `this page has no revision ${revisionId}`)
+          return { revisionId, redacted: Item.redactedAt !== undefined }
+        }),
+      ),
+      Promise.all(
+        targets.commentSks.map(async (commentSk) => {
+          const { Item } = await client.send(
+            new GetCommand({
+              TableName: table('COMMENT_TABLE'),
+              Key: { workspacePageId: partition, commentSk },
+              ProjectionExpression: 'commentSk, kind, #status, redactedAt',
+              ExpressionAttributeNames: { '#status': 'status' },
+              ConsistentRead: true,
+            }),
+          )
+          if (!Item) throw new PageRefusal('notFound', `this page has no comment ${commentSk}`)
+          if (Item.kind !== 'comment') {
+            throw new PageRefusal('invalid', `${commentSk} is an event, a status change, and has nothing to redact`)
+          }
+          return { commentSk, status: Item.status as PageStatus, redacted: Item.redactedAt !== undefined }
+        }),
+      ),
+    ])
+
+    const revisionIds = revisions.filter((revision) => !revision.redacted).map((revision) => revision.revisionId)
+    const toRedact = comments
+      .filter((comment) => !comment.redacted)
+      .map((comment) => ({ commentSk: comment.commentSk, status: comment.status }))
+    const alreadyRedacted = revisions.length + comments.length - revisionIds.length - toRedact.length
+    const clock = args.now ?? new Date().toISOString()
+    const now = strictlyAfter(clock, typeof page.updatedAt === 'string' ? page.updatedAt : undefined)
+
+    try {
+      await sendSteps(
+        client,
+        gate,
+        redactSteps({
+          pageId: args.pageId,
+          deleted: page.deletedAt !== undefined,
+          revisionIds,
+          comments: toRedact,
+          redactor: { actorId: args.actorId, caller: args.caller },
+          now,
+          clock,
+          eventId: newId(),
+        }),
+        'redact the history',
+        (role, item) => {
+          if (role === 'member' || role === 'apiKey') {
+            console.log(
+              JSON.stringify({ event: 'page.redact_forbidden', pageId: args.pageId, actorId: args.actorId, check: role }),
+            )
+            return role === 'member'
+              ? new PageRefusal('forbidden', 'only an active administrator of this workspace can redact history')
+              : new PageRefusal('forbidden', 'the API key is no longer valid')
+          }
+          if (role === 'workspace') {
+            const held = heldTransfer(item)
+            if (held?.transferKind === 'import') return new PageRefusal('importing', importInProgressMessage(held))
+            return new PageRefusal(
+              'conflict',
+              `${held ? `${held.transferKind ?? 'transfer'} ${held.transferId}` : 'a transfer'} holds this workspace:` +
+                ' its archive is a copy of the history, and a redaction now would leave what it removes in that' +
+                ' copy. Redact once it has been released',
+            )
+          }
+          if (role === 'page') {
+            if (!item) return new PageRefusal('notFound', `no page has the id ${args.pageId}`)
+            if (item.purgeState !== undefined) return new PageRefusal('gone', 'this page is being purged')
+            const current = textOf(item, 'currentRevisionId')
+            if (current !== undefined && named.has(current)) return currentRefused(current)
+          }
+          return new PageRefusal('conflict', RACED)
+        },
+      )
+    } catch (error) {
+      if (error instanceof PageRefusal && error.message === RACED && attempt < CLOCK_ATTEMPTS) {
+        console.log(JSON.stringify({ event: 'page.redact_raced', pageId: args.pageId, attempt }))
+        continue
+      }
+      throw error
+    }
+
+    const result: RedactionResult = {
+      pageId: args.pageId,
+      redactedRevisionIds: revisionIds,
+      redactedCommentSks: toRedact.map((comment) => comment.commentSk),
+      alreadyRedacted,
+    }
+    // Who and how many, never what was said, and never the key.
+    console.log(
+      JSON.stringify({
+        event: 'page.redacted',
+        pageId: args.pageId,
+        actorId: args.actorId,
+        via: args.caller.via,
+        revisions: result.redactedRevisionIds.length,
+        comments: result.redactedCommentSks.length,
+        alreadyRedacted,
+      }),
+    )
+    return result
+  }
 }
