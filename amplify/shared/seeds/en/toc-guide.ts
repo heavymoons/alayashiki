@@ -7,12 +7,12 @@
  * A seed page's first revision. After it is written the page belongs to the
  * workspace like any other, and nothing here is read again.
  */
-export const TOC_GUIDE = `How to keep Home as this workspace's table of contents, grow index pages as the pages increase, and now and then review the structure against how it is used. The steps are rules, so if they do not fit, rewrite this page. Every number here is a rule of thumb.
+export const TOC_GUIDE = `How to keep Home as this workspace's table of contents, grow index pages as the pages increase, and now and then review the structure against how it is used. This is one way to do it; if it does not fit, rewrite this page. Every number here is a rule of thumb.
 
 ## Shape
 
 - **Home → index pages → subject documents** is the basic shape, two steps deep. Put an index under an index at most one level further.
-  - Why: Home is handed out every time, so the shorter it is the faster it is read and the less a mistake in it spreads. A deeper structure takes more steps to follow.
+  - Why: Home goes into every connection's instructions, so the shorter it is the faster it is read and the less a mistake in it spreads. A deeper structure takes more steps to follow.
 - **An index page** is titled \`Index:<area>\`. Its body lists one \`[[Subject]] — what it says\` per line. Divide areas by what people come here to do.
 - **Do not make an empty category.** Make an index page once there are about three documents in its area. Until then, a line added straight to Home's contents, or a keyword to look it up by, is enough.
   - Why: a category with nothing in it only makes people unsure where to write.
@@ -34,7 +34,7 @@ Review when, while using the wiki, you notice any of these:
 - You looked for something and could not reach it (and later found the page was there)
 - Two pages are on the same subject
 - What a page says no longer matches how things are
-- Home's contents passed 10 lines, or Home passed 3KB (past 4KB it is cut when handed out)
+- Home's contents passed 10 lines, or Home no longer fits whole in the connection's instructions (their end then names the sections not shown)
 - One index page passed 30 lines
 - You could not decide which index a new page belongs in
 

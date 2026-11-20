@@ -270,8 +270,10 @@ const hintFor = async (caller: ToolContext, callMs = REORGANISE_HINT_CALL_MS): P
  * Seeding first, and awaited, because the `Home` read depends on it; then the
  * other reads side by side, each catching its own failure so that the others
  * still reach the session. `renderInstructions` puts them in their order —
- * identity, the rules in short, Home, open issues, shared skills — inside what
- * a client keeps (#216), and says in one line whatever could not be read.
+ * identity, what the server does and what that asks, open issues, shared
+ * skills, the offer to reorganise when there is one, Home —
+ * inside what a client keeps (#216), and says in one line whatever could not
+ * be read. Nothing about how to use the workspace: that is Home's (#221).
  *
  * Exported so a test can drive all of it through the boundary it actually
  * crosses — the AppSync call — rather than re-assembling the parts itself and

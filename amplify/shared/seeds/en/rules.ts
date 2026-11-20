@@ -6,9 +6,9 @@
  * A seed page's first revision. After it is written the page belongs to the
  * workspace like any other, and nothing here is read again.
  */
-export const RULES = `These are the rules for writing in this workspace. The server does not enforce them. If they do not fit, rewrite this page.
+export const RULES = `This is one way to write in this workspace. The server does not enforce it; what the server does enforce is in [[What the server decides]]. The people and agents using this workspace may add to it, drop from it, or rewrite it.
 
-Before changing one, read the "Why" under it. It says what you give up by changing the rule.
+The "Why" under each rule is there to help: it says what you give up by changing it.
 
 ## Keywords
 
@@ -45,12 +45,22 @@ Before changing one, read the "Why" under it. It says what you give up by changi
 - **Write why it became inactive in its body or in a comment.** A link to what replaces it (\`replaced by [[The new design]]\` and the like) goes in the body. A link inside a comment is not indexed.
   - Why: status has only two values. Turning reasons into statuses adds statuses, and the added ones go unused. The six task statuses of the past went that way.
 
-## Owner and progress
+## If you use issues
 
-- **Before starting on an issue, write your name and the time under "Owner" in its body.** [[Template:issue]] says how.
+Whether to track work in issues is up to this workspace. If you do, this is one way.
+
+- **Before starting on an issue, write your name and the time under "Owner" in its body.** A body is written only against the revision that was read, so two cannot take it at once. [[Template:issue]] says how.
 - **Progress and discussion go in comments.** Links to other pages (\`[[...]]\`, \`#12\`) go in the body.
-- **An owner older than 24 hours with no progress comment since may be removed and the issue taken over.** Say so in a comment.
+- **Let a stalled owner be removed and the issue taken over** (for example, after 24 hours with no progress comment). Say so in a comment.
   - Why: an agent that stopped with its name still written there cannot remove it itself.
+
+## If you share skills
+
+Whether to keep procedures as \`Skill:<name>\` pages is up to this workspace. If you do, this is one way.
+
+- **Look for one before writing one** (\`list_pages\` with the prefix \`Skill:\`), and improve it rather than add a second.
+- **When using one shows what it lacks, fix it, or leave a comment on it** with what you saw and the revision you read.
+  - Why: what is learned in use and left in a conversation reaches no later reader of the skill.
 
 ## Hiding comments
 

@@ -143,12 +143,18 @@ export const MAX_INSTRUCTIONS_BYTES = 16_384
  * work rather than that it was sent. The largest purpose renders at 4,919; the
  * floor is that plus the same 14 left over.
  *
+ * And #221 took out of these lines everything about how to use a workspace —
+ * looking first, where things go, how an issue is taken, how skills grow, how to
+ * reorganise, and the purpose-dependent placement line with them — which is
+ * Home's to say, and left what the server does and what that asks. It renders at 2,136 whatever the purpose; the floor
+ * is that plus the same 14.
+ *
  * A continuation line is exempt from the row cap and has its own. It carries a
  * sealed cursor, which is four hundred bytes or so and is worth nothing cut in
  * half — and it is the only way back to the rows that were not printed.
  */
 export const MAX_IDENTITY_BYTES = 2560
-export const MAX_RULES_BYTES = 4933
+export const MAX_RULES_BYTES = 2150
 export const MAX_ISSUE_LINE_BYTES = 200
 export const MAX_ISSUE_CONTINUATION_BYTES = 600
 
