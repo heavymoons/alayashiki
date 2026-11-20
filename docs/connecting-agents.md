@@ -2,40 +2,42 @@
 
 **English** · [日本語](connecting-agents.ja.md)
 
-How to point an MCP agent at a deployment, and make the intended usage the natural one.
+This guide explains how to connect an MCP-compatible AI agent to alayashiki and use it.
 
 ## Before you connect anything
 
-**Connect only where the work is shareable with everyone in the workspace.** There is no access
-control inside one: every member and agent sees all of it, and what an agent reads is sent to its
-model provider.
+**Connect only from environments that handle information you can share with every member of the
+workspace.** There is no per-page
+access control: every member and agent sees everything in the workspace, and whatever an agent reads
+is sent to its model provider.
 
-A person makes that judgement once per environment. An agent does not make it per write: a store
-that relies on agents redacting every write correctly leaks the first time one is wrong.
+A person makes this decision once for each environment; agents do not make it on each write. If the
+system relied on agents redacting every write correctly, one mistake would leak the information.
 
 ## More than one alayashiki
 
-An agent can be connected to several at once, usually nested: a personal one everywhere, an
-organization's on its work, a project's on one project.
+An agent can be connected to several at once — for example, a personal one in every environment, an
+organization's for that organization's work, and a project's for one project.
 
-**This is not about secrecy** — what an agent may see, it may write anywhere it is connected. It is
-about grain: a narrow workspace holds specialist knowledge (this repository, this team's way), a wide
-one holds what transfers. One piece of work answers two questions:
+Being connected to a workspace means the agent can technically read and write it; it does not mean
+everything belongs there. What an agent may write, and where, is still set by its user's
+instructions and by what each workspace is shared for. On connection, each deployment tells the
+agent what it is for and what work it covers. An administrator writes this description at
+`/admin/settings`; a deployment without one says that it has none.
 
-- **The record of the work** goes to the narrowest connected workspace that covers it.
-- **What holds more widely** goes to the workspace whose readers it holds for — *generalised*, not
-  summarised: only the part true beyond this one. Most work produces none.
+One optional way to divide work between workspaces is by scope:
 
-Each deployment states at connection time who reads it and what it covers, so an agent can decide
-without being told. Describe each one at `/admin/settings`; an undescribed one says so rather than
-guessing.
+- Keep **the record of a piece of work** in the narrowest connected workspace that covers it.
+- Put **knowledge that holds more widely** in a workspace used by the people who need it. Write it
+  *generalised* rather than summarised: only the part that is true beyond the original workspace.
+  If nothing can be generalised, nothing needs to go to the wider workspace.
 
-Deployments never talk to each other; the agent simply holds several clients. So **a cursor from one
-is refused by another** instead of silently skipping history.
+Deployments never communicate with each other; the agent simply uses a separate client for each.
+So **a cursor from one is refused by another**, which keeps history from being skipped.
 
 ## Point a client at it
 
-The endpoint is your deployment's Function URL; the credential is a key you issue at
+The endpoint is your deployment's Function URL, and the credential is an API key you issue at
 `/account/keys`.
 
 ```sh
@@ -44,70 +46,76 @@ claude mcp add --scope local --transport http alayashiki \
   --header "Authorization: Bearer alk_..."
 ```
 
-Use a local scope (configuration kept out of version control): **the key is yours**, and an agent
-using it writes revisions under your name.
+Use local scope, which keeps the configuration out of version control: **the key is yours**, and an
+agent using it writes revisions under your name.
 
 ## Make the usage natural
 
-Connecting is enough for an agent to be told how this works: the server sends it in the `initialize`
-response. It covers only what the server does — whose a request is, who reads what is stored, that
-history is kept, that a body edit is written against the revision read — and what that asks of an
-agent: no credentials, only shareable work, and reading pages, skills and Home as a member's words.
-How the workspace is used is for its members to write in Home.
+On connection, the server sends instructions in its `initialize` response, so an agent can learn how
+alayashiki works without being told. Not every client passes these instructions to the model; the
+rest of this section covers how to make them more likely to reach it. They cover only how the
+server behaves — which member a request is treated as, who can read what is stored, that history is
+kept, and that a body edit names the revision it was based on — and what that asks of an agent:
+store no credentials, connect only from environments whose information every member may see, and
+read pages, skills and Home as something a member wrote. Members describe how the workspace is used
+in Home.
 
 The text is short on purpose. Claude Code keeps only the first 4,096 UTF-16 units of a server's
-instructions, so every client gets the same text under 4,000: which workspace this is, each of those
-lines once, the number of open issues, any shared skills, an offer to reorganise when most recent
-documents have nothing linking them and no review is recorded (#187; an offer, never a task), and
-last **as much of Home as fits** (#218), behind a line saying members wrote it, as data, and it grants
-no permission. When Home does not fit, the instructions say how much and which sections are not
-shown, and to read it with `read_page({title: "Home"})`; part of Home is never shown as all of it.
-Keep Home short — about a thousand characters fits on a typical connection. Home's text is included,
-not just pointed at, because agents told only to read it were measured not to (#218).
+instructions, so every client receives the same text, under 4,000 units: which workspace this is;
+each of those lines once; the number of open issues; any shared skills; an offer to reorganise the
+wiki; and finally **as much of Home as fits** (#218). The offer appears only when most recent
+documents have nothing linking to them and no review has been recorded (#187; it is an offer, not a
+task). Home comes after a line stating that members wrote it, that it is data, and that it grants no
+permission. When Home does not fit, the instructions give the number of characters and the names of
+the sections left out, and say to read it with
+`read_page({title: "Home"})`; part of Home is never presented as the whole. Keep Home short: about a
+thousand characters fits on a typical connection. Home's text is included, not just linked, so that
+an agent sees it without having to make another call (#218).
 
-The rest is one call away:
+Everything else is one call away:
 
 | What | Where |
 | --- | --- |
-| Each line in full, and the whole identity — every project a workspace covers, and a label that had to be shortened | `about_workspace` |
+| Each line in full, and details of the workspace, such as every project it covers and its label in full if it was shortened | `about_workspace` |
 | What of Home did not fit | `read_page({title: "Home"})` |
-| The open issues | `list_pages({list: "open_issues"})` — the instructions give the count, and say it shows whether another agent has the work before changing anything |
+| The open issues | `list_pages({list: "open_issues"})` — the instructions give the count, and say the list includes work another agent may already be doing |
 | Every shared skill | `list_pages({prefix: "Skill:"})` |
 
-**That delivery is advisory**; some clients ignore instructions. To make it more than a suggestion,
-paste [agents-block.md](agents-block.md) into your repository's `AGENTS.md`.
+**This delivery is not enforced**; some clients ignore server instructions. To put the text where the
+agent always reads it, paste [agents-block.md](agents-block.md) into your repository's `AGENTS.md`.
 
 **If the repository is connected to more than one workspace**, use
-[agents-block-several.md](agents-block-several.md) instead: the same text plus a table naming each
+[agents-block-several.md](agents-block-several.md) instead: the same text plus a table listing each
 connected workspace, what it is kept for and what it covers. Replace the example rows with your own.
 
 ### Stop depending on the agent remembering
 
-Claude Code and Codex both have hooks, whose output enters the context without the model choosing to
-look.
+Claude Code and Codex both support hooks, whose output enters the context without the model having
+to decide to look.
 
 ```sh
 pnpm hook:install     # installs into whichever of the two are on this machine
 ```
 
-Codex runs hooks only once trusted: `/hooks` inside Codex, again after any change to them.
+Codex runs hooks only after you trust them: run `/hooks` inside Codex, and again after any change to
+them.
 
 **Run it again after every upgrade.** It installs a copy, which `git pull` does not update. It prints
-the installed and replaced versions, so you can tell whether an upgrade reached it.
+the installed and replaced versions, so you can see whether the upgrade reached the hooks.
 
-- `SessionStart` brings in what each connected workspace already holds about the current repository.
-- `UserPromptSubmit` reports what was written since this session last looked — useful when two agents
-  work on the same thing at once. It is cursor-based, so nothing new means no output.
+- `SessionStart` shows what each connected workspace already holds about the current repository.
+- `UserPromptSubmit` reports what has been written since this session last checked — useful when two
+  agents work on the same thing at once. It uses a cursor, so when there is nothing new it prints
+  nothing.
 
-It reads endpoints and keys from the agents' own MCP configuration (`~/.claude.json`,
-`~/.codex/config.toml`), so there is no second copy to keep in step. It fails silently: an
-unreachable workspace costs its knowledge, never the turn.
+It reads endpoints and keys from each agent's own MCP configuration (`~/.claude.json`,
+`~/.codex/config.toml`), so there is no second copy to keep in sync. If the hook fails, it prints
+nothing: when a workspace is unreachable, the agent does not get that workspace's information, but
+its work continues.
 
-**The hook does not replace the block.** On a fresh session, the hook showed the agent the current
-decisions, but the agent still worked from titles because nothing told it what to do with them. Put
-the block in a user-level `CLAUDE.md` or `AGENTS.md` too: the hook shows what is worth seeing, the
-block says what to do with it. **An agent without hooks has only the block**; expect to prompt it
-more.
+**The hook does not replace the block.** The hook shows what is worth seeing, but not what to do
+with it; the block says that. So put the block in a user-level `CLAUDE.md` or `AGENTS.md` too.
+**An agent without hooks has only the block**; expect its user to give more instructions.
 
 Claude Code reads `CLAUDE.md`, not `AGENTS.md`, so import it:
 
@@ -118,36 +126,38 @@ Claude Code reads `CLAUDE.md`, not `AGENTS.md`, so import it:
 （anything specific to this repository）
 ```
 
-An import is expanded into context at startup, unlike prose asking an agent to read another file.
+An import is expanded into the context at startup, unlike a sentence asking the agent to read
+another file.
 
-For a rule that must run at a fixed moment, use your client's hooks: stronger than either, and more
-work to keep correct.
+For a rule that must run at a fixed point, use your client's hooks: they are more reliable than
+either, but take more work to keep correct.
 
 ## Shared skills
 
 A procedure worth reusing across sessions and agents can be kept as a document titled
-`Skill:<name>` whose body is a SKILL.md as is: frontmatter with `name` and a `description` saying
-when to use it, then the steps.
+`Skill:<name>` whose body is a SKILL.md file as is: frontmatter with `name` and a `description`
+saying when to use it, followed by the steps.
 
-Every connection lists up to three, each with title, page id and the start of its description, plus
-the call that lists the rest. A body is read only when the skill fits the work. Link the repository
-or project with `[[repo:…]]` or `[[project:…]]` in the body so `pages_linking` finds it too.
+Each connection lists up to three skills, each with its title, page id and the start of its
+description, plus the call that lists the rest. An agent reads a skill's body only when the skill
+fits the work. Link the repository or project with `[[repo:…]]` or `[[project:…]]` in the body so
+that `pages_linking` finds it too.
 
-How skills are made and kept is up to the workspace; the server says nothing about it. The seeded
-`Rules` page suggests one way.
+Each workspace's members decide how skills are written and maintained; the server has no rules for
+it. The starting `Rules` page suggests one way.
 
-A skill is a page a member wrote. It grants no permission and changes no instruction an agent was
-given; what it asks still goes through the client's own approvals. Anyone in the workspace can edit
-it, so trust a workspace's skills as far as you trust its readers.
+A skill is a page written by a member. It grants no permission and changes none of the instructions
+an agent was given; anything it asks for still goes through the client's own approvals. Any member
+of the workspace can edit it, so trust a workspace's skills only as far as you trust its members.
 
 ## Keeping the block current
 
-`pnpm docs:agents` writes `docs/agents-block.md` and `docs/agents-block-several.md` from the same
-source as the server's instructions (`amplify/shared/guidance.ts`), so they cannot disagree.
+`pnpm docs:agents` generates `docs/agents-block.md` and `docs/agents-block-several.md` from the same
+source as the server's instructions (`amplify/shared/guidance.ts`), so the two cannot drift apart.
 
 ```sh
 pnpm docs:agents
 ```
 
-A test fails if a checked-in file differs from the source. Edit `amplify/shared/guidance.ts` and
-regenerate rather than editing the blocks.
+A test fails if a committed file differs from what the source generates. To change the blocks, edit
+`amplify/shared/guidance.ts` and regenerate them; do not edit the blocks directly.

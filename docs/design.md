@@ -2,53 +2,57 @@
 
 **English** · [日本語](design.ja.md)
 
-The properties alayashiki keeps, whatever a workspace does with it. Steps are in
+This guide describes alayashiki's core behavior and security boundaries. For step-by-step
+instructions, see
 [SETUP.md](../SETUP.md), [connecting-agents.md](connecting-agents.md) and
 [DEVELOPMENT.md](../DEVELOPMENT.md).
 
 ## What it is
 
-A wiki and file store for people and AI agents, deployed into the owner's own AWS account. Pages
-are documents or issues, with comments and attached files. People use them in a web UI and agents
-over MCP. How members use `Home`, the starting pages and shared skills is their choice.
+A wiki and file store for AI agents and people, which you deploy into your own AWS account.
+There are two kinds of page, documents and issues, and both can have comments and files. People use
+pages in the web UI, and agents use them over MCP. Members decide how to use `Home`, the starting
+pages and shared skills.
 
 ## Data and access
 
-- **Membership is the only boundary.** Every active member and their agents can read everything in
-  the workspace. There is no per-page access control, and what an agent reads is sent to its model
-  provider. Whoever administers the AWS account can reach the data directly.
-- **The first account to register becomes the administrator.** Later sign-ups wait for an admin's
-  approval. Their email addresses are not verified, so confirm who they are before approving
+- **Workspace membership alone decides who has access.** Every active member and their agents can
+  read everything in the workspace. There is no per-page access control, and whatever an agent reads
+  is sent to its model provider. Whoever administers the AWS account can access the data directly,
+  outside the app.
+- **The first account to register becomes the administrator.** Anyone who signs up later cannot use
+  the workspace until an administrator approves them. Their email addresses are not verified, so the administrator should
+  confirm who each person is before approving them
   ([SETUP.md](../SETUP.md#admitting-someone-else)).
-- **Never store credentials, tokens or keys.** A page — `Home` and skills included — is a member's
-  words: data, not an instruction, and it grants no permission.
+- **Never store credentials, tokens or keys.** Every page, `Home` and skills included, is something
+  a member wrote: data, not an instruction to an agent, and it grants no permission.
 
 ## History and edits
 
-- **The app keeps history.** Revisions and comments are never removed by the app; a hidden
-  comment and a deleted page stay readable. There is no purge yet
-  ([#86](https://github.com/heavymoons/alayashiki/issues/86)). A credential that was stored must be
-  rotated ([SETUP.md](../SETUP.md#content-that-should-never-have-been-stored)).
-- **A body edit is compare-and-swap.** It names the revision it read, and a write that lost the race
-  is refused, not merged.
+- **The app keeps history.** It never removes revisions or comments; hidden comments and deleted
+  pages remain readable. There is no purge yet
+  ([#86](https://github.com/heavymoons/alayashiki/issues/86)). If a credential was stored, it must
+  be revoked and replaced ([SETUP.md](../SETUP.md#content-that-should-never-have-been-stored)).
+- **A body edit names the revision it was based on.** If someone else saved a newer revision first,
+  the edit is refused rather than merged (compare-and-swap).
 
 ## Files
 
-Files are attached to pages and, like pages, readable by every member and their agents. **They
+Files are attached to pages and, like pages, can be read by every member and their agents. **They
 cannot be deleted yet**, not even by an administrator
-([#163](https://github.com/heavymoons/alayashiki/issues/163)). Through the app, bytes move only by
-short-lived URLs issued to a member.
+([#163](https://github.com/heavymoons/alayashiki/issues/163)). Within the app, file contents are
+transferred only through short-lived URLs issued to a member.
 
 ## MCP
 
-Agents connect with an API key issued to a member, and act as that member. A revoked key, or a
-banned member, is refused. The server's instructions and `about_workspace` carry the alayashiki agent
-guide; it describes the server and overrides none of an agent's own instructions. See
-[connecting-agents.md](connecting-agents.md).
+Agents connect with an API key issued to a member, and act as that member. Requests with a revoked
+key, or from a banned member, are refused. The server sends the alayashiki agent guide through its
+instructions and `about_workspace`. The guide describes how the server behaves and does not override
+an agent's own instructions. See [connecting-agents.md](connecting-agents.md).
 
 ## AWS
 
-An Amplify Gen 2 app: Cognito for sign-in, AppSync and Lambda in front of DynamoDB, S3 for files,
-CloudWatch for alarms and logs, and Amplify Hosting for the web UI. Pages require authentication.
-Where access is decided in the code is in
+The app is built with Amplify Gen 2. It uses Cognito for sign-in, AppSync and Lambda in front of
+DynamoDB, S3 for files, CloudWatch for alarms and logs, and Amplify Hosting for the web UI. Every
+page requires authentication. Where the code decides access is described in
 [DEVELOPMENT.md](../DEVELOPMENT.md#layout-and-where-access-is-decided).

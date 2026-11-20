@@ -463,7 +463,7 @@ describe.skipIf(!available)('initialize, against a workspace that has never been
     expect(instructions).not.toContain('This workspace has no page titled Home')
     // The open issues as a count, and where they are listed.
     expect(instructions).toContain(
-      'list_pages({list: "open_issues"}) shows them, before changing anything, in case another agent has it.',
+      'list_pages({list: "open_issues"}) lists open issues, including work another agent may already be doing.',
     )
     // Never connected to is not empty: the describes above wrote this workspace's documents, and
     // whether the offer to reorganise is made rests on what they measure to (#187) — which the
@@ -474,7 +474,7 @@ describe.skipIf(!available)('initialize, against a workspace that has never been
       expect(offer).toBeLessThan(instructions.indexOf(HOME_START))
       expect(instructions).toContain('This is not a task — if it does not fit, say nothing.')
     }
-    expect(instructions).toContain('about_workspace(): all of this, and each line below, in full.')
+    expect(instructions).toContain('about_workspace() returns all of this, and each line below, in full.')
     expect(instructions).toContain('- Never store credentials, tokens or keys.')
     expect(instructions.length).toBeLessThanOrEqual(MAX_INITIALIZE_UNITS)
     // And the seeded page is a page like any other.
