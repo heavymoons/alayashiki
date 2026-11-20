@@ -1,4 +1,5 @@
-# What every push and every pull request has to pass.
+# What every pull request has to pass.
+# main requires these checks before merge; no duplicate post-merge run is needed.
 #
 # Five jobs, and their names are a contract: branch protection names the checks
 # it requires, so renaming one here silently removes it from what a merge waits
@@ -39,8 +40,6 @@
 name: Check
 
 on:
-  push:
-    branches: [main]
   pull_request:
 
 # A second push to the same branch makes the first run's answer worthless.
@@ -58,53 +57,80 @@ jobs:
           node-version-file: .nvmrc
       - run: corepack enable
       - run: pnpm install --frozen-lockfile
+      - run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
       - run: pnpm test
 
   lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: scope
+        run: python3 .github/scripts/docs-only.py
       - uses: actions/setup-node@v7
+        if: steps.scope.outputs.docs_only != 'true'
         with:
           node-version-file: .nvmrc
-      - run: corepack enable
-      - run: pnpm install --frozen-lockfile
+      - if: steps.scope.outputs.docs_only != 'true'
+        run: corepack enable
+      - if: steps.scope.outputs.docs_only != 'true'
+        run: pnpm install --frozen-lockfile
       - name: Stand in for the deployment's outputs
+        if: steps.scope.outputs.docs_only != 'true'
         run: cp .github/ci/outputs.json amplify_outputs.json
-      - run: pnpm lint
+      - if: steps.scope.outputs.docs_only != 'true'
+        run: pnpm lint
 
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: scope
+        run: python3 .github/scripts/docs-only.py
       - uses: actions/setup-node@v7
+        if: steps.scope.outputs.docs_only != 'true'
         with:
           node-version-file: .nvmrc
-      - run: corepack enable
-      - run: pnpm install --frozen-lockfile
+      - if: steps.scope.outputs.docs_only != 'true'
+        run: corepack enable
+      - if: steps.scope.outputs.docs_only != 'true'
+        run: pnpm install --frozen-lockfile
       - name: Stand in for the deployment's outputs
+        if: steps.scope.outputs.docs_only != 'true'
         run: cp .github/ci/outputs.json amplify_outputs.json
-      - run: pnpm build
+      - if: steps.scope.outputs.docs_only != 'true'
+        run: pnpm build
 
   audit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: scope
+        run: python3 .github/scripts/docs-only.py
       - uses: actions/setup-node@v7
+        if: steps.scope.outputs.docs_only != 'true'
         with:
           node-version-file: .nvmrc
-      - run: corepack enable
-      - run: pnpm install --frozen-lockfile
+      - if: steps.scope.outputs.docs_only != 'true'
+        run: corepack enable
+      - if: steps.scope.outputs.docs_only != 'true'
+        run: pnpm install --frozen-lockfile
       # `audit:critical`, and the name matters: `pnpm audit` is a built-in
       # command, so a script called `audit` is shadowed by it and never runs.
       # This job failed the first time it ran for exactly that reason — the
       # built-in takes no level and fails on any advisory at all.
-      - run: pnpm audit:critical
+      - if: steps.scope.outputs.docs_only != 'true'
+        run: pnpm audit:critical
       # Printed whatever the gate decided, because the count below critical is
       # what somebody reviewing a dependency change wants to see and it is not
       # in the exit code. This one is the built-in, deliberately.
       - name: the whole count, for the record
-        if: always()
+        if: always() && steps.scope.outputs.docs_only != 'true'
         run: pnpm audit || true
 
   integration:
@@ -112,19 +138,29 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: scope
+        run: python3 .github/scripts/docs-only.py
       - uses: actions/setup-node@v7
+        if: steps.scope.outputs.docs_only != 'true'
         with:
           node-version-file: .nvmrc
-      - run: corepack enable
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm ddb:start
+      - if: steps.scope.outputs.docs_only != 'true'
+        run: corepack enable
+      - if: steps.scope.outputs.docs_only != 'true'
+        run: pnpm install --frozen-lockfile
+      - if: steps.scope.outputs.docs_only != 'true'
+        run: pnpm ddb:start
       - name: Wait for DynamoDB Local to answer
+        if: steps.scope.outputs.docs_only != 'true'
         # `curl -f` is deliberately absent: DynamoDB Local answers a bare GET
         # with 400, and -f would read that as the server being down and wait out
         # the whole minute. Any HTTP response at all means the port is serving,
         # which is the question `localAvailable()` asks too.
         run: timeout 60 bash -c 'until curl -s -o /dev/null http://localhost:8123; do sleep 1; done'
-      - run: pnpm test:integration
+      - if: steps.scope.outputs.docs_only != 'true'
+        run: pnpm test:integration
       - name: Stop DynamoDB Local
-        if: always()
+        if: always() && steps.scope.outputs.docs_only != 'true'
         run: pnpm ddb:stop
