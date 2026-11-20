@@ -1,6 +1,8 @@
 # 開発
 
-alayashiki 自体を開発するための手順です。英語版は [DEVELOPMENT.md](DEVELOPMENT.md)。
+[English](DEVELOPMENT.md) · **日本語**
+
+alayashiki 自体を開発するための手順です。
 alayashiki を**使う**側の手順は [SETUP.ja.md](SETUP.ja.md) にあります。
 
 > これらの手順は、まだ実 AWS アカウントで通しで実行していません。壊れた箇所は報告してください。

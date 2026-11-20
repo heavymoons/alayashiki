@@ -1,6 +1,6 @@
 # エージェントを接続する
 
-英語版は [connecting-agents.md](connecting-agents.md) です。
+[English](connecting-agents.md) · **日本語**
 
 alayashiki は MCP でエージェントに届きます。このページは、デプロイへエージェントを
 向ける手順と、**推奨する使い方を自然な使い方にする**方法です。

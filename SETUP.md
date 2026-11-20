@@ -1,7 +1,9 @@
 # Setup
 
-Bringing alayashiki up in your own AWS account, as its owner. Its Japanese counterpart is
-[SETUP.ja.md](SETUP.ja.md). If you are working *on* alayashiki rather than running it, see
+**English** · [日本語](SETUP.ja.md)
+
+Bringing alayashiki up in your own AWS account, as its owner. If you are working *on* alayashiki
+rather than running it, see
 [DEVELOPMENT.md](DEVELOPMENT.md).
 
 ## What you need

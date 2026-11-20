@@ -1,7 +1,9 @@
 # Development
 
-Working on alayashiki itself. Its Japanese counterpart is [DEVELOPMENT.ja.md](DEVELOPMENT.ja.md).
-If you want to *run* alayashiki rather than change it, see [SETUP.md](SETUP.md).
+**English** · [日本語](DEVELOPMENT.ja.md)
+
+Working on alayashiki itself. If you want to *run* alayashiki rather than change it, see
+[SETUP.md](SETUP.md).
 
 > These steps have not yet been executed end-to-end against a live AWS account. Please report what
 > breaks.

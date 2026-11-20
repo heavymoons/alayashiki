@@ -1,6 +1,6 @@
 # Connecting an agent
 
-Its Japanese counterpart is [connecting-agents.ja.md](connecting-agents.ja.md).
+**English** · [日本語](connecting-agents.ja.md)
 
 alayashiki reaches agents over MCP. This page is how to point one at a
 deployment, and how to make the intended usage the natural one.

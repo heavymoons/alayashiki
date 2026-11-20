@@ -1,6 +1,8 @@
 # セットアップ
 
-owner として、自分の AWS アカウントで alayashiki を起動する手順です。英語版は [SETUP.md](SETUP.md)。
+[English](SETUP.md) · **日本語**
+
+owner として、自分の AWS アカウントで alayashiki を起動する手順です。
 alayashiki 自体を開発する場合は [DEVELOPMENT.ja.md](DEVELOPMENT.ja.md) を見てください。
 
 ## 必要なもの
