@@ -16,8 +16,6 @@ alayashiki を**使う**側の手順は [SETUP.ja.md](SETUP.ja.md) にありま�
 
 ## 依存関係の解決方針
 
-同じスタックを本番で動かしている ampless に倣っています。
-
 - **esbuild を直接の devDependency に置く。** Amplify は各関数のバンドルを `pnpm exec -- esbuild` の
   呼び出しで行いますが、pnpm の隔離された `node_modules` は推移的依存の bin をリンクしません。
   無いとデプロイが `Command "esbuild" not found` → `FailedToBundleAsset` で失敗します

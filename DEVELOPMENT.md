@@ -17,8 +17,6 @@ Working on alayashiki itself. If you want to *run* alayashiki rather than change
 
 ## How dependencies are resolved
 
-The arrangement follows ampless, which runs the same stack in production.
-
 - **esbuild is a direct devDependency.** Amplify bundles each function by shelling out to
   `pnpm exec -- esbuild`, and pnpm's isolated `node_modules` does not link a transitive
   dependency's binary. Without it the deploy fails at `FailedToBundleAsset` with
