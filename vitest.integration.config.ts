@@ -1,5 +1,3 @@
-import { availableParallelism } from 'node:os'
-
 import { defineConfig } from 'vitest/config'
 
 /**
@@ -13,27 +11,18 @@ import { defineConfig } from 'vitest/config'
  * than that says so for itself.
  *
  * The hook budget is larger again because each file's `beforeAll` creates every
- * table in `amplify/testing/tables.ts` — fourteen of them, one at a time — before
- * the first test in that file runs, against the same instance every other file
- * is busy with.
+ * table in `amplify/testing/tables.ts` before the first test in that file runs.
  *
- * And at most four files at once (#194). What the suite waits on is the
- * database, not the CPU: while DynamoDB Local creates a table, requests to
- * every other table stall, and a run creates around a hundred sets, so more
- * workers only queue more requests behind each stall. On a ten-core machine
- * the default nine ran out of a test's minute in three full runs of four and
- * of a hook's two minutes in two; at four, in six runs, no hook ran out and one
- * test did. Where there are fewer cores the default is fewer still, and is kept
- * — CI runs three. It does not keep the tests with a wall-clock bound of their
- * own inside it: #194 lists the ones seen.
+ * Run one file at a time (#194): creating tables slows requests to all other
+ * tables in the same DynamoDB Local instance. Tests that intentionally exercise
+ * concurrent requests still do so inside their own file.
  */
-const MAX_WORKERS = Math.max(1, Math.min(4, availableParallelism() - 1))
 export default defineConfig({
   test: {
     include: ['**/*.integration.test.ts'],
     exclude: ['node_modules/**', '.next/**', 'out/**', '.amplify/**'],
     testTimeout: 60_000,
     hookTimeout: 120_000,
-    maxWorkers: MAX_WORKERS,
+    maxWorkers: 1,
   },
 })

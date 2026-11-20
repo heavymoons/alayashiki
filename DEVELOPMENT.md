@@ -89,35 +89,13 @@ the default, not longer. They are the thirty seconds the objects Lambda has for 
 invocation, which is what those tests are about, so they were kept as that number rather than
 folded into the default.
 
-**At most four workers.** vitest defaults to `availableParallelism - 1`, and we measured what that
-does to these tests: the slowest test without its own timeout took **713 ms with 4 workers, 2065 ms
-with 9** (the default on a ten-core machine) **and 5081 ms with 16** — beyond the old five-second
-budget, which is exactly how the suite used to fail. The time grows with every added worker,
-because every worker waits on the same database. So the config caps workers at
-`min(4, availableParallelism - 1)` (#194). In full runs on a ten-core machine, with nine workers a
-test exceeded its one minute in three of four runs, and a hook exceeded its two minutes in two;
-with four workers, over six runs, no hook timed out and one test did. GitHub's `ubuntu-latest`
-runners have 4 vCPUs, so CI runs 3 workers, as before.
-**Raising the cap is the dangerous direction**: more workers do not make the single database
-respond faster; they make each request wait longer.
-
-**Creating tables slows every test down, and the cap does not change that.** While DynamoDB Local
-creates a table, it responds slowly to requests for every other table. On an otherwise idle
-instance, during the 3.8 s one file's `createTables` takes, a `GetItem` went from under a
-millisecond to 105 ms at the median and 754 ms at worst; `DeleteTable` had no such effect, and the
-number of existing tables made no difference. A full run creates around a hundred sets of tables,
-so for most of the run some file is creating tables. A deadline test therefore holds its slow step
-for much longer than it allows for the response — fifteen seconds against ten — so that what it
-proves is that the deadline made the decision, with room left for the rest of the call to wait.
-Other tests with their own wall-clock limit can still exceed it in a full run; #194 lists the ones
-seen. Every run creates its tables from scratch, and the number of existing tables does not affect
-the cost of creating one, so a local run is as cold as a CI run. Rerunning is how to tell a stall
-from a fault: a test that fails when run alone is a fault.
+**One worker.** Integration test files run serially because they share one DynamoDB Local
+instance, and creating tables delays requests from other files (#194). Tests that exercise
+concurrent operations still do so within their own file.
 
 ## CI
 
-[.github/workflows/check.yml](.github/workflows/check.yml) runs on every push to `main` and on every
-pull request, as five jobs:
+[.github/workflows/check.yml](.github/workflows/check.yml) runs on pull requests as five jobs. For documentation-only changes, the four heavier jobs skip their work:
 
 - `unit` — `pnpm test`
 - `lint` — `pnpm lint`
