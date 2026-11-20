@@ -147,7 +147,6 @@ export const dropTables = async (client: DynamoDBClient, suffix: string): Promis
 /** The environment the handlers read their table names from. */
 export const tableEnvironment = (suffix: string): Record<string, string> => ({
   BOOTSTRAP_TABLE: tableName('Bootstrap', suffix),
-  APPROVAL_TABLE: tableName('Approval', suffix),
   WORKSPACE_TABLE: tableName('Workspace', suffix),
   MEMBER_TABLE: tableName('Member', suffix),
   API_KEY_TABLE: tableName('ApiKey', suffix),

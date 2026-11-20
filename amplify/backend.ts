@@ -2,7 +2,7 @@ import { defineBackend } from '@aws-amplify/backend'
 import { Duration, Stack } from 'aws-cdk-lib'
 import { Alarm, ComparisonOperator, TreatMissingData } from 'aws-cdk-lib/aws-cloudwatch'
 import { SnsAction } from 'aws-cdk-lib/aws-cloudwatch-actions'
-import { Effect, Policy, PolicyStatement } from 'aws-cdk-lib/aws-iam'
+import { PolicyStatement } from 'aws-cdk-lib/aws-iam'
 import { FunctionUrlAuthType } from 'aws-cdk-lib/aws-lambda'
 import type { IFunction } from 'aws-cdk-lib/aws-lambda'
 import { FilterPattern, MetricFilter } from 'aws-cdk-lib/aws-logs'
@@ -14,9 +14,6 @@ import { auth } from './auth/resource'
 import { KEYWORD_RECOUNT_PLACE } from './shared/constants'
 import { alarmEmail, relyingPartyId } from './shared/deployment'
 import { lifecycleRules } from './shared/lifecycle'
-import { postConfirmation } from './auth/post-confirmation/resource'
-import { preSignUp } from './auth/pre-sign-up/resource'
-import { TRIGGER_MUTATIONS } from './auth/trigger-operations'
 import { data } from './data/resource'
 import { apiKeys } from './functions/api-keys/resource'
 import { bootstrap } from './functions/bootstrap/resource'
@@ -35,8 +32,6 @@ const backend = defineBackend({
   auth,
   data,
   storage,
-  preSignUp,
-  postConfirmation,
   apiKeys,
   bootstrap,
   exportWorkspace,
@@ -51,32 +46,28 @@ const backend = defineBackend({
 })
 
 /**
- * No self-service email verification.
+ * Cognito mails a confirmation code, and the applicant confirms it themselves
+ * (#114).
  *
- * With an auto-verified attribute Cognito mails a confirmation code, and anyone
- * who signs up can confirm themselves — walking straight past the admin
- * approval that is the system's only boundary. Approval is `AdminConfirmSignUp`
- * and nothing else. The consequence is that an approved member's address starts
- * out unverified, so the UI must offer verification after approval; otherwise a
- * forgotten password locks that member out for good.
+ * That proves one thing: they receive mail at the address. It is not
+ * admission. A confirmed user can sign in and holds a token, and the token
+ * reaches nothing until an administrator approves them with `approveMember`,
+ * which is what writes their `Member` row — and every request resolves that
+ * row. `approveMember` and `claimWorkspace` both ask Cognito, not the token,
+ * whether the address is verified, and refuse when it is not. The first
+ * administrator confirms their address the same way; nothing auto-verifies it.
  */
 const cfnUserPool = backend.auth.resources.cfnResources.cfnUserPool
 const cfnUserPoolClient = backend.auth.resources.cfnResources.cfnUserPoolClient
 
-cfnUserPool.autoVerifiedAttributes = []
+cfnUserPool.autoVerifiedAttributes = ['email']
 
 /**
- * And with no auto-verified attribute, nothing may require verification before
- * an update either. Amplify's default asks Cognito to verify `email` before an
- * address change, and Cognito rejects the pool outright when that names an
- * attribute it is not auto-verifying:
- *
- *   All attributes in AttributesRequireVerificationBeforeUpdate must exist in
- *   AutoVerifiedAttributes
- *
- * The two settings have to be cleared together.
+ * A changed address stays the old, verified one until the new one is
+ * confirmed. Without this, a member could change `email` to anything and have
+ * Cognito report the unproven address as theirs until they verify it.
  */
-cfnUserPool.userAttributeUpdateSettings = undefined
+cfnUserPool.userAttributeUpdateSettings = { attributesRequireVerificationBeforeUpdate: ['email'] }
 
 /**
  * No unauthenticated identities.
@@ -87,39 +78,6 @@ cfnUserPool.userAttributeUpdateSettings = undefined
  * principal rather than by auditing what it can reach.
  */
 backend.auth.resources.cfnResources.cfnIdentityPool.allowUnauthenticatedIdentities = false
-
-/**
- * Each Cognito trigger may call the mutations it calls, and no others (#140).
- *
- * The schema's `allow.resource(trigger).to(['mutate'])` is kept: it is what
- * hands a trigger the endpoint and the model introspection its data client is
- * built from. The IAM policy it generates allows `appsync:GraphQL` on the whole
- * `Mutation` type, and an IAM caller may name any `actorId`, so a trigger could
- * write a page or describe the workspace as any member. An explicit deny on
- * every field but its own takes that back, whatever Amplify generates: a deny
- * outranks the allow, and it does not depend on how the allow was built.
- *
- * Created in the data stack, as Amplify's own grant is, because it names the
- * API. A policy on the role in the auth stack would make auth depend on data,
- * which already depends on auth.
- */
-const scopeTrigger = (name: keyof typeof TRIGGER_MUTATIONS, lambda: IFunction) => {
-  const api = backend.data.resources.graphqlApi
-  const role = lambda.role
-  if (!role) throw new Error(`the ${name} trigger has no role to scope`)
-  new Policy(Stack.of(api), `${name}MutationScope`, {
-    roles: [role],
-    statements: [
-      new PolicyStatement({
-        effect: Effect.DENY,
-        actions: ['appsync:GraphQL'],
-        notResources: TRIGGER_MUTATIONS[name].map((field) => `${api.arn}/types/Mutation/fields/${field}`),
-      }),
-    ],
-  })
-}
-scopeTrigger('preSignUp', backend.preSignUp.resources.lambda)
-scopeTrigger('postConfirmation', backend.postConfirmation.resources.lambda)
 
 /**
  * No composition rules on passwords, and the shortest minimum Cognito accepts.
@@ -188,14 +146,14 @@ cfnUserPoolClient.explicitAuthFlows = [
 ]
 
 /**
- * Table access belongs to the bootstrap function alone.
+ * The schema's tables, which every function below is granted from.
  *
- * It sits in the data stack with the tables, so these are same-stack
- * references. The Cognito triggers deliberately get none of this: a reference
- * from an auth-stack function to a data-stack table closes a cycle, because the
- * data stack already references the user pool as its authorization mode.
- * CloudFormation rejects the deployment outright — nested stacks cannot depend
- * on each other in both directions.
+ * Every function here sits in the data stack with the tables, so these are
+ * same-stack references, and a reference to the user pool points from data to
+ * auth, the direction the data stack already depends in. Nothing in the auth
+ * stack may reference a table: that would close a cycle, which CloudFormation
+ * rejects outright — nested stacks cannot depend on each other in both
+ * directions.
  */
 const tables = backend.data.resources.tables
 
@@ -253,11 +211,12 @@ const grantIndexQuery = (lambda: { addToRolePolicy: (statement: PolicyStatement)
 }
 const bootstrapLambda = backend.bootstrap.resources.lambda
 
+/**
+ * `claimWorkspace`: the first person to claim, with a confirmed and verified
+ * address, writes the workspace and becomes its administrator (#114).
+ */
 const bootstrapTables = {
   BOOTSTRAP_TABLE: 'Bootstrap',
-  // Post confirmation consumes the administrator's approval; without one it
-  // creates no member.
-  APPROVAL_TABLE: 'Approval',
   WORKSPACE_TABLE: 'Workspace',
   MEMBER_TABLE: 'Member',
 } as const
@@ -267,6 +226,18 @@ for (const [variable, model] of Object.entries(bootstrapTables)) {
   backend.bootstrap.addEnvironment(variable, table.tableName)
   table.grantReadWriteData(bootstrapLambda)
 }
+
+/*
+ * Cognito, read-only: whether the caller is confirmed, enabled and verified is
+ * asked of the pool rather than read off the token.
+ */
+backend.bootstrap.addEnvironment('USER_POOL_ID', backend.auth.resources.userPool.userPoolId)
+bootstrapLambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['cognito-idp:AdminGetUser'],
+    resources: [backend.auth.resources.userPool.userPoolArn],
+  }),
+)
 
 /**
  * The page fields need the tables a page's transaction spans — and `Member` is
@@ -397,11 +368,10 @@ backend.addOutput({ custom: { mcpEndpoint: mcpUrl.url } })
 
 /**
  * Membership administration reads and writes the rows that decide who is in the
- * workspace, and reaches Cognito to approve and to disable.
+ * workspace, and reaches Cognito to list and check applicants and to disable.
  */
 const memberTables = {
   MEMBER_TABLE: 'Member',
-  APPROVAL_TABLE: 'Approval',
   WORKSPACE_TABLE: 'Workspace',
   API_KEY_TABLE: 'ApiKey',
   MEMBERSHIP_EVENT_TABLE: 'MembershipEvent',
@@ -430,11 +400,12 @@ tables['AuditEvent']!.grantReadData(backend.members.resources.lambda)
 backend.members.addEnvironment('USER_POOL_ID', backend.auth.resources.userPool.userPoolId)
 backend.members.resources.lambda.addToRolePolicy(
   new PolicyStatement({
-    // Exactly the three the operations use: listing who is waiting, letting
-    // someone in, and shutting someone out.
+    // Exactly the three the operations use: listing who is waiting, checking
+    // an applicant's confirmation and verified address before letting them in,
+    // and shutting someone out. Nothing here confirms or verifies anybody.
     actions: [
       'cognito-idp:ListUsers',
-      'cognito-idp:AdminConfirmSignUp',
+      'cognito-idp:AdminGetUser',
       'cognito-idp:AdminDisableUser',
     ],
     resources: [backend.auth.resources.userPool.userPoolArn],

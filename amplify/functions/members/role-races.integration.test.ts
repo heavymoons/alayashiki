@@ -8,6 +8,7 @@ import {
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { WORKSPACE_ID } from '../../shared/constants'
+import { pool } from '../../testing/cognito'
 import { startDdbProxy } from '../../testing/ddb'
 import type { DdbProxy } from '../../testing/ddb'
 import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
@@ -33,21 +34,9 @@ import { createTables, dropTables, tableEnvironment, tableName } from '../../tes
  * banned and counted anyway. Either way `adminCount` stops matching the number
  * of administrators, and every refusal in this file rests on that number.
  */
-vi.mock('@aws-sdk/client-cognito-identity-provider', () => {
-  class Call {
-    constructor(readonly input: Record<string, unknown>) {}
-  }
-  return {
-    CognitoIdentityProviderClient: class {
-      async send(): Promise<Record<string, unknown>> {
-        return {}
-      }
-    },
-    AdminConfirmSignUpCommand: Call,
-    AdminDisableUserCommand: Call,
-    ListUsersCommand: Call,
-  }
-})
+vi.mock('@aws-sdk/client-cognito-identity-provider', async () =>
+  (await import('../../testing/cognito')).cognitoModule,
+)
 
 const available = await localAvailable()
 const client = localClient()
@@ -86,13 +75,10 @@ const refusal = async (promise: Promise<unknown>): Promise<string> => {
   }
 }
 
+/** Somebody who signed up and confirmed their code, approved by an administrator. */
 const admit = async (memberId: string): Promise<void> => {
-  await on(members)('approveMember', { username: memberId }, founder)
-  await bootstrap({
-    typeName: 'Mutation',
-    fieldName: 'createApprovedMember',
-    arguments: { memberId, userName: memberId, email: `${memberId}@example.com` },
-  })
+  const user = pool.users.get(memberId) ?? pool.add(memberId)
+  await on(members)('approveMember', { username: user.username, email: user.email }, founder)
 }
 
 /**
@@ -106,7 +92,6 @@ const admit = async (memberId: string): Promise<void> => {
  */
 const CLEARED: [string, string[]][] = [
   ['Bootstrap', ['pk']],
-  ['Approval', ['workspaceId', 'username']],
   ['Workspace', ['workspaceId']],
   ['Member', ['workspaceId', 'memberId']],
   ['MembershipEvent', ['workspaceId', 'eventSk']],
@@ -217,17 +202,15 @@ afterAll(async () => {
 beforeEach(async () => {
   if (!available) return
   proxy.onRequest = undefined
+  pool.reset()
   await wipe()
 
+  pool.add(founder)
   await bootstrap({
     typeName: 'Mutation',
-    fieldName: 'claimBootstrap',
-    arguments: { userName: founder },
-  })
-  await bootstrap({
-    typeName: 'Mutation',
-    fieldName: 'completeBootstrap',
-    arguments: { userName: founder, memberId: founder, email: 'founder@example.com' },
+    fieldName: 'claimWorkspace',
+    arguments: {},
+    identity: { sub: founder },
   })
 
   // Two administrators, so that a demotion or a ban has something to be refused
@@ -399,5 +382,60 @@ describe.skipIf(!available)('two administrators acting on each other at once', (
     expect(await events(target)).toEqual(['approve', 'promote'])
 
     expect(seen.transactions).toBe(1)
+  })
+})
+
+/**
+ * Approval racing the approver's own demotion, and another approval (#114).
+ *
+ * `requireAdmin` reads the approver's row before the transaction, so a demotion
+ * landing in the gap would let somebody who no longer administers admit a
+ * member — unless the transaction checks the row again. It does, and the two
+ * writes serialise: either the approval commits first, while the approver still
+ * administers, or the demotion does and the approval is refused.
+ */
+describe.skipIf(!available)('an approval while the workspace changes underneath it', () => {
+  const newcomer = 'newcomer-sub'
+
+  it('refuses an approval whose approver was demoted in the gap, and admits nobody', async () => {
+    pool.add(newcomer)
+    const seen = interleaveOn(
+      (attempt) => attempt === 1,
+      () => on(members)('setMemberRole', { memberId: second, role: 'member' }, founder),
+    )
+
+    expect(
+      await refusal(
+        on(members)('approveMember', { username: newcomer, email: `${newcomer}@example.com` }, second),
+      ),
+    ).toContain('this operation is for administrators')
+    proxy.onRequest = undefined
+
+    const after = await state()
+    expect(after.of(newcomer)).toBeUndefined()
+    expect(after.of(second)).toMatchObject({ role: 'member', status: 'active' })
+    expect(after.adminCount).toBe(after.activeAdmins.length)
+    expect(await events(newcomer)).toEqual([])
+    expect(seen.transactions).toBe(1)
+  })
+
+  it('makes one member of two administrators approving the same person at once', async () => {
+    pool.add(newcomer)
+    const approve = (by: string) =>
+      on(members)('approveMember', { username: newcomer, email: `${newcomer}@example.com` }, by)
+    interleaveOn(
+      (attempt) => attempt === 1,
+      () => approve(second),
+    )
+
+    // The other administrator's approval lands in the gap; this one then finds
+    // the row there and answers as though it had written it.
+    expect(await approve(founder)).toMatchObject({ memberId: newcomer, action: 'approve' })
+    proxy.onRequest = undefined
+
+    const { Items } = await db.send(new ScanCommand({ TableName: tableName('Member', suffix) }))
+    expect((Items ?? []).filter((row) => row.memberId === newcomer)).toHaveLength(1)
+    expect((await state()).of(newcomer)).toMatchObject({ role: 'member', status: 'active' })
+    expect(await events(newcomer)).toEqual(['approve'])
   })
 })

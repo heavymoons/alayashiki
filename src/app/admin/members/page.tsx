@@ -15,9 +15,11 @@ import {
   type MemberListing,
 } from '@/lib/member-listing'
 import {
+  approveArgs,
   confirmText,
   canApprove,
   cancelConfirm,
+  emptyPendingNote,
   noConfirming,
   pendingDisplay,
   resetConfirm,
@@ -34,7 +36,12 @@ type MemberRow = {
   createdAt: string
 }
 
-type PendingRow = { username: string; email?: string | null; requestedAt?: string | null }
+type PendingRow = {
+  username: string
+  email?: string | null
+  emailVerified?: boolean | null
+  requestedAt?: string | null
+}
 
 type Shown = MemberListing<MemberRow, PendingRow>
 type Answer = ListingAnswer<MemberRow, PendingRow>
@@ -46,7 +53,7 @@ export default function Members() {
   const [listing, setListing] = useState<Shown>(() => emptyListing())
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  /** The waiting row asking "approve this unverified address?", at most one. */
+  /** The waiting row asking "approve this address?", at most one. */
   const [confirming, setConfirming] = useState<Confirming>(noConfirming)
   /** A reload is in flight, whichever path began it: the viewer effect, an action or a retry. */
   const [reloading, setReloading] = useState(false)
@@ -221,19 +228,31 @@ await reload()
           </div>
         ) : null}
         {pending.items.length === 0 ? (
-          <p className="hint">Nobody is waiting.</p>
+          <p className="hint">{t(emptyPendingNote(0, pending.cursor) ?? 'members.noneWaiting')}</p>
         ) : (
           <ul className="rows">
             {pending.items.map((person) => {
-              const { address } = pendingDisplay(person)
+              const { address, verified } = pendingDisplay(person)
+              // The address the administrator is looking at, sent with the
+              // approval so the server can refuse it if it has changed since.
+              const args = approveArgs(person)
               return (
                 <li key={person.username}>
                   <span>{address}</span>
-                  <span className="badge">{t('members.unverified')}</span>
+                  <span className="badge">
+                    {verified ? t('members.verified') : t('members.unverified')}
+                  </span>
                   <span className="hint">
                     {person.requestedAt ? formatMoment(person.requestedAt, locale) : ''}
                   </span>
-                  {canApprove(confirming, person.username) ? (
+                  {!args ? (
+                    <>
+                      <button type="button" disabled>
+                        {t('members.approve')}
+                      </button>
+                      <span className="hint">{t('members.unverifiedReason')}</span>
+                    </>
+                  ) : canApprove(confirming, person.username) ? (
                     <>
                       <span className="warn">
                         {confirmText(t('members.confirmAsk'), address)}
@@ -241,9 +260,7 @@ await reload()
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() =>
-                          act(() => client.mutations.approveMember({ username: person.username }))
-                        }
+                        onClick={() => act(() => client.mutations.approveMember(args))}
                       >
                         {t('members.approve')}
                       </button>

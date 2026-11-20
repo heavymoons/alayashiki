@@ -1,20 +1,45 @@
 /**
- * The pending-approval list on /admin/members: what a row shows, and the
- * two-step approval.
+ * The pending-approval list on /admin/members: what a row shows, whether it
+ * can be approved, and the two-step approval.
  *
- * The address of a waiting person was typed by whoever signed up and is not
- * verified (Cognito has no auto-verified attributes, on purpose), so the screen
- * never presents it as a confirmed identity and asks for a second click, with
- * the reminder to confirm out of band, before approving (#114, interim).
+ * Everyone listed has confirmed their sign-up with the code mailed to them.
+ * A row also says whether the address is verified now: someone confirmed
+ * before codes were mailed may not be, and cannot be approved until they
+ * verify it while signed in. Even verified, an address shows only that its
+ * holder receives mail there — not who they are, and a look-alike address
+ * verifies as easily — so approving still takes a second click, with the
+ * reminder to confirm out of band (#114). The server checks again at approval
+ * time, against the address passed here.
  */
 
-export type PendingPerson = { username: string; email?: string | null }
+export type PendingPerson = { username: string; email?: string | null; emailVerified?: boolean | null }
 
-/** What a row shows: the address typed at sign-up, else the username, and always unverified. */
-export const pendingDisplay = (person: PendingPerson): { address: string; unverified: true } => ({
+/** What a row shows: the address, else the username, and whether that address is verified. */
+export const pendingDisplay = (person: PendingPerson): { address: string; verified: boolean } => ({
   address: person.email || person.username,
-  unverified: true,
+  verified: person.emailVerified === true && Boolean(person.email),
 })
+
+/**
+ * What `approveMember` is called with: the address the administrator saw, so
+ * the server can refuse if it has changed since. Null for a row that cannot
+ * be approved — no address, or not verified.
+ */
+export const approveArgs = (person: PendingPerson): { username: string; email: string } | null =>
+  pendingDisplay(person).verified && person.email ? { username: person.username, email: person.email } : null
+
+/**
+ * What an empty pending list says.
+ *
+ * The server reads one page of Cognito users and drops those who already have
+ * a `Member` row, so a page can come back empty while users are still behind
+ * the cursor. Only a list with no cursor left is known to be empty.
+ */
+export const emptyPendingNote = (
+  itemCount: number,
+  cursor: string | null | undefined,
+): 'members.noneWaiting' | 'members.noneYet' | null =>
+  itemCount > 0 ? null : cursor ? 'members.noneYet' : 'members.noneWaiting'
 
 /** The username of the one row asking for confirmation, or null when none is. */
 export type Confirming = string | null

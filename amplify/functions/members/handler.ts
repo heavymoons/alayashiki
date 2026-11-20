@@ -1,11 +1,11 @@
 import {
-  AdminConfirmSignUpCommand,
   AdminDisableUserCommand,
   CognitoIdentityProviderClient,
   ListUsersCommand,
 } from '@aws-sdk/client-cognito-identity-provider'
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
 import {
+  BatchGetCommand,
   DynamoDBDocumentClient,
   GetCommand,
   QueryCommand,
@@ -23,6 +23,8 @@ import {
 import { openCursor, sealCursor } from '../../shared/decisions'
 import { newId } from '../../shared/ids'
 import { apiKeyMemberPk } from '../../shared/keys'
+import { readApplicant } from '../shared/applicant'
+import type { VerifiedApplicant } from '../shared/applicant'
 import { cancelledGuard } from '../shared/conflict'
 import { ensureWorkspaceRef } from '../shared/workspace'
 
@@ -196,19 +198,65 @@ const listMembers = async (event: ResolverEvent<PageArgs>) => {
   }
 }
 
+/** How many times a `BatchGetItem` is sent before keys it left unread are reported. */
+const BATCH_GET_ATTEMPTS = 4
+
 /**
- * Everyone waiting to be let in, a page at a time.
+ * Which of these Cognito subjects already have a `Member` row, of any status.
  *
- * The waiting ones have no row here: an unapproved sign-up is a Cognito user in
- * `UNCONFIRMED` and nothing else, which is what makes the gate cheap — they
- * hold no token, so nothing of theirs can reach the data at all.
+ * At most sixty keys — one `ListUsers` page — so one `BatchGetItem` holds
+ * them; what DynamoDB leaves in `UnprocessedKeys` is asked again, with a short
+ * wait, a bounded number of times, and then reported rather than dropped: a
+ * key left unread would put somebody already admitted, or banned, back in the
+ * list.
+ */
+const admittedAmong = async (subs: string[]): Promise<Set<string>> => {
+  const found = new Set<string>()
+  const memberTable = table('MEMBER_TABLE')
+  let keys: Record<string, unknown>[] = [...new Set(subs)].map((memberId) => ({
+    workspaceId: WORKSPACE_ID,
+    memberId,
+  }))
+  for (let attempt = 0; keys.length > 0; attempt += 1) {
+    if (attempt >= BATCH_GET_ATTEMPTS) {
+      console.error(JSON.stringify({ event: 'membership.pending.unprocessed', keys: keys.length }))
+      throw new Error('the member rows could not all be read; ask again')
+    }
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 50 * 2 ** attempt))
+    const { Responses, UnprocessedKeys } = await db.send(
+      new BatchGetCommand({
+        RequestItems: {
+          [memberTable]: { Keys: keys, ConsistentRead: true, ProjectionExpression: 'memberId' },
+        },
+      }),
+    )
+    for (const item of Responses?.[memberTable] ?? []) found.add(String(item.memberId))
+    keys = (UnprocessedKeys?.[memberTable]?.Keys ?? []) as Record<string, unknown>[]
+  }
+  return found
+}
+
+const attributeOf = (
+  user: { Attributes?: { Name?: string; Value?: string }[] },
+  name: string,
+): string | undefined => user.Attributes?.find((attribute) => attribute.Name === name)?.Value ?? undefined
+
+/**
+ * Everyone waiting to be let in, a page at a time (#114).
+ *
+ * The waiting ones are Cognito users in `CONFIRMED` — they confirmed the code
+ * Cognito mailed, so they receive mail at the address — with no `Member` row.
+ * They can sign in, and reach nothing: every request resolves that row.
+ * Unconfirmed sign-ups are not listed at all; their address is unproven, and
+ * `approveMember` would refuse them. A user with a row of any status is left
+ * out, so a banned member never reappears here.
  *
  * **One `ListUsers` request per call**, with the token that came in passed on
- * and the token that came back handed out. Nothing loops, so nothing needs a
- * ceiling on how many pages one call reads. A page with fewer users than
- * `limit` may still have more behind it — the `Limit` section of the ListUsers
- * API reference says so — which is why only the token decides whether there is
- * a next page.
+ * and the token that came back handed out, and one `BatchGetItem` for that
+ * page's subjects. A page with fewer users than `limit` may still have more
+ * behind it — the `Limit` section of the ListUsers API reference says so, and
+ * dropping the admitted makes it shorter still, down to empty — which is why
+ * only the token decides whether there is a next page.
  */
 const listPendingSignUps = async (event: ResolverEvent<PageArgs>) => {
   await requireAdmin(event)
@@ -222,73 +270,188 @@ const listPendingSignUps = async (event: ResolverEvent<PageArgs>) => {
   const page = await cognito.send(
     new ListUsersCommand({
       UserPoolId: process.env.USER_POOL_ID,
-      Filter: 'cognito:user_status = "UNCONFIRMED"',
+      Filter: 'cognito:user_status = "CONFIRMED"',
       Limit: limit,
       PaginationToken: pendingToken as string | undefined,
     }),
   )
 
+  const users = page.Users ?? []
+  const admitted = await admittedAmong(
+    users.map((user) => attributeOf(user, 'sub')).filter((sub): sub is string => Boolean(sub)),
+  )
+
   return {
-    items: (page.Users ?? []).map((user) => ({
-      username: String(user.Username),
-      email: user.Attributes?.find((attribute) => attribute.Name === 'email')?.Value ?? undefined,
-      requestedAt: user.UserCreateDate?.toISOString() ?? undefined,
-    })),
+    items: users
+      .filter((user) => {
+        const sub = attributeOf(user, 'sub')
+        return !sub || !admitted.has(sub)
+      })
+      .map((user) => ({
+        username: String(user.Username),
+        email: attributeOf(user, 'email'),
+        emailVerified: attributeOf(user, 'email_verified') === 'true',
+        requestedAt: user.UserCreateDate?.toISOString() ?? undefined,
+      })),
     cursor: page.PaginationToken
       ? sealCursor(ref, { pendingToken: page.PaginationToken })
       : undefined,
   }
 }
 
-type ApproveArgs = { username: string }
+type ApproveArgs = { username: string; email: string }
 
 /**
- * Approval is `AdminConfirmSignUp`; the `Member` row follows from the post
- * confirmation trigger.
+ * Approval is the `Member` row, written here and nowhere else (#114).
  *
- * The audit entry is written here rather than in the trigger because this is
- * the only place that knows who approved: the trigger sees Cognito's event, not
- * an administrator's identity.
+ * Cognito has already had the applicant confirm the code it mailed; that is
+ * theirs to do and proves only that they receive mail at the address. This
+ * asks Cognito — not a token, not the list the administrator read — whether
+ * the user is confirmed, enabled and verified *now*, and whether their address
+ * is still the one the administrator was shown. Then one transaction:
+ *
+ * 0. the approver's own row is still an active admin — so a demotion or a ban
+ *    landing meanwhile is serialised with this rather than raced past;
+ * 1. the workspace exists;
+ * 2. the `Member` row, conditioned on there being none — so a repeat, or two
+ *    administrators approving at once, makes one member and cannot revive a
+ *    banned one;
+ * 3. the membership event, which is the only record of who approved.
+ *
+ * The guards lead, so `CancellationReasons` can say which one refused.
  */
 const approveMember = async (event: ResolverEvent<ApproveArgs>) => {
   const admin = await requireAdmin(event)
-  const { username } = event.arguments
+  const { username, email } = event.arguments
+
+  let applicant: VerifiedApplicant
+  try {
+    applicant = await readApplicant(cognito, username)
+  } catch (error) {
+    console.log(
+      JSON.stringify({
+        event: 'membership.approve.refused',
+        username,
+        actorId: admin.memberId,
+        message: error instanceof Error ? error.message : String(error),
+      }),
+    )
+    throw error
+  }
+  if (applicant.email !== email) {
+    console.log(
+      JSON.stringify({
+        event: 'membership.approve.refused',
+        username,
+        actorId: admin.memberId,
+        message: 'address changed',
+      }),
+    )
+    throw new Error(
+      'this person’s address is not the one you were shown; it changed since the list was read — reload and check it again',
+    )
+  }
+
+  const memberId = applicant.sub
   const now = new Date().toISOString()
 
-  // The marker goes down first. Post confirmation fires inside the confirm call
-  // below, and it refuses to create a `Member` without finding this — so
-  // writing it afterwards would be a race the trigger loses.
-  await db.send(
-    new TransactWriteCommand({
-      TransactItems: [
-        {
-          Put: {
-            TableName: table('APPROVAL_TABLE'),
-            Item: {
-              workspaceId: WORKSPACE_ID,
-              username,
-              approvedByActorId: admin.memberId,
-              approvedAt: now,
-              __typename: 'Approval',
+  try {
+    await db.send(
+      new TransactWriteCommand({
+        TransactItems: [
+          {
+            ConditionCheck: {
+              TableName: table('MEMBER_TABLE'),
+              Key: { workspaceId: WORKSPACE_ID, memberId: admin.memberId },
+              ConditionExpression: '#role = :admin AND #status = :active',
+              ExpressionAttributeNames: { '#role': 'role', '#status': 'status' },
+              ExpressionAttributeValues: { ':admin': 'admin', ':active': 'active' },
             },
           },
-        },
-        membershipEvent({
+          {
+            ConditionCheck: {
+              TableName: table('WORKSPACE_TABLE'),
+              Key: { workspaceId: WORKSPACE_ID },
+              ConditionExpression: 'attribute_exists(workspaceId)',
+            },
+          },
+          {
+            Put: {
+              TableName: table('MEMBER_TABLE'),
+              Item: {
+                workspaceId: WORKSPACE_ID,
+                memberId,
+                cognitoSub: memberId,
+                role: 'member',
+                status: 'active',
+                email: applicant.email,
+                createdAt: now,
+                updatedAt: now,
+                __typename: 'Member',
+              },
+              ConditionExpression: 'attribute_not_exists(memberId)',
+            },
+          },
+          membershipEvent({
+            actorId: admin.memberId,
+            targetMemberId: memberId,
+            action: 'approve',
+            occurredAt: now,
+          }),
+        ],
+      }),
+    )
+  } catch (error) {
+    const name = error instanceof Error ? error.name : ''
+    if (name !== 'TransactionCanceledException') throw error
+    const refused = cancelledGuard(error, 3)
+
+    if (refused === 0) {
+      console.log(
+        JSON.stringify({ event: 'membership.approve.approver_changed', username, actorId: admin.memberId }),
+      )
+      throw new Error('this operation is for administrators')
+    }
+    if (refused === 1) {
+      console.error(JSON.stringify({ event: 'membership.approve.no_workspace', username }))
+      throw new Error('the workspace does not exist')
+    }
+    if (refused === 2) {
+      const existing = await loadMember(memberId)
+      if (existing?.status === 'active') {
+        // Approved already — a repeat, or another administrator got there
+        // first. The same answer, and nothing written twice.
+        console.log(
+          JSON.stringify({ event: 'membership.approve.already', memberId, actorId: admin.memberId }),
+        )
+        return { memberId, action: 'approve' }
+      }
+      console.log(
+        JSON.stringify({
+          event: 'membership.approve.refused',
+          memberId,
           actorId: admin.memberId,
-          targetMemberId: username,
-          action: 'approve',
-          occurredAt: now,
+          status: String(existing?.status ?? 'none'),
         }),
-      ],
-    }),
-  )
+      )
+      if (existing?.status === 'banned') {
+        throw new Error('this person was banned, and approving them again does not let them back in')
+      }
+    }
+    console.error(
+      JSON.stringify({
+        event: 'membership.approve.conflict',
+        username,
+        reasons: (error as { CancellationReasons?: { Code?: string }[] }).CancellationReasons?.map(
+          (reason) => reason.Code,
+        ),
+      }),
+    )
+    throw new Error('the workspace changed while this was being applied; re-read and retry')
+  }
 
-  await cognito.send(
-    new AdminConfirmSignUpCommand({ UserPoolId: process.env.USER_POOL_ID, Username: username }),
-  )
-
-  console.log(JSON.stringify({ event: 'membership.approved', username, actorId: admin.memberId }))
-  return { memberId: username, action: 'approve' }
+  console.log(JSON.stringify({ event: 'membership.approved', memberId, actorId: admin.memberId }))
+  return { memberId, action: 'approve' }
 }
 
 type RoleArgs = { memberId: string; role: string }

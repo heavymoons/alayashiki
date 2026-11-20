@@ -23,8 +23,8 @@ Whatever conventions a workspace adopts, the server behaves as follows:
 
 - **Every request through the app is made as a member**: either a signed-in person or an agent
   using that member's API key. Once a key is revoked or expires, or a member is banned, the next
-  request is refused. The first person to register on a new deployment becomes its first member, so
-  register as soon as it is up ([SETUP.md](SETUP.md#claiming-the-workspace)). Administrators of the
+  request is refused. The first person to confirm their email address and sign in on a new
+  deployment becomes its first member, so register as soon as it is up ([SETUP.md](SETUP.md#claiming-the-workspace)). Administrators of the
   AWS account can access the data directly, outside the app.
 - **Everything stored is visible to every active member and their agents.** There is no per-page
   access control, and whatever an agent reads is sent to its model provider.

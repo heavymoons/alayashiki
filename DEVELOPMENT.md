@@ -274,63 +274,46 @@ Worth knowing before you change it:
   CloudFormation reported a failure. To find out which setting is in effect, read the pool, not the
   template.
 
-## Exercising the bootstrap
+## Exercising sign-up and approval
 
-Unit tests cannot reach the claim and the approval gate. Start the sandbox, run the app against it,
-and register in the browser:
+Unit tests cannot reach Cognito's mail, the claim or the approval. Start the sandbox, run the app
+against it, and register in the browser:
 
 ```sh
 pnpm sandbox   # writes amplify_outputs.json, which the app reads at build time
 pnpm dev
 ```
 
-The first registration should sign in immediately and come back as `admin`. A second email address
-should be told it is waiting for approval and remain unable to sign in. Approve it at
-`/admin/members`, as [SETUP.md](SETUP.md#admitting-someone-else) describes.
+Registering mails a code; until it is entered, signing in fails with `UserNotConfirmedException`.
+The first address confirmed should sign in and come back as `admin`. A second one should sign in
+too, with no membership, and be told it is waiting for approval. Approve it at `/admin/members`, as
+[SETUP.md](SETUP.md#admitting-someone-else) describes. To start over, delete the sandbox and deploy
+again.
 
-**The claim can be made only once per deployment.** A completed bootstrap matches neither branch of
-the claim condition, so the second registration can never become an admin, whatever happens to the
-first. To start over, delete the sandbox and deploy again.
+## How the first administrator and approval are decided
 
-The triggers log one JSON line per outcome to CloudWatch Logs (`bootstrap.claim.reserved`,
-`bootstrap.claim.declined`, `bootstrap.completed`, `membership.created`).
+No Cognito trigger takes part. For a signed-in person with no `Member` row, the front page calls
+`claimWorkspace`: if no workspace exists yet and their address is verified, it creates the workspace
+and their `Member` row as `admin`, conditionally, so only one caller can win; otherwise it answers
+that they already are a member, or that they must wait. On a new deployment the administrator is
+whoever confirms their address and signs in first, not whoever registered first. A reservation left
+by the sign-up of earlier versions is taken over only by the person who held it, or by anyone once it
+has lapsed.
 
-## Why the Cognito triggers do not touch DynamoDB
+`listPendingSignUps` lists Cognito users whose `UserStatus` is `CONFIRMED` and who are not members.
+`approveMember` takes the username and the address the administrator saw, reads the user from
+Cognito at approval time, refuses unless it is `CONFIRMED`, `email_verified` is true and the address
+is unchanged, and then creates the `Member` row.
 
-Otherwise, three references would form a cycle that CloudFormation rejects with
-`CloudformationStackCircularDependencyError`:
-
-1. **data → auth.** The AppSync API authorizes against the user pool, so the data stack references
-   the auth stack. This one is unavoidable; it is what `defaultAuthorizationMode: 'userPool'`
-   means.
-2. **auth → the trigger.** The user pool references the Lambda it invokes.
-3. **the trigger → data.** A `grantReadWriteData` call, or a table name passed with
-   `addEnvironment`, is a reference to a data-stack resource.
-
-Only the third can be removed, and moving the function to another stack does not remove it: placing
-an auth trigger in the data stack just turns the cycle into a direct `auth ↔ data` one.
-
-So the triggers hold no references to data at all. They call custom mutations (`claimBootstrap`,
-`completeBootstrap`, `createApprovedMember`), and they get the endpoint **from SSM at runtime**.
-Amplify provides this mechanism precisely because it is not a CloudFormation reference.
-`getAmplifyDataClientConfig(process.env)` reads it, and the data client signs requests with the
-function's own IAM role. The grant is at the schema level, because `allow.resource(...)` cannot be
-expressed on a custom operation, and the three mutations have no rule of their own, so those two
-functions are the only callers.
-
-Behind the mutations, [amplify/functions/bootstrap/](amplify/functions/bootstrap/) performs the
-actual `TransactWriteItems`. It lives in the data stack alongside the tables, so its grants and
-table names are same-stack references. Any future function that writes tables belongs there too,
-and any function the user pool invokes belongs in the auth stack, with no references to data.
-
-This also matches the design on its own terms: writes go through the data API, and a trigger is a
-client of that API, just as the MCP handler is.
+Deciding this in the API rather than in a trigger also keeps a cycle out of the stacks: a user-pool
+trigger that wrote tables would make auth reference data while data already references auth, which
+CloudFormation rejects with `CloudformationStackCircularDependencyError`.
 
 ## Layout, and where access is decided
 
 ```text
 amplify/
-  auth/          Cognito, and the two triggers that claim and complete the bootstrap
+  auth/          Cognito: the user pool, which mails sign-up codes
   data/          the schema: fifteen models, their indexes, no generated operations
   shared/        index key builders and deployment constants, shared by every Lambda
 src/app/         the web UI, a Next.js app that Amplify Hosting renders on the server
@@ -361,10 +344,9 @@ Resolvers determine whose request it is from the identity AppSync passes them (`
 `amplify/shared/decisions.ts`). For a Cognito caller, it is the token's subject, and any `actorId`
 argument is ignored. For an IAM-authorized caller, which has no subject, the `actorId` argument is
 accepted as given; the resolver does not check which role signed the request. IAM decides which IAM
-principals can reach the API at all: the schema grants the MCP function queries and mutations, and
-grants the two Cognito triggers mutations, which `amplify/backend.ts` narrows with an explicit deny
-to the fields each trigger calls (`amplify/auth/trigger-operations.ts`). Any principal in the same
-AWS account that is allowed `appsync:GraphQL` on this API could also sign such a call.
+principals can reach the API at all: the schema grants the MCP function queries and mutations. Any
+principal in the same AWS account that is allowed `appsync:GraphQL` on this API could also sign such
+a call.
 From that point, the resolver decides exactly as it does for a person.
 
 ## The MCP surface

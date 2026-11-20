@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest'
 
 import { STRINGS } from './i18n'
 import {
+  approveArgs,
   cancelConfirm,
   canApprove,
   confirmText,
+  emptyPendingNote,
   noConfirming,
   pendingDisplay,
   resetConfirm,
@@ -12,9 +14,13 @@ import {
 } from './pending-approval'
 
 describe('what a waiting row shows', () => {
-  it('is always unverified', () => {
-    expect(pendingDisplay({ username: 'u1', email: 'a@example.com' }).unverified).toBe(true)
-    expect(pendingDisplay({ username: 'u1' }).unverified).toBe(true)
+  it('is verified only when the server says so and there is an address', () => {
+    expect(pendingDisplay({ username: 'u1', email: 'a@example.com', emailVerified: true }).verified).toBe(true)
+    expect(pendingDisplay({ username: 'u1', email: 'a@example.com', emailVerified: false }).verified).toBe(false)
+    expect(pendingDisplay({ username: 'u1', email: 'a@example.com' }).verified).toBe(false)
+    expect(pendingDisplay({ username: 'u1', email: 'a@example.com', emailVerified: null }).verified).toBe(false)
+    expect(pendingDisplay({ username: 'u1', emailVerified: true }).verified).toBe(false)
+    expect(pendingDisplay({ username: 'u1', email: '', emailVerified: true }).verified).toBe(false)
   })
 
   it('shows the address typed at sign-up', () => {
@@ -25,6 +31,22 @@ describe('what a waiting row shows', () => {
     expect(pendingDisplay({ username: 'u1' }).address).toBe('u1')
     expect(pendingDisplay({ username: 'u1', email: null }).address).toBe('u1')
     expect(pendingDisplay({ username: 'u1', email: '' }).address).toBe('u1')
+  })
+})
+
+describe('what approving sends', () => {
+  it('sends the username and the address shown, for a verified row', () => {
+    expect(approveArgs({ username: 'u1', email: 'a@example.com', emailVerified: true })).toEqual({
+      username: 'u1',
+      email: 'a@example.com',
+    })
+  })
+
+  it('refuses a row that is not verified or has no address', () => {
+    expect(approveArgs({ username: 'u1', email: 'a@example.com', emailVerified: false })).toBeNull()
+    expect(approveArgs({ username: 'u1', email: 'a@example.com' })).toBeNull()
+    expect(approveArgs({ username: 'u1', emailVerified: true })).toBeNull()
+    expect(approveArgs({ username: 'u1', email: null, emailVerified: true })).toBeNull()
   })
 })
 
@@ -86,7 +108,33 @@ describe('the members.* messages', () => {
 describe('the confirmation line', () => {
   it('puts the address in as typed, even one holding replacement patterns', () => {
     for (const address of ["x$&y@example.com", "x$`y@example.com", "x$'y@example.com", 'x$$y@example.com']) {
-      expect(confirmText('Approve {address}? It is unverified.', address)).toBe(`Approve ${address}? It is unverified.`)
+      expect(confirmText('Approve {address}? Confirm first.', address)).toBe(`Approve ${address}? Confirm first.`)
+    }
+  })
+})
+
+describe('an empty pending list', () => {
+  it('says nobody is waiting only when no cursor is left', () => {
+    expect(emptyPendingNote(0, undefined)).toBe('members.noneWaiting')
+    expect(emptyPendingNote(0, null)).toBe('members.noneWaiting')
+    expect(emptyPendingNote(0, '')).toBe('members.noneWaiting')
+  })
+
+  it('says there may be more when a page came back empty with a cursor', () => {
+    // The server drops users who are already members, so an empty page can
+    // still have people waiting behind it.
+    expect(emptyPendingNote(0, 'next')).toBe('members.noneYet')
+  })
+
+  it('says nothing while rows are shown', () => {
+    expect(emptyPendingNote(2, 'next')).toBeNull()
+    expect(emptyPendingNote(1, undefined)).toBeNull()
+  })
+
+  it('has both messages in both languages', () => {
+    for (const locale of ['en', 'ja'] as const) {
+      expect(STRINGS[locale]['members.noneWaiting']).toBeTruthy()
+      expect(STRINGS[locale]['members.noneYet']).toBeTruthy()
     }
   })
 })

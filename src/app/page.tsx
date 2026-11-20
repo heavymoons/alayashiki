@@ -6,11 +6,13 @@ import { useEffect, useState } from 'react'
 import {
   associateWebAuthnCredential,
   confirmResetPassword,
+  confirmSignUp,
   confirmUserAttribute,
   deleteWebAuthnCredential,
   fetchUserAttributes,
   getCurrentUser,
   listWebAuthnCredentials,
+  resendSignUpCode,
   resetPassword,
   sendUserAttributeVerificationCode,
   signIn,
@@ -23,6 +25,15 @@ import { client, fetchViewer } from '@/lib/client'
 import { useT } from '@/lib/locale'
 import { pageHref } from '@/lib/pages'
 import { continueTarget, safeNext } from '@/lib/return-to'
+import {
+  afterClaim,
+  afterConfirm,
+  afterSignInFailure,
+  afterSignUp,
+  claimOutcome,
+  noMembershipMessage,
+  withAddress,
+} from '@/lib/sign-up-flow'
 import type { Viewer } from '@/lib/client'
 
 type Mode = 'signIn' | 'signUp'
@@ -30,8 +41,12 @@ type Passkey = { credentialId: string; friendlyCredentialName?: string; createdA
 type Status =
   | { kind: 'loading' }
   | { kind: 'anonymous' }
-  | { kind: 'awaitingApproval' }
-  | { kind: 'signedIn'; viewer: Viewer | null }
+  /** Registered, and the code mailed to the address has not been entered yet. */
+  | { kind: 'confirming' }
+  /** `waiting`: someone else administers this workspace, and has to approve this person. */
+  | { kind: 'signedIn'; viewer: Viewer | null; waiting: boolean }
+
+const messageOf = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause))
 
 export default function Home() {
   const t = useT()
@@ -50,14 +65,51 @@ export default function Home() {
   const [recovering, setRecovering] = useState(false)
   const [resetCode, setResetCode] = useState('')
   const [newPassword, setNewPassword] = useState('')
+  const [confirmationCode, setConfirmationCode] = useState('')
 
-  const loadViewer = async () => {
-    try {
-      setStatus({ kind: 'signedIn', viewer: await fetchViewer() })
-    } catch (cause) {
-      setStatus({ kind: 'signedIn', viewer: null })
-      setError(cause instanceof Error ? cause.message : String(cause))
+  /**
+   * For a signed-in person with no `Member` row: the first verified person to
+   * ask becomes the administrator, a person who already has a row gets it back,
+   * and everyone else waits for an administrator (#114). A refusal — an
+   * unverified address, say — is shown as it came.
+   */
+  const claim = async (): Promise<{ viewer: Viewer | null; waiting: boolean }> => {
+    const { data, errors } = await client.mutations.claimWorkspace({})
+    // AppSync reports failures in `errors` rather than throwing.
+    if (errors?.length) {
+      console.error('claimWorkspace failed', errors)
+      setError(errors[0]?.message ?? 'claimWorkspace failed')
+      return { viewer: null, waiting: false }
     }
+    const outcome = claimOutcome(data)
+    switch (afterClaim(outcome)) {
+      case 'reloadViewer':
+        if (outcome === 'admin') setNotice(t('auth.becameAdmin'))
+        // The root layout resolved this person as no member; it has to again.
+        router.refresh()
+        return { viewer: await fetchViewer(), waiting: false }
+      case 'waiting':
+        return { viewer: null, waiting: true }
+      default:
+        console.error('claimWorkspace answered with no known outcome', data)
+        return { viewer: null, waiting: false }
+    }
+  }
+
+  const loadViewer = async (): Promise<Viewer | null> => {
+    let viewer: Viewer | null = null
+    let waiting = false
+    try {
+      viewer = await fetchViewer()
+      if (viewer === null) {
+        const claimed = await claim()
+        viewer = claimed.viewer
+        waiting = claimed.waiting
+      }
+    } catch (cause) {
+      setError(messageOf(cause))
+    }
+    setStatus({ kind: 'signedIn', viewer, waiting })
     await loadPasskeys()
     await loadAttributes()
     // Which domain a passkey would be bound to. Worth knowing *here*, because
@@ -65,15 +117,16 @@ export default function Home() {
     // relying party fails later, at sign-in, with nothing saying why.
     const { data } = await client.queries.readWorkspaceIdentity({})
     setRelyingParty((data as { relyingPartyId?: string } | null)?.relyingPartyId ?? null)
+    return viewer
   }
 
   /**
    * Whether this address has been verified.
    *
-   * Nothing is auto-verified — self-service confirmation would walk past the
-   * admin's approval — so an approved member starts out unverified, and until
-   * they verify, a forgotten password cannot be recovered. Saying so here is
-   * the difference between a cost and a trap.
+   * Confirming the code mailed at registration verifies it. An account
+   * confirmed before codes were mailed may not be verified: until it is, an
+   * administrator cannot approve it and a forgotten password cannot be
+   * recovered. Saying so here is the difference between a cost and a trap.
    */
   const loadAttributes = async () => {
     try {
@@ -89,7 +142,7 @@ export default function Home() {
     setBusy(true)
     try {
       await sendUserAttributeVerificationCode({ userAttributeKey: 'email' })
-      setNotice('A code is on its way to your address.')
+      setNotice(t('account.verifySent'))
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -103,8 +156,11 @@ export default function Home() {
     try {
       await confirmUserAttribute({ userAttributeKey: 'email', confirmationCode: verificationCode })
       setVerificationCode('')
-      setNotice('Verified. Password recovery works from now on.')
-      await loadAttributes()
+      setNotice(t('account.verified'))
+      // Someone with no membership yet claims again: verified, they may now be
+      // the first administrator, and otherwise the message they read changes.
+      if (status.kind === 'signedIn' && !status.viewer) await loadViewer()
+      else await loadAttributes()
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -195,11 +251,76 @@ export default function Home() {
    * the refresh the page holds the anonymous viewer and the language the
    * request's headers asked for until something forces a full load. Going on
    * to `next` is that full load, so it is `location.assign` and not a push.
+   *
+   * Someone with no membership stays here, where they read why — waiting for
+   * approval, or an address to verify — rather than on a page that only says
+   * nothing answers.
    */
-  const arrive = () => {
-    const next = safeNext(new URLSearchParams(window.location.search).get('next'), window.location.origin)
+  const arrive = (viewer: Viewer | null) => {
+    const next = viewer
+      ? safeNext(new URLSearchParams(window.location.search).get('next'), window.location.origin)
+      : null
     if (next) window.location.assign(next)
     else router.refresh()
+  }
+
+  /** To the code step for the address in the form, from a sign-up or a refused sign-in. */
+  const toConfirm = () => {
+    setConfirmationCode('')
+    setStatus({ kind: 'confirming' })
+  }
+
+  /**
+   * The code mailed at registration. Once it is accepted the account can sign
+   * in, so it does, with the password still held from the form; without one,
+   * back to the sign-in form.
+   */
+  const confirmAddress = async (event: React.FormEvent) => {
+    event.preventDefault()
+    setError(null)
+    setNotice(null)
+    setBusy(true)
+    try {
+      try {
+        await confirmSignUp({ username: email, confirmationCode })
+      } catch (cause) {
+        setError(messageOf(cause))
+        return
+      }
+      setConfirmationCode('')
+      if (afterConfirm(password) === 'backToSignIn') {
+        setMode('signIn')
+        setStatus({ kind: 'anonymous' })
+        setNotice(t('auth.confirmed'))
+        return
+      }
+      try {
+        await signIn({ username: email, password })
+      } catch (cause) {
+        // Confirmed already, so the code step has nothing more to offer.
+        setMode('signIn')
+        setStatus({ kind: 'anonymous' })
+        setError(messageOf(cause))
+        return
+      }
+      setPassword('')
+      arrive(await loadViewer())
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const resendCode = async () => {
+    setError(null)
+    setBusy(true)
+    try {
+      await resendSignUpCode({ username: email })
+      setNotice(withAddress(t('auth.resent'), email))
+    } catch (cause) {
+      setError(messageOf(cause))
+    } finally {
+      setBusy(false)
+    }
   }
 
   /**
@@ -209,18 +330,17 @@ export default function Home() {
    */
   const signInWithPasskey = async () => {
     setError(null)
+    setNotice(null)
     setBusy(true)
     try {
       await signIn({
         username: email,
         options: { authFlowType: 'USER_AUTH', preferredChallenge: 'WEB_AUTHN' },
       })
-      await loadViewer()
-      arrive()
+      arrive(await loadViewer())
     } catch (cause) {
-      const name = cause instanceof Error ? cause.name : ''
-      if (name === 'UserNotConfirmedException') {
-        setStatus({ kind: 'awaitingApproval' })
+      if (afterSignInFailure(cause) === 'confirm') {
+        toConfirm()
         return
       }
       setError(cause instanceof Error ? cause.message : String(cause))
@@ -248,6 +368,7 @@ export default function Home() {
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
     setError(null)
+    setNotice(null)
     setBusy(true)
     try {
       if (mode === 'signUp') {
@@ -256,22 +377,19 @@ export default function Home() {
           password,
           options: { userAttributes: { email } },
         })
-        // The first registration is auto-confirmed by the claim in pre sign-up.
-        // Every later one stays UNCONFIRMED until an admin approves it — there
-        // is no code to enter, because no verification mail is ever sent.
-        if (nextStep.signUpStep !== 'DONE') {
-          setStatus({ kind: 'awaitingApproval' })
+        // Cognito mails a code; the account cannot sign in until it is entered.
+        if (afterSignUp(nextStep.signUpStep) === 'confirm') {
+          toConfirm()
           return
         }
       }
       await signIn({ username: email, password })
       setPassword('')
-      await loadViewer()
-      arrive()
+      arrive(await loadViewer())
     } catch (cause) {
-      const name = cause instanceof Error ? cause.name : ''
-      if (name === 'UserNotConfirmedException') {
-        setStatus({ kind: 'awaitingApproval' })
+      // Including an account registered before codes were mailed: it asks for one there.
+      if (afterSignInFailure(cause) === 'confirm') {
+        toConfirm()
         return
       }
       setError(cause instanceof Error ? cause.message : String(cause))
@@ -302,16 +420,43 @@ export default function Home() {
     )
   }
 
-  if (status.kind === 'awaitingApproval') {
+  if (status.kind === 'confirming') {
     return (
       <main className="shell">
         <h1>alayashiki</h1>
-        <p>
-          Your account is waiting for an administrator to approve it. Until then you cannot sign in,
-          and no confirmation mail is sent — approval happens inside the workspace.
-        </p>
-        <button type="button" onClick={() => setStatus({ kind: 'anonymous' })}>
-          Back
+        <h2>{t('auth.confirmTitle')}</h2>
+        <p className="lede">{withAddress(t('auth.confirmLead'), email)}</p>
+        <form onSubmit={confirmAddress}>
+          <label>
+            {t('auth.code')}
+            <input
+              value={confirmationCode}
+              required
+              autoComplete="one-time-code"
+              inputMode="numeric"
+              onChange={(e) => setConfirmationCode(e.target.value)}
+            />
+          </label>
+          <button type="submit" disabled={busy || !confirmationCode}>
+            {busy ? 'Working…' : t('auth.confirm')}
+          </button>
+        </form>
+        <p className="hint">{t('auth.confirmResendHint')}</p>
+        <button type="button" className="switch" onClick={resendCode} disabled={busy}>
+          {t('auth.resend')}
+        </button>
+        {error ? <p className="error">{error}</p> : null}
+        {notice ? <p className="hint">{notice}</p> : null}
+        <button
+          type="button"
+          className="switch"
+          onClick={() => {
+            setStatus({ kind: 'anonymous' })
+            setError(null)
+            setNotice(null)
+          }}
+        >
+          {t('common.back')}
         </button>
       </main>
     )
@@ -361,31 +506,25 @@ export default function Home() {
             <dd>{status.viewer.status}</dd>
           </dl>
         ) : (
-          <p>
-            You are signed in, but this account holds no active membership in this workspace, so it
-            reaches nothing.
-          </p>
+          <p>{t(noMembershipMessage(emailVerified, status.waiting))}</p>
         )}
 
         {emailVerified === false ? (
           <section className="passkeys">
-            <h2>Verify your address</h2>
-            <p className="hint">
-              Nothing here mails you a confirmation code when you register — that would let anyone
-              past the approval this workspace runs on. The consequence is that until you verify,
-              a forgotten password cannot be recovered.
-            </p>
+            <h2>{t('account.verifyTitle')}</h2>
+            <p className="hint">{t('account.verifyHint')}</p>
             <div className="row">
               <button type="button" onClick={sendVerification} disabled={busy}>
-                Send a code
+                {t('account.verifySend')}
               </button>
               <input
                 value={verificationCode}
-                placeholder="code"
+                placeholder={t('account.verifyCode')}
+                autoComplete="one-time-code"
                 onChange={(e) => setVerificationCode(e.target.value)}
               />
               <button type="button" onClick={verifyEmail} disabled={busy || !verificationCode}>
-                Verify
+                {t('account.verify')}
               </button>
             </div>
           </section>
@@ -425,6 +564,7 @@ export default function Home() {
           </button>
         </section>
         {error ? <p className="error">{error}</p> : null}
+        {notice ? <p className="hint">{notice}</p> : null}
         <button type="button" onClick={leave}>
           Sign out
         </button>
@@ -437,7 +577,7 @@ export default function Home() {
       <h1>alayashiki</h1>
       <p className="lede">
         {mode === 'signUp'
-          ? 'The first account to register becomes this workspace’s administrator. Later ones wait for approval.'
+          ? t('auth.registerLede')
           : 'Every page is behind sign-in. There is no public surface.'}
       </p>
 

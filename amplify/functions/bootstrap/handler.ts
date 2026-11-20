@@ -1,9 +1,13 @@
+import { CognitoIdentityProviderClient } from '@aws-sdk/client-cognito-identity-provider'
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
 import { randomUUID } from 'node:crypto'
-import { DynamoDBDocumentClient, PutCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb'
-import { BOOTSTRAP_EXPIRY_MS, BOOTSTRAP_PK, WORKSPACE_ID } from '../../shared/constants'
+import { DynamoDBDocumentClient, GetCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb'
+import { BOOTSTRAP_PK, WORKSPACE_ID } from '../../shared/constants'
+import { readApplicant } from '../shared/applicant'
+import type { VerifiedApplicant } from '../shared/applicant'
 
 const client = DynamoDBDocumentClient.from(new DynamoDBClient({}))
+const cognito = new CognitoIdentityProviderClient({})
 
 const table = (variable: string): string => {
   const name = process.env[variable]
@@ -30,109 +34,116 @@ const isConditionalCheckFailure = (error: unknown): boolean => {
  * `typeName` and `fieldName` are top-level fields of the invocation payload —
  * there is no `info` object here, unlike a direct Lambda resolver's event.
  */
-type ResolverEvent<Args> = {
+type ResolverEvent = {
   typeName: string
   fieldName: string
-  arguments: Args
+  arguments: Record<string, never>
+  identity?: { sub?: string; userArn?: string } | null
 }
 
-type ClaimArgs = { userName: string }
-type CompleteArgs = { userName: string; memberId: string; email?: string | null }
-type MemberArgs = { memberId: string; email?: string | null; userName: string }
+type Outcome = { outcome: 'admin' | 'member' | 'waiting' }
 
-/**
- * Every write the sign-up path performs. The Cognito triggers call these as
- * custom mutations; nothing else may.
- */
-export const handler = async (
-  event: ResolverEvent<ClaimArgs | CompleteArgs | MemberArgs>,
-): Promise<{ outcome: string }> => {
+export const handler = async (event: ResolverEvent): Promise<Outcome> => {
   switch (event.fieldName) {
-    case 'claimBootstrap':
-      return claimBootstrap(event.arguments as ClaimArgs)
-    case 'completeBootstrap':
-      return completeBootstrap(event.arguments as CompleteArgs)
-    case 'createApprovedMember':
-      return createApprovedMember(event.arguments as MemberArgs)
+    case 'claimWorkspace':
+      return claimWorkspace(event)
     default:
       throw new Error(`unsupported field ${event.fieldName}`)
   }
 }
 
-/**
- * The first registration is claimed, not observed.
- *
- * Reading `Member` and deciding on the result cannot work: two simultaneous
- * first sign-ups would both see nothing and both be auto-confirmed. The claim
- * is this conditional write, and the caller's decision *is* its outcome.
- */
-const claimBootstrap = async ({ userName }: ClaimArgs): Promise<{ outcome: string }> => {
-  const now = Date.now()
-  const nowIso = new Date(now).toISOString()
+const memberExists = async (memberId: string): Promise<boolean> => {
+  const { Item } = await client.send(
+    new GetCommand({
+      TableName: table('MEMBER_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, memberId },
+      ConsistentRead: true,
+    }),
+  )
+  return Boolean(Item)
+}
 
+/**
+ * The first person to claim the workspace becomes its administrator (#114):
+ * on a new deployment, whoever confirms their address and signs in first — not
+ * whoever registered first.
+ *
+ * Called by a signed-in person, after Cognito has had them confirm the code it
+ * mailed. Confirmation alone writes nothing anywhere: this is where the first
+ * administrator is made, and `approveMember` is where everyone after is.
+ *
+ * **The claim is a conditional write, not an observation.** Reading `Member`
+ * and deciding on the result would let two simultaneous first claims both see
+ * nothing and both become administrators. The `Bootstrap` row, the workspace
+ * and the admin are written in one transaction, and its conditions decide.
+ *
+ * - The caller is `identity.sub`; an IAM caller (the MCP function) has none
+ *   and is refused.
+ * - An existing `Member` row answers `member` before Cognito is asked. That
+ *   makes a retry after a lost response harmless, and keeps working for
+ *   members admitted before #114, whose addresses were never verified.
+ * - Otherwise Cognito, not the token, must say the caller is confirmed,
+ *   enabled and verified; the verified address is what the row records.
+ */
+const claimWorkspace = async (event: ResolverEvent): Promise<Outcome> => {
+  const caller = event.identity?.sub
+  if (!caller) throw new Error('unauthenticated')
+
+  if (await memberExists(caller)) {
+    console.log(JSON.stringify({ event: 'bootstrap.claim.member', memberId: caller }))
+    return { outcome: 'member' }
+  }
+
+  let applicant: VerifiedApplicant
   try {
-    await client.send(
-      new PutCommand({
-        TableName: table('BOOTSTRAP_TABLE'),
-        Item: {
-          pk: BOOTSTRAP_PK,
-          state: 'reserved',
-          // Records which sign-up holds the reservation. Deliberately not part of
-          // the condition: at pre sign-up the caller is unauthenticated, so a user
-          // name proves nothing and anyone who learned it could present it.
-          claimedBy: userName,
-          claimedAt: nowIso,
-          expiresAt: new Date(now + BOOTSTRAP_EXPIRY_MS).toISOString(),
-          __typename: 'Bootstrap',
-        },
-        // Claimable when never claimed, or when a previous claim was stranded and
-        // has lapsed. `completed` matches neither, so a finished bootstrap is
-        // closed permanently.
-        ConditionExpression: 'attribute_not_exists(pk) OR (#state = :reserved AND expiresAt < :now)',
-        ExpressionAttributeNames: { '#state': 'state' },
-        ExpressionAttributeValues: { ':reserved': 'reserved', ':now': nowIso },
-      }),
-    )
+    applicant = await readApplicant(cognito, caller)
   } catch (error) {
-    if (isConditionalCheckFailure(error)) {
-      // The ordinary path for everyone after the first. Not an error.
-      console.log(JSON.stringify({ event: 'bootstrap.claim.declined', userName }))
-      return { outcome: 'declined' }
-    }
-    console.error(
+    console.log(
       JSON.stringify({
-        event: 'bootstrap.claim.error',
-        userName,
-        errorName: error instanceof Error ? error.name : 'UnknownError',
+        event: 'bootstrap.claim.refused',
+        memberId: caller,
         message: error instanceof Error ? error.message : String(error),
       }),
     )
     throw error
   }
+  // In this pool the user name is the subject, so these agree. If they ever
+  // did not, the row would be keyed by one person and the token be another's.
+  if (applicant.sub !== caller) {
+    console.error(
+      JSON.stringify({ event: 'bootstrap.claim.subject_mismatch', memberId: caller, poolSub: applicant.sub }),
+    )
+    throw new Error('Cognito answered for a different person than the caller')
+  }
 
-  console.log(JSON.stringify({ event: 'bootstrap.claim.reserved', userName }))
-  return { outcome: 'reserved' }
-}
-
-/**
- * One `TransactWriteItems`: the workspace, its first admin, and the `Bootstrap`
- * row moving to `completed`.
- *
- * The root directory of the tree from before the wiki used to be written here
- * too. Nothing reads it any more, so a deployment starts with no row of the old
- * model at all (#159).
- */
-const completeBootstrap = async ({
-  userName,
-  memberId,
-  email,
-}: CompleteArgs): Promise<{ outcome: string }> => {
   const nowIso = new Date().toISOString()
-
   try {
     await client.send(
       new TransactWriteCommand({
         TransactItems: [
+          {
+            Put: {
+              TableName: table('BOOTSTRAP_TABLE'),
+              Item: {
+                pk: BOOTSTRAP_PK,
+                state: 'completed',
+                completedBy: caller,
+                completedAt: nowIso,
+                __typename: 'Bootstrap',
+              },
+              // Never claimed: the first verified person to get here is the
+              // administrator. Or a reservation the sign-up triggers before #114
+              // wrote and never finished — nothing completes those any more. It
+              // is taken over only by the person who held it, or by anyone once
+              // it has lapsed, so an upgrade landing mid-sign-up cannot hand the
+              // workspace to somebody else. `completed` matches none of these:
+              // a finished bootstrap is closed for good.
+              ConditionExpression:
+                'attribute_not_exists(pk) OR (#state = :reserved AND (claimedBy = :caller OR expiresAt < :now))',
+              ExpressionAttributeNames: { '#state': 'state' },
+              ExpressionAttributeValues: { ':reserved': 'reserved', ':caller': caller, ':now': nowIso },
+            },
+          },
           {
             Put: {
               TableName: table('WORKSPACE_TABLE'),
@@ -157,118 +168,15 @@ const completeBootstrap = async ({
               TableName: table('MEMBER_TABLE'),
               Item: {
                 workspaceId: WORKSPACE_ID,
-                memberId,
-                cognitoSub: memberId,
+                memberId: caller,
+                cognitoSub: caller,
                 role: 'admin',
                 status: 'active',
-                email: email ?? undefined,
+                email: applicant.email,
                 createdAt: nowIso,
                 updatedAt: nowIso,
                 __typename: 'Member',
               },
-              ConditionExpression: 'attribute_not_exists(memberId)',
-            },
-          },
-          {
-            Update: {
-              TableName: table('BOOTSTRAP_TABLE'),
-              Key: { pk: BOOTSTRAP_PK },
-              UpdateExpression: 'SET #state = :completed',
-              // `claimedBy` is checked here, where it is safe: post confirmation
-              // receives the user name from Cognito, not from the client. Without
-              // it, a delayed confirmation from a lapsed attempt could complete a
-              // reservation that now belongs to somebody else.
-              ConditionExpression:
-                '#state = :reserved AND expiresAt >= :now AND claimedBy = :claimedBy',
-              ExpressionAttributeNames: { '#state': 'state' },
-              ExpressionAttributeValues: {
-                ':completed': 'completed',
-                ':reserved': 'reserved',
-                ':now': nowIso,
-                ':claimedBy': userName,
-              },
-            },
-          },
-        ],
-      }),
-    )
-  } catch (error) {
-    if (isConditionalCheckFailure(error)) {
-      // The reservation lapsed, or another sign-up completed it. No admin is
-      // created, which is the safe outcome.
-      console.error(JSON.stringify({ event: 'bootstrap.complete.declined', userName, memberId }))
-      return { outcome: 'declined' }
-    }
-    console.error(
-      JSON.stringify({
-        event: 'bootstrap.complete.error',
-        userName,
-        memberId,
-        errorName: error instanceof Error ? error.name : 'UnknownError',
-        message: error instanceof Error ? error.message : String(error),
-      }),
-    )
-    throw error
-  }
-
-  console.log(JSON.stringify({ event: 'bootstrap.completed', userName, memberId }))
-  return { outcome: 'completed' }
-}
-
-/**
- * The `Member` row for someone an admin approved with `AdminConfirmSignUp`.
- *
- * The audit record for the approval is written by the mutation the admin
- * called, which is the only place that knows who the actor was.
- */
-const createApprovedMember = async ({
-  memberId,
-  email,
-  userName,
-}: MemberArgs): Promise<{ outcome: string }> => {
-  const nowIso = new Date().toISOString()
-
-  try {
-    await client.send(
-      new TransactWriteCommand({
-        TransactItems: [
-          {
-            // The member is worthless without the workspace it belongs to, and a
-            // completed bootstrap is not by itself proof the row is there.
-            ConditionCheck: {
-              TableName: table('WORKSPACE_TABLE'),
-              Key: { workspaceId: WORKSPACE_ID },
-              ConditionExpression: 'attribute_exists(workspaceId)',
-            },
-          },
-          {
-            // Deleting the approval is what proves one existed. Cognito's event
-            // looks the same for an approved sign-up and for a stale
-            // confirmation from a bootstrap claimant whose reservation lapsed;
-            // this row is the only thing that separates them, and consuming it
-            // here means one approval admits one person, once.
-            Delete: {
-              TableName: table('APPROVAL_TABLE'),
-              Key: { workspaceId: WORKSPACE_ID, username: userName },
-              ConditionExpression: 'attribute_exists(username)',
-            },
-          },
-          {
-            Put: {
-              TableName: table('MEMBER_TABLE'),
-              Item: {
-                workspaceId: WORKSPACE_ID,
-                memberId,
-                cognitoSub: memberId,
-                role: 'member',
-                status: 'active',
-                email: email ?? undefined,
-                createdAt: nowIso,
-                updatedAt: nowIso,
-                __typename: 'Member',
-              },
-              // Idempotence: a repeated call for the same subject writes nothing,
-              // and cannot reset a role or revive a banned member.
               ConditionExpression: 'attribute_not_exists(memberId)',
             },
           },
@@ -277,16 +185,16 @@ const createApprovedMember = async ({
     )
   } catch (error) {
     if (isConditionalCheckFailure(error)) {
-      // No approval, no workspace, or a member that already exists. In each of
-      // those cases nothing is created, and a confirmed user without a `Member`
-      // row reaches nothing.
-      console.log(JSON.stringify({ event: 'membership.create.declined', memberId, userName }))
-      return { outcome: 'noop' }
+      // Somebody else completed the claim, or this caller did in a request
+      // whose answer was lost. Only the row can say which.
+      const outcome = (await memberExists(caller)) ? 'member' : 'waiting'
+      console.log(JSON.stringify({ event: 'bootstrap.claim.declined', memberId: caller, outcome }))
+      return { outcome }
     }
     console.error(
       JSON.stringify({
-        event: 'membership.create.error',
-        memberId,
+        event: 'bootstrap.claim.error',
+        memberId: caller,
         errorName: error instanceof Error ? error.name : 'UnknownError',
         message: error instanceof Error ? error.message : String(error),
       }),
@@ -294,6 +202,6 @@ const createApprovedMember = async ({
     throw error
   }
 
-  console.log(JSON.stringify({ event: 'membership.created', memberId, role: 'member' }))
-  return { outcome: 'created' }
+  console.log(JSON.stringify({ event: 'bootstrap.completed', memberId: caller }))
+  return { outcome: 'admin' }
 }

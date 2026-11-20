@@ -263,61 +263,44 @@ User Pool には `webAuthnRelyingPartyId` を設定します。これは**アプ
   `get-user-pool-mfa-config` は新しい値を返し、CloudFormation は失敗を報告していました。**実際にどの設定が
   有効かを知りたいときは、テンプレートではなく User Pool を確認してください**
 
-## bootstrap を実際に動かす
+## 登録と承認を実際に動かす
 
-予約（claim）と承認の仕組みは、ユニットテストでは確かめられません。sandbox を起動し、それに接続した
-アプリを動かして、ブラウザから登録してください。
+Cognito のメール、取得（claim）、承認は、ユニットテストでは確かめられません。sandbox を起動し、それに
+接続したアプリを動かして、ブラウザから登録してください。
 
 ```sh
 pnpm sandbox   # amplify_outputs.json を書き出す。アプリはビルド時にこれを読む
 pnpm dev
 ```
 
-最初の登録はそのままサインインでき、`admin` として返るはずです。2つ目のメールアドレスでは承認待ちと
-表示され、サインインできないままになります。承認は、[SETUP.ja.md](SETUP.ja.md#2人目以降を受け入れる)
-のとおり `/admin/members` で行います。
+登録するとコードがメールで届き、それを入力するまではサインインが `UserNotConfirmedException` で失敗します。
+最初に確認したアドレスはサインインでき、`admin` として返るはずです。2つ目のアドレスもサインインはできますが、
+メンバーではなく、承認待ちと表示されます。承認は、[SETUP.ja.md](SETUP.ja.md#2人目以降を受け入れる)
+のとおり `/admin/members` で行います。やり直すには、sandbox を削除してデプロイし直します。
 
-**予約できるのは、1つのデプロイ環境につき1回だけです。** bootstrap が完了すると、claim の条件のどちらの
-分岐にも一致しなくなるので、最初の登録がその後どうなっても、2番目の登録が管理者になることはありません。
-やり直すには、sandbox を削除してデプロイし直します。
+## 最初の管理者と承認の決まり方
 
-トリガーの動作は CloudWatch Logs で確認できます。結果ごとに JSON を1行記録します
-（`bootstrap.claim.reserved` / `bootstrap.claim.declined` / `bootstrap.completed` / `membership.created`）。
+Cognito トリガーは関わりません。サインインしていて `Member` 行の無い人について、トップページが
+`claimWorkspace` を呼びます。ワークスペースがまだ無く、その人のアドレスが確認済みなら、ワークスペースと
+その人の `Member` 行（`admin`）を条件付きで作るので、勝てるのは1人だけです。そうでなければ、すでに
+メンバーであること、または承認を待つ必要があることを返します。新しいデプロイ環境では、最初に登録した人では
+なく、最初にアドレスを確認してサインインした人が管理者になります。以前の版の登録処理が残した予約は、
+その予約をした本人か、期限が切れた後なら誰でも引き継げます。
 
-## Cognito トリガーが DynamoDB を触らない理由
+`listPendingSignUps` は、`UserStatus` が `CONFIRMED` で、メンバーでない Cognito ユーザーを並べます。
+`approveMember` はユーザー名と、管理者が見たアドレスを受け取り、承認の時点で Cognito からユーザーを読み
+直します。`CONFIRMED` で、`email_verified` が true で、アドレスが変わっていない場合に限り、`Member` 行を
+作ります。
 
-そのままでは、次の3つの参照が循環し、CloudFormation が `CloudformationStackCircularDependencyError` で
-拒否します。
-
-1. **data → auth**: AppSync API は User Pool で認可するので、data スタックが auth スタックを参照します。
-   これは外せません。`defaultAuthorizationMode: 'userPool'` とはそういう意味です
-2. **auth → トリガー**: User Pool は、呼び出す Lambda を参照します
-3. **トリガー → data**: `grantReadWriteData` や、`addEnvironment` で渡すテーブル名は、data スタックの
-   リソースへの参照です
-
-外せるのは3つ目だけですが、**関数を別のスタックに移してもこの参照は消えません**。auth トリガーを data スタックに置いても、
-循環が `auth ↔ data` の直接の循環になるだけです。
-
-そこで、トリガーは data への参照を一切持ちません。カスタムミューテーション（`claimBootstrap` /
-`completeBootstrap` / `createApprovedMember`）を呼び、エンドポイントは**実行時に SSM から**受け取ります。
-Amplify がこの仕組みを用意しているのは、まさにこれが CloudFormation の参照ではないからです。
-`getAmplifyDataClientConfig(process.env)` がそれを読み、data クライアントは関数自身の IAM ロールで署名
-します。権限はスキーマ単位で与えます（`allow.resource(...)` はカスタムオペレーションには書けません）。
-3つのミューテーションには個別のルールが無いので、呼び出せるのはこの2つの関数だけです。
-
-ミューテーションの裏で実際に `TransactWriteItems` を行うのは
-[amplify/functions/bootstrap/](amplify/functions/bootstrap/) です。テーブルと同じ data スタックにあるので、
-権限の付与もテーブル名も、同じスタック内の参照で済みます。今後テーブルに書き込む関数はここに置き、
-User Pool が呼び出す関数は、data への参照を持たない形で auth スタックに置いてください。
-
-これは設計の考え方とも一致しています。書き込みは data API を通り、トリガーは MCP ハンドラと同じく、その
-API のクライアントです。
+これをトリガーではなく API で決めることで、スタックの循環も避けられます。テーブルに書き込む User Pool の
+トリガーがあると、data がすでに auth を参照しているところに auth から data への参照が加わり、CloudFormation が
+`CloudformationStackCircularDependencyError` で拒否します。
 
 ## 構成と、アクセスが決まる場所
 
 ```text
 amplify/
-  auth/          Cognito と、bootstrap を予約・確定する2つのトリガー
+  auth/          Cognito。登録の確認コードをメールで送る User Pool
   data/          スキーマ: 15 model とその index。生成operationは持たない
   shared/        index キーの生成関数とデプロイ定数。全 Lambda が共有する
 src/app/         Web UI。Amplify Hosting がサーバーで描画する Next.js アプリ
@@ -347,9 +330,7 @@ middleware はセッションがあることを確かめ、ルートの layout �
 `attributedActor`）。Cognito の呼び出し元ならトークンの subject を使い、`actorId` 引数は無視します。IAM で
 認証された呼び出し元には subject が無いので、`actorId` 引数をそのまま受け入れます。どのロールが署名したか
 は、リゾルバーでは確かめません。そもそもどの IAM プリンシパルが API を呼べるかは IAM が決めます。スキーマ
-は、MCP の関数に query と mutation を、2つの Cognito トリガーに mutation を許可しており、トリガーの権限は
-`amplify/backend.ts` が明示的な deny で、それぞれが呼ぶフィールドだけに絞っています
-（`amplify/auth/trigger-operations.ts`）。同じ AWS アカウント内で、この API への `appsync:GraphQL` を
+は、MCP の関数に query と mutation を許可しています。同じ AWS アカウント内で、この API への `appsync:GraphQL` を
 許可されたプリンシパルであれば、同じような呼び出しに署名できます。
 その後は、人からの要求と同じようにリゾルバーが判断します。
 

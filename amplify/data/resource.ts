@@ -1,8 +1,6 @@
 import { a, defineData } from '@aws-amplify/backend'
 import type { ClientSchema } from '@aws-amplify/backend'
 
-import { postConfirmation } from '../auth/post-confirmation/resource'
-import { preSignUp } from '../auth/pre-sign-up/resource'
 import { apiKeys } from '../functions/api-keys/resource'
 import { bootstrap } from '../functions/bootstrap/resource'
 import { members } from '../functions/members/resource'
@@ -20,18 +18,6 @@ import {
   TRANSFER_KINDS,
   TRANSFER_PHASES,
 } from '../shared/constants'
-
-/**
- * A Cognito group nobody is ever placed in.
- *
- * Every custom operation must carry an authorization rule of its own — it does
- * not inherit the schema's — and none of the rules available to a custom
- * operation can name a function. So the rule here denies every human caller,
- * and the schema-level `allow.resource(...)` grants the two triggers that
- * actually call these. Anything else reaching them would need a membership no
- * account can hold.
- */
-const INTERNAL_ONLY = '__alayashiki_internal__'
 
 /**
  * The first slice schema.
@@ -214,36 +200,33 @@ const schema = a
 
     /**
      * A deployment singleton, older than any workspace, and the reason the
-     * first registration is *claimed* rather than observed: two simultaneous
-     * first sign-ups would both read nothing and both be auto-confirmed.
+     * first administrator is *claimed* rather than observed: two simultaneous
+     * first claims would both read nothing and both become administrators.
+     *
+     * `claimWorkspace` writes it `completed`, in the transaction that creates
+     * the workspace and its first admin, and `completed` closes it for good.
+     * `reserved`, `claimedBy`, `claimedAt` and `expiresAt` are what the
+     * sign-up triggers before #114 wrote; a reservation stranded by them is
+     * taken over.
      */
     Bootstrap: a
       .model({
         pk: a.id().required(),
         state: a.enum(['reserved', 'completed']),
-        /** The user name Cognito assigned. Not part of the claim condition — that is what would be forgeable. */
+        /** The Cognito subject that completed the claim, and when. */
+        completedBy: a.string(),
+        completedAt: a.string(),
+        /** Before #114 only: the user name that held a reservation. */
         claimedBy: a.string(),
         claimedAt: a.string(),
-        /** Five minutes. A reservation written before a failed `SignUp` must lapse, or the deployment is unrecoverable. */
+        /** Before #114 only: when that reservation lapsed. */
         expiresAt: a.string(),
       })
       .identifier(['pk'])
       .disableOperations(['queries', 'mutations', 'subscriptions'])
       .authorization((allow) => [allow.authenticated()]),
 
-    /**
-     * An administrator's decision to admit someone, waiting for them to confirm.
-     *
-     * Post confirmation cannot tell an approved sign-up from a stale one on its
-     * own: Cognito hands it the same event either way, and "the workspace
-     * exists" is true for both. Without this row, a delayed confirmation from a
-     * bootstrap claimant whose reservation had lapsed becomes an ordinary
-     * member — approved by nobody, and able to read everything.
-     *
-     * The row is written by `approveMember`, and consumed in the same
-     * transaction that creates the `Member`, so it admits exactly one person
-     * once.
-     */
+    /** Unused since #114 (`approveMember` writes the `Member` row itself); kept so a deploy does not delete its table. */
     Approval: a
       .model({
         workspaceId: a.id().required(),
@@ -651,10 +634,17 @@ const schema = a
       createdAt: a.string().required(),
     }),
 
-    /** Someone who signed up and is waiting. They hold no token and reach nothing. */
+    /**
+     * Someone who signed up, confirmed the code Cognito mailed them, and is
+     * waiting for an administrator. They can sign in, and reach nothing: they
+     * have no `Member` row.
+     */
     PendingMember: a.customType({
+      /** Cognito's user name, which is what `approveMember` takes. */
       username: a.string().required(),
       email: a.string(),
+      /** Cognito's `email_verified`, as the pool reports it now. Approval refuses `false`. */
+      emailVerified: a.boolean(),
       requestedAt: a.string(),
     }),
 
@@ -805,7 +795,7 @@ const schema = a
       revokedAt: a.string().required(),
     }),
 
-    /** What a sign-up write did, in a word the caller can branch on. */
+    /** What `claimWorkspace` did, in a word the caller can branch on. */
     OperationOutcome: a.customType({
       outcome: a.string().required(),
     }),
@@ -904,7 +894,11 @@ const schema = a
       .handler(a.handler.function(members))
       .authorization((allow) => [allow.authenticated()]),
 
-    /** Everyone waiting to be let in, a page at a time. Admin-only, as `listMembers` is. */
+    /**
+     * Everyone waiting to be let in, a page at a time. Admin-only, as
+     * `listMembers` is: the users Cognito holds as `CONFIRMED` that have no
+     * `Member` row of any status. Unconfirmed sign-ups are not listed.
+     */
     listPendingSignUps: a
       .query()
       .arguments({ limit: a.integer(), cursor: a.string() })
@@ -912,9 +906,17 @@ const schema = a
       .handler(a.handler.function(members))
       .authorization((allow) => [allow.authenticated()]),
 
+    /**
+     * Admit a confirmed applicant whose address Cognito holds as verified, and
+     * the only way anyone after the first administrator gets a `Member` row.
+     *
+     * `email` is the address the administrator was shown. It must still be the
+     * user's current address, or the approval is refused — the person approved
+     * is the one whose address was read.
+     */
     approveMember: a
       .mutation()
-      .arguments({ username: a.string().required() })
+      .arguments({ username: a.string().required(), email: a.string().required() })
       .returns(a.ref('MembershipChange'))
       .handler(a.handler.function(members))
       .authorization((allow) => [allow.authenticated()]),
@@ -1034,50 +1036,27 @@ const schema = a
       .authorization((allow) => [allow.authenticated()]),
 
     /**
-     * The sign-up path's writes, exposed as custom mutations.
+     * The first person to claim the workspace becomes its administrator (#114).
      *
-     * The Cognito triggers call these rather than writing DynamoDB themselves.
-     * That is not indirection for its own sake: a trigger that references the
-     * tables closes a CloudFormation cycle, because the data stack already
-     * references the user pool for its authorization mode. Reaching data
-     * through the API leaves one direction — see
-     * [DEVELOPMENT.md](../../DEVELOPMENT.md).
+     * Called by a signed-in person after Cognito confirmation. The caller is
+     * `identity.sub` and nothing else; whether they are confirmed, enabled and
+     * verified is asked of Cognito, not read off the token. The outcome:
      *
-     * Each is authorized for exactly the function that calls it, and for
-     * nothing else. No member, admin or agent can invoke them.
+     * - `admin` — this call created the workspace and made the caller its
+     *   first administrator;
+     * - `member` — the caller already has a `Member` row (a retry after a lost
+     *   response, or anyone already admitted). Nothing was written;
+     * - `waiting` — the workspace was claimed by somebody else. Nothing was
+     *   written; the caller waits for an administrator's `approveMember`.
      */
-    claimBootstrap: a
+    claimWorkspace: a
       .mutation()
-      .arguments({ userName: a.string().required() })
       // A named field rather than `a.json()`: the caller branches on this value,
       // and an untyped blob leaves it guessing whether it holds an object or a
-      // string — a guess that fails silently, as a claim that quietly declines.
+      // string — a guess that fails silently.
       .returns(a.ref('OperationOutcome'))
       .handler(a.handler.function(bootstrap))
-      .authorization((allow) => [allow.groups([INTERNAL_ONLY])]),
-
-    completeBootstrap: a
-      .mutation()
-      .arguments({
-        userName: a.string().required(),
-        memberId: a.string().required(),
-        email: a.string(),
-      })
-      .returns(a.ref('OperationOutcome'))
-      .handler(a.handler.function(bootstrap))
-      .authorization((allow) => [allow.groups([INTERNAL_ONLY])]),
-
-    createApprovedMember: a
-      .mutation()
-      .arguments({
-        memberId: a.string().required(),
-        email: a.string(),
-        /** From Cognito's event, not from a client: the approval is keyed by it. */
-        userName: a.string().required(),
-      })
-      .returns(a.ref('OperationOutcome'))
-      .handler(a.handler.function(bootstrap))
-      .authorization((allow) => [allow.groups([INTERNAL_ONLY])]),
+      .authorization((allow) => [allow.authenticated()]),
 
     // -----------------------------------------------------------------------
     // Pages (#123 stage 2a)
@@ -1719,16 +1698,13 @@ const schema = a
       .authorization((allow) => [allow.authenticated()]),
   })
   /**
-   * The schema-level rules grant the two Cognito triggers, and nobody else.
+   * The schema-level rules grant the MCP function, and nobody else.
    *
    * `allow.resource` is not expressible on a custom operation, so the grant
-   * lives here while the operations themselves carry a rule no account can
-   * satisfy. Every model declares its own `allow.authenticated()`, so nothing
-   * inherits from here.
+   * lives here. Every model declares its own `allow.authenticated()`, so
+   * nothing inherits from here.
    */
   .authorization((allow) => [
-    allow.resource(preSignUp).to(['mutate']),
-    allow.resource(postConfirmation).to(['mutate']),
     // The MCP handler is a client of this API, not a second implementation of
     // it: an agent's write goes through the same operations the web UI calls.
     allow.resource(mcp).to(['query', 'mutate']),

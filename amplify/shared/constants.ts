@@ -233,14 +233,6 @@ export const MAX_HOME_BYTES = 4096
 export const BOOTSTRAP_PK = 'bootstrap'
 
 /**
- * A stranded reservation lapses after five minutes. Pre sign-up and post
- * confirmation happen within a single `SignUp` call, seconds apart, so nothing
- * legitimate needs longer — and the short expiry is what makes a deployment
- * self-healing when a reservation is written but the user is never created.
- */
-export const BOOTSTRAP_EXPIRY_MS = 5 * 60 * 1000
-
-/**
  * Bodies larger than this go to S3. Measured in UTF-8 bytes, not characters:
  * Japanese runs three bytes per character, so 64KB is roughly 21,000 of them.
  *
