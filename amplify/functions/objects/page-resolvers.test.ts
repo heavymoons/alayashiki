@@ -204,3 +204,45 @@ describe('redactPageHistory, before anything is read', () => {
     expect(sent).toEqual([])
   })
 })
+
+/** The same early answers for a file's purge (#231), which is held to what a redaction is. */
+describe('purgePageFile, before anything is read', () => {
+  const sent: unknown[] = []
+  const deps = (role: string): PageResolverDeps => ({
+    client: {
+      send: vi.fn(async (command: unknown) => {
+        sent.push(command)
+        return {}
+      }),
+    } as unknown as DynamoDBDocumentClient,
+    requireMember: async () => ({ memberId: 'actor', role, status: 'active' }),
+    actorOf: () => 'actor',
+    agentOf: () => undefined,
+    workspaceRef: async () => 'ref-unit',
+  })
+  const AGENT = { userArn: 'arn:aws:sts::111122223333:assumed-role/alayashiki-mcp/session' }
+  const FILE = '0f8fad5b-d9cb-469f-a165-70867728950e'
+  const purge = (role: string, args: Record<string, unknown>, identity: Record<string, string> = { sub: 'actor' }) =>
+    resolvePageField(deps(role), { fieldName: 'purgePageFile', arguments: args, identity } as unknown as PageEvent<never>)
+
+  beforeEach(() => {
+    sent.length = 0
+  })
+
+  it('refuses a member who is not an administrator as forbidden', async () => {
+    await expect(purge('member', { fileId: FILE })).rejects.toThrow(/^forbidden: /)
+    expect(sent).toEqual([])
+  })
+
+  it('refuses an agent that names no key, or an empty one, as forbidden', async () => {
+    await expect(purge('admin', { fileId: FILE }, AGENT)).rejects.toThrow(/^forbidden: /)
+    await expect(purge('admin', { fileId: FILE, credential: '' }, AGENT)).rejects.toThrow(/^forbidden: /)
+    expect(sent).toEqual([])
+  })
+
+  it('refuses an empty fileId as invalid, and one that is not an id as notFound, before reading anything', async () => {
+    await expect(purge('admin', { fileId: ' ' })).rejects.toThrow(/^invalid: /)
+    await expect(purge('admin', { fileId: 'not-an-id' })).rejects.toThrow(/^notFound: /)
+    expect(sent).toEqual([])
+  })
+})

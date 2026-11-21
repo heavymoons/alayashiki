@@ -6,41 +6,51 @@ import { describe, expect, it } from 'vitest'
 import { tools } from './tools'
 
 /**
- * Purge is not something an agent is offered, told about, or able to reach.
+ * What an agent is offered of purging: one file, by an administrator's key,
+ * and nothing else.
  *
- * The resolver refuses an IAM-signed call on its own — the caller is
- * `identity.sub`, which a person's session carries and an agent's does not —
- * and this is the second half of the same decision: it is also absent from the
- * list an agent reads. The two are not the same claim. A tool that existed and
- * always failed would still put "destroy this file's content" in front of a
- * model as an option, which is exactly the position the canon says not to
- * create: destroying content is not something an agent should be able to be
- * talked into.
+ * Before the wiki this held that no purge was offered at all: the model's
+ * `purgeObject` refused an IAM-signed call, and no tool named it, so "destroy
+ * this content" was never put in front of a model as an option. #231 changed
+ * the second half on purpose, as redaction did: `purge_file` takes one file
+ * out of the bucket for an active administrator, and its resolver holds — in
+ * the transaction that marks the file — that the member is still one and the
+ * API key the request was authenticated with is still valid. A member's key,
+ * or a revoked one, is refused. What still holds is checked here:
+ *
+ * - `purge_file` is the only tool whose name says purge, and it is a tool the
+ *   handler hands the authenticated key's hash to (`takesCredential`), so the
+ *   resolver can check the key itself rather than trust the caller;
+ * - nothing reaches the retired `purgeObject`, and nothing purges a whole page
+ *   (#86 is not built).
  *
  * The GraphQL document a tool sends lives inside its handler's closure and
  * cannot be read back from the tool, so the source of both modules is asked
- * instead. It is the only place a route to `purgeObject` could be written, and
- * a mechanical check is what keeps a future tool from acquiring one by
- * copy-paste.
+ * instead. It is the only place a route could be written, and a mechanical
+ * check is what keeps a future tool from acquiring one by copy-paste.
  */
 const sourceOf = (module: string): string =>
   readFileSync(fileURLToPath(new URL(module, import.meta.url)), 'utf8')
 
-describe('the MCP surface never reaches purge', () => {
-  it('lists no tool that names it', () => {
-    const listed = tools.map((tool) =>
-      JSON.stringify({ name: tool.name, description: tool.description, schema: tool.inputSchema }),
-    )
-    expect(listed.some((tool) => /purge/i.test(tool))).toBe(false)
+describe('what the MCP surface offers of purging', () => {
+  it('names one purge tool, purge_file, and hands it the key it is checked against', () => {
+    const named = tools.filter((tool) => /purge/i.test(tool.name))
+    expect(named.map((tool) => tool.name)).toEqual(['purge_file'])
+    expect(named[0]!.takesCredential).toBe(true)
+    expect(named[0]!.readOnly).toBe(false)
+    expect(named[0]!.description).toMatch(/administrator/)
   })
 
-  it('has tools to check, so the absence above means something', () => {
+  it('has tools to check, so the answer above means something', () => {
     expect(tools.length).toBeGreaterThan(0)
     expect(tools.some((tool) => tool.name === 'delete_page')).toBe(true)
   })
 
-  it('sends no request naming the mutation, from either module', () => {
-    expect(sourceOf('./tools.ts')).not.toContain('purgeObject')
-    expect(sourceOf('./handler.ts')).not.toContain('purgeObject')
+  it('sends no request naming the retired mutation, or a purge of a page, from either module', () => {
+    for (const module of ['./tools.ts', './handler.ts']) {
+      const source = sourceOf(module)
+      expect(source).not.toContain('purgeObject')
+      expect(source).not.toMatch(/purgePage[^F]/)
+    }
   })
 })

@@ -62,7 +62,7 @@ describe('what the instructions still have to say themselves', () => {
     ['who reads what is stored', 'there is no access control by page'],
     ['what may be stored here at all', 'shareable with everyone in this workspace'],
     ['never store credentials', 'Never store credentials'],
-    ['what history keeps', 'The app has no purge'],
+    ['what history keeps', 'neither reaches earlier exports or PITR backups'],
     ['a page is a member\'s, and grants nothing', 'grants no permission'],
   ])('%s stays in the prose', (_name, phrase) => {
     expect(instructionsText()).toContain(phrase)

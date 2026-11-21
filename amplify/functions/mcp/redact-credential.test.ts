@@ -71,8 +71,24 @@ describe('the key a redaction is checked against', () => {
     expect(Object.keys(schema.properties).sort()).toEqual(['commentSks', 'pageId', 'revisionIds'])
   })
 
-  it('is handed to that tool alone', () => {
-    expect(tools.filter((tool) => tool.takesCredential).map((tool) => tool.name)).toEqual(['redact_page_history'])
+  it('is handed to that tool and to a file purge alone', () => {
+    expect(tools.filter((tool) => tool.takesCredential).map((tool) => tool.name).sort()).toEqual([
+      'purge_file',
+      'redact_page_history',
+    ])
+  })
+
+  it('reaches a file purge the same way, and an argument cannot replace it', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    callAppSync.mockResolvedValue({ purgePageFile: { fileId: 'f-1', pageId: 'p-1', versionsDeleted: 1 } })
+
+    await call('purge_file', { fileId: 'f-1', credential: 'somebody-elses', actorId: 'x' })
+
+    const [document, variables] = callAppSync.mock.calls[0] as [string, Record<string, unknown>]
+    expect(document).toContain('purgePageFile(')
+    expect(variables).toEqual({ fileId: 'f-1', actorId: 'member-1', agent: 'test', credential: hash })
+    const schema = toolByName.get('purge_file')!.inputSchema as { properties: Record<string, unknown> }
+    expect(Object.keys(schema.properties)).toEqual(['fileId'])
   })
 
   it('reaches no other document', async () => {

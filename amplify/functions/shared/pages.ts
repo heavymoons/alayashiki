@@ -121,6 +121,8 @@ export type Role =
   | 'apiKey'
   | 'workspace'
   | 'audit'
+  // A file's purge (#231): the `PageFile` row it marks.
+  | 'file'
 export type Step = { role: Role; action: Action }
 
 /**
@@ -234,7 +236,7 @@ const collidedMessage = (doing: string): string =>
  * and is sent again after a wait (`retryingCollisions`); a write that collided
  * every time says so.
  */
-const sendSteps = async (
+export const sendSteps = async (
   client: DynamoDBDocumentClient,
   gate: ImportGate,
   steps: readonly Step[],
@@ -2195,6 +2197,70 @@ export const redactionTargets = (args: {
 /** Who a redaction is checked as, inside its own transaction. */
 export type Redactor = { actorId: string; caller: RedactionCaller }
 
+/**
+ * Who asks, and with which key, as `ConditionCheck`s for an administrator's
+ * own transaction: a redaction's (`redactSteps`) and a file purge's
+ * (`purgePageFile` in `files.ts`) alike.
+ *
+ * The `Member` row must still say active administrator, and — for an agent —
+ * the key it authenticated with must still be unrevoked, unexpired and that
+ * member's. Held inside the write rather than looked at before it, so a
+ * demotion, a ban or a revocation landing in between still refuses: neither a
+ * redaction nor a purge can be taken back. `clock` is the unadjusted clock,
+ * which is what a key's expiry is compared with.
+ */
+export const callerSteps = (redactor: Redactor, clock: string): Step[] => [
+  {
+    role: 'member',
+    action: {
+      ConditionCheck: {
+        TableName: table('MEMBER_TABLE'),
+        Key: { workspaceId: WORKSPACE_ID, memberId: redactor.actorId },
+        ConditionExpression: '#role = :admin AND #status = :active',
+        ExpressionAttributeNames: { '#role': 'role', '#status': 'status' },
+        ExpressionAttributeValues: { ':admin': 'admin', ':active': 'active' },
+      },
+    },
+  },
+  ...(redactor.caller.via === 'key'
+    ? [
+        {
+          role: 'apiKey',
+          action: {
+            ConditionCheck: {
+              TableName: table('API_KEY_TABLE'),
+              Key: { tokenHash: redactor.caller.tokenHash },
+              // No `ReturnValuesOnConditionCheckFailure`: the row is the
+              // key's, and nothing of it belongs in an error.
+              ConditionExpression:
+                'attribute_exists(tokenHash) AND attribute_not_exists(revokedAt) AND memberId = :actor' +
+                ' AND (attribute_not_exists(expiresAt) OR expiresAt > :clock)',
+              ExpressionAttributeValues: { ':actor': redactor.actorId, ':clock': clock },
+            },
+          },
+        } satisfies Step,
+      ]
+    : []),
+]
+
+/**
+ * That no export or import holds the workspace, as a `ConditionCheck` on the
+ * `Workspace` row — the row both take their hold on with a conditional
+ * `UpdateItem`, so DynamoDB serialises this transaction against taking the
+ * hold. Its old image comes back on failure, so the refusal can name the hold.
+ */
+export const unheldWorkspaceStep = (): Step => ({
+  role: 'workspace',
+  action: {
+    ConditionCheck: {
+      TableName: table('WORKSPACE_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID },
+      ConditionExpression: 'attribute_exists(workspaceId) AND attribute_not_exists(transferId)',
+      ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
+    },
+  },
+})
+
 /** A comment about to be redacted, with the status it was read in — which the transaction holds. */
 export type RedactedComment = { commentSk: string; status: PageStatus }
 
@@ -2245,50 +2311,7 @@ export const redactSteps = (args: {
 }): Step[] => {
   const { pageId, now, redactor } = args
   const key = workspacePageId(WORKSPACE_ID, pageId)
-  const checks: Step[] = [
-    {
-      role: 'member',
-      action: {
-        ConditionCheck: {
-          TableName: table('MEMBER_TABLE'),
-          Key: { workspaceId: WORKSPACE_ID, memberId: redactor.actorId },
-          ConditionExpression: '#role = :admin AND #status = :active',
-          ExpressionAttributeNames: { '#role': 'role', '#status': 'status' },
-          ExpressionAttributeValues: { ':admin': 'admin', ':active': 'active' },
-        },
-      },
-    },
-    ...(redactor.caller.via === 'key'
-      ? [
-          {
-            role: 'apiKey',
-            action: {
-              ConditionCheck: {
-                TableName: table('API_KEY_TABLE'),
-                Key: { tokenHash: redactor.caller.tokenHash },
-                // No `ReturnValuesOnConditionCheckFailure`: the row is the
-                // key's, and nothing of it belongs in an error.
-                ConditionExpression:
-                  'attribute_exists(tokenHash) AND attribute_not_exists(revokedAt) AND memberId = :actor' +
-                  ' AND (attribute_not_exists(expiresAt) OR expiresAt > :clock)',
-                ExpressionAttributeValues: { ':actor': redactor.actorId, ':clock': args.clock },
-              },
-            },
-          } satisfies Step,
-        ]
-      : []),
-    {
-      role: 'workspace',
-      action: {
-        ConditionCheck: {
-          TableName: table('WORKSPACE_TABLE'),
-          Key: { workspaceId: WORKSPACE_ID },
-          ConditionExpression: 'attribute_exists(workspaceId) AND attribute_not_exists(transferId)',
-          ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
-        },
-      },
-    },
-  ]
+  const checks: Step[] = [...callerSteps(redactor, args.clock), unheldWorkspaceStep()]
   if (args.revisionIds.length === 0 && args.comments.length === 0) return checks
 
   const active = args.comments.filter((comment) => comment.status === 'active').length

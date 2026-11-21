@@ -21,7 +21,7 @@
  *
  * **How a refusal reads.** A `PageRefusal` becomes an error whose message
  * starts with its code — `conflict: …`, `nameTaken: …`, `notFound: …`, `gone:
- * …`, `invalid: …`, `importing: …`, and for redaction alone `forbidden: …` —
+ * …`, `invalid: …`, `importing: …`, and for redaction and a file's purge alone `forbidden: …` —
  * the shape `conflict: …` already has
  * everywhere else here, so a caller can branch on the word before the colon.
  */
@@ -80,6 +80,7 @@ import {
   fileDownloadUrl,
   listPageFiles,
   openFilesCursor,
+  purgePageFile as purgeFile,
   requestFileUpload as reserveFile,
   sealFilesCursor,
 } from '../shared/files'
@@ -120,6 +121,7 @@ export const PAGE_FIELDS = [
   'listPageChanges',
   'pageHistory',
   'pagesLinking',
+  'purgePageFile',
   'readPage',
   'redactPageHistory',
   'requestFileUpload',
@@ -316,7 +318,7 @@ const readPage = async (deps: PageResolverDeps, event: PageEvent<ReadArgs>) => {
     )
   }
   const revision = asked && asked !== page.currentRevisionId ? opened.revision : undefined
-  const files = await pageFilesOf(client, pageId, filesAfter)
+  const files = await pageFilesOf(client, pageId, filesAfter, typeof page.filesPurgedAt === 'string')
   // Only beside the current body: it is that body the comments have moved past (#176).
   const counted = revision
     ? undefined
@@ -384,6 +386,10 @@ const fileView = (row: PageFileRow) => ({
   readyAt: row.readyAt,
   createdByActorId: row.createdByActorId,
   createdByAgent: row.createdByAgent,
+  // Set once an administrator purges it (#231): its name is then empty.
+  purgeState: row.purgeState,
+  purgedAt: row.purgedAt,
+  purgedByActorId: row.purgedByActorId,
 })
 
 /**
@@ -394,9 +400,15 @@ const fileView = (row: PageFileRow) => ({
  * not take the page down with it. It is logged, and `files` comes back null,
  * which the reader can tell from an empty list.
  */
-const pageFilesOf = async (client: DynamoDBDocumentClient, pageId: string, after?: FilesPosition) => {
+const pageFilesOf = async (
+  client: DynamoDBDocumentClient,
+  pageId: string,
+  after: FilesPosition | undefined,
+  /** Whether the page row, read strongly, says one of its files was ever purged (#231). */
+  filesPurged: boolean,
+) => {
   try {
-    return await listPageFiles(client, pageId, after)
+    return await listPageFiles(client, pageId, after, filesPurged)
   } catch (error) {
     console.error(
       JSON.stringify({
@@ -430,6 +442,33 @@ type FileUrlArgs = { fileId: string }
 /** A download URL for a file, its bytes having been seen (#163). */
 const fileUrl = async (deps: PageResolverDeps, event: PageEvent<FileUrlArgs>) =>
   fileDownloadUrl(deps.client, { fileId: event.arguments.fileId ?? '' })
+
+type PurgeFileArgs = { fileId: string; credential?: string | null }
+
+/**
+ * Purges one file (#231): an administrator's, and nobody else's, as a
+ * redaction is.
+ *
+ * Refused here, before the file is read, when the row `requireMember` read
+ * says the caller is not an administrator — so a member is told `forbidden:`
+ * rather than learning which ids are files. That is the early answer, not
+ * the authority: the purge holds the `Member` row and, for an agent, the key
+ * it authenticated with in its own transactions, on the first call and on
+ * every call that resumes it.
+ */
+const purgePageFile = async (deps: PageResolverDeps, event: PageEvent<PurgeFileArgs>, member: unknown) => {
+  const role = (member as { role?: unknown } | undefined)?.role
+  if (typeof role === 'string' && role !== 'admin') {
+    throw new PageRefusal('forbidden', 'only an active administrator of this workspace can purge a file')
+  }
+  const caller = redactionCaller(event.identity, event.arguments.credential)
+  if (!caller) {
+    throw new PageRefusal('forbidden', 'a purge through an API key has to name the key it was authenticated with')
+  }
+  const fileId = event.arguments.fileId ?? ''
+  if (fileId.trim() === '') throw invalid('fileId is empty; pass the id of the file to purge')
+  return purgeFile(deps.client, { fileId, actorId: deps.actorOf(event), caller })
+}
 
 type WriteArgs = {
   pageId?: string | null
@@ -1060,6 +1099,8 @@ export const resolvePageField = async (deps: PageResolverDeps, event: PageEvent<
     switch (event.fieldName) {
       case 'redactPageHistory':
         return await redactPageHistory(deps, event as unknown as PageEvent<RedactArgs>, member)
+      case 'purgePageFile':
+        return await purgePageFile(deps, event as unknown as PageEvent<PurgeFileArgs>, member)
       case 'readPage':
         return await readPage(deps, event as unknown as PageEvent<ReadArgs>)
       case 'writePage':

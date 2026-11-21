@@ -16,14 +16,80 @@ let signUpload: typeof import('./files').signUpload
 let signDownload: typeof import('./files').signDownload
 let sealFilesCursor: typeof import('./files').sealFilesCursor
 let openFilesCursor: typeof import('./files').openFilesCursor
+let fileDownloadUrl: typeof import('./files').fileDownloadUrl
 
 beforeAll(async () => {
   process.env.AWS_REGION = 'ap-northeast-1'
   process.env.AWS_ACCESS_KEY_ID = 'AKIDEXAMPLE'
   process.env.AWS_SECRET_ACCESS_KEY = 'secret'
   process.env.FILES_BUCKET = 'alayashiki-files-test'
+  process.env.PAGE_FILE_TABLE = 'PAGE_FILE_TABLE-unit'
+  process.env.PAGE_TABLE = 'PAGE_TABLE-unit'
   delete process.env.AWS_ENDPOINT_URL_S3
-  ;({ signUpload, signDownload, sealFilesCursor, openFilesCursor } = await import('./files'))
+  ;({ signUpload, signDownload, sealFilesCursor, openFilesCursor, fileDownloadUrl } = await import('./files'))
+})
+
+/**
+ * A purge's mark landing while a download URL is being made (#231).
+ *
+ * The row is read strongly, the URL is signed, and the row is read strongly
+ * again. A mark visible by the second read withholds the URL; one that commits
+ * after it does not, and the URL is returned — the limit the docs state: a
+ * request already under way when a purge starts may still answer with a URL.
+ * These pin both sides of that, rather than claiming the second read closes
+ * the race. Driven by a client that answers each read in turn, because the
+ * interleaving is the claim and DynamoDB Local cannot be paused between two
+ * reads of one request.
+ */
+describe('a download URL and a purge marking the file at the same moment', () => {
+  const row = {
+    workspaceId: 'ws-default',
+    fileId: ID,
+    pageId: 'page-1',
+    name: 'report.pdf',
+    contentType: 'application/pdf',
+    sizeBytes: 10,
+    status: 'ready',
+    createdAt: '2026-11-20T00:00:00.000Z',
+    createdByActorId: 'member-1',
+  }
+
+  /** A client whose `PageFile` reads answer `rows` in turn, the last one from then on. */
+  const reading = (rows: Record<string, unknown>[]) => {
+    const asked: { table: string; consistent: boolean }[] = []
+    let read = 0
+    const send = async (command: unknown) => {
+      const input = (command as { input: { TableName: string; ConsistentRead?: boolean } }).input
+      asked.push({ table: input.TableName, consistent: input.ConsistentRead === true })
+      if (input.TableName === 'PAGE_TABLE-unit') return { Item: { workspaceId: 'ws-default', pageId: 'page-1' } }
+      const item = rows[Math.min(read, rows.length - 1)]
+      read += 1
+      return { Item: item }
+    }
+    return { client: { send } as unknown as Parameters<typeof fileDownloadUrl>[0], asked }
+  }
+
+  it('is withheld when the mark commits after the first read and is visible by the second', async () => {
+    const { client, asked } = reading([row, { purgeState: 'purging' }])
+    await expect(fileDownloadUrl(client, { fileId: ID })).rejects.toThrow(/purged by an administrator/)
+    const fileReads = asked.filter((call) => call.table === 'PAGE_FILE_TABLE-unit')
+    expect(fileReads).toHaveLength(2)
+    expect(fileReads.every((call) => call.consistent)).toBe(true)
+  })
+
+  // Which is also what happens when the mark commits just after the second
+  // read: nothing this request does afterwards looks again.
+  it('is returned when no mark is visible by the second read, whether or not one commits after it', async () => {
+    const { client } = reading([row, {}])
+    const answer = await fileDownloadUrl(client, { fileId: ID })
+    expect(answer.url).toContain(`/files/${ID}`)
+  })
+
+  it('is refused at once for a row already marked, before anything is signed', async () => {
+    const { client, asked } = reading([{ ...row, purgeState: 'purged', name: '' }])
+    await expect(fileDownloadUrl(client, { fileId: ID })).rejects.toThrow(/purged by an administrator/)
+    expect(asked.filter((call) => call.table === 'PAGE_TABLE-unit')).toHaveLength(0)
+  })
 })
 
 describe('the upload URL', () => {

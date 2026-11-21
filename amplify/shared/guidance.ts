@@ -68,16 +68,17 @@ const MEMBER_WRITTEN =
 /**
  * What the server does, whatever a workspace decides (#221), each checked
  * against the implementation: requests are checked against the member on every
- * call, the app has no purge (#86) — only an admin's redaction of named past
- * revisions and comments (#231), which leaves files and backups as they were —
- * and only a body edit is compare-and-swap.
+ * call, pages have no purge (#86) — only an admin's redaction of named past
+ * revisions and comments and purge of one file at a time (#231), neither of
+ * which reaches earlier exports or backups — and only a body edit is
+ * compare-and-swap.
  */
 const SERVER: Section = {
   heading: 'What the server does',
   lines: [
     { full: "Every request through the app is a member's: a person signed in, or an agent with that member's API key. A revoked or expired key, or a banned member, is refused on the next request. AWS account administrators can access the data outside the app.", short: `Every request is a member's, signed in or by API key; a revoked key or a banned member is refused.` },
     { full: "Every active member of this workspace, and every agent acting for one, can read everything in it: there is no access control by page. What an agent reads is sent to its model provider.", short: `Every member and their agents read everything here; reading sends it to the agent's model provider.` },
-    { full: 'History is kept: hidden comments and deleted pages stay readable. An admin can redact chosen past revisions and comments; that does not reach files, earlier exports or PITR backups. The app has no purge; only someone with access to the AWS account can remove data.', short: `History is kept: hidden comments and deleted pages stay readable; an admin can redact past revisions and comments, not files or backups; the app has no purge.` },
+    { full: 'History is kept: hidden comments and deleted pages stay readable. An admin can redact chosen past revisions and comments, or purge a file; neither reaches earlier exports or PITR backups. Only someone with access to the AWS account can remove more.', short: `History is kept: hidden comments and deleted pages stay readable; an admin can redact past revisions and comments or purge a file, not backups.` },
     { full: "Editing a page's body takes the revision you read: read_page, keep its currentRevisionId, pass it back as expectedRevisionId to write_page. If somebody wrote since, the write is refused, not merged; re-read before retrying. Creating a page, and status and comment changes, are not versioned this way.", short: `Edit a body with read_page's currentRevisionId as expectedRevisionId; on conflict, re-read.` },
   ],
 }

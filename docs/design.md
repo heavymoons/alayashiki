@@ -31,7 +31,7 @@ pages and shared skills.
 ## History and edits
 
 - **The app keeps history.** It never removes revisions or comments; hidden comments and deleted
-  pages remain readable. There is no purge yet
+  pages remain readable. Pages have no purge yet
   ([#86](https://github.com/heavymoons/alayashiki/issues/86)). The one exception is redaction
   ([#231](https://github.com/heavymoons/alayashiki/issues/231)): an admin can take the title and body
   out of past revisions and the body out of comments, keeping who and when. It never touches the
@@ -43,10 +43,18 @@ pages and shared skills.
 
 ## Files
 
-Files are attached to pages and, like pages, can be read by every member and their agents. **They
-cannot be deleted yet**, not even by an administrator
+Files are attached to pages and, like pages, can be read by every member and their agents
 ([#163](https://github.com/heavymoons/alayashiki/issues/163)). Within the app, file contents are
-transferred only through short-lived URLs issued to a member.
+transferred only through short-lived URLs issued to a member. **Only an administrator can purge a
+file, one at a time** ([#231](https://github.com/heavymoons/alayashiki/issues/231)): every stored
+version of its bytes in this deployment's bucket is deleted by version id and an empty placeholder
+left so nothing can be put there again; a request for a download link made after it starts is
+refused, and later exports leave it out. It is refused while an export or an import holds the
+workspace. It does not reach downloads already under way, links issued before it began or returned
+by a request already under way when it began, copies already downloaded or exported, agents and model providers,
+point-in-time backups of the file's record and name, the AWS account's administrators or anyone who
+can change the bucket policy, or when AWS physically erases what was deleted
+([SETUP.md](../SETUP.md#content-that-should-never-have-been-stored)). A whole page cannot be purged.
 
 ## MCP
 

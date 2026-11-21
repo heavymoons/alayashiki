@@ -323,8 +323,9 @@ middleware はセッションがあることを確かめ、ルートの layout �
 `get_updates` の11個に、#163 でファイルのツール `upload_file` と `file_url` が、#181 で `survey_wiki` が
 加わりました。`survey_wiki` は、wiki の整理を提案するための材料を集める読み取り専用のツールです。読む量には
 上限があり、指標ごとに対象範囲・根拠・読み切ったかどうかを示し、点数は付けません。#231 では、管理者が過去の版と
-コメントの中身を消去する `redact_page_history` が加わりました。認証に使った API キーのハッシュを resolver にも渡すのは
-このツールだけで、トランザクションの中でキーがまだ有効かを確かめます。どのツールも
+コメントの中身を消去する `redact_page_history` が、続いて管理者が1つのファイルの中身を消去する `purge_file`
+（下の「ページのファイル」を参照）が加わりました。認証に使った API キーのハッシュを resolver にも渡すのは
+この2つのツールだけで、トランザクションの中でキーがまだ有効かを確かめます。どのツールも
 [page-resolvers.ts](amplify/functions/objects/page-resolvers.ts) の GraphQL フィールド1つに対応し、
 [tools.ts](amplify/functions/mcp/tools.ts) にある手書きの GraphQL ドキュメントとして送られ、そのフィールド名
 で `MCP_DOCUMENTS` に登録されています。`seedPages` はフィールドですがツールではなく、`initialize` が
@@ -374,17 +375,29 @@ Local まで通して往復させます。AppSync の代わりに、各ドキュ
   保存した名前の添付ファイルとして行われます。
 - **URL は保存せず、ログにも出しません。** 行にもログにも残さず、ログにはファイルの id とサイズだけを
   記録します。URL はすべて、メンバーを確かめた後に、その要求のためだけに作ります。
-- **存在しないキーには 404 ではなく 403 が返ります。** objects 関数が持つのは `files/*` に対する
-  `s3:PutObject` と `s3:GetObject` だけで、バケット自体への権限は無いため、`HeadObject` は「存在しない」と
+- **存在しないキーには 404 ではなく 403 が返ります。** objects 関数は `files/*` に対する
+  `s3:PutObject` と `s3:GetObject` を持ち、`ListBucket` は持たないため、`HeadObject` は「存在しない」と
   「許可されていない」を区別できません。どちらも「まだアップロードされていない」として扱い、ステータス
-  コードをログに記録します（`file.not_uploaded`）。
+  コードをログに記録します（`file.not_uploaded`）。消去のために、`files/*` に対する `s3:GetObjectVersion` と
+  `s3:DeleteObjectVersion`、`s3:prefix` を `files/*` に限ったバケットへの `s3:ListBucketVersions` も持ちます。
+  `s3:DeleteObject` は持ちません。
 - **本文からは `[表示名](alayashiki-file:<fileId>)` でファイルにリンクします。** 画面では、押すと URL を
   取りに行くボタンとして表示され、索引には何も登録されません。`/page` はページのファイルを一覧し、
   ブラウザからバケットへ直接アップロードします（`connect-src` はすでに `https://*.amazonaws.com` を許可
   しています）。
-- **ファイルを削除する機能はまだありません。** `files/` に適用されるライフサイクルルールも無いので、中身は
-  誰かが手動で消すまで残ります。ページを削除しても、そのファイルの行と中身は残り、`fileUrl` は `gone:` で
-  拒否します。
+- **中身を消すのは、管理者による1ファイルの消去だけです**（#231、`purgePageFile`、ツールでは
+  `purge_file`）。`files/` に適用されるライフサイクルルールはありません。ページを削除しても、そのファイルの
+  行と中身は残り、`fileUrl` は `gone:` で拒否します。消去はまず1つのトランザクションで行に印を付けます。
+  呼び出し元が有効な管理者であること、MCP 経由ならキーがまだ有効であること（redaction と同じ確認）、
+  `Workspace` に転送の保留が無いことを確かめ、行を `purging` にして nonce を入れ、名前を空にし、監査行を
+  書きます。次に、nonce を `x-amz-meta-alayashiki-purge` に持つ空の置き換えを置き（`If-None-Match: *`、または
+  見た ETag での `If-Match`）、`ListObjectVersions` で得たそのキーのほかの版と削除マーカーをすべて版 id 指定で
+  削除し、置き換えだけが残ったことを確かめてから行を `purged` にします。どの段階も繰り返せるので、途中で
+  止まった呼び出しは行を `purging`（返さず、エクスポートも飛ばす）のままにし、同じ呼び出しで再開します。
+  再開では呼び出し元を確かめ直しますが、転送の保留は確かめません。保留を印付けのときに確かめるのは、
+  エクスポートやインポートが読む前に同じ行で保留を取り、アーカイブが無くなるまで保持するからです。
+  バケットポリシーは、`If-None-Match` も `If-Match` も持たない `files/` への `PutObject` をすべて拒否します
+  （[backend.ts](amplify/backend.ts)、`objects/grants.test.ts` で確認）。ページ全体の消去は #86 です。
 - **アーカイブにはファイルも含まれます**（#165）。中身ごと含めるので、インポートしたページの
   `[表示名](alayashiki-file:…)` は、インポート先でも同じファイルを指します。中身が一度もアップロード
   されなかった `pending` のファイルは、含めるものが無いので含めず、`files-not-carried.json` に記録します。

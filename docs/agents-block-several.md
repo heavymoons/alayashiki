@@ -20,7 +20,7 @@ Purpose says what a workspace is kept for, not who may read it: every active mem
 
 - Every request through the app is a member's: a person signed in, or an agent with that member's API key. A revoked or expired key, or a banned member, is refused on the next request. AWS account administrators can access the data outside the app.
 - Every active member of this workspace, and every agent acting for one, can read everything in it: there is no access control by page. What an agent reads is sent to its model provider.
-- History is kept: hidden comments and deleted pages stay readable. An admin can redact chosen past revisions and comments; that does not reach files, earlier exports or PITR backups. The app has no purge; only someone with access to the AWS account can remove data.
+- History is kept: hidden comments and deleted pages stay readable. An admin can redact chosen past revisions and comments, or purge a file; neither reaches earlier exports or PITR backups. Only someone with access to the AWS account can remove more.
 - Editing a page's body takes the revision you read: read_page, keep its currentRevisionId, pass it back as expectedRevisionId to write_page. If somebody wrote since, the write is refused, not merged; re-read before retrying. Creating a page, and status and comment changes, are not versioned this way.
 
 ### What that asks of you
