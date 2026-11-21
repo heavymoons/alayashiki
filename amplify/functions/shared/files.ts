@@ -15,7 +15,9 @@
  *
  * **Bytes are removed by one thing only: an administrator's purge of one file**
  * (#231, `purgePageFile` below), which deletes every stored version of that
- * key by its version id and leaves an empty placeholder in their place. The
+ * key by its version id and leaves an empty placeholder in their place — run
+ * for one file, or for each file of a deleted page being purged whole
+ * (`purgeFileOfPurgingPage`, from `page-purge.ts`). The
  * bucket has no lifecycle rule under `files/`. An upload that was requested and
  * never sent leaves a `pending` row and no bytes.
  */
@@ -955,7 +957,30 @@ export const purgePageFile = async (
   const redactor: Redactor = { actorId: args.actorId, caller: args.caller }
   const marked = await markPurge(client, args, redactor)
   if ('done' in marked) return marked.done
-  const { nonce, pageId } = marked
+  const { versionsDeleted } = await finishPurge(client, s3, {
+    fileId: args.fileId,
+    pageId: marked.pageId,
+    nonce: marked.nonce,
+    actorId: args.actorId,
+    via: args.caller.via,
+    ...(args.now ? { now: args.now } : {}),
+  })
+  return { fileId: args.fileId, pageId: marked.pageId, versionsDeleted }
+}
+
+/**
+ * The second half of a file's purge, once its row is marked: the bytes
+ * (`purgeFileBytes`), and the row moved to `purged` only when they are
+ * verified gone. Shared by one file's purge and a whole page's
+ * (`purgeFileOfPurgingPage`), so the two cannot come to differ in what they
+ * leave in the bucket.
+ */
+const finishPurge = async (
+  client: DynamoDBDocumentClient,
+  s3: S3Client,
+  args: { fileId: string; pageId: string; nonce: string; actorId: string; via: string; now?: Date },
+): Promise<{ versionsDeleted: number }> => {
+  const { nonce, pageId } = args
   const key = { workspaceId: WORKSPACE_ID, fileId: args.fileId }
   /** Conditioned on the mark this call is finishing, so a row some other purge has moved on is left alone. */
   const stillOurs = {
@@ -1010,11 +1035,117 @@ export const purgePageFile = async (
       fileId: args.fileId,
       pageId,
       actorId: args.actorId,
-      via: args.caller.via,
+      via: args.via,
       versionsDeleted: bytes.versionsDeleted,
     }),
   )
-  return { fileId: args.fileId, pageId, versionsDeleted: bytes.versionsDeleted }
+  return { versionsDeleted: bytes.versionsDeleted }
+}
+
+/**
+ * One file of a page being purged whole (#231, `page-purge.ts`): marked, its
+ * bytes deleted and the row moved to `purged`, exactly as one file's purge
+ * does — but without the checks that purge makes for itself.
+ *
+ * **No caller check and no hold check here, and no audit row.** The page's
+ * purge checked its caller at the start of the call it is part of, and held
+ * the workspace unheld in the transaction that marked the page; the page's
+ * audit row is the record of every file on it. What the mark here holds
+ * instead is that the page is still `purging`, so a file is never marked for a
+ * page whose purge is not under way. A file's own purge (`purgePageFile`) may
+ * have marked it already: then its nonce is the one finished here, so two
+ * purges of one file never leave two placeholders.
+ *
+ * Answers how many stored versions this call deleted — zero for a file
+ * already purged.
+ */
+export const purgeFileOfPurgingPage = async (
+  client: DynamoDBDocumentClient,
+  args: { fileId: string; pageId: string; actorId: string; via: string; now?: Date },
+  s3: S3Client = bucketClient(),
+): Promise<{ versionsDeleted: number; alreadyPurged: boolean }> => {
+  const key = { workspaceId: WORKSPACE_ID, fileId: args.fileId }
+  for (let attempt = 1; ; attempt += 1) {
+    const { Item } = await client.send(new GetCommand({ TableName: table('PAGE_FILE_TABLE'), Key: key, ConsistentRead: true }))
+    if (!Item || String(Item.pageId) !== args.pageId) {
+      // Listed for this page by `byPage` and not there, or not this page's:
+      // nothing any writer leaves, so it is said rather than passed over.
+      console.error(JSON.stringify({ event: 'file.page_purge_row_missing', fileId: args.fileId, pageId: args.pageId }))
+      throw new Error(`file ${args.fileId} was listed on page ${args.pageId} and is not there`)
+    }
+    const state = purgeStateOf(Item.purgeState)
+    if (state === 'purged') return { versionsDeleted: 0, alreadyPurged: true }
+    let nonce: string
+    if (state === 'purging') {
+      if (typeof Item.purgeNonce !== 'string' || Item.purgeNonce === '') {
+        console.error(JSON.stringify({ event: 'file.purge_nonce_missing', fileId: args.fileId }))
+        throw new Error(`file ${args.fileId} is marked purging and carries no nonce`)
+      }
+      nonce = Item.purgeNonce
+    } else {
+      nonce = randomBytes(16).toString('hex')
+      const clock = (args.now ?? new Date()).toISOString()
+      try {
+        await sendSteps(
+          client,
+          noGate,
+          [
+            {
+              role: 'page',
+              action: {
+                ConditionCheck: {
+                  TableName: table('PAGE_TABLE'),
+                  Key: { workspaceId: WORKSPACE_ID, pageId: args.pageId },
+                  ConditionExpression: 'purgeState = :purging',
+                  ExpressionAttributeValues: { ':purging': 'purging' },
+                },
+              },
+            },
+            {
+              role: 'file',
+              action: {
+                Update: {
+                  TableName: table('PAGE_FILE_TABLE'),
+                  Key: key,
+                  UpdateExpression:
+                    'SET purgeState = :purging, purgeNonce = :nonce, purgeStartedAt = :now, purgedByActorId = :actor,' +
+                    ' #name = :empty',
+                  ConditionExpression: 'attribute_exists(fileId) AND attribute_not_exists(purgeState)',
+                  ExpressionAttributeNames: { '#name': 'name' },
+                  ExpressionAttributeValues: {
+                    ':purging': 'purging',
+                    ':nonce': nonce,
+                    ':now': clock,
+                    ':actor': args.actorId,
+                    ':empty': '',
+                  },
+                },
+              },
+            },
+          ],
+          "purge the page's file",
+          (role) =>
+            role === 'page'
+              ? new PageRefusal('conflict', 'the page is no longer being purged; read it again')
+              : new PageRefusal('conflict', MARK_RACED),
+        )
+      } catch (error) {
+        // Marked by another call a moment ago: read it again and finish that mark.
+        if (error instanceof PageRefusal && error.message === MARK_RACED && attempt < 3) continue
+        throw error
+      }
+      console.log(JSON.stringify({ event: 'file.page_purge_marked', fileId: args.fileId, pageId: args.pageId }))
+    }
+    const { versionsDeleted } = await finishPurge(client, s3, {
+      fileId: args.fileId,
+      pageId: args.pageId,
+      nonce,
+      actorId: args.actorId,
+      via: args.via,
+      ...(args.now ? { now: args.now } : {}),
+    })
+    return { versionsDeleted, alreadyPurged: false }
+  }
 }
 
 /**

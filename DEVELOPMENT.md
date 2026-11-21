@@ -336,12 +336,46 @@ has been offered only the page tools: `read_page`, `write_page`, `comment_on_pag
 `file_url`, and #181 added `survey_wiki`, a read-only survey of the wiki that a reorganization
 proposal is based on: it is bounded, reports each indicator with its scope, basis and completeness,
 and gives no score. #231 added `redact_page_history`, an administrator's redaction of past revisions
-and comments, and later `purge_file`, an administrator's purge of one file's bytes (see Page files
-below); they are the two tools whose resolvers are also handed the authenticated key's hash, so their
-transactions can check the key is still valid. Each tool is one GraphQL field in
+and comments, then `purge_file`, an administrator's purge of one file's bytes (see Page files
+below), and `purge_page`, an administrator's purge of a deleted page (below); they are the three
+tools whose resolvers are also handed the authenticated key's hash, so their transactions can check
+the key is still valid. Each tool is one GraphQL field in
 [page-resolvers.ts](amplify/functions/objects/page-resolvers.ts), sent as a hand-written document
 from [tools.ts](amplify/functions/mcp/tools.ts) and registered in `MCP_DOCUMENTS` under that field's
 name. `seedPages` is a field but not a tool: `initialize` calls it.
+
+**A deleted page's purge** (#231, `purgePage` in
+[page-purge.ts](amplify/functions/shared/page-purge.ts), the `purge_page` tool) refuses a live page
+(`invalid:`), and marks a deleted one in one transaction: the caller checks redaction holds, no
+transfer hold on `Workspace`, the page moved to `purging` with its `title` emptied and
+`normalizedTitle` removed (it is `byTitle`'s sort key), `updatedAt` moved strictly forward,
+`historyRedactedAt` and `filesPurgedAt` set, a document's normalised title added to the string set
+`purgeKeywords`, and an audit row. From then `readPage` and `pageHistory` refuse it as `gone:`.
+Then, each batch one transaction holding the page `purging` and adding to `writeCount`: revisions
+not yet redacted are emptied as a redaction empties them, **with the keyword names their bodies
+declared (and a document's titles) added to `purgeKeywords` in the same transaction**; comments are
+emptied and hidden; and each file is purged as `purge_file` does (`purgeFileOfPurgingPage`, without
+the hold check or an audit row of its own). Before any tally is decided the page's own `PageKeyword`
+rows must be gone (`convergeKeywords`, after their names are recorded). The waiting names are
+settled in resumable rounds whose state is on the page row (`settleKeywords`): `purgeKeywords` moves
+into `purgeSettling` (R1); each name's `KeywordStat` row is deleted on the condition that it counts
+no link and names no document, in a transaction that also holds the round's deletes not yet marked
+done (R2, then `purgeDeletesDone`); only then a consistent Scan of the whole `PageKeyword` table,
+resumed from `purgeScanCursor` page by page, finds the names another page links — kept, their row
+made again if the delete took it, counted in `purgeKeywordsKept`, and their linking pages (at most
+25) added to `purgeLinkedFrom` (R3); and the rest are decided from their rows (R4): gone, titled by
+a document (kept), or counting a link no page has — a tally the recount has not settled, put back
+into `purgeKeywords` for a later round. A later `ADD` from another page's tally recreates a deleted
+row with that page's words; `settleKeywordStat` and the recount are conditioned on `version` (and
+the recount on the row existing), so neither recreates one. A name only a revision redacted before
+the purge linked is never known to it — a redaction keeps no record of what it removed — and its row
+stays, counting nothing. There is no progress table: what is left is read from the rows, so a call
+that stops — on `PAGE_PURGE_BUDGET_MS`, a crash, or an unsettled tally — leaves the page `purging`
+and answers `conflict:`, and the same call goes on. Only when no revision or comment is left
+unredacted, every file is purged, no `PageKeyword` row is left, `purgeKeywords` is empty and no round
+is in progress is the page moved to `purged`. A refusal reaching the MCP function is logged by its code alone (`mcp/refusals.ts`), and
+the reconcile sweep logs a keyword by `keywordHash`, so future logs do not carry titles or keyword
+names.
 
 - **The object resolvers have been removed** ([#159](https://github.com/heavymoons/alayashiki/issues/159)).
   The `objects` function answers only the page fields, and nothing in the API or the web UI reads
@@ -412,7 +446,8 @@ row and the URLs.
   not the transfer hold. The hold is checked at the mark because an export or import takes it on the
   same row before reading, and keeps it until its archive is gone. A bucket policy denies every
   `PutObject` under `files/` that carries neither `If-None-Match` nor `If-Match`
-  ([backend.ts](amplify/backend.ts), held by `objects/grants.test.ts`). Whole-page purge is #86.
+  ([backend.ts](amplify/backend.ts), held by `objects/grants.test.ts`). A deleted page's purge
+  purges each of its files the same way (above).
 - **An archive carries files** (#165), each with its bytes, so a `[label](alayashiki-file:…)` link
   in an imported page points to the same file in the new deployment. A `pending` file whose bytes
   were never uploaded is not carried, since there is nothing to carry, and is listed in
@@ -654,6 +689,16 @@ refuses. An archive with nothing redacted is written as before. The verifier ref
 an archive below version 5, and one on a current revision or with its text still there. An archive
 taken before a redaction still holds the text, and redacting does not change it.
 
+**A purged page is carried in version 5 with `purgedAt`** (#231): an export writes a page whose
+`purgeState` is set — `purging` or `purged` — blanked whatever its rows still hold: an empty title,
+every revision and comment redacted (by the row's redaction, or as of `purgeStartedAt` by
+`purgedByActorId` where the purge has not reached it), no keywords, `purgedAt` (or `purgeStartedAt`
+while still purging), and none of its files. The verifier allows such a page an empty title and a
+redacted current revision, requires it to be deleted and wholly redacted, and refuses `purgedAt`
+below version 5. An import writes it `purged` with no `normalizedTitle`; it declares no keyword and
+has no `t:` name, so it contributes nothing to `KeywordStat`. An archive taken before the purge
+still holds everything, and importing it brings everything back.
+
 **A version-1 archive (objects, tasks and files) cannot be imported** into a deployment that uses
 pages: there is no path from that model to this one. If you want to keep one as files, take it with
 the old exporter before upgrading.
@@ -726,8 +771,7 @@ aws lambda invoke --function-name <the function Amplify deployed for export-work
 **`aws s3 rm` is not a substitute.** The bucket has versioning enabled (a presigned PUT can be
 replayed while it is still valid, so a key alone does not identify the bytes), and a plain delete
 leaves every byte of the archive as a noncurrent version under a delete marker, where nobody would
-ever look for it. A purge of pages, if one is added (#86), would then destroy every copy except
-that one. `delete` lists both versions *and* delete markers and removes each by its version id, and
+ever look for it. A purge of a page or a file (#231) would then destroy every copy except that one. `delete` lists both versions *and* delete markers and removes each by its version id, and
 releases the hold only when the listing comes back empty. It can be restarted at any point, because
 the phase recorded on the hold, not the archive, tracks how far it got.
 

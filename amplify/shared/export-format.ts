@@ -82,7 +82,9 @@ export const FORMAT_VERSION = 4
 /**
  * Version 5 is version 4 with redacted history (#231): a past revision or a
  * comment whose words were taken out, carried as the record it still is —
- * `redactedAt`, `redactedByActorId`, and an empty title and body. A version-4
+ * `redactedAt`, `redactedByActorId`, and an empty title and body — and a
+ * deleted page an administrator purged, carried with `purgedAt`, its title
+ * empty and all of its history redacted. A version-4
  * reader would take those fields as unknown and import the empty records as
  * an edit that blanked a page and a comment hidden with nothing in it, the
  * redaction lost. Under version 5 that reader refuses the archive instead.
@@ -247,9 +249,9 @@ export type ArchiveRevision = {
 export const isRedacted = (record: { redactedAt?: string } | null | undefined): boolean =>
   record?.redactedAt !== undefined
 
-/** Whether anything in a page's record is redacted, which is what makes its archive version 5. */
-export const pageHasRedaction = (page: Pick<ArchivePage, 'revisions' | 'comments'>): boolean =>
-  page.revisions.some(isRedacted) || page.comments.some(isRedacted)
+/** Whether anything in a page's record is redacted — or the page purged — which is what makes its archive version 5. */
+export const pageHasRedaction = (page: Pick<ArchivePage, 'revisions' | 'comments' | 'purgedAt'>): boolean =>
+  page.purgedAt !== undefined || page.revisions.some(isRedacted) || page.comments.some(isRedacted)
 
 /**
  * One row of a page's thread: a comment, or an event recording a status
@@ -319,6 +321,13 @@ export type ArchivePage = {
   revisions: ArchiveRevision[]
   /** The whole thread, events and hidden comments included, in the order it happened. */
   comments: ArchiveComment[]
+  /**
+   * Version 5 on: when an administrator purged this deleted page (#231) — or
+   * began to, for one still being purged when it was exported. With it the
+   * title is empty, every revision and every comment is redacted, and it
+   * declares no keyword; an import writes it purged.
+   */
+  purgedAt?: string
 }
 
 /** A `PageName` row. When the name was taken cannot be derived from anything else, so it is carried. */
@@ -531,8 +540,14 @@ export const pageShapeProblems = (value: unknown): string[] => {
   page.oneOf('type', PAGE_TYPES)
   page.oneOf('status', PAGE_STATUSES)
   page.text('title')
+  page.time('purgedAt', false)
   // The same rule the writers hold a title to: an empty one is an empty sort key.
-  if (typeof value.title === 'string' && (PAGE_TYPES as readonly string[]).includes(value.type as string)) {
+  // A purged page's is empty, and has no sort key to be (#231).
+  if (
+    typeof value.title === 'string' &&
+    value.purgedAt === undefined &&
+    (PAGE_TYPES as readonly string[]).includes(value.type as string)
+  ) {
     const problem = titleProblem(value.type as PageType, value.title)
     if (problem !== undefined) problems.push(`title: ${problem}`)
   }
@@ -833,6 +848,10 @@ export const notCarriedShapeProblems = (value: unknown): string[] => {
  *    past one, its title and body empty; a redacted comment a comment,
  *    inactive, its body empty. Whether the version may carry one at all is
  *    the archive's question, not the page's (`verifyArchive`).
+ * 7. A purged page (`purgedAt`, #231) is as a purge leaves it: deleted, its
+ *    title empty, every revision redacted — the current one, its tombstone,
+ *    included — and every comment. Its keywords are already held to its
+ *    current body's, which is empty.
  */
 export const pageProblems = (page: ArchivePage): string[] => {
   const shape = pageShapeProblems(page)
@@ -847,11 +866,25 @@ export const pageProblems = (page: ArchivePage): string[] => {
       problems.push(`${label} has one of redactedAt and redactedByActorId without the other`)
     }
   }
+  // 7. A purge (#231): only of a deleted page, and everything it said empty.
+  const purged = page.purgedAt !== undefined
+  if (purged) {
+    if (page.deletedAt === undefined) problems.push('it is purged, and only a deleted page can be')
+    if (page.title !== '') problems.push('it is purged, and still has a title')
+    for (const revision of page.revisions) {
+      if (!isRedacted(revision)) problems.push(`it is purged, and revision ${revision.revisionId} is not redacted`)
+    }
+    for (const comment of page.comments) {
+      if (comment.kind === 'comment' && !isRedacted(comment)) {
+        problems.push(`it is purged, and comment ${comment.commentId} is not redacted`)
+      }
+    }
+  }
   for (const revision of page.revisions) {
     const label = `revision ${revision.revisionId}`
     paired(label, revision)
     if (!isRedacted(revision)) continue
-    if (revision.revisionId === page.currentRevisionId) {
+    if (revision.revisionId === page.currentRevisionId && !purged) {
       problems.push(`${label} is redacted, and it is the current revision: only a past one can be`)
     }
     if (revision.title !== '' || revision.content !== '') {
@@ -1330,6 +1363,10 @@ export const verifyArchive = async (read: ArchiveReader, options: VerifyOptions 
       pageHasRedaction(page)
     ) {
       report(path, `a redaction is there, and a version-${String(manifest.formatVersion)} archive carries none`)
+    }
+    // An older reader would take a purged page for a deleted one whose history was blanked by hand.
+    if (!carriesRedactions(manifest.formatVersion) && page.purgedAt !== undefined) {
+      report(path, `a purged page is there, and a version-${String(manifest.formatVersion)} archive carries none`)
     }
     if (page.deletedAt) tally.deletedPages += 1
     if (Array.isArray(page.revisions)) tally.revisions += page.revisions.length

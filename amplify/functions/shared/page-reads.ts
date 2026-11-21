@@ -425,17 +425,37 @@ export const placementOf = async (
  * page that does not see it was made before the redaction committed, and
  * what the read returns is what the history was when it began.
  */
-const historyRedacted = async (client: DynamoDBDocumentClient, pageId: string): Promise<boolean> => {
+const historyRedacted = async (
+  client: DynamoDBDocumentClient,
+  pageId: string,
+): Promise<{ redacted: boolean; deletedAt?: string }> => {
   const { Item } = await client.send(
     new GetCommand({
       TableName: table('PAGE_TABLE'),
       Key: { workspaceId: WORKSPACE_ID, pageId },
-      ProjectionExpression: 'historyRedactedAt',
+      ProjectionExpression: 'historyRedactedAt, purgeState, deletedAt',
       ConsistentRead: true,
     }),
   )
-  return typeof Item?.historyRedactedAt === 'string'
+  // The same strong read answers whether the page is being purged (#231), so
+  // a history asked for after the purge's mark committed reads nothing of it.
+  if (Item?.purgeState !== undefined) throw purgedRefusal()
+  return {
+    redacted: typeof Item?.historyRedactedAt === 'string',
+    ...(typeof Item?.deletedAt === 'string' ? { deletedAt: Item.deletedAt } : {}),
+  }
 }
+
+/**
+ * What a page an administrator is purging, or has purged, answers to every
+ * read of it (#231), from the moment the purge's mark committed.
+ *
+ * Asked on the page row read strongly, before anything else of the page is
+ * read. A read that read the row before the mark committed may still answer
+ * with what was there — the same limit a file's download URL has.
+ */
+export const purgedRefusal = (): PageRefusal =>
+  new PageRefusal('gone', 'this page was purged by an administrator; nothing of what it said is kept')
 
 /**
  * The redaction each row has in the table now, read strongly by key: what an
@@ -548,6 +568,8 @@ export const readPage = async (
     }),
   )
   if (!page) return undefined
+  // Before any revision is read, whichever one was asked for (#231).
+  if (page.purgeState !== undefined) throw purgedRefusal()
   const current = String(page.currentRevisionId)
   const revisionId = args.revisionId ?? current
   const { Item: revision } = await client.send(
@@ -872,7 +894,7 @@ export const pageHistory = async (
     limit?: number
     cursor?: string | null
   },
-): Promise<{ entries: HistoryEntry[]; cursor?: string }> => {
+): Promise<{ entries: HistoryEntry[]; cursor?: string; deletedAt?: string }> => {
   const descending = args.descending === true
   const limit = Math.min(Math.max(args.limit ?? 50, 1), DRIVE_PAGE_SIZE)
   const opened = openCursor(args.workspaceRef, args.cursor)
@@ -885,7 +907,8 @@ export const pageHistory = async (
     from = k.positions as AnchorPositions
   }
   // Asked before either stream is read (#231): see `historyRedacted`.
-  const redactedPage = await historyRedacted(client, args.pageId)
+  // And refused, by the same read, for a page being purged.
+  const { redacted: redactedPage, deletedAt } = await historyRedacted(client, args.pageId)
 
   const read = new Map<string, { item: Item; from: 'revisions' | 'comments' }>()
   const pager: AnchorPager = async (stream, startKey) => {
@@ -1001,6 +1024,9 @@ export const pageHistory = async (
     ...(merge.exhausted && !cutShort
       ? {}
       : { cursor: sealCursor(args.workspaceRef, { pageId: args.pageId, positions: after }) }),
+    // When the page was deleted, as the same strong read saw it: what lets a
+    // screen offer a deleted page's purge (#231) without reading the page again.
+    ...(deletedAt ? { deletedAt } : {}),
   }
 }
 

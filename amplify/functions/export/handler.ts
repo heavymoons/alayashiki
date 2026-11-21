@@ -112,11 +112,12 @@ const s3 = new S3Client({})
  * names read at the end: a rename, a delete or a create landing between them is
  * what `nameProblems` finds, and the answer to it is to export again.
  *
- * **Why the hold outlives the run.** Pages have no purge yet (#86); the purge
- * of the model from before the wiki went with it (#159). A file's purge (#231)
- * has one: its marking transaction is conditioned on the transfer hold on the
- * `Workspace` row being absent, so whichever commits first, the other sees it
- * — and a file marked first is skipped here (`exportFile`). The hold stays
+ * **Why the hold outlives the run.** The purge of the model from before the
+ * wiki went with it (#159). A file's purge and a deleted page's (#231) each
+ * have one: their marking transactions are conditioned on the transfer hold on
+ * the `Workspace` row being absent, so whichever commits first, the other sees
+ * it — and a file marked first is skipped here (`exportFile`), a page marked
+ * first written blanked (`archivePageOf`) with its files skipped. The hold stays
  * for as long as the archive is in the bucket — through `exported` and until
  * `delete` has emptied the prefix — because a purge is a promise about every
  * copy the deployment keeps.
@@ -404,6 +405,12 @@ type Progress = {
    * before it, which wrote no redaction either.
    */
   redacted?: boolean
+  /**
+   * The pages written blanked because an administrator is purging or has
+   * purged them (#231), so their files are skipped as the purged files are.
+   * Absent on a place saved by a build from before it.
+   */
+  purgedPages?: string[]
   /** The version this archive is written in, decided with `workspace.json`. Absent until then. */
   formatVersion?: number
   files: Record<string, { size: number; sha256: string }>
@@ -656,8 +663,33 @@ const STAGE_TABLE: Record<Stage, string> = {
  * refusing. Only the keywords the current body declares are carried; a row for
  * one it no longer declares is a catch-up that has not run yet, and an import
  * rebuilds the posting list from the body.
+ *
+ * **A page an administrator is purging, or has purged (#231), is written
+ * blanked, whatever its rows still hold**: its title empty, every revision's
+ * title and body empty and marked redacted — by the row's own redaction where
+ * the purge has reached it, by the purge's start and its administrator where
+ * it has not — every comment's body empty, inactive and marked the same way,
+ * no keywords, and `purgedAt` (the purge's start, while it is still under
+ * way). Events say nothing anybody wrote and are carried as they are. This is
+ * how an export begun after the purge's mark stays out of its way: the rows
+ * are read strongly, after the hold was taken, so a mark that committed before
+ * it is seen here; the other order is the purge's to refuse, by its
+ * `ConditionCheck` on the `Workspace` row.
  */
-const archivePageOf = (row: Record<string, unknown>, rows: Record<Stage, Record<string, unknown>[]>): ArchivePage => {
+export const archivePageOf = (row: Record<string, unknown>, rows: Record<Stage, Record<string, unknown>[]>): ArchivePage => {
+  const purge =
+    row.purgeState === undefined
+      ? undefined
+      : {
+          at: optional(row.purgedAt) ?? optional(row.purgeStartedAt) ?? String(row.updatedAt),
+          startedAt: optional(row.purgeStartedAt) ?? String(row.updatedAt),
+          by: optional(row.purgedByActorId) ?? String(row.lastEditedByActorId ?? row.createdByActorId ?? ''),
+        }
+  /** What a purge leaves of a revision or a comment that the purge has not reached yet. */
+  const blanked = (record: Record<string, unknown>) => ({
+    redactedAt: optional(record.redactedAt) ?? purge!.startedAt,
+    redactedByActorId: optional(record.redactedByActorId) ?? purge!.by,
+  })
   const byId = new Map(rows.revisions.map((revision) => [String(revision.revisionId), revision]))
   const chain: Record<string, unknown>[] = []
   const placed = new Set<string>()
@@ -674,50 +706,54 @@ const archivePageOf = (row: Record<string, unknown>, rows: Record<Stage, Record<
     compact({
       revisionId: String(revision.revisionId),
       parentRevisionId: optional(revision.parentRevisionId),
-      title: String(revision.title ?? ''),
+      title: purge ? '' : String(revision.title ?? ''),
       type: String(revision.type ?? ''),
-      content: String(revision.content ?? ''),
+      content: purge ? '' : String(revision.content ?? ''),
       createdAt: String(revision.createdAt),
       createdByActorId: String(revision.createdByActorId),
       createdByAgent: optional(revision.createdByAgent),
-      redactedAt: optional(revision.redactedAt),
-      redactedByActorId: optional(revision.redactedByActorId),
+      ...(purge
+        ? blanked(revision)
+        : { redactedAt: optional(revision.redactedAt), redactedByActorId: optional(revision.redactedByActorId) }),
     }),
   )
 
-  const comments: ArchiveComment[] = rows.comments.map((comment) =>
-    compact({
+  const comments: ArchiveComment[] = rows.comments.map((comment) => {
+    const said = purge !== undefined && comment.kind === 'comment'
+    return compact({
       commentId: String(comment.commentId),
       kind: String(comment.kind),
       createdAt: String(comment.createdAt),
       createdByActorId: String(comment.createdByActorId),
       createdByAgent: optional(comment.createdByAgent),
-      body: optional(comment.body),
-      status: optional(comment.status),
+      body: said ? '' : optional(comment.body),
+      status: said ? 'inactive' : optional(comment.status),
       resolvedRevisionId: optional(comment.resolvedRevisionId),
       postedWithRevisionId: optional(comment.postedWithRevisionId),
       hiddenAt: optional(comment.hiddenAt),
       hiddenByActorId: optional(comment.hiddenByActorId),
       restoredAt: optional(comment.restoredAt),
       restoredByActorId: optional(comment.restoredByActorId),
-      redactedAt: optional(comment.redactedAt),
-      redactedByActorId: optional(comment.redactedByActorId),
+      ...(said
+        ? blanked(comment)
+        : { redactedAt: optional(comment.redactedAt), redactedByActorId: optional(comment.redactedByActorId) }),
       fromStatus: optional(comment.fromStatus),
       toStatus: optional(comment.toStatus),
-    }),
-  )
+    })
+  })
 
   const linked = new Map(rows.keywords.map((keyword) => [String(keyword.keyword), optional(keyword.linkedAt)]))
   const current = byId.get(String(row.currentRevisionId))
-  const keywords = current
-    ? extractKeywords(String(current.content ?? '')).map((keyword) => compact({ keyword, linkedAt: linked.get(keyword) }))
-    : []
+  const keywords =
+    current && !purge
+      ? extractKeywords(String(current.content ?? '')).map((keyword) => compact({ keyword, linkedAt: linked.get(keyword) }))
+      : []
 
   return compact({
     pageId: String(row.pageId),
     type: String(row.type),
     status: String(row.status),
-    title: String(row.title),
+    title: purge ? '' : String(row.title),
     issueNumber: typeof row.issueNumber === 'number' ? row.issueNumber : undefined,
     currentRevisionId: String(row.currentRevisionId),
     createdAt: String(row.createdAt),
@@ -726,10 +762,12 @@ const archivePageOf = (row: Record<string, unknown>, rows: Record<Stage, Record<
     lastEditedByActorId: optional(row.lastEditedByActorId),
     deletedAt: optional(row.deletedAt),
     commentCount: Number(row.commentCount ?? 0),
-    activeCommentCount: Number(row.activeCommentCount ?? 0),
+    // Every comment of a purged page is written inactive, so none is active.
+    activeCommentCount: purge ? 0 : Number(row.activeCommentCount ?? 0),
     keywords,
     revisions,
     comments,
+    purgedAt: purge?.at,
   })
 }
 
@@ -913,6 +951,10 @@ const exportPage = async (
     }
     progress.actors = [...actors].sort()
     if (pageHasRedaction(archived)) progress.redacted = true
+    if (archived.purgedAt !== undefined) {
+      progress.purgedPages = [...new Set([...(progress.purgedPages ?? []), pageId])]
+      console.log(JSON.stringify({ event: 'export.page_purged', ...where }))
+    }
     progress.counts.pages += 1
     if (archived.deletedAt) progress.counts.deletedPages += 1
     progress.counts.revisions += archived.revisions.length
@@ -1004,6 +1046,13 @@ const exportFile = async (progress: Progress, row: Record<string, unknown>): Pro
    */
   if (row.purgeState !== undefined) {
     console.log(JSON.stringify({ event: 'export.file_purged', ...where }))
+    return
+  }
+  // A file of a page being purged whole (#231), whether or not the page's
+  // purge has reached this file yet: the page was written blanked, and its
+  // files go with it, by the same reading of the page row.
+  if (progress.purgedPages?.includes(String(row.pageId))) {
+    console.log(JSON.stringify({ event: 'export.file_of_purged_page', ...where }))
     return
   }
   const archived: ArchivePageFile = compact({

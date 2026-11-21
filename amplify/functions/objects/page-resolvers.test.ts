@@ -246,3 +246,45 @@ describe('purgePageFile, before anything is read', () => {
     expect(sent).toEqual([])
   })
 })
+
+/** The same early answers for a deleted page's purge (#231). */
+describe('purgePage, before anything is read', () => {
+  const sent: unknown[] = []
+  const deps = (role: string): PageResolverDeps => ({
+    client: {
+      send: vi.fn(async (command: unknown) => {
+        sent.push(command)
+        return {}
+      }),
+    } as unknown as DynamoDBDocumentClient,
+    requireMember: async () => ({ memberId: 'actor', role, status: 'active' }),
+    actorOf: () => 'actor',
+    agentOf: () => undefined,
+    workspaceRef: async () => 'ref-unit',
+  })
+  const AGENT = { userArn: 'arn:aws:sts::111122223333:assumed-role/alayashiki-mcp/session' }
+  const purge = (role: string, args: Record<string, unknown>, identity: Record<string, string> = { sub: 'actor' }) =>
+    resolvePageField(deps(role), { fieldName: 'purgePage', arguments: args, identity } as unknown as PageEvent<never>)
+
+  beforeEach(() => {
+    sent.length = 0
+  })
+
+  it('refuses a member who is not an administrator as forbidden', async () => {
+    await expect(purge('member', { pageId: 'p-1' })).rejects.toThrow(
+      /^forbidden: only an active administrator of this workspace can purge a page$/,
+    )
+    expect(sent).toEqual([])
+  })
+
+  it('refuses an agent that names no key, or an empty one, as forbidden', async () => {
+    await expect(purge('admin', { pageId: 'p-1' }, AGENT)).rejects.toThrow(/^forbidden: /)
+    await expect(purge('admin', { pageId: 'p-1', credential: '' }, AGENT)).rejects.toThrow(/^forbidden: /)
+    expect(sent).toEqual([])
+  })
+
+  it('refuses an empty pageId as invalid before reading anything', async () => {
+    await expect(purge('admin', { pageId: ' ' })).rejects.toThrow(/^invalid: /)
+    expect(sent).toEqual([])
+  })
+})

@@ -56,7 +56,8 @@ export type Tool = {
   ) => Promise<unknown>
   /**
    * Whether `dispatch` hands this tool the authenticated key's hash. Only the
-   * resolvers of a redaction and of a file's purge check the key themselves.
+   * resolvers of a redaction and of the purges — a file's and a deleted
+   * page's — check the key themselves.
    */
   takesCredential?: true
 }
@@ -223,6 +224,17 @@ const purgePageFileDocument = `mutation PurgePageFile($fileId: String!, $actorId
   }
 }`
 
+/**
+ * A deleted page's purge (#231), with the key the request authenticated with
+ * as `credential`, as the redaction's document sends it. Sent by `purge_page`
+ * alone.
+ */
+const purgePageDocument = `mutation PurgePage($pageId: String!, $actorId: String, $agent: String, $credential: String) {
+  purgePage(pageId: $pageId, actorId: $actorId, agent: $agent, credential: $credential) {
+    pageId revisionsPurged commentsPurged filesPurged keywordsDeleted keywordsKept linkedFrom
+  }
+}`
+
 const listPagesDocument = `query ListPages($list: String, $prefix: String, $contains: String, $type: String,
   $limit: Int, $cursor: String, $actorId: String) {
   listDerivedPages(list: $list, prefix: $prefix, contains: $contains, type: $type, limit: $limit,
@@ -347,6 +359,7 @@ export const MCP_DOCUMENTS: Record<string, string> = {
   listPageChanges: listPageChangesDocument,
   pageHistory: pageHistoryDocument,
   pagesLinking: pagesLinkingDocument,
+  purgePage: purgePageDocument,
   purgePageFile: purgePageFileDocument,
   readPage: readPageDocument,
   readWorkspaceIdentity: identityQuery,
@@ -897,7 +910,8 @@ export const tools: Tool[] = [
       'downloaded, archives already exported, agents and model providers that read it, point-in-time backups ' +
       "of the file's row and its old name, anyone who can change the bucket's policy or administers the AWS " +
       'account, or when AWS physically erases deleted data. It cannot be undone. While an export or an import ' +
-      'holds the workspace it is refused. One file per call, by fileId; a whole page cannot be purged. A call ' +
+      'holds the workspace it is refused. One file per call, by fileId; a deleted page is purged whole, files ' +
+      'and all, with purge_page. A call ' +
       'that stops part-way is refused as conflict: and file_url still refuses the file — send the same call again to ' +
       'finish it; one for a file already purged answers versionsDeleted 0. ' +
       REFUSALS +
@@ -916,6 +930,49 @@ export const tools: Tool[] = [
     // in for the credential the handler supplies.
     handler: async (args, ctx, _budget, _askForLately, credential) =>
       callAppSync(purgePageFileDocument, { fileId: args.fileId, ...ctx, credential }),
+  },
+  {
+    name: 'purge_page',
+    description:
+      'Purge a deleted page, for good. For an active administrator of this workspace only: anyone else is ' +
+      'refused as forbidden:, and so is an API key that is no longer valid. Only a page already deleted: a ' +
+      'live one is refused as invalid: — delete it first with delete_page. Every revision loses its title and ' +
+      "body, every comment its body, every file on it its bytes (as purge_file does), and the page's title " +
+      "goes; who wrote each and when stays. The page's own keyword names — its title and the links of its " +
+      'revisions not yet redacted — are taken out where a strong check finds no page linking them and no ' +
+      'document titled them; no other name is touched. keywordsKept counts those another page still links or ' +
+      'another document is titled, and linkedFrom names up to 25 pages that link them — edit or redact those ' +
+      'if they must go too. A name linked only by revisions redacted before the purge can no longer be read ' +
+      'from the page, since a redaction keeps no record of what it removed, so the purge cannot find it: its ' +
+      'row stays in the keyword table counting no link, shown nowhere, the name still stored (and in ' +
+      'point-in-time backups). Redact a page before purging it only if you accept that; otherwise purge it ' +
+      'without redacting first. A name whose count is wrong upward stops the call until the recount corrects ' +
+      'it. Once it starts, read_page and ' +
+      'page_history refuse the page as gone:, and later exports ' +
+      'carry it emptied. It does not reach: reads, downloads and download URLs already under way or issued ' +
+      'before it began, copies already read by people, agents and model providers, archives already exported ' +
+      '— one imported puts everything back, so delete old archives — point-in-time backups of the tables (up ' +
+      'to 35 days), logs already written, plain-text mentions in other pages, anyone who administers the AWS ' +
+      'account or can change the bucket policy, or when AWS physically erases deleted data. It cannot be ' +
+      'undone. While an export or an import holds the workspace it is refused. A call that stops part-way — ' +
+      "out of time, or a keyword's tally not settled yet — is refused as conflict: and the page stays " +
+      'unreadable: send the same call again to go on; one for a page already purged answers with zeros. ' +
+      REFUSALS +
+      'forbidden: is a caller this is not for. ' +
+      STORAGE_RULES,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pageId: { type: 'string', description: 'The deleted page, by its id, as page_history or get_updates names it.' },
+      },
+      required: ['pageId'],
+    },
+    readOnly: false,
+    takesCredential: true,
+    // The one argument by name, not spread: nothing an agent passes can stand
+    // in for the credential the handler supplies.
+    handler: async (args, ctx, _budget, _askForLately, credential) =>
+      callAppSync(purgePageDocument, { pageId: args.pageId, ...ctx, credential }),
   },
   {
     name: 'get_updates',

@@ -1138,7 +1138,10 @@ const keywordRow = (page: ArchivePage, posting: { keyword: string; linkedAt: str
  * because `deleteSteps` takes them off. The snippet, the size and the cached
  * keywords are the current revision's, the comment counts are the comments
  * this import wrote, and `indexedRevisionId` is the current revision, because
- * the posting rows were written from it a step ago. `writeCount` is left out:
+ * the posting rows were written from it a step ago. A purged page (#231) is
+ * written `purged`, with its `purgedAt` and no `normalizedTitle`; it declares
+ * no keyword and holds no `t:` name, so `rebuildKeywordStats` counts nothing
+ * of it. `writeCount` is left out:
  * nothing has written this page here yet, and an absent count is zero.
  */
 const pageRow = (page: ArchivePage, current: ArchiveRevision, owner: string): Expected => {
@@ -1152,7 +1155,8 @@ const pageRow = (page: ArchivePage, current: ArchiveRevision, owner: string): Ex
     type,
     status,
     title: page.title,
-    normalizedTitle: normalizeName(page.title),
+    // A purged page has no title to sort by, and `byTitle` takes no empty key (#231).
+    normalizedTitle: page.purgedAt === undefined ? normalizeName(page.title) : undefined,
     issueNumber: page.issueNumber,
     currentRevisionId: page.currentRevisionId,
     indexedRevisionId: page.currentRevisionId,
@@ -1166,6 +1170,10 @@ const pageRow = (page: ArchivePage, current: ArchiveRevision, owner: string): Ex
     createdAt: page.createdAt,
     updatedAt: page.updatedAt,
     deletedAt: page.deletedAt,
+    // Purged as the archive says (#231): every reader refuses it, and every
+    // write — `LIVE` holds no `purgeState`. Its history arrived already empty.
+    purgeState: page.purgedAt === undefined ? undefined : 'purged',
+    purgedAt: page.purgedAt,
     wsUpdatedPk: wsUpdatedPk(WORKSPACE_ID),
     wsUpdatedSk: wsUpdatedSk(page.updatedAt, page.pageId),
     ...(page.deletedAt

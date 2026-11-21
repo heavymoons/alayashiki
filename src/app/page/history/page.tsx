@@ -75,6 +75,12 @@ const HistoryBody = () => {
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set())
   /** The second step of redacting: the warning is on screen, and one more click sends it. */
   const [confirmingRedaction, setConfirmingRedaction] = useState(false)
+  /** When the page was deleted, as its history said: an administrator is offered its purge then (#231). */
+  const [deletedAt, setDeletedAt] = useState<string | null>(null)
+  /** The second step of purging the page: the warning is on screen, and one more click sends it. */
+  const [confirmingPurge, setConfirmingPurge] = useState(false)
+  /** What the last purge answered, kept on screen after the history is read again. */
+  const [purgeNotice, setPurgeNotice] = useState<string | null>(null)
   /**
    * Bodies already read, by revision: a version does not change, so it is read
    * once — until a redaction succeeds, which empties this.
@@ -99,6 +105,9 @@ const HistoryBody = () => {
     setComparison(null)
     setSelected(new Set())
     setConfirmingRedaction(false)
+    setDeletedAt(null)
+    setConfirmingPurge(false)
+    setPurgeNotice(null)
     void reload(async (cursor) => {
       const data = unwrap(
         'pageHistory',
@@ -109,6 +118,7 @@ const HistoryBody = () => {
           ...(cursor ? { cursor } : {}),
         }),
       )
+      if (shownPage.current === pageId) setDeletedAt(data.deletedAt ?? null)
       return { items: data.entries.filter((entry): entry is Entry => Boolean(entry)), cursor: data.cursor }
     }, pageId)
     // Opened to show one revision's change. The revision says what it was
@@ -217,6 +227,37 @@ const HistoryBody = () => {
     }
   }
 
+  /**
+   * Purges the deleted page, after the second click (#231). Read again
+   * whatever it answered: once it has begun the history is refused, and the
+   * screen says so; a purge that stopped part-way says to press it again,
+   * which goes on from where it stopped.
+   */
+  const purgePage = async () => {
+    const current = () => shownPage.current === pageId
+    setError(null)
+    setBusy(true)
+    try {
+      const data = unwrap('purgePage', await client.mutations.purgePage({ pageId }))
+      if (!current()) return
+      bodies.current = new Map()
+      setViewing(null)
+      setComparison(null)
+      setPurgeNotice(fill(t('history.purgePageDone'), '{kept}', data.keywordsKept))
+    } catch (cause) {
+      console.error('purging the page failed', cause)
+      if (current()) {
+        setPurgeNotice(`${t('history.purgePageFailed')} ${cause instanceof Error ? cause.message : 'purgePage failed'}`)
+      }
+    } finally {
+      if (current()) {
+        setConfirmingPurge(false)
+        setBusy(false)
+        history.retry()
+      }
+    }
+  }
+
   /** Choosing again takes the confirmation back: it named the selection as it was. */
   const toggle = (key: string) => {
     setConfirmingRedaction(false)
@@ -254,6 +295,8 @@ const HistoryBody = () => {
   // Which controls are worth showing, not permission: the server checks the role.
   const isAdmin = viewer.role === 'admin'
   const full = selected.size >= MAX_REDACTION_TARGETS
+  /** The history refused because the page's purge has begun (#231): `gone:` with the purge's words. */
+  const purgeBegun = history.error?.startsWith('gone: this page was purged') === true
 
   return (
     <Chrome title={`${t('page.history')}: ${title}`} wide>
@@ -300,6 +343,28 @@ const HistoryBody = () => {
           )}
         </div>
       ) : null}
+
+      {/* Offered on a deleted page, and on one whose history is refused because its purge began: pressing it again goes on. */}
+      {isAdmin && (deletedAt || purgeBegun) ? (
+        <div className="row wrap">
+          {confirmingPurge ? (
+            <>
+              <span className="warn">{t('history.purgePageConfirm')}</span>
+              <button type="button" disabled={busy} onClick={() => void purgePage()}>
+                {t('history.purgePageNow')}
+              </button>
+              <button type="button" disabled={busy} onClick={() => setConfirmingPurge(false)}>
+                {t('history.redactCancel')}
+              </button>
+            </>
+          ) : (
+            <button type="button" disabled={busy} onClick={() => setConfirmingPurge(true)}>
+              {t('history.purgePage')}
+            </button>
+          )}
+        </div>
+      ) : null}
+      {purgeNotice ? <p className="hint">{purgeNotice}</p> : null}
 
       {comparison ? (
         <section className="detail">

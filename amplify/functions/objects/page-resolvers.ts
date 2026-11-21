@@ -21,7 +21,7 @@
  *
  * **How a refusal reads.** A `PageRefusal` becomes an error whose message
  * starts with its code — `conflict: …`, `nameTaken: …`, `notFound: …`, `gone:
- * …`, `invalid: …`, `importing: …`, and for redaction and a file's purge alone `forbidden: …` —
+ * …`, `invalid: …`, `importing: …`, and for redaction and the purges alone `forbidden: …` —
  * the shape `conflict: …` already has
  * everywhere else here, so a caller can branch on the word before the colon.
  */
@@ -74,6 +74,7 @@ import {
   restoreComments,
   setPageStatus as changeStatus,
 } from '../shared/pages'
+import { purgePage as purgeWholePage } from '../shared/page-purge'
 import { ensureSeedPages } from '../shared/seeds'
 import { surveyWiki } from '../shared/survey'
 import {
@@ -121,6 +122,7 @@ export const PAGE_FIELDS = [
   'listPageChanges',
   'pageHistory',
   'pagesLinking',
+  'purgePage',
   'purgePageFile',
   'readPage',
   'redactPageHistory',
@@ -468,6 +470,35 @@ const purgePageFile = async (deps: PageResolverDeps, event: PageEvent<PurgeFileA
   const fileId = event.arguments.fileId ?? ''
   if (fileId.trim() === '') throw invalid('fileId is empty; pass the id of the file to purge')
   return purgeFile(deps.client, { fileId, actorId: deps.actorOf(event), caller })
+}
+
+type PurgePageArgs = { pageId: string; credential?: string | null }
+
+/**
+ * Purges a deleted page (#231): an administrator's, and nobody else's, as a
+ * redaction and a file's purge are.
+ *
+ * Refused here, before the page is read, when the row `requireMember` read
+ * says the caller is not an administrator. That is the early answer, not the
+ * authority: the purge holds the `Member` row and, for an agent, the key it
+ * authenticated with in its own transaction, on the first call and on every
+ * call that resumes it.
+ *
+ * Named by `pageId` alone, as a redaction is: a deleted page answers to
+ * nothing else, and what is purged cannot be put back.
+ */
+const purgePage = async (deps: PageResolverDeps, event: PageEvent<PurgePageArgs>, member: unknown) => {
+  const role = (member as { role?: unknown } | undefined)?.role
+  if (typeof role === 'string' && role !== 'admin') {
+    throw new PageRefusal('forbidden', 'only an active administrator of this workspace can purge a page')
+  }
+  const caller = redactionCaller(event.identity, event.arguments.credential)
+  if (!caller) {
+    throw new PageRefusal('forbidden', 'a purge through an API key has to name the key it was authenticated with')
+  }
+  const pageId = event.arguments.pageId ?? ''
+  if (pageId.trim() === '') throw invalid('pageId is empty; pass the id of the deleted page to purge')
+  return purgeWholePage(deps.client, { pageId, actorId: deps.actorOf(event), caller })
 }
 
 type WriteArgs = {
@@ -1101,6 +1132,8 @@ export const resolvePageField = async (deps: PageResolverDeps, event: PageEvent<
         return await redactPageHistory(deps, event as unknown as PageEvent<RedactArgs>, member)
       case 'purgePageFile':
         return await purgePageFile(deps, event as unknown as PageEvent<PurgeFileArgs>, member)
+      case 'purgePage':
+        return await purgePage(deps, event as unknown as PageEvent<PurgePageArgs>, member)
       case 'readPage':
         return await readPage(deps, event as unknown as PageEvent<ReadArgs>)
       case 'writePage':

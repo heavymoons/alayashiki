@@ -582,6 +582,50 @@ export const MAX_TRANSACT_ACTIONS = 100
 export const MAX_REDACTION_TARGETS = 25
 
 /**
+ * How long one call of a whole page's purge (#231) works before it stops and
+ * says to send it again.
+ *
+ * A page has no limit on its revisions or comments, so its purge is divided by
+ * the clock, as the reconcile sweep's passes are, and not by a count of rows.
+ * Half of `WRITE_REQUEST_TIMEOUT_SECONDS`: the objects function is killed at
+ * that timeout, and the MCP request waiting on it — given the same — has to
+ * get its answer before it is killed too. A step runs past the line by at most
+ * one batch, which the other half absorbs. A purge stopped here keeps its mark
+ * and resumes from the rows, so a short budget costs calls, never progress.
+ */
+export const PAGE_PURGE_BUDGET_MS = (WRITE_REQUEST_TIMEOUT_SECONDS * 1000) / 2
+
+/**
+ * How many revisions a page's purge empties in one transaction, beside the
+ * page row that records their keywords (#231). Also held to
+ * `PAGE_PURGE_KEYWORD_BYTES`, whichever is reached first.
+ */
+export const PAGE_PURGE_REVISION_BATCH = 20
+
+/** How many comments a page's purge empties in one transaction, beside the page row (#231). */
+export const PAGE_PURGE_COMMENT_BATCH = 50
+
+/**
+ * How many bytes of keyword names one batch of a page's purge may add to the
+ * page row's `purgeKeywords` before they are settled (#231).
+ *
+ * A revision declares at most `MAX_KEYWORDS_PER_PAGE` keywords of at most
+ * `MAX_NAME_BYTES` each, about 50 KiB, and a DynamoDB item is at most 400 KiB:
+ * so a batch takes revisions until the next would carry it past this, and
+ * always at least one. A batch is not taken while what is already waiting is
+ * past it, so the set stays under twice this. The names are settled — each
+ * round of settling reads the whole of `PageKeyword`, resumably, across calls
+ * if it must — once what the batches added since the last settling passes
+ * this, and after the last batch. A round's names (`purgeSettling`) and those
+ * waiting beside it (`purgeKeywords`) are each under twice this, so the page
+ * row stays well under DynamoDB's 400 KiB.
+ */
+export const PAGE_PURGE_KEYWORD_BYTES = 64 * 1024
+
+/** How many pages a page's purge names as still linking a keyword it kept (#231). */
+export const PAGE_PURGE_LINKED_FROM = 25
+
+/**
  * How many tally corrections share one transaction with the fence that guards
  * them.
  *

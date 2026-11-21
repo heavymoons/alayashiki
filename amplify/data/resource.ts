@@ -348,8 +348,62 @@ const schema = a
         createdAt: a.string().required(),
         updatedAt: a.string().required(),
         deletedAt: a.string(),
-        /** Reserved for the purge (#86). Every write is already conditioned on its absence. */
+        /**
+         * An administrator's purge of this deleted page (#231): `purging` from
+         * the transaction that marks it — which also empties `title` and
+         * removes `normalizedTitle` — and `purged` once every revision,
+         * comment, file and keyword name is verified emptied. Never removed.
+         * Every write is conditioned on its absence, and from the mark on
+         * `readPage` and `pageHistory` refuse the page as `gone:`.
+         */
         purgeState: a.string(),
+        purgeStartedAt: a.string(),
+        purgedAt: a.string(),
+        purgedByActorId: a.string(),
+        /**
+         * The keyword names this page's purge has taken out of its text — its
+         * title, and the links of the revisions the purge empties — and not
+         * yet settled in `KeywordStat` (#231): a string set, added to in the
+         * same transaction that empties the text that held them, and moved
+         * whole into `purgeSettling` when a round of settling starts. Names
+         * added meanwhile wait here for the next round; a name whose tally
+         * has not settled is put back here by the round. Only a purge writes
+         * it: a redaction keeps no record of what it removed, so a name only
+         * a redacted revision linked is not here, and its row stays.
+         * Read by the purge alone, never returned by any reader nor exported
+         * (`archivePageOf` builds a page field by field) — while it is there,
+         * copies of it are in this table's indexes too, which is part of what
+         * a purge cannot reach until it completes.
+         */
+        purgeKeywords: a.string().array(),
+        /** How many keyword names the purge kept, because another page links them or another document is titled them. */
+        purgeKeywordsKept: a.integer(),
+        /** Up to 25 of the pages that link a name the purge kept: a string set of page ids. */
+        purgeLinkedFrom: a.string().array(),
+        /**
+         * A round of the purge's keyword settling, in progress (#231,
+         * `settleKeywords` in page-purge.ts): the names it is deciding, a
+         * string set moved from `purgeKeywords` when it starts. A name found
+         * linked by another page leaves it as it is decided; the rest are
+         * decided when the round ends, which removes every round attribute.
+         * Like `purgeKeywords`, read by the purge alone, never returned by
+         * any reader nor exported.
+         */
+        purgeSettling: a.string().array(),
+        /** Which round `purgeSettling` belongs to: an id, so a call that fell behind cannot write into a later round. */
+        purgeRound: a.string(),
+        /** That every delete of the round has been made: the scan of the links starts only after. */
+        purgeDeletesDone: a.boolean(),
+        /**
+         * Where the round's consistent scan of `PageKeyword` goes on from: the
+         * last page's `LastEvaluatedKey`, as JSON. It holds a key of that
+         * table — another page's id and a keyword name it links — so it is
+         * removed when the round ends; never returned by any reader nor
+         * exported.
+         */
+        purgeScanCursor: a.string(),
+        /** That the round's scan reached the end of `PageKeyword`, or had no name left to look for. */
+        purgeScanDone: a.boolean(),
         /**
          * When something in this page's history was last redacted (#231). Set
          * in the redaction's own transaction; a read of the history that sees
@@ -379,7 +433,9 @@ const schema = a
         /**
          * How many transactions have written this row: one more for every
          * create, edit, status change, comment, hide, restore, delete and
-         * redaction, and nothing for the keyword catch-up. Absent counts as zero.
+         * redaction, and for each of a purge's transactions that mark the page
+         * or empty its rows (#231); nothing for the keyword catch-up. Absent
+         * counts as zero.
          *
          * The export reads the page before and after its revisions and
          * comments, and keeps what it read only when the two counts agree
@@ -1115,7 +1171,7 @@ const schema = a
     // A page is named by exactly one of `pageId`, `title` (a document's) or
     // `issueNumber` (an issue's). A refusal is an error whose message starts
     // with its code and a colon: `conflict:`, `nameTaken:`, `notFound:`,
-    // `gone:`, `invalid:`, `importing:` — and, for redaction and a file's purge alone, `forbidden:`.
+    // `gone:`, `invalid:`, `importing:` — and, for redaction and the purges alone, `forbidden:`.
     //
     // Named apart from the models where a model would generate the same name:
     // `Page` generates `listPages`, and a custom field of that name would take
@@ -1368,6 +1424,29 @@ const schema = a
       redactedByActorId: a.string(),
     }),
 
+    /**
+     * What a purge of a deleted page did (#231): the rows this call emptied
+     * and the `KeywordStat` rows it deleted, and — over the whole purge — how
+     * many keyword names were kept because something else uses them, with up
+     * to 25 of the pages that link one.
+     */
+    PagePurgeResult: a.customType({
+      pageId: a.string().required(),
+      revisionsPurged: a.integer().required(),
+      commentsPurged: a.integer().required(),
+      filesPurged: a.integer().required(),
+      /**
+       * The page's own names whose `KeywordStat` row this call deleted and
+       * then decided gone, where a strong check found no page linking them
+       * and no document titled them (#231). A round of settling that spans
+       * calls is not counted by the call that ends it, so this may count
+       * fewer than were deleted; it never counts one twice.
+       */
+      keywordsDeleted: a.integer().required(),
+      keywordsKept: a.integer().required(),
+      linkedFrom: a.string().array().required(),
+    }),
+
     /** What a redaction did (#231). The ones named that already were redacted are counted, not written again. */
     PageRedactionResult: a.customType({
       pageId: a.string().required(),
@@ -1382,6 +1461,8 @@ const schema = a
       entries: a.ref('PageHistoryEntry').array().required(),
       /** Where the next page of history starts. Absent at the end. Good for this page only. */
       cursor: a.string(),
+      /** When the page was deleted, as the page row said when this was read: what a screen offers a purge on (#231). */
+      deletedAt: a.string(),
     }),
 
     /** A page in a listing: what it is and where it stands, never its body. */
@@ -1812,6 +1893,31 @@ const schema = a
         credential: a.string(),
       })
       .returns(a.ref('PageFilePurgeResult'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Purges a deleted page (#231): every revision's title and body and every
+     * comment's body emptied, every file's bytes purged, and the keyword names
+     * it left in `KeywordStat` deleted where nothing else uses them. An active
+     * administrator's alone, checked inside the purge's own transactions —
+     * `forbidden:` otherwise, or for an agent whose key is no longer valid. A
+     * live page is `invalid:` — delete it first. Refused while an export or an
+     * import holds the workspace. A call that stops part-way leaves the page
+     * unreadable and answers `conflict:`; the same call again goes on, and one
+     * for a page already purged answers with nothing done.
+     *
+     * `credential` is the MCP handler's alone, as `redactPageHistory`'s is.
+     */
+    purgePage: a
+      .mutation()
+      .arguments({
+        pageId: a.string().required(),
+        actorId: a.string(),
+        agent: a.string(),
+        credential: a.string(),
+      })
+      .returns(a.ref('PagePurgeResult'))
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),
 

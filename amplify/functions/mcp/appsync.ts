@@ -3,6 +3,8 @@ import { defaultProvider } from '@aws-sdk/credential-provider-node'
 import { HttpRequest } from '@smithy/protocol-http'
 import { SignatureV4 } from '@smithy/signature-v4'
 
+import { loggableError } from './refusals'
+
 /**
  * Calls the data API with SigV4 under this function's own role.
  *
@@ -94,7 +96,7 @@ export const callAppSync = async <T>(
   // AppSync answers 200 with an `errors` array rather than throwing, so a
   // missed check here would turn a failure into a silent empty result.
   if (payload.errors?.length) {
-    console.error(JSON.stringify({ event: 'appsync.errors', errors: payload.errors }))
+    console.error(JSON.stringify({ event: 'appsync.errors', errors: payload.errors.map(loggableError) }))
     throw new Error(payload.errors[0]?.message ?? 'AppSync error')
   }
   if (!payload.data) throw new Error('AppSync returned no data')
