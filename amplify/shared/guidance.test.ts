@@ -217,8 +217,8 @@ describe('what the server says about itself', () => {
     }
     for (const text of [instructionsText(), agentsBlockText()]) {
       expect(text).toContain('An admin can redact chosen past revisions and comments')
-      expect(text).toContain('does not reach files, earlier exports or PITR backups')
-      expect(text).toContain('The app has no purge; only someone with access to the AWS account can remove data.')
+      expect(text).toContain('or purge a file; neither reaches earlier exports or PITR backups')
+      expect(text).toContain('Only someone with access to the AWS account can remove more.')
     }
   })
 
@@ -580,7 +580,7 @@ describe('the lines, in full and in short', () => {
     const terms: [string, string[]][] = [
       ["Every request through the app is a member's", ["member's", 'API key', 'revoked key', 'banned member']],
       ['can read everything in it', ['Every member', 'model provider']],
-      ['History is kept', ['History is kept', 'hidden comments', 'deleted pages', 'admin', 'redact', 'not files or backups', 'no purge']],
+      ['History is kept', ['History is kept', 'hidden comments', 'deleted pages', 'admin', 'redact', 'purge a file', 'not backups']],
       ["Editing a page's body takes the revision you read", ['currentRevisionId', 'expectedRevisionId', 're-read']],
       ['Never store credentials', ['Never store credentials, tokens or keys']],
       ['Connect only where the work is shareable', ['shareable with everyone in this workspace']],

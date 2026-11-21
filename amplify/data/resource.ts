@@ -356,6 +356,13 @@ const schema = a
          * it checks what an index offered against the table before returning it.
          */
         historyRedactedAt: a.string(),
+        /**
+         * When one of this page's files was last marked for purge (#231). Set
+         * in the mark's own transaction; a listing of the page's files that
+         * sees it reads each listed row again from the table before showing
+         * its name.
+         */
+        filesPurgedAt: a.string(),
         // The change feed. Survives deletion, as the object feed does.
         wsUpdatedPk: a.string(),
         wsUpdatedSk: a.string(),
@@ -614,8 +621,12 @@ const schema = a
      * the upload URL is signed; the first `fileUrl` that finds the bytes at
      * the declared size moves it to `ready`.
      *
-     * Nothing deletes a row or its bytes yet, and a deleted page keeps its
-     * files' rows; `fileUrl` refuses them as `gone:`.
+     * Nothing deletes a row, and a deleted page keeps its files' rows;
+     * `fileUrl` refuses them as `gone:`. An administrator may purge one file
+     * (#231): every stored version of its bytes is deleted and an empty
+     * placeholder left as the key's only version, and the row stays — its
+     * name emptied, who and when recorded — so the list still says a file was
+     * here and was purged.
      */
     PageFile: a
       .model({
@@ -632,6 +643,24 @@ const schema = a
         readyAt: a.string(),
         createdByActorId: a.string().required(),
         createdByAgent: a.string(),
+        /**
+         * An administrator's purge (#231): `purging` from the transaction that
+         * marks the row — which also empties `name` — and `purged` once every
+         * stored version of the bytes is verified gone. Never removed. From the
+         * mark on, `fileUrl` refuses the file and an export skips it.
+         */
+        purgeState: a.string(),
+        /**
+         * The purge's own value, written with the mark and put on the empty
+         * placeholder as `x-amz-meta-alayashiki-purge`, so a purge that resumes
+         * knows its placeholder from anything else at the key.
+         */
+        purgeNonce: a.string(),
+        purgeStartedAt: a.string(),
+        purgedAt: a.string(),
+        purgedByActorId: a.string(),
+        /** The placeholder's version: the one version of the key a purge leaves. */
+        purgeSentinelVersionId: a.string(),
       })
       .identifier(['workspaceId', 'fileId'])
       .secondaryIndexes((index) => [
@@ -1086,7 +1115,7 @@ const schema = a
     // A page is named by exactly one of `pageId`, `title` (a document's) or
     // `issueNumber` (an issue's). A refusal is an error whose message starts
     // with its code and a colon: `conflict:`, `nameTaken:`, `notFound:`,
-    // `gone:`, `invalid:`, `importing:` — and, for redaction alone, `forbidden:`.
+    // `gone:`, `invalid:`, `importing:` — and, for redaction and a file's purge alone, `forbidden:`.
     //
     // Named apart from the models where a model would generate the same name:
     // `Page` generates `listPages`, and a custom field of that name would take
@@ -1119,6 +1148,21 @@ const schema = a
       readyAt: a.string(),
       createdByActorId: a.string().required(),
       createdByAgent: a.string(),
+      /**
+       * `purging` or `purged` once an administrator has purged it (#231): its
+       * `name` is then empty and `fileUrl` refuses it as `gone:`. `purgedAt` is
+       * set when its bytes were verified gone.
+       */
+      purgeState: a.string(),
+      purgedAt: a.string(),
+      purgedByActorId: a.string(),
+    }),
+
+    /** What purging one file did (#231): how many stored versions of its bytes this call deleted. */
+    PageFilePurgeResult: a.customType({
+      fileId: a.string().required(),
+      pageId: a.string().required(),
+      versionsDeleted: a.integer().required(),
     }),
 
     /** One header the upload has to carry exactly as given, or S3 refuses it. */
@@ -1733,7 +1777,8 @@ const schema = a
     /**
      * A short-lived download URL for a file (#163). Marks a `pending` file
      * `ready` once its bytes are there at the declared size; `notFound:` when
-     * they are not there yet, `gone:` when its page was deleted.
+     * they are not there yet, `gone:` when its page was deleted or the file
+     * was purged (#231).
      */
     fileUrl: a
       .query()
@@ -1742,6 +1787,31 @@ const schema = a
         actorId: a.string(),
       })
       .returns(a.ref('FileDownload'))
+      .handler(a.handler.function(objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Purges one file (#231): every stored version of its bytes in this
+     * deployment's bucket is deleted by version id, and an empty placeholder
+     * left as the only one, so nothing can be put at its key again. An active
+     * administrator's alone, checked inside the purge's own transactions —
+     * `forbidden:` otherwise, or for an agent whose key is no longer valid.
+     * Refused while an export or an import holds the workspace (`conflict:`,
+     * `importing:`). A call that stops part-way leaves the file not served and
+     * answers `conflict:`; the same call again finishes it, and one for a file
+     * already purged answers with nothing deleted.
+     *
+     * `credential` is the MCP handler's alone, as `redactPageHistory`'s is.
+     */
+    purgePageFile: a
+      .mutation()
+      .arguments({
+        fileId: a.string().required(),
+        actorId: a.string(),
+        agent: a.string(),
+        credential: a.string(),
+      })
+      .returns(a.ref('PageFilePurgeResult'))
       .handler(a.handler.function(objects))
       .authorization((allow) => [allow.authenticated()]),
 

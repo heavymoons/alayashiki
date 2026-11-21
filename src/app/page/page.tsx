@@ -88,6 +88,8 @@ const PageBody = () => {
    * whose upload this is not.
    */
   const [filesUpload, setFilesUpload] = useState<PageUpload>(NO_UPLOAD)
+  /** What the last file purge here said when it did not finish (#231), kept for the same reason. */
+  const [purgeNotice, setPurgeNotice] = useState<string | null>(null)
   /**
    * Moved on by every address opened, and only by that: an upload begun here
    * and answered after another page was opened is not that page's (#209
@@ -98,6 +100,7 @@ const PageBody = () => {
   useEffect(() => {
     shownAddress.current += 1
     setFilesUpload(NO_UPLOAD)
+    setPurgeNotice(null)
   }, [address])
   const startUpload = uploadStarter(() => shownAddress.current, shownAddress.current, {
     show: setFilesUpload,
@@ -417,6 +420,13 @@ const PageBody = () => {
         filesCursor={view.filesCursor}
         upload={filesUpload}
         onUploadStarted={startUpload}
+        // Which control is worth showing, not permission: the server checks the role.
+        canPurge={viewer.role === 'admin'}
+        purgeNotice={purgeNotice}
+        onPurged={(failure) => {
+          setPurgeNotice(failure)
+          setReloads((count) => count + 1)
+        }}
       />
 
       <section className="comments">

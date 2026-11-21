@@ -54,7 +54,10 @@ export type Tool = {
      */
     credential?: string,
   ) => Promise<unknown>
-  /** Whether `dispatch` hands this tool the authenticated key's hash. Only redaction's resolver checks the key itself. */
+  /**
+   * Whether `dispatch` hands this tool the authenticated key's hash. Only the
+   * resolvers of a redaction and of a file's purge check the key themselves.
+   */
   takesCredential?: true
 }
 
@@ -126,7 +129,10 @@ const readPageDocument = `query ReadPage(${REF_VARIABLES}, $revisionId: String, 
     content contentBytes commentsSinceBody createdAt updatedAt createdByActorId lastEditedByActorId deletedAt
     activeComments { commentId commentSk body createdAt createdByActorId createdByAgent postedWithRevisionId }
     commentsCursor hiddenCommentCount hiddenCommentsReadWith indexed
-    files { fileId name contentType sizeBytes status createdAt readyAt createdByActorId createdByAgent }
+    files {
+      fileId name contentType sizeBytes status createdAt readyAt createdByActorId createdByAgent
+      purgeState purgedAt purgedByActorId
+    }
     filesCursor
   }
 }`
@@ -202,6 +208,18 @@ const redactPageHistoryDocument = `mutation RedactPageHistory($pageId: String!, 
   redactPageHistory(pageId: $pageId, revisionIds: $revisionIds, commentSks: $commentSks, actorId: $actorId,
     agent: $agent, credential: $credential) {
     pageId redactedRevisionIds redactedCommentSks alreadyRedacted
+  }
+}`
+
+/**
+ * A file's purge (#231), with the key the request authenticated with as
+ * `credential`, as the redaction's document sends it. Sent by `purge_file`
+ * alone.
+ */
+const purgePageFileDocument = `mutation PurgePageFile($fileId: String!, $actorId: String, $agent: String,
+  $credential: String) {
+  purgePageFile(fileId: $fileId, actorId: $actorId, agent: $agent, credential: $credential) {
+    fileId pageId versionsDeleted
   }
 }`
 
@@ -329,6 +347,7 @@ export const MCP_DOCUMENTS: Record<string, string> = {
   listPageChanges: listPageChangesDocument,
   pageHistory: pageHistoryDocument,
   pagesLinking: pagesLinkingDocument,
+  purgePageFile: purgePageFileDocument,
   readPage: readPageDocument,
   readWorkspaceIdentity: identityQuery,
   redactPageHistory: redactPageHistoryDocument,
@@ -820,9 +839,10 @@ export const tools: Tool[] = [
       'sizeBytes is the exact size of the file in bytes; contentType is a media type such as image/png, ' +
       'application/octet-stream when left out. The name is one line, at most ' +
       `${MAX_FILE_NAME_BYTES} bytes, and is what a download is saved as. read_page lists a page's files. ` +
-      'Files cannot be deleted yet, not even by an administrator: never upload a secret, a credential, or ' +
-      'anything that may not stay here. A workspace export carries a file with its bytes and an import brings ' +
-      'it back; a file whose bytes were never uploaded is not carried. ' +
+      'Only an administrator can purge a file, one at a time, and that does not reach copies already ' +
+      'downloaded or exported: never upload a secret, a credential, or anything that may not stay here. A ' +
+      'workspace export carries a file with its bytes and an import brings it back; a file whose bytes were ' +
+      'never uploaded is not carried. ' +
       URLS_ARE_NOT_KEPT +
       NAME_ONE +
       REFUSALS +
@@ -847,7 +867,8 @@ export const tools: Tool[] = [
       'size. The file is served as an attachment under its name: fetch it with curl --fail -o <path> ' +
       "'<url>'. The first call after an upload is also what checks the bytes are there and marks the " +
       'file ready; before they are, it is refused as notFound:, and bytes of a size other than the one ' +
-      'declared are refused as invalid:. A file on a deleted page is gone:. fileIds come from ' +
+      'declared are refused as invalid:. A file on a deleted page, or one an administrator purged, is gone:. ' +
+      'fileIds come from ' +
       'upload_file, from the files read_page lists, and from links in a body. ' +
       URLS_ARE_NOT_KEPT +
       REFUSALS,
@@ -860,6 +881,41 @@ export const tools: Tool[] = [
     },
     readOnly: true,
     handler: async (args, ctx) => callAppSync(fileUrlDocument, { ...args, actorId: ctx.actorId }),
+  },
+  {
+    name: 'purge_file',
+    description:
+      'Purge one file attached to a page, for good. For an active administrator of this workspace only: anyone ' +
+      'else is refused as forbidden:, and so is an API key that is no longer valid. Every stored version of the ' +
+      "file's bytes in this deployment's bucket is deleted by its version id, and an empty placeholder is left " +
+      'in their place, so nothing can be put there again; once it starts, a file_url request made after that is ' +
+      'refused and later exports leave it out. read_page still lists it, with an empty name, purgeState and purgedAt, so who ' +
+      'added it and who purged it stay visible. It does not reach: a download already under way or a download ' +
+      'URL issued before the purge began or by a file_url request already under way when it began ' +
+      `(one lasts ${FILE_DOWNLOAD_URL_SECONDS / 60} minutes, and fetches the ` +
+      'bytes until the placeholder replaces them), copies already ' +
+      'downloaded, archives already exported, agents and model providers that read it, point-in-time backups ' +
+      "of the file's row and its old name, anyone who can change the bucket's policy or administers the AWS " +
+      'account, or when AWS physically erases deleted data. It cannot be undone. While an export or an import ' +
+      'holds the workspace it is refused. One file per call, by fileId; a whole page cannot be purged. A call ' +
+      'that stops part-way is refused as conflict: and file_url still refuses the file — send the same call again to ' +
+      'finish it; one for a file already purged answers versionsDeleted 0. ' +
+      REFUSALS +
+      'forbidden: is a caller this is not for. ' +
+      STORAGE_RULES,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fileId: { type: 'string', description: 'The file, by its id, from read_page or upload_file.' },
+      },
+      required: ['fileId'],
+    },
+    readOnly: false,
+    takesCredential: true,
+    // The one argument by name, not spread: nothing an agent passes can stand
+    // in for the credential the handler supplies.
+    handler: async (args, ctx, _budget, _askForLately, credential) =>
+      callAppSync(purgePageFileDocument, { fileId: args.fileId, ...ctx, credential }),
   },
   {
     name: 'get_updates',

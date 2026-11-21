@@ -13,12 +13,23 @@
  * the row declared is the row moved to `ready`. Nothing has to be told that an
  * upload finished, so an uploader that never says so leaves nothing undone.
  *
- * Bytes are never removed by anything here — there is no delete yet, and the
- * bucket has no lifecycle rule under `files/`. An upload that was requested
- * and never sent leaves a `pending` row and no bytes.
+ * **Bytes are removed by one thing only: an administrator's purge of one file**
+ * (#231, `purgePageFile` below), which deletes every stored version of that
+ * key by its version id and leaves an empty placeholder in their place. The
+ * bucket has no lifecycle rule under `files/`. An upload that was requested and
+ * never sent leaves a `pending` row and no bytes.
  */
-import { HeadObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
-import { GetCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
+import { randomBytes } from 'node:crypto'
+
+import {
+  DeleteObjectCommand,
+  GetObjectCommand,
+  HeadObjectCommand,
+  ListObjectVersionsCommand,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3'
+import { BatchGetCommand, GetCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 
@@ -39,7 +50,9 @@ import {
 } from '../../shared/files'
 import { openCursor, sealCursor } from '../../shared/decisions'
 import { newId } from '../../shared/ids'
-import { PageRefusal, importGate } from './pages'
+import { PageRefusal, callerSteps, importGate, sendSteps, unheldWorkspaceStep } from './pages'
+import type { Redactor, Role, Step } from './pages'
+import { heldTransfer, importInProgressMessage } from './transfer'
 
 const table = (variable: string): string => {
   const name = process.env[variable]
@@ -76,7 +89,21 @@ export type PageFileRow = {
   readyAt?: string
   createdByActorId: string
   createdByAgent?: string
+  /**
+   * Set by an administrator's purge (#231): `purging` from the transaction
+   * that marks it, `purged` once every stored version of its bytes is gone.
+   * Either way its `name` is empty and nothing serves its bytes again.
+   */
+  purgeState?: PurgeState
+  purgeStartedAt?: string
+  purgedAt?: string
+  purgedByActorId?: string
 }
+
+export type PurgeState = 'purging' | 'purged'
+
+const purgeStateOf = (value: unknown): PurgeState | undefined =>
+  value === 'purging' || value === 'purged' ? value : undefined
 
 const rowOf = (item: Record<string, unknown>): PageFileRow => ({
   fileId: String(item.fileId),
@@ -89,9 +116,16 @@ const rowOf = (item: Record<string, unknown>): PageFileRow => ({
   ...(typeof item.readyAt === 'string' ? { readyAt: item.readyAt } : {}),
   createdByActorId: String(item.createdByActorId),
   ...(typeof item.createdByAgent === 'string' ? { createdByAgent: item.createdByAgent } : {}),
+  ...(purgeStateOf(item.purgeState) ? { purgeState: purgeStateOf(item.purgeState)! } : {}),
+  ...(typeof item.purgeStartedAt === 'string' ? { purgeStartedAt: item.purgeStartedAt } : {}),
+  ...(typeof item.purgedAt === 'string' ? { purgedAt: item.purgedAt } : {}),
+  ...(typeof item.purgedByActorId === 'string' ? { purgedByActorId: item.purgedByActorId } : {}),
 })
 
 const invalid = (message: string) => new PageRefusal('invalid', message)
+
+/** What a file an administrator purged (#231) answers, from the moment the purge marked it. */
+const purgedRefusal = () => new PageRefusal('gone', 'this file was purged by an administrator; its bytes are not served')
 
 const expiresAt = (from: number, seconds: number): string => new Date(from + seconds * 1000).toISOString()
 
@@ -298,6 +332,20 @@ const uploadedSize = async (fileId: string): Promise<number | undefined> => {
  *
  * The URL serves the bytes as an attachment, with the stored name and type,
  * whatever the object itself says.
+ *
+ * **Against a purge (#231)**, what holds is only this: a request that reads
+ * the row after the purge's mark has committed is refused. A request already
+ * under way when the mark commits may still return a URL — the row is read
+ * strongly before signing and again after, which withholds the URL when the
+ * mark is visible by then, but a mark can commit after the last read and
+ * before the answer reaches the caller, and no read can rule that out. Such a
+ * URL, like any handed out earlier, is valid for `FILE_DOWNLOAD_URL_SECONDS`
+ * and names no version, so a GET that S3 starts before the placeholder
+ * replaces the bytes is served the bytes, and one started after is served the
+ * empty placeholder. A download already under way is not stopped (S3 checks a
+ * URL when the request starts). Between the mark and the placeholder there is
+ * one `HeadObject` and one `PutObject`; a purge that stops in that gap leaves
+ * the bytes current until it is run again.
  */
 export const fileDownloadUrl = async (
   client: DynamoDBDocumentClient,
@@ -321,6 +369,9 @@ export const fileDownloadUrl = async (
   )
   if (!Item) throw new PageRefusal('notFound', `no file has the id ${args.fileId}`)
   const row = rowOf(Item)
+  // A row already marked for a purge is refused here. A mark can still commit
+  // after this read — see the doc comment above for what that leaves open.
+  if (row.purgeState) throw purgedRefusal()
 
   const { Item: page } = await client.send(
     new GetCommand({
@@ -356,19 +407,48 @@ export const fileDownloadUrl = async (
           TableName: table('PAGE_FILE_TABLE'),
           Key: { workspaceId: WORKSPACE_ID, fileId: row.fileId },
           UpdateExpression: 'SET #status = :ready, readyAt = :at',
-          ConditionExpression: 'attribute_exists(fileId) AND #status = :pending',
+          // And not marked for a purge since it was read (#231): a row being
+          // purged is never made ready, and is not served.
+          ConditionExpression: 'attribute_exists(fileId) AND #status = :pending AND attribute_not_exists(purgeState)',
           ExpressionAttributeNames: { '#status': 'status' },
           ExpressionAttributeValues: { ':ready': 'ready', ':pending': 'pending', ':at': readyAt },
         }),
       )
       console.log(JSON.stringify({ event: 'file.ready', fileId: row.fileId, sizeBytes: size }))
     } catch (error) {
-      // Somebody else saw the bytes first; the row is ready either way.
       if (!(error instanceof Error && error.name === 'ConditionalCheckFailedException')) throw error
+      // Somebody else saw the bytes first, and the row is ready either way —
+      // unless what moved it was a purge, which nothing is served past. Read
+      // again to tell which.
+      const { Item: since } = await client.send(
+        new GetCommand({
+          TableName: table('PAGE_FILE_TABLE'),
+          Key: { workspaceId: WORKSPACE_ID, fileId: row.fileId },
+          ProjectionExpression: 'purgeState',
+          ConsistentRead: true,
+        }),
+      )
+      if (!since || since.purgeState !== undefined) throw purgedRefusal()
     }
   }
 
   const { url, expiresAt: until } = await signDownload(row)
+  // Read again, strongly, after signing (#231): a mark that committed while
+  // this request was under way withholds the URL. It narrows the window and
+  // does not close it — a mark can commit after this read too, and the URL is
+  // then returned anyway. What that leaves is in the doc comment above.
+  const { Item: signedOver } = await client.send(
+    new GetCommand({
+      TableName: table('PAGE_FILE_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, fileId: row.fileId },
+      ProjectionExpression: 'purgeState',
+      ConsistentRead: true,
+    }),
+  )
+  if (!signedOver || signedOver.purgeState !== undefined) {
+    console.log(JSON.stringify({ event: 'file.url_withheld', fileId: row.fileId }))
+    throw purgedRefusal()
+  }
   console.log(JSON.stringify({ event: 'file.url_issued', fileId: row.fileId, sizeBytes: row.sizeBytes }))
   return {
     fileId: row.fileId,
@@ -379,6 +459,47 @@ export const fileDownloadUrl = async (
     url,
     expiresAt: until,
   }
+}
+
+/**
+ * The rows an index answered with, corrected by a strong read of each from
+ * the table for what a purge changes (#231): the name it empties and the
+ * state, time and actor it sets. One `BatchGetItem` for the whole list, which
+ * is at most `PAGE_FILES_LISTED`. A row the table did not answer for after a
+ * few tries fails the list — which `readPage` shows as files it could not
+ * read — rather than showing a name that may have been purged.
+ */
+const withPurgesSeen = async (client: DynamoDBDocumentClient, rows: PageFileRow[]): Promise<PageFileRow[]> => {
+  if (rows.length === 0) return rows
+  const tableName = table('PAGE_FILE_TABLE')
+  const seen = new Map<string, Record<string, unknown>>()
+  let keys: Record<string, unknown>[] = rows.map((row) => ({ workspaceId: WORKSPACE_ID, fileId: row.fileId }))
+  for (let attempt = 1; keys.length > 0; attempt += 1) {
+    if (attempt > 3) {
+      console.error(JSON.stringify({ event: 'file.list_unconfirmed', unprocessed: keys.length }))
+      throw new Error(`${keys.length} of a page's files could not be read back from the table`)
+    }
+    const { Responses, UnprocessedKeys } = await client.send(
+      new BatchGetCommand({
+        RequestItems: {
+          [tableName]: {
+            Keys: keys,
+            ConsistentRead: true,
+            ProjectionExpression: 'fileId, #name, purgeState, purgeStartedAt, purgedAt, purgedByActorId',
+            ExpressionAttributeNames: { '#name': 'name' },
+          },
+        },
+      }),
+    )
+    for (const item of Responses?.[tableName] ?? []) seen.set(String(item.fileId), item)
+    keys = (UnprocessedKeys?.[tableName]?.Keys ?? []) as Record<string, unknown>[]
+  }
+  // A row is never deleted, so the table answers for every one the index did;
+  // and a purge is never undone, so what the index has of it the table has too.
+  return rows.map((row) => {
+    const item = seen.get(row.fileId)
+    return item ? rowOf({ ...row, ...item }) : row
+  })
 }
 
 /** Where a page's file list goes on from: the last file returned. */
@@ -446,11 +567,23 @@ export const openFilesCursor = (
  *
  * From `byPage`, which is eventually consistent — a file requested a moment
  * ago may not be listed yet.
+ *
+ * A purged file (#231) stays listed, with an empty name and its purge state,
+ * so who added it and who purged it, and when, stay visible as a redacted
+ * revision's do. The index copies the row, and a copy read a moment after the
+ * mark may still carry the name the purge emptied — so on a page that has had
+ * a purge (`filesPurged`, from `filesPurgedAt` on the page row read strongly
+ * before this; the mark sets it in its own transaction) the purge's fields and
+ * the name of every row listed are read again from the table, strongly
+ * (`withPurgesSeen`), and what the table says wins. A page that never had one
+ * is listed from the index alone, as before. `fileUrl` reads the row itself,
+ * and serves nothing past the mark either way.
  */
 export const listPageFiles = async (
   client: DynamoDBDocumentClient,
   pageId: string,
   after?: FilesPosition,
+  filesPurged = false,
 ): Promise<{ files: PageFileRow[]; next?: FilesPosition }> => {
   const { Items } = await client.send(
     new QueryCommand({
@@ -473,9 +606,527 @@ export const listPageFiles = async (
     }),
   )
   const rows = (Items ?? []).map(rowOf)
-  const files = rows.slice(0, PAGE_FILES_LISTED)
+  const listed = rows.slice(0, PAGE_FILES_LISTED)
+  const files = filesPurged ? await withPurgesSeen(client, listed) : listed
   const last = files[files.length - 1]
   return rows.length > PAGE_FILES_LISTED && last
     ? { files, next: { createdAt: last.createdAt, fileId: last.fileId } }
     : { files }
+}
+
+// ---------------------------------------------------------------------------
+// Purging one file (#231)
+// ---------------------------------------------------------------------------
+
+/**
+ * The metadata a placeholder carries: `x-amz-meta-alayashiki-purge`, whose
+ * value is the purge's own nonce, written on the `PageFile` row in the
+ * transaction that marked it. An uploader never learns it, so bytes found at
+ * the key that carry it were put there by this purge and by nothing else.
+ */
+export const PURGE_SENTINEL_METADATA = 'alayashiki-purge'
+
+/**
+ * How many times the placeholder is tried before the purge stops and says to
+ * send it again. A conditional `PUT` refused means something else wrote the
+ * key between the look and the write; with the bucket policy refusing every
+ * unconditional `PUT` under `files/`, the only such writer is an upload that
+ * was already signed, or another purge of the same file, and either settles
+ * within a few looks.
+ */
+const SENTINEL_ATTEMPTS = 4
+
+/** A purge's place, said when it stops: the row stays `purging`, and the same call resumes it. */
+const resumeWith = (doing: string) =>
+  new PageRefusal(
+    'conflict',
+    `${doing}. Nothing was reported purged and the file stays marked as being purged — a download URL asked` +
+      ' for from now on is refused. Send the same call again to finish it',
+  )
+
+const httpStatusOf = (error: unknown): number | undefined =>
+  (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode
+
+/** What the current version of a file's key is, as far as a purge needs to know. */
+type Current = { kind: 'absent' } | { kind: 'sentinel'; versionId: string } | { kind: 'other'; etag: string }
+
+/**
+ * `HeadObject` on the key's current version.
+ *
+ * The placeholder is recognised by **its nonce, not its size alone**: a file is
+ * at least one byte (`fileSizeProblem`) and an upload's length is in its
+ * signature, so zero bytes from an upload cannot arrive — but the nonce is
+ * what only this purge could have written. A key that answers 404 or 403 has
+ * no current version as far as this function can see: 403 is what S3 answers
+ * a function without `ListBucket` for a missing key (see `uploadedSize`), and
+ * a current delete marker answers the same way.
+ */
+const currentAt = async (s3: S3Client, bucket: string, key: string, nonce: string): Promise<Current> => {
+  try {
+    const head = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+    if (Number(head.ContentLength ?? -1) === 0 && head.Metadata?.[PURGE_SENTINEL_METADATA] === nonce) {
+      if (!head.VersionId) throw new Error(`${key}'s placeholder has no version id: is versioning off on the bucket?`)
+      return { kind: 'sentinel', versionId: head.VersionId }
+    }
+    if (!head.ETag) throw new Error(`${key} answered HeadObject with no ETag to write over it against`)
+    return { kind: 'other', etag: head.ETag }
+  } catch (error) {
+    const status = httpStatusOf(error)
+    if (status === 404 || status === 403) return { kind: 'absent' }
+    throw error
+  }
+}
+
+/**
+ * Puts the empty placeholder in as the key's current version, or finds it
+ * already there, and answers its version id.
+ *
+ * **Conditional, always.** With no current version, `If-None-Match: *`: S3
+ * documents that it fails when the key has a current version, and succeeds
+ * over a delete marker. With one, `If-Match` on the ETag the look saw, so what
+ * is replaced is exactly what was seen. Either way a write that landed since —
+ * an upload signed before the purge began, finishing now — makes this one
+ * fail with 412 (or 409 or 404 for a write in flight or a key gone), and the
+ * key is looked at again. That the condition is evaluated against a committed
+ * version, and not against a write still under way, is inference from S3's
+ * single-key atomicity; it is not a sentence AWS publishes.
+ *
+ * Once the placeholder is current, an upload URL handed out before the purge
+ * — whose `If-None-Match: *` is in its signature — is refused for good: the
+ * key has a current version, and that version is never removed.
+ *
+ * A placeholder that is already current — a call whose answer was lost, a
+ * crash after the `PUT` and before its version was recorded, two purges of
+ * one file at once — is recognised by its nonce and not written again.
+ */
+const placeSentinel = async (
+  s3: S3Client,
+  args: { bucket: string; key: string; fileId: string; nonce: string },
+): Promise<string> => {
+  const { bucket, key, fileId, nonce } = args
+  for (let attempt = 1; attempt <= SENTINEL_ATTEMPTS; attempt += 1) {
+    const current = await currentAt(s3, bucket, key, nonce)
+    if (current.kind === 'sentinel') {
+      console.log(JSON.stringify({ event: 'file.purge_sentinel_found', fileId, attempt }))
+      return current.versionId
+    }
+    try {
+      const put = await s3.send(
+        new PutObjectCommand({
+          Bucket: bucket,
+          Key: key,
+          Body: new Uint8Array(0),
+          ContentLength: 0,
+          ContentType: 'application/octet-stream',
+          Metadata: { [PURGE_SENTINEL_METADATA]: nonce },
+          ...(current.kind === 'absent' ? { IfNoneMatch: '*' } : { IfMatch: current.etag }),
+        }),
+      )
+      if (!put.VersionId) throw new Error(`${key}'s placeholder was given no version id: is versioning off on the bucket?`)
+      console.log(
+        JSON.stringify({ event: 'file.purge_sentinel_put', fileId, over: current.kind === 'absent' ? 'nothing' : 'bytes', attempt }),
+      )
+      return put.VersionId
+    } catch (error) {
+      const status = httpStatusOf(error)
+      if (status !== 412 && status !== 409 && status !== 404) throw error
+      console.log(JSON.stringify({ event: 'file.purge_sentinel_raced', fileId, status, attempt }))
+    }
+  }
+  console.error(JSON.stringify({ event: 'file.purge_sentinel_unsettled', fileId, attempts: SENTINEL_ATTEMPTS }))
+  throw resumeWith(`files/${fileId} kept changing while its placeholder was being put in place, ${SENTINEL_ATTEMPTS} times`)
+}
+
+/** One stored version of a key: bytes, or a delete marker. */
+type StoredVersion = { versionId: string; deleteMarker: boolean }
+
+/**
+ * Every version and delete marker of exactly `key`, read to the end before
+ * anything is deleted — so no page is resumed from a version that this purge
+ * has since removed.
+ *
+ * `Prefix` is the key, and only entries whose key is the key are kept: a
+ * prefix also matches longer keys. That an old version is listed, and listed
+ * completely, is inference from S3's strong consistency for listings; what
+ * this function relies on being seen at once is only the placeholder, and that
+ * one it also knows by version id from its own `PUT`.
+ */
+const versionsOf = async (s3: S3Client, bucket: string, key: string): Promise<StoredVersion[]> => {
+  const found: StoredVersion[] = []
+  let keyMarker: string | undefined
+  let versionIdMarker: string | undefined
+  for (;;) {
+    const page = await s3.send(
+      new ListObjectVersionsCommand({
+        Bucket: bucket,
+        Prefix: key,
+        ...(keyMarker !== undefined ? { KeyMarker: keyMarker } : {}),
+        ...(versionIdMarker !== undefined ? { VersionIdMarker: versionIdMarker } : {}),
+      }),
+    )
+    for (const version of page.Versions ?? []) {
+      if (version.Key === key && version.VersionId) found.push({ versionId: version.VersionId, deleteMarker: false })
+    }
+    for (const marker of page.DeleteMarkers ?? []) {
+      if (marker.Key === key && marker.VersionId) found.push({ versionId: marker.VersionId, deleteMarker: true })
+    }
+    if (!page.IsTruncated) return found
+    if (!page.NextKeyMarker) throw new Error(`the listing of ${key}'s versions was cut short with nowhere to go on from`)
+    keyMarker = page.NextKeyMarker
+    versionIdMarker = page.NextVersionIdMarker
+  }
+}
+
+/** What a purge did to a file's bytes. */
+export type PurgedBytes = { sentinelVersionId: string; versionsDeleted: number }
+
+/**
+ * Takes every stored version of one file's bytes out of the bucket, and
+ * leaves the empty placeholder as its only version.
+ *
+ * Three steps, each safe to run again from the start, so a call that stops
+ * anywhere — a timeout, a throttle, a write that raced it — is finished by
+ * the next call rather than undone:
+ *
+ * 1. **The placeholder** (`placeSentinel`), whose version id is handed to
+ *    `recordSentinel` as soon as it is known, so a reader of the row can see
+ *    which version is the one that stays.
+ * 2. **Every other version and delete marker of the key, by version id**
+ *    (`versionsOf`): bytes the uploader sent, bytes an upload signed before
+ *    the purge sent after it, and anything somebody put there by hand — a
+ *    version and a delete marker left by an operator's console delete look
+ *    exactly like those. Never a `DeleteObject` without a version id, which
+ *    on a versioned bucket only adds a delete marker and removes nothing; and
+ *    never the placeholder's own version. A version already gone — another
+ *    purge of the same file got there first — counts as done. S3 documents a
+ *    delete by version id as permanent.
+ * 3. **The check**: the current version is still the placeholder, and a fresh
+ *    listing has nothing but it. Anything else is a write that landed while
+ *    this ran, and the call stops for the next one to resume.
+ *
+ * Exported with the client as a parameter so a test can run it against a
+ * bucket of its own.
+ */
+export const purgeFileBytes = async (
+  s3: S3Client,
+  args: {
+    bucket: string
+    fileId: string
+    nonce: string
+    recordSentinel: (versionId: string) => Promise<void>
+  },
+): Promise<PurgedBytes> => {
+  const { bucket, fileId, nonce } = args
+  const key = fileKey(fileId)
+
+  const sentinelVersionId = await placeSentinel(s3, { bucket, key, fileId, nonce })
+  await args.recordSentinel(sentinelVersionId)
+
+  let versionsDeleted = 0
+  for (const version of await versionsOf(s3, bucket, key)) {
+    if (version.versionId === sentinelVersionId) continue
+    try {
+      await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key, VersionId: version.versionId }))
+      versionsDeleted += 1
+    } catch (error) {
+      if (httpStatusOf(error) !== 404) {
+        console.error(
+          JSON.stringify({
+            event: 'file.purge_delete_failed',
+            fileId,
+            deleteMarker: version.deleteMarker,
+            error: error instanceof Error ? error.name : 'Error',
+            status: httpStatusOf(error),
+          }),
+        )
+        throw error
+      }
+      console.log(JSON.stringify({ event: 'file.purge_version_already_gone', fileId }))
+    }
+  }
+
+  const after = await currentAt(s3, bucket, key, nonce)
+  const left = await versionsOf(s3, bucket, key)
+  const settled =
+    after.kind === 'sentinel' &&
+    after.versionId === sentinelVersionId &&
+    left.length === 1 &&
+    left[0]!.versionId === sentinelVersionId &&
+    !left[0]!.deleteMarker
+  if (!settled) {
+    console.error(
+      JSON.stringify({
+        event: 'file.purge_unverified',
+        fileId,
+        current: after.kind,
+        currentIsSentinel: after.kind === 'sentinel' && after.versionId === sentinelVersionId,
+        versionsLeft: left.length,
+      }),
+    )
+    throw resumeWith(`files/${fileId} still had something other than its placeholder after the versions were deleted`)
+  }
+  console.log(JSON.stringify({ event: 'file.purge_bytes_gone', fileId, versionsDeleted }))
+  return { sentinelVersionId, versionsDeleted }
+}
+
+/** What `purgePageFile` answers: the file, its page, and how many stored versions this call deleted. */
+export type PurgeResult = { fileId: string; pageId: string; versionsDeleted: number }
+
+/** How a mark that lost a race on the row is told apart from a refusal, and read again. */
+const MARK_RACED = 'the file changed while the purge was being marked; send it again'
+
+/** What the audit row says: which page, how large — never the file's name. */
+export const purgeNote = (pageId: string, sizeBytes: number): string =>
+  `purge of one file (${sizeBytes} bytes) on page ${pageId}`
+
+const purgeRefusal = (fileId: string) => (role: Role, item: Record<string, unknown> | undefined): PageRefusal => {
+  if (role === 'member' || role === 'apiKey') {
+    console.log(JSON.stringify({ event: 'file.purge_forbidden', fileId, check: role }))
+    return role === 'member'
+      ? new PageRefusal('forbidden', 'only an active administrator of this workspace can purge a file')
+      : new PageRefusal('forbidden', 'the API key is no longer valid')
+  }
+  if (role === 'workspace') {
+    const held = heldTransfer(item)
+    if (held?.transferKind === 'import') return new PageRefusal('importing', importInProgressMessage(held))
+    return new PageRefusal(
+      'conflict',
+      `${held ? `${held.transferKind ?? 'transfer'} ${held.transferId}` : 'a transfer'} holds this workspace:` +
+        ' its archive may hold a copy of this file, which a purge does not reach. Purge once it has been released',
+    )
+  }
+  if (role === 'file') {
+    if (!item) return new PageRefusal('notFound', `no file has the id ${fileId}`)
+    return new PageRefusal('conflict', MARK_RACED)
+  }
+  if (role === 'page') {
+    console.error(JSON.stringify({ event: 'file.purge_page_missing', fileId }))
+    return new PageRefusal('notFound', `the page file ${fileId} was added to is not there`)
+  }
+  return new PageRefusal('conflict', MARK_RACED)
+}
+
+/** No look at the import hold before sending: the marking holds the `Workspace` row itself, and a resume must not. */
+const noGate = async () => {}
+
+/**
+ * Purges one file (#231): every stored version of its bytes is deleted from
+ * this deployment's bucket, an empty placeholder is left as the key's only
+ * version, and the row stays, marked, with an empty name.
+ *
+ * **Marking first, in one transaction**: the caller an active administrator
+ * and, for an agent, the key still valid (`callerSteps`, as a redaction holds
+ * them); no export or import holding the workspace; the row there and not
+ * already marked, which it then is — `purging`, a fresh nonce, who and when,
+ * and its name emptied; and the audit row, which names the file and its page
+ * by id and never its name. From that commit a `fileUrl` request that reads
+ * the row afterwards is refused — one already under way may still answer
+ * with a URL (see `fileDownloadUrl`) — and an export started later skips it.
+ *
+ * **Why the hold is checked at the mark, and only there.** An export takes its
+ * hold with a conditional `UpdateItem` on the `Workspace` row before it reads
+ * anything, and keeps it until its archive prefix is empty, versions and all;
+ * an import keeps its own until `imports/` is. DynamoDB serialises this
+ * transaction against that update on the same item, so either the mark
+ * commits first — and the export, reading rows strongly afterwards, finds the
+ * row marked and skips it — or the hold does, and the mark is refused. Either
+ * way no archive in the bucket holds a copy this purge does not reach. A
+ * resume does not check it again: by then the row is marked, an export
+ * started since does not read it, and an export holding the workspace for a
+ * long time would otherwise keep the purge from ever finishing.
+ *
+ * **Then the bytes** (`purgeFileBytes`), and only when they are verified gone
+ * is the row moved to `purged`. A call that fails anywhere after the mark
+ * leaves the row `purging` — refused to `fileUrl` requests made since, not
+ * exported — and the same call
+ * resumes it. A resume is a new request, so its caller is checked again, in
+ * a transaction of the checks alone; one whose rights are gone stops there,
+ * and what the mark and the placeholder already did stays done.
+ *
+ * Already `purged`: the caller is checked and the answer is that nothing more
+ * was deleted.
+ */
+export const purgePageFile = async (
+  client: DynamoDBDocumentClient,
+  args: { fileId: string; now?: Date } & Redactor,
+  s3: S3Client = bucketClient(),
+): Promise<PurgeResult> => {
+  if (!isFileId(args.fileId)) throw new PageRefusal('notFound', `no file has the id ${args.fileId}`)
+  const redactor: Redactor = { actorId: args.actorId, caller: args.caller }
+  const marked = await markPurge(client, args, redactor)
+  if ('done' in marked) return marked.done
+  const { nonce, pageId } = marked
+  const key = { workspaceId: WORKSPACE_ID, fileId: args.fileId }
+  /** Conditioned on the mark this call is finishing, so a row some other purge has moved on is left alone. */
+  const stillOurs = {
+    ConditionExpression: 'purgeState = :purging AND purgeNonce = :nonce',
+    ExpressionAttributeValues: { ':purging': 'purging', ':nonce': nonce },
+  }
+  const bytes = await purgeFileBytes(s3, {
+    bucket: table('FILES_BUCKET'),
+    fileId: args.fileId,
+    nonce,
+    recordSentinel: async (versionId) => {
+      try {
+        await client.send(
+          new UpdateCommand({
+            TableName: table('PAGE_FILE_TABLE'),
+            Key: key,
+            UpdateExpression: 'SET purgeSentinelVersionId = :sentinel',
+            ConditionExpression: stillOurs.ConditionExpression,
+            ExpressionAttributeValues: { ...stillOurs.ExpressionAttributeValues, ':sentinel': versionId },
+          }),
+        )
+      } catch (error) {
+        // Another call of the same purge finished first; its record stands.
+        if (!(error instanceof Error && error.name === 'ConditionalCheckFailedException')) throw error
+      }
+    },
+  })
+
+  try {
+    await client.send(
+      new UpdateCommand({
+        TableName: table('PAGE_FILE_TABLE'),
+        Key: key,
+        UpdateExpression: 'SET purgeState = :purged, purgedAt = :at',
+        ConditionExpression: stillOurs.ConditionExpression,
+        ExpressionAttributeValues: {
+          ...stillOurs.ExpressionAttributeValues,
+          ':purged': 'purged',
+          ':at': (args.now ?? new Date()).toISOString(),
+        },
+      }),
+    )
+  } catch (error) {
+    if (!(error instanceof Error && error.name === 'ConditionalCheckFailedException')) throw error
+    // Another call of the same purge got here first: the row says purged either way.
+    console.log(JSON.stringify({ event: 'file.purge_finished_elsewhere', fileId: args.fileId }))
+  }
+  // Who, which file and how many versions; never its name, and never the key.
+  console.log(
+    JSON.stringify({
+      event: 'file.purged',
+      fileId: args.fileId,
+      pageId,
+      actorId: args.actorId,
+      via: args.caller.via,
+      versionsDeleted: bytes.versionsDeleted,
+    }),
+  )
+  return { fileId: args.fileId, pageId, versionsDeleted: bytes.versionsDeleted }
+}
+
+/**
+ * The first half of `purgePageFile`: the mark, or — for a row already marked
+ * — the caller's checks alone. Answers the purge to carry on with, or that
+ * there is nothing left to do.
+ */
+const markPurge = async (
+  client: DynamoDBDocumentClient,
+  args: { fileId: string; now?: Date } & Redactor,
+  redactor: Redactor,
+): Promise<{ pageId: string; nonce: string } | { done: PurgeResult }> => {
+  const key = { workspaceId: WORKSPACE_ID, fileId: args.fileId }
+  const refusal = purgeRefusal(args.fileId)
+  for (let attempt = 1; ; attempt += 1) {
+    const { Item } = await client.send(
+      new GetCommand({ TableName: table('PAGE_FILE_TABLE'), Key: key, ConsistentRead: true }),
+    )
+    if (!Item) throw new PageRefusal('notFound', `no file has the id ${args.fileId}`)
+    const pageId = String(Item.pageId)
+    const state = purgeStateOf(Item.purgeState)
+    const clock = (args.now ?? new Date()).toISOString()
+
+    if (state !== undefined) {
+      await sendSteps(client, noGate, callerSteps(redactor, clock), 'purge the file', refusal)
+      if (state === 'purged') {
+        console.log(JSON.stringify({ event: 'file.purge_already_done', fileId: args.fileId, actorId: args.actorId }))
+        return { done: { fileId: args.fileId, pageId, versionsDeleted: 0 } }
+      }
+      if (typeof Item.purgeNonce !== 'string' || Item.purgeNonce === '') {
+        console.error(JSON.stringify({ event: 'file.purge_nonce_missing', fileId: args.fileId }))
+        throw new Error(`file ${args.fileId} is marked purging and carries no nonce`)
+      }
+      console.log(JSON.stringify({ event: 'file.purge_resumed', fileId: args.fileId, actorId: args.actorId, via: args.caller.via }))
+      return { pageId, nonce: Item.purgeNonce }
+    }
+
+    const nonce = randomBytes(16).toString('hex')
+    const eventId = newId()
+    const steps: Step[] = [
+      ...callerSteps(redactor, clock),
+      unheldWorkspaceStep(),
+      {
+        role: 'file',
+        action: {
+          Update: {
+            TableName: table('PAGE_FILE_TABLE'),
+            Key: key,
+            UpdateExpression:
+              'SET purgeState = :purging, purgeNonce = :nonce, purgeStartedAt = :now, purgedByActorId = :actor,' +
+              ' #name = :empty',
+            ConditionExpression: 'attribute_exists(fileId) AND attribute_not_exists(purgeState)',
+            ExpressionAttributeNames: { '#name': 'name' },
+            ExpressionAttributeValues: {
+              ':purging': 'purging',
+              ':nonce': nonce,
+              ':now': clock,
+              ':actor': args.actorId,
+              ':empty': '',
+            },
+            ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
+          },
+        },
+      },
+      {
+        // What tells a later listing of the page's files that the index may
+        // still carry a name this mark empties (`listPageFiles`). Not a write
+        // the page's own history counts: no `writeCount`, no feed time.
+        role: 'page',
+        action: {
+          Update: {
+            TableName: table('PAGE_TABLE'),
+            Key: { workspaceId: WORKSPACE_ID, pageId },
+            UpdateExpression: 'SET filesPurgedAt = :now',
+            ConditionExpression: 'attribute_exists(pageId)',
+            ExpressionAttributeValues: { ':now': clock },
+          },
+        },
+      },
+      {
+        role: 'audit',
+        action: {
+          Put: {
+            TableName: table('AUDIT_EVENT_TABLE'),
+            Item: {
+              workspaceId: WORKSPACE_ID,
+              eventSk: `${clock}#${eventId}`,
+              eventId,
+              occurredAt: clock,
+              actorId: args.actorId,
+              action: 'purge',
+              objectId: args.fileId,
+              note: purgeNote(pageId, Number(Item.sizeBytes ?? 0)),
+              __typename: 'AuditEvent',
+            },
+            ConditionExpression: 'attribute_not_exists(eventSk)',
+          },
+        },
+      },
+    ]
+    try {
+      await sendSteps(client, noGate, steps, 'purge the file', refusal)
+    } catch (error) {
+      if (error instanceof PageRefusal && error.message === MARK_RACED && attempt < 3) {
+        console.log(JSON.stringify({ event: 'file.purge_mark_raced', fileId: args.fileId, attempt }))
+        continue
+      }
+      throw error
+    }
+    console.log(
+      JSON.stringify({ event: 'file.purge_marked', fileId: args.fileId, pageId, actorId: args.actorId, via: args.caller.via }),
+    )
+    return { pageId, nonce }
+  }
 }

@@ -336,8 +336,9 @@ has been offered only the page tools: `read_page`, `write_page`, `comment_on_pag
 `file_url`, and #181 added `survey_wiki`, a read-only survey of the wiki that a reorganization
 proposal is based on: it is bounded, reports each indicator with its scope, basis and completeness,
 and gives no score. #231 added `redact_page_history`, an administrator's redaction of past revisions
-and comments; it is the one tool whose resolver is also handed the authenticated key's hash, so its
-transaction can check the key is still valid. Each tool is one GraphQL field in
+and comments, and later `purge_file`, an administrator's purge of one file's bytes (see Page files
+below); they are the two tools whose resolvers are also handed the authenticated key's hash, so their
+transactions can check the key is still valid. Each tool is one GraphQL field in
 [page-resolvers.ts](amplify/functions/objects/page-resolvers.ts), sent as a hand-written document
 from [tools.ts](amplify/functions/mcp/tools.ts) and registered in `MCP_DOCUMENTS` under that field's
 name. `seedPages` is a field but not a tool: `initialize` calls it.
@@ -389,16 +390,29 @@ row and the URLs.
 - **URLs are never stored or logged.** Not in a row, not in a log line; logs record the file id and
   sizes. Every URL is generated after the member check, for the request that asked for it.
 - **A missing key returns 403, not 404.** The objects function has `s3:PutObject` and
-  `s3:GetObject` on `files/*` and no permissions on the bucket itself, so `HeadObject` cannot
-  distinguish "not there" from "not allowed". Both are treated as "not uploaded yet", and the status
-  is logged (`file.not_uploaded`).
+  `s3:GetObject` on `files/*` and no `ListBucket`, so `HeadObject` cannot distinguish "not there"
+  from "not allowed". Both are treated as "not uploaded yet", and the status is logged
+  (`file.not_uploaded`). For the purge it also has `s3:GetObjectVersion` and
+  `s3:DeleteObjectVersion` on `files/*`, and `s3:ListBucketVersions` on the bucket limited by
+  `s3:prefix` to `files/*` — never `s3:DeleteObject`.
 - **A page body links a file as `[label](alayashiki-file:<fileId>)`.** The page view renders it as
   a button that requests a URL when clicked; nothing is indexed for it. `/page` lists a page's files
   and uploads from the browser directly to the bucket (`connect-src` already allows
   `https://*.amazonaws.com`).
-- **Nothing deletes files yet**, and no lifecycle rule covers `files/`, so the bytes remain until
-  someone removes them manually. Deleting a page keeps its files' rows and bytes; `fileUrl` refuses
-  them with `gone:`.
+- **Only an administrator's purge of one file removes bytes** (#231, `purgePageFile`, the
+  `purge_file` tool), and no lifecycle rule covers `files/`. Deleting a page keeps its files' rows
+  and bytes; `fileUrl` refuses them with `gone:`. A purge first marks the row in one transaction —
+  the caller an active administrator and, through MCP, the key still valid (the checks redaction
+  holds), no transfer hold on `Workspace`, the row moved to `purging` with a nonce and an empty name,
+  and an audit row. Then it puts an empty placeholder carrying the nonce as `x-amz-meta-alayashiki-purge`
+  (`If-None-Match: *`, or `If-Match` on the ETag it saw), deletes every other version and delete marker
+  of the key by version id from `ListObjectVersions`, checks that only the placeholder is left, and
+  moves the row to `purged`. Every step can run again, so a call that stops leaves the row `purging`
+  (not served, skipped by exports) and the same call resumes it; a resume checks the caller again but
+  not the transfer hold. The hold is checked at the mark because an export or import takes it on the
+  same row before reading, and keeps it until its archive is gone. A bucket policy denies every
+  `PutObject` under `files/` that carries neither `If-None-Match` nor `If-Match`
+  ([backend.ts](amplify/backend.ts), held by `objects/grants.test.ts`). Whole-page purge is #86.
 - **An archive carries files** (#165), each with its bytes, so a `[label](alayashiki-file:…)` link
   in an imported page points to the same file in the new deployment. A `pending` file whose bytes
   were never uploaded is not carried, since there is nothing to carry, and is listed in

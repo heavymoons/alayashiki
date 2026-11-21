@@ -28,6 +28,8 @@ type Version = {
   lastModified: string
   contentType?: string
   checksumSha256?: string
+  /** The `x-amz-meta-*` headers it was written with, by the name after the prefix — as S3 keeps them. */
+  metadata?: Record<string, string>
   /**
    * What a conditional write compares against. The MD5 of the body, quoted, as
    * S3 gives it for a single PUT — so two identical bodies share one, exactly as
@@ -46,6 +48,15 @@ export type S3Event = {
   continuationToken?: string
   /** The keys a `ListObjectsV2` answered with, filled in once it has answered. */
   listed?: string[]
+  /**
+   * The version a `DeleteObject`, `HeadObject` or `GetObject` named, when it
+   * named one. A delete without it is a delete marker, which is what a test of
+   * "never deletes without a version" has to be able to see was not asked for.
+   */
+  versionId?: string
+  /** The conditions a `PUT` carried, as sent. */
+  ifNoneMatch?: string
+  ifMatch?: string
 }
 
 export type FakeS3 = {
@@ -247,6 +258,14 @@ export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
 
     const event: S3Event = { operation, key }
     if (operation === 'list' || operation === 'listObjects') event.prefix = url.searchParams.get('prefix') ?? ''
+    const namedVersion = url.searchParams.get('versionId')
+    if (namedVersion !== null && (operation === 'delete' || operation === 'head' || operation === 'get')) {
+      event.versionId = namedVersion
+    }
+    if (operation === 'put') {
+      if (typeof request.headers['if-none-match'] === 'string') event.ifNoneMatch = request.headers['if-none-match']
+      if (typeof request.headers['if-match'] === 'string') event.ifMatch = request.headers['if-match']
+    }
     const token = url.searchParams.get('continuation-token')
     if (operation === 'listObjects' && token !== null) event.continuationToken = token
     events.push(event)
@@ -312,11 +331,17 @@ export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
           return
         }
       }
+      const metadata = Object.fromEntries(
+        Object.entries(request.headers)
+          .filter(([name, value]) => name.startsWith('x-amz-meta-') && typeof value === 'string')
+          .map(([name, value]) => [name.slice('x-amz-meta-'.length), value as string]),
+      )
       const versionId = put(key, {
         deleteMarker: false,
         body,
         contentType: request.headers['content-type'],
         checksumSha256: request.headers['x-amz-checksum-sha256'] as string | undefined,
+        ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
       })
       response.writeHead(200, {
         'x-amz-version-id': versionId,
@@ -396,7 +421,12 @@ export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
         ? current
         : undefined
     if (!latest) {
-      response.writeHead(404, { 'content-type': 'application/xml' })
+      // As S3 says it: a key whose current version is a delete marker answers
+      // 404 with the header that tells it from a key never written.
+      response.writeHead(404, {
+        'content-type': 'application/xml',
+        ...(!readVersionId && current?.deleteMarker ? { 'x-amz-delete-marker': 'true' } : {}),
+      })
       response.end(
         `<?xml version="1.0"?><Error><Code>${readVersionId ? 'NoSuchVersion' : 'NoSuchKey'}</Code></Error>`,
       )
@@ -408,6 +438,7 @@ export const startFakeS3 = async (bucket: string): Promise<FakeS3> => {
       etag: latest.etag,
       ...(latest.contentType ? { 'content-type': latest.contentType } : {}),
       ...(latest.checksumSha256 ? { 'x-amz-checksum-sha256': latest.checksumSha256 } : {}),
+      ...Object.fromEntries(Object.entries(latest.metadata ?? {}).map(([name, value]) => [`x-amz-meta-${name}`, value])),
     })
     response.end(operation === 'head' ? undefined : latest.body)
   }

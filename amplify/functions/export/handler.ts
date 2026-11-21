@@ -113,9 +113,10 @@ const s3 = new S3Client({})
  * what `nameProblems` finds, and the answer to it is to export again.
  *
  * **Why the hold outlives the run.** Pages have no purge yet (#86); the purge
- * of the model from before the wiki went with it (#159). When pages have one,
- * its transaction is conditioned on the transfer hold on the `Workspace` row
- * being absent, so whichever commits first, the other sees it. The hold stays
+ * of the model from before the wiki went with it (#159). A file's purge (#231)
+ * has one: its marking transaction is conditioned on the transfer hold on the
+ * `Workspace` row being absent, so whichever commits first, the other sees it
+ * — and a file marked first is skipped here (`exportFile`). The hold stays
  * for as long as the archive is in the bucket — through `exported` and until
  * `delete` has emptied the prefix — because a purge is a promise about every
  * copy the deployment keeps.
@@ -990,6 +991,21 @@ const storedBytes = async (fileId: string): Promise<Uint8Array | undefined> => {
 const exportFile = async (progress: Progress, row: Record<string, unknown>): Promise<void> => {
   const fileId = String(row.fileId)
   const where = { exportId: progress.exportId, fileId, pageId: optional(row.pageId) }
+  /*
+   * A file an administrator is purging, or has purged (#231): not carried, and
+   * its bytes never read — not in `files.json`, not among the files not
+   * carried, and no count of its own. This is how an export begun after the
+   * purge's mark stays out of the purge's way: the rows are read strongly,
+   * after the hold was taken, so a mark that committed before the hold is
+   * seen here. The other order — a hold taken first — is the purge's to
+   * refuse, by its `ConditionCheck` on the same `Workspace` row
+   * (`purgePageFile`), so no archive in the bucket ever holds bytes a purge
+   * is deleting.
+   */
+  if (row.purgeState !== undefined) {
+    console.log(JSON.stringify({ event: 'export.file_purged', ...where }))
+    return
+  }
   const archived: ArchivePageFile = compact({
     fileId,
     pageId: String(row.pageId),

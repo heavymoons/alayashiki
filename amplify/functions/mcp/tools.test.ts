@@ -35,6 +35,7 @@ const CALLS: Record<string, Record<string, unknown>> = {
   survey_wiki: {},
   upload_file: { pageId: 'p-1', name: 'shot.png', contentType: 'image/png', sizeBytes: 10 },
   file_url: { fileId: '00000000-0000-4000-8000-000000000000' },
+  purge_file: { fileId: '00000000-0000-4000-8000-000000000000' },
   about_workspace: {},
 }
 
@@ -57,6 +58,7 @@ const FIELD: Record<string, string> = {
   get_updates: 'listPageChanges',
   upload_file: 'requestFileUpload',
   file_url: 'fileUrl',
+  purge_file: 'purgePageFile',
   survey_wiki: 'surveyWiki',
   about_workspace: 'readWorkspaceIdentity',
 }
@@ -73,7 +75,7 @@ beforeEach(() => {
 })
 
 describe('the tools an agent is offered', () => {
-  it('are the twelve page tools, the two file tools, survey_wiki and about_workspace, and nothing else', () => {
+  it('are the twelve page tools, the three file tools, survey_wiki and about_workspace, and nothing else', () => {
     // The old tools and these are never offered side by side (Requirements R1):
     // two ways to write the same thing is how half of it ends up in each.
     expect(tools.map((tool) => tool.name).sort()).toEqual(Object.keys(FIELD).sort())
@@ -107,6 +109,7 @@ describe('the tools an agent is offered', () => {
     ['set_comment_status', false],
     ['delete_page', false],
     ['redact_page_history', false],
+    ['purge_file', false],
   ])('%s is read-only: %s', (name, readOnly) => {
     expect(toolByName.get(name)!.readOnly).toBe(readOnly)
   })
@@ -373,7 +376,7 @@ describe('what each tool tells an agent', () => {
         '15 minutes',
         'never store it, paste it into a page or a comment, or log it',
         '[label](alayashiki-file:<fileId>)',
-        'Files cannot be deleted yet',
+        'Only an administrator can purge a file, one at a time',
         'never upload a secret',
         'a file whose bytes were never uploaded is not carried',
         'file_url',
@@ -387,8 +390,29 @@ describe('what each tool tells an agent', () => {
         'notFound:',
         'invalid:',
         'gone:',
+        'one an administrator purged',
         'never store it, paste it into a page or a comment, or log it',
         '[label](alayashiki-file:<fileId>)',
+      ],
+    ],
+    [
+      'purge_file',
+      [
+        'active administrator of this workspace only',
+        'forbidden:',
+        'API key that is no longer valid',
+        'deleted by its version id',
+        'empty placeholder',
+        'URL issued before the purge began or by a file_url request already under way when it began',
+        '(one lasts 5 minutes, and fetches the bytes until the placeholder replaces them)',
+        'a file_url request made after that is refused',
+        'copies already downloaded, archives already exported',
+        'point-in-time backups',
+        'administers the AWS account',
+        'when AWS physically erases deleted data',
+        'While an export or an import holds the workspace it is refused',
+        'a whole page cannot be purged',
+        'send the same call again',
       ],
     ],
   ])('%s says what it is for', (name, phrases) => {

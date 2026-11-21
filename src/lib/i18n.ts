@@ -237,7 +237,18 @@ export const STRINGS = {
     'files.tooLarge': 'A file may be at most 25 MiB.',
     'files.linkText': 'To link it from the body:',
     'files.hint':
-      'Up to 25 MiB. Every member and their agents can download it, and files cannot be deleted yet — never add a secret.',
+      'Up to 25 MiB. Every member and their agents can download it, and only an administrator can purge it, one file at a time — never add a secret.',
+    'files.purge': 'Purge',
+    'files.purgeConfirm':
+      'Purge this file? Every stored copy of its bytes in this deployment’s storage is deleted for good and an empty placeholder is left so nothing can be put there again; its name goes, and who added it and who purged it stay. This cannot be undone. It does not reach downloads already under way or download links handed out before or while it starts (they last 5 minutes), copies anyone already downloaded, exports already made, agents and their model providers, backups of its record (up to 35 days), or anyone who administers the AWS account. It is refused while an export or an import is under way.',
+    'files.purgeNow': 'Purge permanently',
+    'files.purgeCancel': 'Cancel',
+    'files.purgeFailed': 'The file was not purged, or not completely:',
+    'files.purged': 'purged',
+    'files.purgeUnfinished': 'purge not finished',
+    'files.purgeFinish': 'Finish purging',
+    'files.purgedName': 'A purged file',
+    'files.purgedBy': 'purged by',
     'members.verified': 'Email confirmed',
     'members.unverified': 'Not confirmed',
     'members.unverifiedReason':
@@ -483,7 +494,18 @@ export const STRINGS = {
     'files.tooLarge': 'ファイルは 25 MiB までです。',
     'files.linkText': '本文からリンクするには:',
     'files.hint':
-      '25 MiB まで。メンバー全員とそのエージェントがダウンロードでき、ファイルはまだ消せません。秘密のものは決して追加しないでください。',
+      '25 MiB まで。メンバー全員とそのエージェントがダウンロードでき、消去できるのは管理者が1ファイルずつ行う場合だけです。秘密のものは決して追加しないでください。',
+    'files.purge': '消去',
+    'files.purgeConfirm':
+      'このファイルを消去しますか？ この環境のストレージにあるこのファイルの中身を、保存されている版ごとすべて完全に削除し、二度と置き直せないよう空の置き換えを残します。名前は消え、誰が追加し誰が消去したかは残ります。元に戻せません。すでに始まったダウンロードやそれ以前または消去開始時に発行したダウンロード用リンク（5分間有効）、ダウンロード済みの複製、作成済みのエクスポート、エージェントとそのモデル提供元、記録のバックアップ（最大35日間）、AWS アカウントを管理する人には及びません。エクスポートやインポートの最中は拒否されます。',
+    'files.purgeNow': '完全に消去する',
+    'files.purgeCancel': 'キャンセル',
+    'files.purgeFailed': 'ファイルを消去できなかったか、消去が終わっていません:',
+    'files.purged': '消去済み',
+    'files.purgeUnfinished': '消去が終わっていません',
+    'files.purgeFinish': '消去を終える',
+    'files.purgedName': '消去したファイル',
+    'files.purgedBy': '消去した人',
     'members.verified': 'メール確認済み',
     'members.unverified': '未確認',
     'members.unverifiedReason':

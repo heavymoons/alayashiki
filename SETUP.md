@@ -283,7 +283,7 @@ everywhere**. It does not reach:
 - exports already taken and archives already downloaded;
 - DynamoDB point-in-time recovery, which keeps earlier states of the tables for up to 35 days;
 - logs, and agents and their model providers that read it before;
-- files on the page, which cannot be deleted at all (below).
+- files on the page, which are purged on their own, one at a time (below).
 
 The app's own reads stop returning the removed text as soon as the redaction succeeds, even while an
 index is still catching up. The page also moves up the change feed (`get_updates`), but that is a
@@ -294,11 +294,39 @@ clocks disagree or the feed's index is behind. To be sure, read the page's histo
 time anyone notices, agents, model providers and session transcripts already hold copies, and
 deleting the copy here would not undo that.
 
-**Files on a page cannot be deleted yet** (#163). Nothing in the app removes a `PageFile` row or the
-bytes under `files/` in the bucket, not even deleting the page, and no lifecycle rule covers that
-prefix. Someone with access to the AWS account must remove such a file from the bucket by hand;
-until then every member and agent can download it. Download URLs expire after five minutes and
-upload URLs after fifteen, and neither is stored.
+**An admin can purge a file on a page, one file at a time**
+([#231](https://github.com/heavymoons/alayashiki/issues/231)), with "Purge" in the page's file list
+or with the MCP tool `purge_file`. Deleting the page does not remove its files, and no lifecycle rule
+covers `files/`; this is the only way the app removes a file's bytes. What it does:
+
+- Once it starts, a request for a download link made after that is refused (one already under way
+  may still return a link; see below), and an export started afterwards leaves it out.
+- Every stored version of the file's bytes in this deployment's bucket is deleted by its exact
+  version id, including versions or delete markers somebody left there by hand. An empty
+  placeholder is left as the only version, so nothing can be put at that key again: an upload link
+  handed out before is refused, and the bucket refuses any write under `files/` that is not
+  conditional.
+- The file stays in the page's list with no name, marked as purged, with who added it and who
+  purged it and when. `/admin/audit` records the purge, without the file's name.
+
+It cannot be undone, and it is refused while an export or an import holds the workspace (an export
+holds it until its archive is deleted). Once it starts, a request for a download link made after
+that is refused. A purge that stops part-way says so; running it again finishes it. It does **not**
+reach:
+
+- a download already under way, a download link issued before the purge began, or one returned by a
+  request that was already under way when it began: a link lasts five minutes, and fetches the bytes
+  until the empty placeholder replaces them — normally moments after the purge starts, but not until
+  it is run again if it stopped before that;
+- copies already passed on: downloaded files, archives already exported and downloaded, agents and
+  their model providers;
+- DynamoDB point-in-time recovery, which keeps the file's earlier record, its name included, for up
+  to 35 days;
+- anyone who can change the bucket policy, and the AWS account's administrators;
+- when AWS physically erases deleted versions from its storage, which AWS does not document.
+
+A whole page still cannot be purged ([#86](https://github.com/heavymoons/alayashiki/issues/86)).
+Download URLs expire after five minutes and upload URLs after fifteen, and neither is stored.
 
 **`/admin/audit` still lists every purge carried out in the past**, alongside membership changes:
 who, when, which object, and which job. Redactions are recorded there too. Nothing deletes a row

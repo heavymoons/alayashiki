@@ -15,6 +15,12 @@
  * appends them. What was appended is dropped whenever the page is read again
  * or another one is opened, and an answer that arrives after that is dropped
  * too.
+ *
+ * An administrator is also offered "Purge" on each file (#231), in two steps:
+ * the first says what it does and does not reach, the second sends
+ * `purgePageFile`. Whatever the answer, the page is read again, so the list
+ * says what the server now holds; a purge that stopped part-way says so, and
+ * pressing it again finishes it. A purged file stays listed, with no name.
  */
 import { useEffect, useRef, useState } from 'react'
 
@@ -37,6 +43,9 @@ export const PageFiles = ({
   filesCursor,
   upload: shown,
   onUploadStarted,
+  canPurge,
+  purgeNotice,
+  onPurged,
 }: {
   pageId: string
   /** Null when the server could not read them. */
@@ -54,6 +63,18 @@ export const PageFiles = ({
    * reads itself again to list the file.
    */
   onUploadStarted: () => (outcome: UploadOutcome) => void
+  /** Whether to offer an administrator's purge. The server decides again. */
+  canPurge: boolean
+  /**
+   * What the last purge left to say, kept by the page for the reason the
+   * upload's notice is: reading the page again takes this section down.
+   */
+  purgeNotice: string | null
+  /**
+   * Called after a purge was sent, whatever it answered, with what to say of
+   * a failure — the page shows it, and reads itself again either way.
+   */
+  onPurged: (failure: string | null) => void
 }) => {
   const t = useT()
   const locale = useLocale()
@@ -68,6 +89,10 @@ export const PageFiles = ({
   const generation = useRef(0)
   /** The cursor being read, if one is: a second press with it would read the same files again. */
   const inFlight = useRef<string | null>(null)
+  /** The file whose purge is on its second step: the warning is on screen, and one more click sends it. */
+  const [confirmingPurge, setConfirmingPurge] = useState<string | null>(null)
+  /** A purge is out; nothing else is offered on the list until it answers. */
+  const [purging, setPurging] = useState(false)
 
   // A new read of the page — after an upload, or another page opened — starts
   // the list over from what it answered with.
@@ -155,6 +180,27 @@ export const PageFiles = ({
     if (reason) setError(reason)
   }
 
+  /** Sends the purge, after the second click; the page is read again whether it worked or not. */
+  const purge = async (fileId: string) => {
+    setError(null)
+    setPurging(true)
+    let failure: string | null = null
+    try {
+      const { data, errors } = await client.mutations.purgePageFile({ fileId })
+      if (errors?.length || !data) {
+        console.error('purging a file failed', errors)
+        failure = `${t('files.purgeFailed')} ${errors?.[0]?.message ?? 'purgePageFile answered nothing'}`
+      }
+    } catch (cause) {
+      console.error('purging a file threw', cause)
+      failure = `${t('files.purgeFailed')} ${cause instanceof Error ? cause.message : 'purgePageFile failed'}`
+    } finally {
+      setPurging(false)
+      setConfirmingPurge(null)
+      onPurged(failure)
+    }
+  }
+
   const listed = appendFiles(appendFiles<PageFile>([], files ?? []), later)
 
   return (
@@ -164,23 +210,69 @@ export const PageFiles = ({
       {files && listed.length === 0 ? <p className="hint">{t('files.none')}</p> : null}
       {listed.length > 0 ? (
         <ul className="notes">
-          {listed.map((file) => (
-            <li key={file.fileId}>
-              <div className="row wrap hint">
-                <button type="button" className="link" onClick={() => void download(file.fileId)}>
-                  {file.name}
-                </button>
-                <span>{formatSize(file.sizeBytes)}</span>
-                {file.status === 'ready' ? null : <span className="badge">{t('files.pending')}</span>}
-                <time>{formatMoment(file.createdAt, locale)}</time>
-                <Byline actorId={file.createdByActorId} agent={file.createdByAgent} />
-              </div>
-              {file.status === 'ready' ? null : <p className="hint">{t('files.pendingHint')}</p>}
-              <p className="hint">
-                {t('files.linkText')} <code>{fileLinkText(file.name, file.fileId)}</code>
-              </p>
-            </li>
-          ))}
+          {listed.map((file) =>
+            file.purgeState ? (
+              // All that is kept of a purged file: that it was here, who added it, who purged it and when.
+              <li key={file.fileId}>
+                <div className="row wrap hint">
+                  <span>{t('files.purgedName')}</span>
+                  <span className="badge">
+                    {t(file.purgeState === 'purged' ? 'files.purged' : 'files.purgeUnfinished')}
+                  </span>
+                  <time>{formatMoment(file.createdAt, locale)}</time>
+                  <Byline actorId={file.createdByActorId} agent={file.createdByAgent} />
+                  {file.purgedByActorId ? (
+                    <>
+                      <span>{t('files.purgedBy')}</span>
+                      <Byline actorId={file.purgedByActorId} />
+                    </>
+                  ) : null}
+                  {file.purgedAt ? <time>{formatMoment(file.purgedAt, locale)}</time> : null}
+                  {canPurge && file.purgeState === 'purging' ? (
+                    <button type="button" disabled={purging} onClick={() => void purge(file.fileId)}>
+                      {t('files.purgeFinish')}
+                    </button>
+                  ) : null}
+                </div>
+              </li>
+            ) : (
+              <li key={file.fileId}>
+                <div className="row wrap hint">
+                  <button type="button" className="link" onClick={() => void download(file.fileId)}>
+                    {file.name}
+                  </button>
+                  <span>{formatSize(file.sizeBytes)}</span>
+                  {file.status === 'ready' ? null : <span className="badge">{t('files.pending')}</span>}
+                  <time>{formatMoment(file.createdAt, locale)}</time>
+                  <Byline actorId={file.createdByActorId} agent={file.createdByAgent} />
+                  {canPurge && confirmingPurge !== file.fileId ? (
+                    <button
+                      type="button"
+                      disabled={purging}
+                      onClick={() => setConfirmingPurge(file.fileId)}
+                    >
+                      {t('files.purge')}
+                    </button>
+                  ) : null}
+                </div>
+                {canPurge && confirmingPurge === file.fileId ? (
+                  <div className="row wrap">
+                    <span className="warn">{t('files.purgeConfirm')}</span>
+                    <button type="button" disabled={purging} onClick={() => void purge(file.fileId)}>
+                      {t('files.purgeNow')}
+                    </button>
+                    <button type="button" disabled={purging} onClick={() => setConfirmingPurge(null)}>
+                      {t('files.purgeCancel')}
+                    </button>
+                  </div>
+                ) : null}
+                {file.status === 'ready' ? null : <p className="hint">{t('files.pendingHint')}</p>}
+                <p className="hint">
+                  {t('files.linkText')} <code>{fileLinkText(file.name, file.fileId)}</code>
+                </p>
+              </li>
+            ),
+          )}
         </ul>
       ) : null}
       {cursor ? (
@@ -205,6 +297,7 @@ export const PageFiles = ({
       </label>
       <p className="hint">{t('files.hint')}</p>
       {shown.notice ? <p className="error">{shown.notice}</p> : null}
+      {purgeNotice ? <p className="error">{purgeNotice}</p> : null}
       {error ? <p className="error">{error}</p> : null}
     </section>
   )

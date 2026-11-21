@@ -54,7 +54,7 @@ Why: a thread that can be rewritten is no record of what was said. Hiding change
 
 ## Nothing in the app removes history
 
-Pages have no purge yet, and files attached to a page cannot be deleted. An admin can redact chosen past revisions and comments: their text goes, and who wrote them and when stays. That does not reach the current revision, files, earlier exports or backups (PITR). Only someone with access to this AWS account can remove data, outside the app.
+Pages have no purge yet. An admin can redact chosen past revisions and comments: their text goes, and who wrote them and when stays. That does not reach the current revision, files, earlier exports or backups (PITR). An admin can also purge a file attached to a page, one file at a time: its bytes are deleted from this deployment's storage and it stays listed with no name, with who added it and who purged it. That does not reach copies already downloaded or exported, or backups (PITR) of its record. Beyond that, only someone with access to this AWS account can remove data, outside the app.
 
 Why: who wrote what, and when, has to stay checkable afterwards.
 

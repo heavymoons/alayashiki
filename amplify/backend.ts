@@ -2,7 +2,7 @@ import { defineBackend } from '@aws-amplify/backend'
 import { Duration, Stack } from 'aws-cdk-lib'
 import { Alarm, ComparisonOperator, TreatMissingData } from 'aws-cdk-lib/aws-cloudwatch'
 import { SnsAction } from 'aws-cdk-lib/aws-cloudwatch-actions'
-import { PolicyStatement } from 'aws-cdk-lib/aws-iam'
+import { AnyPrincipal, Effect, PolicyStatement } from 'aws-cdk-lib/aws-iam'
 import { FunctionUrlAuthType } from 'aws-cdk-lib/aws-lambda'
 import type { IFunction } from 'aws-cdk-lib/aws-lambda'
 import { FilterPattern, MetricFilter } from 'aws-cdk-lib/aws-logs'
@@ -468,12 +468,20 @@ cfnBucket.lifecycleConfiguration = { rules: lifecycleRules() }
  *
  * The table is read and written by the page fields alone, and `byPage` is how
  * `readPage` lists a page's files. The bucket grant is the one prefix, and
- * only what the three requests need: `PutObject` and `GetObject` so the
- * presigned `PUT` and `GET` it signs are allowed when they are used, and
- * `GetObject` again for the `HeadObject` that checks the bytes arrived. No
- * delete — nothing removes a file yet — and no `ListBucket`, which would reach
- * every key under every prefix; without it a missing key answers 403, and the
- * code reads that as "not uploaded yet" (`shared/files.ts`).
+ * only what the requests need: `PutObject` and `GetObject` so the presigned
+ * `PUT` and `GET` it signs are allowed when they are used, and `GetObject`
+ * again for the `HeadObject` that checks the bytes arrived. No `ListBucket`,
+ * which would reach every key under every prefix; without it a missing key
+ * answers 403, and the code reads that as "not uploaded yet" (`shared/files.ts`).
+ *
+ * **An administrator's purge of one file (#231)** adds three, and no more:
+ * `ListBucketVersions`, limited by `s3:prefix` to `files/`, to find every
+ * version and delete marker of the one key; `DeleteObjectVersion`, to delete
+ * each by its version id; and `GetObjectVersion`, which S3 asks for when a
+ * read names a version. Not `DeleteObject`: on a versioned bucket a delete
+ * without a version id only adds a delete marker and removes nothing, and the
+ * code never sends one (`purgeFileBytes`). The empty placeholder a purge
+ * leaves is a conditional `PutObject`, already granted.
  */
 backend.objects.addEnvironment('PAGE_FILE_TABLE', tables['PageFile']!.tableName)
 tables['PageFile']!.grantReadWriteData(backend.objects.resources.lambda)
@@ -481,8 +489,42 @@ grantIndexQuery(backend.objects.resources.lambda, 'PageFile')
 backend.objects.addEnvironment('FILES_BUCKET', bucket.bucketName)
 backend.objects.resources.lambda.addToRolePolicy(
   new PolicyStatement({
-    actions: ['s3:PutObject', 's3:GetObject'],
+    actions: ['s3:PutObject', 's3:GetObject', 's3:GetObjectVersion', 's3:DeleteObjectVersion'],
     resources: [bucket.arnForObjects('files/*')],
+  }),
+)
+backend.objects.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['s3:ListBucketVersions'],
+    resources: [bucket.bucketArn],
+    conditions: { StringLike: { 's3:prefix': ['files/*'] } },
+  }),
+)
+
+/**
+ * **Nothing writes under `files/` without a condition** (#231), whoever it is:
+ * a `Deny` for every principal on a `PutObject` there that carries neither
+ * `If-None-Match` nor `If-Match`.
+ *
+ * Every writer the app has is conditional already — an upload's presigned
+ * `PUT` and an import's write carry `If-None-Match: *`, and a purge's empty
+ * placeholder carries `If-None-Match: *` or `If-Match` on the ETag it saw —
+ * so this refuses nothing the app does. What it refuses is the one write a
+ * purge could not account for: an unconditional `PUT` landing over the
+ * placeholder, which a conditional write is not documented to be ordered
+ * against. A `CopyObject` into `files/` is a `PutObject` too and carries no
+ * such header, so it becomes impossible; nothing here uses one. It binds an
+ * administrator at the console as much as anyone, until somebody who can
+ * change the bucket policy changes it — which is the limit the purge's own
+ * documentation states.
+ */
+bucket.addToResourcePolicy(
+  new PolicyStatement({
+    effect: Effect.DENY,
+    principals: [new AnyPrincipal()],
+    actions: ['s3:PutObject'],
+    resources: [bucket.arnForObjects('files/*')],
+    conditions: { Null: { 's3:if-none-match': 'true', 's3:if-match': 'true' } },
   }),
 )
 
