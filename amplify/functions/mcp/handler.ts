@@ -32,6 +32,7 @@ import {
 import { callAppSync } from './appsync'
 import { toolContent } from './content'
 import { answerWithinBody, bufferedJson, payloadCost } from './limits'
+import { refusalCodeOf } from './refusals'
 import { unknownToolMessage } from './retired'
 import { homeQuery, identityQuery, openIssuesQuery, seedPagesQuery, skillsQuery, surveyHintQuery, toolByName, tools } from './tools'
 import type { ToolContext } from './tools'
@@ -546,8 +547,8 @@ export const dispatch = async (
           { actorId: caller.actorId, agent: caller.agent },
           budgetRemaining,
           askForLately,
-          // The key's hash, to the one tool whose resolver holds the key in its
-          // own transaction (#231), and to no other. Never in a log line: those
+          // The key's hash, to the tools whose resolvers hold the key in their
+          // own transactions (#231), and to no other. Never in a log line: those
           // name the key by `keyId`.
           tool.takesCredential ? hashApiKey(caller.token) : undefined,
         )
@@ -570,6 +571,9 @@ export const dispatch = async (
         return deliverable(id, value, ceilingRemaining, askForLately, alone)
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
+        // A refusal's words may quote a title the caller sent (#231): logged by
+        // its code alone, and told to the agent whole.
+        const code = refusalCodeOf(message)
         // Logged so a failure is diagnosable, and returned as a tool error so the
         // agent can act on it — a conflict is something it should retry, not a
         // crash it should hide.
@@ -584,7 +588,7 @@ export const dispatch = async (
             durationMs: Date.now() - started,
             argumentBytes,
             status: 'error',
-            message,
+            ...(code === undefined ? { message } : { code }),
           }),
         )
         return result(id, { content: [{ type: 'text', text: message }], isError: true })

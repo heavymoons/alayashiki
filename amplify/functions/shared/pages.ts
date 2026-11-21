@@ -85,9 +85,10 @@ export type Action = NonNullable<TransactWriteCommandInput['TransactItems']>[num
  * `conflict` is the compare-and-swap losing: somebody wrote first, so read
  * again and decide again. `nameTaken` is a document title some other page
  * already answers to, which reading again will not change. `gone` is a page
- * that was deleted, `notFound` one that never was, and `importing` an import
- * restoring the workspace. `forbidden` is a caller this operation is not for:
- * only redaction (#231) is held to more than an active membership.
+ * that was deleted or purged, `notFound` one that never was, and `importing`
+ * an import restoring the workspace. `forbidden` is a caller this operation is
+ * not for: only redaction and the purges (#231) are held to more than an
+ * active membership.
  */
 export type PageRefusalCode = 'invalid' | 'conflict' | 'nameTaken' | 'notFound' | 'gone' | 'importing' | 'forbidden'
 
@@ -328,7 +329,7 @@ export const strictlyAfter = (clock: string, updatedAt: string | undefined): str
 }
 
 /** `NOT_BACKWARDS`, but never the same time either: what makes `strictlyAfter` hold. */
-const STRICTLY_FORWARD = '(attribute_not_exists(updatedAt) OR updatedAt < :now)'
+export const STRICTLY_FORWARD = '(attribute_not_exists(updatedAt) OR updatedAt < :now)'
 
 /**
  * How a write refused by its time alone is told apart from a real conflict.
@@ -589,8 +590,9 @@ const LIVE = 'attribute_not_exists(deletedAt) AND attribute_not_exists(purgeStat
  * to a value it had, so two equal readings mean nothing committed between them.
  *
  * Added by all eight transactions that carry a `page` step — create, edit,
- * status, comment, hide, restore, delete and redact (#231) — and by nothing
- * else. The keyword
+ * status, comment, hide, restore, delete and redact (#231) — and by the
+ * transactions of a page's purge that mark it and empty its rows
+ * (`page-purge.ts`), and by nothing else. The keyword
  * catch-up leaves it alone: it writes `indexedRevisionId` and the posting rows,
  * neither of which an archive carries, so reading across one is harmless. A
  * row written before this existed has none, which counts as zero.

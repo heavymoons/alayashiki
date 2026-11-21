@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
 import { DynamoDBDocumentClient, GetCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
 
@@ -12,6 +14,18 @@ import { convergeKeywords, importGate, settleKeywordStat } from '../shared/pages
 import { ISSUE_KEYWORD, indexPendingPk, keywordPk } from '../../shared/keys'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
+
+/**
+ * A keyword as a log line names it (#231): the first twelve hex digits of its
+ * SHA-256, never the name.
+ *
+ * A keyword is a page's title or a link in its body, and a log is kept for a
+ * month where no purge reaches; a page purged after its name was logged would
+ * leave the name there. The hash still says that two lines are about the same
+ * keyword, and whoever knows a name can find its lines. Lines written before
+ * this name the keyword as they did.
+ */
+export const keywordHash = (keyword: string): string => createHash('sha256').update(keyword).digest('hex').slice(0, 12)
 
 /**
  * How the invocation is divided, and why it is divided by time.
@@ -220,7 +234,9 @@ const writeKeywordRecountPlace = async (keyword: string | undefined): Promise<vo
     // No workspace row: nothing to keep the place on, and nothing to create.
     // The tallies this run looked at are done; the next run starts from the top.
     if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
-      console.error(JSON.stringify({ event: 'reconcile.keyword_place_unkept', keyword: keyword ?? null }))
+      console.error(
+        JSON.stringify({ event: 'reconcile.keyword_place_unkept', keywordHash: keyword === undefined ? null : keywordHash(keyword) }),
+      )
       return
     }
     throw error
@@ -334,7 +350,7 @@ export const recountKeywordStats = async (
         }
       } catch (error) {
         rowsFailed += 1
-        rowFailed('keywords', { keyword }, error)
+        rowFailed('keywords', { keywordHash: keywordHash(keyword) }, error)
       }
 
       // After the row, so a run with any budget at all advances by one.
@@ -408,7 +424,7 @@ const recountOne = async (
       return Attributes
     } catch (error) {
       if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
-        console.log(JSON.stringify({ event: 'reconcile.keyword_moved', keyword }))
+        console.log(JSON.stringify({ event: 'reconcile.keyword_moved', keywordHash: keywordHash(keyword) }))
         return 'moved'
       }
       throw error
@@ -431,7 +447,13 @@ const recountOne = async (
     })
     if (corrected === 'moved') return 'moved'
     console.log(
-      JSON.stringify({ event: 'reconcile.keyword_recounted', keyword, from: count, to: rows, observedAt: look.at }),
+      JSON.stringify({
+        event: 'reconcile.keyword_recounted',
+        keywordHash: keywordHash(keyword),
+        from: count,
+        to: rows,
+        observedAt: look.at,
+      }),
     )
     if (corrected) await settleKeywordStat(db, corrected)
     return 'corrected'
@@ -443,7 +465,7 @@ const recountOne = async (
     ExpressionAttributeValues: { ':rows': rows, ':seen': version ?? 0, ':now': now },
   })
   if (written === 'moved') return 'moved'
-  console.log(JSON.stringify({ event: 'reconcile.keyword_observed', keyword, count, rows }))
+  console.log(JSON.stringify({ event: 'reconcile.keyword_observed', keywordHash: keywordHash(keyword), count, rows }))
   return 'observed'
 }
 

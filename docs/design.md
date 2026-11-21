@@ -31,13 +31,16 @@ pages and shared skills.
 ## History and edits
 
 - **The app keeps history.** It never removes revisions or comments; hidden comments and deleted
-  pages remain readable. Pages have no purge yet
-  ([#86](https://github.com/heavymoons/alayashiki/issues/86)). The one exception is redaction
-  ([#231](https://github.com/heavymoons/alayashiki/issues/231)): an admin can take the title and body
-  out of past revisions and the body out of comments, keeping who and when. It never touches the
-  current revision, and it is not an erasure: copies elsewhere, earlier exports, backups and logs
-  keep the text. If a credential was stored, it must be revoked and replaced
-  ([SETUP.md](../SETUP.md#content-that-should-never-have-been-stored)).
+  pages remain readable. The exceptions are an admin's
+  ([#231](https://github.com/heavymoons/alayashiki/issues/231)): redaction takes the title and body
+  out of past revisions and the body out of comments, keeping who and when, and never touches the
+  current revision; and the purge of a deleted page empties every revision and comment of it,
+  purges its files, takes its title out, and removes the keyword names it used where no other page
+  uses them. From the moment a purge starts, the page's history is refused to every reader and
+  later exports carry it emptied; a call that stops part-way leaves it so, and the same call goes
+  on. Neither is an erasure: copies elsewhere, plain-text mentions in other pages, earlier exports,
+  point-in-time backups and logs already written keep the text. If a credential was stored, it must
+  be revoked and replaced ([SETUP.md](../SETUP.md#content-that-should-never-have-been-stored)).
 - **A body edit names the revision it was based on.** If someone else saved a newer revision first,
   the edit is refused rather than merged (compare-and-swap).
 
@@ -54,7 +57,8 @@ workspace. It does not reach downloads already under way, links issued before it
 by a request already under way when it began, copies already downloaded or exported, agents and model providers,
 point-in-time backups of the file's record and name, the AWS account's administrators or anyone who
 can change the bucket policy, or when AWS physically erases what was deleted
-([SETUP.md](../SETUP.md#content-that-should-never-have-been-stored)). A whole page cannot be purged.
+([SETUP.md](../SETUP.md#content-that-should-never-have-been-stored)). A deleted page's purge purges
+every file on it the same way.
 
 ## MCP
 

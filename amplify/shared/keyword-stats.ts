@@ -8,7 +8,29 @@
  * chances for a restored workspace to list its vocabulary differently from the
  * one it came from.
  */
-import { ISSUE_KEYWORD, keywordStatSk, vocabularyPk, wantedPk } from './keys'
+import { ISSUE_KEYWORD, keywordStatSk, normalizeName, vocabularyPk, wantedPk } from './keys'
+import { extractKeywords } from './wikitext'
+
+/**
+ * The names a revision's text declares that may have a `KeywordStat` row:
+ * every link its body makes, and — for a document — its title, normalised as
+ * the row's key is. `#12` is left out: an issue reference is in the posting
+ * list but never in the vocabulary (`bumpKeywordStats`), so it has no row.
+ *
+ * What a page's purge records on the page row before it empties a revision
+ * (#231). A redaction records nothing: it keeps no trace of what it removed.
+ */
+export const purgeKeywordsOf = (revision: { content?: unknown; title?: unknown; type?: unknown }): string[] => {
+  const found = new Set<string>()
+  for (const keyword of extractKeywords(typeof revision.content === 'string' ? revision.content : '')) {
+    if (!ISSUE_KEYWORD.test(keyword)) found.add(keyword)
+  }
+  if (revision.type === 'document' && typeof revision.title === 'string') {
+    const title = normalizeName(revision.title)
+    if (title !== '' && !ISSUE_KEYWORD.test(title)) found.add(title)
+  }
+  return [...found]
+}
 
 /** The fields of a `KeywordStat` row the index keys are decided from. */
 export type KeywordStatFacts = {

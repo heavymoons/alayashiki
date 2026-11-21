@@ -36,6 +36,7 @@ const CALLS: Record<string, Record<string, unknown>> = {
   upload_file: { pageId: 'p-1', name: 'shot.png', contentType: 'image/png', sizeBytes: 10 },
   file_url: { fileId: '00000000-0000-4000-8000-000000000000' },
   purge_file: { fileId: '00000000-0000-4000-8000-000000000000' },
+  purge_page: { pageId: 'p-1' },
   about_workspace: {},
 }
 
@@ -59,6 +60,7 @@ const FIELD: Record<string, string> = {
   upload_file: 'requestFileUpload',
   file_url: 'fileUrl',
   purge_file: 'purgePageFile',
+  purge_page: 'purgePage',
   survey_wiki: 'surveyWiki',
   about_workspace: 'readWorkspaceIdentity',
 }
@@ -110,6 +112,7 @@ describe('the tools an agent is offered', () => {
     ['delete_page', false],
     ['redact_page_history', false],
     ['purge_file', false],
+    ['purge_page', false],
   ])('%s is read-only: %s', (name, readOnly) => {
     expect(toolByName.get(name)!.readOnly).toBe(readOnly)
   })
@@ -411,7 +414,29 @@ describe('what each tool tells an agent', () => {
         'administers the AWS account',
         'when AWS physically erases deleted data',
         'While an export or an import holds the workspace it is refused',
-        'a whole page cannot be purged',
+        'a deleted page is purged whole, files and all, with purge_page',
+        'send the same call again',
+      ],
+    ],
+    [
+      'purge_page',
+      [
+        'active administrator of this workspace only',
+        'forbidden:',
+        'API key that is no longer valid',
+        'Only a page already deleted',
+        'delete it first with delete_page',
+        'every file on it its bytes',
+        'keywordsKept',
+        'linkedFrom names up to 25 pages',
+        'read_page and page_history refuse the page as gone:',
+        'archives already exported',
+        'one imported puts everything back, so delete old archives',
+        'point-in-time backups of the tables (up to 35 days)',
+        'logs already written',
+        'plain-text mentions in other pages',
+        'It cannot be undone',
+        'While an export or an import holds the workspace it is refused',
         'send the same call again',
       ],
     ],

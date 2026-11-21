@@ -18,6 +18,41 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+describe('what callAppSync logs of the errors AppSync answers with (#231)', () => {
+  const answering = (errors: { message: string; errorType?: string }[]) =>
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ data: null, errors }), { status: 200 })),
+    )
+
+  it('logs a refusal by its code and type alone, and still throws its whole message', async () => {
+    answering([{ message: 'nameTaken: a document titled "the secret title" already exists', errorType: 'Lambda:Unhandled' }])
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      await expect(callAppSync('mutation X { x }', {})).rejects.toThrow('the secret title')
+      const lines = error.mock.calls.map((args) => args.map(String).join(' ')).join('\n')
+      expect(lines).toContain('"event":"appsync.errors"')
+      expect(lines).toContain('"code":"nameTaken"')
+      expect(lines).toContain('"errorType":"Lambda:Unhandled"')
+      expect(lines).not.toContain('the secret title')
+    } finally {
+      error.mockRestore()
+    }
+  })
+
+  it('logs every other error whole', async () => {
+    answering([{ message: 'Task timed out after 30.00 seconds', errorType: 'Lambda:Unhandled' }])
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      await expect(callAppSync('mutation X { x }', {})).rejects.toThrow('Task timed out')
+      const lines = error.mock.calls.map((args) => args.map(String).join(' ')).join('\n')
+      expect(lines).toContain('Task timed out after 30.00 seconds')
+    } finally {
+      error.mockRestore()
+    }
+  })
+})
+
 describe('callAppSync with a signal', () => {
   it('stops retrying a run of 5xx once the signal aborts, rather than waiting out every backoff', async () => {
     const fetch = vi.fn(async () => new Response('busy', { status: 503 }))

@@ -71,11 +71,25 @@ describe('the key a redaction is checked against', () => {
     expect(Object.keys(schema.properties).sort()).toEqual(['commentSks', 'pageId', 'revisionIds'])
   })
 
-  it('is handed to that tool and to a file purge alone', () => {
+  it('is handed to that tool and to the two purges alone', () => {
     expect(tools.filter((tool) => tool.takesCredential).map((tool) => tool.name).sort()).toEqual([
       'purge_file',
+      'purge_page',
       'redact_page_history',
     ])
+  })
+
+  it("reaches a deleted page's purge the same way, and an argument cannot replace it", async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    callAppSync.mockResolvedValue({ purgePage: { pageId: 'p-1', revisionsPurged: 1 } })
+
+    await call('purge_page', { pageId: 'p-1', credential: 'somebody-elses', actorId: 'x' })
+
+    const [document, variables] = callAppSync.mock.calls[0] as [string, Record<string, unknown>]
+    expect(document).toContain('purgePage(')
+    expect(variables).toEqual({ pageId: 'p-1', actorId: 'member-1', agent: 'test', credential: hash })
+    const schema = toolByName.get('purge_page')!.inputSchema as { properties: Record<string, unknown> }
+    expect(Object.keys(schema.properties)).toEqual(['pageId'])
   })
 
   it('reaches a file purge the same way, and an argument cannot replace it', async () => {
@@ -119,5 +133,24 @@ describe('the key a redaction is checked against', () => {
     expect(lines).toContain('"tool":"redact_page_history"')
     expect(lines).not.toContain(hash)
     expect(lines).not.toContain(token)
+  })
+
+  it("logs a refusal by its code alone, and tells the agent all of it (#231)", async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    callAppSync.mockRejectedValueOnce(new Error('notFound: no document is titled "a title that was purged"'))
+    callAppSync.mockRejectedValueOnce(new Error('the table did not answer'))
+
+    const refused = (await call('read_page', { title: 'a title that was purged' })) as {
+      result: { content: { text: string }[]; isError?: boolean }
+    }
+    await call('read_page', { title: 'another' })
+
+    expect(refused.result.content[0]!.text).toContain('a title that was purged')
+    const lines = logged(error)
+    expect(lines).not.toContain('a title that was purged')
+    expect(lines).toContain('"code":"notFound"')
+    // Not a refusal: logged whole, because nobody decided it.
+    expect(lines).toContain('the table did not answer')
   })
 })

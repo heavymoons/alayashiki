@@ -1309,3 +1309,95 @@ describe('version 5 and redactions (#231)', () => {
     ])
   })
 })
+
+/**
+ * A purged page (#231): a deleted page an administrator emptied, carried as
+ * the purge leaves it — its title empty, every revision redacted, the current
+ * one (its tombstone) included, and `purgedAt`. Only in version 5, and only
+ * of a deleted page.
+ */
+describe('version 5 and a purged page (#231)', () => {
+  const AT = '2026-10-09T00:00:00.000Z'
+
+  /** The deleted document as an export writes it once purged. */
+  const purge = (page: ArchivePage) => {
+    page.title = ''
+    page.purgedAt = AT
+    for (const revision of page.revisions) Object.assign(revision, { title: '', content: '', redactedAt: AT, redactedByActorId: 'a' })
+  }
+
+  const archive = (version: number, change: (page: ArchivePage) => void = () => undefined) =>
+    build(
+      basePages().map((page) => {
+        if (page.pageId === 'p-gone') {
+          purge(page)
+          change(page)
+        }
+        return page
+      }),
+      (_files, manifest) => {
+        manifest.formatVersion = version
+      },
+    )
+
+  const goneProblems = async (files: Files) =>
+    (await problemsOf(files)).filter((problem) => problem.path === pagePath('p-gone')).map((problem) => problem.problem)
+
+  it('passes a purged deleted page with an empty title and a redacted current revision', async () => {
+    expect(await problemsOf(archive(5))).toEqual([])
+  })
+
+  it('counts a purged page as a redaction, so its archive is version 5', () => {
+    const page = gone()
+    purge(page)
+    expect(pageHasRedaction(page)).toBe(true)
+    expect(pageHasRedaction({ revisions: [], comments: [], purgedAt: AT })).toBe(true)
+  })
+
+  it('refuses a purged page in an archive that claims an older version', async () => {
+    for (const version of [3, 4]) {
+      expect(await goneProblems(archive(version))).toContain(
+        `a purged page is there, and a version-${version} archive carries none`,
+      )
+    }
+  })
+
+  it('refuses a purged page that is not deleted', async () => {
+    expect(await goneProblems(archive(5, (page) => delete page.deletedAt))).toContain(
+      'it is purged, and only a deleted page can be',
+    )
+  })
+
+  it('refuses a purged page that still has a title, or a revision or comment not redacted', async () => {
+    expect(await goneProblems(archive(5, (page) => (page.title = 'Old')))).toEqual(['it is purged, and still has a title'])
+    expect(
+      await goneProblems(
+        archive(5, (page) => {
+          delete page.revisions[0]!.redactedAt
+          delete page.revisions[0]!.redactedByActorId
+        }),
+      ),
+    ).toEqual(['it is purged, and revision r1 is not redacted'])
+    expect(
+      await goneProblems(
+        archive(5, (page) => {
+          page.comments = [{ commentId: 'c9', kind: 'comment', body: '', status: 'inactive', createdAt: AT, createdByActorId: 'a' }]
+          page.commentCount = 1
+        }),
+      ),
+    ).toEqual(['it is purged, and comment c9 is not redacted'])
+  })
+
+  it('still refuses an empty title on a page that is not purged', async () => {
+    const files = withPage('p-gone', (page) => (page.title = ''))
+    expect((await problemsOf(files)).map((problem) => problem.problem)).toEqual(
+      expect.arrayContaining([expect.stringMatching(/^title: /)]),
+    )
+  })
+
+  it('refuses a purgedAt that is not a time', async () => {
+    expect(await goneProblems(archive(5, (page) => (page.purgedAt = 'yesterday')))).toEqual([
+      'purgedAt is "yesterday", not an ISO 8601 time',
+    ])
+  })
+})

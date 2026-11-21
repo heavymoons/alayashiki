@@ -263,9 +263,10 @@ history means nothing can be removed without leaving a trace.
 
 ## Content that should never have been stored
 
-A deleted page keeps its revisions, and hiding a comment keeps its text. **Pages cannot be purged
-yet** ([#86](https://github.com/heavymoons/alayashiki/issues/86)); the purge for pre-wiki files was
-removed along with those files ([#159](https://github.com/heavymoons/alayashiki/issues/159)).
+A deleted page keeps its revisions, and hiding a comment keeps its text. An admin can redact chosen
+past revisions and comments, purge a file, or purge a whole deleted page (all below); the purge for
+pre-wiki files was removed along with those files
+([#159](https://github.com/heavymoons/alayashiki/issues/159)).
 
 **An admin can redact past revisions and comments**
 ([#231](https://github.com/heavymoons/alayashiki/issues/231)), from a page's history screen in the
@@ -279,7 +280,9 @@ Redaction removes the text from those records only, and **is not a guarantee tha
 everywhere**. It does not reach:
 
 - copies in the current body or title, in later revisions, or in other comments and pages;
-- the names of keywords the text linked to;
+- the names of keywords the text linked to, which stay in the keyword table. A redaction keeps no
+  record of what it removed, so a later purge of the page cannot find a name only the redacted text
+  linked (below);
 - exports already taken and archives already downloaded;
 - DynamoDB point-in-time recovery, which keeps earlier states of the tables for up to 35 days;
 - logs, and agents and their model providers that read it before;
@@ -325,8 +328,66 @@ reach:
 - anyone who can change the bucket policy, and the AWS account's administrators;
 - when AWS physically erases deleted versions from its storage, which AWS does not document.
 
-A whole page still cannot be purged ([#86](https://github.com/heavymoons/alayashiki/issues/86)).
 Download URLs expire after five minutes and upload URLs after fifteen, and neither is stored.
+
+**An admin can purge a whole page, once it has been deleted**
+([#231](https://github.com/heavymoons/alayashiki/issues/231)), with "Purge this deleted page" on the
+page's history screen or with the MCP tool `purge_page`. A live page is refused: delete it first.
+What it does:
+
+- From the moment it starts, the page's history and its old revisions are refused to every reader
+  (`gone:`), nothing can be written to it, and an export started afterwards writes it emptied.
+- Every revision loses its title and body, every comment its text, and every file on the page is
+  purged as above. Who wrote each and when stays, and status changes stay. The page's own title
+  goes, from the page and from the change feed (`get_updates` shows the deleted page with an empty
+  title).
+- The page's own keyword names — its title and every `[[link]]` of its revisions not yet redacted —
+  are removed where a strong check of the links finds no page linking them and no document has that
+  title. Those still in use are kept: the answer says how many
+  (`keywordsKept`) and names up to 25 pages that link them (`linkedFrom`), which are other people's
+  text — edit or redact them if they must go too. No other keyword name is touched.
+- `/admin/audit` records the purge, without the page's title.
+
+It cannot be undone in the app, and it is refused while an export or an import holds the workspace.
+A purge that stops part-way — out of time on a long history, or because a keyword's count has not
+settled yet (the hourly recount settles it) — says so and leaves the page unreadable; running it
+again goes on from where it stopped. Page ids and issue numbers are never reused; a deleted
+document's title is already free for a new page, and the purge does not reserve it. It does **not**
+reach:
+
+- reads and downloads already under way when it starts, and download links issued before;
+- copies already passed on: what people, agents and their model providers already read, and
+  archives exported and downloaded before — **an archive taken before the purge brings everything
+  back if it is imported, so delete old archives**;
+- DynamoDB point-in-time recovery, which keeps the tables' earlier state — titles, bodies, comments,
+  file names and keyword names — for up to 35 days; restoring a table to a time before the purge
+  brings the text back;
+- CloudWatch logs already written, kept for a month: before this purge existed, a refusal could quote
+  a title it was sent, and the keyword sweep logged keyword names. Only logs from now on leave them
+  out;
+- keyword names other pages still link, and plain-text mentions in other pages, which are not links
+  and are not found. A kept name's row stays after those pages stop linking it (with a count of
+  zero it is no longer listed, but the name is still in the table);
+- names linked only by revisions that were redacted before the page's purge, by any version: their
+  text is gone, and a redaction deliberately keeps no record of what it removed, so those names can
+  no longer be read from the page and the purge cannot find them. Their rows stay in the keyword
+  table counting no link — not listed or shown anywhere in the app, but the name is in the table
+  (and in point-in-time recovery). Removing them would need knowing them. Redact a page before
+  purging it only if you accept that; otherwise purge it without redacting first, and its links are
+  read from its revisions;
+- a name of the page whose count is wrong upward (it counts a link no page has): the purge stops
+  with `conflict:` and keeps the name, to be removed by a later call once the hourly recount has
+  corrected the count;
+- copies in DynamoDB's indexes until they catch up, a moment later (the app's readers refuse the
+  page meanwhile);
+- anyone who can change the bucket policy, and the AWS account's administrators;
+- when AWS physically erases deleted data, which AWS does not document.
+
+**Recovering from a purge made by mistake** is possible only outside the app: an AWS administrator
+restores the tables from point-in-time recovery to a new table, as of a time before the purge, and
+copies the rows back by hand; or a pre-purge archive is imported into an empty deployment and the page
+read from there. File bytes are not in point-in-time recovery and come back only from an archive or a
+copy somebody kept.
 
 **`/admin/audit` still lists every purge carried out in the past**, alongside membership changes:
 who, when, which object, and which job. Redactions are recorded there too. Nothing deletes a row
