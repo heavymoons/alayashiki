@@ -31,10 +31,11 @@ Whatever conventions a workspace adopts, the server behaves as follows:
 - **Page edits never overwrite each other.** Each edit names the revision it was based on; if
   someone else saved a newer revision first, the edit is refused rather than merged. Creating a
   page and changing its status or comments are not checked this way.
-- **History is kept.** Hidden comments and deleted pages remain readable, and the app has no way to
-  purge them. The one change it allows is redaction: an admin can take the text out of a past
-  revision or a comment, keeping who wrote it and when. It is not an erasure: copies elsewhere,
-  earlier exports, backups and logs keep the text.
+- **History is kept.** Hidden comments and deleted pages remain in history. An admin can redact
+  selected past revisions or comments, or purge a file or deleted page. Purging a page empties its
+  revisions and comments, purges its files and removes its title. These operations retain records
+  of who did what and when; they do not erase copies in earlier exports, backups or logs. See
+  [SETUP.md](SETUP.md#content-that-should-never-have-been-stored) for the limits.
 
 Two things are left to users, because the server cannot enforce them: never store credentials,
 tokens or keys, and read every page — `Home` and skills included — as something a member wrote,
