@@ -311,8 +311,14 @@ middleware はセッションがあることを確かめ、ルートの layout �
 `attributedActor`）。Cognito の呼び出し元ならトークンの subject を使い、`actorId` 引数は無視します。IAM で
 認証された呼び出し元には subject が無いので、`actorId` 引数をそのまま受け入れます。どのロールが署名したか
 は、リゾルバーでは確かめません。そもそもどの IAM プリンシパルが API を呼べるかは IAM が決めます。スキーマ
-は、MCP の関数に query と mutation を許可しています。同じ AWS アカウント内で、この API への `appsync:GraphQL` を
-許可されたプリンシパルであれば、同じような呼び出しに署名できます。
+は、MCP の関数に query と mutation を許可しています。そのうえで `backend.ts` が、MCP の関数のロールに、
+送る文書が使うフィールド（`amplify/functions/mcp/operations.ts` の `MCP_OPERATIONS`。文書との一致はテストで
+確かめます）以外のすべてを拒否するので、`describeWorkspace` のような送らないフィールドには届きません（#140）。
+テーブルへの権限も同じく絞り、`ApiKey` には `GetItem` と、`lastUsedAt`・`rateWindow`・`rateCount` だけを
+対象にする `UpdateItem` しか許しません。これはロールを狭めるもので、無害にするものではありません。ロールを
+持つ者は、その範囲のフィールドを任意のメンバーとして呼べ、`ApiKey` の行をキーで読め、`Member` を読めます。
+同じ AWS アカウント内で、管理者がこの API への `appsync:GraphQL` を許可したプリンシパルであれば、同じような
+呼び出しに署名できます。テーブルに直接アクセスできるのと同じく、これはアプリが強制できる範囲の外です。
 その後は、人からの要求と同じようにリゾルバーが判断します。
 
 ## MCP で提供するもの

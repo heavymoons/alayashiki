@@ -322,9 +322,15 @@ Resolvers determine whose request it is from the identity AppSync passes them (`
 `amplify/shared/decisions.ts`). For a Cognito caller, it is the token's subject, and any `actorId`
 argument is ignored. For an IAM-authorized caller, which has no subject, the `actorId` argument is
 accepted as given; the resolver does not check which role signed the request. IAM decides which IAM
-principals can reach the API at all: the schema grants the MCP function queries and mutations. Any
-principal in the same AWS account that is allowed `appsync:GraphQL` on this API could also sign such
-a call.
+principals can reach the API at all: the schema grants the MCP function queries and mutations, and
+`backend.ts` denies its role every field but the ones its documents send (`MCP_OPERATIONS` in
+`amplify/functions/mcp/operations.ts`, held to the documents by a test), so fields it never sends,
+such as `describeWorkspace`, are out of its reach (#140). Its table access is narrowed the same way:
+`GetItem` on `ApiKey`, and `UpdateItem` there only on `lastUsedAt`, `rateWindow` and `rateCount`. This
+narrows the role rather than making it harmless: whoever holds it can still call its fields as any
+member, read `ApiKey` rows by key and read `Member`. Any principal in the same AWS account
+that its administrators allow `appsync:GraphQL` on this API could also sign such a call; like direct
+access to the tables, that is outside what the app can enforce.
 From that point, the resolver decides exactly as it does for a person.
 
 ## The MCP surface

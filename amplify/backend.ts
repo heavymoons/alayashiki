@@ -20,6 +20,7 @@ import { bootstrap } from './functions/bootstrap/resource'
 import { exportWorkspace } from './functions/export/resource'
 import { importWorkspace } from './functions/import/resource'
 import { mcp } from './functions/mcp/resource'
+import { MCP_API_KEY_ATTRIBUTES, MCP_OPERATIONS } from './functions/mcp/operations'
 import { members } from './functions/members/resource'
 import { reconcile } from './functions/reconcile/resource'
 import { storage } from './storage/resource'
@@ -367,8 +368,67 @@ const mcpUrl = backend.mcp.resources.lambda.addFunctionUrl({
 backend.mcp.addEnvironment('API_KEY_TABLE', tables['ApiKey']!.tableName)
 backend.mcp.addEnvironment('MEMBER_TABLE', tables['Member']!.tableName)
 backend.mcp.addEnvironment('APPSYNC_ENDPOINT', backend.data.resources.cfnResources.cfnGraphqlApi.attrGraphQlUrl)
-tables['ApiKey']!.grantReadWriteData(backend.mcp.resources.lambda)
+/*
+ * The `ApiKey` table, for what the endpoint does with it and no more (#140):
+ * `GetItem` to verify a key, and `UpdateItem` on three attributes — the usage
+ * stamp `lastUsedAt` and the rate limiter's `rateWindow` and `rateCount`.
+ *
+ * `grantReadWriteData` would also allow `PutItem`, `DeleteItem` and an
+ * `UpdateItem` of any attribute, so a compromised function could mint a key or
+ * repoint one at another member (`memberId`). The update is the
+ * attribute-level pattern the sweep's grant on `Workspace` uses: every
+ * attribute the request names must be the key or one of the three, and
+ * `ReturnValues` may not hand back the rest. The rows it may still touch stay
+ * readable, as verifying a key needs.
+ */
+backend.mcp.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:GetItem'],
+    resources: [tables['ApiKey']!.tableArn],
+  }),
+)
+backend.mcp.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:UpdateItem'],
+    resources: [tables['ApiKey']!.tableArn],
+    conditions: {
+      'ForAllValues:StringEquals': { 'dynamodb:Attributes': [...MCP_API_KEY_ATTRIBUTES] },
+      StringEquals: { 'dynamodb:ReturnValues': ['NONE', 'UPDATED_OLD', 'UPDATED_NEW'] },
+    },
+  }),
+)
 tables['Member']!.grantReadData(backend.mcp.resources.lambda)
+
+/**
+ * The MCP function may call the data API fields it sends, and no others (#140).
+ *
+ * `allow.resource(mcp).to(['query', 'mutate'])` in the schema stays — it is the
+ * IAM grant the function calls the API with — but it allows `appsync:GraphQL`
+ * on the whole of `Query` and `Mutation`. The resolvers take `actorId` from an
+ * IAM caller as given, so under that grant the function could act as any
+ * member on any field, an administrator's `describeWorkspace` included. It
+ * never sends those: its documents are written in `tools.ts` and name their
+ * fields. An explicit deny on every field but `MCP_OPERATIONS` takes the fields
+ * it never sends out of its reach, whatever Amplify generates and whatever
+ * field the schema gains later. The function is in the data stack, so this
+ * adds no reference between stacks.
+ *
+ * It narrows the role; it does not make the role harmless. Whoever holds it can
+ * still call those fields as any member, and keeps its table grants below. This
+ * takes away only what the endpoint never needed.
+ */
+{
+  const api = backend.data.resources.graphqlApi
+  backend.mcp.resources.lambda.addToRolePolicy(
+    new PolicyStatement({
+      effect: Effect.DENY,
+      actions: ['appsync:GraphQL'],
+      notResources: Object.entries(MCP_OPERATIONS).flatMap(([type, fields]) =>
+        fields.map((field) => `${api.arn}/types/${type}/fields/${field}`),
+      ),
+    }),
+  )
+}
 
 /**
  * A ceiling on how fast agents can arrive.
