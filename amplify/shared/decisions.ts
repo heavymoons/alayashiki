@@ -33,7 +33,9 @@ export const attributedAgent = (
  * Which actor a write is attributed to.
  *
  * Same rule, and the reason is the same: an argument from a browser is a claim
- * about somebody else's identity.
+ * about somebody else's identity. An IAM caller is trusted to name the actor
+ * without the role that signed being checked: IAM is the boundary, granting
+ * only the MCP function's role, and only the fields it sends (#140).
  */
 export const attributedActor = (
   identity: { sub?: string; userArn?: string } | null | undefined,

@@ -35,9 +35,12 @@ const table = (variable: string): string => {
 type ResolverEvent<Args> = {
   fieldName: string
   arguments: Args
-  // A Cognito caller carries `sub`; an IAM caller carries `userArn`. Only the
-  // MCP handler's role is granted IAM access to these operations, so the second
-  // case is that function and nothing else.
+  // A Cognito caller carries `sub`; an IAM caller carries `userArn`. The schema
+  // grants IAM access to the MCP handler's role alone, narrowed in backend.ts
+  // to the fields it sends (#140), so the second case is that function — or a
+  // principal of the AWS account given `appsync:GraphQL` by its administrators,
+  // who are outside what the app can hold to anything, as they are for the
+  // tables themselves. The role that signed is not checked here.
   identity?: { sub?: string; userArn?: string } | null
 }
 
