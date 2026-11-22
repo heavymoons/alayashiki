@@ -18,6 +18,7 @@ browser.
 **Limit AWS account access to people you trust.** Administrators can access stored data directly.
 A principal granted IAM access to the data API, or holding the MCP function's role, can act as any
 active member in permitted operations that accept an actor. Restrict who can grant IAM access too.
+This also applies to roles that other AWS accounts or CI systems can assume.
 
 ## Deploy
 
