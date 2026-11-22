@@ -456,7 +456,14 @@ upgrade cannot create a second admin.
 
 **Run `pnpm hook:install` on every machine that uses the hook**, not only the one you deploy from. It
 copies the hook into `~/.claude` and `~/.codex/hooks`, which `git pull` does not update. It prints
-the installed and replaced versions, and is safe to rerun.
+the installed and replaced versions, and is safe to rerun. From version 5 the hook keeps each
+session's place in `~/.local/state/alayashiki-hook` (mode 0700) instead of the shared temporary
+directory, which other users on the machine could tamper with; a session already running starts
+again from "no cursor yet" once, and the old `/tmp/alayashiki-hook` is left alone and can be deleted.
+This narrows the risk rather than removing it: the hook checks only that directory's owner and mode,
+so a home or `~/.local` that others can write, or an ACL (such as on macOS) granting them access,
+still lets them tamper with it. Where the system offers no owner check or `O_NOFOLLOW` (Windows), the
+hook keeps no state and says "no writable cursor".
 
 **Old hooks do not break.** Version 4 calls `list_pages`, `pages_linking` and `get_updates`. Version 3
 or earlier still calls `orient`, `find_context` and the old `get_updates`; it prints "… could not be
