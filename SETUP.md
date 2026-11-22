@@ -15,6 +15,10 @@ After step 2 you need only the Amplify console and a browser. If you would rathe
 AWS CloudShell has both tools and is already signed in with your credentials. Members need only a
 browser.
 
+**Limit AWS account access to people you trust.** Administrators can access stored data directly.
+A principal granted IAM access to the data API, or holding the MCP function's role, can act as any
+active member in permitted operations that accept an actor. Restrict who can grant IAM access too.
+
 ## Deploy
 
 There is no installer, and none is planned
