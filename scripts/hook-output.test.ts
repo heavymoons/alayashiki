@@ -1,7 +1,19 @@
 import { execFileSync, spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { Server } from 'node:http'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -529,5 +541,163 @@ describe('the hook without its folding', () => {
       b.forged = true
     }, script)
     expect(broken(out)).toBe(true)
+  })
+})
+
+/**
+ * Where a session's place is kept, and what the hook does when that place is
+ * not what it made (#115).
+ *
+ * Version 4 kept it in a fixed directory under the shared tmpdir and wrote
+ * through whatever was there. These run the hook with homes of their own, so
+ * a directory or a link planted in one does not reach the others.
+ */
+describe('the state the hook keeps', () => {
+  const posix = process.platform !== 'win32'
+  const stateIn = (dir: string) => join(dir, '.local', 'state', 'alayashiki-hook')
+  const hashed = (name: string) => /^[0-9a-f]{64}(\.unreachable)?$/.test(name)
+
+  /** A home of its own, configured like the shared one, optionally under another workspace name. */
+  const freshHome = (name = 'acme-b') => {
+    const dir = mkdtempSync(join(tmpdir(), 'hook-home-own-'))
+    const config = JSON.parse(readFileSync(join(home, '.claude.json'), 'utf8')) as {
+      mcpServers: Record<string, unknown>
+    }
+    writeFileSync(join(dir, '.claude.json'), JSON.stringify({ mcpServers: { [name]: config.mcpServers['acme-b'] } }))
+    return dir
+  }
+
+  const runIn = (
+    dir: string,
+    session: string,
+    mode = 'prompt',
+    nodeArgs: string[] = [],
+    set: (b: typeof behaviour) => void = () => {},
+  ): Promise<string> => {
+    current = session
+    reset()
+    set(behaviour)
+    const ran = new Promise<string>((resolve, reject) => {
+      const child = spawn(process.execPath, [...nodeArgs, HOOK, mode], { env: { ...process.env, HOME: dir, TMPDIR: temp } })
+      let out = ''
+      child.stdout.on('data', (chunk) => (out += chunk))
+      child.on('error', reject)
+      child.on('close', () => resolve(out))
+      child.stdin.end(JSON.stringify({ cwd: repo, session_id: session }))
+    })
+    // A hook that hangs fails here, by name, rather than as the suite's timeout.
+    const hung = new Promise<string>((_, reject) => setTimeout(() => reject(new Error('the hook did not finish')), 15_000).unref())
+    return Promise.race([ran, hung]).finally(reset)
+  }
+
+  /** The name the hook gives a session's cursor in this workspace. */
+  const cursorName = (session: string) => {
+    const config = JSON.parse(readFileSync(join(home, '.claude.json'), 'utf8')) as {
+      mcpServers: Record<string, { url: string }>
+    }
+    return createHash('sha256').update(`${config.mcpServers['acme-b']!.url}\0${session}`).digest('hex')
+  }
+
+  it('keeps it under the home, in a directory only this user can enter, and nothing under TMPDIR', async () => {
+    const dir = freshHome()
+    await runIn(dir, 'state-place')
+    const files = readdirSync(stateIn(dir))
+    expect(files.length).toBeGreaterThan(0)
+    expect(files.every(hashed)).toBe(true)
+    if (posix) expect(statSync(stateIn(dir)).mode & 0o777).toBe(0o700)
+    expect(readdirSync(temp)).not.toContain('alayashiki-hook')
+  })
+
+  it('never reads or writes through a link planted where its cursor was', async () => {
+    const dir = freshHome()
+    await runIn(dir, 'state-link')
+    const [cursor] = readdirSync(stateIn(dir)).filter((name) => /^[0-9a-f]{64}$/.test(name))
+    const decoy = join(dir, 'decoy')
+    writeFileSync(decoy, 'decoy-since')
+    rmSync(join(stateIn(dir), cursor!))
+    symlinkSync(decoy, join(stateIn(dir), cursor!))
+
+    await runIn(dir, 'state-link')
+    expect(readFileSync(decoy, 'utf8')).toBe('decoy-since')
+    expect(callsOf('state-link').some((c) => c.args.since === 'decoy-since')).toBe(false)
+    // The rename put a file of its own in the link's place.
+    expect(lstatSync(join(stateIn(dir), cursor!)).isSymbolicLink()).toBe(false)
+  })
+
+  it.skipIf(!posix)('keeps no state in a directory others can write, and says so', async () => {
+    const dir = freshHome()
+    mkdirSync(stateIn(dir), { recursive: true })
+    chmodSync(stateIn(dir), 0o777)
+    const out = await runIn(dir, 'state-open')
+    expect(out).toContain('changes cannot be tracked (no writable cursor)')
+    expect(readdirSync(stateIn(dir))).toEqual([])
+    // Left as it was: the hook does not repair what it did not make.
+    expect(statSync(stateIn(dir)).mode & 0o777).toBe(0o777)
+  })
+
+  it.skipIf(!posix)('keeps no state when its directory is a link, and writes nothing where the link points', async () => {
+    const dir = freshHome()
+    const elsewhere = mkdtempSync(join(tmpdir(), 'hook-elsewhere-'))
+    mkdirSync(join(dir, '.local', 'state'), { recursive: true })
+    symlinkSync(elsewhere, stateIn(dir))
+    const out = await runIn(dir, 'state-linked-dir')
+    expect(out).toContain('changes cannot be tracked (no writable cursor)')
+    expect(readdirSync(elsewhere)).toEqual([])
+  })
+
+  it('keeps and reads no state where there is no owner to check, and still says what it printed before', async () => {
+    const dir = freshHome()
+    // As on Windows: no `getuid`. Loaded before the hook, the only way to take it from a real run.
+    const preload = join(mkdtempSync(join(tmpdir(), 'hook-preload-')), 'no-getuid.cjs')
+    writeFileSync(preload, 'process.getuid = undefined\n')
+    const first = await runIn(dir, 'state-unsupported', 'prompt', ['-r', preload])
+    expect(first).toContain('changes cannot be tracked (no writable cursor)')
+    // Nothing made: not the directory, not a file.
+    expect(readdirSync(dir).sort()).toEqual(['.claude.json'])
+    // And the usual start is printed as ever.
+    const start = await runIn(dir, 'state-unsupported', 'start', ['-r', preload])
+    expect(start).toContain('### acme-b: open issues')
+  })
+
+  it.skipIf(!posix)('is not held by a FIFO put where its cursor was, and puts a file in its place', async () => {
+    const dir = freshHome()
+    await runIn(dir, 'state-fifo')
+    const cursor = join(stateIn(dir), cursorName('state-fifo'))
+    rmSync(cursor)
+    execFileSync('mkfifo', [cursor])
+
+    const out = await runIn(dir, 'state-fifo')
+    // Read as no cursor: the latest few, as a prompt with none prints.
+    expect(out).toContain('(no cursor yet, so this is the latest few)')
+    expect(lstatSync(cursor).isFile()).toBe(true)
+  })
+
+  it.skipIf(!posix)('does not count a FIFO put where its marker goes as having said a workspace is down', async () => {
+    const dir = freshHome()
+    mkdirSync(stateIn(dir), { recursive: true })
+    chmodSync(stateIn(dir), 0o700)
+    execFileSync('mkfifo', [join(stateIn(dir), `${cursorName('state-fifo-marker')}.unreachable`)])
+    const down = (b: typeof behaviour) => {
+      b.failing = new Set(['list_pages:recent:50'])
+    }
+    for (let time = 0; time < 2; time += 1) {
+      const out = await runIn(dir, 'state-fifo-marker', 'prompt', [], down)
+      expect(out).toContain('recent changes could not be read')
+    }
+  })
+
+  it('names its files by a hash, so a session id cannot leave the directory', async () => {
+    const dir = freshHome()
+    await runIn(dir, '../../escape')
+    expect(readdirSync(stateIn(dir)).every(hashed)).toBe(true)
+    expect(readdirSync(join(dir, '.local'))).toEqual(['state'])
+    expect(readdirSync(dir).sort()).toEqual(['.claude.json', '.local'])
+  })
+
+  it('prints a workspace name with a line break in it as one line', async () => {
+    const dir = freshHome('acme\n### injected: heading')
+    const out = await runIn(dir, 'state-name', 'start')
+    expect(out.split('\n').some((line) => line.startsWith('### injected'))).toBe(false)
+    expect(out).toContain('### acme ### injected: heading: open issues')
   })
 })

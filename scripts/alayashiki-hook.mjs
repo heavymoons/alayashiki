@@ -24,8 +24,20 @@
  * installer prints it, and the upgrade instructions say to run the installer.
  */
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { createHash, randomBytes } from 'node:crypto'
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 /**
@@ -35,11 +47,100 @@ import { join } from 'node:path'
  * looking at a session that reads wrongly can tell in one command whether they
  * are running the copy they think they are.
  */
-export const HOOK_VERSION = '4'
+export const HOOK_VERSION = '5'
 
 /** Long enough for a cold Lambda, short enough to give up rather than hang. */
 const TIMEOUT_MS = 5000
-const CURSORS = join(tmpdir(), 'alayashiki-hook')
+
+/**
+ * Where a session's cursors are kept: under the home, not the shared tmpdir
+ * (#115).
+ *
+ * Version 4 kept them in `/tmp/alayashiki-hook`, a fixed name anybody on the
+ * host could create first, and wrote through whatever was there — a symlink to
+ * `~/.bashrc` included. The home is normally the user's own, and the directory
+ * is checked before it is used (`stateDir`). This narrows #115; it does not
+ * close it. Nothing above the directory is checked, and ACLs (macOS's
+ * included) are not read, so a home or `~/.local` somebody else can write, or
+ * an ACL granting them the directory, still lets them tamper with the state.
+ * The old directory is never read, moved or deleted — anybody could have
+ * planted it.
+ */
+const CURSORS = join(homedir(), '.local', 'state', 'alayashiki-hook')
+
+/**
+ * The state directory, made if need be and then held to being ours: a real
+ * directory, not a link, owned by this user, with nothing for group or other.
+ * Answers false when it is not, and then no state is kept — the session is
+ * told there is no writable cursor, as when the disk is read-only.
+ *
+ * Also false, before anything is made, where there is no `getuid` to compare
+ * an owner with or no `O_NOFOLLOW` to refuse a link with (Windows): checking
+ * there would mean reading ACLs, which this does not try to do.
+ */
+let stateChecked
+const stateDir = () => {
+  if (stateChecked !== undefined) return stateChecked
+  if (typeof process.getuid !== 'function' || constants.O_NOFOLLOW === undefined) {
+    stateChecked = false
+    return stateChecked
+  }
+  try {
+    mkdirSync(CURSORS, { recursive: true, mode: 0o700 })
+    const stat = lstatSync(CURSORS)
+    stateChecked =
+      stat.isDirectory() &&
+      !stat.isSymbolicLink() &&
+      stat.uid === process.getuid() &&
+      (stat.mode & 0o077) === 0
+  } catch {
+    stateChecked = false
+  }
+  return stateChecked
+}
+
+/**
+ * Writes a state file by writing a fresh file beside it and renaming it into
+ * place: the temporary file is created exclusively (`wx`, so never through a
+ * link), and the rename replaces whatever was at the name — a link included —
+ * rather than writing through it. Two hooks at once leave one whole file.
+ */
+const writeState = (path, text) => {
+  const temporary = `${path}.${randomBytes(6).toString('hex')}.tmp`
+  try {
+    writeFileSync(temporary, text, { flag: 'wx', mode: 0o600 })
+    renameSync(temporary, path)
+  } catch (error) {
+    try {
+      unlinkSync(temporary)
+    } catch {
+      // Not made, or already renamed.
+    }
+    throw error
+  }
+}
+
+/**
+ * Reads a state file, never through a link (`O_NOFOLLOW`, which `stateDir`
+ * requires); undefined when it is not there or is not a plain file of ours.
+ *
+ * Opened `O_NONBLOCK` and then held to `fstat`: a FIFO put at the name would
+ * otherwise hold the open, or the read, and the hook with it, for good. The
+ * flag changes nothing for a regular file.
+ */
+const readState = (path) => {
+  let fd
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0))
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.uid !== process.getuid()) return undefined
+    return readFileSync(fd, 'utf8')
+  } catch {
+    return undefined
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
+}
 
 const mode = process.argv[2] === 'start' ? 'start' : 'prompt'
 
@@ -178,18 +279,27 @@ const call = async (workspace, tool, args) => {
 /** Whether this session has already been told a workspace is unreachable. */
 const reportedPath = (workspace) => `${cursorPath(workspace)}.unreachable`
 
+/**
+ * Made exclusively (`wx`): it either makes the marker, and this is the first
+ * time, or finds something there — which counts only when it is a regular
+ * file of ours, looked at with `lstat` and never opened (a FIFO or a link put
+ * there does not silence the notice). A failure for any other reason — no
+ * usable state directory — says it again next time, which is the harmless
+ * direction.
+ */
 const alreadyReported = (workspace) => {
+  if (!stateDir()) return false
   try {
-    readFileSync(reportedPath(workspace), 'utf8')
-    return true
-  } catch {
-    try {
-      mkdirSync(CURSORS, { recursive: true })
-      writeFileSync(reportedPath(workspace), '1')
-    } catch {
-      // Then it is said again next time, which is the harmless direction.
-    }
+    writeFileSync(reportedPath(workspace), '1', { flag: 'wx', mode: 0o600 })
     return false
+  } catch (error) {
+    if (error?.code !== 'EEXIST') return false
+    try {
+      const stat = lstatSync(reportedPath(workspace))
+      return stat.isFile() && stat.uid === process.getuid()
+    } catch {
+      return false
+    }
   }
 }
 
@@ -210,22 +320,26 @@ const repoAnchor = (cwd) => {
   }
 }
 
+/**
+ * A hash of the workspace and the session, so neither can name a path of its
+ * own (`../` in a session id) or pass the length a file name may have.
+ */
 const cursorPath = (workspace) =>
-  join(CURSORS, `${encodeURIComponent(workspace.url)}-${payload.session_id ?? 'default'}`)
+  join(
+    CURSORS,
+    createHash('sha256').update(`${workspace.url}\0${payload.session_id ?? 'default'}`).digest('hex'),
+  )
 
 const readCursor = (workspace) => {
-  try {
-    return readFileSync(cursorPath(workspace), 'utf8').trim() || undefined
-  } catch {
-    return undefined
-  }
+  if (!stateDir()) return undefined
+  return readState(cursorPath(workspace))?.trim() || undefined
 }
 
 const writeCursor = (workspace, cursor) => {
   if (!cursor) return true
+  if (!stateDir()) return false
   try {
-    mkdirSync(CURSORS, { recursive: true })
-    writeFileSync(cursorPath(workspace), cursor)
+    writeState(cursorPath(workspace), cursor)
     return true
   } catch {
     return false
@@ -338,7 +452,7 @@ const more = (call) => `- … more: ${call}`
  * call it, which is what they will recognise.
  */
 const start = async (workspace) => {
-  const name = workspace.name
+  const name = oneLine(workspace.name, TITLE_BYTES)
   const anchor = repoAnchor(payload.cwd)
   const out = []
 
@@ -398,7 +512,7 @@ const start = async (workspace) => {
 }
 
 const prompt = async (workspace) => {
-  const name = workspace.name
+  const name = oneLine(workspace.name, TITLE_BYTES)
   const since = readCursor(workspace)
   const anchor = repoAnchor(payload.cwd)
 
@@ -472,7 +586,10 @@ const run = async () => {
         // the calls inside have just been corrected for, one level up — and
         // this is the level that catches the ones nobody predicted.
         //
-        return [`### ${workspace.name}: this hook failed — ${error?.message ?? String(error)}`]
+        return [
+          `### ${oneLine(workspace.name, TITLE_BYTES)}: this hook failed — ` +
+            oneLine(error?.message ?? String(error), SNIPPET_BYTES),
+        ]
       }
     }),
   )
