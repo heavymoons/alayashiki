@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { currentSection } from './nav'
+import { currentSection, currentSideEntry } from './nav'
 
 const at = (url: string) => {
   const { pathname, searchParams } = new URL(url, 'https://example.test')
@@ -32,5 +32,29 @@ describe('currentSection', () => {
 
   it('does not take a Home title on another path for Home', () => {
     expect(at('/page/edit?title=Home')).toBe('pages')
+  })
+})
+
+describe('currentSideEntry', () => {
+  const side = (url: string) => {
+    const { pathname, searchParams } = new URL(url, 'https://example.test')
+    return currentSideEntry(pathname, searchParams)
+  }
+
+  it('marks the list the Pages screen shows, the default one included', () => {
+    expect(side('/pages')).toBe('open_issues')
+    expect(side('/pages?list=closed_issues')).toBe('closed_issues')
+    expect(side('/pages?list=recent')).toBe('recent')
+  })
+
+  it('marks nothing for a list or a search the side bar does not carry', () => {
+    expect(side('/pages?list=longest')).toBeNull()
+    expect(side('/pages?list=contains&q=x')).toBeNull()
+  })
+
+  it('marks the keywords on their own screen, and nothing on a page', () => {
+    expect(side('/keywords')).toBe('keywords')
+    expect(side('/page?title=Home')).toBeNull()
+    expect(side('/page?list=recent')).toBeNull()
   })
 })

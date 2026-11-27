@@ -9,6 +9,8 @@
  */
 import { normalizeName } from '../../amplify/shared/keys'
 
+import { readListView } from './list-view'
+
 export type NavSection = 'home' | 'pages' | null
 
 const HOME_TITLE = 'Home'
@@ -23,4 +25,21 @@ export const currentSection = (path: string, params: URLSearchParams): NavSectio
   }
   // Everything else — the account and admin screens — is in no section.
   return PAGES_PATHS.some((prefix) => path === prefix || path.startsWith(`${prefix}/`)) ? 'pages' : null
+}
+
+/** What the side bar lists (#249): the lists people return to, and the keywords. */
+export type SideEntry = 'open_issues' | 'closed_issues' | 'recent' | 'keywords'
+
+const SIDE_LISTS: readonly SideEntry[] = ['open_issues', 'closed_issues', 'recent']
+
+/**
+ * Which side-bar entry is the screen on show, if any. A list is marked only on
+ * the Pages screen and only for the list it shows; a search there is a list the
+ * side bar does not carry, so nothing is marked rather than the nearest guess.
+ */
+export const currentSideEntry = (path: string, params: URLSearchParams): SideEntry | null => {
+  if (path === '/keywords') return 'keywords'
+  if (path !== '/pages') return null
+  const { list } = readListView(params)
+  return SIDE_LISTS.includes(list as SideEntry) ? (list as SideEntry) : null
 }
