@@ -13,7 +13,8 @@ import { client } from '@/lib/client'
 import { formatMoment } from '@/lib/dates'
 import { useLocale, useT } from '@/lib/locale'
 import { Markdown } from '@/lib/markdown'
-import { ListFooter, PageRows, type PageSummary } from '@/lib/page-list'
+import { CLOSED, isOpenFor, toggledFor, type Disclosure } from '@/lib/list-view'
+import { ListFooter, PageLinks, PageRows, type PageSummary } from '@/lib/page-list'
 import {
   backlinkKeyword,
   editHref,
@@ -109,6 +110,8 @@ const PageBody = () => {
   /** A write from this screen is in flight: a status, a comment, hiding one. */
   const [acting, setActing] = useState(false)
   const [commentText, setCommentText] = useState('')
+  /** Whether the comments are open, kept across the reads a write causes (`isOpenFor`). */
+  const [commentsShown, setCommentsShown] = useState<Disclosure>(CLOSED)
   /**
    * Moved on by every keystroke in the comment box. Comparing the text instead
    * would wipe the same words deleted and typed again while a post was out.
@@ -377,178 +380,233 @@ const PageBody = () => {
   const canComment = !acting && commentText.trim() !== '' && commentBytes <= MAX_COMMENT_BYTES
 
   return (
-    <Chrome title={heading} wide>
-      <div className="row wrap hint">
+    <Chrome
+      title={heading}
+      reading
+      actions={
+        <>
+          <Link href={editHref(view.pageId)} className="button">
+            {t('page.edit')}
+          </Link>
+          <Link href={historyHref(view.pageId)} className="button quiet">
+            {t('page.history')}
+          </Link>
+          <button
+            type="button"
+            className="quiet"
+            disabled={acting}
+            onClick={() => setStatus(view.status === 'inactive' ? 'active' : 'inactive')}
+          >
+            {t(view.status === 'inactive' ? 'page.reopen' : 'page.close')}
+          </button>
+        </>
+      }
+    >
+      <div className="row wrap hint meta">
         <span className="badge">{view.type}</span>
         <span className={`badge ${view.status}`}>{view.status}</span>
         <time>{formatMoment(view.updatedAt, locale)}</time>
         {view.lastEditedByActorId ? <Byline actorId={view.lastEditedByActorId} /> : null}
-        <Link href={historyHref(view.pageId)}>{t('page.history')}</Link>
-        <Link href={editHref(view.pageId)}>{t('page.edit')}</Link>
-        <button
-          type="button"
-          disabled={acting}
-          onClick={() => setStatus(view.status === 'inactive' ? 'active' : 'inactive')}
-        >
-          {t(view.status === 'inactive' ? 'page.reopen' : 'page.close')}
-        </button>
       </div>
       {view.indexed ? null : <p className="hint">{t('page.notIndexed')}</p>}
 
-      <Markdown text={view.content} missing={missing} />
+      {/*
+        The body, what it is related to, and the rest (#249). One column on a
+        phone, in that order; on a wide window the related pages stand beside
+        the body, so following one does not mean scrolling past the comments.
+      */}
+      <div className="reading-grid">
+        {/* Read as a document, not as a box among the controls around it. */}
+        <article className="document">
+          <Markdown text={view.content} missing={missing} />
+        </article>
 
-      {keywords.length > 0 ? (
-        <section>
-          <h2>{t('page.links')}</h2>
-          <ul className="tags">
-            {keywords.map((keyword) => (
-              <li key={keyword}>
-                <Link href={keywordHref(keyword)} className={missing.has(keyword) ? 'wiki missing' : 'wiki'}>
-                  {keyword}
-                </Link>
-              </li>
-            ))}
-          </ul>
-        </section>
-      ) : null}
+        <aside className="related" aria-label={t('page.related')}>
+          {keywords.length > 0 ? (
+            <section>
+              <h2>{t('page.linksTo')}</h2>
+              <ul className="link-list">
+                {keywords.map((keyword) => (
+                  <li key={keyword}>
+                    <Link href={keywordHref(keyword)} className={missing.has(keyword) ? 'wiki missing' : 'wiki'}>
+                      {keyword}
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
+          <section>
+            <h2>{t('page.backlinks')}</h2>
+            <PageLinks pages={backlinks.items} />
+            <ListFooter listing={backlinks} />
+          </section>
+        </aside>
 
-      <ReorganisePanel title={view.title} />
+        <div className="reading-rest">
+          <PageFiles
+            pageId={view.pageId}
+            files={view.files}
+            filesCursor={view.filesCursor}
+            upload={filesUpload}
+            onUploadStarted={startUpload}
+            // Which control is worth showing, not permission: the server checks the role.
+            canPurge={viewer.role === 'admin'}
+            purgeNotice={purgeNotice}
+            onPurged={(failure) => {
+              setPurgeNotice(failure)
+              setReloads((count) => count + 1)
+            }}
+          />
 
-      <PageFiles
-        pageId={view.pageId}
-        files={view.files}
-        filesCursor={view.filesCursor}
-        upload={filesUpload}
-        onUploadStarted={startUpload}
-        // Which control is worth showing, not permission: the server checks the role.
-        canPurge={viewer.role === 'admin'}
-        purgeNotice={purgeNotice}
-        onPurged={(failure) => {
-          setPurgeNotice(failure)
-          setReloads((count) => count + 1)
-        }}
-      />
-
-      <section className="comments">
-        <h2>{t('page.comments')}</h2>
-        {comments.length === 0 ? <p className="hint">{t('page.noComments')}</p> : null}
-        <ul className="notes">
-          {comments.map((comment) => (
-            <li key={comment.commentSk}>
-              <div className="row wrap hint">
-                <time>{formatMoment(comment.createdAt, locale)}</time>
-                <Byline actorId={comment.createdByActorId} agent={comment.createdByAgent} />
-                {comment.postedWithRevisionId ? (
-                  <Link href={historyHref(view.pageId, comment.postedWithRevisionId)}>{t('page.postedChange')}</Link>
-                ) : null}
-                <button
-                  type="button"
-                  className="link"
-                  disabled={acting}
-                  onClick={() => setCommentShown(comment.commentSk, 'inactive')}
-                >
-                  {t('page.hide')}
-                </button>
-              </div>
-              <Markdown text={comment.body} missing={missing} />
-            </li>
-          ))}
-        </ul>
-        {commentsCursor ? (
-          <button type="button" onClick={() => void moreComments()}>
-            {t('page.moreComments')}
-          </button>
-        ) : null}
-        {view.hiddenCommentCount > 0 ? (
+          {/*
+            Closed until somebody opens it (#249): a page is read for its body,
+            and the conversation under it is there when wanted, its size said on
+            the summary. Held here and not by the element, which the read after
+            a comment, a hide or a restore draws afresh: it stays as it was left
+            on this page, and starts closed on the next one.
+          */}
           <details
-            className="hidden-comments"
+            className="comments"
+            open={isOpenFor(commentsShown, view.pageId)}
             onToggle={(event) => {
-              if ((event.currentTarget as HTMLDetailsElement).open) void openHidden()
+              // The hidden comments' own `details` is inside this one; its toggle is not this.
+              if (event.target !== event.currentTarget) return
+              setCommentsShown(toggledFor(view.pageId, (event.currentTarget as HTMLDetailsElement).open))
             }}
           >
             <summary>
-              {view.hiddenCommentCount} {t('page.hiddenComments')}
+              <h2>{t('page.comments')}</h2>
+              <span className="count-badge">
+                {comments.length}
+                {commentsCursor ? '+' : ''}
+              </span>
+              {/* Closed over words not yet sent, it says so: they are kept, not gone. */}
+              {commentText.trim() !== '' && !isOpenFor(commentsShown, view.pageId) ? (
+                <span className="hint">{t('page.draftKept')}</span>
+              ) : null}
+              {view.hiddenCommentCount > 0 ? (
+                <span className="hint">
+                  {view.hiddenCommentCount} {t('page.hiddenComments')}
+                </span>
+              ) : null}
             </summary>
-            {hidden?.loading ? <p className="hint">{t('common.loading')}</p> : null}
+            {comments.length === 0 ? <p className="hint">{t('page.noComments')}</p> : null}
             <ul className="notes">
-              {(hidden?.items ?? []).map((comment) => (
-                <li key={comment.commentSk ?? comment.at}>
+              {comments.map((comment) => (
+                <li key={comment.commentSk}>
                   <div className="row wrap hint">
-                    <time>{formatMoment(comment.at, locale)}</time>
+                    <time>{formatMoment(comment.createdAt, locale)}</time>
                     <Byline actorId={comment.createdByActorId} agent={comment.createdByAgent} />
-                    <span className="badge">{t('history.hidden')}</span>
                     {comment.postedWithRevisionId ? (
-                      <Link href={historyHref(view.pageId, comment.postedWithRevisionId)}>
-                        {t('page.postedChange')}
-                      </Link>
+                      <Link href={historyHref(view.pageId, comment.postedWithRevisionId)}>{t('page.postedChange')}</Link>
                     ) : null}
-                    {comment.commentSk ? (
-                      <button
-                        type="button"
-                        className="link"
-                        disabled={acting}
-                        onClick={() => setCommentShown(comment.commentSk!, 'active')}
-                      >
-                        {t('page.restore')}
-                      </button>
-                    ) : null}
+                    <button
+                      type="button"
+                      className="link"
+                      disabled={acting}
+                      onClick={() => setCommentShown(comment.commentSk, 'inactive')}
+                    >
+                      {t('page.hide')}
+                    </button>
                   </div>
-                  <Markdown text={comment.body ?? ''} missing={missing} />
+                  <Markdown text={comment.body} missing={missing} />
                 </li>
               ))}
             </ul>
-            {hidden?.partial ? (
-              <p className="hint">
-                {t('page.hiddenPartial')} <Link href={historyHref(view.pageId)}>{t('page.history')}</Link>
-              </p>
-            ) : null}
-          </details>
-        ) : null}
-
-        <form
-          onSubmit={(event) => {
-            event.preventDefault()
-            void postComment()
-          }}
-        >
-          <label>
-            {t('page.newComment')}
-            <textarea
-              rows={4}
-              value={commentText}
-              onChange={(event) => {
-                commentEdits.current += 1
-                setCommentText(event.target.value)
-              }}
-            />
-          </label>
-          <p className="hint">
-            <span className={commentBytes > MAX_COMMENT_BYTES ? 'count over' : 'count'}>
-              {commentBytes} / {MAX_COMMENT_BYTES} {t('edit.bytes')}
-            </span>
-          </p>
-          <div className="row wrap">
-            <button type="submit" disabled={!canComment}>
-              {t('page.comment')}
-            </button>
-            {view.type === 'issue' ? (
-              <button
-                type="button"
-                disabled={!canComment}
-                onClick={() => void postComment(view.status === 'inactive' ? 'active' : 'inactive')}
-              >
-                {t(view.status === 'inactive' ? 'page.commentReopen' : 'page.commentClose')}
+            {commentsCursor ? (
+              <button type="button" onClick={() => void moreComments()}>
+                {t('page.moreComments')}
               </button>
             ) : null}
-          </div>
-        </form>
-      </section>
+            {view.hiddenCommentCount > 0 ? (
+              <details
+                className="hidden-comments"
+                onToggle={(event) => {
+                  if ((event.currentTarget as HTMLDetailsElement).open) void openHidden()
+                }}
+              >
+                <summary>
+                  {view.hiddenCommentCount} {t('page.hiddenComments')}
+                </summary>
+                {hidden?.loading ? <p className="hint">{t('common.loading')}</p> : null}
+                <ul className="notes">
+                  {(hidden?.items ?? []).map((comment) => (
+                    <li key={comment.commentSk ?? comment.at}>
+                      <div className="row wrap hint">
+                        <time>{formatMoment(comment.at, locale)}</time>
+                        <Byline actorId={comment.createdByActorId} agent={comment.createdByAgent} />
+                        <span className="badge">{t('history.hidden')}</span>
+                        {comment.postedWithRevisionId ? (
+                          <Link href={historyHref(view.pageId, comment.postedWithRevisionId)}>
+                            {t('page.postedChange')}
+                          </Link>
+                        ) : null}
+                        {comment.commentSk ? (
+                          <button
+                            type="button"
+                            className="link"
+                            disabled={acting}
+                            onClick={() => setCommentShown(comment.commentSk!, 'active')}
+                          >
+                            {t('page.restore')}
+                          </button>
+                        ) : null}
+                      </div>
+                      <Markdown text={comment.body ?? ''} missing={missing} />
+                    </li>
+                  ))}
+                </ul>
+                {hidden?.partial ? (
+                  <p className="hint">
+                    {t('page.hiddenPartial')} <Link href={historyHref(view.pageId)}>{t('page.history')}</Link>
+                  </p>
+                ) : null}
+              </details>
+            ) : null}
 
-      <section>
-        <h2>{t('page.backlinks')}</h2>
-        <PageRows pages={backlinks.items} />
-        <ListFooter listing={backlinks} />
-      </section>
+            <form
+              onSubmit={(event) => {
+                event.preventDefault()
+                void postComment()
+              }}
+            >
+              <label>
+                {t('page.newComment')}
+                <textarea
+                  rows={4}
+                  value={commentText}
+                  onChange={(event) => {
+                    commentEdits.current += 1
+                    setCommentText(event.target.value)
+                  }}
+                />
+              </label>
+              <p className="hint">
+                <span className={commentBytes > MAX_COMMENT_BYTES ? 'count over' : 'count'}>
+                  {commentBytes} / {MAX_COMMENT_BYTES} {t('edit.bytes')}
+                </span>
+              </p>
+              <div className="row wrap">
+                <button type="submit" disabled={!canComment}>
+                  {t('page.comment')}
+                </button>
+                {view.type === 'issue' ? (
+                  <button
+                    type="button"
+                    disabled={!canComment}
+                    onClick={() => void postComment(view.status === 'inactive' ? 'active' : 'inactive')}
+                  >
+                    {t(view.status === 'inactive' ? 'page.commentReopen' : 'page.commentClose')}
+                  </button>
+                ) : null}
+              </div>
+            </form>
+          </details>
+
+          <ReorganisePanel title={view.title} />
+        </div>
+      </div>
 
       {error ? <p className="error">{error}</p> : null}
     </Chrome>

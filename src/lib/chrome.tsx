@@ -7,7 +7,9 @@ import type { MessageKey } from './i18n'
 import { GuardedLink as Link } from './leave-guard'
 import { useT } from './locale'
 import { currentSection, type NavSection } from './nav'
+import { titleSearchHref } from './list-view'
 import { pageHref } from './pages'
+import { Sidebar } from './sidebar'
 import { useViewer } from './viewer'
 
 /**
@@ -37,6 +39,7 @@ const PATHS = {
   home: 'M4 11l8-7 8 7M6 10v10h4v-6h4v6h4V10',
   pages: 'M4 4h7v16H4zM13 4h7v16h-7zM6.5 8h2.5M6.5 12h2.5M15.5 8h2.5M15.5 12h2.5',
   menu: 'M5 12h14M5 6h14M5 18h14',
+  search: 'M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13zM15.5 15.5L20 20',
 } as const
 
 /*
@@ -44,6 +47,9 @@ const PATHS = {
  * language is not known until a request is being answered.
  */
 const HOME_HREF = pageHref({ by: 'title', title: 'Home' })
+
+/** The title search, for a window too narrow for the side bar that holds its box. */
+const SEARCH_HREF = titleSearchHref('')
 
 const PRIMARY: { section: Exclude<NavSection, null>; href: string; label: MessageKey; icon: string }[] = [
   // What agents write now is pages, and the Home page is what they read first
@@ -85,6 +91,11 @@ const SectionLinks = ({ current }: { current: NavSection }) => {
           </Link>
         )
       })}
+      {/* Only where the side bar is not shown: there, its box is the way to search. */}
+      <Link href={SEARCH_HREF} className="tab narrow-only" title={t('nav.searchTitles')}>
+        <Icon path={PATHS.search} />
+        <span>{t('nav.search')}</span>
+      </Link>
     </>
   )
 }
@@ -92,11 +103,21 @@ const SectionLinks = ({ current }: { current: NavSection }) => {
 export const Chrome = ({
   title,
   wide,
+  reading,
+  actions,
   children,
 }: {
   title: string
   /** Screens whose content is a table or a tree, rather than prose. */
   wide?: boolean
+  /** A page read with what it links to beside it, where the window is wide enough for both. */
+  reading?: boolean
+  /**
+   * What is done to the thing the screen shows — edit a page, start a new one —
+   * held beside its title, where a reader looks for it, rather than in a row
+   * among the facts about it (#249).
+   */
+  actions?: ReactNode
   children: ReactNode
 }) => {
   const viewer = useViewer()
@@ -124,6 +145,10 @@ export const Chrome = ({
 
   return (
     <>
+      {/* The first stop for a keyboard: past the bar, which is the same on every screen. */}
+      <a href="#main" className="skip">
+        {t('nav.skip')}
+      </a>
       <header className="chrome">
         <Link href={HOME_HREF} className="brand">
           alayashiki
@@ -161,10 +186,22 @@ export const Chrome = ({
         </details>
       </header>
 
-      <main className={wide ? 'shell wide' : 'shell'}>
-        <h1>{title}</h1>
-        {children}
-      </main>
+      <div className={viewer ? 'frame with-sidebar' : 'frame'}>
+        {/* For members only: every link in it leads to what only a member can read. */}
+        {viewer ? <Sidebar /> : null}
+        {/* `tabIndex` so that the skip link moves the focus here, not only the view. */}
+        <main
+          id="main"
+          tabIndex={-1}
+          className={['shell', wide || reading ? 'wide' : '', reading ? 'reading' : ''].filter(Boolean).join(' ')}
+        >
+          <div className="heading">
+            <h1>{title}</h1>
+            {actions ? <div className="actions">{actions}</div> : null}
+          </div>
+          {children}
+        </main>
+      </div>
     </>
   )
 }

@@ -4,6 +4,7 @@ import Link from 'next/link'
 
 import type { Schema } from '../../amplify/data/resource'
 import { formatMoment } from './dates'
+import { formatSize } from './list-view'
 import { useLocale, useT } from './locale'
 import { pageHref } from './pages'
 
@@ -20,28 +21,53 @@ export const PageRows = ({ pages }: { pages: readonly PageSummary[] }) => {
   const t = useT()
   const locale = useLocale()
   return (
+    // The title's link covers its row (`.pages .title::after`): the whole row is
+    // the thing to press, and still one stop for a keyboard.
     <ul className="notes pages">
       {pages.map((page) => (
         <li key={page.pageId}>
           <div className="row wrap">
             <Link href={pageHref({ by: 'id', pageId: page.pageId })} className="title">
-              {page.type === 'issue' && page.issueNumber ? `#${page.issueNumber} ` : ''}
+              {page.type === 'issue' && page.issueNumber ? <span className="number">#{page.issueNumber}</span> : null}
               {page.title}
             </Link>
             <span className={`badge ${page.status}`}>{page.type}</span>
             {page.status !== 'active' ? <span className="badge">{page.status}</span> : null}
             {page.deleted ? <span className="badge gone">{t('pages.deleted')}</span> : null}
           </div>
-          {page.snippet ? <p className="hint">{page.snippet}</p> : null}
+          {page.snippet ? <p className="hint snippet">{page.snippet}</p> : null}
           <div className="row wrap hint">
             <time>{formatMoment(page.updatedAt, locale)}</time>
-            <span>{page.contentBytes} bytes</span>
+            <span>{formatSize(page.contentBytes, { bytes: t('pages.bytes'), kilobytes: t('pages.kilobytes') })}</span>
             {page.activeCommentCount > 0 ? (
               <span>
                 {page.activeCommentCount} {t('page.commentCount')}
               </span>
             ) : null}
           </div>
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+/**
+ * Pages as a column beside a page names them (#249): the title to follow, and
+ * whether it is an issue or closed — what decides which one to open next. The
+ * rest of what `PageRows` says is a click away.
+ */
+export const PageLinks = ({ pages }: { pages: readonly PageSummary[] }) => {
+  const t = useT()
+  return (
+    <ul className="link-list">
+      {pages.map((page) => (
+        <li key={page.pageId}>
+          <Link href={pageHref({ by: 'id', pageId: page.pageId })}>
+            {page.type === 'issue' && page.issueNumber ? <span className="number">#{page.issueNumber}</span> : null}
+            {page.title}
+          </Link>
+          {page.status !== 'active' ? <span className="badge">{page.status}</span> : null}
+          {page.deleted ? <span className="badge gone">{t('pages.deleted')}</span> : null}
         </li>
       ))}
     </ul>

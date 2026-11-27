@@ -1,13 +1,27 @@
 'use client'
 
 import Link from 'next/link'
-import { useEffect, useState } from 'react'
+import { usePathname, useRouter, useSearchParams } from 'next/navigation'
+import { Suspense, useEffect, useId, useRef, useState } from 'react'
 
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { ListFooter, PageRows, type PageSummary } from '@/lib/page-list'
 import { useT } from '@/lib/locale'
 import type { MessageKey } from '@/lib/i18n'
+import {
+  listViewSearch,
+  readListView,
+  searchFrom,
+  searchLabelKey,
+  searchScopeKey,
+  searches,
+  tabAfterKey,
+  takesType,
+  type List,
+  type ListView,
+  type PageType,
+} from '@/lib/list-view'
 import { newPageHref } from '@/lib/pages'
 import { readUntilFound } from '@/lib/read-until-found'
 import { unwrap, useListing, type Fetcher } from '@/lib/use-listing'
@@ -20,16 +34,15 @@ import { useViewer } from '@/lib/viewer'
  * `listDerivedPages` call, so what a person sees is what an agent asking the
  * same question is told.
  */
-type List = 'open_issues' | 'closed_issues' | 'recent' | 'ancient' | 'longest' | 'prefix' | 'contains'
-type PageType = 'document' | 'issue'
-
-const TABS: { list: List; label: MessageKey }[] = [
+const TABS: { list: List; label: MessageKey; startsGroup?: boolean }[] = [
   { list: 'open_issues', label: 'pages.openIssues' },
   { list: 'closed_issues', label: 'pages.closedIssues' },
-  { list: 'recent', label: 'pages.recent' },
+  // Three ways of looking over everything, then two of finding one by title:
+  // set apart so the row reads as three groups rather than seven words.
+  { list: 'recent', label: 'pages.recent', startsGroup: true },
   { list: 'ancient', label: 'pages.ancient' },
   { list: 'longest', label: 'pages.longest' },
-  { list: 'prefix', label: 'pages.prefix' },
+  { list: 'prefix', label: 'pages.prefix', startsGroup: true },
   { list: 'contains', label: 'pages.contains' },
 ]
 
@@ -44,9 +57,6 @@ const PAGE_SIZE = 50
  */
 const CONTAINS_CALLS = 5
 
-/** Lists whose search term is typed: the title begins with it, or contains it. */
-const searches = (list: List) => list === 'prefix' || list === 'contains'
-
 /** What one tab asks, as a fetcher `useListing` keeps beside the list it loaded. */
 const fetcherFor = (list: List, type: PageType, term: string): Fetcher<PageSummary> => {
   const ask = async (cursor: string | null) => {
@@ -54,8 +64,7 @@ const fetcherFor = (list: List, type: PageType, term: string): Fetcher<PageSumma
       'listDerivedPages',
       await client.queries.listDerivedPages({
         ...(list === 'prefix' ? { prefix: term } : list === 'contains' ? { contains: term } : { list }),
-        // Only these three take a type; the server refuses it on the others.
-        ...(list === 'ancient' || searches(list) ? { type } : {}),
+        ...(takesType(list) ? { type } : {}),
         limit: PAGE_SIZE,
         ...(cursor ? { cursor } : {}),
       }),
@@ -67,37 +76,71 @@ const fetcherFor = (list: List, type: PageType, term: string): Fetcher<PageSumma
 
 /** The question a tab asks, so that rows of another one are not shown under it. */
 const keyFor = (list: List, type: PageType, term: string) =>
-  `${list}|${list === 'ancient' || searches(list) ? type : ''}|${searches(list) ? term : ''}`
+  `${list}|${takesType(list) ? type : ''}|${searches(list) ? term : ''}`
 
 export default function Pages() {
+  // `useSearchParams` suspends while the page is prerendered; the screen is
+  // drawn in the browser, where the query is known.
+  return (
+    <Suspense fallback={null}>
+      <PagesBody />
+    </Suspense>
+  )
+}
+
+const PagesBody = () => {
   const viewer = useViewer()
   const t = useT()
-  const [list, setList] = useState<List>('open_issues')
-  const [type, setType] = useState<PageType>('document')
-  const [typed, setTyped] = useState('')
+  const router = useRouter()
+  const path = usePathname()
+  const params = useSearchParams()
   /**
-   * The term last searched for, shared by the prefix and contains tabs. Until
-   * there is one, they list nothing. Switching between them with a term set
-   * searches it under the other tab: rows are keyed by tab as well, so none of
-   * the first tab's are shown under the second.
+   * Which list, which type and which term, read from the address (#249), so
+   * that going back from a page opened here returns to this list. The term is
+   * shared by the prefix and contains tabs; until there is one, they list
+   * nothing. Switching between them with a term set searches it under the
+   * other tab: rows are keyed by tab as well, so none of the first tab's are
+   * shown under the second.
    */
-  const [term, setTerm] = useState('')
+  const { list, type, term } = readListView(params)
+  const [typed, setTyped] = useState(term)
+  // A term arriving by the address — back, forward, a link — is what the box shows.
+  useEffect(() => setTyped(term), [term])
   const waiting = searches(list) && term === ''
   const listing = useListing<PageSummary>('pages', waiting ? undefined : keyFor(list, type, term))
   const { reload } = listing
+  const tabs = useRef<(HTMLButtonElement | null)[]>([])
+  const panelId = useId()
+  const tabId = useId()
 
   useEffect(() => {
     if (!viewer || waiting) return
     void reload(fetcherFor(list, type, term), keyFor(list, type, term))
   }, [viewer, list, type, term, waiting, reload])
 
+  const selected = TABS.findIndex((tab) => tab.list === list)
+  const scope = searchScopeKey({ list, type, term })
+  /** Another view, in place of this one: a change of tab is not a step to go back through. */
+  const show = (next: Partial<ListView>) =>
+    router.replace(`${path}${listViewSearch({ list, type, term, ...next })}`, { scroll: false })
+
   const search = (event: React.FormEvent) => {
     event.preventDefault()
     const next = typed.trim()
     if (next === '') return
     // The same term again is a reload, which setting it would not cause.
-    if (next === term) void reload(fetcherFor(list, type, next), keyFor(list, type, next))
-    else setTerm(next)
+    if (searches(list) && next === term) void reload(fetcherFor(list, type, next), keyFor(list, type, next))
+    // From another list: the contains search, of the type that list showed (`searchFrom`).
+    else show(searchFrom({ list, type, term }, next))
+  }
+
+  /** Arrows along the row, as a row of tabs answers them; the tab moved to is shown. */
+  const onTabKey = (event: React.KeyboardEvent, index: number) => {
+    const next = tabAfterKey(event.key, index, TABS.length)
+    if (next === undefined) return
+    event.preventDefault()
+    tabs.current[next]?.focus()
+    show({ list: TABS[next]!.list })
   }
 
   if (!viewer) {
@@ -109,71 +152,117 @@ export default function Pages() {
     )
   }
 
-  const takesType = list === 'ancient' || searches(list)
 
   return (
-    <Chrome title={t('nav.pages')} wide>
-      <div className="row wrap">
-        <Link href={newPageHref({ type: 'document' })}>{t('edit.newDocument')}</Link>
-        <Link href={newPageHref({ type: 'issue' })}>{t('edit.newIssue')}</Link>
-      </div>
-
-      <div className="row wrap" role="tablist">
-        {TABS.map((tab) => (
-          <button
-            key={tab.list}
-            type="button"
-            role="tab"
-            aria-pressed={list === tab.list}
-            aria-selected={list === tab.list}
-            onClick={() => setList(tab.list)}
-          >
-            {t(tab.label)}
-          </button>
-        ))}
+    <Chrome
+      title={t('nav.pages')}
+      wide
+      actions={
+        <>
+          <Link href={newPageHref({ type: 'document' })} className="button primary">
+            {t('edit.newDocument')}
+          </Link>
+          <Link href={newPageHref({ type: 'issue' })} className="button">
+            {t('edit.newIssue')}
+          </Link>
+        </>
+      }
+    >
+      <div className="tabbar">
+        <div className="tabs" role="tablist" aria-label={t('pages.lists')}>
+          {TABS.map((tab, index) => (
+            <button
+              key={tab.list}
+              ref={(element) => {
+                tabs.current[index] = element
+              }}
+              id={`${tabId}-${tab.list}`}
+              type="button"
+              role="tab"
+              className={tab.startsGroup ? 'starts-group' : undefined}
+              aria-selected={index === selected}
+              aria-controls={panelId}
+              // One stop in the tab order for the whole row; arrows move within it.
+              tabIndex={index === selected ? 0 : -1}
+              onClick={() => show({ list: tab.list })}
+              onKeyDown={(event) => onTabKey(event, index)}
+            >
+              {t(tab.label)}
+            </button>
+          ))}
+        </div>
+        {/*
+          The same choice on a phone, where seven tabs are four lines: a select
+          names the chosen list and shows every other one when opened, rather
+          than a row scrolled out of sight (#249 review). One or the other is
+          drawn (globals.css), never both.
+        */}
+        <label className="list-select">
+          {t('pages.lists')}
+          <select value={list} onChange={(event) => show({ list: event.target.value as List })}>
+            {TABS.map((tab) => (
+              <option key={tab.list} value={tab.list}>
+                {t(tab.label)}
+              </option>
+            ))}
+          </select>
+        </label>
         <Link href="/keywords" className="aside">
           {t('pages.keywords')}
         </Link>
       </div>
 
-      {takesType ? (
-        <div className="row wrap">
-          {(['document', 'issue'] as const).map((choice) => (
-            <button
-              key={choice}
-              type="button"
-              aria-pressed={type === choice}
-              onClick={() => setType(choice)}
-            >
-              {t(choice === 'document' ? 'pages.documents' : 'pages.issues')}
-            </button>
-          ))}
+      <div id={panelId} role="tabpanel" aria-labelledby={`${tabId}-${list}`} className="panel">
+        {/*
+          On every list, not only the two that search, so that finding a page
+          is never a tab away. It searches titles, as the server does: it has
+          no search of bodies to offer, and the box does not pretend to one.
+        */}
+        <div className="row wrap filters">
+          <form role="search" onSubmit={search} className="grow">
+            <div className="row">
+              <input
+                type="search"
+                value={typed}
+                // Names what the search looks in — issues, from an issue list — before it is made.
+                aria-label={t(searchLabelKey({ list, type, term }))}
+                placeholder={t(searchLabelKey({ list, type, term }))}
+                className="grow"
+                onChange={(event) => setTyped(event.target.value)}
+              />
+              <button type="submit" disabled={listing.reloading || typed.trim() === ''}>
+                {t('pages.search')}
+              </button>
+            </div>
+          </form>
+          {/* Only where the server takes a type: offered elsewhere, it would narrow nothing. */}
+          {takesType(list) ? (
+            <div className="segmented" role="group" aria-label={t('pages.type')}>
+              {(['document', 'issue'] as const).map((choice) => (
+                <button
+                  key={choice}
+                  type="button"
+                  aria-pressed={type === choice}
+                  onClick={() => show({ type: choice })}
+                >
+                  {t(choice === 'document' ? 'pages.documents' : 'pages.issues')}
+                </button>
+              ))}
+            </div>
+          ) : null}
         </div>
-      ) : null}
 
-      {searches(list) ? (
-        <form onSubmit={search}>
-          <div className="row">
-            <input
-              value={typed}
-              aria-label={t(list === 'contains' ? 'pages.contains' : 'pages.prefix')}
-              className="grow"
-              onChange={(event) => setTyped(event.target.value)}
-            />
-            <button type="submit" disabled={listing.reloading || typed.trim() === ''}>
-              {t('pages.search')}
-            </button>
-          </div>
-        </form>
-      ) : null}
+        {/* What a search covers, and that it is not narrowed by state: the server has no such filter. */}
+        {scope ? <p className="hint scope">{t(scope)}</p> : null}
 
-      {waiting ? null : (
-        <>
-          {listing.reloading ? <p className="hint">{t('common.loading')}</p> : null}
-          <PageRows pages={listing.items} />
-          <ListFooter listing={listing} />
-        </>
-      )}
+        {waiting ? null : (
+          <>
+            {listing.reloading ? <p className="hint">{t('common.loading')}</p> : null}
+            <PageRows pages={listing.items} />
+            <ListFooter listing={listing} />
+          </>
+        )}
+      </div>
     </Chrome>
   )
 }

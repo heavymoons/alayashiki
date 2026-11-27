@@ -5,6 +5,12 @@
   --line: #d9d8d2;
   --quiet: #6b6a65;
   --alert: #a3231b;
+  /* Links and the keyboard's focus: the one colour that is not ink (#249). */
+  --link: #2459b3;
+  --focus: #3b7be0;
+  /* A surface a step off the paper: hover, the chosen tab, inline code. */
+  --tint: color-mix(in srgb, var(--ink) 6%, transparent);
+  --bar-height: 3.5rem;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -14,6 +20,8 @@
     --line: #34363a;
     --quiet: #9a9a95;
     --alert: #ff8a80;
+    --link: #8db4f5;
+    --focus: #6f9ff0;
   }
 }
 
@@ -40,6 +48,52 @@ body {
 h1 {
   font-size: 1.5rem;
   margin: 0;
+}
+
+a {
+  color: var(--link);
+  text-underline-offset: 0.2em;
+  text-decoration-thickness: 1px;
+}
+
+a:hover {
+  text-decoration-thickness: 2px;
+}
+
+/*
+ * Where the keyboard is, on every control, in both themes. Only for the
+ * keyboard: a click does not draw it.
+ */
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline-offset: 0;
+  border-color: var(--focus);
+}
+
+/* The skip link: out of sight until the keyboard reaches it, first on the screen. */
+.skip {
+  position: absolute;
+  left: 0.75rem;
+  top: -3rem;
+  z-index: 20;
+  padding: 0.4rem 0.75rem;
+  border-radius: 6px;
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.skip:focus {
+  top: 0.5rem;
+}
+
+main:focus {
+  outline: none;
 }
 
 .lede,
@@ -86,10 +140,92 @@ button {
   cursor: pointer;
 }
 
+/* Not a pressed one: its fill is what says it is chosen. */
+button:not([aria-pressed='true']):hover:not(:disabled) {
+  background: var(--tint);
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 button[type='submit'] {
   background: var(--ink);
   color: var(--paper);
   border-color: var(--ink);
+}
+
+button[type='submit']:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ink) 85%, var(--paper));
+}
+
+/* A link that does what a button does — opens the editor, starts a page — drawn as one. */
+a.button {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.4rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--ink);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+a.button:hover {
+  background: var(--tint);
+}
+
+a.button.primary {
+  background: var(--ink);
+  color: var(--paper);
+  border-color: var(--ink);
+}
+
+a.button.primary:hover {
+  background: color-mix(in srgb, var(--ink) 85%, var(--paper));
+}
+
+/* Secondary to the action beside it: no box until the pointer is on it. */
+a.button.quiet,
+.actions button.quiet {
+  border-color: transparent;
+  color: var(--quiet);
+}
+
+a.button.quiet:hover,
+.actions button.quiet:hover:not(:disabled) {
+  color: var(--ink);
+}
+
+.actions button {
+  padding: 0.4rem 0.8rem;
+}
+
+/*
+ * A screen's title and what is done to what it shows (#249). Side by side
+ * where there is room; on a phone the actions go under the title rather than
+ * squeezing it into a column of single words.
+ */
+.heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+}
+
+.heading h1 {
+  flex: 1 1 16rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
 }
 
 button.switch {
@@ -162,6 +298,13 @@ button.switch {
   max-width: 44rem;
 }
 
+/* A page's title is the heading of a document; the narrow screens keep theirs. */
+.shell.wide .heading h1 {
+  font-size: 1.85rem;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+}
+
 .bar {
   display: flex;
   align-items: baseline;
@@ -225,7 +368,7 @@ textarea {
 
 .notes time {
   color: var(--quiet);
-  font-size: 0.8rem;
+  font-size: 0.875rem;
   margin-right: auto;
 }
 
@@ -327,7 +470,7 @@ button.link {
    its heading has no `section` above it to be quiet inside. */
 section h2,
 .detail h2 {
-  font-size: 0.85rem;
+  font-size: 0.9rem;
   text-transform: uppercase;
   letter-spacing: 0.04em;
   color: var(--quiet);
@@ -372,6 +515,79 @@ section h2,
   font-size: 0.9em;
 }
 
+.prose :not(pre) > code {
+  background: var(--tint);
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+}
+
+.prose > :first-child {
+  margin-top: 0;
+}
+
+.prose > :last-child {
+  margin-bottom: 0;
+}
+
+/*
+ * A page's own body, Home's included (#249): read as a document, without the
+ * box a preview or a comment keeps, and with headings that say where one part
+ * ends and the next begins. Comments and the editor's preview stay as they were.
+ */
+.document > .prose {
+  border: none;
+  padding: 0;
+  line-height: 1.75;
+}
+
+.document > .prose h2 {
+  font-size: 1.35rem;
+  line-height: 1.35;
+  margin: 2rem 0 0.5rem;
+  padding-bottom: 0.25rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.document > .prose h3 {
+  font-size: 1.15rem;
+  margin: 1.5rem 0 0.4rem;
+}
+
+.document > .prose h4,
+.document > .prose h5 {
+  font-size: 1rem;
+  margin: 1.25rem 0 0.25rem;
+}
+
+.document > .prose p,
+.document > .prose ul {
+  margin: 0.75rem 0;
+}
+
+.document > .prose ul {
+  padding-left: 1.4rem;
+}
+
+.document > .prose li + li {
+  margin-top: 0.2rem;
+}
+
+.document > .prose pre {
+  padding: 0.75rem 1rem;
+  border-radius: 6px;
+  line-height: 1.5;
+}
+
+/* A comment is a line of conversation, not a second document: no box inside the list's rules. */
+.notes .prose {
+  border: none;
+  padding: 0.25rem 0 0;
+}
+
+.meta {
+  font-size: 0.9rem;
+}
+
 /*
  * The bar every screen wears.
  *
@@ -391,6 +607,8 @@ section h2,
   align-items: center;
   gap: 1rem;
   padding: 0.5rem 1.5rem;
+  /* A fixed height, so that the side bar knows where under it to stick. */
+  height: var(--bar-height);
   border-bottom: 1px solid var(--line);
   /* Opaque: content scrolls underneath it. */
   background: var(--paper);
@@ -520,7 +738,8 @@ section h2,
 
 /* The bar already puts the page in context, so the old 4rem of air above the
    heading is now a gap between two things that are related. */
-.chrome + .shell {
+.chrome + .shell,
+.chrome + .frame > .shell {
   padding-top: 1.5rem;
 }
 
@@ -539,6 +758,16 @@ section h2,
   .chrome {
     gap: 0.5rem;
     padding: 0.5rem 0.75rem;
+  }
+
+  /* A phone's width is for the text: less of it goes to the margins. */
+  .shell {
+    padding-left: 1rem;
+    padding-right: 1rem;
+  }
+
+  .shell.wide .heading h1 {
+    font-size: 1.5rem;
   }
 
   /* A task's row is a title, a date and the state it is in. Side by side those
@@ -590,15 +819,223 @@ button.link.missing {
   text-decoration-style: dashed;
 }
 
+/*
+ * A list of pages (#249): each row one target, its title first and loudest,
+ * what it is beside it, a line of what it says, and the facts under that.
+ */
+.notes.pages {
+  gap: 0;
+}
+
+.notes.pages li {
+  position: relative;
+  padding: 0.6rem 0.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.notes.pages li:hover {
+  background: var(--tint);
+}
+
+.notes.pages li:last-child {
+  border-bottom: 1px solid var(--line);
+}
+
+/* The focus is drawn round the row the link covers, not round the words alone. */
+.notes.pages li:has(.title:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
 .pages .title {
   color: var(--ink);
   font-weight: 600;
   overflow-wrap: anywhere;
   min-width: 0;
+  text-decoration: none;
+}
+
+.pages .title:focus-visible {
+  outline: none;
+}
+
+.pages .title::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+
+.pages .title:hover {
+  text-decoration: underline;
+}
+
+.pages .number {
+  color: var(--quiet);
+  font-weight: 400;
+  margin-right: 0.4em;
+  font-variant-numeric: tabular-nums;
+}
+
+.pages .snippet {
+  /* What the page says is read, not glanced at: nearer the ink than a hint. */
+  color: color-mix(in srgb, var(--ink) 78%, var(--paper));
+  font-size: 1rem;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
+
+.pages .row.hint {
+  font-size: 0.875rem;
+  gap: 0.75rem;
+}
+
+/*
+ * The Pages screen's lists (#249): one row of tabs in three groups, the way to
+ * the keywords at its end, and under it what the chosen list is narrowed by.
+ */
+.tabbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem;
+  flex: 1;
+  min-width: 0;
+}
+
+.tabs [role='tab'] {
+  border-color: transparent;
+  padding: 0.3rem 0.65rem;
+  font-size: 1rem;
+  color: var(--quiet);
+  white-space: nowrap;
+}
+
+.tabs [role='tab']:hover {
+  color: var(--ink);
+}
+
+.tabs [role='tab'][aria-selected='true'] {
+  background: color-mix(in srgb, var(--ink) 10%, transparent);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.tabs .starts-group {
+  margin-left: 0.6rem;
+  position: relative;
+}
+
+.tabs .starts-group::before {
+  content: '';
+  position: absolute;
+  left: -0.45rem;
+  top: 20%;
+  bottom: 20%;
+  border-left: 1px solid var(--line);
+}
+
+.tabbar .aside {
+  font-size: 1rem;
+}
+
+/* What a search covers: read before the results, so at the size of the text around it. */
+.hint.scope {
+  font-size: 1rem;
+}
+
+/* The tabs' stand-in on a phone (below); not drawn where the tabs fit. */
+.list-select {
+  display: none;
+  font-size: 1rem;
+  color: var(--ink);
+}
+
+.list-select select {
+  font-size: 1rem;
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.filters {
+  gap: 0.75rem;
+}
+
+/* Two choices joined into one control, the chosen one filled. */
+.segmented {
+  display: inline-flex;
+  flex: none;
+}
+
+.segmented button {
+  padding: 0.35rem 0.75rem;
+  font-size: 1rem;
+}
+
+.segmented button:not(:first-child) {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  margin-left: -1px;
+}
+
+.segmented button:not(:last-child) {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+@media (max-width: 44rem) {
+  /* A group's rule would stand at the start of a line once the row wraps. */
+  .tabs .starts-group {
+    margin-left: 0;
+  }
+
+  .tabs .starts-group::before {
+    display: none;
+  }
+
+  /*
+   * Seven tabs are four lines on a phone, and one line scrolled sideways hides
+   * all but three (#249 review). A select names the chosen list and lists
+   * every one when opened, in one line.
+   */
+  .tabs {
+    display: none;
+  }
+
+  .list-select {
+    display: flex;
+  }
+
+  /* Under the list, not beside it. */
+  .tabbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .tabbar .aside {
+    margin-left: 0;
+  }
 }
 
 .badge {
-  font-size: 0.75rem;
+  font-size: 0.8rem;
   border: 1px solid var(--line);
   border-radius: 999px;
   padding: 0 0.5rem;
@@ -753,4 +1190,209 @@ button.link.missing {
 
 .check .prose {
   min-width: 0;
+}
+
+/*
+ * The side bar and the reading layout (#249).
+ *
+ * Written for the text first: a phone has one column and the bar above, and
+ * what a wide window adds is room to keep the way around in sight — the side
+ * bar on the left, and beside a page the pages it is related to.
+ */
+.sidebar {
+  display: none;
+}
+
+.side-search {
+  gap: 0.35rem;
+}
+
+.side-search label {
+  font-size: 0.875rem;
+}
+
+.side-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+}
+
+.side-list a {
+  display: block;
+  padding: 0.35rem 0.6rem;
+  border-radius: 6px;
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.side-list a:hover {
+  background: var(--tint);
+}
+
+.side-list a[aria-current='page'] {
+  background: color-mix(in srgb, var(--ink) 10%, transparent);
+  font-weight: 600;
+}
+
+.side-new {
+  border-top: 1px solid var(--line);
+  padding-top: 0.75rem;
+}
+
+/* The related pages: a plain list of names to follow, one per line. */
+.link-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.link-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.link-list .number {
+  color: var(--quiet);
+  margin-right: 0.35em;
+  font-variant-numeric: tabular-nums;
+}
+
+.reading-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5rem;
+}
+
+.related {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+  border-top: 1px solid var(--line);
+  padding-top: 1rem;
+}
+
+.reading-rest {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+/* Comments, closed until opened: the summary says what is in them. */
+details.comments {
+  border-top: 1px solid var(--line);
+  padding-top: 0.75rem;
+}
+
+details.comments > summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  cursor: pointer;
+  padding: 0.25rem 0;
+}
+
+details.comments > summary h2 {
+  margin: 0;
+  font-size: 1rem;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--ink);
+}
+
+details.comments[open] > summary {
+  margin-bottom: 0.75rem;
+}
+
+.count-badge {
+  min-width: 1.6rem;
+  padding: 0 0.45rem;
+  border-radius: 999px;
+  background: var(--tint);
+  text-align: center;
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+details.comments > .notes,
+details.comments > form {
+  margin-bottom: 1rem;
+}
+
+@media (min-width: 64rem) {
+  /* The search icon is for a window without the side bar's box. */
+  .narrow-only {
+    display: none;
+  }
+
+  .frame.with-sidebar {
+    display: grid;
+    grid-template-columns: 15rem minmax(0, 1fr);
+  }
+
+  .with-sidebar .sidebar {
+    display: flex;
+    flex-direction: column;
+    gap: 1.25rem;
+    position: sticky;
+    top: var(--bar-height);
+    align-self: start;
+    height: calc(100vh - var(--bar-height));
+    height: calc(100dvh - var(--bar-height));
+    overflow-y: auto;
+    padding: 1.25rem 0.75rem;
+    border-right: 1px solid var(--line);
+  }
+}
+
+@media (min-width: 80rem) {
+  /* Room for the body at its reading width and the related pages beside it. */
+  .shell.reading {
+    max-width: 64rem;
+  }
+
+  /* A list beside the side bar: its tabs on one line or two, not three. */
+  .with-sidebar .shell.wide:not(.reading) {
+    max-width: 56rem;
+  }
+
+  .reading-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 15rem;
+    grid-template-areas:
+      'body related'
+      'rest related';
+    gap: 1.5rem 2.5rem;
+    align-items: start;
+  }
+
+  .reading-grid > .document {
+    grid-area: body;
+  }
+
+  .reading-grid > .related {
+    grid-area: related;
+    position: sticky;
+    top: calc(var(--bar-height) + 1rem);
+    max-height: calc(100dvh - var(--bar-height) - 2rem);
+    overflow-y: auto;
+    border-top: none;
+    padding-top: 0;
+    padding-left: 1.25rem;
+    border-left: 1px solid var(--line);
+  }
+
+  .reading-grid > .reading-rest {
+    grid-area: rest;
+  }
 }
