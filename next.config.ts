@@ -18,7 +18,7 @@ const nextConfig: NextConfig = {
 
   // Keep page-data workers within Amplify’s build memory limit.
   experimental: {
-    cpus: 2,
+    cpus: 1,
   },
 
   /**

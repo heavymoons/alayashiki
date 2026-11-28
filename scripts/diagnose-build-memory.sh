@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Temporary memory diagnostics for issue #256; remove after the experiment.
+set -u
+set +x
+unset NODE_OPTIONS
+node -e 'console.log("[memory] Node heap limit bytes:", require("node:v8").getHeapStatistics().heap_size_limit)'
+pnpm build &
+build_pid=$!
+(
+  while kill -0 "$build_pid" 2>/dev/null; do
+    printf '[memory] %s ' "$(date -u +%H:%M:%S)"
+    if [ -r /sys/fs/cgroup/memory.current ]; then
+      printf 'cgroup.current=%s cgroup.max=%s cgroup.peak=%s\n' "$(cat /sys/fs/cgroup/memory.current)" "$(cat /sys/fs/cgroup/memory.max)" "$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || printf unavailable)"
+    elif [ -r /sys/fs/cgroup/memory/memory.usage_in_bytes ]; then
+      printf 'cgroup.current=%s cgroup.max=%s cgroup.peak=%s\n' "$(cat /sys/fs/cgroup/memory/memory.usage_in_bytes)" "$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes)" "$(cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes)"
+    else
+      printf 'cgroup memory metrics unavailable\n'
+    fi
+    ps -eo comm=,rss= --sort=-rss | head -6 | sed 's/^/[memory] process /'
+    sleep 5
+  done
+) &
+sampler_pid=$!
+wait "$build_pid"
+result=$?
+kill "$sampler_pid" 2>/dev/null || true
+wait "$sampler_pid" 2>/dev/null || true
+printf '[memory] build exit=%s\n' "$result"
+exit "$result"
