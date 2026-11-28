@@ -1,0 +1,342 @@
+import { describe, expect, it } from 'vitest'
+
+import { MAX_PAGE_CONTENT_BYTES, MAX_PAGE_FILE_BYTES } from '../../amplify/shared/constants'
+import { editArguments, type EditArguments, type Fields } from './edit'
+import {
+  attachAfterCreate,
+  attachQueued,
+  handOver,
+  localIdsIn,
+  placeholderText,
+  planInsert,
+  queueState,
+  replaceLocalId,
+  takeHandover,
+  takesPaste,
+  type FileUpload,
+  type LocalFile,
+} from './editor-files'
+
+const ID_A = '0f8fad5b-d9cb-469f-a165-70867728950e'
+const ID_B = '7c9e6679-7425-40de-944b-e07fc1f90ae7'
+
+const png = (name = 'shot.png', size = 10): LocalFile => ({ name, size, type: 'image/png' })
+const pdf = (name = 'spec.pdf', size = 10): LocalFile => ({ name, size, type: 'application/pdf' })
+
+/** Ids handed out in order, so what is inserted can be written out in the test. */
+const ids = (...made: string[]) => {
+  let next = 0
+  return () => made[next++]!
+}
+
+describe('the placeholder a dropped file becomes', () => {
+  it('is a picture for an inline image type, and a link for anything else', () => {
+    expect(placeholderText(png(), 'local-1')).toBe('![shot.png](alayashiki-file:local-1)')
+    expect(placeholderText(pdf(), 'local-2')).toBe('[spec.pdf](alayashiki-file:local-2)')
+    expect(placeholderText({ name: 'logo.svg', size: 1, type: 'image/svg+xml' }, 'local-3')).toBe(
+      '[logo.svg](alayashiki-file:local-3)',
+    )
+  })
+
+  it('has its name made harmless as a label, and a name when it had none', () => {
+    expect(placeholderText(pdf('a [b]\nc.pdf'), 'local-1')).toBe('[a  b  c.pdf](alayashiki-file:local-1)')
+    expect(placeholderText(png('  '), 'local-1')).toBe('![file](alayashiki-file:local-1)')
+  })
+})
+
+describe('files dropped or pasted into the body', () => {
+  it('go in at the caret, on a line of their own', () => {
+    const plan = planInsert({ content: 'before after', selection: { start: 7, end: 7 }, files: [png()], makeId: ids('local-1') })
+    expect(plan.kind).toBe('inserted')
+    if (plan.kind !== 'inserted') return
+    expect(plan.content).toBe('before \n![shot.png](alayashiki-file:local-1)\nafter')
+    expect(plan.content.slice(0, plan.caret)).toBe('before \n![shot.png](alayashiki-file:local-1)')
+    expect(plan.queued.map(([id]) => id)).toEqual(['local-1'])
+  })
+
+  it('replace the selection, one line each, with no extra lines where a line already ends', () => {
+    const plan = planInsert({
+      content: 'one\nSELECTED\ntwo',
+      selection: { start: 4, end: 12 },
+      files: [png('a.png'), pdf('b.pdf')],
+      makeId: ids('local-1', 'local-2'),
+    })
+    if (plan.kind !== 'inserted') throw new Error(plan.kind)
+    expect(plan.content).toBe('one\n![a.png](alayashiki-file:local-1)\n[b.pdf](alayashiki-file:local-2)\ntwo')
+    expect(plan.caret).toBe(plan.content.length - '\ntwo'.length)
+  })
+
+  it('go into an empty body as they are', () => {
+    const plan = planInsert({ content: '', selection: { start: 0, end: 0 }, files: [pdf()], makeId: ids('local-1') })
+    if (plan.kind !== 'inserted') throw new Error(plan.kind)
+    expect(plan.content).toBe('[spec.pdf](alayashiki-file:local-1)')
+    expect(plan.caret).toBe(plan.content.length)
+  })
+
+  it('read a selection out of order or past the end as the nearest one that is not', () => {
+    const plan = planInsert({ content: 'abc', selection: { start: 9, end: 1 }, files: [pdf()], makeId: ids('local-1') })
+    if (plan.kind !== 'inserted') throw new Error(plan.kind)
+    expect(plan.content).toBe('a\n[spec.pdf](alayashiki-file:local-1)')
+  })
+
+  it('leave out an empty file and one over the size a page file may be, and still take the rest', () => {
+    const plan = planInsert({
+      content: '',
+      selection: { start: 0, end: 0 },
+      files: [pdf('empty.pdf', 0), png('big.png', MAX_PAGE_FILE_BYTES + 1), png('ok.png', MAX_PAGE_FILE_BYTES)],
+      makeId: ids('local-1'),
+    })
+    if (plan.kind !== 'inserted') throw new Error(plan.kind)
+    expect(plan.content).toBe('![ok.png](alayashiki-file:local-1)')
+    expect(plan.rejected).toEqual([
+      { name: 'empty.pdf', reason: 'empty' },
+      { name: 'big.png', reason: 'tooLarge' },
+    ])
+  })
+
+  it('insert nothing when every file is refused', () => {
+    expect(planInsert({ content: 'x', selection: { start: 0, end: 0 }, files: [pdf('e', 0)] })).toEqual({
+      kind: 'none',
+      rejected: [{ name: 'e', reason: 'empty' }],
+    })
+  })
+
+  it('insert nothing when the body would go over what a page may hold', () => {
+    const content = 'x'.repeat(MAX_PAGE_CONTENT_BYTES - 10)
+    const plan = planInsert({ content, selection: { start: 0, end: 0 }, files: [pdf()] })
+    expect(plan.kind).toBe('overLimit')
+  })
+})
+
+describe('a paste', () => {
+  it('is taken as files only when it carries files and no text', () => {
+    expect(takesPaste({ fileCount: 1, text: '' })).toBe(true)
+    expect(takesPaste({ fileCount: 2, text: '' })).toBe(true)
+  })
+
+  it('is the ordinary paste it always was when there is text, even with a picture beside it', () => {
+    expect(takesPaste({ fileCount: 0, text: 'hello' })).toBe(false)
+    expect(takesPaste({ fileCount: 1, text: 'copied from a word processor' })).toBe(false)
+    expect(takesPaste({ fileCount: 0, text: '' })).toBe(false)
+  })
+})
+
+describe('the local ids a body names', () => {
+  it('are found once each, in order, only as a whole link target', () => {
+    const body = '![a](alayashiki-file:local-1) [b](alayashiki-file:local-2) ![a](alayashiki-file:local-1) alayashiki-file:local-3'
+    expect(localIdsIn(body)).toEqual(['local-1', 'local-2'])
+  })
+
+  it('are replaced with the uploaded id everywhere, and only that id', () => {
+    const body = '![a](alayashiki-file:local-1) [b](alayashiki-file:local-12) [a](alayashiki-file:local-1)'
+    expect(replaceLocalId(body, 'local-1', ID_A)).toBe(
+      `![a](alayashiki-file:${ID_A}) [b](alayashiki-file:local-12) [a](alayashiki-file:${ID_A})`,
+    )
+  })
+
+  it('are pending when the editor holds the file, and lost when it does not', () => {
+    const file = pdf()
+    const state = queueState('[a](alayashiki-file:local-1) [b](alayashiki-file:local-2)', new Map([['local-1', file]]))
+    expect(state).toEqual({ pending: [['local-1', file]], lost: ['local-2'] })
+  })
+})
+
+describe('saving with files (an existing page)', () => {
+  const body = 'text\n![a.png](alayashiki-file:local-1)\n[b.pdf](alayashiki-file:local-2)'
+  const a = png('a.png')
+  const b = pdf('b.pdf')
+
+  it('uploads each linked file, swaps in its id as it lands, and leaves nothing queued', async () => {
+    const uploaded: string[] = []
+    const landed: [string, string][] = []
+    const attached = await attachQueued({
+      content: body,
+      queue: new Map([
+        ['local-1', a],
+        ['local-2', b],
+      ]),
+      upload: async (file): Promise<FileUpload> => {
+        uploaded.push(file.name)
+        return { kind: 'uploaded', fileId: file === a ? ID_A : ID_B }
+      },
+      onUploaded: (localId, fileId) => landed.push([localId, fileId]),
+    })
+    expect(uploaded).toEqual(['a.png', 'b.pdf'])
+    expect(landed).toEqual([
+      ['local-1', ID_A],
+      ['local-2', ID_B],
+    ])
+    expect(attached).toEqual({
+      content: `text\n![a.png](alayashiki-file:${ID_A})\n[b.pdf](alayashiki-file:${ID_B})`,
+      queue: new Map(),
+      failures: [],
+    })
+
+    // One write, with the ids: what the edit screen sends next.
+    const opened: Fields = { content: 'text', title: 'T', type: 'document', status: 'active' }
+    const args = editArguments({
+      pageId: 'p',
+      expectedRevisionId: 'r1',
+      opened,
+      draft: { ...opened, content: attached.content },
+      summary: '',
+      resolves: [],
+    })
+    expect(args?.content).toBe(attached.content)
+    expect(args?.content).not.toMatch(/local-/)
+  })
+
+  it('keeps what landed and only the failed file queued when one fails, and retrying sends only that one', async () => {
+    const queue = new Map([
+      ['local-1', a],
+      ['local-2', b],
+    ])
+    const first = await attachQueued({
+      content: body,
+      queue,
+      upload: async (file) =>
+        file === a ? { kind: 'uploaded', fileId: ID_A } : { kind: 'failed', message: 'did not go through (403)' },
+    })
+    expect(first.content).toBe(`text\n![a.png](alayashiki-file:${ID_A})\n[b.pdf](alayashiki-file:local-2)`)
+    expect([...first.queue.keys()]).toEqual(['local-2'])
+    expect(first.failures).toEqual([{ localId: 'local-2', name: 'b.pdf', message: 'did not go through (403)' }])
+
+    const retried: string[] = []
+    const second = await attachQueued({
+      content: first.content,
+      queue: first.queue,
+      upload: async (file) => {
+        retried.push(file.name)
+        return { kind: 'uploaded', fileId: ID_B }
+      },
+    })
+    expect(retried).toEqual(['b.pdf'])
+    expect(second.failures).toEqual([])
+    expect(second.content).toBe(`text\n![a.png](alayashiki-file:${ID_A})\n[b.pdf](alayashiki-file:${ID_B})`)
+  })
+
+  it('does not upload a file whose placeholder was deleted, and drops it from the queue', async () => {
+    const uploaded: string[] = []
+    const attached = await attachQueued({
+      content: 'only [b.pdf](alayashiki-file:local-2)',
+      queue: new Map([
+        ['local-1', a],
+        ['local-2', b],
+      ]),
+      upload: async (file) => {
+        uploaded.push(file.name)
+        return { kind: 'uploaded', fileId: ID_B }
+      },
+    })
+    expect(uploaded).toEqual(['b.pdf'])
+    expect(attached.queue.size).toBe(0)
+  })
+
+  it('takes an upload that throws as a failure', async () => {
+    const attached = await attachQueued({
+      content: body,
+      queue: new Map([['local-1', a]]),
+      upload: async () => {
+        throw new Error('Failed to fetch')
+      },
+    })
+    expect(attached.failures).toEqual([{ localId: 'local-1', name: 'a.png', message: 'Failed to fetch' }])
+    expect(attached.content).toBe(body)
+  })
+
+  it('has no more than the limit out at once', async () => {
+    const files = Array.from({ length: 7 }, (_, i) => pdf(`${i}.pdf`))
+    const content = files.map((_, i) => `[${i}](alayashiki-file:local-${i})`).join('\n')
+    let out = 0
+    let most = 0
+    await attachQueued({
+      content,
+      queue: new Map(files.map((file, i) => [`local-${i}`, file])),
+      limit: 3,
+      upload: async () => {
+        out += 1
+        most = Math.max(most, out)
+        await new Promise((resolve) => setTimeout(resolve, 1))
+        out -= 1
+        return { kind: 'uploaded', fileId: ID_A }
+      },
+    })
+    expect(most).toBe(3)
+  })
+})
+
+describe('creating a page with files', () => {
+  const fields: Fields = {
+    content: 'intro\n![a.png](alayashiki-file:local-1)',
+    title: 'New',
+    type: 'document',
+    status: 'active',
+  }
+  const queue = new Map([['local-1', png('a.png')]])
+
+  it('uploads to the page just created, then saves it once more over that version with the ids', async () => {
+    const edits: EditArguments[] = []
+    const outcome = await attachAfterCreate({
+      pageId: 'p1',
+      revisionId: 'r1',
+      fields,
+      queue,
+      upload: async () => ({ kind: 'uploaded', fileId: ID_A }),
+      edit: async (edit) => {
+        edits.push(edit)
+        return null
+      },
+    })
+    expect(outcome).toEqual({ kind: 'done' })
+    expect(edits).toEqual([
+      { pageId: 'p1', expectedRevisionId: 'r1', content: `intro\n![a.png](alayashiki-file:${ID_A})` },
+    ])
+  })
+
+  it('hands the body and the files that failed to the edit screen, and writes nothing more', async () => {
+    let edited = false
+    const outcome = await attachAfterCreate({
+      pageId: 'p1',
+      revisionId: 'r1',
+      fields,
+      queue,
+      upload: async () => ({ kind: 'failed', message: 'invalid: too large' }),
+      edit: async () => {
+        edited = true
+        return null
+      },
+    })
+    expect(edited).toBe(false)
+    if (outcome.kind !== 'handover') throw new Error(outcome.kind)
+    expect(outcome.handover).toEqual({
+      pageId: 'p1',
+      revisionId: 'r1',
+      content: fields.content,
+      files: queue,
+      failures: [{ localId: 'local-1', name: 'a.png', message: 'invalid: too large' }],
+      error: null,
+    })
+  })
+
+  it('hands over the body with the ids when only the edit after the uploads failed', async () => {
+    const outcome = await attachAfterCreate({
+      pageId: 'p1',
+      revisionId: 'r1',
+      fields,
+      queue,
+      upload: async () => ({ kind: 'uploaded', fileId: ID_A }),
+      edit: async () => 'Network error',
+    })
+    if (outcome.kind !== 'handover') throw new Error(outcome.kind)
+    expect(outcome.handover.content).toBe(`intro\n![a.png](alayashiki-file:${ID_A})`)
+    expect(outcome.handover.files.size).toBe(0)
+    expect(outcome.handover.error).toBe('Network error')
+  })
+
+  it('is taken by the edit screen once', () => {
+    handOver({ pageId: 'p9', revisionId: 'r1', content: 'x', files: new Map(), failures: [], error: null })
+    expect(takeHandover('other')).toBeUndefined()
+    expect(takeHandover('p9')?.content).toBe('x')
+    expect(takeHandover('p9')).toBeUndefined()
+  })
+})

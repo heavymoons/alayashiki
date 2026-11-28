@@ -30,12 +30,65 @@ import { Byline } from './byline-view'
 import { client } from './client'
 import { formatMoment } from './dates'
 import { appendFiles, browserUploadHeaders, fileLinkText, formatSize } from './file-links'
+import { uploadName, type FileUpload } from './editor-files'
 import { sendFile } from './file-upload'
-import type { PageUpload, UploadOutcome } from './file-upload'
+import type { PageUpload, UploadOutcome, UploadSteps } from './file-upload'
 import { openFile } from './file-view'
 import { useLocale, useT } from './locale'
 
 export type PageFile = NonNullable<Schema['PageFileSummary']['type']>
+
+/** The three steps of uploading one file to a page, as `sendFile` takes them. */
+export const uploadSteps = (pageId: string, file: File, name: string): UploadSteps => ({
+  request: () =>
+    client.mutations.requestFileUpload({
+      pageId,
+      name,
+      ...(file.type ? { contentType: file.type } : {}),
+      sizeBytes: file.size,
+    }),
+  put: (uploadUrl, uploadHeaders) =>
+    fetch(uploadUrl, {
+      method: 'PUT',
+      headers: browserUploadHeaders(uploadHeaders),
+      body: file,
+    }),
+  // Asked so the server sees the bytes and marks the file ready; the
+  // URL in the answer is not wanted here and is dropped.
+  confirm: (fileId) => client.queries.fileUrl({ fileId }),
+})
+
+/**
+ * A file an editor queued (#268), uploaded to the page it is saved on: the id
+ * it was stored as, or why it was not.
+ *
+ * `sendFile`'s line is the one that counts here too. Once the bytes are sent
+ * the file is the page's, so its id goes into the body even when hearing back
+ * from `fileUrl` failed — the file stays "not uploaded yet" until the next
+ * `fileUrl` sees the bytes, and drawing the body asks for one.
+ */
+export const uploadQueuedFile = async (
+  pageId: string,
+  file: File,
+  words: { uploadFailed: string; unconfirmed: string },
+): Promise<FileUpload> => {
+  const steps = uploadSteps(pageId, file, uploadName(file))
+  let fileId: string | undefined
+  const outcome = await sendFile(
+    {
+      ...steps,
+      request: async () => {
+        const requested = await steps.request()
+        fileId = requested.data?.fileId
+        return requested
+      },
+    },
+    words,
+  )
+  if (outcome.kind === 'stopped') return { kind: 'failed', message: outcome.message }
+  if (!fileId) return { kind: 'failed', message: words.uploadFailed }
+  return { kind: 'uploaded', fileId }
+}
 
 export const PageFiles = ({
   pageId,
@@ -139,27 +192,10 @@ export const PageFiles = ({
     try {
       if (file.size === 0) return finished({ kind: 'stopped', message: t('files.empty') })
       if (file.size > MAX_PAGE_FILE_BYTES) return finished({ kind: 'stopped', message: t('files.tooLarge') })
-      const outcome = await sendFile(
-        {
-          request: () =>
-            client.mutations.requestFileUpload({
-              pageId,
-              name: file.name,
-              ...(file.type ? { contentType: file.type } : {}),
-              sizeBytes: file.size,
-            }),
-          put: (uploadUrl, uploadHeaders) =>
-            fetch(uploadUrl, {
-              method: 'PUT',
-              headers: browserUploadHeaders(uploadHeaders),
-              body: file,
-            }),
-          // Asked so the server sees the bytes and marks the file ready; the
-          // URL in the answer is not wanted here and is dropped.
-          confirm: (fileId) => client.queries.fileUrl({ fileId }),
-        },
-        { uploadFailed: t('files.uploadFailed'), unconfirmed: t('files.unconfirmed') },
-      )
+      const outcome = await sendFile(uploadSteps(pageId, file, file.name), {
+        uploadFailed: t('files.uploadFailed'),
+        unconfirmed: t('files.unconfirmed'),
+      })
       // Handed to the page, whatever it was: a read of the page may have taken
       // this section down while the file was going up (#208, #209 review).
       finished(outcome)

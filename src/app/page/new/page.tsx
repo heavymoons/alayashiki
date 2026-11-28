@@ -17,10 +17,12 @@ import {
   type PageType,
   type StoredDraft,
 } from '@/lib/edit'
+import { attachAfterCreate, handOver, queueState, type FileQueue } from '@/lib/editor-files'
 import { GuardedLink, useLeaveGuard } from '@/lib/leave-guard'
 import { useLocale, useT } from '@/lib/locale'
 import { PageEditor } from '@/lib/page-editor'
-import { pageHref, refusalOf } from '@/lib/pages'
+import { uploadQueuedFile } from '@/lib/page-files'
+import { editHref, pageHref, refusalOf } from '@/lib/pages'
 import { templateSkeleton, templateTitles } from '@/lib/template'
 import { useViewer } from '@/lib/viewer'
 
@@ -65,9 +67,15 @@ const NewPageBody = () => {
   /** The template could not be read, so the page starts empty instead of from it. */
   const [templateUnread, setTemplateUnread] = useState(false)
   const opened = useRef(0)
+  /**
+   * Files dropped into the body (#268), held until Create: the page they are
+   * uploaded to does not exist before then, and leaving creates nothing.
+   */
+  const [queue, setQueue] = useState<FileQueue<File>>(new Map())
 
   const check = base && draft ? checkDraft({ base, draft, summary, creating: true }) : null
-  const release = useLeaveGuard(Boolean(check?.dirty))
+  const pending = draft ? queueState(draft.content, queue).pending : []
+  const release = useLeaveGuard(Boolean(check?.dirty) || pending.length > 0)
 
   useEffect(() => {
     if (!viewer) return
@@ -81,6 +89,7 @@ const NewPageBody = () => {
     setError(null)
     setTaken(null)
     setTemplateUnread(false)
+    setQueue(new Map())
 
     void (async () => {
       // Starting empty is the fallback either way. A template that is not there
@@ -171,9 +180,52 @@ const NewPageBody = () => {
         setTaken({ title: draft.title, pageId: existing.data?.pageId ?? null })
         return
       }
+      if (pending.length === 0) {
+        release()
+        dropDraft(sessionDrafts(), key)
+        router.push(pageHref({ by: 'id', pageId: data.pageId }))
+        return
+      }
+      // The page exists now, so its files can be uploaded to it, and the body
+      // saved once more with their ids (#268). Whatever happens from here, the
+      // page is not created again: a failure carries on on its edit screen.
+      const created: Fields = { ...draft, status: 'active' }
+      const outcome = await attachAfterCreate({
+        pageId: data.pageId,
+        revisionId: data.revisionId,
+        fields: created,
+        queue: new Map(pending),
+        upload: (file) =>
+          uploadQueuedFile(data.pageId, file, { uploadFailed: t('files.uploadFailed'), unconfirmed: t('files.unconfirmed') }),
+        edit: async (edit) => {
+          const saved = await client.mutations.writePage(edit)
+          if (saved.errors?.length || !saved.data) {
+            console.error('writePage with the new page’s files failed', saved.errors)
+            return saved.errors?.[0]?.message ?? 'writePage answered nothing'
+          }
+          return null
+        },
+      })
+      if (!current()) return
       release()
       dropDraft(sessionDrafts(), key)
-      router.push(pageHref({ by: 'id', pageId: data.pageId }))
+      if (outcome.kind === 'done') {
+        router.push(pageHref({ by: 'id', pageId: data.pageId }))
+        return
+      }
+      // The text goes where the edit screen keeps a draft, so a reload keeps
+      // it; the files go in memory, which only this tab's navigation keeps.
+      const { handover } = outcome
+      storeDraft(sessionDrafts(), draftKey({ pageId: data.pageId }), {
+        openedRevisionId: data.revisionId,
+        base: created,
+        draft: { ...created, content: handover.content },
+        summary: '',
+        resolves: [],
+        savedAt: new Date().toISOString(),
+      })
+      handOver(handover)
+      router.push(editHref(data.pageId))
     } catch (cause) {
       console.error('writePage threw', cause)
       if (current()) setError(cause instanceof Error ? cause.message : 'writePage failed')
@@ -227,6 +279,11 @@ const NewPageBody = () => {
           check={check}
           showStatus={false}
           disabled={busy || Boolean(offer)}
+          files={queue}
+          onAddFiles={(content, added) => {
+            setDraft({ ...draft, content })
+            setQueue((before) => new Map([...before, ...added]))
+          }}
         />
         {taken ? (
           <p className="error">

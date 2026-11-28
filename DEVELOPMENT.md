@@ -461,6 +461,17 @@ row and the URLs.
   a button that requests a URL when clicked; nothing is indexed for it. `/page` lists a page's files
   and uploads from the browser directly to the bucket (`connect-src` already allows
   `https://*.amazonaws.com`).
+- **`![alt](alayashiki-file:<fileId>)` shows a file as a picture** (#268), for PNG, JPEG, GIF and
+  WebP by the stored type, never SVG; anything else, and any failure, falls back to the file's
+  button. The screen asks `fileUrl`, fetches the bytes without credentials and draws them from a
+  `blob:` URL, so no signed URL is put in the body or the DOM (`FileImage` in
+  [file-view.tsx](src/lib/file-view.tsx)). Files dropped or pasted into either editor go in at the
+  caret as `alayashiki-file:local-<id>` placeholders and are uploaded only on save
+  ([editor-files.ts](src/lib/editor-files.ts)), so leaving creates nothing. A save whose uploads
+  partly fail writes nothing, but the files that did upload are already on the page. A new page is
+  created first with the placeholders and then saved again with the ids; if that fails, its edit
+  screen takes over the draft and the remaining files. A placeholder saved without its file is
+  shown as "not attached", never as a link.
 - **Only an administrator's purge of one file removes bytes** (#231, `purgePageFile`, the
   `purge_file` tool), and no lifecycle rule covers `files/`. Deleting a page keeps its files' rows
   and bytes; `fileUrl` refuses them with `gone:`. A purge first marks the row in one transaction —

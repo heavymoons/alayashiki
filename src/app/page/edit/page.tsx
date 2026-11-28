@@ -8,6 +8,14 @@ import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { DiffView } from '@/lib/diff-view'
 import {
+  attachQueued,
+  queueState,
+  replaceLocalId,
+  takeHandover,
+  type FileFailure,
+  type FileQueue,
+} from '@/lib/editor-files'
+import {
   checkDraft,
   conflictOf,
   draftKey,
@@ -31,6 +39,7 @@ import { GuardedLink, useLeaveGuard } from '@/lib/leave-guard'
 import { useT } from '@/lib/locale'
 import { Markdown } from '@/lib/markdown'
 import { PageEditor } from '@/lib/page-editor'
+import { uploadQueuedFile } from '@/lib/page-files'
 import { historyHref, pageHref, refusalOf } from '@/lib/pages'
 import { useViewer } from '@/lib/viewer'
 
@@ -109,11 +118,25 @@ const EditBody = () => {
   const [loads, setLoads] = useState(0)
   /** Moved on by every page opened; an answer about an earlier one is dropped. */
   const opened = useRef(0)
+  /** Files dropped into the body and not yet uploaded (#268), by the local id the body names them by. */
+  const [queue, setQueue] = useState<FileQueue<File>>(new Map())
+  /** The files the last save could not upload, and why: nothing was written. */
+  const [fileFailures, setFileFailures] = useState<FileFailure[] | null>(null)
+  /** Opened from a new page whose files did not all attach: said until a save gets them there. */
+  const [afterCreate, setAfterCreate] = useState(false)
 
   const check = editing
     ? checkDraft({ base: editing.base, draft: editing.draft, summary: editing.summary, creating: false })
     : null
-  const release = useLeaveGuard(Boolean(check?.dirty) && notHidden === null)
+  /** The queued files the body still links: what a save uploads, and work that leaving would lose. */
+  const pending = editing ? queueState(editing.draft.content, queue).pending.length : 0
+  // A body whose only change is files still to upload — a new page handed
+  // over with every upload failed — is one Save has something to do for.
+  const canSave = check
+    ? check.canSave ||
+      (pending > 0 && !check.contentOver && !check.summaryOver && check.titleProblem === undefined)
+    : false
+  const release = useLeaveGuard((Boolean(check?.dirty) || pending > 0) && notHidden === null)
 
   useEffect(() => {
     if (!viewer || pageId === '') return
@@ -129,6 +152,9 @@ const EditBody = () => {
     setError(null)
     setConfirmingDelete(false)
     setNotHidden(null)
+    setQueue(new Map())
+    setFileFailures(null)
+    setAfterCreate(false)
 
     void (async () => {
       let first: Awaited<ReturnType<typeof client.queries.readPage>>
@@ -151,15 +177,38 @@ const EditBody = () => {
       }
       const fields = fieldsOf(data)
       setView(data)
-      setEditing({
-        base: fields,
-        baseRevisionId: data.currentRevisionId,
-        draft: fields,
-        summary: '',
-        resolves: [],
-        conflict: null,
-      })
-      setOffer(loadDraft(sessionDrafts(), key))
+      // A new page whose files did not all attach (#268) continues here, with
+      // its body and its files as the new-page screen left them. Taken only by
+      // the read that is still current, so it is not spent by one dropped.
+      const handed = takeHandover<File>(pageId)
+      if (handed) {
+        setQueue(handed.files)
+        setFileFailures(handed.failures.length > 0 ? handed.failures : null)
+        setError(handed.error)
+        setAfterCreate(true)
+      }
+      if (handed && data.currentRevisionId === handed.revisionId) {
+        setEditing({
+          base: fields,
+          baseRevisionId: data.currentRevisionId,
+          draft: { ...fields, content: handed.content },
+          summary: '',
+          resolves: [],
+          conflict: null,
+        })
+      } else {
+        // Somebody wrote in between: the draft kept beside the handover is
+        // offered, and restoring it is the conflict any other draft would be.
+        setEditing({
+          base: fields,
+          baseRevisionId: data.currentRevisionId,
+          draft: fields,
+          summary: '',
+          resolves: [],
+          conflict: null,
+        })
+        setOffer(loadDraft(sessionDrafts(), key))
+      }
 
       // Every open comment, so that any of them can be marked as taken in.
       const found = data.activeComments.filter((comment): comment is Comment => Boolean(comment))
@@ -190,7 +239,9 @@ const EditBody = () => {
   // a stored one is on offer: that would overwrite what is being offered.
   useEffect(() => {
     if (!editing || offer || notHidden) return
-    const dirty = checkDraft({ base: editing.base, draft: editing.draft, summary: editing.summary, creating: false }).dirty
+    const dirty =
+      checkDraft({ base: editing.base, draft: editing.draft, summary: editing.summary, creating: false }).dirty ||
+      queueState(editing.draft.content, queue).pending.length > 0
     if (!dirty) {
       dropDraft(sessionDrafts(), key)
       setUnkept(false)
@@ -205,7 +256,7 @@ const EditBody = () => {
       savedAt: new Date().toISOString(),
     })
     setUnkept(!kept)
-  }, [editing, offer, notHidden, key])
+  }, [editing, offer, notHidden, key, queue])
 
   const restore = () => {
     if (!offer || !view) return
@@ -302,18 +353,64 @@ const EditBody = () => {
   const resolvesOf = (state: Editing) =>
     state.resolves.filter((sk) => comments.some((comment) => comment.commentSk === sk))
 
-  const save = (event: React.FormEvent) => {
-    event.preventDefault()
-    if (!editing || busy || !check?.canSave || editing.conflict) return
+  /**
+   * Uploads the files the body still links (#268), then sends the edit once
+   * with their ids in it — or, when any did not upload, sends nothing.
+   *
+   * Each file that lands is swapped into the draft at once, so the kept draft
+   * and the next attempt both have its id: Save again uploads only the ones
+   * that failed. One that landed is the page's whether or not this edit is
+   * ever saved, and the notice says so.
+   */
+  const submit = async (state: Editing) => {
+    const token = opened.current
+    const current = () => opened.current === token
+    let draft = state.draft
+    if (queueState(draft.content, queue).pending.length > 0) {
+      setBusy(true)
+      setError(null)
+      setFileFailures(null)
+      const attached = await attachQueued({
+        content: draft.content,
+        queue,
+        upload: (file) =>
+          uploadQueuedFile(pageId, file, { uploadFailed: t('files.uploadFailed'), unconfirmed: t('files.unconfirmed') }),
+        onUploaded: (localId, fileId) => {
+          if (!current()) return
+          setEditing((before) =>
+            before
+              ? { ...before, draft: { ...before.draft, content: replaceLocalId(before.draft.content, localId, fileId) } }
+              : before,
+          )
+          setQueue((before) => new Map([...before].filter(([id]) => id !== localId)))
+        },
+      })
+      if (!current()) return
+      setQueue(attached.queue)
+      draft = { ...draft, content: attached.content }
+      if (attached.failures.length > 0) {
+        setFileFailures(attached.failures)
+        setBusy(false)
+        return
+      }
+      setAfterCreate(false)
+    }
     const args = editArguments({
       pageId,
-      expectedRevisionId: editing.baseRevisionId,
-      opened: editing.base,
-      draft: editing.draft,
-      summary: editing.summary,
-      resolves: resolvesOf(editing),
+      expectedRevisionId: state.baseRevisionId,
+      opened: state.base,
+      draft,
+      summary: state.summary,
+      resolves: resolvesOf(state),
     })
-    if (args) void send(args, editing.base, editing.draft)
+    if (args) await send(args, state.base, draft)
+    else setBusy(false)
+  }
+
+  const save = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (!editing || busy || !canSave || editing.conflict) return
+    void submit(editing)
   }
 
   /**
@@ -334,16 +431,8 @@ const EditBody = () => {
       conflict: null,
     }
     setEditing(next)
-    const args = editArguments({
-      pageId,
-      expectedRevisionId: next.baseRevisionId,
-      opened: next.base,
-      draft: next.draft,
-      summary: next.summary,
-      resolves: resolvesOf(next),
-    })
     const valid = checkDraft({ base: next.base, draft: next.draft, summary: next.summary, creating: false })
-    if (args && valid.canSave) void send(args, next.base, next.draft)
+    if (valid.canSave) void submit(next)
   }
 
   const remove = async () => {
@@ -544,6 +633,11 @@ const EditBody = () => {
           check={check}
           showStatus
           disabled={busy || Boolean(offer)}
+          files={queue}
+          onAddFiles={(content, added) => {
+            updateDraft({ ...editing.draft, content })
+            setQueue((before) => new Map([...before, ...added]))
+          }}
         />
 
         {comments.length > 0 ? (
@@ -570,10 +664,28 @@ const EditBody = () => {
           </fieldset>
         ) : null}
 
-        {check.changed.length === 0 && !conflict ? <p className="hint">{t('edit.nothingChanged')}</p> : null}
+        {check.changed.length === 0 && pending === 0 && !conflict ? (
+          <p className="hint">{t('edit.nothingChanged')}</p>
+        ) : null}
+        {/* After a new page's handover the page was saved once, so "nothing was saved" would be untrue. */}
+        {afterCreate ? <p className="error">{t('edit.filesAfterCreate')}</p> : null}
+        {fileFailures ? (
+          <div className="error">
+            {afterCreate ? null : <p>{t('edit.filesNotSaved')}</p>}
+            <ul>
+              {fileFailures.map((one) => (
+                <li key={one.localId}>
+                  {t('edit.fileUploadFailed')
+                    .replace('{name}', () => one.name)
+                    .replace('{reason}', () => one.message)}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
         {error ? <p className="error">{error}</p> : null}
         {conflict ? null : (
-          <button type="submit" disabled={busy || !check.canSave || Boolean(offer)}>
+          <button type="submit" disabled={busy || !canSave || Boolean(offer)}>
             {busy ? t('edit.saving') : t('common.save')}
           </button>
         )}
