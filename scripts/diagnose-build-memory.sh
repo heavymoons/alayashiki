@@ -4,6 +4,9 @@ set -u
 set +x
 unset NODE_OPTIONS
 node -e 'console.log("[memory] Node heap limit bytes:", require("node:v8").getHeapStatistics().heap_size_limit)'
+for path in /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory/memory.usage_in_bytes /sys/fs/cgroup/memory/memory.max_usage_in_bytes; do
+  if [ -r "$path" ]; then printf '[memory] before build %s=%s\n' "$path" "$(cat "$path")"; fi
+done
 pnpm build &
 build_pid=$!
 (
