@@ -12,7 +12,7 @@ if [ -r /sys/fs/cgroup/memory/memory.stat ]; then
 fi
 du -sh node_modules .next/cache 2>/dev/null | sed 's/^/[memory] directory /' || true
 df -h /tmp . | sed 's/^/[memory] filesystem /'
-pnpm build &
+pnpm build --experimental-debug-memory-usage &
 build_pid=$!
 (
   while kill -0 "$build_pid" 2>/dev/null; do
