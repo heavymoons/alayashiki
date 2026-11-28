@@ -493,7 +493,10 @@ each starting page of the version you deployed, in English or Japanese (`/starte
 only the text bundled with the app and writes nothing; the same text is in `amplify/shared/seeds/`
 (Japanese) and `amplify/shared/seeds/en/` (English). To adopt any of it, compare it with your own
 page, copy what fits, and edit your page against the revision you read — or ask an agent to propose
-the change and edit only what you agree to.
+the change and edit only what you agree to. An agent reads the same sample with the read-only MCP tool
+`starter_pages`: without a title it lists each language's titles with a line on each, and with one it
+returns that page's Markdown. It says the sample is an example that this workspace's own pages take
+precedence over, and it changes no page.
 
 What changed, and when:
 

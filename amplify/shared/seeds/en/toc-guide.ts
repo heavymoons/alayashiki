@@ -34,7 +34,7 @@ One way to keep rough notes out of the contents without losing them. Change it t
 - **Notes go on the subject first.** Progress, findings not yet settled and other working notes go as comments on the subject's document (\`comment_on_page\`), where whoever reads that document sees them.
 - **A notes page only when there is no subject yet.** Title it \`Notes:<topic>\`, link it in its body to the keyword of what it is about, and do not list it in Home or an index: it is found by that keyword (\`pages_linking\`).
   - Why: Home and the indexes are where people look for what is current, and notes listed there crowd it out.
-- **Fold them in when reviewing**, or when a page's comments have run past its body (\`pagesPastBody\` in \`survey_wiki\`). Write what has settled into the document's body and, in the same edit, hide the comments it came from (\`resolvesComments\` on \`write_page\`). A notes page whose subject has grown becomes a document or a line in an index; one that is finished is made inactive. Move it; do not delete it.
+- **Fold them in when reviewing**, or when comments have piled up since the body was last updated (\`pagesPastBody\` in \`survey_wiki\`). Write what has settled into the document's body and, in the same edit, hide the comments it came from (\`resolvesComments\` on \`write_page\`). A notes page whose subject has grown becomes a document or a line in an index; one that is finished is made inactive. Move it; do not delete it.
 - **Older material stays reachable.** Hidden comments and earlier versions stay in the history (\`page_history\`), and an inactive page is still found by its title and its keywords.
 
 ## Reviewing
