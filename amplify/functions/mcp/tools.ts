@@ -13,7 +13,9 @@ import {
 import { FILE_LINK_SCHEME } from '../../shared/files'
 import { aboutText } from '../../shared/guidance'
 import type { WorkspaceIdentity } from '../../shared/guidance'
+import { SUPPORTED_LOCALES } from '../../shared/decisions'
 import { callAppSync } from './appsync'
+import { starterPages } from './starter'
 
 export type ToolContext = { actorId: string; agent: string }
 
@@ -830,7 +832,8 @@ export const tools: Tool[] = [
       'someone asks for the wiki to be reorganised, or when these numbers suggest offering to, and edit only ' +
       'what they agree to. pagesPastBody, the pages whose comments ran past their body, reads a bounded part ' +
       'at a time: when it carries a cursor, pass it back as pastBodyCursor for the rest — that call answers ' +
-      'with that indicator alone. ' +
+      'with that indicator alone. starter_pages shows the sample pages a new workspace starts with now, to ' +
+      'compare against when members ask. ' +
       REFUSALS,
     inputSchema: {
       type: 'object',
@@ -847,6 +850,30 @@ export const tools: Tool[] = [
         actorId: ctx.actorId,
         ...(typeof args.pastBodyCursor === 'string' ? { pastBodyCursor: args.pastBodyCursor } : {}),
       }),
+  },
+  {
+    name: 'starter_pages',
+    description:
+      'The sample pages a new workspace starts with, as this version of alayashiki bundles them, in English (en) ' +
+      'and Japanese (ja): an adaptable example, not this workspace\'s rules. This workspace\'s own Home and ' +
+      'pages take precedence over them. Without title it lists each set\'s titles, each with one line on what ' +
+      'the page is and its size, and no bodies; with title, one of those titles in either language, it returns ' +
+      'that page\'s Markdown. lang chooses the set: English by default, or the language the title belongs to. ' +
+      'Use it only when members want to compare their pages with the sample or adopt part of it: propose the ' +
+      'change, and edit only what they agree to, with write_page against the revision you read. Nothing here ' +
+      'changes any page, and seeding never writes over one. ' +
+      REFUSALS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        lang: { type: 'string', enum: [...SUPPORTED_LOCALES], description: 'Which set: en or ja.' },
+        title: { type: 'string', description: 'A starter page title, for its Markdown. Omit for the list.' },
+      },
+    },
+    readOnly: true,
+    // Served from the text bundled with this function: no data API call, so
+    // nothing to grant and nothing written (`starter.ts`).
+    handler: async (args) => starterPages(args),
   },
   {
     name: 'list_keywords',

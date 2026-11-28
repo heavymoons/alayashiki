@@ -487,6 +487,27 @@ an agent:
 Nothing depends on it. The `Template:主題` change that came with it (asking for a source, the date
 checked and whether it was confirmed) is likewise optional.
 
+**To see what new workspaces start with now, open `/starter`** (in the menu, "Starter pages"). It shows
+each starting page of the version you deployed, in English or Japanese (`/starter?lang=en`,
+`/starter?lang=ja`; it opens in your own language), drawn as a page and as Markdown to copy. It reads
+only the text bundled with the app and writes nothing; the same text is in `amplify/shared/seeds/`
+(Japanese) and `amplify/shared/seeds/en/` (English). To adopt any of it, compare it with your own
+page, copy what fits, and edit your page against the revision you read — or ask an agent to propose
+the change and edit only what you agree to. An agent reads the same sample with the read-only MCP tool
+`starter_pages`: without a title it lists each language's titles with a line on each, and with one it
+returns that page's Markdown. It says the sample is an example that this workspace's own pages take
+precedence over, and it changes no page.
+
+What changed, and when:
+
+- [#270](https://github.com/heavymoons/alayashiki/issues/270): `Home` gives one example of where
+  working notes go — as comments on the subject's document, or, when there is no subject yet, on a
+  notes page such as `Notes:<topic>` (`メモ:<主題>`) kept out of the contents — to be folded into the
+  document later. `Growing the contents` (`目次の育て方`) has a new section, "Work notes" (`作業メモ`),
+  on where notes go, folding them in during a review (`resolvesComments` on `write_page`, making a
+  finished notes page inactive rather than deleting it), and how older material stays reachable.
+  Both are examples to adapt; nothing on the server reads them.
+
 ### Upgrading to the page model
 
 From the release that switches the MCP tools to pages (#127), **data in the old object model can no

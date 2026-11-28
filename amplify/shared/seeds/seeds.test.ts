@@ -223,3 +223,61 @@ describe('the Japanese seed pages', () => {
     expect(rules.content).toContain('コメントの中のリンクは索引されません。')
   })
 })
+
+/**
+ * Where working notes go, and how they are folded in (#270), said the same way
+ * in both languages: in Home as one example among the ways to use it — never
+ * as an entry of the contents — and in the guide as a section of its own that
+ * says it is one way. The notes page is named in code, so its example title
+ * links nothing and no workspace starts with it wanted.
+ */
+describe.each([
+  { locale: 'en', ways: '## Ways to use it', contents: '## Contents', section: '## Work notes', notes: '`Notes:<topic>`', oneWay: /One way/, guide: 'Growing the contents' },
+  { locale: 'ja', ways: '## 使い方の例', contents: '## 目次', section: '## 作業メモ', notes: '`メモ:<主題>`', oneWay: /一例/, guide: '目次の育て方' },
+] as const)('the work-notes guidance in $locale (#270)', ({ locale, ways, contents, section, notes, oneWay, guide }) => {
+  const set = SEED_SETS[locale]
+  const home = set[0]!.content
+  const toc = set.find((page) => page.title === guide)!.content
+  const sectionOf = (content: string, heading: string) => content.split(`${heading}\n`)[1]!.split('\n## ')[0]!
+
+  it('gives Home one example of where notes go, among the ways to use it and not in the contents', () => {
+    const example = sectionOf(home, ways).split('\n').filter((line) => line.includes(notes))
+    expect(example).toHaveLength(1)
+    expect(sectionOf(home, contents)).not.toContain(notes)
+  })
+
+  it('gives the guide a section on notes that calls itself one way, sitting where the guide still leads to it', () => {
+    expect(toc).toContain(`${section}\n`)
+    const body = sectionOf(toc, section)
+    expect(body.split('\n').find((line) => line.trim() !== '')).toMatch(oneWay)
+    expect(body).toContain(notes)
+    // Comments first, folding in with resolvesComments, inactive rather than deleted, history kept.
+    for (const code of ['`comment_on_page`', '`pages_linking`', '`resolvesComments`', '`write_page`', '`page_history`', '`pagesPastBody`', '`survey_wiki`']) {
+      expect(body).toContain(code)
+    }
+    expect(body).toContain('inactive')
+    // The Shape section's line about records points at it rather than saying it again.
+    expect(sectionOf(toc, locale === 'en' ? '## Shape' : '## 形')).toContain(locale === 'en' ? '"Work notes"' : '「作業メモ」')
+  })
+
+  it('names the notes page in code only, so it links nothing', () => {
+    const prefix = normalizeName(notes.slice(1, notes.indexOf(':') + 1))
+    for (const content of [home, toc]) {
+      expect(extractKeywords(content).filter((keyword) => keyword.startsWith(prefix))).toEqual([])
+    }
+  })
+})
+
+describe('the work-notes guidance in both languages (#270)', () => {
+  it('sits at the same place in the guide', () => {
+    const headings = (content: string) => content.split('\n').filter((line) => line.startsWith('## '))
+    const en = headings(EN[5]!.content)
+    const ja = headings(JA[5]!.content)
+    expect(en.indexOf('## Work notes')).toBeGreaterThan(-1)
+    expect(en.indexOf('## Work notes')).toBe(ja.indexOf('## 作業メモ'))
+  })
+
+  it('keeps Home short in both, with the example in', () => {
+    for (const set of [EN, JA]) expect(utf8ByteLength(set[0]!.content)).toBeLessThan(3 * 1024)
+  })
+})
