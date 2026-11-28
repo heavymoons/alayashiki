@@ -1,0 +1,17 @@
+<!doctype html>
+<!--
+  The frame Mermaid diagrams are drawn in (#253). It is embedded sandboxed
+  without allow-same-origin and served with `sandbox allow-scripts` in its own
+  policy, so it runs in an opaque origin either way. No inline script: the
+  policy allows only scripts from this server. See src/lib/diagram.ts.
+-->
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>diagram renderer</title>
+  </head>
+  <body>
+    <script src="/diagram/mermaid.min.js"></script>
+    <script src="/diagram/frame.js"></script>
+  </body>
+</html>

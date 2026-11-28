@@ -12,6 +12,8 @@
 import type { ReactNode } from 'react'
 
 import { issueKeyword, normalizeName } from '../../amplify/shared/keys'
+import { isMermaidInfo } from './diagram'
+import { MermaidDiagram } from './diagram-view'
 import { linkTargetAt } from './file-links'
 import { FileLink } from './file-view'
 // A link in a preview leaves the edit it previews: it asks first, as the header does.
@@ -288,7 +290,7 @@ export const inline = (
  */
 const FENCE = /^ {0,3}(`{3,}|~{3,})/
 
-type Block = { kind: 'code'; code: string } | { kind: 'text'; text: string }
+type Block = { kind: 'code'; code: string } | { kind: 'diagram'; source: string } | { kind: 'text'; text: string }
 
 /**
  * The body as blocks: fenced code, and between fences, text cut at blank lines.
@@ -301,7 +303,15 @@ const blocksOf = (text: string): Block[] => {
   const blocks: Block[] = []
   let prose: string[] = []
   let code: string[] = []
-  let open: { char: string; length: number } | undefined
+  let open: { char: string; length: number; diagram: boolean } | undefined
+
+  // A fence whose info string names Mermaid is a diagram (#253), and every
+  // other fence is the code block it always was. Only the drawing differs: the
+  // index reads both as code, so a `[[...]]` in a diagram links nothing.
+  const endCode = () => {
+    const body = code.join('\n')
+    blocks.push(open?.diagram ? { kind: 'diagram', source: body } : { kind: 'code', code: body })
+  }
 
   const endProse = () => {
     if (prose.length === 0) return
@@ -318,7 +328,7 @@ const blocksOf = (text: string): Block[] => {
         fence[1]!.length >= open.length &&
         line.slice(fence[0].length).trim() === ''
       ) {
-        blocks.push({ kind: 'code', code: code.join('\n') })
+        endCode()
         open = undefined
         code = []
       } else {
@@ -328,12 +338,16 @@ const blocksOf = (text: string): Block[] => {
     }
     if (fence) {
       endProse()
-      open = { char: fence[1]![0]!, length: fence[1]!.length }
+      open = {
+        char: fence[1]![0]!,
+        length: fence[1]!.length,
+        diagram: isMermaidInfo(line.slice(fence[0].length)),
+      }
       continue
     }
     prose.push(line)
   }
-  if (open) blocks.push({ kind: 'code', code: code.join('\n') })
+  if (open) endCode()
   endProse()
   return blocks
 }
@@ -424,6 +438,7 @@ export const Markdown = ({
     <div className="prose">
       {blocks.flatMap((entry, i) => {
         if (entry.kind === 'code') return [<pre key={i}>{entry.code}</pre>]
+        if (entry.kind === 'diagram') return [<MermaidDiagram key={i} source={entry.source} />]
         return segmentsOf(entry.text).map((segment, s) => {
           const key = `${i}-${s}`
           if (segment.kind === 'heading') {

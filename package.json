@@ -9,10 +9,10 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "next build",
+    "build": "node scripts/vendor-mermaid.mjs && next build",
     "ddb:start": "docker run -d --rm --name alayashiki-ddb -p 8123:8000 amazon/dynamodb-local@sha256:ff89bd48ff32cd8d9be5fee8873b65b8854dc408f1afe881be6eb00247bc0dab -jar DynamoDBLocal.jar -inMemory -sharedDb",
     "ddb:stop": "docker rm -f alayashiki-ddb",
-    "dev": "next dev",
+    "dev": "node scripts/vendor-mermaid.mjs && next dev",
     "docs:agents": "tsx scripts/write-agents-block.ts",
     "export:verify": "tsx scripts/export-verify.ts",
     "lint": "eslint . && tsc --noEmit",
@@ -28,6 +28,7 @@
   "dependencies": {
     "@aws-amplify/adapter-nextjs": "^1.7.3",
     "aws-amplify": "^6.17.0",
+    "mermaid": "^11.17.2",
     "next": "^16.4.6",
     "react": "^19.2.6",
     "react-dom": "^19.2.6"

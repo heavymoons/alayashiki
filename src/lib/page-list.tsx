@@ -6,6 +6,7 @@ import type { Schema } from '../../amplify/data/resource'
 import { formatMoment } from './dates'
 import { formatSize } from './list-view'
 import { useLocale, useT } from './locale'
+import { readableSnippet } from './page-snippet'
 import { pageHref } from './pages'
 
 export type PageSummary = NonNullable<Schema['PageSummary']['type']>
@@ -24,29 +25,33 @@ export const PageRows = ({ pages }: { pages: readonly PageSummary[] }) => {
     // The title's link covers its row (`.pages .title::after`): the whole row is
     // the thing to press, and still one stop for a keyboard.
     <ul className="notes pages">
-      {pages.map((page) => (
-        <li key={page.pageId}>
-          <div className="row wrap">
-            <Link href={pageHref({ by: 'id', pageId: page.pageId })} className="title">
-              {page.type === 'issue' && page.issueNumber ? <span className="number">#{page.issueNumber}</span> : null}
-              {page.title}
-            </Link>
-            <span className={`badge ${page.status}`}>{page.type}</span>
-            {page.status !== 'active' ? <span className="badge">{page.status}</span> : null}
-            {page.deleted ? <span className="badge gone">{t('pages.deleted')}</span> : null}
-          </div>
-          {page.snippet ? <p className="hint snippet">{page.snippet}</p> : null}
-          <div className="row wrap hint">
-            <time>{formatMoment(page.updatedAt, locale)}</time>
-            <span>{formatSize(page.contentBytes, { bytes: t('pages.bytes'), kilobytes: t('pages.kilobytes') })}</span>
-            {page.activeCommentCount > 0 ? (
-              <span>
-                {page.activeCommentCount} {t('page.commentCount')}
-              </span>
-            ) : null}
-          </div>
-        </li>
-      ))}
+      {pages.map((page) => {
+        // The snippet as words rather than markup (#254); what is stored is unchanged.
+        const snippet = page.snippet ? readableSnippet(page.snippet) : ''
+        return (
+          <li key={page.pageId}>
+            <div className="row wrap">
+              <Link href={pageHref({ by: 'id', pageId: page.pageId })} className="title">
+                {page.type === 'issue' && page.issueNumber ? <span className="number">#{page.issueNumber}</span> : null}
+                {page.title}
+              </Link>
+              <span className={`badge ${page.status}`}>{page.type}</span>
+              {page.status !== 'active' ? <span className="badge">{page.status}</span> : null}
+              {page.deleted ? <span className="badge gone">{t('pages.deleted')}</span> : null}
+            </div>
+            {snippet ? <p className="hint snippet">{snippet}</p> : null}
+            <div className="row wrap hint">
+              <time>{formatMoment(page.updatedAt, locale)}</time>
+              <span>{formatSize(page.contentBytes, { bytes: t('pages.bytes'), kilobytes: t('pages.kilobytes') })}</span>
+              {page.activeCommentCount > 0 ? (
+                <span>
+                  {page.activeCommentCount} {t('page.commentCount')}
+                </span>
+              ) : null}
+            </div>
+          </li>
+        )
+      })}
     </ul>
   )
 }

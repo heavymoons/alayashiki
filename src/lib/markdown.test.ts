@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 
 import { normalizeName } from '../../amplify/shared/keys'
 import { extractKeywords } from '../../amplify/shared/wikitext'
+import { MermaidDiagram } from './diagram-view'
 import { inline, Markdown } from './markdown'
 
 /**
@@ -533,5 +534,62 @@ describe('how a block of text is drawn', () => {
 
   it('leaves a heading inside a code block alone', () => {
     expect(shapeOf('```\n## not a heading\n- nor a list\n```')).toEqual([['pre', '## not a heading\n- nor a list']])
+  })
+})
+
+/**
+ * Mermaid fences (#253): drawn by `MermaidDiagram`, every other fence as the
+ * `<pre>` it always was. The diagram component is only named here, never
+ * rendered — it is an element whose `type` is that component and whose
+ * `source` is the fence's body, untouched.
+ */
+describe('Mermaid fences', () => {
+  type Drawn = ['diagram', string] | ['pre', string] | [string, unknown]
+  const fencesOf = (text: string): Drawn[] => {
+    const root = Markdown({ text }) as ReactElement<{ children: ReactElement<{ children?: ReactNode; source?: string }>[] }>
+    return root.props.children.map((block): Drawn =>
+      block.type === MermaidDiagram ? ['diagram', block.props.source!] : [String(block.type), textOf(block.props.children)],
+    )
+  }
+
+  it('draws a fence whose info string is mermaid as a diagram of its body', () => {
+    expect(fencesOf('```mermaid\ngraph TD\n  A --> B\n```')).toEqual([['diagram', 'graph TD\n  A --> B']])
+  })
+
+  it('reads the first word of the info string, in any case, with either fence character', () => {
+    for (const fence of ['```Mermaid', '```MERMAID', '``` mermaid', '```mermaid title="x"', '~~~mermaid', '   ````mermaid']) {
+      const close = fence.trim().startsWith('~') ? '~~~' : '````'
+      expect(fencesOf(`${fence}\ngraph LR\n${close}`), fence).toEqual([['diagram', 'graph LR']])
+    }
+  })
+
+  it('leaves every other fence the code block it was', () => {
+    for (const fence of ['```', '```js', '```mermaidx', '```mmd', '```text mermaid', '~~~']) {
+      const close = fence.startsWith('~') ? '~~~' : '```'
+      expect(fencesOf(`${fence}\ngraph TD\n${close}`), fence).toEqual([['pre', 'graph TD']])
+    }
+  })
+
+  it('draws an unclosed Mermaid fence to the end of the body, as an unclosed code fence runs', () => {
+    expect(fencesOf('before\n```mermaid\ngraph TD\n\nA --> B')).toEqual([
+      ['p', 'before'],
+      ['diagram', 'graph TD\n\nA --> B'],
+    ])
+  })
+
+  it('keeps the text around a diagram as it was, and links nothing inside it, as the index reads it as code', () => {
+    const body = 'See [[Design]]\n```mermaid\ngraph TD\n  A["[[Secret]] #12"] --> B\n```\nafter #3'
+    expect(fencesOf(body)).toEqual([
+      ['p', 'See Design'],
+      ['diagram', 'graph TD\n  A["[[Secret]] #12"] --> B'],
+      ['p', 'after #3'],
+    ])
+    expect(new Set(drawn(body))).toEqual(new Set(extractKeywords(body)))
+    expect(drawn(body)).not.toContain(normalizeName('Secret'))
+  })
+
+  it('hands the source over as text, whatever markup it holds', () => {
+    const hostile = 'graph TD\n  A["<img src=x onerror=alert(1)>"] --> B\n  click A href "javascript:alert(1)"'
+    expect(fencesOf(`\`\`\`mermaid\n${hostile}\n\`\`\``)).toEqual([['diagram', hostile]])
   })
 })

@@ -60,6 +60,18 @@ can change the bucket policy, or when AWS physically erases what was deleted
 ([SETUP.md](../SETUP.md#content-that-should-never-have-been-stored)). A deleted page's purge purges
 every file on it the same way.
 
+## Page text and diagrams
+
+The web UI draws a page's Markdown as React elements and never parses it as HTML, so nothing a
+member writes runs as script on the app's origin. A fenced block whose info string is `mermaid` is
+drawn as a diagram ([#253](https://github.com/heavymoons/alayashiki/issues/253)); the stored body,
+MCP and the keyword index still see it as a code block. Mermaid runs only in a hidden frame
+sandboxed without `allow-same-origin`, served from `/diagram/` under its own policy that sandboxes it
+again and lets it fetch nothing, so a diagram cannot reach the session, cookies or API. The page
+loads that frame only when a diagram comes into view, checks each reply, and shows the drawing only
+as an `<img>`, where an SVG runs no script and follows no link. Until a diagram is drawn, or when it
+cannot be, its source is shown.
+
 ## MCP
 
 Agents connect with an API key issued to a member, and act as that member. Requests with a revoked

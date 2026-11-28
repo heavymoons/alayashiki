@@ -521,6 +521,56 @@ section h2,
   border-radius: 4px;
 }
 
+/*
+ * A Mermaid diagram (#253): fitted to the column, and at actual size scrolled
+ * sideways inside it rather than widening the page on a phone.
+ */
+.prose .diagram {
+  margin: 0.75rem 0;
+}
+
+.diagram-canvas {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.diagram-canvas img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.diagram-canvas.actual img {
+  max-width: none;
+}
+
+.diagram-caption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 1rem;
+  font-size: 0.9rem;
+  color: var(--quiet);
+}
+
+.diagram-caption details {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+
+.diagram-caption details pre {
+  color: var(--ink);
+}
+
+.diagram-status {
+  font-size: 0.9rem;
+  color: var(--quiet);
+}
+
+.diagram-status.failed {
+  color: var(--alert);
+}
+
 .prose > :first-child {
   margin-top: 0;
 }
