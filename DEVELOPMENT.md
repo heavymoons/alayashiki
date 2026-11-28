@@ -497,7 +497,9 @@ row and the URLs.
   cannot be confirmed. "It's mine — show it" offers it like any other, and restoring writes it
   under this member's key, dropping the session copy only once that is written; "Discard it" drops
   only the session copy (`claimSessionDraft`). It is left alongside the member's own draft for the
-  page, and acting on one never touches the other. Two tabs on one page do not
+  page, and acting on one never touches the other: while the page has a draft of its own under that
+  key, this tab's included, or changes not yet kept, restoring the old one is refused and both stay
+  until the person saves or discards the newer. Two tabs on one page do not
   overwrite each other: when another tab writes the draft (the `storage` event), this one stops
   keeping its own and says so, with a button to keep this tab's instead (`use-draft-tabs.tsx`). A tab
   drops only drafts it wrote itself, or the one it showed and the person discarded; a new page created

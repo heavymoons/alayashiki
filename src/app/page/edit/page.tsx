@@ -125,6 +125,8 @@ const EditBody = () => {
   const [unclaimed, setUnclaimed] = useState(false)
   /** That draft, once the person said it is theirs: offered like any other. */
   const [claimable, setClaimable] = useState<StoredDraft | null>(null)
+  /** A claim refused because this page already has another draft or unkept changes. */
+  const [claimOccupied, setClaimOccupied] = useState(false)
   /** Claimed, but its session copy could not be let go: dropped once the edit is saved. */
   const claimedSession = useRef(false)
   /** Moved on by discarding another draft to make room, so keeping this one is tried again. */
@@ -360,9 +362,9 @@ const EditBody = () => {
 
   /**
    * Restoring the claimed draft keeps it under this member's key, and lets the
-   * session copy go only once that is written (`claimSessionDraft`). Written
-   * over another tab's draft it is not: then it is restored here, unkept, and
-   * the session copy stays until a save.
+   * session copy go only once that is written (`claimSessionDraft`). While
+   * this page has another draft or unkept changes, nothing moves: both stay,
+   * and the person is told to save or discard those first.
    */
   const restoreClaimed = () => {
     if (!view) return
@@ -371,7 +373,14 @@ const EditBody = () => {
       { storage: sessionDrafts(), key: sessionKey },
       thisTab(),
       new Date(),
+      Boolean(check?.dirty) || pending > 0,
     )
+    if (claimed === 'occupied') {
+      setClaimable(null)
+      setClaimOccupied(true)
+      return
+    }
+    setClaimOccupied(false)
     setClaimable(null)
     setUnclaimed(false)
     if (!claimed) return
@@ -381,6 +390,7 @@ const EditBody = () => {
 
   /** Only the session copy goes: the member's own draft, if any, is another one. */
   const discardUnclaimed = () => {
+    setClaimOccupied(false)
     dropDraft(sessionDrafts(), sessionKey)
     setClaimable(null)
     setUnclaimed(false)
@@ -707,7 +717,14 @@ const EditBody = () => {
           onDiscard={discardUnclaimed}
         />
       ) : unclaimed ? (
-        <UnclaimedDraft onClaim={showUnclaimed} onDiscard={discardUnclaimed} />
+        <>
+          {claimOccupied ? (
+            <p className="hint" role="status">
+              {t('edit.draftClaimOccupied')}
+            </p>
+          ) : null}
+          <UnclaimedDraft onClaim={showUnclaimed} onDiscard={discardUnclaimed} />
+        </>
       ) : null}
 
       {conflict ? (

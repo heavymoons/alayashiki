@@ -406,13 +406,15 @@ describe('a draft kept across leaving', () => {
       expect(claimSessionDraft({ storage: local, key }, { storage: session, key: sessionKey }, 'a', now)).toBeNull()
     })
 
+    const keptOf = (claimed: ReturnType<typeof claimSessionDraft>) => (claimed && claimed !== 'occupied' ? claimed.kept : claimed)
+
     it('keeps the session copy when the claimed draft cannot be written', () => {
       const session = memory()
       storeDraft(session, sessionKey, legacy)
       const local = memory()
-      expect(claimSessionDraft({ storage: full(local), key }, { storage: session, key: sessionKey }, 'a', now)?.kept).toBe(false)
+      expect(keptOf(claimSessionDraft({ storage: full(local), key }, { storage: session, key: sessionKey }, 'a', now))).toBe(false)
       expect(loadDraft(session, sessionKey)).toEqual(legacy)
-      expect(claimSessionDraft({ storage: undefined, key }, { storage: session, key: sessionKey }, 'a', now)?.kept).toBe(false)
+      expect(keptOf(claimSessionDraft({ storage: undefined, key }, { storage: session, key: sessionKey }, 'a', now))).toBe(false)
       expect(loadDraft(session, sessionKey)).toEqual(legacy)
     })
 
@@ -421,7 +423,7 @@ describe('a draft kept across leaving', () => {
       const session = memory()
       storeDraft(local, key, { ...stored, tabId: 'b' })
       storeDraft(session, sessionKey, legacy)
-      expect(claimSessionDraft({ storage: local, key }, { storage: session, key: sessionKey }, 'a', now)?.kept).toBe(false)
+      expect(claimSessionDraft({ storage: local, key }, { storage: session, key: sessionKey }, 'a', now)).toBe('occupied')
       expect(loadDraft(local, key)).toEqual({ ...stored, tabId: 'b' })
       expect(loadDraft(session, sessionKey)).toEqual(legacy)
     })
@@ -460,6 +462,34 @@ describe('a draft kept across leaving', () => {
       storeDraft(session, sessionKey, legacy)
       claimSessionDraft({ storage: local, key }, { storage: session, key: sessionKey }, 'a', now)
       expect(loadDraft(local, other)).toEqual(own)
+    })
+
+    // #273 re-review: typed while the notice was up, then the old one claimed.
+    it('restores nothing over a draft this tab wrote under the same key, and keeps both', () => {
+      const local = memory()
+      const session = memory()
+      storeDraft(session, sessionKey, legacy)
+      expect(findDrafts({ storage: local, key }, { storage: session, key: sessionKey })).toEqual({ offer: null, unclaimed: true })
+      // The person types in this tab: its own draft is kept under the member's key.
+      const typed = { ...stored, draft: { ...stored.draft, content: 'typed just now' }, tabId: 'a' }
+      storeDraft(local, key, typed)
+      expect(claimSessionDraft({ storage: local, key }, { storage: session, key: sessionKey }, 'a', now)).toBe('occupied')
+      expect(loadDraft(local, key)).toEqual(typed)
+      expect(loadDraft(session, sessionKey)).toEqual(legacy)
+      // Once the new one is saved (its draft dropped), the old one can be claimed.
+      dropOwnDraft(local, key, 'a')
+      expect(keptOf(claimSessionDraft({ storage: local, key }, { storage: session, key: sessionKey }, 'a', now))).toBe(true)
+      expect(loadDraft(session, sessionKey)).toBeNull()
+    })
+
+    it('restores nothing while the editor holds changes not yet kept, and keeps the session copy', () => {
+      const local = memory()
+      const session = memory()
+      storeDraft(session, sessionKey, legacy)
+      // The keep failed, say: nothing under the member's key, but the editor is not clean.
+      expect(claimSessionDraft({ storage: local, key }, { storage: session, key: sessionKey }, 'a', now, true)).toBe('occupied')
+      expect(local.map.size).toBe(0)
+      expect(loadDraft(session, sessionKey)).toEqual(legacy)
     })
 
     it('is this tab\'s to write and drop only when this tab wrote it', () => {

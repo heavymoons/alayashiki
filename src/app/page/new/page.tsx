@@ -86,6 +86,8 @@ const NewPageBody = () => {
   const [unclaimed, setUnclaimed] = useState(false)
   /** That draft, once the person said it is theirs: offered like any other. */
   const [claimable, setClaimable] = useState<StoredDraft | null>(null)
+  /** A claim refused because this page already has another draft or unkept changes. */
+  const [claimOccupied, setClaimOccupied] = useState(false)
   /** Claimed, but its session copy could not be let go: dropped once the page is created. */
   const claimedSession = useRef(false)
   /** Moved on by discarding another draft to make room, so keeping this one is tried again. */
@@ -232,7 +234,15 @@ const NewPageBody = () => {
       { storage: sessionDrafts(), key: sessionKey },
       thisTab(),
       new Date(),
+      Boolean(check?.dirty) || pending.length > 0,
     )
+    // Another draft, or unkept changes, would be lost under the old one: both stay (#273 re-review).
+    if (claimed === 'occupied') {
+      setClaimable(null)
+      setClaimOccupied(true)
+      return
+    }
+    setClaimOccupied(false)
     setClaimable(null)
     setUnclaimed(false)
     if (!claimed) return
@@ -243,6 +253,7 @@ const NewPageBody = () => {
 
   /** Only the session copy goes: the member's own draft, if any, is another one. */
   const discardUnclaimed = () => {
+    setClaimOccupied(false)
     dropDraft(sessionDrafts(), sessionKey)
     setClaimable(null)
     setUnclaimed(false)
@@ -416,7 +427,14 @@ const NewPageBody = () => {
           onDiscard={discardUnclaimed}
         />
       ) : unclaimed ? (
-        <UnclaimedDraft onClaim={showUnclaimed} onDiscard={discardUnclaimed} />
+        <>
+          {claimOccupied ? (
+            <p className="hint" role="status">
+              {t('edit.draftClaimOccupied')}
+            </p>
+          ) : null}
+          <UnclaimedDraft onClaim={showUnclaimed} onDiscard={discardUnclaimed} />
+        </>
       ) : null}
 
       <form onSubmit={(event) => void create(event)}>

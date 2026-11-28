@@ -504,21 +504,29 @@ export const findDrafts = (kept: DraftPlace, session: DraftPlace): { offer: Stor
 /**
  * A session draft from before #271, claimed by the person signed in as theirs:
  * kept under their own key first, and the session copy dropped only once that
- * went through, so a storage that refuses leaves it where it was. Never
- * written over a draft another tab is keeping under that key. Null when the
- * tab no longer holds one; otherwise the draft, to restore, and whether it is
- * now kept.
+ * went through, so a storage that refuses leaves it where it was. Null when
+ * the tab no longer holds one; otherwise the draft, to restore, and whether it
+ * is now kept.
+ *
+ * **Never while there is another draft to lose** (#273 re-review): when the
+ * member's own key already holds a draft — this tab's included, typed while
+ * the notice was up — or the editor holds changes not yet kept, the answer is
+ * `occupied` and nothing moves. Restoring would put the old text in the
+ * editor, and the next keep would write it over the newer one. The person
+ * saves or discards what they have, then claims the old one; both stay until
+ * then.
  */
 export const claimSessionDraft = (
   kept: DraftPlace,
   session: DraftPlace,
   tabId: string,
   now: Date,
-): { draft: StoredDraft; kept: boolean } | null => {
+  editorDirty = false,
+): { draft: StoredDraft; kept: boolean } | 'occupied' | null => {
   const old = loadDraft(session.storage, session.key)
   if (!old) return null
+  if (editorDirty || loadDraft(kept.storage, kept.key) !== null) return 'occupied'
   const draft: StoredDraft = { ...old, savedAt: now.toISOString(), tabId }
-  if (!ownsDraft(loadDraft(kept.storage, kept.key), tabId)) return { draft, kept: false }
   if (!storeDraft(kept.storage, kept.key, draft)) return { draft, kept: false }
   dropDraft(session.storage, session.key)
   return { draft, kept: true }

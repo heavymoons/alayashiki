@@ -226,6 +226,8 @@ export const STRINGS = {
     'edit.draftNewIssue': 'New issue: {title}',
     'edit.draftUnclaimed':
       'This tab holds an unsaved draft from before an update. The account it belongs to can’t be confirmed, so it isn’t shown.',
+    'edit.draftClaimOccupied':
+      'This page already has unsaved changes or another draft here, so the earlier draft was not restored over them. Save or discard those first, then restore the earlier draft; both are kept until then.',
     'edit.draftClaim': 'It’s mine — show it',
     'edit.conflict':
       'Somebody else saved this page after you opened it. Your draft is kept. Here is what they changed; save again over their version.',
@@ -549,6 +551,8 @@ export const STRINGS = {
     'edit.draftNewIssue': '新しい issue: {title}',
     'edit.draftUnclaimed':
       'このタブには、更新前に残した保存していない下書きがあります。どのアカウントのものか確かめられないため、中身は表示していません。',
+    'edit.draftClaimOccupied':
+      'このページにはまだ保存していない変更か別の下書きがあるため、以前の下書きでは上書きしませんでした。先にそれを保存するか破棄してから、以前の下書きを戻してください。それまでは両方とも残ります。',
     'edit.draftClaim': '自分のものなので表示する',
     'edit.conflict':
       'あなたが開いた後に、ほかの人がこのページを保存しました。下書きは残っています。相手が変えたものを確かめ、最新版に対して保存し直してください。',
