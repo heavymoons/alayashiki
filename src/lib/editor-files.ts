@@ -265,8 +265,8 @@ export const UPLOADS_AT_ONCE = 3
  * answers the body with each that landed swapped for its id.
  *
  * `onUploaded` is called as each one lands, so the screen can swap it in its
- * draft at once: a save that stops — a failure, a closed tab — then retries
- * with only what has not landed, and never uploads a file twice. An upload
+ * draft at once: a save that stops on a failure then retries with only what
+ * has not landed, and never uploads a file twice. An upload
  * that throws is a failure like one that answers one.
  */
 export const attachQueued = async <F extends LocalFile>(args: {

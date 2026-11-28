@@ -10,6 +10,7 @@ import {
   createArguments,
   draftKey,
   dropDraft,
+  moveDraft,
   loadDraft,
   sessionDrafts,
   storeDraft,
@@ -206,12 +207,17 @@ const NewPageBody = () => {
       // saved once more with their ids (#268). Whatever happens from here, the
       // page is not created again: a failure carries on on its edit screen.
       const created: Fields = { ...sent, status: 'active' }
-      // The body as written, placeholders and all, is the page's draft from
-      // the moment the page exists, before any upload: a tab closed from here
-      // on reopens the page's edit screen with it, where what landed can be
-      // linked and the rest dropped again.
+      // The body as written, placeholders and all, becomes the page's draft
+      // the moment the page exists, before any upload, so that a reload from
+      // here on reopens it on the page's edit screen, where what landed can be
+      // linked and the rest dropped again. It is in this tab's session
+      // storage: a tab closed outright loses it, as every draft here.
+      //
+      // Moved, not copied then dropped: if the storage refuses the new copy,
+      // the new-page draft is left as it was and the screen says the draft is
+      // not kept, rather than losing both (#269 review).
       const keep = (content: string) =>
-        storeDraft(sessionDrafts(), draftKey({ pageId: data.pageId }), {
+        moveDraft(sessionDrafts(), key, draftKey({ pageId: data.pageId }), {
           openedRevisionId: data.revisionId,
           base: created,
           draft: { ...created, content },
@@ -219,8 +225,8 @@ const NewPageBody = () => {
           resolves: [],
           savedAt: new Date().toISOString(),
         })
-      keep(draft.content)
-      dropDraft(sessionDrafts(), key)
+      let kept = keep(draft.content)
+      if (!kept) setUnkept(true)
       const outcome = await attachAfterCreate({
         pageId: data.pageId,
         revisionId: data.revisionId,
@@ -240,19 +246,21 @@ const NewPageBody = () => {
       })
       if (!current()) return
       release()
-      // Again: the screen's own draft keeping may have stored it while the
-      // uploads ran, and it would offer to create the page a second time.
-      dropDraft(sessionDrafts(), key)
       if (outcome.kind === 'done') {
+        // Saved in full: neither draft is needed, and the new-page one would
+        // offer to create the page a second time.
+        dropDraft(sessionDrafts(), key)
         dropDraft(sessionDrafts(), draftKey({ pageId: data.pageId }))
         if (outcome.unconfirmed.length > 0) setCreated({ pageId: data.pageId, unconfirmed: outcome.unconfirmed })
         else router.push(pageHref({ by: 'id', pageId: data.pageId }))
         return
       }
       // The draft now holds the ids that landed; the files left go in memory,
-      // which only this tab's navigation keeps.
+      // which only this tab's navigation keeps. Until the page's draft is
+      // kept, the new-page one stays as the copy a reload can still offer.
       const { handover } = outcome
-      keep(handover.content)
+      kept = keep(handover.content) || kept
+      if (kept) dropDraft(sessionDrafts(), key)
       handOver(handover)
       router.push(editHref(data.pageId))
     } catch (cause) {

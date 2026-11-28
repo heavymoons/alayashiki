@@ -244,7 +244,7 @@ export const STRINGS = {
       'Drop or paste files into the body to attach them: pictures (PNG, JPEG, GIF, WebP) are shown in it, other files are linked. They are uploaded when you save — up to 25 MiB each. Every member and their agents can download them, and only an administrator can purge one — never add a secret.',
     'edit.filesQueued': 'Files to upload to this page when you save: {count}.',
     'edit.filesLost':
-      'The body links files this screen does not hold — the tab was closed or reloaded, or the draft restored. Before saving, link each to a file this page already has, remove the link, or drop a file of the same name again.',
+      'The body links files this screen does not hold — the page was reloaded or the draft restored, and dropped files are not kept across that. Before saving, link each to a file this page already has, remove the link, or drop a file of the same name again.',
     'edit.lostChoose': 'Choose an attached file',
     'edit.lostLink': 'Link',
     'edit.lostRemove': 'Remove the link',
@@ -554,7 +554,7 @@ export const STRINGS = {
       '本文にファイルをドロップするか貼り付けると添付できます。画像（PNG、JPEG、GIF、WebP）は本文中に表示され、ほかのファイルはリンクになります。アップロードは保存したときで、1つ 25 MiB までです。メンバー全員とそのエージェントがダウンロードでき、消去できるのは管理者だけです。秘密情報は添付しないでください。',
     'edit.filesQueued': '保存したときにこのページへアップロードするファイル: {count} 件。',
     'edit.filesLost':
-      '本文が指すファイルのうち、この画面にないものがあります（タブを閉じたか再読み込みしたか、下書きを戻したため）。保存する前に、それぞれをこのページの添付ファイルにつなぐか、リンクを外すか、同じ名前のファイルをもう一度ドロップしてください。',
+      '本文が指すファイルのうち、この画面にないものがあります（再読み込みしたか下書きを戻したため。ドロップしたファイルはそれをまたいで残りません）。保存する前に、それぞれをこのページの添付ファイルにつなぐか、リンクを外すか、同じ名前のファイルをもう一度ドロップしてください。',
     'edit.lostChoose': '添付ファイルを選ぶ',
     'edit.lostLink': 'つなぐ',
     'edit.lostRemove': 'リンクを外す',

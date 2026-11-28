@@ -11,6 +11,7 @@ import {
   editArguments,
   loadDraft,
   rebase,
+  moveDraft,
   restoreDraft,
   storeDraft,
   type DraftStorage,
@@ -264,6 +265,32 @@ describe('a draft kept across leaving', () => {
     }
     expect(storeDraft(full, 'k', stored)).toBe(false)
     expect(storeDraft(undefined, 'k', stored)).toBe(false)
+  })
+
+  // A new page's draft becomes the page's once the page exists (#269 review).
+  it('is moved under its new key, and the old one dropped only once the new one is kept', () => {
+    const storage = memory()
+    storeDraft(storage, 'new', stored)
+    const moved = { ...stored, draft: { ...stored.draft, content: 'with ![a](alayashiki-file:local-1)' } }
+    expect(moveDraft(storage, 'new', 'page', moved)).toBe(true)
+    expect(loadDraft(storage, 'page')).toEqual(moved)
+    expect(loadDraft(storage, 'new')).toBeNull()
+  })
+
+  it('leaves the old draft where it was, and says so, when the new key cannot be written', () => {
+    const storage = memory()
+    storeDraft(storage, 'new', stored)
+    // Room for what is there, none for anything more: a full session storage.
+    const full: DraftStorage = {
+      ...storage,
+      setItem: () => {
+        throw new Error('quota')
+      },
+    }
+    expect(moveDraft(full, 'new', 'page', stored)).toBe(false)
+    expect(loadDraft(storage, 'new')).toEqual(stored)
+    expect(loadDraft(storage, 'page')).toBeNull()
+    expect(moveDraft(undefined, 'new', 'page', stored)).toBe(false)
   })
 
   it('continues over the same version', () => {

@@ -472,10 +472,12 @@ row and the URLs.
   created first with every placeholder taken out — no version the server keeps names a file only
   the tab holds — while the body as written becomes the page's draft; it is then saved again with
   the ids once every file has landed. If that fails, or the tab is reloaded meanwhile, its edit screen
-  takes over the draft and the remaining files; a tab closed outright loses the draft, but leaves a
-  page with no broken link, and the files that landed listed on it. A file whose bytes went up but could not be
+  takes over the draft and the remaining files. The draft is in the tab's session storage: if that
+  refuses it, the new-page draft is kept instead and the screen says the draft is not kept; a tab
+  closed outright loses it either way, leaving a page with no broken link and the files that
+  landed listed on it, to be linked again by hand. A file whose bytes went up but could not be
   confirmed is linked anyway and named after the save, as the page's own upload does. A placeholder
-  with no file behind it (a tab closed or reloaded mid-save) blocks Save until it is linked to one
+  with no file behind it (a reload or a restored draft: dropped files do not outlive the page) blocks Save until it is linked to one
   of the page's files (the same name is suggested), unlinked, or dropped again; one already saved is
   shown as "not attached", never as a link.
 - **Only an administrator's purge of one file removes bytes** (#231, `purgePageFile`, the
