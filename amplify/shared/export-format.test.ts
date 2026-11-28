@@ -248,6 +248,13 @@ describe('verifyArchive', () => {
     expect(result.manifest?.exportId).toBe('exp-1')
   })
 
+  it('passes a page with a lastActiveAt (#266) and one without, in the same version', async () => {
+    const files = withPage('p-doc', (page) => {
+      page.lastActiveAt = T
+    })
+    expect(await problemsOf(files)).toEqual([])
+  })
+
   it('refuses an archive with no manifest', async () => {
     const files = build()
     files.delete('manifest.json')
@@ -865,6 +872,7 @@ describe('the shape of every record an import reads', () => {
     ['page updatedAt missing', thePage, drop('updatedAt'), /^updatedAt is missing$/],
     ['page updatedAt a number', thePage, set('updatedAt', 1_759_276_800_000), /^updatedAt is 1759276800000, not an ISO 8601 time$/],
     ['page deletedAt not a time', thePage, set('deletedAt', 'soon'), /^deletedAt is "soon", not an ISO 8601 time$/],
+    ['page lastActiveAt not a time', thePage, set('lastActiveAt', 'lately'), /^lastActiveAt is "lately", not an ISO 8601 time$/],
     ['page createdByActorId a number', thePage, set('createdByActorId', 3), /^createdByActorId is 3, not a non-empty string$/],
     ['page lastEditedByActorId empty', thePage, set('lastEditedByActorId', ''), /^lastEditedByActorId is "",/],
     ['page issueNumber zero', thePage, set('issueNumber', 0), /^issueNumber is 0, not a whole number from 1$/],

@@ -288,3 +288,84 @@ describe('purgePage, before anything is read', () => {
     expect(sent).toEqual([])
   })
 })
+
+/**
+ * The `active` list (#266): which index it reads, chosen by the cursor when
+ * there is one and by the sweep's mark when there is not — so a list begun on
+ * the fallback is never continued on the other index, and no page written
+ * before #266 is left out while the sweep has not finished.
+ */
+describe('the active list', () => {
+  const asked: { index?: string; start?: unknown; workspaceReads: number } = { workspaceReads: 0 }
+  let filled = false
+  const deps: PageResolverDeps = {
+    client: {
+      send: vi.fn(async (command: { constructor: { name: string }; input: Record<string, unknown> }) => {
+        if (command.constructor.name === 'GetCommand') {
+          asked.workspaceReads += 1
+          return { Item: filled ? { activeOrderFilledAt: '2026-11-01T00:00:00.000Z' } : { workspaceId: 'w' } }
+        }
+        asked.index = String(command.input.IndexName)
+        asked.start = command.input.ExclusiveStartKey
+        expect(command.input.ScanIndexForward).toBe(false)
+        return {
+          Items: [{ pageId: 'p-1', type: 'document', status: 'active', title: 'A', lastActiveAt: '2026-11-02T00:00:00.000Z' }],
+        }
+      }),
+    } as unknown as DynamoDBDocumentClient,
+    requireMember: async () => undefined,
+    actorOf: () => 'actor',
+    agentOf: () => undefined,
+    workspaceRef: async () => 'ref-unit',
+  }
+  const list = (args: Record<string, unknown>) =>
+    resolvePageField(deps, { fieldName: 'listDerivedPages', arguments: { list: 'active', ...args } } as unknown as PageEvent<never>)
+
+  beforeAll(() => {
+    process.env.PAGE_TABLE ??= 'Page-unit'
+  })
+  beforeEach(() => {
+    asked.index = undefined
+    asked.start = undefined
+    asked.workspaceReads = 0
+  })
+
+  // Each case names a Workspace table of its own, so the mark remembered in one is not another's.
+  it('reads byTypeStatus, newest change first, until the sweep has marked every page placed', async () => {
+    process.env.WORKSPACE_TABLE = 'Workspace-unit-waiting'
+    filled = false
+    const answer = (await list({})) as { pages: { lastActiveAt?: string }[] }
+    expect(asked.index).toBe('byTypeStatus')
+    expect(answer.pages[0]!.lastActiveAt).toBe('2026-11-02T00:00:00.000Z')
+    // Not remembered: the next look reads the mark again.
+    await list({})
+    expect(asked.workspaceReads).toBe(2)
+  })
+
+  it('reads byTypeActive once the mark is there, and remembers having seen it', async () => {
+    process.env.WORKSPACE_TABLE = 'Workspace-unit-filled'
+    filled = true
+    await list({})
+    expect(asked.index).toBe('byTypeActive')
+    await list({})
+    expect(asked.workspaceReads).toBe(1)
+  })
+
+  it('continues a cursor on the index that issued it, whatever the mark says', async () => {
+    const { sealCursor } = await import('../../shared/decisions')
+    process.env.WORKSPACE_TABLE = 'Workspace-unit-cursor'
+    filled = true
+    const old = { workspaceId: 'w', pageId: 'p-0', typeStatusPk: 'pk', typeStatusSk: 'sk' }
+    await list({ cursor: sealCursor('ref-unit', old) })
+    expect(asked).toMatchObject({ index: 'byTypeStatus', start: old, workspaceReads: 0 })
+
+    filled = false
+    const next = { workspaceId: 'w', pageId: 'p-0', typeStatusPk: 'pk', typeActiveSk: 'sk' }
+    await list({ cursor: sealCursor('ref-unit', next) })
+    expect(asked).toMatchObject({ index: 'byTypeActive', start: next, workspaceReads: 0 })
+  })
+
+  it('takes no type, as recent does not', async () => {
+    await expect(list({ type: 'issue' })).rejects.toThrow(/^invalid: /)
+  })
+})

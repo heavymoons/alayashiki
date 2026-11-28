@@ -420,6 +420,17 @@ export const buildSchema = (fn: SchemaFunctions) =>
         // Listing keys, each owned by its index and stripped on delete.
         typeStatusPk: a.string(),
         typeStatusSk: a.string(),
+        /**
+         * When the page was last active (#266): created, given a new body, or
+         * marked useful by a member or an agent (`markPageUseful`). A status
+         * change, a comment, a redaction and a read do not move it, which is
+         * what sets it apart from `updatedAt`. Kept on a deleted page as what
+         * it was; a page written before #266 is given its `updatedAt` by the
+         * sweep, the best estimate there is.
+         */
+        lastActiveAt: a.string(),
+        /** `byTypeActive`'s sort key, `lastActiveAt#pageId`. Stripped on delete; its partition is `typeStatusPk`. */
+        typeActiveSk: a.string(),
         titlePk: a.string(),
         sizePk: a.string(),
         sizeSk: a.string(),
@@ -445,6 +456,7 @@ export const buildSchema = (fn: SchemaFunctions) =>
       .secondaryIndexes((index) => [
         index('wsUpdatedPk').sortKeys(['wsUpdatedSk']).name('byWorkspaceUpdated').queryField(null),
         index('typeStatusPk').sortKeys(['typeStatusSk']).name('byTypeStatus').queryField(null),
+        index('typeStatusPk').sortKeys(['typeActiveSk']).name('byTypeActive').queryField(null),
         index('titlePk').sortKeys(['normalizedTitle']).name('byTitle').queryField(null),
         index('sizePk').sortKeys(['sizeSk']).name('bySize').queryField(null),
         index('indexPendingPk').sortKeys(['indexPendingSk']).name('byIndexPending').queryField(null),
@@ -1359,6 +1371,12 @@ export const buildSchema = (fn: SchemaFunctions) =>
       lately: a.ref('PageLately'),
     }),
 
+    /** What marking a page useful did (#266): the page, and the time it now has. */
+    PageUsefulResult: a.customType({
+      pageId: a.string().required(),
+      lastActiveAt: a.string().required(),
+    }),
+
     CommentStatusResult: a.customType({
       pageId: a.string().required(),
       status: a.string().required(),
@@ -1476,6 +1494,8 @@ export const buildSchema = (fn: SchemaFunctions) =>
       currentRevisionId: a.string().required(),
       createdAt: a.string(),
       updatedAt: a.string().required(),
+      /** When it was last created, given a new body or marked useful (#266). Absent on a page the sweep has not reached. */
+      lastActiveAt: a.string(),
       lastEditedByActorId: a.string(),
       activeCommentCount: a.integer().required(),
       deleted: a.boolean().required(),
@@ -1677,6 +1697,26 @@ export const buildSchema = (fn: SchemaFunctions) =>
         withLately: a.boolean(),
       })
       .returns(a.ref('PageStatusResult'))
+      .handler(a.handler.function(fn.objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Records that a page was useful to the work at hand (#266): its
+     * `lastActiveAt` moves to now, and with it its place in the `active`
+     * list. Nothing else of the page changes — not its body, its revision, its
+     * `updatedAt`, its status or its place in the change feed. Any page that
+     * is not deleted, of either type and either status.
+     */
+    markPageUseful: a
+      .mutation()
+      .arguments({
+        pageId: a.string(),
+        title: a.string(),
+        issueNumber: a.integer(),
+        actorId: a.string(),
+        agent: a.string(),
+      })
+      .returns(a.ref('PageUsefulResult'))
       .handler(a.handler.function(fn.objects))
       .authorization((allow) => [allow.authenticated()]),
 

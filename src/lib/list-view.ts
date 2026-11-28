@@ -6,14 +6,28 @@
  * term — instead of to the first tab, and so that a list can be linked. No
  * React, so the rules can be tested without one.
  */
-export type List = 'open_issues' | 'closed_issues' | 'recent' | 'ancient' | 'longest' | 'prefix' | 'contains'
+export type List =
+  | 'open_issues'
+  | 'closed_issues'
+  | 'active'
+  | 'recent'
+  | 'ancient'
+  | 'longest'
+  | 'prefix'
+  | 'contains'
 export type PageType = 'document' | 'issue'
 
 export type ListView = { list: List; type: PageType; term: string }
 
-const LISTS: readonly List[] = ['open_issues', 'closed_issues', 'recent', 'ancient', 'longest', 'prefix', 'contains']
+const LISTS: readonly List[] = ['open_issues', 'closed_issues', 'active', 'recent', 'ancient', 'longest', 'prefix', 'contains']
 
-export const DEFAULT_VIEW: ListView = { list: 'open_issues', type: 'document', term: '' }
+/**
+ * The list `/pages` opens on: the documents most recently in use (#266) —
+ * created, edited or marked useful. A listing, not the way in: Home stays
+ * where a person starts, first in the side bar, and this is what the Pages
+ * screen shows until another list is chosen.
+ */
+export const DEFAULT_VIEW: ListView = { list: 'active', type: 'document', term: '' }
 
 /** Lists whose search term is typed: the title begins with it, or contains it. */
 export const searches = (list: List) => list === 'prefix' || list === 'contains'

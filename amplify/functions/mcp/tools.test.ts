@@ -24,6 +24,7 @@ const CALLS: Record<string, Record<string, unknown>> = {
   write_page: { title: 'a new page', content: 'body' },
   comment_on_page: { issueNumber: 12, body: 'progress' },
   set_page_status: { issueNumber: 12, status: 'inactive' },
+  mark_page_useful: { title: 'Design notes' },
   set_comment_status: { pageId: 'p-1', commentSks: ['c-1'], status: 'inactive' },
   delete_page: { pageId: 'p-1', expectedRevisionId: 'r-1' },
   redact_page_history: { pageId: 'p-1', revisionIds: ['r-1'], commentSks: ['c-1'] },
@@ -49,6 +50,7 @@ const FIELD: Record<string, string> = {
   write_page: 'writePage',
   comment_on_page: 'commentOnPage',
   set_page_status: 'setPageStatus',
+  mark_page_useful: 'markPageUseful',
   set_comment_status: 'setCommentStatus',
   delete_page: 'deletePage',
   redact_page_history: 'redactPageHistory',
@@ -77,7 +79,7 @@ beforeEach(() => {
 })
 
 describe('the tools an agent is offered', () => {
-  it('are the twelve page tools, the three file tools, survey_wiki and about_workspace, and nothing else', () => {
+  it('are the thirteen page tools, the three file tools, survey_wiki and about_workspace, and nothing else', () => {
     // The old tools and these are never offered side by side (Requirements R1):
     // two ways to write the same thing is how half of it ends up in each.
     expect(tools.map((tool) => tool.name).sort()).toEqual(Object.keys(FIELD).sort())
@@ -108,6 +110,7 @@ describe('the tools an agent is offered', () => {
     ['write_page', false],
     ['comment_on_page', false],
     ['set_page_status', false],
+    ['mark_page_useful', false],
     ['set_comment_status', false],
     ['delete_page', false],
     ['redact_page_history', false],
@@ -151,6 +154,7 @@ describe('naming a page', () => {
     'read_page',
     'comment_on_page',
     'set_page_status',
+    'mark_page_useful',
     'set_comment_status',
     'delete_page',
     'page_history',
@@ -342,6 +346,10 @@ describe('what each tool tells an agent', () => {
     ['write_page', ['expectedRevisionId', 'Read it with read_page first', 'nameTaken:', 'resolvesComments', 'into its body', '[[keyword]]']],
     ['comment_on_page', ['never conflict', 'closes the page (inactive) or reopens it (active)']],
     ['set_page_status', ['without a comment', 'set_comment_status']],
+    [
+      'mark_page_useful',
+      ['useful to the work at hand', 'active list of list_pages', 'its updatedAt or its status', 'reading a page or finding it does not do this'],
+    ],
     ['set_comment_status', ['not of the page', 'back to active', 'page_history']],
     ['delete_page', ['page_history', 'read_page with a revisionId']],
     [
@@ -364,7 +372,20 @@ describe('what each tool tells an agent', () => {
     ['page_history', ['one list in time order', 'read_page', 'hidden ones included']],
     [
       'list_pages',
-      ['open_issues', 'closed_issues', 'recent', 'ancient', 'longest', 'prefix', 'contains', 'short or empty and still carry a cursor', 'since'],
+      [
+        'open_issues',
+        'closed_issues',
+        'active (the active documents, most recently active first',
+        'mark_page_useful',
+        'ordered by updates',
+        'recent',
+        'ancient',
+        'longest',
+        'prefix',
+        'contains',
+        'short or empty and still carry a cursor',
+        'since',
+      ],
     ],
     ['pages_linking', ['before work starts', 'repo:github.com/<owner>/<name>', 'cursor']],
     ['list_keywords', ['vocabulary', 'wanted']],

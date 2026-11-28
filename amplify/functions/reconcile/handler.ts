@@ -4,14 +4,18 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
 import { DynamoDBDocumentClient, GetCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
 
 import {
+  ACTIVE_ORDER_FILLED,
+  ACTIVE_ORDER_PLACE,
   KEYWORD_RECOUNT_GRACE_MS,
   KEYWORD_RECOUNT_PLACE,
+  PAGE_STATUSES,
+  PAGE_TYPES,
   WORKSPACE_ID,
   WRITE_REQUEST_TIMEOUT_SECONDS,
 } from '../../shared/constants'
 import { isItemCollision, retryingCollisions } from '../shared/conflict'
-import { convergeKeywords, importGate, settleKeywordStat } from '../shared/pages'
-import { ISSUE_KEYWORD, indexPendingPk, keywordPk } from '../../shared/keys'
+import { PageRefusal, convergeKeywords, importGate, settleKeywordStat } from '../shared/pages'
+import { ISSUE_KEYWORD, indexPendingPk, keywordPk, pageTypeActiveSk, pageTypeStatusPk } from '../../shared/keys'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
 
@@ -42,7 +46,7 @@ export const keywordHash = (keyword: string): string => createHash('sha256').upd
  * row, and the headroom below is what absorbs it.
  *
  * The passes that swept the old model's bytes, tallies and tasks are gone with
- * it (#159); these two are the ones the wiki needs.
+ * it (#159); these are the ones the wiki needs.
  */
 const RUN_BUDGET_MS = 260 * 1000
 
@@ -69,6 +73,15 @@ const PAGE_INDEX_GRACE_MS = WRITE_REQUEST_TIMEOUT_SECONDS * 1000
  * run that does not reach the end loses nothing but the hour.
  */
 const KEYWORD_RECOUNT_BUDGET_MS = 10 * 1000
+
+/**
+ * The pages written before #266 given their place in `byTypeActive`. Once,
+ * after the deploy that adds the index — every write since carries the key —
+ * and then nothing but one read of the mark per run. A page is one update, so
+ * thirty seconds is thousands of them; a workspace larger than that finishes
+ * over a few runs, and the `active` list reads its fallback until it has.
+ */
+const ACTIVE_ORDER_BUDGET_MS = 30 * 1000
 
 /** One query's worth of work list. Not a cap on the run — the run is capped by the clock. */
 const WORK_PAGE = 200
@@ -469,8 +482,205 @@ const recountOne = async (
   return 'observed'
 }
 
+/** Every partition of `byTypeStatus`, in the order a walk reads them. Together they hold every live page. */
+const ACTIVE_ORDER_PARTITIONS = PAGE_TYPES.flatMap((type) => PAGE_STATUSES.map((status) => ({ type, status })))
+
 /**
- * The hourly sweep: two passes, and neither is about anything being unwanted.
+ * Where a walk of those partitions is (`ACTIVE_ORDER_PLACE`): the partition,
+ * the key the last read stopped at, and whether this walk has given any page
+ * its key or failed on one. Kept as JSON on the `Workspace` row; anything
+ * there that does not read as a place starts a walk at the top, which costs
+ * reads and nothing else.
+ */
+type ActiveOrderPlace = { partition: number; key?: Record<string, unknown>; dirty: boolean }
+
+const TOP: ActiveOrderPlace = { partition: 0, dirty: false }
+
+/** The mark, or where the walk is, read together. */
+const readActiveOrder = async (): Promise<{ filled: boolean; place: ActiveOrderPlace }> => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: table('WORKSPACE_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID },
+      ProjectionExpression: '#filled, #place',
+      ExpressionAttributeNames: { '#filled': ACTIVE_ORDER_FILLED, '#place': ACTIVE_ORDER_PLACE },
+      ConsistentRead: true,
+    }),
+  )
+  const filled = typeof Item?.[ACTIVE_ORDER_FILLED] === 'string'
+  const raw = Item?.[ACTIVE_ORDER_PLACE]
+  if (typeof raw !== 'string') return { filled, place: TOP }
+  try {
+    const parsed = JSON.parse(raw) as Partial<ActiveOrderPlace>
+    const partition = parsed.partition
+    if (typeof partition !== 'number' || !Number.isInteger(partition) || partition < 0) return { filled, place: TOP }
+    return {
+      filled,
+      place: {
+        partition,
+        ...(parsed.key && typeof parsed.key === 'object' ? { key: parsed.key } : {}),
+        dirty: parsed.dirty === true,
+      },
+    }
+  } catch {
+    return { filled, place: TOP }
+  }
+}
+
+/**
+ * Writes the place, or — once a walk has read every partition and touched
+ * nothing — the mark with the place removed. Naming those attributes and
+ * nothing else, on a row that exists, as `writeKeywordRecountPlace` does and
+ * for its reasons; the grant allows no more. Answers whether it was written;
+ * no workspace row is nothing to keep a place on.
+ */
+const writeActiveOrder = async (state: { place: ActiveOrderPlace } | { filledAt: string }): Promise<boolean> => {
+  try {
+    await retryingCollisions('keep the active order place', isItemCollision, () =>
+      db.send(
+        new UpdateCommand({
+          TableName: table('WORKSPACE_TABLE'),
+          Key: { workspaceId: WORKSPACE_ID },
+          UpdateExpression: 'place' in state ? 'SET #place = :place' : 'SET #filled = :filled REMOVE #place',
+          ConditionExpression: 'attribute_exists(workspaceId)',
+          ExpressionAttributeNames:
+            'place' in state ? { '#place': ACTIVE_ORDER_PLACE } : { '#filled': ACTIVE_ORDER_FILLED, '#place': ACTIVE_ORDER_PLACE },
+          ExpressionAttributeValues:
+            'place' in state ? { ':place': JSON.stringify(state.place) } : { ':filled': state.filledAt },
+          ReturnValues: 'NONE',
+        }),
+      ),
+    )
+    return true
+  } catch (error) {
+    if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
+      console.error(JSON.stringify({ event: 'reconcile.active_order_unkept' }))
+      return false
+    }
+    throw error
+  }
+}
+
+/**
+ * Gives every live page written before #266 its place in `byTypeActive`
+ * (#266), and says so on the `Workspace` row once none is left.
+ *
+ * The work list is `byTypeStatus`, partition by partition — every live page
+ * is in exactly one of them, and nothing deleted is in any — read for the
+ * rows with no `typeActiveSk`. A `Query`, not a `Scan`: the grant allows
+ * none, and the index already holds the pages and nothing else.
+ *
+ * Each page is given `lastActiveAt = updatedAt`, as the index read it: the
+ * last time anything happened to it is the best estimate there is of when it
+ * was last of use, and an import gives a page from an older archive the same.
+ * One it already has is kept, and the key built from it. The update is
+ * conditioned on the page still being live and still having no key, so a
+ * page edited or marked useful meanwhile keeps what that write gave it.
+ * `writeCount` is not moved — see `COUNT_WRITE` in `shared/pages.ts`.
+ *
+ * **The place is kept between runs** (`ACTIVE_ORDER_PLACE`). A filter is
+ * applied after the rows are read, so without it every run would read the
+ * pages already done again from the top, and a workspace too large to read
+ * in one share would never reach the end. Each run goes on from the key the
+ * last one stopped at; rows of a page read again after a stop have their key
+ * by then and no longer match.
+ *
+ * **The mark is left only by a walk that wrote nothing and failed on nothing.**
+ * A page can move into a partition the walk has already passed — a status
+ * change of a page not yet reached — and a page that failed is still without
+ * its key. So a walk that did either is followed by another from the top, and
+ * only a walk that found every partition already done leaves the mark. That
+ * converges: every writer from #266 on writes the key, so the pages without
+ * one only ever become fewer. A page that keeps failing keeps the mark away,
+ * which keeps the `active` list on its fallback rather than dropping that
+ * page, and is logged each time.
+ *
+ * Asked before every update whether an import holds the workspace, as every
+ * page write is; a hold ends the run with the place kept.
+ */
+export const fillActiveOrder = async (
+  now: string,
+  deadline: number,
+): Promise<{ filled: number; rowsFailed: number; drained: boolean; complete: boolean }> => {
+  const state = await readActiveOrder()
+  if (state.filled) return { filled: 0, rowsFailed: 0, drained: true, complete: true }
+  let place = state.place
+  let filled = 0
+  let rowsFailed = 0
+  const gate = importGate(db)
+  const stop = async () => {
+    await writeActiveOrder({ place })
+    return { filled, rowsFailed, drained: false, complete: false }
+  }
+
+  for (;;) {
+    while (place.partition < ACTIVE_ORDER_PARTITIONS.length) {
+      const { type, status } = ACTIVE_ORDER_PARTITIONS[place.partition]!
+      const page = await db.send(
+        new QueryCommand({
+          TableName: table('PAGE_TABLE'),
+          IndexName: 'byTypeStatus',
+          KeyConditionExpression: 'typeStatusPk = :pk',
+          FilterExpression: 'attribute_not_exists(typeActiveSk)',
+          ExpressionAttributeValues: { ':pk': pageTypeStatusPk(WORKSPACE_ID, type, status) },
+          Limit: WORK_PAGE,
+          ...(place.key ? { ExclusiveStartKey: place.key } : {}),
+        }),
+      )
+      for (const row of page.Items ?? []) {
+        const pageId = String(row.pageId)
+        const at = typeof row.lastActiveAt === 'string' ? row.lastActiveAt : String(row.updatedAt)
+        try {
+          await gate()
+          await retryingCollisions('give a page its active order', isItemCollision, () =>
+            db.send(
+              new UpdateCommand({
+                TableName: table('PAGE_TABLE'),
+                Key: { workspaceId: WORKSPACE_ID, pageId },
+                UpdateExpression: 'SET lastActiveAt = :at, typeActiveSk = :sk',
+                ConditionExpression: 'attribute_exists(typeStatusPk) AND attribute_not_exists(typeActiveSk)',
+                ExpressionAttributeValues: { ':at': at, ':sk': pageTypeActiveSk(at, pageId) },
+              }),
+            ),
+          )
+          filled += 1
+          place = { ...place, dirty: true }
+        } catch (error) {
+          // A write landed first and gave it its key, or deleted it: done either way.
+          if (!(error instanceof Error && error.name === 'ConditionalCheckFailedException')) {
+            // An import's hold: nothing more is written this run.
+            if (error instanceof PageRefusal) {
+              console.log(JSON.stringify({ event: 'reconcile.active_order_held' }))
+              return await stop()
+            }
+            rowsFailed += 1
+            place = { ...place, dirty: true }
+            rowFailed('activeOrder', { pageId }, error)
+          }
+        }
+        // Out of time part-way through a read: go on from where that read began.
+        if (Date.now() >= deadline) return await stop()
+      }
+      const next = page.LastEvaluatedKey as Record<string, unknown> | undefined
+      place = next ? { ...place, key: next } : { partition: place.partition + 1, dirty: place.dirty }
+      // A partition read past its filtered-out rows costs time too.
+      if (Date.now() >= deadline) return await stop()
+    }
+
+    if (!place.dirty) {
+      const complete = await writeActiveOrder({ filledAt: now })
+      if (complete) console.log(JSON.stringify({ event: 'reconcile.active_order_complete', filled }))
+      return { filled, rowsFailed, drained: true, complete }
+    }
+    // This walk changed something or failed on something: walk again to see
+    // that nothing is left, in this run if there is time, else the next.
+    place = TOP
+    if (Date.now() >= deadline) return await stop()
+  }
+}
+
+/**
+ * The hourly sweep: three passes, and none is about anything being unwanted.
  *
  * The first finishes work rather than undoing it. A page's keyword rows are
  * caught up by the request that wrote the page, after its transaction; a
@@ -480,6 +690,9 @@ const recountOne = async (
  * The second checks the keyword tallies those catch-ups move against the rows
  * they count, and corrects one only when two looks a grace window apart agree
  * that it is wrong and nothing has moved it in between.
+ *
+ * The third gives the pages written before #266 their place in the `active`
+ * list's index, and after it has once found none left, only looks at its mark.
  *
  * **No pass may end the invocation.** Whichever threw first would take every
  * pass behind it with it — and on an hourly schedule a cause that does not go
@@ -550,6 +763,14 @@ export const handler = async () => {
       ),
   )
 
+  // The pages from before #266, into `byTypeActive`. Last, because nothing
+  // else waits on it: the `active` list reads its fallback until it is done.
+  const activeOrder = await runPass(
+    'activeOrder',
+    { filled: 0, rowsFailed: 0, drained: false, complete: false },
+    () => fillActiveOrder(new Date().toISOString(), share(ACTIVE_ORDER_BUDGET_MS)),
+  )
+
   const result = {
     failedPasses,
     pagesIndexed: pages.indexed,
@@ -560,6 +781,10 @@ export const handler = async () => {
     keywordsCorrected: keywords.corrected,
     keywordsDrained: keywords.drained,
     keywordsRowsFailed: keywords.rowsFailed,
+    activeOrderFilled: activeOrder.filled,
+    activeOrderDrained: activeOrder.drained,
+    activeOrderComplete: activeOrder.complete,
+    activeOrderRowsFailed: activeOrder.rowsFailed,
   }
   console.log(JSON.stringify({ event: 'reconcile.finished', ...result }))
   return result

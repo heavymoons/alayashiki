@@ -115,7 +115,7 @@ const PAGE_LATELY = `lately {
 
 /** A page in a listing, as every list and the feed select it. */
 const SUMMARY = `pageId type status title issueNumber keywords snippet contentBytes currentRevisionId
-      createdAt updatedAt lastEditedByActorId activeCommentCount deleted`
+      createdAt updatedAt lastActiveAt lastEditedByActorId activeCommentCount deleted`
 
 /** How a page is named, for every field that acts on one that exists. */
 const REF_VARIABLES = '$pageId: String, $title: String, $issueNumber: Int'
@@ -166,6 +166,13 @@ const setPageStatusDocument = `mutation SetPageStatus(${REF_VARIABLES}, $status:
     withLately: $withLately) {
     pageId status changed updatedAt
     ${PAGE_LATELY}
+  }
+}`
+
+/** Marking a page useful (#266). No news: it is a note about a page, not a step of work anyone reads on from. */
+const markPageUsefulDocument = `mutation MarkPageUseful(${REF_VARIABLES}, $actorId: String, $agent: String) {
+  markPageUseful(${REF_ARGUMENTS}, actorId: $actorId, agent: $agent) {
+    pageId lastActiveAt
   }
 }`
 
@@ -357,6 +364,7 @@ export const MCP_DOCUMENTS: Record<string, string> = {
   listKeywords: listKeywordsDocument,
   surveyWiki: surveyWikiDocument,
   listPageChanges: listPageChangesDocument,
+  markPageUseful: markPageUsefulDocument,
   pageHistory: pageHistoryDocument,
   pagesLinking: pagesLinkingDocument,
   purgePage: purgePageDocument,
@@ -378,7 +386,7 @@ export const MCP_DOCUMENTS: Record<string, string> = {
  * import of it: that module brings the whole page library with it, and this
  * Lambda sends documents and nothing else. `tools.test.ts` holds the two equal.
  */
-export const LISTS = ['open_issues', 'closed_issues', 'recent', 'ancient', 'longest', 'unlinked'] as const
+export const LISTS = ['open_issues', 'closed_issues', 'active', 'recent', 'ancient', 'longest', 'unlinked'] as const
 
 /**
  * The three ways a page is named, on every tool that acts on one that exists.
@@ -570,6 +578,23 @@ export const tools: Tool[] = [
       carrying(setPageStatusDocument, { ...args, ...ctx }, askForLately),
   },
   {
+    name: 'mark_page_useful',
+    description:
+      'Record that this page was useful to the work at hand, moving it up the active list of ' +
+      'list_pages. It does not change its content, its history, its place in recent or get_updates, ' +
+      'its updatedAt or its status; reading a page or finding it does not do this. Call it when a ' +
+      'page actually helped, not for every page opened. A page deleted is refused as gone:. ' +
+      NAME_ONE +
+      REFUSALS +
+      STORAGE_RULES,
+    inputSchema: {
+      type: 'object',
+      properties: { ...PAGE_REF },
+    },
+    readOnly: false,
+    handler: async (args, ctx) => callAppSync(markPageUsefulDocument, { ...args, ...ctx }),
+  },
+  {
     name: 'set_comment_status',
     description:
       "Hide comments on a page (inactive), or show them again (active) — the status of the " +
@@ -696,7 +721,10 @@ export const tools: Tool[] = [
       'One of the lists this wiki keeps, or the titles that begin with a prefix — never bodies. ' +
       'list is one of: open_issues (the open issues, newest activity first — what there is to take ' +
       'on), closed_issues (the closed issues, newest activity first — what was done and decided), ' +
-      'recent (every change, newest first, deletions included), ancient (the active pages ' +
+      'active (the active documents, most recently active first: created, given a new body, or marked ' +
+      'useful with mark_page_useful — reading does not count), ' +
+      'recent (every change, newest first, deletions included — ordered by updates, which marking useful ' +
+      'is not), ancient (the active pages ' +
       'nobody has touched longest, documents by default — issues for the ones left open and ' +
       'forgotten), longest (the largest pages first, the ones to split), unlinked (candidates among the ' +
       'active documents no page links, newest change first — to place in an index when reorganising; it ' +

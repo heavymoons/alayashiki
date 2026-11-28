@@ -53,6 +53,7 @@ import {
   activeCommentsAfter,
   activeCommentsSinceBody,
   placementOf,
+  listActiveDocuments,
   listKeywords,
   listPages,
   pageHistory as readHistory,
@@ -70,6 +71,7 @@ import {
   deletePage as removePage,
   editPage,
   hideComments,
+  markPageUseful as markUseful,
   redactPageHistory as redactHistory,
   restoreComments,
   setPageStatus as changeStatus,
@@ -120,6 +122,7 @@ export const PAGE_FIELDS = [
   'listDerivedPages',
   'listKeywords',
   'listPageChanges',
+  'markPageUseful',
   'pageHistory',
   'pagesLinking',
   'purgePage',
@@ -256,6 +259,7 @@ const summary = (page: Item) => ({
   currentRevisionId: String(page.currentRevisionId),
   createdAt: text(page, 'createdAt'),
   updatedAt: String(page.updatedAt),
+  lastActiveAt: text(page, 'lastActiveAt'),
   lastEditedByActorId: text(page, 'lastEditedByActorId'),
   activeCommentCount: Number(page.activeCommentCount ?? 0),
   deleted: Boolean(page.deletedAt),
@@ -759,6 +763,21 @@ const setPageStatus = async (deps: PageResolverDeps, event: PageEvent<StatusArgs
   return { pageId, status, ...outcome }
 }
 
+/**
+ * Marks a page useful (#266): any active member, or their agent, on any page
+ * that is not deleted. Named as every other field names a page; what it moves
+ * and what it leaves alone is `markPageUseful` in `shared/pages.ts`.
+ */
+const markPageUseful = async (deps: PageResolverDeps, event: PageEvent<PageRef>) => {
+  const pageId = await resolveRef(deps.client, event.arguments)
+  const outcome = await markUseful(deps.client, {
+    pageId,
+    actorId: deps.actorOf(event),
+    agent: deps.agentOf(event) ?? null,
+  })
+  return { pageId, ...outcome }
+}
+
 type CommentStatusArgs = PageRef & { commentSks: string[]; status: string }
 
 /**
@@ -858,7 +877,7 @@ const pageHistory = async (deps: PageResolverDeps, event: PageEvent<HistoryArgs>
 }
 
 /** The derived lists #117 §4 names, by the name a caller asks with. */
-export const DERIVED_LISTS = ['open_issues', 'closed_issues', 'recent', 'ancient', 'longest', 'unlinked'] as const
+export const DERIVED_LISTS = ['open_issues', 'closed_issues', 'active', 'recent', 'ancient', 'longest', 'unlinked'] as const
 
 type ListArgs = {
   list?: string | null
@@ -874,7 +893,10 @@ type ListArgs = {
  *
  * - `open_issues` — the open issues, newest activity first
  * - `closed_issues` — the closed issues, newest activity first: what was done and decided
- * - `recent` — every change, newest first, deletions included (`deleted`)
+ * - `active` — the active documents, most recently active first: created,
+ *   given a new body, or marked useful (#266); see `listActiveDocuments`
+ * - `recent` — every change, newest first, deletions included (`deleted`).
+ *   The updates feed, and kept so: a page marked useful has not changed
  * - `ancient` — the active pages untouched longest, of one `type` (documents
  *   by default; issues for the ones left open and forgotten)
  * - `longest` — the largest pages first, the ones to split
@@ -908,6 +930,15 @@ const listDerivedPages = async (deps: PageResolverDeps, event: PageEvent<ListArg
     throw invalid('type chooses between documents and issues only for ancient, prefix and contains')
   }
   const type = pageType(event.arguments.type, 'document')
+
+  if (list === 'active') {
+    const answer = await listActiveDocuments(deps.client, {
+      workspaceRef: await deps.workspaceRef(),
+      limit: limitOf(event.arguments.limit, 25),
+      cursor: event.arguments.cursor ?? null,
+    })
+    return { pages: answer.pages.map(summary), cursor: answer.cursor }
+  }
 
   if (list === 'unlinked') {
     const answer = await unlinkedDocuments(deps.client, {
@@ -1142,6 +1173,8 @@ export const resolvePageField = async (deps: PageResolverDeps, event: PageEvent<
         return await commentOnPage(deps, event as unknown as PageEvent<CommentArgs>)
       case 'setPageStatus':
         return await setPageStatus(deps, event as unknown as PageEvent<StatusArgs>)
+      case 'markPageUseful':
+        return await markPageUseful(deps, event as unknown as PageEvent<PageRef>)
       case 'setCommentStatus':
         return await setCommentStatus(deps, event as unknown as PageEvent<CommentStatusArgs>)
       case 'deletePage':

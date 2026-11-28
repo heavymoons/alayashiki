@@ -907,6 +907,35 @@ export const KEYWORD_RECOUNT_GRACE_MS = 20 * WRITE_REQUEST_TIMEOUT_SECONDS * 100
  */
 export const KEYWORD_RECOUNT_PLACE = 'keywordRecountAfter'
 
+/**
+ * When the sweep found every live page in `byTypeActive` (#266): the instant
+ * a whole pass over `byTypeStatus` found no page without a `typeActiveSk`.
+ *
+ * Until it is there, the `active` list reads `byTypeStatus` instead, because
+ * a page written before #266 has no `typeActiveSk` and `byTypeActive` would
+ * leave it out — silently, and a list that drops pages without saying so is
+ * worse than one ordered by a coarser key. Once it is there it stays: every
+ * writer from #266 on writes the key with the page, an import writes it for
+ * every page it restores, and no write takes it off a live page.
+ *
+ * On the `Workspace` row for the reasons `KEYWORD_RECOUNT_PLACE` is: no other
+ * row could hold it without being exported, imported or read as something
+ * else, and the sweep's attribute-limited `UpdateItem` there is granted for
+ * this name too. An import leaves it as it found it, which is harmless for
+ * the same reason it stays: the rows an import writes carry the key.
+ */
+export const ACTIVE_ORDER_FILLED = 'activeOrderFilledAt'
+
+/**
+ * Where the sweep that leaves `ACTIVE_ORDER_FILLED` carries on from (#266): the
+ * partition of `byTypeStatus` it was reading and the key it had read to, and
+ * whether this walk has written or failed on any page. A run whose share runs
+ * out keeps it here, so the next run goes on rather than starting at the top,
+ * and a workspace too large to read in one share still reaches the end.
+ * Removed with the mark. On the `Workspace` row, for the reasons above.
+ */
+export const ACTIVE_ORDER_PLACE = 'activeOrderPlace'
+
 /** The `Sequence` row issue numbers are drawn from. */
 export const ISSUE_SEQUENCE = 'issue'
 

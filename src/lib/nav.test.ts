@@ -42,7 +42,8 @@ describe('currentSideEntry', () => {
   }
 
   it('marks the list the Pages screen shows, the default one included', () => {
-    expect(side('/pages')).toBe('open_issues')
+    expect(side('/pages')).toBe('active')
+    expect(side('/pages?list=open_issues')).toBe('open_issues')
     expect(side('/pages?list=closed_issues')).toBe('closed_issues')
     expect(side('/pages?list=recent')).toBe('recent')
   })

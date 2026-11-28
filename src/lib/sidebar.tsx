@@ -20,6 +20,7 @@ import { newPageHref, pageHref } from './pages'
 const LISTS: { entry: SideEntry; list: List; label: MessageKey }[] = [
   { entry: 'open_issues', list: 'open_issues', label: 'pages.openIssues' },
   { entry: 'closed_issues', list: 'closed_issues', label: 'pages.closedIssues' },
+  { entry: 'active', list: 'active', label: 'pages.active' },
   { entry: 'recent', list: 'recent', label: 'pages.recent' },
 ]
 

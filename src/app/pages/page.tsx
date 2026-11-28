@@ -37,9 +37,12 @@ import { useViewer } from '@/lib/viewer'
 const TABS: { list: List; label: MessageKey; startsGroup?: boolean }[] = [
   { list: 'open_issues', label: 'pages.openIssues' },
   { list: 'closed_issues', label: 'pages.closedIssues' },
-  // Three ways of looking over everything, then two of finding one by title:
-  // set apart so the row reads as three groups rather than seven words.
-  { list: 'recent', label: 'pages.recent', startsGroup: true },
+  // Four ways of looking over everything, then two of finding one by title:
+  // set apart so the row reads as three groups rather than eight words. The
+  // documents in use come first (#266): the list a person looking for what to
+  // read starts from, while `recent` stays the record of what changed.
+  { list: 'active', label: 'pages.active', startsGroup: true },
+  { list: 'recent', label: 'pages.recent' },
   { list: 'ancient', label: 'pages.ancient' },
   { list: 'longest', label: 'pages.longest' },
   { list: 'prefix', label: 'pages.prefix', startsGroup: true },
@@ -258,7 +261,8 @@ const PagesBody = () => {
         {waiting ? null : (
           <>
             {listing.reloading ? <p className="hint">{t('common.loading')}</p> : null}
-            <PageRows pages={listing.items} />
+            {/* The time a list is ordered by: on `active`, when each was last of use. */}
+            <PageRows pages={listing.items} time={list === 'active' ? 'active' : 'updated'} />
             <ListFooter listing={listing} />
           </>
         )}

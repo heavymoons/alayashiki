@@ -14,6 +14,7 @@ import { BatchGetCommand, GetCommand, QueryCommand } from '@aws-sdk/lib-dynamodb
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb'
 
 import {
+  ACTIVE_ORDER_FILLED,
   UNLINKED_DEADLINE_MS,
   UNLINKED_PAGE_SIZE,
   PLACEMENT_KEYWORDS_READ,
@@ -1033,6 +1034,7 @@ export const pageHistory = async (
 /** The listings that are one index and one partition each. */
 export type PageListing =
   | { by: 'typeStatus'; type: PageType; status: PageStatus }
+  | { by: 'typeActive'; type: PageType; status: PageStatus }
   | { by: 'size' }
   | { by: 'titlePrefix'; type: PageType; prefix: string }
   | { by: 'titleContains'; type: PageType; text: string }
@@ -1043,6 +1045,15 @@ const listingQuery = (listing: PageListing) => {
     case 'typeStatus':
       return {
         IndexName: 'byTypeStatus',
+        KeyConditionExpression: 'typeStatusPk = :pk',
+        ExpressionAttributeValues: {
+          ':pk': pageTypeStatusPk(WORKSPACE_ID, listing.type, listing.status),
+        },
+      }
+    case 'typeActive':
+      // The same partition as `byTypeStatus`, ordered by activity (#266).
+      return {
+        IndexName: 'byTypeActive',
         KeyConditionExpression: 'typeStatusPk = :pk',
         ExpressionAttributeValues: {
           ':pk': pageTypeStatusPk(WORKSPACE_ID, listing.type, listing.status),
@@ -1084,6 +1095,8 @@ const listingQuery = (listing: PageListing) => {
  * One page of a listing.
  *
  * - open issues: `typeStatus` issue/active, `descending`
+ * - the `active` list (#266): `typeActive` document/active, `descending` —
+ *   chosen with its fallback by `listActiveDocuments`
  * - `AncientPages`: `typeStatus` document/active, ascending
  * - `LongPages`: `size`, `descending`
  * - title completion: `titlePrefix`
@@ -1124,6 +1137,74 @@ export const listPages = async (
     scanned: rows.length,
     ...(cursor ? { cursor } : {}),
   }
+}
+
+/**
+ * Whether every live page has its place in `byTypeActive` (#266): the mark
+ * the sweep leaves on the `Workspace` row once a whole pass found none
+ * without one (`ACTIVE_ORDER_FILLED`).
+ *
+ * Remembered once seen, per table, for the life of the container: the mark is
+ * never taken away, so a look that saw it is good for good, and only the
+ * deployments still waiting for the sweep pay a read per listing. Per table
+ * rather than once, so tests that each make their own tables do not inherit
+ * each other's answer.
+ */
+const activeOrderFilledIn = new Set<string>()
+
+export const activeOrderFilled = async (client: DynamoDBDocumentClient): Promise<boolean> => {
+  const workspaces = table('WORKSPACE_TABLE')
+  if (activeOrderFilledIn.has(workspaces)) return true
+  const { Item } = await client.send(
+    new GetCommand({
+      TableName: workspaces,
+      Key: { workspaceId: WORKSPACE_ID },
+      ProjectionExpression: '#filled',
+      ExpressionAttributeNames: { '#filled': ACTIVE_ORDER_FILLED },
+    }),
+  )
+  const filled = typeof Item?.[ACTIVE_ORDER_FILLED] === 'string'
+  if (filled) activeOrderFilledIn.add(workspaces)
+  return filled
+}
+
+/**
+ * The `active` list (#266): the active documents, most recently active first —
+ * created, given a new body, or marked useful.
+ *
+ * Read from `byTypeActive` once the sweep has given every page written before
+ * #266 its place there; until then from `byTypeStatus`, newest change first,
+ * which holds every live page. The coarser order for a while is the price of
+ * not leaving a single page out: a page with no `typeActiveSk` is not in
+ * `byTypeActive` at all, and a list that silently drops pages is one nobody
+ * can trust.
+ *
+ * **A cursor stays on the index it came from.** The two indexes' keys differ
+ * — `typeActiveSk` against `typeStatusSk` — so the cursor says which one
+ * issued it, and a list begun on the old index before the sweep finished is
+ * walked to its end there, rather than handed to an index whose order it is
+ * not a place in. Only a list started afresh asks which index to read.
+ */
+export const listActiveDocuments = async (
+  client: DynamoDBDocumentClient,
+  args: { workspaceRef: string; limit?: number; cursor?: string | null },
+): Promise<{ pages: Item[]; cursor?: string; by: 'typeActive' | 'typeStatus' }> => {
+  const start = startOf(args.workspaceRef, args.cursor)
+  const by: 'typeActive' | 'typeStatus' = start
+    ? 'typeActiveSk' in start
+      ? 'typeActive'
+      : 'typeStatus'
+    : (await activeOrderFilled(client))
+      ? 'typeActive'
+      : 'typeStatus'
+  const answer = await listPages(client, {
+    workspaceRef: args.workspaceRef,
+    listing: { by, type: 'document', status: 'active' },
+    descending: true,
+    ...(args.limit !== undefined ? { limit: args.limit } : {}),
+    cursor: args.cursor ?? null,
+  })
+  return { pages: answer.pages, ...(answer.cursor ? { cursor: answer.cursor } : {}), by }
 }
 
 /**
