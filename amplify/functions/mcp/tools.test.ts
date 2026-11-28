@@ -15,6 +15,8 @@ const { PAGE_FIELDS_CARRYING_LATELY, carriesLately } = await import('../../share
 const { DERIVED_LISTS, PAGE_FIELDS } = await import('../objects/page-resolvers')
 
 const { MAX_COMMENT_BYTES } = await import('../../shared/constants')
+const { SEED_SETS } = await import('../../shared/seeds')
+const { STARTER_ROLES } = await import('./starter')
 
 const ctx = { actorId: 'member-1', agent: 'test' }
 
@@ -40,6 +42,12 @@ const CALLS: Record<string, Record<string, unknown>> = {
   purge_page: { pageId: 'p-1' },
   about_workspace: {},
 }
+
+/**
+ * Tools answered inside the function, from text bundled with it, with no field
+ * of the data API (#270): nothing to send, nothing to grant, nothing written.
+ */
+const LOCAL = ['starter_pages']
 
 /**
  * Which field each tool is (#127 §1). `seedPages` is not one: `initialize` calls it.
@@ -79,10 +87,10 @@ beforeEach(() => {
 })
 
 describe('the tools an agent is offered', () => {
-  it('are the thirteen page tools, the three file tools, survey_wiki and about_workspace, and nothing else', () => {
+  it('are the thirteen page tools, the three file tools, survey_wiki, about_workspace and starter_pages, and nothing else', () => {
     // The old tools and these are never offered side by side (Requirements R1):
     // two ways to write the same thing is how half of it ends up in each.
-    expect(tools.map((tool) => tool.name).sort()).toEqual(Object.keys(FIELD).sort())
+    expect(tools.map((tool) => tool.name).sort()).toEqual([...Object.keys(FIELD), ...LOCAL].sort())
   })
 
   it('are one for each page field but seeding, which is not anybody\'s call to make', () => {
@@ -134,7 +142,7 @@ describe('the tools an agent is offered', () => {
    * other than what was asked. Held over every tool rather than the ones
    * somebody remembered.
    */
-  it.each(tools.map((tool) => [tool.name, tool] as const))('%s declares every argument it offers', (_name, tool) => {
+  it.each(tools.filter((tool) => !LOCAL.includes(tool.name)).map((tool) => [tool.name, tool] as const))('%s declares every argument it offers', (_name, tool) => {
     const document = MCP_DOCUMENTS[FIELD[tool.name]!]!
     const properties = Object.keys((tool.inputSchema as { properties: Record<string, unknown> }).properties)
     for (const property of properties) expect(document).toContain(`$${property}:`)
@@ -579,5 +587,90 @@ describe('list_pages unlinked', () => {
     expect(description).toContain('Not a full list')
     expect(description).toContain('a page can be short or empty and still carry a cursor')
     expect(description).toContain('a link made a moment ago may not show yet')
+  })
+})
+
+/**
+ * starter_pages (#270): the sample pages a new workspace starts with, read
+ * from the bundled seed sets without asking the data API for anything, and
+ * never mistaken for this workspace's rules.
+ */
+describe('starter_pages', () => {
+  const tool = () => toolByName.get('starter_pages')!
+  const call = (args: Record<string, unknown>) => tool().handler(args, ctx, 0) as Promise<Record<string, unknown>>
+
+  it('is read only, takes an optional lang and title, and says the sample yields to this workspace and changes nothing', () => {
+    expect(tool().readOnly).toBe(true)
+    expect(Object.keys((tool().inputSchema as { properties: object }).properties).sort()).toEqual(['lang', 'title'])
+    expect(tool().inputSchema).not.toHaveProperty('required')
+    for (const phrase of [
+      'an adaptable example, not this workspace\'s rules',
+      'This workspace\'s own Home and pages take precedence',
+      'edit only what they agree to',
+      'against the revision you read',
+      'Nothing here changes any page',
+      'seeding never writes over one',
+      'no bodies',
+    ]) {
+      expect(tool().description).toContain(phrase)
+    }
+  })
+
+  it('is found from survey_wiki', () => {
+    expect(toolByName.get('survey_wiki')!.description).toContain('starter_pages')
+  })
+
+  it('lists both sets, titles and a line each, with no body and nothing sent', async () => {
+    const answer = (await call({})) as { note: string; sets: { lang: string; pages: Record<string, unknown>[] }[] }
+    expect(callAppSync).not.toHaveBeenCalled()
+    expect(answer.note).toContain('take precedence')
+    expect(answer.note).toContain('Nothing here changes any page')
+    expect(answer.sets.map((set) => set.lang)).toEqual(['en', 'ja'])
+    for (const set of answer.sets) {
+      const seeds = SEED_SETS[set.lang as 'en' | 'ja']
+      expect(set.pages.map((page) => page.title)).toEqual(seeds.map((page) => page.title))
+      for (const page of set.pages) {
+        expect(Object.keys(page).sort()).toEqual(['about', 'bytes', 'title'])
+        expect(String(page.about).length).toBeGreaterThan(0)
+      }
+    }
+    // No body anywhere in it, not even Home's first line.
+    const text = JSON.stringify(answer)
+    for (const set of Object.values(SEED_SETS)) for (const page of set) expect(text).not.toContain(page.content.split('\n')[0]!)
+  })
+
+  it('lists one set when lang names it', async () => {
+    const answer = (await call({ lang: 'ja' })) as { sets: { lang: string }[] }
+    expect(answer.sets.map((set) => set.lang)).toEqual(['ja'])
+  })
+
+  it.each(['en', 'ja'] as const)('returns exactly the %s seed body for each title', async (lang) => {
+    for (const page of SEED_SETS[lang]) {
+      const answer = await call({ lang, title: page.title })
+      expect(answer).toMatchObject({ lang, title: page.title, content: page.content })
+      expect(answer.note).toContain('take precedence')
+    }
+    expect(callAppSync).not.toHaveBeenCalled()
+  })
+
+  it('finds a title in the set it belongs to when no lang is named, English where both have it', async () => {
+    expect(await call({ title: '目次の育て方' })).toMatchObject({ lang: 'ja', content: SEED_SETS.ja[5]!.content })
+    expect(await call({ title: 'growing the contents' })).toMatchObject({ lang: 'en', title: 'Growing the contents' })
+    expect(await call({ title: 'Home' })).toMatchObject({ lang: 'en', content: SEED_SETS.en[0]!.content })
+  })
+
+  it('refuses a title no set has, or one not in the set named, as notFound:', async () => {
+    await expect(call({ title: 'Our own page' })).rejects.toThrow(/^notFound: /)
+    await expect(call({ lang: 'en', title: '目次の育て方' })).rejects.toThrow(/^notFound: .* in en;/)
+  })
+
+  it('refuses a language there is no set for, or a title that is not one, as invalid:', async () => {
+    await expect(call({ lang: 'fr' })).rejects.toThrow(/^invalid: /)
+    await expect(call({ title: 12 })).rejects.toThrow(/^invalid: /)
+    await expect(call({ title: '  ' })).rejects.toThrow(/^invalid: /)
+  })
+
+  it('has a line for every page of every set', () => {
+    for (const set of Object.values(SEED_SETS)) expect(STARTER_ROLES).toHaveLength(set.length)
   })
 })
