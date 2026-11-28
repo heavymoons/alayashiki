@@ -3,6 +3,9 @@ node_modules/
 out/
 *.tsbuildinfo
 
+# Copied from the installed mermaid package by scripts/vendor-mermaid.mjs.
+public/diagram/mermaid.min.js
+
 # Owner-specific deploy output. Never tracked — upgrades must stay fast-forward.
 amplify_outputs*.json
 .amplify/

@@ -1,6 +1,7 @@
 import type { NextConfig } from 'next'
 
 import outputs from './amplify_outputs.json'
+import { DIAGRAM_FRAME_CSP } from './src/lib/diagram'
 
 /**
  * An ordinary Next.js app, hosted by Amplify as a server-side rendered one.
@@ -46,6 +47,14 @@ const nextConfig: NextConfig = {
             ].join('; '),
           },
         ],
+      },
+      {
+        // The frame Mermaid diagrams are drawn in (#253), under a policy of its
+        // own: it is framed by this app, and its own header sandboxes it into
+        // an opaque origin that may fetch nothing. Listed after the rule above
+        // so that, for these paths, this header is the one sent.
+        source: '/diagram/:path*',
+        headers: [{ key: 'Content-Security-Policy', value: DIAGRAM_FRAME_CSP }],
       },
     ]
   },

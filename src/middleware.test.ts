@@ -24,7 +24,8 @@ vi.mock('@/lib/amplify-server', () => ({
   },
 }))
 
-import { middleware } from './middleware'
+import { DIAGRAM_FRAME_PATH } from './lib/diagram'
+import { config, middleware } from './middleware'
 
 const request = (path: string) => new NextRequest(`https://wiki.example.com${path}`)
 
@@ -97,5 +98,25 @@ describe('the gate', () => {
       JSON.stringify({ event: 'middleware.session_failed', kind: 'notAuthorized' }),
       JSON.stringify({ event: 'middleware.session_failed', kind: 'other' }),
     ])
+  })
+})
+
+describe('what the gate stands in front of', () => {
+  // Next reads the matcher as a path pattern; this one is a single group, which
+  // reads the same as a regular expression anchored at both ends.
+  const gated = (path: string) => new RegExp(`^${config.matcher[0]}$`).test(path)
+
+  it('leaves the diagram frame and its scripts outside it (#253)', () => {
+    expect(DIAGRAM_FRAME_PATH.startsWith('/diagram/')).toBe(true)
+    for (const path of [DIAGRAM_FRAME_PATH, '/diagram/frame.js', '/diagram/mermaid.min.js']) {
+      expect(gated(path), path).toBe(false)
+    }
+  })
+
+  it('still stands in front of every page, including ones whose names start alike', () => {
+    for (const path of ['/pages', '/page', '/page/edit', '/diagrams', '/diagram', '/admin/diagram/x']) {
+      expect(gated(path), path).toBe(true)
+    }
+    expect(gated('/')).toBe(false)
   })
 })

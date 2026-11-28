@@ -58,9 +58,11 @@ export async function middleware(request: NextRequest) {
 export const config = {
   matcher: [
     /*
-     * Everything except the front door, Next's own assets, and the files a
-     * browser asks for on its own.
+     * Everything except the front door, Next's own assets, the files a
+     * browser asks for on its own, and the diagram frame (#253): static files
+     * holding no data, asked for from an opaque origin that carries no
+     * session cookie, so a gate in front of them would only turn them away.
      */
-    '/((?!$|_next/static|_next/image|favicon.ico|.*\\.(?:png|jpg|jpeg|gif|svg|ico|webmanifest)$).*)',
+    '/((?!$|_next/static|_next/image|diagram/|favicon.ico|.*\\.(?:png|jpg|jpeg|gif|svg|ico|webmanifest)$).*)',
   ],
 }
