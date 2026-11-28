@@ -1126,7 +1126,7 @@ describe('the activity a page is listed by', () => {
     expect(item.typeActiveSk).toBe(`${now}#page-1`)
   })
 
-  it('is set by an edit, a close in the same write included, and kept when a later mark is already there', () => {
+  it('is set by an edit, a close in the same write included, to the edit’s own time', () => {
     const edit = (over: Partial<Parameters<typeof editSteps>[0]> = {}) =>
       pageStep(
         editSteps({
@@ -1139,11 +1139,6 @@ describe('the activity a page is listed by', () => {
     expect(plain.UpdateExpression).toContain('typeActiveSk = :taSk')
     expect(plain.ExpressionAttributeValues).toMatchObject({ ':active': now, ':taSk': `${now}#page-1` })
     expect(edit({ status: 'inactive' }).UpdateExpression).toContain('typeActiveSk = :taSk')
-    expect(edit({ activeAt: later }).ExpressionAttributeValues).toMatchObject({
-      ':active': later,
-      ':taSk': `${later}#page-1`,
-      ':now': now,
-    })
   })
 
   it('is left alone by a status change, a comment, hiding, showing again and a redaction', () => {
@@ -1192,10 +1187,9 @@ describe('the activity a page is listed by', () => {
       }
     })
 
-    it('holds that the page exists, is live, and is not already as active or more', () => {
+    it('holds only that the page exists and is live: the last of two near-simultaneous writes wins', () => {
       expect(marked().ConditionExpression).toBe(
-        'attribute_exists(pageId) AND attribute_not_exists(deletedAt) AND attribute_not_exists(purgeState)' +
-          ' AND (attribute_not_exists(lastActiveAt) OR lastActiveAt < :now)',
+        'attribute_exists(pageId) AND attribute_not_exists(deletedAt) AND attribute_not_exists(purgeState)',
       )
       expect(marked().ReturnValuesOnConditionCheckFailure).toBe('ALL_OLD')
     })

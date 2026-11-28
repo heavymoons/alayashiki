@@ -1371,15 +1371,10 @@ export const buildSchema = (fn: SchemaFunctions) =>
       lately: a.ref('PageLately'),
     }),
 
-    /**
-     * What marking a page useful did (#266). `changed` is false when a newer
-     * activity — an edit, or another mark — had already put the page at or
-     * past this moment; `lastActiveAt` is then that one's.
-     */
+    /** What marking a page useful did (#266): the page, and the time it now has. */
     PageUsefulResult: a.customType({
       pageId: a.string().required(),
       lastActiveAt: a.string().required(),
-      changed: a.boolean().required(),
     }),
 
     CommentStatusResult: a.customType({

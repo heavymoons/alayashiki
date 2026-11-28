@@ -926,6 +926,16 @@ export const KEYWORD_RECOUNT_PLACE = 'keywordRecountAfter'
  */
 export const ACTIVE_ORDER_FILLED = 'activeOrderFilledAt'
 
+/**
+ * Where the sweep that leaves `ACTIVE_ORDER_FILLED` carries on from (#266): the
+ * partition of `byTypeStatus` it was reading and the key it had read to, and
+ * whether this walk has written or failed on any page. A run whose share runs
+ * out keeps it here, so the next run goes on rather than starting at the top,
+ * and a workspace too large to read in one share still reaches the end.
+ * Removed with the mark. On the `Workspace` row, for the reasons above.
+ */
+export const ACTIVE_ORDER_PLACE = 'activeOrderPlace'
+
 /** The `Sequence` row issue numbers are drawn from. */
 export const ISSUE_SEQUENCE = 'issue'
 

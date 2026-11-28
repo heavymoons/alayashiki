@@ -1,7 +1,7 @@
 import { DynamoDBDocumentClient, GetCommand, PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 
-import { ACTIVE_ORDER_FILLED, WORKSPACE_ID } from '../../shared/constants'
+import { ACTIVE_ORDER_FILLED, ACTIVE_ORDER_PLACE, WORKSPACE_ID } from '../../shared/constants'
 import { startDdbProxy } from '../../testing/ddb'
 import type { DdbProxy } from '../../testing/ddb'
 import { LOCAL_ENDPOINT, localAvailable, localClient, useLocalEnvironment } from '../../testing/local'
@@ -148,8 +148,7 @@ describe.skipIf(!available)('before the sweep has placed every page', () => {
   })
 
   it('gives a page marked useful its place even before the sweep, and the sweep then leaves it alone', async () => {
-    const marked = (await mutate('markPageUseful', { pageId: legacy[0] })) as { lastActiveAt: string; changed: boolean }
-    expect(marked.changed).toBe(true)
+    const marked = (await mutate('markPageUseful', { pageId: legacy[0] })) as { lastActiveAt: string }
     expect(await row(legacy[0]!)).toMatchObject({
       lastActiveAt: marked.lastActiveAt,
       typeActiveSk: `${marked.lastActiveAt}#${legacy[0]}`,
@@ -222,8 +221,8 @@ describe.skipIf(!available)('the active list, once every page is placed', () => 
 
     await pause(5)
     const before = await row(b.pageId)
-    const marked = (await mutate('markPageUseful', { pageId: b.pageId })) as { pageId: string; lastActiveAt: string; changed: boolean }
-    expect(marked).toMatchObject({ pageId: b.pageId, changed: true })
+    const marked = (await mutate('markPageUseful', { pageId: b.pageId })) as { pageId: string; lastActiveAt: string }
+    expect(marked.pageId).toBe(b.pageId)
     expect(await top(3)).toEqual([b.pageId, a.pageId, c.pageId])
 
     // Nothing but its activity moved: not its body, its feed, its status or its place in recent.
@@ -256,8 +255,7 @@ describe.skipIf(!available)('the active list, once every page is placed', () => 
   it('leaves out a closed document and a deleted one, and a closed one marked useful stays closed and out', async () => {
     const closed = await create(unique('closed'))
     await mutate('setPageStatus', { pageId: closed.pageId, status: 'inactive' })
-    const marked = (await mutate('markPageUseful', { pageId: closed.pageId })) as { changed: boolean }
-    expect(marked.changed).toBe(true)
+    await mutate('markPageUseful', { pageId: closed.pageId })
     expect((await row(closed.pageId)).status).toBe('inactive')
 
     const deleted = await create(unique('deleted'))
@@ -275,43 +273,12 @@ describe.skipIf(!available)('the active list, once every page is placed', () => 
 
   it('marks an issue by its number, a document by its title, and refuses what names nothing', async () => {
     const issue = await create(unique('an issue'), 'issue')
-    expect(await mutate('markPageUseful', { issueNumber: issue.issueNumber })).toMatchObject({ pageId: issue.pageId, changed: true })
+    expect(await mutate('markPageUseful', { issueNumber: issue.issueNumber })).toMatchObject({ pageId: issue.pageId })
     const title = unique('by title')
     const document = await create(title)
-    expect(await mutate('markPageUseful', { title })).toMatchObject({ pageId: document.pageId, changed: true })
+    expect(await mutate('markPageUseful', { title })).toMatchObject({ pageId: document.pageId })
     expect(await refusedWith(mutate('markPageUseful', { pageId: '00000000-0000-4000-8000-000000000000' }))).toBe('notFound')
     expect(await refusedWith(mutate('markPageUseful', {}))).toBe('invalid')
-  })
-
-  it('marked twice in the same instant still moves the page forward each time', async () => {
-    const page = await create(unique('twice'))
-    const first = (await mutate('markPageUseful', { pageId: page.pageId })) as { lastActiveAt: string }
-    const second = (await mutate('markPageUseful', { pageId: page.pageId })) as { lastActiveAt: string; changed: boolean }
-    expect(second.changed).toBe(true)
-    expect(second.lastActiveAt > first.lastActiveAt).toBe(true)
-  })
-
-  it('answers a mark overtaken by an edit as done, with the edit’s time, and the key matches it', async () => {
-    const page = await create(unique('raced'))
-    await pause(5)
-    let edited: Written | undefined
-    proxy.onRequest = async (event) => {
-      if (event.operation !== 'TransactWriteItems' || event.transactTables?.length !== 1) return
-      proxy.onRequest = undefined
-      // The edit lands between the mark's read and its write, a moment later.
-      await pause(5)
-      edited = (await mutate('writePage', {
-        pageId: page.pageId,
-        expectedRevisionId: page.revisionId,
-        content: 'raced edit',
-      })) as unknown as Written
-    }
-    const marked = (await mutate('markPageUseful', { pageId: page.pageId })) as { lastActiveAt: string; changed: boolean }
-    expect(edited).toBeDefined()
-    const after = await row(page.pageId)
-    expect(marked).toMatchObject({ changed: false, lastActiveAt: after.lastActiveAt })
-    expect(after.currentRevisionId).toBe(edited!.revisionId)
-    expect(after.typeActiveSk).toBe(`${String(after.lastActiveAt)}#${page.pageId}`)
   })
 
   it('ends concurrent marks and edits on one page with its key matching its time', async () => {
@@ -326,10 +293,91 @@ describe.skipIf(!available)('the active list, once every page is placed', () => 
     const marks = Promise.all(Array.from({ length: 4 }, () => mutate('markPageUseful', { pageId: page.pageId })))
     const [, answers] = await Promise.all([edits, marks])
     const after = await row(page.pageId)
+    // Last writer wins (#266): the stored time is one of the writes', a few
+    // milliseconds either way, and the key always matches it.
     expect(after.typeActiveSk).toBe(`${String(after.lastActiveAt)}#${page.pageId}`)
-    // The stored time is the latest any of them answered with.
-    const times = (answers as { lastActiveAt: string }[]).map((answer) => answer.lastActiveAt)
-    expect(times.every((time) => time <= String(after.lastActiveAt))).toBe(true)
+    expect(answers).toHaveLength(4)
     expect((await activeIds())[0]).toBe(page.pageId)
+  })
+})
+
+describe.skipIf(!available)('the sweep, over more than one run', () => {
+  /**
+   * A workspace too large to read in one share, made small: every read of the
+   * work list returns one row, and every run's share is already spent, so a
+   * run reads once and stops. A sweep that began each run at the top would
+   * read the same first row — already done, so filtered out — for ever.
+   */
+  it('goes on from where the last run stopped, and reaches the end and the mark', async () => {
+    const workspaces = tableName('Workspace', suffix)
+    const pages: string[] = []
+    for (let n = 0; n < 3; n += 1) {
+      const page = await create(unique(`late legacy ${n}`))
+      pages.push(page.pageId)
+      await makeLegacy(page.pageId)
+    }
+    // One legacy page in another partition too.
+    await mutate('setPageStatus', { pageId: pages[2], status: 'inactive' })
+    await makeLegacy(pages[2]!)
+    await db.send(
+      new UpdateCommand({
+        TableName: workspaces,
+        Key: { workspaceId: WORKSPACE_ID },
+        UpdateExpression: 'REMOVE #filled, #place',
+        ExpressionAttributeNames: { '#filled': ACTIVE_ORDER_FILLED, '#place': ACTIVE_ORDER_PLACE },
+      }),
+    )
+    const placeOf = async () =>
+      (await db.send(new GetCommand({ TableName: workspaces, Key: { workspaceId: WORKSPACE_ID }, ConsistentRead: true }))).Item!
+
+    proxy.rewriteRequest = (event, body) =>
+      event.operation === 'Query' && event.index === 'byTypeStatus' ? { ...body, Limit: 1 } : undefined
+    const before = (await walk(100)).ids.length + 1
+    let runs = 0
+    let result = { complete: false } as { complete: boolean; filled: number; rowsFailed: number }
+    let filled = 0
+    const places: string[] = []
+    try {
+      while (!result.complete && runs < 500) {
+        result = await fillActiveOrder(new Date().toISOString(), 0)
+        filled += result.filled
+        runs += 1
+        const place = (await placeOf())[ACTIVE_ORDER_PLACE]
+        if (typeof place === 'string') places.push(place)
+      }
+    } finally {
+      proxy.rewriteRequest = undefined
+    }
+
+    expect(result).toMatchObject({ complete: true, rowsFailed: 0 })
+    expect(filled).toBe(pages.length)
+    // It took many runs, each going on from the last: one starting at the top
+    // would read the same first row every time and never get here.
+    expect(runs).toBeGreaterThan(before)
+    expect(places.some((place) => JSON.parse(place).partition > 0)).toBe(true)
+    for (const pageId of pages) {
+      const after = await row(pageId)
+      expect(after.typeActiveSk).toBe(`${String(after.lastActiveAt)}#${pageId}`)
+    }
+    const workspace = await placeOf()
+    expect(typeof workspace[ACTIVE_ORDER_FILLED]).toBe('string')
+    expect(workspace[ACTIVE_ORDER_PLACE]).toBeUndefined()
+  }, 120_000)
+
+  it('starts at the top when the place it finds cannot be read', async () => {
+    const workspaces = tableName('Workspace', suffix)
+    const page = await create(unique('unreadable place'))
+    await makeLegacy(page.pageId)
+    await db.send(
+      new UpdateCommand({
+        TableName: workspaces,
+        Key: { workspaceId: WORKSPACE_ID },
+        UpdateExpression: 'REMOVE #filled SET #place = :junk',
+        ExpressionAttributeNames: { '#filled': ACTIVE_ORDER_FILLED, '#place': ACTIVE_ORDER_PLACE },
+        ExpressionAttributeValues: { ':junk': 'not a place' },
+      }),
+    )
+    expect(await fillActiveOrder(new Date().toISOString(), Date.now() + 60_000)).toMatchObject({ complete: true, filled: 1 })
+    expect((await row(page.pageId)).typeActiveSk).toBeDefined()
   })
 })

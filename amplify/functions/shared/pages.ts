@@ -753,8 +753,6 @@ export type PageRow = {
   deletedAt?: string
   indexPendingPk?: string
   updatedAt?: string
-  /** Absent on a page written before #266 that the sweep has not reached. */
-  lastActiveAt?: string
 }
 
 export const editSteps = (args: {
@@ -775,15 +773,8 @@ export const editSteps = (args: {
   comment?: WriteComment
   who: Who
   now: string
-  /**
-   * The page's new `lastActiveAt` (#266), when it is not `now`: a mark that
-   * landed later than this edit's clock, by a clock that ran ahead, is kept
-   * rather than put back (`editPage`). Left out, `now`.
-   */
-  activeAt?: string
 }): Step[] => {
   const { page, now } = args
-  const activeAt = args.activeAt ?? now
   const pageId = page.pageId
   const status = args.status ?? page.status
   const typeChanged = args.type !== page.type
@@ -819,8 +810,8 @@ export const editSteps = (args: {
     ':wsSk': wsUpdatedSk(now, pageId),
     ':tsSk': pageTypeStatusSk(now, pageId),
     ':sizeSk': pageSizeSk(args.contentBytes, pageId),
-    ':active': activeAt,
-    ':taSk': pageTypeActiveSk(activeAt, pageId),
+    ':active': now,
+    ':taSk': pageTypeActiveSk(now, pageId),
     ':expected': args.expectedRevisionId,
     ':one': 1,
     ...pendingValues(pageId, now),
@@ -1318,7 +1309,6 @@ const readPageRow = async (
     ...(typeof Item.deletedAt === 'string' ? { deletedAt: Item.deletedAt } : {}),
     ...(typeof Item.indexPendingPk === 'string' ? { indexPendingPk: Item.indexPendingPk } : {}),
     ...(typeof Item.updatedAt === 'string' ? { updatedAt: Item.updatedAt } : {}),
-    ...(typeof Item.lastActiveAt === 'string' ? { lastActiveAt: Item.lastActiveAt } : {}),
   }
 }
 
@@ -1887,9 +1877,6 @@ export const editPage = async (
         ...(comment ? { comment } : {}),
         who: args,
         now,
-        // Never before the activity it read: a mark stamped by a clock ahead
-        // of this one would otherwise be moved back by the edit after it.
-        activeAt: notBefore(now, page.lastActiveAt),
       }),
       'edit the page',
       (role, item) => {
@@ -1970,14 +1957,6 @@ export const setPageStatus = async (
 }
 
 /**
- * `lastActiveAt` only ever goes forward (#266), and a mark never lands on the
- * very instant the page already has: `markPageUseful` takes its time with
- * `strictlyAfter`, so the condition failing means a later activity — an edit,
- * or somebody else's mark — got there first, never that this one was a no-op.
- */
-const ACTIVE_FORWARD = '(attribute_not_exists(lastActiveAt) OR lastActiveAt < :now)'
-
-/**
  * Marking a page useful (#266): one `Update` of the page row, and only of the
  * two attributes that are its place in `byTypeActive`.
  *
@@ -1989,6 +1968,11 @@ const ACTIVE_FORWARD = '(attribute_not_exists(lastActiveAt) OR lastActiveAt < :n
  * closed. The partition is the `typeStatusPk` the row already has, which is
  * why the key is a sort key alone. Live only: a deleted page has left the
  * listings, and setting the key would put it back in one.
+ *
+ * Last writer wins, deliberately. An edit and a mark at nearly the same
+ * moment, by clocks a little apart, can leave the earlier of the two times;
+ * the order of the `active` list is a guide to what is in use, and a few
+ * milliseconds either way is not worth a condition to prevent (#266).
  */
 export const usefulSteps = (args: { pageId: string; now: string }): Step[] => [
   {
@@ -1998,7 +1982,7 @@ export const usefulSteps = (args: { pageId: string; now: string }): Step[] => [
         TableName: table('PAGE_TABLE'),
         Key: pageKey(args.pageId),
         UpdateExpression: `SET lastActiveAt = :now, typeActiveSk = :taSk ADD ${COUNT_WRITE}`,
-        ConditionExpression: `attribute_exists(pageId) AND ${LIVE} AND ${ACTIVE_FORWARD}`,
+        ConditionExpression: `attribute_exists(pageId) AND ${LIVE}`,
         ExpressionAttributeValues: {
           ':now': args.now,
           ':taSk': pageTypeActiveSk(args.now, args.pageId),
@@ -2010,9 +1994,6 @@ export const usefulSteps = (args: { pageId: string; now: string }): Step[] => [
   },
 ]
 
-/** Told apart from a refusal by `markPageUseful`, which answers it as done rather than throwing it. */
-const OVERTAKEN = 'a later activity already moved this page up'
-
 /**
  * Records that a page was useful to the work at hand (#266), moving it up the
  * `active` list.
@@ -2021,47 +2002,23 @@ const OVERTAKEN = 'a later activity already moved this page up'
  * is not evidence that it helped, and counting those would let whatever is
  * read most — Home, the index pages — crowd out what was actually used.
  *
- * Its time is the clock, or a millisecond past the page's own `lastActiveAt`
- * if the clock is not already later, so a mark always moves the page. If a
- * later activity lands between the read and the write, the condition fails
- * on it alone, and that is not a refusal: the page is already where this mark
- * would have put it, or higher, so the answer is the time that one left and
- * `changed: false`. A deleted page is `gone:`; none at all is `notFound:`; an
- * import's hold is `importing:`, as for every page write.
+ * Its time is the clock. A deleted page is `gone:`; none at all is
+ * `notFound:`; an import's hold is `importing:`, as for every page write.
  */
 export const markPageUseful = async (
   client: DynamoDBDocumentClient,
   args: { pageId: string; now?: string } & Who,
-): Promise<{ lastActiveAt: string; changed: boolean }> => {
+): Promise<{ lastActiveAt: string }> => {
   const gate = importGate(client)
   const page = await writablePage(client, args.pageId)
-  const now = strictlyAfter(args.now ?? new Date().toISOString(), page.lastActiveAt)
-  let overtakenBy: string | undefined
-  try {
-    await sendSteps(client, gate, usefulSteps({ pageId: page.pageId, now }), 'mark the page useful', (_role, item) => {
-      if (!item) return new PageRefusal('notFound', `no page has the id ${page.pageId}`)
-      if (textOf(item, 'deletedAt') !== undefined || item.purgeState !== undefined) {
-        return new PageRefusal('gone', 'this page has been deleted')
-      }
-      const at = textOf(item, 'lastActiveAt')
-      if (at !== undefined && at >= now) {
-        overtakenBy = at
-        return new PageRefusal('conflict', OVERTAKEN)
-      }
-      // Every condition is one of the three above; a row that fails none of
-      // them is a state nothing here writes.
-      console.error(JSON.stringify({ event: 'page.useful_unexplained', pageId: page.pageId }))
-      return new PageRefusal('conflict', 'the page could not be marked useful; send it again')
-    })
-  } catch (error) {
-    if (error instanceof PageRefusal && error.message === OVERTAKEN && overtakenBy !== undefined) {
-      console.log(JSON.stringify({ event: 'page.useful_overtaken', pageId: page.pageId, actorId: args.actorId }))
-      return { lastActiveAt: overtakenBy, changed: false }
-    }
-    throw error
-  }
+  const now = args.now ?? new Date().toISOString()
+  await sendSteps(client, gate, usefulSteps({ pageId: page.pageId, now }), 'mark the page useful', (_role, item) =>
+    !item
+      ? new PageRefusal('notFound', `no page has the id ${page.pageId}`)
+      : new PageRefusal('gone', 'this page has been deleted'),
+  )
   console.log(JSON.stringify({ event: 'page.marked_useful', pageId: page.pageId, actorId: args.actorId }))
-  return { lastActiveAt: now, changed: true }
+  return { lastActiveAt: now }
 }
 
 /**

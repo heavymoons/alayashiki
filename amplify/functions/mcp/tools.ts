@@ -172,7 +172,7 @@ const setPageStatusDocument = `mutation SetPageStatus(${REF_VARIABLES}, $status:
 /** Marking a page useful (#266). No news: it is a note about a page, not a step of work anyone reads on from. */
 const markPageUsefulDocument = `mutation MarkPageUseful(${REF_VARIABLES}, $actorId: String, $agent: String) {
   markPageUseful(${REF_ARGUMENTS}, actorId: $actorId, agent: $agent) {
-    pageId lastActiveAt changed
+    pageId lastActiveAt
   }
 }`
 

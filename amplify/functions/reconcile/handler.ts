@@ -5,6 +5,7 @@ import { DynamoDBDocumentClient, GetCommand, QueryCommand, UpdateCommand } from 
 
 import {
   ACTIVE_ORDER_FILLED,
+  ACTIVE_ORDER_PLACE,
   KEYWORD_RECOUNT_GRACE_MS,
   KEYWORD_RECOUNT_PLACE,
   PAGE_STATUSES,
@@ -481,36 +482,71 @@ const recountOne = async (
   return 'observed'
 }
 
-/** Whether the mark is there: a whole pass has found no live page without its place in `byTypeActive`. */
-const readActiveOrderFilled = async (): Promise<boolean> => {
+/** Every partition of `byTypeStatus`, in the order a walk reads them. Together they hold every live page. */
+const ACTIVE_ORDER_PARTITIONS = PAGE_TYPES.flatMap((type) => PAGE_STATUSES.map((status) => ({ type, status })))
+
+/**
+ * Where a walk of those partitions is (`ACTIVE_ORDER_PLACE`): the partition,
+ * the key the last read stopped at, and whether this walk has given any page
+ * its key or failed on one. Kept as JSON on the `Workspace` row; anything
+ * there that does not read as a place starts a walk at the top, which costs
+ * reads and nothing else.
+ */
+type ActiveOrderPlace = { partition: number; key?: Record<string, unknown>; dirty: boolean }
+
+const TOP: ActiveOrderPlace = { partition: 0, dirty: false }
+
+/** The mark, or where the walk is, read together. */
+const readActiveOrder = async (): Promise<{ filled: boolean; place: ActiveOrderPlace }> => {
   const { Item } = await db.send(
     new GetCommand({
       TableName: table('WORKSPACE_TABLE'),
       Key: { workspaceId: WORKSPACE_ID },
-      ProjectionExpression: '#filled',
-      ExpressionAttributeNames: { '#filled': ACTIVE_ORDER_FILLED },
+      ProjectionExpression: '#filled, #place',
+      ExpressionAttributeNames: { '#filled': ACTIVE_ORDER_FILLED, '#place': ACTIVE_ORDER_PLACE },
       ConsistentRead: true,
     }),
   )
-  return typeof Item?.[ACTIVE_ORDER_FILLED] === 'string'
+  const filled = typeof Item?.[ACTIVE_ORDER_FILLED] === 'string'
+  const raw = Item?.[ACTIVE_ORDER_PLACE]
+  if (typeof raw !== 'string') return { filled, place: TOP }
+  try {
+    const parsed = JSON.parse(raw) as Partial<ActiveOrderPlace>
+    const partition = parsed.partition
+    if (typeof partition !== 'number' || !Number.isInteger(partition) || partition < 0) return { filled, place: TOP }
+    return {
+      filled,
+      place: {
+        partition,
+        ...(parsed.key && typeof parsed.key === 'object' ? { key: parsed.key } : {}),
+        dirty: parsed.dirty === true,
+      },
+    }
+  } catch {
+    return { filled, place: TOP }
+  }
 }
 
 /**
- * Leaves the mark, naming that attribute and nothing else, on a row that
- * exists — the grant allows no more, as for `writeKeywordRecountPlace`.
- * Answers whether it was left; no workspace row is nothing to mark.
+ * Writes the place, or — once a walk has read every partition and touched
+ * nothing — the mark with the place removed. Naming those attributes and
+ * nothing else, on a row that exists, as `writeKeywordRecountPlace` does and
+ * for its reasons; the grant allows no more. Answers whether it was written;
+ * no workspace row is nothing to keep a place on.
  */
-const writeActiveOrderFilled = async (now: string): Promise<boolean> => {
+const writeActiveOrder = async (state: { place: ActiveOrderPlace } | { filledAt: string }): Promise<boolean> => {
   try {
-    await retryingCollisions('mark the active order filled', isItemCollision, () =>
+    await retryingCollisions('keep the active order place', isItemCollision, () =>
       db.send(
         new UpdateCommand({
           TableName: table('WORKSPACE_TABLE'),
           Key: { workspaceId: WORKSPACE_ID },
-          UpdateExpression: 'SET #filled = :now',
+          UpdateExpression: 'place' in state ? 'SET #place = :place' : 'SET #filled = :filled REMOVE #place',
           ConditionExpression: 'attribute_exists(workspaceId)',
-          ExpressionAttributeNames: { '#filled': ACTIVE_ORDER_FILLED },
-          ExpressionAttributeValues: { ':now': now },
+          ExpressionAttributeNames:
+            'place' in state ? { '#place': ACTIVE_ORDER_PLACE } : { '#filled': ACTIVE_ORDER_FILLED, '#place': ACTIVE_ORDER_PLACE },
+          ExpressionAttributeValues:
+            'place' in state ? { ':place': JSON.stringify(state.place) } : { ':filled': state.filledAt },
           ReturnValues: 'NONE',
         }),
       ),
@@ -518,7 +554,7 @@ const writeActiveOrderFilled = async (now: string): Promise<boolean> => {
     return true
   } catch (error) {
     if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
-      console.error(JSON.stringify({ event: 'reconcile.active_order_unmarked' }))
+      console.error(JSON.stringify({ event: 'reconcile.active_order_unkept' }))
       return false
     }
     throw error
@@ -537,88 +573,110 @@ const writeActiveOrderFilled = async (now: string): Promise<boolean> => {
  * Each page is given `lastActiveAt = updatedAt`, as the index read it: the
  * last time anything happened to it is the best estimate there is of when it
  * was last of use, and an import gives a page from an older archive the same.
- * One it already has (no writer leaves one without the key, but a row is not
- * a promise) is kept, and the key built from it. The update is conditioned on
- * the page still being live and still having no key, so a page edited or
- * marked useful meanwhile keeps what that write gave it, and this passes on.
+ * One it already has is kept, and the key built from it. The update is
+ * conditioned on the page still being live and still having no key, so a
+ * page edited or marked useful meanwhile keeps what that write gave it.
  * `writeCount` is not moved — see `COUNT_WRITE` in `shared/pages.ts`.
  *
- * Asked before every update whether an import holds the workspace, as every
- * page write is; a hold ends the pass, and the next run starts over.
+ * **The place is kept between runs** (`ACTIVE_ORDER_PLACE`). A filter is
+ * applied after the rows are read, so without it every run would read the
+ * pages already done again from the top, and a workspace too large to read
+ * in one share would never reach the end. Each run goes on from the key the
+ * last one stopped at; rows of a page read again after a stop have their key
+ * by then and no longer match.
  *
- * **No place is kept between runs.** The work list empties as it is worked —
- * a page given its key no longer matches the filter — so a run that starts
- * from the top again only reads past the pages done, and the mark is left
- * only by a run that walked every partition to the end and failed on no row.
- * A page that cannot be updated keeps the mark away, which keeps the `active`
- * list on its fallback rather than dropping that page, and is logged.
+ * **The mark is left only by a walk that wrote nothing and failed on nothing.**
+ * A page can move into a partition the walk has already passed — a status
+ * change of a page not yet reached — and a page that failed is still without
+ * its key. So a walk that did either is followed by another from the top, and
+ * only a walk that found every partition already done leaves the mark. That
+ * converges: every writer from #266 on writes the key, so the pages without
+ * one only ever become fewer. A page that keeps failing keeps the mark away,
+ * which keeps the `active` list on its fallback rather than dropping that
+ * page, and is logged each time.
+ *
+ * Asked before every update whether an import holds the workspace, as every
+ * page write is; a hold ends the run with the place kept.
  */
 export const fillActiveOrder = async (
   now: string,
   deadline: number,
 ): Promise<{ filled: number; rowsFailed: number; drained: boolean; complete: boolean }> => {
-  if (await readActiveOrderFilled()) return { filled: 0, rowsFailed: 0, drained: true, complete: true }
+  const state = await readActiveOrder()
+  if (state.filled) return { filled: 0, rowsFailed: 0, drained: true, complete: true }
+  let place = state.place
   let filled = 0
   let rowsFailed = 0
   const gate = importGate(db)
-
-  for (const type of PAGE_TYPES) {
-    for (const status of PAGE_STATUSES) {
-      let startKey: Record<string, unknown> | undefined
-      do {
-        const page = await db.send(
-          new QueryCommand({
-            TableName: table('PAGE_TABLE'),
-            IndexName: 'byTypeStatus',
-            KeyConditionExpression: 'typeStatusPk = :pk',
-            FilterExpression: 'attribute_not_exists(typeActiveSk)',
-            ExpressionAttributeValues: { ':pk': pageTypeStatusPk(WORKSPACE_ID, type, status) },
-            Limit: WORK_PAGE,
-            ...(startKey ? { ExclusiveStartKey: startKey } : {}),
-          }),
-        )
-        for (const row of page.Items ?? []) {
-          const pageId = String(row.pageId)
-          const at = typeof row.lastActiveAt === 'string' ? row.lastActiveAt : String(row.updatedAt)
-          try {
-            await gate()
-            await retryingCollisions('give a page its active order', isItemCollision, () =>
-              db.send(
-                new UpdateCommand({
-                  TableName: table('PAGE_TABLE'),
-                  Key: { workspaceId: WORKSPACE_ID, pageId },
-                  UpdateExpression: 'SET lastActiveAt = :at, typeActiveSk = :sk',
-                  ConditionExpression: 'attribute_exists(typeStatusPk) AND attribute_not_exists(typeActiveSk)',
-                  ExpressionAttributeValues: { ':at': at, ':sk': pageTypeActiveSk(at, pageId) },
-                }),
-              ),
-            )
-            filled += 1
-          } catch (error) {
-            // A write landed first and gave it its key, or deleted it: done either way.
-            if (!(error instanceof Error && error.name === 'ConditionalCheckFailedException')) {
-              // An import's hold, or anything else: nothing more is written this run.
-              if (error instanceof PageRefusal) {
-                console.log(JSON.stringify({ event: 'reconcile.active_order_held' }))
-                return { filled, rowsFailed, drained: false, complete: false }
-              }
-              rowsFailed += 1
-              rowFailed('activeOrder', { pageId }, error)
-            }
-          }
-          if (Date.now() >= deadline) return { filled, rowsFailed, drained: false, complete: false }
-        }
-        startKey = page.LastEvaluatedKey as Record<string, unknown> | undefined
-        // A partition read past its filtered-out rows costs time too.
-        if (startKey && Date.now() >= deadline) return { filled, rowsFailed, drained: false, complete: false }
-      } while (startKey)
-    }
+  const stop = async () => {
+    await writeActiveOrder({ place })
+    return { filled, rowsFailed, drained: false, complete: false }
   }
 
-  if (rowsFailed > 0) return { filled, rowsFailed, drained: true, complete: false }
-  const complete = await writeActiveOrderFilled(now)
-  if (complete) console.log(JSON.stringify({ event: 'reconcile.active_order_complete', filled }))
-  return { filled, rowsFailed, drained: true, complete }
+  for (;;) {
+    while (place.partition < ACTIVE_ORDER_PARTITIONS.length) {
+      const { type, status } = ACTIVE_ORDER_PARTITIONS[place.partition]!
+      const page = await db.send(
+        new QueryCommand({
+          TableName: table('PAGE_TABLE'),
+          IndexName: 'byTypeStatus',
+          KeyConditionExpression: 'typeStatusPk = :pk',
+          FilterExpression: 'attribute_not_exists(typeActiveSk)',
+          ExpressionAttributeValues: { ':pk': pageTypeStatusPk(WORKSPACE_ID, type, status) },
+          Limit: WORK_PAGE,
+          ...(place.key ? { ExclusiveStartKey: place.key } : {}),
+        }),
+      )
+      for (const row of page.Items ?? []) {
+        const pageId = String(row.pageId)
+        const at = typeof row.lastActiveAt === 'string' ? row.lastActiveAt : String(row.updatedAt)
+        try {
+          await gate()
+          await retryingCollisions('give a page its active order', isItemCollision, () =>
+            db.send(
+              new UpdateCommand({
+                TableName: table('PAGE_TABLE'),
+                Key: { workspaceId: WORKSPACE_ID, pageId },
+                UpdateExpression: 'SET lastActiveAt = :at, typeActiveSk = :sk',
+                ConditionExpression: 'attribute_exists(typeStatusPk) AND attribute_not_exists(typeActiveSk)',
+                ExpressionAttributeValues: { ':at': at, ':sk': pageTypeActiveSk(at, pageId) },
+              }),
+            ),
+          )
+          filled += 1
+          place = { ...place, dirty: true }
+        } catch (error) {
+          // A write landed first and gave it its key, or deleted it: done either way.
+          if (!(error instanceof Error && error.name === 'ConditionalCheckFailedException')) {
+            // An import's hold: nothing more is written this run.
+            if (error instanceof PageRefusal) {
+              console.log(JSON.stringify({ event: 'reconcile.active_order_held' }))
+              return await stop()
+            }
+            rowsFailed += 1
+            place = { ...place, dirty: true }
+            rowFailed('activeOrder', { pageId }, error)
+          }
+        }
+        // Out of time part-way through a read: go on from where that read began.
+        if (Date.now() >= deadline) return await stop()
+      }
+      const next = page.LastEvaluatedKey as Record<string, unknown> | undefined
+      place = next ? { ...place, key: next } : { partition: place.partition + 1, dirty: place.dirty }
+      // A partition read past its filtered-out rows costs time too.
+      if (Date.now() >= deadline) return await stop()
+    }
+
+    if (!place.dirty) {
+      const complete = await writeActiveOrder({ filledAt: now })
+      if (complete) console.log(JSON.stringify({ event: 'reconcile.active_order_complete', filled }))
+      return { filled, rowsFailed, drained: true, complete }
+    }
+    // This walk changed something or failed on something: walk again to see
+    // that nothing is left, in this run if there is time, else the next.
+    place = TOP
+    if (Date.now() >= deadline) return await stop()
+  }
 }
 
 /**
