@@ -12,7 +12,7 @@ if [ -r /sys/fs/cgroup/memory/memory.stat ]; then
 fi
 du -sh node_modules .next/cache 2>/dev/null | sed 's/^/[memory] directory /' || true
 df -h /tmp . | sed 's/^/[memory] filesystem /'
-pnpm build &
+pnpm build --experimental-debug-memory-usage &
 build_pid=$!
 (
   while kill -0 "$build_pid" 2>/dev/null; do
@@ -28,7 +28,7 @@ build_pid=$!
       awk '$1 ~ /^(cache|rss|shmem|mapped_file|dirty|writeback|active_file|inactive_file|total_cache|total_rss|total_shmem|total_mapped_file|total_dirty|total_writeback|total_active_file|total_inactive_file)$/ {print "[memory]", $1, $2}' /sys/fs/cgroup/memory/memory.stat
     fi
     ps -eo comm=,rss= --sort=-rss | head -6 | sed 's/^/[memory] process /'
-    sleep 5
+    sleep 1
   done
 ) &
 sampler_pid=$!
