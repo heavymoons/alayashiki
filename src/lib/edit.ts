@@ -516,6 +516,15 @@ export const findDrafts = (kept: DraftPlace, session: DraftPlace): { offer: Stor
  * saves or discards what they have, then claims the old one; both stay until
  * then.
  */
+/**
+ * Whether the editor holds anything a restore would replace: a changed title,
+ * body or summary, files queued to upload, or comments chosen to resolve
+ * (#273 re-review) — the last is part of what a restore puts back, so a
+ * choice made and not yet saved is work like any other.
+ */
+export const hasUnsavedWork = (args: { dirty: boolean; pendingFiles: number; resolves: readonly string[] }): boolean =>
+  args.dirty || args.pendingFiles > 0 || args.resolves.length > 0
+
 export const claimSessionDraft = (
   kept: DraftPlace,
   session: DraftPlace,

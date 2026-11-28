@@ -6,6 +6,7 @@ import {
   conflictOf,
   createArguments,
   claimSessionDraft,
+  hasUnsavedWork,
   decodeDraft,
   draftKey,
   dropDraft,
@@ -480,6 +481,21 @@ describe('a draft kept across leaving', () => {
       dropOwnDraft(local, key, 'a')
       expect(keptOf(claimSessionDraft({ storage: local, key }, { storage: session, key: sessionKey }, 'a', now))).toBe(true)
       expect(loadDraft(session, sessionKey)).toBeNull()
+    })
+
+    // #273 re-review: only the comments chosen to resolve changed, nothing else.
+    it('counts comments chosen to resolve as unsaved work, and restores nothing over them', () => {
+      expect(hasUnsavedWork({ dirty: false, pendingFiles: 0, resolves: [] })).toBe(false)
+      expect(hasUnsavedWork({ dirty: false, pendingFiles: 0, resolves: ['c#1'] })).toBe(true)
+      expect(hasUnsavedWork({ dirty: false, pendingFiles: 2, resolves: [] })).toBe(true)
+      expect(hasUnsavedWork({ dirty: true, pendingFiles: 0, resolves: [] })).toBe(true)
+      const local = memory()
+      const session = memory()
+      storeDraft(session, sessionKey, legacy)
+      const busy = hasUnsavedWork({ dirty: false, pendingFiles: 0, resolves: ['c#1'] })
+      expect(claimSessionDraft({ storage: local, key }, { storage: session, key: sessionKey }, 'a', now, busy)).toBe('occupied')
+      expect(local.map.size).toBe(0)
+      expect(loadDraft(session, sessionKey)).toEqual(legacy)
     })
 
     it('restores nothing while the editor holds changes not yet kept, and keeps the session copy', () => {

@@ -21,6 +21,7 @@ import {
   conflictOf,
   draftKey,
   claimSessionDraft,
+  hasUnsavedWork,
   drafts,
   dropDraft,
   dropOwnDraft,
@@ -373,7 +374,7 @@ const EditBody = () => {
       { storage: sessionDrafts(), key: sessionKey },
       thisTab(),
       new Date(),
-      Boolean(check?.dirty) || pending > 0,
+      hasUnsavedWork({ dirty: Boolean(check?.dirty), pendingFiles: pending, resolves: editing?.resolves ?? [] }),
     )
     if (claimed === 'occupied') {
       setClaimable(null)
