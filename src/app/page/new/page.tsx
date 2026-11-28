@@ -21,6 +21,7 @@ import {
   attachAfterCreate,
   handOver,
   lostPlaceholders,
+  withoutLocalLinks,
   queueState,
   type FileFailure,
   type FileQueue,
@@ -175,7 +176,10 @@ const NewPageBody = () => {
     setError(null)
     setTaken(null)
     try {
-      const { data, errors } = await client.mutations.writePage(createArguments(draft, summary))
+      // Created without its placeholders (#269 re-review): no version the
+      // server keeps names a file only this tab holds, however this stops.
+      const sent = { ...draft, content: withoutLocalLinks(draft.content) }
+      const { data, errors } = await client.mutations.writePage(createArguments(sent, summary))
       if (!current()) return
       if (errors?.length || !data) {
         const message = errors?.[0]?.message ?? 'writePage answered nothing'
@@ -201,11 +205,27 @@ const NewPageBody = () => {
       // The page exists now, so its files can be uploaded to it, and the body
       // saved once more with their ids (#268). Whatever happens from here, the
       // page is not created again: a failure carries on on its edit screen.
-      const created: Fields = { ...draft, status: 'active' }
+      const created: Fields = { ...sent, status: 'active' }
+      // The body as written, placeholders and all, is the page's draft from
+      // the moment the page exists, before any upload: a tab closed from here
+      // on reopens the page's edit screen with it, where what landed can be
+      // linked and the rest dropped again.
+      const keep = (content: string) =>
+        storeDraft(sessionDrafts(), draftKey({ pageId: data.pageId }), {
+          openedRevisionId: data.revisionId,
+          base: created,
+          draft: { ...created, content },
+          summary: '',
+          resolves: [],
+          savedAt: new Date().toISOString(),
+        })
+      keep(draft.content)
+      dropDraft(sessionDrafts(), key)
       const outcome = await attachAfterCreate({
         pageId: data.pageId,
         revisionId: data.revisionId,
         fields: created,
+        content: draft.content,
         queue: new Map(pending),
         upload: (file) =>
           uploadQueuedFile(data.pageId, file, { uploadFailed: t('files.uploadFailed'), unconfirmed: t('files.unconfirmed') }),
@@ -220,23 +240,19 @@ const NewPageBody = () => {
       })
       if (!current()) return
       release()
+      // Again: the screen's own draft keeping may have stored it while the
+      // uploads ran, and it would offer to create the page a second time.
       dropDraft(sessionDrafts(), key)
       if (outcome.kind === 'done') {
+        dropDraft(sessionDrafts(), draftKey({ pageId: data.pageId }))
         if (outcome.unconfirmed.length > 0) setCreated({ pageId: data.pageId, unconfirmed: outcome.unconfirmed })
         else router.push(pageHref({ by: 'id', pageId: data.pageId }))
         return
       }
-      // The text goes where the edit screen keeps a draft, so a reload keeps
-      // it; the files go in memory, which only this tab's navigation keeps.
+      // The draft now holds the ids that landed; the files left go in memory,
+      // which only this tab's navigation keeps.
       const { handover } = outcome
-      storeDraft(sessionDrafts(), draftKey({ pageId: data.pageId }), {
-        openedRevisionId: data.revisionId,
-        base: created,
-        draft: { ...created, content: handover.content },
-        summary: '',
-        resolves: [],
-        savedAt: new Date().toISOString(),
-      })
+      keep(handover.content)
       handOver(handover)
       router.push(editHref(data.pageId))
     } catch (cause) {

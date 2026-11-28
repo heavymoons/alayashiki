@@ -469,8 +469,11 @@ row and the URLs.
   caret as `alayashiki-file:local-<id>` placeholders and are uploaded only on save
   ([editor-files.ts](src/lib/editor-files.ts)), so leaving creates nothing. A save whose uploads
   partly fail writes nothing, but the files that did upload are already on the page. A new page is
-  created first with the placeholders and then saved again with the ids; if that fails, its edit
-  screen takes over the draft and the remaining files. A file whose bytes went up but could not be
+  created first with every placeholder taken out — no version the server keeps names a file only
+  the tab holds — while the body as written becomes the page's draft; it is then saved again with
+  the ids once every file has landed. If that fails, or the tab is reloaded meanwhile, its edit screen
+  takes over the draft and the remaining files; a tab closed outright loses the draft, but leaves a
+  page with no broken link, and the files that landed listed on it. A file whose bytes went up but could not be
   confirmed is linked anyway and named after the save, as the page's own upload does. A placeholder
   with no file behind it (a tab closed or reloaded mid-save) blocks Save until it is linked to one
   of the page's files (the same name is suggested), unlinked, or dropped again; one already saved is

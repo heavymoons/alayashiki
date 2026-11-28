@@ -200,6 +200,26 @@ export const lostPlaceholders = (content: string, queue: FileQueue): LostPlaceho
 export const unlinkLocalId = (content: string, localId: string): string =>
   content.replace(placeholderLink(localId), (_whole, _bang, label: string) => label)
 
+/**
+ * The body with every placeholder taken out, as a new page is first created
+ * (#269 re-review): a local id names a file only this tab holds, so no
+ * version the server keeps may carry one — a tab closed between the create
+ * and the write that links the uploads would otherwise leave it on the page
+ * and in its history. A line that held nothing but placeholders goes with
+ * them. The placeholders themselves are kept in the page's draft, which is
+ * what the uploads and the following edit work from.
+ */
+const ANY_PLACEHOLDER = new RegExp(`!?\\[[^\\]\\n]*\\]\\(${FILE_LINK_SCHEME}${LOCAL_FILE_PREFIX}[0-9a-z-]{1,64}\\)`, 'gi')
+
+export const withoutLocalLinks = (content: string): string =>
+  content
+    .split('\n')
+    .flatMap((line) => {
+      const stripped = line.replace(ANY_PLACEHOLDER, '')
+      return stripped !== line && stripped.trim() === '' ? [] : [stripped]
+    })
+    .join('\n')
+
 /** A file of the page as `readPage` lists it: what is read of it to offer it for a placeholder. */
 export type AttachedFile = { fileId: string; name: string; status: string; purgeState?: string | null }
 
@@ -317,18 +337,21 @@ export type Handover<F extends LocalFile = LocalFile> = {
  * The second half of creating a page with files: they are uploaded to the
  * page just made, and its body saved once more with their ids.
  *
- * The page is created first with the placeholders in its body, because a file
- * is uploaded to a page and there is none before. That first version shows
- * them as names not yet attached, never as broken links; the edit that follows
- * replaces it straight away. When anything fails here, nothing is lost and
- * nothing is created twice: the answer is the handover for the page's edit
- * screen.
+ * The page is created first, because a file is uploaded to a page and there
+ * is none before — and created without its placeholders (`withoutLocalLinks`),
+ * so whatever stops here leaves no link to a file only this tab had. `content`
+ * is the body as the person wrote it, placeholders and all: the uploads work
+ * from it, and the edit that follows writes it with only real ids in it. When
+ * anything fails here, nothing is lost and nothing is created twice: the
+ * answer is the handover for the page's edit screen.
  */
 export const attachAfterCreate = async <F extends LocalFile>(args: {
   pageId: string
   revisionId: string
-  /** The page as it was created. */
+  /** The page as it was created: `withoutLocalLinks` of the body. */
   fields: Fields
+  /** The body as written, with its placeholders. */
+  content: string
   queue: FileQueue<F>
   upload: (file: F) => Promise<FileUpload>
   /** `writePage` with these arguments: null when it saved, or why it did not. */
@@ -337,7 +360,7 @@ export const attachAfterCreate = async <F extends LocalFile>(args: {
 }): Promise<{ kind: 'done'; unconfirmed: FileFailure[] } | { kind: 'handover'; handover: Handover<F> }> => {
   const { pageId, revisionId, fields } = args
   const attached = await attachQueued({
-    content: fields.content,
+    content: args.content,
     queue: args.queue,
     upload: args.upload,
     ...(args.limit !== undefined ? { limit: args.limit } : {}),
@@ -354,7 +377,10 @@ export const attachAfterCreate = async <F extends LocalFile>(args: {
       error,
     },
   })
-  if (attached.failures.length > 0) return handover(null)
+  // Every placeholder has to have become an id: one left — a failure, or a
+  // link with no file behind it — waits on the edit screen rather than going
+  // to the server.
+  if (attached.failures.length > 0 || localIdsIn(attached.content).length > 0) return handover(null)
   const edit = editArguments({
     pageId,
     expectedRevisionId: revisionId,

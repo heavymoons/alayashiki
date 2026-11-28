@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { MAX_PAGE_CONTENT_BYTES, MAX_PAGE_FILE_BYTES } from '../../amplify/shared/constants'
-import { editArguments, type EditArguments, type Fields } from './edit'
+import { createArguments, editArguments, type EditArguments, type Fields } from './edit'
 import {
   attachAfterCreate,
   attachQueued,
@@ -16,12 +16,16 @@ import {
   takeHandover,
   takesPaste,
   unlinkLocalId,
+  withoutLocalLinks,
   type FileUpload,
   type LocalFile,
 } from './editor-files'
 
 const ID_A = '0f8fad5b-d9cb-469f-a165-70867728950e'
 const ID_B = '7c9e6679-7425-40de-944b-e07fc1f90ae7'
+
+/** The page as the server first gets it: the body with its placeholders taken out. */
+const createdAs = (fields: Fields): Fields => ({ ...fields, content: withoutLocalLinks(fields.content) })
 
 const png = (name = 'shot.png', size = 10): LocalFile => ({ name, size, type: 'image/png' })
 const pdf = (name = 'spec.pdf', size = 10): LocalFile => ({ name, size, type: 'application/pdf' })
@@ -283,7 +287,8 @@ describe('creating a page with files', () => {
     const outcome = await attachAfterCreate({
       pageId: 'p1',
       revisionId: 'r1',
-      fields,
+      fields: createdAs(fields),
+      content: fields.content,
       queue,
       upload: async () => ({ kind: 'uploaded', fileId: ID_A }),
       edit: async (edit) => {
@@ -302,7 +307,8 @@ describe('creating a page with files', () => {
     const outcome = await attachAfterCreate({
       pageId: 'p1',
       revisionId: 'r1',
-      fields,
+      fields: createdAs(fields),
+      content: fields.content,
       queue,
       upload: async () => ({ kind: 'failed', message: 'invalid: too large' }),
       edit: async () => {
@@ -327,7 +333,8 @@ describe('creating a page with files', () => {
     const outcome = await attachAfterCreate({
       pageId: 'p1',
       revisionId: 'r1',
-      fields,
+      fields: createdAs(fields),
+      content: fields.content,
       queue,
       upload: async () => ({ kind: 'uploaded', fileId: ID_A }),
       edit: async () => 'Network error',
@@ -397,7 +404,8 @@ describe('a body that holds files a save could not finish (#269 review)', () => 
     const outcome = await attachAfterCreate({
       pageId: 'p1',
       revisionId: 'r1',
-      fields: { content: body, title: 'T', type: 'document', status: 'active' },
+      fields: createdAs({ content: body, title: 'T', type: 'document', status: 'active' }),
+      content: body,
       queue,
       upload: async (file) => ({ kind: 'uploaded', fileId: file === a ? ID_A : file === b ? ID_B : ID_C }),
       edit: async () => null,
@@ -409,7 +417,8 @@ describe('a body that holds files a save could not finish (#269 review)', () => 
     const outcome = await attachAfterCreate({
       pageId: 'p1',
       revisionId: 'r1',
-      fields: { content: '[b.pdf](alayashiki-file:local-2)', title: 'T', type: 'document', status: 'active' },
+      fields: createdAs({ content: '[b.pdf](alayashiki-file:local-2)', title: 'T', type: 'document', status: 'active' }),
+      content: '[b.pdf](alayashiki-file:local-2)',
       queue,
       upload: async () => ({ kind: 'uploaded', fileId: ID_B, unconfirmed: 'not confirmed' }),
       edit: async () => null,
@@ -487,5 +496,101 @@ describe('a placeholder with no file behind it (#269 review)', () => {
     }
     expect(content).toBe(`![a.png](alayashiki-file:${ID_A})\nb.pdf`)
     expect(lostPlaceholders(content, new Map())).toEqual([])
+  })
+})
+
+describe('what the server is sent when a new page with files is saved (#269 re-review)', () => {
+  const draft: Fields = {
+    content: `intro\n![a.png](alayashiki-file:local-1)\n[b.pdf](alayashiki-file:local-2) see above\n[spec](alayashiki-file:${ID_A})\nend`,
+    title: 'New',
+    type: 'document',
+    status: 'active',
+  }
+  const queue = new Map([
+    ['local-1', png('a.png')],
+    ['local-2', pdf('b.pdf')],
+  ])
+
+  it('takes every placeholder out, and a line that held only placeholders, and keeps real links and text', () => {
+    expect(withoutLocalLinks(draft.content)).toBe(`intro\n see above\n[spec](alayashiki-file:${ID_A})\nend`)
+    expect(withoutLocalLinks('no files here\n\n')).toBe('no files here\n\n')
+    expect(localIdsIn(withoutLocalLinks(draft.content))).toEqual([])
+  })
+
+  /** Every body the server is given, in order: the create, then any edit. */
+  const run = async (upload: (file: LocalFile) => Promise<FileUpload>) => {
+    const bodies: string[] = []
+    bodies.push(createArguments(createdAs(draft), '').content)
+    const outcome = attachAfterCreate({
+      pageId: 'p1',
+      revisionId: 'r1',
+      fields: createdAs(draft),
+      content: draft.content,
+      queue,
+      upload,
+      edit: async (edit) => {
+        bodies.push(edit.content ?? '(unchanged)')
+        return null
+      },
+    })
+    return { bodies, outcome }
+  }
+
+  it('has sent only a body without placeholders while the uploads are under way — what a closed tab leaves', async () => {
+    const held: (() => void)[] = []
+    const { bodies, outcome } = await run(
+      () =>
+        new Promise<FileUpload>((resolve) => {
+          held.push(() => resolve({ kind: 'uploaded', fileId: ID_B }))
+        }),
+    )
+    // The tab is closed here: the server has the first version and nothing else.
+    expect(bodies).toEqual([`intro\n see above\n[spec](alayashiki-file:${ID_A})\nend`])
+    expect(bodies.join('\n')).not.toContain('local-')
+    expect(held).toHaveLength(2)
+    for (const release of held) release()
+    await outcome
+  })
+
+  it('sends no edit when an upload fails, and keeps the body with its placeholders for the edit screen', async () => {
+    const { bodies, outcome } = await run(async (file) =>
+      file.name === 'a.png' ? { kind: 'uploaded', fileId: ID_B } : { kind: 'failed', message: 'network' },
+    )
+    const result = await outcome
+    expect(bodies).toHaveLength(1)
+    expect(bodies[0]).not.toContain('local-')
+    if (result.kind !== 'handover') throw new Error(result.kind)
+    expect(result.handover.content).toContain(`![a.png](alayashiki-file:${ID_B})`)
+    expect(result.handover.content).toContain('[b.pdf](alayashiki-file:local-2)')
+    expect([...result.handover.files.keys()]).toEqual(['local-2'])
+  })
+
+  it('sends, once every file has landed, an edit with only real ids in it', async () => {
+    const { bodies, outcome } = await run(async (file) => ({ kind: 'uploaded', fileId: file.name === 'a.png' ? ID_B : ID_A }))
+    expect(await outcome).toEqual({ kind: 'done', unconfirmed: [] })
+    expect(bodies).toHaveLength(2)
+    expect(bodies[1]).toBe(
+      `intro\n![a.png](alayashiki-file:${ID_B})\n[b.pdf](alayashiki-file:${ID_A}) see above\n[spec](alayashiki-file:${ID_A})\nend`,
+    )
+    expect(bodies.join('\n')).not.toContain('local-')
+  })
+
+  it('sends no edit while a placeholder has no file behind it, and hands it to the edit screen', async () => {
+    const bodies: string[] = []
+    const result = await attachAfterCreate({
+      pageId: 'p1',
+      revisionId: 'r1',
+      fields: createdAs(draft),
+      content: draft.content,
+      // local-2's file is gone: a reload between the drop and the save.
+      queue: new Map([['local-1', png('a.png')]]),
+      upload: async () => ({ kind: 'uploaded', fileId: ID_B }),
+      edit: async (edit) => {
+        bodies.push(edit.content ?? '')
+        return null
+      },
+    })
+    expect(bodies).toEqual([])
+    expect(result.kind).toBe('handover')
   })
 })
