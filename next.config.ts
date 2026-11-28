@@ -16,6 +16,11 @@ import { DIAGRAM_FRAME_CSP } from './src/lib/diagram'
 const nextConfig: NextConfig = {
   reactStrictMode: true,
 
+  // Keep page-data workers within Amplify’s build memory limit.
+  experimental: {
+    cpus: 2,
+  },
+
   /**
    * The policy travels as a header now that something serves one.
    *
