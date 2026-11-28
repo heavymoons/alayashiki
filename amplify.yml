@@ -14,10 +14,13 @@ frontend:
         # have. `--frozen-lockfile` makes a build fail on a lockfile that does
         # not match, instead of resolving something nobody tested.
         - corepack enable
+        - 'echo "[memory] before install"; cat /sys/fs/cgroup/memory/memory.stat 2>/dev/null || true'
         - pnpm install --frozen-lockfile
+        - 'echo "[memory] after install"; cat /sys/fs/cgroup/memory/memory.stat 2>/dev/null || true'
     build:
       commands:
         - npx ampx pipeline-deploy --branch $AWS_BRANCH --app-id $AWS_APP_ID
+        - 'echo "[memory] after backend deploy"; cat /sys/fs/cgroup/memory/memory.stat 2>/dev/null || true'
         - bash scripts/diagnose-build-memory.sh
   artifacts:
     baseDirectory: .next
