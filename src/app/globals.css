@@ -1261,6 +1261,12 @@ button.link.missing {
   color: var(--alert);
 }
 
+/* The drafts listed to discard when storage is full: scrolled, so the notice never covers the editor. */
+.unkept ul {
+  max-height: 30vh;
+  overflow-y: auto;
+}
+
 .conflict pre.value {
   margin: 0;
   padding: 0.25rem 0.5rem;

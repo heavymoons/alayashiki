@@ -472,14 +472,42 @@ row and the URLs.
   created first with every placeholder taken out — no version the server keeps names a file only
   the tab holds — while the body as written becomes the page's draft; it is then saved again with
   the ids once every file has landed. If that fails, or the tab is reloaded meanwhile, its edit screen
-  takes over the draft and the remaining files. The draft is in the tab's session storage: if that
-  refuses it, the new-page draft is kept instead and the screen says the draft is not kept; a tab
-  closed outright loses it either way, leaving a page with no broken link and the files that
-  landed listed on it, to be linked again by hand. A file whose bytes went up but could not be
+  takes over the draft and the remaining files. The draft is kept like any other (below): if the
+  storage refuses it, the new-page draft is kept instead and the screen says the draft is not kept.
+  A tab closed outright keeps the text but not the files, leaving a page with no broken link and
+  the files that landed listed on it, to be linked again by hand. A file whose bytes went up but could not be
   confirmed is linked anyway and named after the save, as the page's own upload does. A placeholder
   with no file behind it (a reload or a restored draft: dropped files do not outlive the page) blocks Save until it is linked to one
   of the page's files (the same name is suggested), unlinked, or dropped again; one already saved is
   shown as "not attached", never as a link.
+- **An unsaved edit is kept in the browser as it is typed** (#271, the draft section of
+  [edit.ts](src/lib/edit.ts)), and offered back — restore or discard — when the edit or new-page
+  screen opens again, after back and forward, a reload, or a tab closed and opened again. It is in
+  `localStorage` under `alayashiki:draft:v2:<memberId>:…`: the workspace is the origin, and the
+  member is the Cognito subject, never an email or a token; it holds only the fields, the summary,
+  the comments to hide and the version it was written over, so restoring over a newer version is
+  the field-by-field conflict a refused save is. Where `localStorage` cannot be reached, the tab's
+  `sessionStorage` is used, which outlives a reload only. A draft stays in the browser until it is
+  saved or discarded — nothing drops it for its age, and signing out does not remove it; the screen
+  says so with the offer. When a draft cannot be kept, the notice says the storage may be full and
+  lists the member's other drafts here (title, or "New document/issue: …", and when it was last
+  kept), each with its own Discard; discarding one tries keeping this one again (`listDrafts`).
+  A draft a tab kept in `sessionStorage` before this names no member, and a tab outlives a sign-out,
+  so it is neither shown nor carried over: the screen only says the tab holds one whose account
+  cannot be confirmed. "It's mine — show it" offers it like any other, and restoring writes it
+  under this member's key, dropping the session copy only once that is written; "Discard it" drops
+  only the session copy (`claimSessionDraft`). It is left alongside the member's own draft for the
+  page, and acting on one never touches the other: while the page has a draft of its own under that
+  key, this tab's included, or changes not yet kept, restoring the old one is refused and both stay
+  until the person saves or discards the newer. Two tabs on one page do not
+  overwrite each other: when another tab writes the draft (the `storage` event), this one stops
+  keeping its own and says so, with a button to keep this tab's instead (`use-draft-tabs.tsx`). A tab
+  drops only drafts it wrote itself, or the one it showed and the person discarded; a new page created
+  with files moves the draft to the page's key only over nothing or its own, and leaves a new-page
+  draft another tab keeps.
+  Dropped files are not kept with a draft — Web Storage holds strings, and keeping attachments in
+  IndexedDB would be a second file store — so the offer says when the draft links files that must
+  be dropped again, and Save stays blocked until each is resolved.
 - **Only an administrator's purge of one file removes bytes** (#231, `purgePageFile`, the
   `purge_file` tool), and no lifecycle rule covers `files/`. Deleting a page keeps its files' rows
   and bytes; `fileUrl` refuses them with `gone:`. A purge first marks the row in one transaction —

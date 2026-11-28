@@ -218,10 +218,25 @@ export const STRINGS = {
     'edit.nothingChanged': 'Nothing has changed from the version opened.',
     'edit.leaveConfirm': 'You have changes that are not saved. Leave and lose them?',
     'edit.draftFound': 'There is a draft here that was never saved.',
+    'edit.draftFiles':
+      'It links files dropped into it. Files are not kept with a draft, so after restoring, drop each again, link it to a file the page already has, or remove the link before saving.',
+    'edit.draftWhere':
+      'Drafts are kept in this browser, under your account, until you save or discard them. Signing out does not remove them.',
+    'edit.draftElsewhere':
+      'This page is being edited in another tab, so this tab’s changes are not being kept as a draft. They can still be saved.',
+    'edit.draftTakeOver': 'Keep this tab’s draft instead',
     'edit.restore': 'Restore it',
     'edit.discard': 'Discard it',
     'edit.draftNotKept':
-      'This browser is not keeping your draft, so going back or forward will lose it. Copy it somewhere before you leave.',
+      'This browser is not keeping your draft — its storage may be full — so going back or forward, reloading or closing the tab will lose it. Copy it somewhere before you leave.',
+    'edit.draftsOthers': 'Your other drafts kept in this browser. Discarding one you no longer need may make room for this one:',
+    'edit.draftNewDocument': 'New document: {title}',
+    'edit.draftNewIssue': 'New issue: {title}',
+    'edit.draftUnclaimed':
+      'This tab holds an unsaved draft from before an update. The account it belongs to can’t be confirmed, so it isn’t shown.',
+    'edit.draftClaimOccupied':
+      'This page already has unsaved changes or another draft here, so the earlier draft was not restored over them. Save or discard those first, then restore the earlier draft; both are kept until then.',
+    'edit.draftClaim': 'It’s mine — show it',
     'edit.conflict':
       'Somebody else saved this page after you opened it. Your draft is kept. Here is what they changed; save again over their version.',
     'edit.conflictTheirs': 'Only they changed this. Theirs stays.',
@@ -536,10 +551,25 @@ export const STRINGS = {
     'edit.nothingChanged': '開いた版から何も変わっていません。',
     'edit.leaveConfirm': '保存していない変更があります。この画面を離れて、変更を捨てますか？',
     'edit.draftFound': '保存していない下書きがあります。',
+    'edit.draftFiles':
+      'この下書きはドロップしたファイルにリンクしています。ファイルは下書きと一緒には残らないため、戻したあと保存する前に、もう一度ドロップするか、ページの添付ファイルにつなぐか、リンクを外してください。',
+    'edit.draftWhere':
+      '下書きはこのブラウザに、あなたのアカウントごとに、保存するか捨てるまで残ります。サインアウトしても消えません。',
+    'edit.draftElsewhere':
+      'このページは別のタブで編集されているため、このタブの変更は下書きとして残していません。保存はできます。',
+    'edit.draftTakeOver': 'このタブの下書きを残す',
     'edit.restore': '戻す',
     'edit.discard': '捨てる',
     'edit.draftNotKept':
-      'このブラウザでは下書きを残せていません。戻る・進むで離れると失われます。離れる前に、どこかへ写しておいてください。',
+      'このブラウザでは下書きを残せていません（保存領域がいっぱいかもしれません）。戻る・進む、再読み込み、タブを閉じるなどで離れると失われます。離れる前に、どこかへ写しておいてください。',
+    'edit.draftsOthers': 'このブラウザに残っているあなたのほかの下書きです。不要なものを捨てると、この下書きを残せるかもしれません。',
+    'edit.draftNewDocument': '新しいドキュメント: {title}',
+    'edit.draftNewIssue': '新しい issue: {title}',
+    'edit.draftUnclaimed':
+      'このタブには、更新前に残した保存していない下書きがあります。どのアカウントのものか確かめられないため、中身は表示していません。',
+    'edit.draftClaimOccupied':
+      'このページにはまだ保存していない変更か別の下書きがあるため、以前の下書きでは上書きしませんでした。先にそれを保存するか破棄してから、以前の下書きを戻してください。それまでは両方とも残ります。',
+    'edit.draftClaim': '自分のものなので表示する',
     'edit.conflict':
       'あなたが開いた後に、ほかの人がこのページを保存しました。下書きは残っています。相手が変えたものを確かめ、最新版に対して保存し直してください。',
     'edit.conflictTheirs': '相手だけが変えました。相手の値が残ります。',

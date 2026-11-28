@@ -1,7 +1,7 @@
 /**
  * What the edit and new-page screens decide, without React or the network
  * (#129 §1b-3): what changed, whether it may be saved, what is sent, how a
- * conflict is worked through, and how a draft is kept across a back button.
+ * conflict is worked through, and how a draft is kept across leaving.
  *
  * **Only the fields changed from the opened version are sent.** `writePage`
  * keeps a field it is not given at its latest value (`editPage` in
@@ -223,12 +223,20 @@ export const rebase = (conflicts: readonly FieldConflict[], choices: Partial<Rec
 // ---------------------------------------------------------------------------
 
 /**
- * Back and forward cannot be stopped in the App Router, so a draft is kept in
- * `sessionStorage` instead, and offered back when the screen opens again.
+ * Back and forward cannot be stopped in the App Router, and a tab can be
+ * closed or reloaded with nothing sent, so a draft is kept in the browser as
+ * it is typed and offered back when the screen opens again.
  *
  * Kept with it is the version it was written over — its id and its fields — so
  * a draft restored after somebody else wrote goes through the same field by
  * field conflict as a save that was refused.
+ *
+ * Nothing else is in it: no token, no address, no file. What a member typed
+ * into a page is what the page would hold once saved, and it stays in the
+ * browser it was typed in until it is saved or discarded. **Nothing drops it
+ * for its age** (#273 review): a draft left for a month and come back to is
+ * the case this is for. A storage that fills up says so instead, and lists
+ * the member's other drafts to discard (`listDrafts`).
  */
 export type StoredDraft = {
   /** The revision the draft was written over. Null for a page not yet created. */
@@ -238,18 +246,54 @@ export type StoredDraft = {
   summary: string
   resolves: string[]
   savedAt: string
+  /**
+   * The tab that wrote it (`thisTab`), so another tab can tell it is not its
+   * own (#271). Absent from drafts kept in `sessionStorage` before there was
+   * more than one tab to tell apart: those are no tab's (`ownsDraft`).
+   */
+  tabId?: string
 }
 
 const PREFIX = 'alayashiki:draft:'
 
-/** An edit is kept under its page; a page not yet made, under what it was opened to make. */
-export const draftKey = (target: { pageId: string } | { type: PageType; title: string }): string =>
-  'pageId' in target
-    ? `${PREFIX}page:${target.pageId}`
-    : `${PREFIX}new:${target.type}:${target.title}`
+/**
+ * Drafts kept in `localStorage` (#271), under the member who wrote them.
+ *
+ * **The workspace is the origin.** One deployment serves one workspace from
+ * its own origin, and Web Storage is per origin, so nothing in the key needs
+ * to say which workspace a draft is for — a second workspace in the same
+ * browser is a second origin with a storage of its own.
+ *
+ * **The member is in the key.** Two members can share a browser, one signing
+ * out and the other in, and `localStorage` outlives both sessions. The id is
+ * the Cognito subject the server already resolved (`getViewer`): it is not a
+ * secret and grants nothing, where an email or a token would put something
+ * personal or usable in storage that any script on the origin reads.
+ *
+ * `v2`, because the draft's place changed: `sessionDraftKey` is where one was
+ * kept before, with nobody named in it (`claimSessionDraft`).
+ */
+const KEPT = `${PREFIX}v2:`
 
-/** Only the methods used, so a test can hand in a map. */
-export type DraftStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
+type DraftTarget = { pageId: string } | { type: PageType; title: string }
+
+/** An edit is kept under its page; a page not yet made, under what it was opened to make. */
+const targetPart = (target: DraftTarget): string =>
+  'pageId' in target ? `page:${target.pageId}` : `new:${target.type}:${target.title}`
+
+/** Where a member's draft for a page, or a page not yet made, is kept. */
+export const draftKey = (memberId: string, target: DraftTarget): string => `${KEPT}${memberId}:${targetPart(target)}`
+
+/**
+ * Where a draft was kept in `sessionStorage` before #271: one tab's, with no
+ * member in it. A tab outlives a sign-out, so whose it is cannot be told, and
+ * it is only said to be there until somebody claims it (`claimSessionDraft`)
+ * or discards it.
+ */
+export const sessionDraftKey = (target: DraftTarget): string => `${PREFIX}${targetPart(target)}`
+
+/** Only the methods used, so a test can hand in a map. `key` and `length` are for listing (`listDrafts`). */
+export type DraftStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'key' | 'length'>
 
 const isFields = (value: unknown): value is Fields => {
   if (!value || typeof value !== 'object') return false
@@ -281,7 +325,8 @@ export const decodeDraft = (raw: string | null): StoredDraft | null => {
     typeof stored.summary !== 'string' ||
     !Array.isArray(stored.resolves) ||
     !stored.resolves.every((one) => typeof one === 'string') ||
-    typeof stored.savedAt !== 'string'
+    typeof stored.savedAt !== 'string' ||
+    (stored.tabId !== undefined && typeof stored.tabId !== 'string')
   ) {
     return null
   }
@@ -292,8 +337,8 @@ export const decodeDraft = (raw: string | null): StoredDraft | null => {
  * Storage can refuse: private windows, a full quota, a browser that turns it
  * off. A draft that cannot be kept is the old behaviour, not a broken screen,
  * so each of these logs and carries on — but keeping one answers whether it
- * did, because back and forward lose everything when it did not, and the
- * person typing is the one who has to know that.
+ * did, because leaving loses everything when it did not, and the person
+ * typing is the one who has to know that.
  */
 
 /** This tab's `sessionStorage`, when it can be reached at all. */
@@ -305,6 +350,55 @@ export const sessionDrafts = (): DraftStorage | undefined => {
     return undefined
   }
 }
+
+/** Decided once per document: which storage is chosen does not change while it is open. */
+let chosen: { storage: DraftStorage | undefined } | undefined
+
+/**
+ * Where drafts are kept: `localStorage`, which outlives the tab (#271), or —
+ * where a browser will not hand it over at all — this tab's `sessionStorage`,
+ * which at least outlives a reload, as every draft did before.
+ *
+ * Reachable is all that is asked, not that a write goes through: a full quota
+ * is the same storage refusing one write, said by `storeDraft` failing, and
+ * falling back to another storage then would leave a draft where the next
+ * load does not look for it.
+ */
+export const drafts = (): DraftStorage | undefined => {
+  if (typeof window === 'undefined') return undefined
+  if (chosen) return chosen.storage
+  let storage: DraftStorage | undefined
+  try {
+    storage = window.localStorage ?? undefined
+  } catch (cause) {
+    console.error('localStorage is not reachable; drafts are kept only as long as the tab', cause)
+  }
+  chosen = { storage: storage ?? sessionDrafts() }
+  return chosen.storage
+}
+
+let tab: string | undefined
+
+/**
+ * This tab, as the drafts it writes name it. Kept in this document's memory
+ * rather than in `sessionStorage`: a tab the browser duplicates copies its
+ * `sessionStorage`, and two tabs with one id could not tell each other apart.
+ * A reload is a new id too, and that is harmless — the draft the old one wrote
+ * is offered, and restoring it is what makes it this tab's.
+ */
+export const thisTab = (): string => (tab ??= crypto.randomUUID())
+
+/**
+ * Whether the draft stored under a key is this tab's to keep writing and to
+ * drop (#271). Another tab writing the same page's draft is the one being
+ * typed into now, and this tab writing over it — or dropping it because this
+ * tab has nothing to keep — would throw that away without anybody choosing to.
+ *
+ * Only what this tab wrote is its own: a draft that names no tab is not
+ * taken to be anybody's to drop (#273 review). Nothing stored is free to write.
+ */
+export const ownsDraft = (stored: StoredDraft | null, tabId: string): boolean =>
+  stored === null || stored.tabId === tabId
 
 export const loadDraft = (storage: DraftStorage | undefined, key: string): StoredDraft | null => {
   try {
@@ -336,14 +430,165 @@ export const dropDraft = (storage: DraftStorage | undefined, key: string): void 
 }
 
 /**
+ * Drops the draft under a key only if it is this tab's (`ownsDraft`): what a
+ * tab drops when it has nothing left to keep, or has saved, is its own draft,
+ * not one another tab is still writing.
+ */
+export const dropOwnDraft = (storage: DraftStorage | undefined, key: string, tabId: string): void => {
+  if (ownsDraft(loadDraft(storage, key), tabId)) dropDraft(storage, key)
+}
+
+/**
+ * Drops a draft the person was shown and chose to discard: this tab's own, or
+ * the very one on offer — same `savedAt`, same tab — and nothing else. If
+ * another tab wrote over it since, what is there now is not what was shown,
+ * and it stays (#273 review).
+ */
+export const dropShownDraft = (
+  storage: DraftStorage | undefined,
+  key: string,
+  shown: StoredDraft,
+  tabId: string,
+): void => {
+  const stored = loadDraft(storage, key)
+  if (!stored) return
+  if (stored.tabId === tabId || (stored.savedAt === shown.savedAt && stored.tabId === shown.tabId)) {
+    dropDraft(storage, key)
+  }
+}
+
+/**
  * Keeps a draft under a new key and only then drops the old one, so that a
  * write the storage refuses — full, or switched off — leaves the old copy
  * rather than none. Whether the new one is kept.
+ *
+ * **Both ends are somebody's** (#273 review). The new key is written only
+ * when nothing is there or this tab wrote what is; the old one is dropped
+ * only when this tab wrote it. A tab that stopped keeping its draft because
+ * another tab took the new-page draft over still creates the page, and the
+ * other tab's draft is left where it is — as is one that names no tab.
  */
-export const moveDraft = (storage: DraftStorage | undefined, from: string, to: string, draft: StoredDraft): boolean => {
+export const moveDraft = (
+  storage: DraftStorage | undefined,
+  from: string,
+  to: string,
+  draft: StoredDraft,
+  tabId: string,
+): boolean => {
+  if (!ownsDraft(loadDraft(storage, to), tabId)) return false
   if (!storeDraft(storage, to, draft)) return false
-  dropDraft(storage, from)
+  if (loadDraft(storage, from)?.tabId === tabId) dropDraft(storage, from)
   return true
+}
+
+/** One place a draft may be: a storage and the key in it. */
+export type DraftPlace = { storage: DraftStorage | undefined; key: string }
+
+/**
+ * What a screen finds when it opens, and changes nothing: the member's own
+ * draft, offered as it is, and whether this tab still holds one from before
+ * #271 under `sessionDraftKey`.
+ *
+ * **That one is only said to be there** (#273 review). Its key names no
+ * member, and a tab outlives a sign-out: what it holds may be somebody else's
+ * who used this tab, so it is neither shown nor carried over until the person
+ * says it is theirs (`claimSessionDraft`). It stays where it is meanwhile,
+ * beside the member's own draft if there is one; acting on either leaves the
+ * other.
+ */
+export const findDrafts = (kept: DraftPlace, session: DraftPlace): { offer: StoredDraft | null; unclaimed: boolean } => ({
+  offer: loadDraft(kept.storage, kept.key),
+  unclaimed: loadDraft(session.storage, session.key) !== null,
+})
+
+/**
+ * A session draft from before #271, claimed by the person signed in as theirs:
+ * kept under their own key first, and the session copy dropped only once that
+ * went through, so a storage that refuses leaves it where it was. Null when
+ * the tab no longer holds one; otherwise the draft, to restore, and whether it
+ * is now kept.
+ *
+ * **Never while there is another draft to lose** (#273 re-review): when the
+ * member's own key already holds a draft — this tab's included, typed while
+ * the notice was up — or the editor holds changes not yet kept, the answer is
+ * `occupied` and nothing moves. Restoring would put the old text in the
+ * editor, and the next keep would write it over the newer one. The person
+ * saves or discards what they have, then claims the old one; both stay until
+ * then.
+ */
+/**
+ * Whether the editor holds anything a restore would replace: a changed title,
+ * body or summary, files queued to upload, or comments chosen to resolve
+ * (#273 re-review) — the last is part of what a restore puts back, so a
+ * choice made and not yet saved is work like any other.
+ */
+export const hasUnsavedWork = (args: { dirty: boolean; pendingFiles: number; resolves: readonly string[] }): boolean =>
+  args.dirty || args.pendingFiles > 0 || args.resolves.length > 0
+
+export const claimSessionDraft = (
+  kept: DraftPlace,
+  session: DraftPlace,
+  tabId: string,
+  now: Date,
+  editorDirty = false,
+): { draft: StoredDraft; kept: boolean } | 'occupied' | null => {
+  const old = loadDraft(session.storage, session.key)
+  if (!old) return null
+  if (editorDirty || loadDraft(kept.storage, kept.key) !== null) return 'occupied'
+  const draft: StoredDraft = { ...old, savedAt: now.toISOString(), tabId }
+  if (!storeDraft(kept.storage, kept.key, draft)) return { draft, kept: false }
+  dropDraft(session.storage, session.key)
+  return { draft, kept: true }
+}
+
+/** One of a member's kept drafts, as listed to discard when the storage is full. */
+export type KeptDraft = {
+  key: string
+  /** An edit of a page, or a page not yet created. */
+  kind: 'page' | 'new'
+  type: PageType
+  /** The title as the draft has it. */
+  title: string
+  savedAt: string
+}
+
+/**
+ * The member's own drafts among stored entries, newest first. Never another
+ * member's — theirs are not this member's to see or throw away — and never
+ * one that cannot be read as a draft, which there would be nothing to say of.
+ */
+export const memberDrafts = (entries: Iterable<readonly [string, string | null]>, memberId: string): KeptDraft[] => {
+  const mine = `${KEPT}${memberId}:`
+  const found: KeptDraft[] = []
+  for (const [key, raw] of entries) {
+    if (!key.startsWith(mine)) continue
+    const rest = key.slice(mine.length)
+    const kind = rest.startsWith('page:') ? 'page' : rest.startsWith('new:') ? 'new' : null
+    const draft = kind ? decodeDraft(raw) : null
+    if (!kind || !draft) continue
+    found.push({ key, kind, type: draft.draft.type, title: draft.draft.title, savedAt: draft.savedAt })
+  }
+  return found.sort((one, other) => other.savedAt.localeCompare(one.savedAt))
+}
+
+/**
+ * The member's drafts in a storage (`memberDrafts`): what the screen lists
+ * when a draft could not be kept, for the person to discard what they no
+ * longer need. Reading failing is logged and lists none.
+ */
+export const listDrafts = (storage: DraftStorage | undefined, memberId: string): KeptDraft[] => {
+  if (!storage) return []
+  const entries: [string, string | null][] = []
+  try {
+    for (let index = 0; index < storage.length; index += 1) {
+      const key = storage.key(index)
+      if (key !== null && key.startsWith(KEPT)) entries.push([key, storage.getItem(key)])
+    }
+  } catch (cause) {
+    console.error('listing stored drafts failed', cause)
+    return []
+  }
+  return memberDrafts(entries, memberId)
 }
 
 /** Where the edit screen stands once a stored draft is taken back. */

@@ -402,12 +402,21 @@ export const attachAfterCreate = async <F extends LocalFile>(args: {
 }
 
 /*
- * The handover itself, kept in memory: a `File` cannot be put in
- * `sessionStorage`, and the edit screen is reached by a client-side
- * navigation in the same tab, so the module outlives the screen that wrote it.
- * The draft goes to `sessionStorage` beside it, under the page's own draft
- * key, so a reload keeps the text even though it loses the files — and the
- * editor then says which placeholders it no longer has files for.
+ * The handover itself, kept in memory: a `File` cannot be put in Web Storage,
+ * and the edit screen is reached by a client-side navigation in the same tab,
+ * so the module outlives the screen that wrote it. The draft goes to storage
+ * beside it (`drafts` in `edit.ts`), under the page's own draft key, so a
+ * reload or a reopened tab keeps the text even though it loses the files — and
+ * the editor then says which placeholders it no longer has files for.
+ *
+ * **File bytes are not kept with a draft (#271).** Web Storage holds strings,
+ * a few MiB per origin, and a page's files go up to 25 MiB each; IndexedDB
+ * could hold them, but a browser keeping every dropped file of every unsaved
+ * edit is a second store of attachments, with its own quota, eviction and
+ * cleanup, for the rare case of closing a tab between dropping and saving. A
+ * placeholder whose file is gone is listed by the editor and blocks Save until
+ * it is linked, removed or dropped again, so what is lost is said, never saved
+ * as a broken link.
  */
 const handovers = new Map<string, Handover<LocalFile>>()
 

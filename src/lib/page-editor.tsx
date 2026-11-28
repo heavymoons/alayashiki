@@ -3,7 +3,8 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 
 import { MAX_COMMENT_BYTES, MAX_HOME_BYTES, MAX_PAGE_CONTENT_BYTES } from '../../amplify/shared/constants'
-import type { DraftCheck, Fields } from './edit'
+import { formatMoment } from './dates'
+import type { DraftCheck, Fields, KeptDraft } from './edit'
 import {
   linkableFiles,
   lostPlaceholders,
@@ -20,7 +21,7 @@ import {
 } from './editor-files'
 import { QueuedFilesProvider } from './file-view'
 import type { MessageKey } from './i18n'
-import { useT } from './locale'
+import { useLocale, useT } from './locale'
 import { Markdown } from './markdown'
 import { titleMessage } from './title-message'
 
@@ -310,6 +311,104 @@ export const FileNotes = ({ lead, notes }: { lead: string | null; notes: readonl
           </li>
         ))}
       </ul>
+    </div>
+  )
+}
+
+/**
+ * A draft found when the screen opened, offered back (#271): restore it or
+ * discard it. Said with it: where drafts are kept and until when, and —
+ * before restoring, not only after — that files it links must be dropped
+ * again, since a draft keeps text and not files.
+ */
+export const DraftOffer = ({
+  hasFiles,
+  onRestore,
+  onDiscard,
+}: {
+  hasFiles: boolean
+  onRestore: () => void
+  onDiscard: () => void
+}) => {
+  const t = useT()
+  return (
+    <section className="detail">
+      <p>{t('edit.draftFound')}</p>
+      {hasFiles ? <p className="hint">{t('edit.draftFiles')}</p> : null}
+      <p className="hint">{t('edit.draftWhere')}</p>
+      <div className="row wrap">
+        <button type="button" onClick={onRestore}>
+          {t('edit.restore')}
+        </button>
+        <button type="button" onClick={onDiscard}>
+          {t('edit.discard')}
+        </button>
+      </div>
+    </section>
+  )
+}
+
+/**
+ * A draft this tab kept before #271, which names no member (#273 review):
+ * said to be there without a word of what it holds, until the person says it
+ * is theirs — and then offered like any other — or discards it.
+ */
+export const UnclaimedDraft = ({ onClaim, onDiscard }: { onClaim: () => void; onDiscard: () => void }) => {
+  const t = useT()
+  return (
+    <section className="detail">
+      <p>{t('edit.draftUnclaimed')}</p>
+      <div className="row wrap">
+        <button type="button" onClick={onClaim}>
+          {t('edit.draftClaim')}
+        </button>
+        <button type="button" onClick={onDiscard}>
+          {t('edit.discard')}
+        </button>
+      </div>
+    </section>
+  )
+}
+
+/**
+ * The draft could not be kept — most likely the browser's storage is full —
+ * with the member's other drafts in this browser listed to discard one by one
+ * (#273 review). Nothing is dropped but what the person picks; the screen then
+ * tries keeping this draft again.
+ */
+export const UnkeptDraft = ({
+  others,
+  onDiscard,
+}: {
+  others: readonly KeptDraft[]
+  onDiscard: (key: string) => void
+}) => {
+  const t = useT()
+  const locale = useLocale()
+  return (
+    <div className="unkept" role="alert">
+      <p>{t('edit.draftNotKept')}</p>
+      {others.length > 0 ? (
+        <>
+          <p>{t('edit.draftsOthers')}</p>
+          <ul>
+            {others.map((one) => (
+              <li key={one.key}>
+                {one.kind === 'page'
+                  ? one.title
+                  : t(one.type === 'issue' ? 'edit.draftNewIssue' : 'edit.draftNewDocument').replace(
+                      '{title}',
+                      () => one.title,
+                    )}{' '}
+                <span className="hint">{formatMoment(one.savedAt, locale)}</span>{' '}
+                <button type="button" onClick={() => onDiscard(one.key)}>
+                  {t('edit.discard')}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : null}
     </div>
   )
 }

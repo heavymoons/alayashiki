@@ -20,14 +20,24 @@ import {
   checkDraft,
   conflictOf,
   draftKey,
+  claimSessionDraft,
+  hasUnsavedWork,
+  drafts,
   dropDraft,
+  dropOwnDraft,
+  dropShownDraft,
   editArguments,
   fieldsOf,
+  findDrafts,
+  listDrafts,
   loadDraft,
-  sessionDrafts,
+  ownsDraft,
   rebase,
   restoreDraft,
+  sessionDraftKey,
+  sessionDrafts,
   storeDraft,
+  thisTab,
   type Choice,
   type EditArguments,
   type Field,
@@ -39,9 +49,10 @@ import type { MessageKey } from '@/lib/i18n'
 import { GuardedLink, useLeaveGuard } from '@/lib/leave-guard'
 import { useT } from '@/lib/locale'
 import { Markdown } from '@/lib/markdown'
-import { FileNotes, PageEditor } from '@/lib/page-editor'
+import { DraftOffer, FileNotes, PageEditor, UnclaimedDraft, UnkeptDraft } from '@/lib/page-editor'
 import { uploadQueuedFile } from '@/lib/page-files'
 import { historyHref, pageHref, refusalOf } from '@/lib/pages'
+import { useDraftTabs } from '@/lib/use-draft-tabs'
 import { useViewer } from '@/lib/viewer'
 
 type View = NonNullable<Schema['readPage']['returnType']>
@@ -99,13 +110,28 @@ const EditBody = () => {
   const router = useRouter()
   const params = useSearchParams()
   const pageId = params.get('id') ?? ''
-  const key = useMemo(() => draftKey({ pageId }), [pageId])
+  const memberId = viewer?.memberId ?? ''
+  const key = useMemo(() => draftKey(memberId, { pageId }), [memberId, pageId])
+  /** Where a tab kept this page's draft before #271, with no member named: claimed or discarded by hand. */
+  const sessionKey = useMemo(() => sessionDraftKey({ pageId }), [pageId])
 
   const [view, setView] = useState<View | null>(null)
   const [failure, setFailure] = useState<{ code: string | null; detail: string } | null>(null)
   const [editing, setEditing] = useState<Editing | null>(null)
   /** A draft found in storage and not yet restored or discarded. Nothing is stored over it meanwhile. */
   const [offer, setOffer] = useState<StoredDraft | null>(null)
+  /** Another tab is keeping this page's draft, so this one keeps nothing until it takes it back. */
+  const { elsewhere, setElsewhere } = useDraftTabs(key, setOffer)
+  /** This tab holds a draft from before #271 for this page, whose owner cannot be told: said, not shown. */
+  const [unclaimed, setUnclaimed] = useState(false)
+  /** That draft, once the person said it is theirs: offered like any other. */
+  const [claimable, setClaimable] = useState<StoredDraft | null>(null)
+  /** A claim refused because this page already has another draft or unkept changes. */
+  const [claimOccupied, setClaimOccupied] = useState(false)
+  /** Claimed, but its session copy could not be let go: dropped once the edit is saved. */
+  const claimedSession = useRef(false)
+  /** Moved on by discarding another draft to make room, so keeping this one is tried again. */
+  const [freed, setFreed] = useState(0)
   const [comments, setComments] = useState<Comment[]>([])
   const [commentsPartial, setCommentsPartial] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -163,6 +189,9 @@ const EditBody = () => {
     setFileFailures(null)
     setAfterCreate(false)
     setUnconfirmed([])
+    setUnclaimed(false)
+    setClaimable(null)
+    claimedSession.current = false
 
     void (async () => {
       let first: Awaited<ReturnType<typeof client.queries.readPage>>
@@ -216,11 +245,14 @@ const EditBody = () => {
           resolves: [],
           conflict: null,
         })
-        setOffer(loadDraft(sessionDrafts(), key))
+        // A draft from before #271 names no member, so it is only said to be there (`findDrafts`).
+        const found = findDrafts({ storage: drafts(), key }, { storage: sessionDrafts(), key: sessionKey })
+        setOffer(found.offer)
+        setUnclaimed(found.unclaimed)
       }
 
       // Every open comment, so that any of them can be marked as taken in.
-      const found = data.activeComments.filter((comment): comment is Comment => Boolean(comment))
+      const open = data.activeComments.filter((comment): comment is Comment => Boolean(comment))
       let cursor = data.commentsCursor ?? null
       // The page is open by now, so a failure here leaves the list short, said
       // as partial, rather than taking the editor away.
@@ -232,44 +264,59 @@ const EditBody = () => {
             console.error('reading more comments failed', more.errors)
             break
           }
-          found.push(...more.data.activeComments.filter((comment): comment is Comment => Boolean(comment)))
+          open.push(...more.data.activeComments.filter((comment): comment is Comment => Boolean(comment)))
           cursor = more.data.commentsCursor ?? null
         }
       } catch (cause) {
         console.error('reading more comments threw', cause)
         if (!current()) return
       }
-      setComments(found)
+      setComments(open)
       setCommentsPartial(Boolean(cursor))
     })()
-  }, [viewer, pageId, key, loads])
+  }, [viewer, memberId, pageId, key, sessionKey, loads])
 
-  // The draft, kept as it is typed, so back and forward lose nothing. Not while
-  // a stored one is on offer: that would overwrite what is being offered.
+  // The draft, kept as it is typed, so leaving loses nothing. Not while a
+  // stored one is on offer: that would overwrite what is being offered. Not
+  // while another tab keeps it either: that would overwrite what is being typed
+  // there (`useDraftTabs`). A session copy from before #271 is not touched:
+  // it is the person's to claim or discard.
   useEffect(() => {
-    if (!editing || offer || notHidden) return
+    // Never under a key with no member in it: that one would be every member's.
+    if (!editing || offer || notHidden || elsewhere || memberId === '') return
     const dirty =
       checkDraft({ base: editing.base, draft: editing.draft, summary: editing.summary, creating: false }).dirty ||
       queueState(editing.draft.content, queue).pending.length > 0
     if (!dirty) {
-      dropDraft(sessionDrafts(), key)
+      dropOwnDraft(drafts(), key, thisTab())
       setUnkept(false)
       return
     }
-    const kept = storeDraft(sessionDrafts(), key, {
+    const kept = storeDraft(drafts(), key, {
       openedRevisionId: editing.baseRevisionId,
       base: editing.base,
       draft: editing.draft,
       summary: editing.summary,
       resolves: editing.resolves,
       savedAt: new Date().toISOString(),
+      tabId: thisTab(),
     })
     setUnkept(!kept)
-  }, [editing, offer, notHidden, key, queue])
+  }, [editing, offer, notHidden, elsewhere, memberId, key, queue, freed])
 
-  const restore = () => {
-    if (!offer || !view) return
-    const restored = restoreDraft(offer, { revisionId: view.currentRevisionId, fields: fieldsOf(view) })
+  /**
+   * Saved or deleted: this tab's draft goes. Another tab's stays, and so does
+   * a session copy nobody claimed — it was never shown, so nothing was chosen.
+   */
+  const forget = () => {
+    dropOwnDraft(drafts(), key, thisTab())
+    if (claimedSession.current) dropDraft(sessionDrafts(), sessionKey)
+  }
+
+  /** A stored draft taken into the editor, against the version on screen. */
+  const apply = (stored: StoredDraft) => {
+    if (!view) return
+    const restored = restoreDraft(stored, { revisionId: view.currentRevisionId, fields: fieldsOf(view) })
     setEditing({
       base: restored.base,
       baseRevisionId: restored.baseRevisionId,
@@ -286,12 +333,74 @@ const EditBody = () => {
           }
         : null,
     })
-    setOffer(null)
   }
 
-  const discard = () => {
-    dropDraft(sessionDrafts(), key)
+  const restore = () => {
+    if (!offer || !view) return
+    apply(offer)
     setOffer(null)
+    // Restoring makes it this tab's: kept from here on, by the effect above.
+    setElsewhere(false)
+  }
+
+  /**
+   * The person saw the draft and threw it away. Only that one goes — not one
+   * another tab has written since, and not a session copy nobody claimed.
+   */
+  const discard = () => {
+    if (!offer) return
+    dropShownDraft(drafts(), key, offer, thisTab())
+    setOffer(null)
+    setElsewhere(!ownsDraft(loadDraft(drafts(), key), thisTab()))
+  }
+
+  /** "It's mine": the session draft is read and offered, still left where it is. */
+  const showUnclaimed = () => {
+    const stored = loadDraft(sessionDrafts(), sessionKey)
+    setClaimable(stored)
+    if (!stored) setUnclaimed(false)
+  }
+
+  /**
+   * Restoring the claimed draft keeps it under this member's key, and lets the
+   * session copy go only once that is written (`claimSessionDraft`). While
+   * this page has another draft or unkept changes, nothing moves: both stay,
+   * and the person is told to save or discard those first.
+   */
+  const restoreClaimed = () => {
+    if (!view) return
+    const claimed = claimSessionDraft(
+      { storage: drafts(), key },
+      { storage: sessionDrafts(), key: sessionKey },
+      thisTab(),
+      new Date(),
+      hasUnsavedWork({ dirty: Boolean(check?.dirty), pendingFiles: pending, resolves: editing?.resolves ?? [] }),
+    )
+    if (claimed === 'occupied') {
+      setClaimable(null)
+      setClaimOccupied(true)
+      return
+    }
+    setClaimOccupied(false)
+    setClaimable(null)
+    setUnclaimed(false)
+    if (!claimed) return
+    claimedSession.current = !claimed.kept
+    apply(claimed.draft)
+  }
+
+  /** Only the session copy goes: the member's own draft, if any, is another one. */
+  const discardUnclaimed = () => {
+    setClaimOccupied(false)
+    dropDraft(sessionDrafts(), sessionKey)
+    setClaimable(null)
+    setUnclaimed(false)
+  }
+
+  /** A draft the person picked to make room for this one: that key alone, then this one is kept again. */
+  const discardOther = (other: string) => {
+    dropDraft(drafts(), other)
+    setFreed((count) => count + 1)
   }
 
   /**
@@ -343,7 +452,7 @@ const EditBody = () => {
       }
       // Saved. The question and the kept draft go first, so the way out asks nothing.
       release()
-      dropDraft(sessionDrafts(), key)
+      forget()
       const failed = (data.commentsNotHidden ?? []).filter((one): one is NotHidden => Boolean(one))
       // Saved, with something to say first: the screen stays, with a link to the page.
       if (failed.length > 0 || notes.length > 0) {
@@ -468,7 +577,7 @@ const EditBody = () => {
         return
       }
       release()
-      dropDraft(sessionDrafts(), key)
+      forget()
       // A deleted page is read through its history, by the id it kept.
       router.push(historyHref(pageId))
     } catch (cause) {
@@ -587,17 +696,36 @@ const EditBody = () => {
       </div>
 
       {offer ? (
-        <section className="detail">
-          <p>{t('edit.draftFound')}</p>
-          <div className="row wrap">
-            <button type="button" onClick={restore}>
-              {t('edit.restore')}
-            </button>
-            <button type="button" onClick={discard}>
-              {t('edit.discard')}
-            </button>
-          </div>
+        <DraftOffer
+          hasFiles={lostPlaceholders(offer.draft.content, queue).length > 0}
+          onRestore={restore}
+          onDiscard={discard}
+        />
+      ) : elsewhere ? (
+        <section className="detail" role="status">
+          <p>{t('edit.draftElsewhere')}</p>
+          <button type="button" onClick={() => setElsewhere(false)}>
+            {t('edit.draftTakeOver')}
+          </button>
         </section>
+      ) : null}
+
+      {/* After the member's own draft is dealt with, so restoring one never lands on the other unseen. */}
+      {offer ? null : claimable ? (
+        <DraftOffer
+          hasFiles={lostPlaceholders(claimable.draft.content, queue).length > 0}
+          onRestore={restoreClaimed}
+          onDiscard={discardUnclaimed}
+        />
+      ) : unclaimed ? (
+        <>
+          {claimOccupied ? (
+            <p className="hint" role="status">
+              {t('edit.draftClaimOccupied')}
+            </p>
+          ) : null}
+          <UnclaimedDraft onClaim={showUnclaimed} onDiscard={discardUnclaimed} />
+        </>
       ) : null}
 
       {conflict ? (
@@ -732,9 +860,7 @@ const EditBody = () => {
 
       {/* Last in the screen, so it can stay at the bottom of the window while there is anything above it. */}
       {check.dirty && unkept ? (
-        <p className="unkept" role="alert">
-          {t('edit.draftNotKept')}
-        </p>
+        <UnkeptDraft others={listDrafts(drafts(), memberId).filter((one) => one.key !== key)} onDiscard={discardOther} />
       ) : null}
     </Chrome>
   )
