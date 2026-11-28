@@ -8,8 +8,10 @@ for path in /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak /sys/fs/cgr
   if [ -r "$path" ]; then printf '[memory] before build %s=%s\n' "$path" "$(cat "$path")"; fi
 done
 if [ -r /sys/fs/cgroup/memory/memory.stat ]; then
-  awk '$1 ~ /^(cache|rss|active_file|inactive_file|total_cache|total_rss|total_active_file|total_inactive_file)$/ {print "[memory] before build", $1, $2}' /sys/fs/cgroup/memory/memory.stat
+  awk '$1 ~ /^(cache|rss|shmem|mapped_file|dirty|writeback|active_file|inactive_file|total_cache|total_rss|total_shmem|total_mapped_file|total_dirty|total_writeback|total_active_file|total_inactive_file)$/ {print "[memory] before build", $1, $2}' /sys/fs/cgroup/memory/memory.stat
 fi
+du -sh node_modules .next/cache 2>/dev/null | sed 's/^/[memory] directory /' || true
+df -h /tmp . | sed 's/^/[memory] filesystem /'
 pnpm build &
 build_pid=$!
 (
@@ -23,7 +25,7 @@ build_pid=$!
       printf 'cgroup memory metrics unavailable\n'
     fi
     if [ -r /sys/fs/cgroup/memory/memory.stat ]; then
-      awk '$1 ~ /^(cache|rss|active_file|inactive_file|total_cache|total_rss|total_active_file|total_inactive_file)$/ {print "[memory]", $1, $2}' /sys/fs/cgroup/memory/memory.stat
+      awk '$1 ~ /^(cache|rss|shmem|mapped_file|dirty|writeback|active_file|inactive_file|total_cache|total_rss|total_shmem|total_mapped_file|total_dirty|total_writeback|total_active_file|total_inactive_file)$/ {print "[memory]", $1, $2}' /sys/fs/cgroup/memory/memory.stat
     fi
     ps -eo comm=,rss= --sort=-rss | head -6 | sed 's/^/[memory] process /'
     sleep 5

@@ -15,7 +15,6 @@ import { DIAGRAM_FRAME_CSP } from './src/lib/diagram'
  */
 const nextConfig: NextConfig = {
   reactStrictMode: true,
-  typescript: { tsconfigPath: 'tsconfig.web.json' },
 
   // Keep page-data workers within Amplify’s build memory limit.
   experimental: {
