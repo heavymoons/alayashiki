@@ -54,6 +54,7 @@ import {
   pageSizePk,
   pageSizeSk,
   pageTitlePk,
+  pageTypeActiveSk,
   pageTypeStatusPk,
   pageTypeStatusSk,
   workspacePageId,
@@ -589,13 +590,19 @@ const LIVE = 'attribute_not_exists(deletedAt) AND attribute_not_exists(purgeStat
  * comment changed underneath. A counter that only ever goes up cannot come back
  * to a value it had, so two equal readings mean nothing committed between them.
  *
- * Added by all eight transactions that carry a `page` step — create, edit,
- * status, comment, hide, restore, delete and redact (#231) — and by the
- * transactions of a page's purge that mark it and empty its rows
+ * Added by all nine transactions that carry a `page` step — create, edit,
+ * status, comment, hide, restore, delete, redact (#231) and marking a page
+ * useful (#266), which changes `lastActiveAt`, a field the archive carries —
+ * and by the transactions of a page's purge that mark it and empty its rows
  * (`page-purge.ts`), and by nothing else. The keyword
  * catch-up leaves it alone: it writes `indexedRevisionId` and the posting rows,
- * neither of which an archive carries, so reading across one is harmless. A
- * row written before this existed has none, which counts as zero.
+ * neither of which an archive carries, so reading across one is harmless. So
+ * does the sweep that gives a page from before #266 its `lastActiveAt`
+ * (`fillActiveOrder` in the reconcile handler): it writes the page's
+ * `updatedAt` there, which is exactly what an import gives a page the archive
+ * has no `lastActiveAt` for, so an export that read across it carries the same
+ * page either way. A row written before this existed has none, which counts
+ * as zero.
  */
 const COUNT_WRITE = 'writeCount :one'
 
@@ -690,6 +697,9 @@ export const createSteps = (args: {
             wsUpdatedSk: wsUpdatedSk(now, pageId),
             typeStatusPk: pageTypeStatusPk(WORKSPACE_ID, args.type, 'active'),
             typeStatusSk: pageTypeStatusSk(now, pageId),
+            // Created is active (#266): the page enters `byTypeActive` with itself.
+            lastActiveAt: now,
+            typeActiveSk: pageTypeActiveSk(now, pageId),
             titlePk: pageTitlePk(WORKSPACE_ID, args.type),
             sizePk: pageSizePk(WORKSPACE_ID),
             sizeSk: pageSizeSk(args.contentBytes, pageId),
@@ -743,6 +753,8 @@ export type PageRow = {
   deletedAt?: string
   indexPendingPk?: string
   updatedAt?: string
+  /** Absent on a page written before #266 that the sweep has not reached. */
+  lastActiveAt?: string
 }
 
 export const editSteps = (args: {
@@ -763,8 +775,15 @@ export const editSteps = (args: {
   comment?: WriteComment
   who: Who
   now: string
+  /**
+   * The page's new `lastActiveAt` (#266), when it is not `now`: a mark that
+   * landed later than this edit's clock, by a clock that ran ahead, is kept
+   * rather than put back (`editPage`). Left out, `now`.
+   */
+  activeAt?: string
 }): Step[] => {
   const { page, now } = args
+  const activeAt = args.activeAt ?? now
   const pageId = page.pageId
   const status = args.status ?? page.status
   const typeChanged = args.type !== page.type
@@ -783,6 +802,9 @@ export const editSteps = (args: {
     'wsUpdatedSk = :wsSk',
     'typeStatusSk = :tsSk',
     'sizeSk = :sizeSk',
+    // A new body is activity (#266), whatever else the edit changes with it.
+    'lastActiveAt = :active',
+    'typeActiveSk = :taSk',
     PENDING_SET,
   ]
   const values: Record<string, unknown> = {
@@ -797,6 +819,8 @@ export const editSteps = (args: {
     ':wsSk': wsUpdatedSk(now, pageId),
     ':tsSk': pageTypeStatusSk(now, pageId),
     ':sizeSk': pageSizeSk(args.contentBytes, pageId),
+    ':active': activeAt,
+    ':taSk': pageTypeActiveSk(activeAt, pageId),
     ':expected': args.expectedRevisionId,
     ':one': 1,
     ...pendingValues(pageId, now),
@@ -1134,7 +1158,8 @@ export const deleteSteps = (args: {
             PENDING_SET +
             // Out of every listing, and still in the feed: a feed that omits
             // removals makes every reader reconcile against a full listing.
-            ' REMOVE typeStatusPk, typeStatusSk, titlePk, sizePk, sizeSk' +
+            // `lastActiveAt` stays, as what it was; only the key goes (#266).
+            ' REMOVE typeStatusPk, typeStatusSk, typeActiveSk, titlePk, sizePk, sizeSk' +
             ` ADD ${COUNT_WRITE}`,
           ConditionExpression: `currentRevisionId = :expected AND ${LIVE} AND ${NOT_BACKWARDS}`,
           ExpressionAttributeValues: {
@@ -1293,6 +1318,7 @@ const readPageRow = async (
     ...(typeof Item.deletedAt === 'string' ? { deletedAt: Item.deletedAt } : {}),
     ...(typeof Item.indexPendingPk === 'string' ? { indexPendingPk: Item.indexPendingPk } : {}),
     ...(typeof Item.updatedAt === 'string' ? { updatedAt: Item.updatedAt } : {}),
+    ...(typeof Item.lastActiveAt === 'string' ? { lastActiveAt: Item.lastActiveAt } : {}),
   }
 }
 
@@ -1861,6 +1887,9 @@ export const editPage = async (
         ...(comment ? { comment } : {}),
         who: args,
         now,
+        // Never before the activity it read: a mark stamped by a clock ahead
+        // of this one would otherwise be moved back by the edit after it.
+        activeAt: notBefore(now, page.lastActiveAt),
       }),
       'edit the page',
       (role, item) => {
@@ -1938,6 +1967,101 @@ export const setPageStatus = async (
     )
     return { changed: true, updatedAt: now }
   })
+}
+
+/**
+ * `lastActiveAt` only ever goes forward (#266), and a mark never lands on the
+ * very instant the page already has: `markPageUseful` takes its time with
+ * `strictlyAfter`, so the condition failing means a later activity — an edit,
+ * or somebody else's mark — got there first, never that this one was a no-op.
+ */
+const ACTIVE_FORWARD = '(attribute_not_exists(lastActiveAt) OR lastActiveAt < :now)'
+
+/**
+ * Marking a page useful (#266): one `Update` of the page row, and only of the
+ * two attributes that are its place in `byTypeActive`.
+ *
+ * Everything else is held still on purpose. Not `currentRevisionId`, so it is
+ * no compare-and-swap and conflicts with no edit; not `updatedAt` and its
+ * keys, so the page does not move in `recent`, `ancient` or the change feed —
+ * a page found useful has not changed, and a reader keeping a copy has
+ * nothing to fetch; not the status, so a closed page can be marked and stays
+ * closed. The partition is the `typeStatusPk` the row already has, which is
+ * why the key is a sort key alone. Live only: a deleted page has left the
+ * listings, and setting the key would put it back in one.
+ */
+export const usefulSteps = (args: { pageId: string; now: string }): Step[] => [
+  {
+    role: 'page',
+    action: {
+      Update: {
+        TableName: table('PAGE_TABLE'),
+        Key: pageKey(args.pageId),
+        UpdateExpression: `SET lastActiveAt = :now, typeActiveSk = :taSk ADD ${COUNT_WRITE}`,
+        ConditionExpression: `attribute_exists(pageId) AND ${LIVE} AND ${ACTIVE_FORWARD}`,
+        ExpressionAttributeValues: {
+          ':now': args.now,
+          ':taSk': pageTypeActiveSk(args.now, args.pageId),
+          ':one': 1,
+        },
+        ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
+      },
+    },
+  },
+]
+
+/** Told apart from a refusal by `markPageUseful`, which answers it as done rather than throwing it. */
+const OVERTAKEN = 'a later activity already moved this page up'
+
+/**
+ * Records that a page was useful to the work at hand (#266), moving it up the
+ * `active` list.
+ *
+ * Only an explicit call does this: reading a page, or finding it in a search,
+ * is not evidence that it helped, and counting those would let whatever is
+ * read most — Home, the index pages — crowd out what was actually used.
+ *
+ * Its time is the clock, or a millisecond past the page's own `lastActiveAt`
+ * if the clock is not already later, so a mark always moves the page. If a
+ * later activity lands between the read and the write, the condition fails
+ * on it alone, and that is not a refusal: the page is already where this mark
+ * would have put it, or higher, so the answer is the time that one left and
+ * `changed: false`. A deleted page is `gone:`; none at all is `notFound:`; an
+ * import's hold is `importing:`, as for every page write.
+ */
+export const markPageUseful = async (
+  client: DynamoDBDocumentClient,
+  args: { pageId: string; now?: string } & Who,
+): Promise<{ lastActiveAt: string; changed: boolean }> => {
+  const gate = importGate(client)
+  const page = await writablePage(client, args.pageId)
+  const now = strictlyAfter(args.now ?? new Date().toISOString(), page.lastActiveAt)
+  let overtakenBy: string | undefined
+  try {
+    await sendSteps(client, gate, usefulSteps({ pageId: page.pageId, now }), 'mark the page useful', (_role, item) => {
+      if (!item) return new PageRefusal('notFound', `no page has the id ${page.pageId}`)
+      if (textOf(item, 'deletedAt') !== undefined || item.purgeState !== undefined) {
+        return new PageRefusal('gone', 'this page has been deleted')
+      }
+      const at = textOf(item, 'lastActiveAt')
+      if (at !== undefined && at >= now) {
+        overtakenBy = at
+        return new PageRefusal('conflict', OVERTAKEN)
+      }
+      // Every condition is one of the three above; a row that fails none of
+      // them is a state nothing here writes.
+      console.error(JSON.stringify({ event: 'page.useful_unexplained', pageId: page.pageId }))
+      return new PageRefusal('conflict', 'the page could not be marked useful; send it again')
+    })
+  } catch (error) {
+    if (error instanceof PageRefusal && error.message === OVERTAKEN && overtakenBy !== undefined) {
+      console.log(JSON.stringify({ event: 'page.useful_overtaken', pageId: page.pageId, actorId: args.actorId }))
+      return { lastActiveAt: overtakenBy, changed: false }
+    }
+    throw error
+  }
+  console.log(JSON.stringify({ event: 'page.marked_useful', pageId: page.pageId, actorId: args.actorId }))
+  return { lastActiveAt: now, changed: true }
 }
 
 /**

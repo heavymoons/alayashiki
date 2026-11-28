@@ -338,6 +338,22 @@ middleware はセッションがあることを確かめ、ルートの layout �
 で `MCP_DOCUMENTS` に登録されています。`seedPages` はフィールドですがツールではなく、`initialize` が
 呼び出します。
 
+**ページが最後に使われた時刻**（#266）。`Page.lastActiveAt` は、作成、版を書く編集（ほかに何を一緒に変えても）、
+`markPageUseful`（ツール `mark_page_useful` とページ画面の「参考にした」ボタン）で更新されます。状態の変更、
+コメント、非表示と再表示、redaction、purge、読むことでは変わりません。`markPageUseful` はページの行への
+条件付き更新1回で、`lastActiveAt`、そのキー `typeActiveSk`、`writeCount` だけを書き、ページが生きていて時刻が
+厳密に進むことを条件にします。`currentRevisionId`、`updatedAt`、変更フィード、状態は動かさず、後から来た
+活動に追い越された印は `changed: false` を返します。`list_pages` の `active`（Pages 画面の既定のタブ）は
+インデックス `byTypeActive`（パーティション `typeStatusPk`、ソート `typeActiveSk`）を新しい順に読み、
+`recent`・`ancient`・変更フィードは `updatedAt` の順のままです。削除はほかの一覧のキーと一緒に
+`typeActiveSk` を外します。#266 より前のページにはキーがないため、reconcile の3つ目のパス
+（`fillActiveOrder`）が `byTypeStatus` からキーのない行を探し、`lastActiveAt = updatedAt` を、ページが生きていて
+キーがまだないことを条件に書きます。残りがないことを1周で確かめると `Workspace` 行に `activeOrderFilledAt` を
+付けます。それまで `active` は `byTypeStatus`（変更の新しい順）を読むので、どのページも落ちません。カーソルは
+必ずそれを出したインデックスで続きます。アーカイブはページの任意のフィールドとして `lastActiveAt` を運び、
+形式のバージョンは上げません。インポートはそれを、なければ `updatedAt` を使い、生きているページすべてに
+`typeActiveSk` を書きます。
+
 **削除済みページの消去**（#231、[page-purge.ts](amplify/functions/shared/page-purge.ts) の `purgePage`、
 ツール `purge_page`）は、削除していないページを `invalid:` で拒否し、削除済みのページに1つのトランザクションで
 印を付けます。中身は、中身の消去と同じ呼び出し元の確認、`Workspace` に保留が無いこと、ページを `purging` にして

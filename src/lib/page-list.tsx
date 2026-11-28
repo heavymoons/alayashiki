@@ -18,7 +18,19 @@ export type PageSummary = NonNullable<Schema['PageSummary']['type']>
  * longer answers, and because a title written again later belongs to another
  * page than the row that was listed.
  */
-export const PageRows = ({ pages }: { pages: readonly PageSummary[] }) => {
+export const PageRows = ({
+  pages,
+  time = 'updated',
+}: {
+  pages: readonly PageSummary[]
+  /**
+   * Which time each row shows: when it last changed, or — on the `active`
+   * list (#266) — when it was last created, edited or marked useful, which is
+   * the order that list is in. A page the sweep has not reached yet has no
+   * `lastActiveAt`, and shows its `updatedAt`, which is what it is listed by.
+   */
+  time?: 'updated' | 'active'
+}) => {
   const t = useT()
   const locale = useLocale()
   return (
@@ -41,7 +53,7 @@ export const PageRows = ({ pages }: { pages: readonly PageSummary[] }) => {
             </div>
             {snippet ? <p className="hint snippet">{snippet}</p> : null}
             <div className="row wrap hint">
-              <time>{formatMoment(page.updatedAt, locale)}</time>
+              <time>{formatMoment(time === 'active' ? (page.lastActiveAt ?? page.updatedAt) : page.updatedAt, locale)}</time>
               <span>{formatSize(page.contentBytes, { bytes: t('pages.bytes'), kilobytes: t('pages.kilobytes') })}</span>
               {page.activeCommentCount > 0 ? (
                 <span>

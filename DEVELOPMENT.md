@@ -350,6 +350,24 @@ the key is still valid. Each tool is one GraphQL field in
 from [tools.ts](amplify/functions/mcp/tools.ts) and registered in `MCP_DOCUMENTS` under that field's
 name. `seedPages` is a field but not a tool: `initialize` calls it.
 
+**When a page was last active** (#266). `Page.lastActiveAt` is set by a create, by an edit that
+writes a revision (whatever else it changes with it), and by `markPageUseful` — the
+`mark_page_useful` tool and the page screen's *Mark useful* button. A status change, a comment, a
+hide or restore, a redaction, a purge and any read leave it alone. `markPageUseful` is one
+conditional update of the page row: `lastActiveAt`, its key `typeActiveSk` and `writeCount`, held
+live and strictly forward; it moves neither `currentRevisionId`, `updatedAt`, the change feed nor
+the status, and a mark overtaken by a later activity answers `changed: false`. The `active` list of
+`list_pages` (the Pages screen's default tab) reads the index `byTypeActive` — partition
+`typeStatusPk`, sort `typeActiveSk`, active documents newest first — and `recent`, `ancient` and the
+feed keep ordering by `updatedAt`. A delete removes `typeActiveSk` with the other listing keys.
+Pages written before #266 have no key, so the reconcile sweep's third pass (`fillActiveOrder`)
+reads `byTypeStatus` for rows without one and gives each `lastActiveAt = updatedAt`, conditioned on
+the page still being live and keyless; a full pass that finds none left sets `activeOrderFilledAt`
+on the `Workspace` row. Until then `active` reads `byTypeStatus` (newest change first) so no page is
+dropped, and a cursor always continues on the index that issued it. An archive carries
+`lastActiveAt` as an optional page field without a new format version; an import uses it, or
+`updatedAt`, and writes `typeActiveSk` for every live page.
+
 **A deleted page's purge** (#231, `purgePage` in
 [page-purge.ts](amplify/functions/shared/page-purge.ts), the `purge_page` tool) refuses a live page
 (`invalid:`), and marks a deleted one in one transaction: the caller checks redaction holds, no

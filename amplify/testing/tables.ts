@@ -48,6 +48,7 @@ export const DEFINITIONS: Definition[] = [
     indexes: [
       { name: 'byWorkspaceUpdated', pk: 'wsUpdatedPk', sk: 'wsUpdatedSk' },
       { name: 'byTypeStatus', pk: 'typeStatusPk', sk: 'typeStatusSk' },
+      { name: 'byTypeActive', pk: 'typeStatusPk', sk: 'typeActiveSk' },
       { name: 'byTitle', pk: 'titlePk', sk: 'normalizedTitle' },
       { name: 'bySize', pk: 'sizePk', sk: 'sizeSk' },
       { name: 'byIndexPending', pk: 'indexPendingPk', sk: 'indexPendingSk' },

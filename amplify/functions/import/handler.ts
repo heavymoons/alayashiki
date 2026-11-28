@@ -70,6 +70,7 @@ import {
   pageSizePk,
   pageSizeSk,
   pageTitlePk,
+  pageTypeActiveSk,
   pageTypeStatusPk,
   pageTypeStatusSk,
   workspacePageId,
@@ -1141,7 +1142,10 @@ const keywordRow = (page: ArchivePage, posting: { keyword: string; linkedAt: str
  * the posting rows were written from it a step ago. A purged page (#231) is
  * written `purged`, with its `purgedAt` and no `normalizedTitle`; it declares
  * no keyword and holds no `t:` name, so `rebuildKeywordStats` counts nothing
- * of it. `writeCount` is left out:
+ * of it. `lastActiveAt` is the archive's, or its `updatedAt` when it has none
+ * (#266) — what the sweep would have given the page — and a live page gets
+ * `typeActiveSk` with the other listing keys, so no imported page waits for
+ * the sweep to be in the `active` list. `writeCount` is left out:
  * nothing has written this page here yet, and an absent count is zero.
  */
 const pageRow = (page: ArchivePage, current: ArchiveRevision, owner: string): Expected => {
@@ -1149,6 +1153,7 @@ const pageRow = (page: ArchivePage, current: ArchiveRevision, owner: string): Ex
   const status = page.status as PageStatus
   const contentBytes = utf8ByteLength(current.content)
   const comments = page.comments.filter((comment) => comment.kind === 'comment')
+  const lastActiveAt = page.lastActiveAt ?? page.updatedAt
   return compact({
     workspaceId: WORKSPACE_ID,
     pageId: page.pageId,
@@ -1169,6 +1174,7 @@ const pageRow = (page: ArchivePage, current: ArchiveRevision, owner: string): Ex
     lastEditedByActorId: page.lastEditedByActorId ? owner : undefined,
     createdAt: page.createdAt,
     updatedAt: page.updatedAt,
+    lastActiveAt,
     deletedAt: page.deletedAt,
     // Purged as the archive says (#231): every reader refuses it, and every
     // write — `LIVE` holds no `purgeState`. Its history arrived already empty.
@@ -1181,6 +1187,7 @@ const pageRow = (page: ArchivePage, current: ArchiveRevision, owner: string): Ex
       : {
           typeStatusPk: pageTypeStatusPk(WORKSPACE_ID, type, status),
           typeStatusSk: pageTypeStatusSk(page.updatedAt, page.pageId),
+          typeActiveSk: pageTypeActiveSk(lastActiveAt, page.pageId),
           titlePk: pageTitlePk(WORKSPACE_ID, type),
           sizePk: pageSizePk(WORKSPACE_ID),
           sizeSk: pageSizeSk(contentBytes, page.pageId),

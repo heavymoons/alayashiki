@@ -28,9 +28,9 @@ export const currentSection = (path: string, params: URLSearchParams): NavSectio
 }
 
 /** What the side bar lists (#249): the lists people return to, and the keywords. */
-export type SideEntry = 'open_issues' | 'closed_issues' | 'recent' | 'keywords'
+export type SideEntry = 'open_issues' | 'closed_issues' | 'active' | 'recent' | 'keywords'
 
-const SIDE_LISTS: readonly SideEntry[] = ['open_issues', 'closed_issues', 'recent']
+const SIDE_LISTS: readonly SideEntry[] = ['open_issues', 'closed_issues', 'active', 'recent']
 
 /**
  * Which side-bar entry is the screen on show, if any. A list is marked only on

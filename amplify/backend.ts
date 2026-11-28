@@ -11,7 +11,7 @@ import { Topic } from 'aws-cdk-lib/aws-sns'
 import { EmailSubscription } from 'aws-cdk-lib/aws-sns-subscriptions'
 
 import { auth } from './auth/resource'
-import { KEYWORD_RECOUNT_PLACE } from './shared/constants'
+import { ACTIVE_ORDER_FILLED, KEYWORD_RECOUNT_PLACE } from './shared/constants'
 import { alarmEmail, relyingPartyId } from './shared/deployment'
 import { lifecycleRules } from './shared/lifecycle'
 import { data } from './data/resource'
@@ -599,6 +599,10 @@ bucket.addToResourcePolicy(
  *
  * The second counts each keyword's rows on `PageKeyword.byKeyword` to check
  * the tally against them (#121), and corrects the tally.
+ *
+ * The third gives each page written before #266 its place in `byTypeActive`:
+ * it reads `byTypeStatus` — a `Query`, which `index/*` already covers — and
+ * updates the page row, which `grantReadWriteData` on `Page` covers.
  */
 for (const [variable, model] of Object.entries({
   PAGE_TABLE: 'Page',
@@ -631,9 +635,11 @@ backend.reconcile.resources.lambda.addToRolePolicy(
   }),
 )
 /*
- * `UpdateItem` on that row for one attribute: where the keyword recount
+ * `UpdateItem` on that row for two attributes: where the keyword recount
  * carries on from, `KEYWORD_RECOUNT_PLACE`, which the sweep sets when its share
- * runs out and removes when it reaches the end (#159).
+ * runs out and removes when it reaches the end (#159); and
+ * `ACTIVE_ORDER_FILLED`, the mark it leaves once every live page has its place
+ * in `byTypeActive` (#266), which the `active` list reads to leave its fallback.
  *
  * The row also holds `adminCount` — what stops the last admin being removed —
  * and the transfer hold an export or an import fences every writer with. The
@@ -651,7 +657,7 @@ backend.reconcile.resources.lambda.addToRolePolicy(
     actions: ['dynamodb:UpdateItem'],
     resources: [tables['Workspace']!.tableArn],
     conditions: {
-      'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['workspaceId', KEYWORD_RECOUNT_PLACE] },
+      'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['workspaceId', KEYWORD_RECOUNT_PLACE, ACTIVE_ORDER_FILLED] },
       StringEquals: { 'dynamodb:ReturnValues': ['NONE', 'UPDATED_OLD', 'UPDATED_NEW'] },
     },
   }),

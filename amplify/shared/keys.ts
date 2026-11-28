@@ -157,6 +157,23 @@ export const pageTypeStatusPk = (workspaceId: string, type: PageType, status: Pa
 export const pageTypeStatusSk = (updatedAt: string, pageId: string): string =>
   `${updatedAt}#${pageId}`
 
+/**
+ * `byTypeActive` — the pages of a type and status, most recently active first
+ * (#266). Active means created, given a new body, or marked useful; a status
+ * change, a comment or a read does not count.
+ *
+ * Its partition is `typeStatusPk` itself rather than a key of its own: the two
+ * indexes must hold exactly the same pages in the same partitions, and sharing
+ * the attribute makes that true by construction — a status change moves the
+ * page in both, and a deletion, which strips `typeStatusPk` (and this sort
+ * key with it), takes it out of both. Only the sort key is this index's own,
+ * and a page without it (written before #266, until the sweep fills it in) is
+ * simply not here yet — which is why the `active` list reads `byTypeStatus`
+ * until the sweep says none is left (`ACTIVE_ORDER_FILLED`).
+ */
+export const pageTypeActiveSk = (lastActiveAt: string, pageId: string): string =>
+  `${lastActiveAt}#${pageId}`
+
 /** `byTitle` — prefix search within a type. Sort key is `normalizedTitle` itself. Stripped on delete. */
 export const pageTitlePk = (workspaceId: string, type: PageType): string =>
   `WS#${workspaceId}#TYPE#${type}`

@@ -109,6 +109,13 @@ const PageBody = () => {
   })
   /** A write from this screen is in flight: a status, a comment, hiding one. */
   const [acting, setActing] = useState(false)
+  /**
+   * Which page was just marked useful here (#266), so the screen can say it
+   * was: nothing on the page itself shows the mark, and a button that did
+   * nothing visible would be pressed again. Kept by id, so the next page
+   * opened does not say it of itself.
+   */
+  const [markedUseful, setMarkedUseful] = useState<string | null>(null)
   const [commentText, setCommentText] = useState('')
   /** Whether the comments are open, kept across the reads a write causes (`isOpenFor`). */
   const [commentsShown, setCommentsShown] = useState<Disclosure>(CLOSED)
@@ -219,6 +226,14 @@ const PageBody = () => {
     if (!view) return
     const { pageId } = view
     void act('setPageStatus', () => client.mutations.setPageStatus({ pageId, status }))
+  }
+
+  /** Records that this page helped (#266): it moves up the Recently used list, and nothing else of it changes. */
+  const markUseful = async () => {
+    if (!view) return
+    const { pageId } = view
+    setMarkedUseful(null)
+    if (await act('markPageUseful', () => client.mutations.markPageUseful({ pageId }))) setMarkedUseful(pageId)
   }
 
   /** Hides a comment, or shows a hidden one again: one at a time, by its key. */
@@ -399,6 +414,12 @@ const PageBody = () => {
           >
             {t(view.status === 'inactive' ? 'page.reopen' : 'page.close')}
           </button>
+          {/* Documents only: the Recently used list is of documents, and an issue marked would move in no list. */}
+          {view.type === 'document' ? (
+            <button type="button" className="quiet" disabled={acting} onClick={() => void markUseful()}>
+              {t('page.markUseful')}
+            </button>
+          ) : null}
         </>
       }
     >
@@ -409,6 +430,11 @@ const PageBody = () => {
         {view.lastEditedByActorId ? <Byline actorId={view.lastEditedByActorId} /> : null}
       </div>
       {view.indexed ? null : <p className="hint">{t('page.notIndexed')}</p>}
+      {markedUseful === view.pageId ? (
+        <p className="hint" role="status">
+          {t('page.markedUseful')}
+        </p>
+      ) : null}
 
       {/*
         The body, what it is related to, and the rest (#249). One column on a

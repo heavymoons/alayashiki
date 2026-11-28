@@ -305,6 +305,14 @@ export type ArchivePage = {
   currentRevisionId: string
   createdAt: string
   updatedAt: string
+  /**
+   * When the page was last created, given a new body or marked useful
+   * (#266), where the row had it. Optional and without a new format version:
+   * a reader from before it passes over a field it does not read, and an
+   * archive without it — older, or of a page the sweep had not reached — is
+   * imported with `updatedAt` in its place, which is what the sweep gives too.
+   */
+  lastActiveAt?: string
   createdByActorId?: string
   lastEditedByActorId?: string
   deletedAt?: string
@@ -555,6 +563,7 @@ export const pageShapeProblems = (value: unknown): string[] => {
   page.id('currentRevisionId')
   page.time('createdAt')
   page.time('updatedAt')
+  page.time('lastActiveAt', false)
   page.id('createdByActorId', false)
   page.id('lastEditedByActorId', false)
   page.time('deletedAt', false)

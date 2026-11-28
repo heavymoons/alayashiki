@@ -29,6 +29,7 @@ import {
   restoreSteps,
   statusSteps,
   strictlyAfter,
+  usefulSteps,
   validateContent,
   validateTitle,
   validateWriteComment,
@@ -1103,5 +1104,100 @@ describe("a redaction's time", () => {
       const before = `${page}#page-1`
       expect(`${strictlyAfter(clock, page)}#page-1` > before, clock).toBe(true)
     }
+  })
+})
+
+/**
+ * When a page was last active (#266): what moves `lastActiveAt` and its key in
+ * `byTypeActive`, and what leaves them alone.
+ */
+describe('the activity a page is listed by', () => {
+  const pageStep = (steps: readonly Step[]) => steps.find((step) => step.role === 'page')!.action
+  const later = '2026-10-29T00:00:05.000Z'
+
+  it('is set by a create, to the time it was created, with the key built from it', () => {
+    const item = pageStep(
+      createSteps({
+        pageId: 'page-1', revisionId: 'rev-1', type: 'document', title: 'T', normalizedTitle: 't',
+        content: 'x', contentBytes: 1, keywords: [], who, now,
+      }),
+    ).Put!.Item!
+    expect(item.lastActiveAt).toBe(now)
+    expect(item.typeActiveSk).toBe(`${now}#page-1`)
+  })
+
+  it('is set by an edit, a close in the same write included, and kept when a later mark is already there', () => {
+    const edit = (over: Partial<Parameters<typeof editSteps>[0]> = {}) =>
+      pageStep(
+        editSteps({
+          page: page(), expectedRevisionId: 'rev-1', revisionId: 'rev-2', type: 'document', title: 'Old',
+          normalizedTitle: 'old', content: 'x', contentBytes: 1, keywords: [], who, now, ...over,
+        }),
+      ).Update!
+    const plain = edit()
+    expect(plain.UpdateExpression).toContain('lastActiveAt = :active')
+    expect(plain.UpdateExpression).toContain('typeActiveSk = :taSk')
+    expect(plain.ExpressionAttributeValues).toMatchObject({ ':active': now, ':taSk': `${now}#page-1` })
+    expect(edit({ status: 'inactive' }).UpdateExpression).toContain('typeActiveSk = :taSk')
+    expect(edit({ activeAt: later }).ExpressionAttributeValues).toMatchObject({
+      ':active': later,
+      ':taSk': `${later}#page-1`,
+      ':now': now,
+    })
+  })
+
+  it('is left alone by a status change, a comment, hiding, showing again and a redaction', () => {
+    process.env.MEMBER_TABLE ??= 'MEMBER_TABLE-unit'
+    process.env.AUDIT_EVENT_TABLE ??= 'AUDIT_EVENT_TABLE-unit'
+    const built = {
+      status: statusSteps({ page: page(), to: 'inactive', who, now }),
+      comment: commentSteps({ page: page(), commentId: 'c-1', body: 'b', who, now }),
+      closingComment: commentSteps({ page: page(), commentId: 'c-1', body: 'b', to: 'inactive', who, now }),
+      hide: hideSteps({ pageId: 'page-1', commentSk: 'sk-1', who, now }),
+      restore: restoreSteps({ pageId: 'page-1', commentSk: 'sk-1', who, now }),
+      redact: redactSteps({
+        pageId: 'page-1', deleted: false, revisionIds: ['rev-1'], comments: [], now, clock: now, eventId: 'e-1',
+        redactor: { actorId: 'admin-1', caller: { via: 'session' } },
+      }),
+    }
+    for (const [name, steps] of Object.entries(built)) {
+      const written = JSON.stringify(steps.map((step) => step.action))
+      expect(written, name).not.toContain('lastActiveAt')
+      expect(written, name).not.toContain('typeActiveSk')
+    }
+  })
+
+  it('loses its key on a delete, with the other listing keys, and keeps the time as what it was', () => {
+    const update = pageStep(
+      deleteSteps({ page: page(), expectedRevisionId: 'rev-1', revisionId: 'rev-2', who, now }),
+    ).Update!
+    expect(update.UpdateExpression).toMatch(/REMOVE [\w, ]*\btypeActiveSk\b/)
+    expect(update.UpdateExpression).not.toContain('lastActiveAt')
+  })
+
+  describe('marked useful', () => {
+    const marked = () => usefulSteps({ pageId: 'page-1', now: later })[0]!.action.Update!
+
+    it('is one update of the page row, and nothing else', () => {
+      const steps = usefulSteps({ pageId: 'page-1', now: later })
+      expect(steps.map((step) => step.role)).toEqual(['page'])
+      expect(marked().TableName).toBe('PAGE_TABLE-unit')
+    })
+
+    it('sets the time and its key, counts the write, and names nothing else of the row', () => {
+      expect(marked().UpdateExpression).toBe('SET lastActiveAt = :now, typeActiveSk = :taSk ADD writeCount :one')
+      expect(marked().ExpressionAttributeValues).toEqual({ ':now': later, ':taSk': `${later}#page-1`, ':one': 1 })
+      for (const untouched of ['updatedAt', 'wsUpdatedSk', 'typeStatusSk', 'typeStatusPk', 'currentRevisionId', 'status', 'keywords', 'pendingSince', 'commentCount']) {
+        expect(marked().UpdateExpression).not.toContain(untouched)
+      }
+    })
+
+    it('holds that the page exists, is live, and is not already as active or more', () => {
+      expect(marked().ConditionExpression).toBe(
+        'attribute_exists(pageId) AND attribute_not_exists(deletedAt) AND attribute_not_exists(purgeState)' +
+          ' AND (attribute_not_exists(lastActiveAt) OR lastActiveAt < :now)',
+      )
+      expect(marked().ReturnValuesOnConditionCheckFailure).toBe('ALL_OLD')
+    })
   })
 })

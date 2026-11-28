@@ -4,14 +4,17 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
 import { DynamoDBDocumentClient, GetCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
 
 import {
+  ACTIVE_ORDER_FILLED,
   KEYWORD_RECOUNT_GRACE_MS,
   KEYWORD_RECOUNT_PLACE,
+  PAGE_STATUSES,
+  PAGE_TYPES,
   WORKSPACE_ID,
   WRITE_REQUEST_TIMEOUT_SECONDS,
 } from '../../shared/constants'
 import { isItemCollision, retryingCollisions } from '../shared/conflict'
-import { convergeKeywords, importGate, settleKeywordStat } from '../shared/pages'
-import { ISSUE_KEYWORD, indexPendingPk, keywordPk } from '../../shared/keys'
+import { PageRefusal, convergeKeywords, importGate, settleKeywordStat } from '../shared/pages'
+import { ISSUE_KEYWORD, indexPendingPk, keywordPk, pageTypeActiveSk, pageTypeStatusPk } from '../../shared/keys'
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
 
@@ -42,7 +45,7 @@ export const keywordHash = (keyword: string): string => createHash('sha256').upd
  * row, and the headroom below is what absorbs it.
  *
  * The passes that swept the old model's bytes, tallies and tasks are gone with
- * it (#159); these two are the ones the wiki needs.
+ * it (#159); these are the ones the wiki needs.
  */
 const RUN_BUDGET_MS = 260 * 1000
 
@@ -69,6 +72,15 @@ const PAGE_INDEX_GRACE_MS = WRITE_REQUEST_TIMEOUT_SECONDS * 1000
  * run that does not reach the end loses nothing but the hour.
  */
 const KEYWORD_RECOUNT_BUDGET_MS = 10 * 1000
+
+/**
+ * The pages written before #266 given their place in `byTypeActive`. Once,
+ * after the deploy that adds the index — every write since carries the key —
+ * and then nothing but one read of the mark per run. A page is one update, so
+ * thirty seconds is thousands of them; a workspace larger than that finishes
+ * over a few runs, and the `active` list reads its fallback until it has.
+ */
+const ACTIVE_ORDER_BUDGET_MS = 30 * 1000
 
 /** One query's worth of work list. Not a cap on the run — the run is capped by the clock. */
 const WORK_PAGE = 200
@@ -469,8 +481,148 @@ const recountOne = async (
   return 'observed'
 }
 
+/** Whether the mark is there: a whole pass has found no live page without its place in `byTypeActive`. */
+const readActiveOrderFilled = async (): Promise<boolean> => {
+  const { Item } = await db.send(
+    new GetCommand({
+      TableName: table('WORKSPACE_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID },
+      ProjectionExpression: '#filled',
+      ExpressionAttributeNames: { '#filled': ACTIVE_ORDER_FILLED },
+      ConsistentRead: true,
+    }),
+  )
+  return typeof Item?.[ACTIVE_ORDER_FILLED] === 'string'
+}
+
 /**
- * The hourly sweep: two passes, and neither is about anything being unwanted.
+ * Leaves the mark, naming that attribute and nothing else, on a row that
+ * exists — the grant allows no more, as for `writeKeywordRecountPlace`.
+ * Answers whether it was left; no workspace row is nothing to mark.
+ */
+const writeActiveOrderFilled = async (now: string): Promise<boolean> => {
+  try {
+    await retryingCollisions('mark the active order filled', isItemCollision, () =>
+      db.send(
+        new UpdateCommand({
+          TableName: table('WORKSPACE_TABLE'),
+          Key: { workspaceId: WORKSPACE_ID },
+          UpdateExpression: 'SET #filled = :now',
+          ConditionExpression: 'attribute_exists(workspaceId)',
+          ExpressionAttributeNames: { '#filled': ACTIVE_ORDER_FILLED },
+          ExpressionAttributeValues: { ':now': now },
+          ReturnValues: 'NONE',
+        }),
+      ),
+    )
+    return true
+  } catch (error) {
+    if (error instanceof Error && error.name === 'ConditionalCheckFailedException') {
+      console.error(JSON.stringify({ event: 'reconcile.active_order_unmarked' }))
+      return false
+    }
+    throw error
+  }
+}
+
+/**
+ * Gives every live page written before #266 its place in `byTypeActive`
+ * (#266), and says so on the `Workspace` row once none is left.
+ *
+ * The work list is `byTypeStatus`, partition by partition — every live page
+ * is in exactly one of them, and nothing deleted is in any — read for the
+ * rows with no `typeActiveSk`. A `Query`, not a `Scan`: the grant allows
+ * none, and the index already holds the pages and nothing else.
+ *
+ * Each page is given `lastActiveAt = updatedAt`, as the index read it: the
+ * last time anything happened to it is the best estimate there is of when it
+ * was last of use, and an import gives a page from an older archive the same.
+ * One it already has (no writer leaves one without the key, but a row is not
+ * a promise) is kept, and the key built from it. The update is conditioned on
+ * the page still being live and still having no key, so a page edited or
+ * marked useful meanwhile keeps what that write gave it, and this passes on.
+ * `writeCount` is not moved — see `COUNT_WRITE` in `shared/pages.ts`.
+ *
+ * Asked before every update whether an import holds the workspace, as every
+ * page write is; a hold ends the pass, and the next run starts over.
+ *
+ * **No place is kept between runs.** The work list empties as it is worked —
+ * a page given its key no longer matches the filter — so a run that starts
+ * from the top again only reads past the pages done, and the mark is left
+ * only by a run that walked every partition to the end and failed on no row.
+ * A page that cannot be updated keeps the mark away, which keeps the `active`
+ * list on its fallback rather than dropping that page, and is logged.
+ */
+export const fillActiveOrder = async (
+  now: string,
+  deadline: number,
+): Promise<{ filled: number; rowsFailed: number; drained: boolean; complete: boolean }> => {
+  if (await readActiveOrderFilled()) return { filled: 0, rowsFailed: 0, drained: true, complete: true }
+  let filled = 0
+  let rowsFailed = 0
+  const gate = importGate(db)
+
+  for (const type of PAGE_TYPES) {
+    for (const status of PAGE_STATUSES) {
+      let startKey: Record<string, unknown> | undefined
+      do {
+        const page = await db.send(
+          new QueryCommand({
+            TableName: table('PAGE_TABLE'),
+            IndexName: 'byTypeStatus',
+            KeyConditionExpression: 'typeStatusPk = :pk',
+            FilterExpression: 'attribute_not_exists(typeActiveSk)',
+            ExpressionAttributeValues: { ':pk': pageTypeStatusPk(WORKSPACE_ID, type, status) },
+            Limit: WORK_PAGE,
+            ...(startKey ? { ExclusiveStartKey: startKey } : {}),
+          }),
+        )
+        for (const row of page.Items ?? []) {
+          const pageId = String(row.pageId)
+          const at = typeof row.lastActiveAt === 'string' ? row.lastActiveAt : String(row.updatedAt)
+          try {
+            await gate()
+            await retryingCollisions('give a page its active order', isItemCollision, () =>
+              db.send(
+                new UpdateCommand({
+                  TableName: table('PAGE_TABLE'),
+                  Key: { workspaceId: WORKSPACE_ID, pageId },
+                  UpdateExpression: 'SET lastActiveAt = :at, typeActiveSk = :sk',
+                  ConditionExpression: 'attribute_exists(typeStatusPk) AND attribute_not_exists(typeActiveSk)',
+                  ExpressionAttributeValues: { ':at': at, ':sk': pageTypeActiveSk(at, pageId) },
+                }),
+              ),
+            )
+            filled += 1
+          } catch (error) {
+            // A write landed first and gave it its key, or deleted it: done either way.
+            if (!(error instanceof Error && error.name === 'ConditionalCheckFailedException')) {
+              // An import's hold, or anything else: nothing more is written this run.
+              if (error instanceof PageRefusal) {
+                console.log(JSON.stringify({ event: 'reconcile.active_order_held' }))
+                return { filled, rowsFailed, drained: false, complete: false }
+              }
+              rowsFailed += 1
+              rowFailed('activeOrder', { pageId }, error)
+            }
+          }
+          if (Date.now() >= deadline) return { filled, rowsFailed, drained: false, complete: false }
+        }
+        startKey = page.LastEvaluatedKey as Record<string, unknown> | undefined
+        // A partition read past its filtered-out rows costs time too.
+        if (startKey && Date.now() >= deadline) return { filled, rowsFailed, drained: false, complete: false }
+      } while (startKey)
+    }
+  }
+
+  if (rowsFailed > 0) return { filled, rowsFailed, drained: true, complete: false }
+  const complete = await writeActiveOrderFilled(now)
+  if (complete) console.log(JSON.stringify({ event: 'reconcile.active_order_complete', filled }))
+  return { filled, rowsFailed, drained: true, complete }
+}
+
+/**
+ * The hourly sweep: three passes, and none is about anything being unwanted.
  *
  * The first finishes work rather than undoing it. A page's keyword rows are
  * caught up by the request that wrote the page, after its transaction; a
@@ -480,6 +632,9 @@ const recountOne = async (
  * The second checks the keyword tallies those catch-ups move against the rows
  * they count, and corrects one only when two looks a grace window apart agree
  * that it is wrong and nothing has moved it in between.
+ *
+ * The third gives the pages written before #266 their place in the `active`
+ * list's index, and after it has once found none left, only looks at its mark.
  *
  * **No pass may end the invocation.** Whichever threw first would take every
  * pass behind it with it — and on an hourly schedule a cause that does not go
@@ -550,6 +705,14 @@ export const handler = async () => {
       ),
   )
 
+  // The pages from before #266, into `byTypeActive`. Last, because nothing
+  // else waits on it: the `active` list reads its fallback until it is done.
+  const activeOrder = await runPass(
+    'activeOrder',
+    { filled: 0, rowsFailed: 0, drained: false, complete: false },
+    () => fillActiveOrder(new Date().toISOString(), share(ACTIVE_ORDER_BUDGET_MS)),
+  )
+
   const result = {
     failedPasses,
     pagesIndexed: pages.indexed,
@@ -560,6 +723,10 @@ export const handler = async () => {
     keywordsCorrected: keywords.corrected,
     keywordsDrained: keywords.drained,
     keywordsRowsFailed: keywords.rowsFailed,
+    activeOrderFilled: activeOrder.filled,
+    activeOrderDrained: activeOrder.drained,
+    activeOrderComplete: activeOrder.complete,
+    activeOrderRowsFailed: activeOrder.rowsFailed,
   }
   console.log(JSON.stringify({ event: 'reconcile.finished', ...result }))
   return result

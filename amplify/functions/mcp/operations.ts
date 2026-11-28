@@ -26,6 +26,7 @@ export const MCP_OPERATIONS = {
   Mutation: [
     'commentOnPage',
     'deletePage',
+    'markPageUseful',
     'purgePage',
     'purgePageFile',
     'redactPageHistory',
