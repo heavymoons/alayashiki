@@ -79,18 +79,30 @@ export const planInsert = <F extends LocalFile>(args: {
   content: string
   selection: Selection
   files: readonly F[]
+  /** Placeholders with no file: one whose label is a dropped file's name takes that file, and no new link is written. */
+  lost?: readonly LostPlaceholder[]
   makeId?: () => string
 }): InsertPlan<F> => {
   const { content, files } = args
   const makeId = args.makeId ?? newLocalId
   const rejected: FileRejection[] = []
   const queued: [string, F][] = []
+  const refilled: [string, F][] = []
+  const lost = [...(args.lost ?? [])]
   for (const file of files) {
     const reason = rejectionOf(file)
-    if (reason) rejected.push({ name: uploadName(file), reason })
+    if (reason) {
+      rejected.push({ name: uploadName(file), reason })
+      continue
+    }
+    const at = lost.findIndex((one) => one.label === fileLabel(uploadName(file)))
+    if (at !== -1) refilled.push([lost.splice(at, 1)[0]!.localId, file])
     else queued.push([makeId(), file])
   }
-  if (queued.length === 0) return { kind: 'none', rejected }
+  if (queued.length === 0 && refilled.length === 0) return { kind: 'none', rejected }
+  if (queued.length === 0) {
+    return { kind: 'inserted', content, caret: Math.min(args.selection.end, content.length), queued: refilled, rejected }
+  }
 
   // A selection the textarea reports out of order or past the end is read as
   // the nearest one that is not, rather than trusted to slice with.
@@ -103,7 +115,13 @@ export const planInsert = <F extends LocalFile>(args: {
   const trail = after === '' || after.startsWith('\n') ? '' : '\n'
   const next = `${before}${lead}${block}${trail}${after}`
   if (utf8ByteLength(next) > MAX_PAGE_CONTENT_BYTES) return { kind: 'overLimit', rejected }
-  return { kind: 'inserted', content: next, caret: before.length + lead.length + block.length, queued, rejected }
+  return {
+    kind: 'inserted',
+    content: next,
+    caret: before.length + lead.length + block.length,
+    queued: [...refilled, ...queued],
+    rejected,
+  }
 }
 
 /**
@@ -159,9 +177,54 @@ export const queueState = <F extends LocalFile>(
   return { pending, lost }
 }
 
-/** One file's upload, as the save reads it: the id it was stored as, or why it was not. */
-export type FileUpload = { kind: 'uploaded'; fileId: string } | { kind: 'failed'; message: string }
+/**
+ * A placeholder with no file behind it, and the label it was written with —
+ * which, for one this editor wrote, is the file's name.
+ *
+ * Such a link names nothing anybody can fetch, so a save waits until each is
+ * resolved (#269 review): linked to a file the page already has (an upload
+ * that landed before the tab was closed is one), re-dropped, or unlinked.
+ */
+export type LostPlaceholder = { localId: string; label: string }
 
+const placeholderLink = (localId: string): RegExp =>
+  new RegExp(`(!?)\\[([^\\]\\n]*)\\]\\(${FILE_LINK_SCHEME}${localId}\\)`, 'g')
+
+export const lostPlaceholders = (content: string, queue: FileQueue): LostPlaceholder[] =>
+  queueState(content, queue).lost.map((localId) => ({
+    localId,
+    label: placeholderLink(localId).exec(content)?.[2] ?? '',
+  }))
+
+/** The body with every link to a local id turned back into its label, as plain text. */
+export const unlinkLocalId = (content: string, localId: string): string =>
+  content.replace(placeholderLink(localId), (_whole, _bang, label: string) => label)
+
+/** A file of the page as `readPage` lists it: what is read of it to offer it for a placeholder. */
+export type AttachedFile = { fileId: string; name: string; status: string; purgeState?: string | null }
+
+/** The files a placeholder may be linked to: any of the page's but a purged one, which has no name and no bytes. */
+export const linkableFiles = <A extends AttachedFile>(files: readonly A[]): A[] =>
+  files.filter((file) => !file.purgeState)
+
+/**
+ * The page's file a placeholder most likely meant: the one whose name became
+ * its label, a ready one before a pending one when two share it.
+ */
+export const suggestFile = <A extends AttachedFile>(label: string, files: readonly A[]): A | undefined => {
+  const named = linkableFiles(files).filter((file) => fileLabel(uploadName(file)) === label)
+  return named.find((file) => file.status === 'ready') ?? named[0]
+}
+
+/**
+ * One file's upload, as the save reads it: the id it was stored as, or why it
+ * was not. `unconfirmed` is what to say of one whose bytes were sent but whose
+ * confirmation failed (#208): it is the page's and its id goes in the body,
+ * but it is "not uploaded yet" until the next `fileUrl` sees the bytes.
+ */
+export type FileUpload = { kind: 'uploaded'; fileId: string; unconfirmed?: string } | { kind: 'failed'; message: string }
+
+/** A file named in a notice: why it failed, or what to say of its confirmation. */
 export type FileFailure = { localId: string; name: string; message: string }
 
 export type Attached<F extends LocalFile> = {
@@ -170,6 +233,8 @@ export type Attached<F extends LocalFile> = {
   /** What is left to upload: the files that failed. Those no longer linked are gone. */
   queue: Map<string, F>
   failures: FileFailure[]
+  /** Files that uploaded but could not be confirmed, with the notice for each. */
+  unconfirmed: FileFailure[]
 }
 
 /** How many uploads are out at once: enough to overlap, few enough not to choke a phone's connection. */
@@ -195,6 +260,7 @@ export const attachQueued = async <F extends LocalFile>(args: {
   let content = args.content
   const queue = new Map<string, F>()
   const failures: FileFailure[] = []
+  const unconfirmed: FileFailure[] = []
   let next = 0
   const worker = async () => {
     while (next < pending.length) {
@@ -209,6 +275,7 @@ export const attachQueued = async <F extends LocalFile>(args: {
       }
       if (outcome.kind === 'uploaded') {
         content = replaceLocalId(content, localId, outcome.fileId)
+        if (outcome.unconfirmed) unconfirmed.push({ localId, name: uploadName(file), message: outcome.unconfirmed })
         args.onUploaded?.(localId, outcome.fileId)
       } else {
         queue.set(localId, file)
@@ -220,8 +287,10 @@ export const attachQueued = async <F extends LocalFile>(args: {
   await Promise.all(Array.from({ length: workers }, worker))
   // In the order the body names them, however the uploads finished.
   const order = pending.map(([id]) => id)
-  failures.sort((a, b) => order.indexOf(a.localId) - order.indexOf(b.localId))
-  return { content, queue, failures }
+  const inOrder = (a: FileFailure, b: FileFailure) => order.indexOf(a.localId) - order.indexOf(b.localId)
+  failures.sort(inOrder)
+  unconfirmed.sort(inOrder)
+  return { content, queue, failures, unconfirmed }
 }
 
 /**
@@ -239,6 +308,7 @@ export type Handover<F extends LocalFile = LocalFile> = {
   content: string
   files: Map<string, F>
   failures: FileFailure[]
+  unconfirmed: FileFailure[]
   /** Why the edit after the uploads was not saved, when the uploads were not what failed. */
   error: string | null
 }
@@ -264,7 +334,7 @@ export const attachAfterCreate = async <F extends LocalFile>(args: {
   /** `writePage` with these arguments: null when it saved, or why it did not. */
   edit: (edit: EditArguments) => Promise<string | null>
   limit?: number
-}): Promise<{ kind: 'done' } | { kind: 'handover'; handover: Handover<F> }> => {
+}): Promise<{ kind: 'done'; unconfirmed: FileFailure[] } | { kind: 'handover'; handover: Handover<F> }> => {
   const { pageId, revisionId, fields } = args
   const attached = await attachQueued({
     content: fields.content,
@@ -274,7 +344,15 @@ export const attachAfterCreate = async <F extends LocalFile>(args: {
   })
   const handover = (error: string | null): { kind: 'handover'; handover: Handover<F> } => ({
     kind: 'handover',
-    handover: { pageId, revisionId, content: attached.content, files: attached.queue, failures: attached.failures, error },
+    handover: {
+      pageId,
+      revisionId,
+      content: attached.content,
+      files: attached.queue,
+      failures: attached.failures,
+      unconfirmed: attached.unconfirmed,
+      error,
+    },
   })
   if (attached.failures.length > 0) return handover(null)
   const edit = editArguments({
@@ -285,7 +363,8 @@ export const attachAfterCreate = async <F extends LocalFile>(args: {
     summary: '',
     resolves: [],
   })
-  if (!edit) return { kind: 'done' }
+  const done = { kind: 'done' as const, unconfirmed: attached.unconfirmed }
+  if (!edit) return done
   let error: string | null
   try {
     error = await args.edit(edit)
@@ -293,7 +372,7 @@ export const attachAfterCreate = async <F extends LocalFile>(args: {
     console.error('saving the new page with its files threw', cause)
     error = cause instanceof Error ? cause.message : 'writePage failed'
   }
-  return error === null ? { kind: 'done' } : handover(error)
+  return error === null ? done : handover(error)
 }
 
 /*

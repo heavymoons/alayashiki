@@ -7,12 +7,15 @@ import {
   attachQueued,
   handOver,
   localIdsIn,
+  lostPlaceholders,
   placeholderText,
   planInsert,
   queueState,
   replaceLocalId,
+  suggestFile,
   takeHandover,
   takesPaste,
+  unlinkLocalId,
   type FileUpload,
   type LocalFile,
 } from './editor-files'
@@ -170,6 +173,7 @@ describe('saving with files (an existing page)', () => {
       content: `text\n![a.png](alayashiki-file:${ID_A})\n[b.pdf](alayashiki-file:${ID_B})`,
       queue: new Map(),
       failures: [],
+      unconfirmed: [],
     })
 
     // One write, with the ids: what the edit screen sends next.
@@ -287,7 +291,7 @@ describe('creating a page with files', () => {
         return null
       },
     })
-    expect(outcome).toEqual({ kind: 'done' })
+    expect(outcome).toEqual({ kind: 'done', unconfirmed: [] })
     expect(edits).toEqual([
       { pageId: 'p1', expectedRevisionId: 'r1', content: `intro\n![a.png](alayashiki-file:${ID_A})` },
     ])
@@ -314,6 +318,7 @@ describe('creating a page with files', () => {
       content: fields.content,
       files: queue,
       failures: [{ localId: 'local-1', name: 'a.png', message: 'invalid: too large' }],
+      unconfirmed: [],
       error: null,
     })
   })
@@ -334,9 +339,153 @@ describe('creating a page with files', () => {
   })
 
   it('is taken by the edit screen once', () => {
-    handOver({ pageId: 'p9', revisionId: 'r1', content: 'x', files: new Map(), failures: [], error: null })
+    handOver({ pageId: 'p9', revisionId: 'r1', content: 'x', files: new Map(), failures: [], unconfirmed: [], error: null })
     expect(takeHandover('other')).toBeUndefined()
     expect(takeHandover('p9')?.content).toBe('x')
     expect(takeHandover('p9')).toBeUndefined()
+  })
+})
+
+describe('a body that holds files a save could not finish (#269 review)', () => {
+  const a = png('a.png')
+  const b = pdf('b.pdf')
+  const c = pdf('c.pdf')
+  const body = '![a.png](alayashiki-file:local-1)\n[b.pdf](alayashiki-file:local-2)\n[c.pdf](alayashiki-file:local-3)'
+  const queue = new Map([
+    ['local-1', a],
+    ['local-2', b],
+    ['local-3', c],
+  ])
+  const ID_C = 'b1b2c3d4-0000-4000-8000-000000000003'
+
+  it('names each file that uploaded but was not confirmed, and still writes its id', async () => {
+    const attached = await attachQueued({
+      content: body,
+      queue,
+      upload: async (file): Promise<FileUpload> =>
+        file === a
+          ? { kind: 'uploaded', fileId: ID_A }
+          : file === b
+            ? { kind: 'uploaded', fileId: ID_B, unconfirmed: 'sent, but confirming failed: Rate exceeded.' }
+            : { kind: 'failed', message: 'did not go through (403)' },
+    })
+    expect(attached.content).toBe(
+      `![a.png](alayashiki-file:${ID_A})\n[b.pdf](alayashiki-file:${ID_B})\n[c.pdf](alayashiki-file:local-3)`,
+    )
+    expect(attached.unconfirmed).toEqual([
+      { localId: 'local-2', name: 'b.pdf', message: 'sent, but confirming failed: Rate exceeded.' },
+    ])
+    expect(attached.failures).toEqual([{ localId: 'local-3', name: 'c.pdf', message: 'did not go through (403)' }])
+    expect([...attached.queue.keys()]).toEqual(['local-3'])
+
+    // Save again: only the one that failed goes, and it is confirmed this time.
+    const sent: string[] = []
+    const again = await attachQueued({
+      content: attached.content,
+      queue: attached.queue,
+      upload: async (file) => {
+        sent.push(file.name)
+        return { kind: 'uploaded', fileId: ID_C }
+      },
+    })
+    expect(sent).toEqual(['c.pdf'])
+    expect(again.failures).toEqual([])
+    expect(again.unconfirmed).toEqual([])
+  })
+
+  it('says nothing is unconfirmed when every upload was confirmed', async () => {
+    const outcome = await attachAfterCreate({
+      pageId: 'p1',
+      revisionId: 'r1',
+      fields: { content: body, title: 'T', type: 'document', status: 'active' },
+      queue,
+      upload: async (file) => ({ kind: 'uploaded', fileId: file === a ? ID_A : file === b ? ID_B : ID_C }),
+      edit: async () => null,
+    })
+    expect(outcome).toEqual({ kind: 'done', unconfirmed: [] })
+  })
+
+  it('carries a new page’s unconfirmed files to what it says once created', async () => {
+    const outcome = await attachAfterCreate({
+      pageId: 'p1',
+      revisionId: 'r1',
+      fields: { content: '[b.pdf](alayashiki-file:local-2)', title: 'T', type: 'document', status: 'active' },
+      queue,
+      upload: async () => ({ kind: 'uploaded', fileId: ID_B, unconfirmed: 'not confirmed' }),
+      edit: async () => null,
+    })
+    expect(outcome).toEqual({ kind: 'done', unconfirmed: [{ localId: 'local-2', name: 'b.pdf', message: 'not confirmed' }] })
+  })
+
+  it('uploads nothing, and leaves nothing queued, when the draft is discarded', async () => {
+    const plan = planInsert({ content: 'base', selection: { start: 4, end: 4 }, files: [a], makeId: ids('local-1') })
+    if (plan.kind !== 'inserted') throw new Error(plan.kind)
+    // Discarding goes back to the body opened, which links none of it.
+    let uploads = 0
+    const attached = await attachQueued({
+      content: 'base',
+      queue: new Map(plan.queued),
+      upload: async () => {
+        uploads += 1
+        return { kind: 'uploaded', fileId: ID_A }
+      },
+    })
+    expect(uploads).toBe(0)
+    expect(attached.queue.size).toBe(0)
+    expect(queueState('base', new Map(plan.queued)).pending).toEqual([])
+  })
+})
+
+describe('a placeholder with no file behind it (#269 review)', () => {
+  const body = 'see ![a.png](alayashiki-file:local-1) and [b.pdf](alayashiki-file:local-2)'
+  const attachedFiles = [
+    { fileId: ID_B, name: 'a.png', status: 'pending' },
+    { fileId: ID_A, name: 'a.png', status: 'ready' },
+    { fileId: 'purged', name: '', status: 'ready', purgeState: 'purged' },
+  ]
+
+  it('is listed with its label, and keeps the save waiting', () => {
+    const lost = lostPlaceholders(body, new Map([['local-2', pdf('b.pdf')]]))
+    expect(lost).toEqual([{ localId: 'local-1', label: 'a.png' }])
+    expect(lostPlaceholders(body, new Map())).toHaveLength(2)
+  })
+
+  it('suggests the page’s file of the same name, a ready one first, never a purged one', () => {
+    expect(suggestFile('a.png', attachedFiles)?.fileId).toBe(ID_A)
+    expect(suggestFile('a.png', [attachedFiles[0]!])?.fileId).toBe(ID_B)
+    expect(suggestFile('', attachedFiles)).toBeUndefined()
+    expect(suggestFile('b.pdf', attachedFiles)).toBeUndefined()
+  })
+
+  it('is resolved by linking it to the file, or by keeping only its label', () => {
+    const linked = replaceLocalId(body, 'local-1', ID_A)
+    expect(linked).toBe(`see ![a.png](alayashiki-file:${ID_A}) and [b.pdf](alayashiki-file:local-2)`)
+    const unlinked = unlinkLocalId(linked, 'local-2')
+    expect(unlinked).toBe(`see ![a.png](alayashiki-file:${ID_A}) and b.pdf`)
+    expect(lostPlaceholders(unlinked, new Map())).toEqual([])
+  })
+
+  it('takes a file of the same name dropped again, without writing a second link', () => {
+    const lost = lostPlaceholders(body, new Map())
+    const again = pdf('b.pdf')
+    const plan = planInsert({ content: body, selection: { start: 0, end: 0 }, files: [again], lost, makeId: ids('local-9') })
+    if (plan.kind !== 'inserted') throw new Error(plan.kind)
+    expect(plan.content).toBe(body)
+    expect(plan.queued).toEqual([['local-2', again]])
+    expect(lostPlaceholders(body, new Map(plan.queued))).toEqual([{ localId: 'local-1', label: 'a.png' }])
+  })
+
+  it('makes an interrupted new page whole: its uploads that landed are linked by name, and Save has nothing lost', () => {
+    // The tab closed after the page was created and one file had uploaded:
+    // the saved body still holds both placeholders, and the page lists the file.
+    const saved = '![a.png](alayashiki-file:local-1)\n[b.pdf](alayashiki-file:local-2)'
+    const listed = [{ fileId: ID_A, name: 'a.png', status: 'pending' }]
+    let content = saved
+    for (const one of lostPlaceholders(content, new Map())) {
+      const file = suggestFile(one.label, listed)
+      content = file ? replaceLocalId(content, one.localId, file.fileId) : unlinkLocalId(content, one.localId)
+    }
+    expect(content).toBe(`![a.png](alayashiki-file:${ID_A})\nb.pdf`)
+    expect(lostPlaceholders(content, new Map())).toEqual([])
   })
 })

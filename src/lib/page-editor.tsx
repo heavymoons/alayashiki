@@ -4,7 +4,20 @@ import { useLayoutEffect, useRef, useState } from 'react'
 
 import { MAX_COMMENT_BYTES, MAX_HOME_BYTES, MAX_PAGE_CONTENT_BYTES } from '../../amplify/shared/constants'
 import type { DraftCheck, Fields } from './edit'
-import { planInsert, queueState, takesPaste, type FileQueue, type FileRejection } from './editor-files'
+import {
+  linkableFiles,
+  lostPlaceholders,
+  planInsert,
+  queueState,
+  replaceLocalId,
+  suggestFile,
+  takesPaste,
+  unlinkLocalId,
+  type AttachedFile,
+  type FileFailure,
+  type FileQueue,
+  type FileRejection,
+} from './editor-files'
 import { QueuedFilesProvider } from './file-view'
 import type { MessageKey } from './i18n'
 import { useT } from './locale'
@@ -33,6 +46,7 @@ export const PageEditor = ({
   disabled,
   files,
   onAddFiles,
+  attached = [],
 }: {
   draft: Fields
   onDraft: (next: Fields) => void
@@ -46,6 +60,8 @@ export const PageEditor = ({
   files: FileQueue<File>
   /** The body with the new files' placeholders in it, and the files to queue under their ids. */
   onAddFiles: (content: string, added: [string, File][]) => void
+  /** The page's files, offered for a placeholder whose file this screen no longer holds. None for a new page. */
+  attached?: readonly AttachedFile[]
 }) => {
   const t = useT()
   const [previewing, setPreviewing] = useState(false)
@@ -57,7 +73,11 @@ export const PageEditor = ({
   const caretAfter = useRef<number | null>(null)
   /** What the last drop or paste of files refused, said until the next one. */
   const [refused, setRefused] = useState<{ rejected: FileRejection[]; overLimit: boolean } | null>(null)
-  const { pending, lost } = queueState(draft.content, files)
+  const { pending } = queueState(draft.content, files)
+  const lost = lostPlaceholders(draft.content, files)
+  const linkable = linkableFiles(attached)
+  /** The file chosen for each lost placeholder, when it is not the one suggested. */
+  const [chosen, setChosen] = useState<Record<string, string>>({})
 
   // The value is controlled, so the caret is put back after React has drawn
   // the new body — set before, it would be moved to the end by the update.
@@ -76,6 +96,7 @@ export const PageEditor = ({
       content: draft.content,
       selection: area ? { start: area.selectionStart, end: area.selectionEnd } : { start: end, end },
       files: dropped,
+      lost,
     })
     setRefused(
       plan.rejected.length > 0 || plan.kind === 'overLimit'
@@ -183,7 +204,54 @@ export const PageEditor = ({
       {pending.length > 0 ? (
         <p className="hint">{said('edit.filesQueued', { count: String(pending.length) })}</p>
       ) : null}
-      {lost.length > 0 ? <p className="hint warn">{said('edit.filesLost', { count: String(lost.length) })}</p> : null}
+      {lost.length > 0 ? (
+        // A link to a file nobody holds would be saved as one that never
+        // attached, so the screens wait until each is resolved (#269 review).
+        <div className="error">
+          <p>{t('edit.filesLost')}</p>
+          <ul>
+            {lost.map((one) => {
+              const fileId = chosen[one.localId] ?? suggestFile(one.label, linkable)?.fileId ?? ''
+              return (
+                <li key={one.localId} className="row wrap">
+                  <span>{one.label}</span>
+                  {linkable.length > 0 ? (
+                    <>
+                      <select
+                        value={fileId}
+                        disabled={disabled}
+                        aria-label={t('edit.lostChoose')}
+                        onChange={(event) => setChosen({ ...chosen, [one.localId]: event.target.value })}
+                      >
+                        <option value="">{t('edit.lostChoose')}</option>
+                        {linkable.map((file) => (
+                          <option key={file.fileId} value={file.fileId}>
+                            {file.name}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={disabled || fileId === ''}
+                        onClick={() => onDraft({ ...draft, content: replaceLocalId(draft.content, one.localId, fileId) })}
+                      >
+                        {t('edit.lostLink')}
+                      </button>
+                    </>
+                  ) : null}
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => onDraft({ ...draft, content: unlinkLocalId(draft.content, one.localId) })}
+                  >
+                    {t('edit.lostRemove')}
+                  </button>
+                </li>
+              )
+            })}
+          </ul>
+        </div>
+      ) : null}
       {refused ? (
         <ul className="error">
           {refused.rejected.map((one, i) => (
@@ -224,5 +292,24 @@ export const PageEditor = ({
       </p>
       {check.summaryOver ? <p className="error">{t('edit.overLimit')}</p> : null}
     </>
+  )
+}
+
+/** Files named with what is to be said of each: why an upload failed, or that it was not confirmed. */
+export const FileNotes = ({ lead, notes }: { lead: string | null; notes: readonly FileFailure[] }) => {
+  const t = useT()
+  return (
+    <div className="error">
+      {lead ? <p>{lead}</p> : null}
+      <ul>
+        {notes.map((one) => (
+          <li key={one.localId}>
+            {t('edit.fileUploadFailed')
+              .replace('{name}', () => one.name)
+              .replace('{reason}', () => one.message)}
+          </li>
+        ))}
+      </ul>
+    </div>
   )
 }

@@ -470,7 +470,10 @@ row and the URLs.
   ([editor-files.ts](src/lib/editor-files.ts)), so leaving creates nothing. A save whose uploads
   partly fail writes nothing, but the files that did upload are already on the page. A new page is
   created first with the placeholders and then saved again with the ids; if that fails, its edit
-  screen takes over the draft and the remaining files. A placeholder saved without its file is
+  screen takes over the draft and the remaining files. A file whose bytes went up but could not be
+  confirmed is linked anyway and named after the save, as the page's own upload does. A placeholder
+  with no file behind it (a tab closed or reloaded mid-save) blocks Save until it is linked to one
+  of the page's files (the same name is suggested), unlinked, or dropped again; one already saved is
   shown as "not attached", never as a link.
 - **Only an administrator's purge of one file removes bytes** (#231, `purgePageFile`, the
   `purge_file` tool), and no lifecycle rule covers `files/`. Deleting a page keeps its files' rows

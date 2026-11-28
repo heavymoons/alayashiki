@@ -9,6 +9,7 @@ import { client } from '@/lib/client'
 import { DiffView } from '@/lib/diff-view'
 import {
   attachQueued,
+  lostPlaceholders,
   queueState,
   replaceLocalId,
   takeHandover,
@@ -38,7 +39,7 @@ import type { MessageKey } from '@/lib/i18n'
 import { GuardedLink, useLeaveGuard } from '@/lib/leave-guard'
 import { useT } from '@/lib/locale'
 import { Markdown } from '@/lib/markdown'
-import { PageEditor } from '@/lib/page-editor'
+import { FileNotes, PageEditor } from '@/lib/page-editor'
 import { uploadQueuedFile } from '@/lib/page-files'
 import { historyHref, pageHref, refusalOf } from '@/lib/pages'
 import { useViewer } from '@/lib/viewer'
@@ -124,6 +125,8 @@ const EditBody = () => {
   const [fileFailures, setFileFailures] = useState<FileFailure[] | null>(null)
   /** Opened from a new page whose files did not all attach: said until a save gets them there. */
   const [afterCreate, setAfterCreate] = useState(false)
+  /** Files that uploaded but were not confirmed (#269 review): said again once the edit is saved. */
+  const [unconfirmed, setUnconfirmed] = useState<FileFailure[]>([])
 
   const check = editing
     ? checkDraft({ base: editing.base, draft: editing.draft, summary: editing.summary, creating: false })
@@ -132,10 +135,14 @@ const EditBody = () => {
   const pending = editing ? queueState(editing.draft.content, queue).pending.length : 0
   // A body whose only change is files still to upload — a new page handed
   // over with every upload failed — is one Save has something to do for.
-  const canSave = check
-    ? check.canSave ||
-      (pending > 0 && !check.contentOver && !check.summaryOver && check.titleProblem === undefined)
-    : false
+  // A link to a file nobody holds any more is resolved before anything is
+  // saved: saved, it would be a file that never attached (#269 review).
+  const lost = editing ? lostPlaceholders(editing.draft.content, queue).length : 0
+  const canSave =
+    check && lost === 0
+      ? check.canSave ||
+        (pending > 0 && !check.contentOver && !check.summaryOver && check.titleProblem === undefined)
+      : false
   const release = useLeaveGuard((Boolean(check?.dirty) || pending > 0) && notHidden === null)
 
   useEffect(() => {
@@ -155,6 +162,7 @@ const EditBody = () => {
     setQueue(new Map())
     setFileFailures(null)
     setAfterCreate(false)
+    setUnconfirmed([])
 
     void (async () => {
       let first: Awaited<ReturnType<typeof client.queries.readPage>>
@@ -184,6 +192,7 @@ const EditBody = () => {
       if (handed) {
         setQueue(handed.files)
         setFileFailures(handed.failures.length > 0 ? handed.failures : null)
+        setUnconfirmed(handed.unconfirmed)
         setError(handed.error)
         setAfterCreate(true)
       }
@@ -289,7 +298,7 @@ const EditBody = () => {
    * Sends one edit. `base` and `draft` are what it was worked out from, so a
    * refusal can lay out the conflict against exactly those.
    */
-  const send = async (args: EditArguments, base: Fields, draft: Fields) => {
+  const send = async (args: EditArguments, base: Fields, draft: Fields, notes: readonly FileFailure[] = []) => {
     const token = opened.current
     const current = () => opened.current === token
     setBusy(true)
@@ -336,7 +345,8 @@ const EditBody = () => {
       release()
       dropDraft(sessionDrafts(), key)
       const failed = (data.commentsNotHidden ?? []).filter((one): one is NotHidden => Boolean(one))
-      if (failed.length > 0) {
+      // Saved, with something to say first: the screen stays, with a link to the page.
+      if (failed.length > 0 || notes.length > 0) {
         setNotHidden(failed)
         return
       }
@@ -366,6 +376,7 @@ const EditBody = () => {
     const token = opened.current
     const current = () => opened.current === token
     let draft = state.draft
+    let notes = unconfirmed
     if (queueState(draft.content, queue).pending.length > 0) {
       setBusy(true)
       setError(null)
@@ -388,6 +399,8 @@ const EditBody = () => {
       if (!current()) return
       setQueue(attached.queue)
       draft = { ...draft, content: attached.content }
+      notes = [...notes, ...attached.unconfirmed]
+      setUnconfirmed(notes)
       if (attached.failures.length > 0) {
         setFileFailures(attached.failures)
         setBusy(false)
@@ -403,7 +416,7 @@ const EditBody = () => {
       summary: state.summary,
       resolves: resolvesOf(state),
     })
-    if (args) await send(args, state.base, draft)
+    if (args) await send(args, state.base, draft, notes)
     else setBusy(false)
   }
 
@@ -422,7 +435,8 @@ const EditBody = () => {
     if (!editing?.conflict || busy) return
     const { conflict } = editing
     const rebased = rebase(conflict.fields, conflict.choices)
-    if (!rebased.ready) return
+    // The same rule as Save: a link to a file nobody holds is resolved first.
+    if (!rebased.ready || lostPlaceholders(rebased.draft.content, queue).length > 0) return
     const next: Editing = {
       ...editing,
       base: conflict.latest,
@@ -515,15 +529,22 @@ const EditBody = () => {
   if (notHidden) {
     return (
       <Chrome title={`${t('edit.title')}: ${editing.draft.title}`} wide>
-        <p>{t('edit.notHidden')}</p>
-        <ul className="notes">
-          {notHidden.map((one) => (
-            <li key={one.commentSk}>
-              <code>{one.commentSk}</code>
-              <p className="error">{one.reason}</p>
-            </li>
-          ))}
-        </ul>
+        {notHidden.length > 0 ? (
+          <>
+            <p>{t('edit.notHidden')}</p>
+            <ul className="notes">
+              {notHidden.map((one) => (
+                <li key={one.commentSk}>
+                  <code>{one.commentSk}</code>
+                  <p className="error">{one.reason}</p>
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : (
+          <p>{t('edit.saved')}</p>
+        )}
+        {unconfirmed.length > 0 ? <FileNotes lead={t('edit.filesUnconfirmed')} notes={unconfirmed} /> : null}
         <GuardedLink href={pageHref({ by: 'id', pageId })}>{t('edit.openPage')}</GuardedLink>
       </Chrome>
     )
@@ -615,7 +636,14 @@ const EditBody = () => {
           ) : (
             <button
               type="button"
-              disabled={busy || !rebased?.ready || check.contentOver || check.summaryOver || check.titleProblem !== undefined}
+              disabled={
+                busy ||
+                !rebased?.ready ||
+                lostPlaceholders(rebased.draft.content, queue).length > 0 ||
+                check.contentOver ||
+                check.summaryOver ||
+                check.titleProblem !== undefined
+              }
               onClick={saveAgainstLatest}
             >
               {busy ? t('edit.saving') : t('edit.saveAgainst')}
@@ -634,6 +662,7 @@ const EditBody = () => {
           showStatus
           disabled={busy || Boolean(offer)}
           files={queue}
+          attached={(view.files ?? []).filter((file): file is NonNullable<typeof file> => Boolean(file))}
           onAddFiles={(content, added) => {
             updateDraft({ ...editing.draft, content })
             setQueue((before) => new Map([...before, ...added]))
@@ -670,19 +699,9 @@ const EditBody = () => {
         {/* After a new page's handover the page was saved once, so "nothing was saved" would be untrue. */}
         {afterCreate ? <p className="error">{t('edit.filesAfterCreate')}</p> : null}
         {fileFailures ? (
-          <div className="error">
-            {afterCreate ? null : <p>{t('edit.filesNotSaved')}</p>}
-            <ul>
-              {fileFailures.map((one) => (
-                <li key={one.localId}>
-                  {t('edit.fileUploadFailed')
-                    .replace('{name}', () => one.name)
-                    .replace('{reason}', () => one.message)}
-                </li>
-              ))}
-            </ul>
-          </div>
+          <FileNotes lead={afterCreate ? null : t('edit.filesNotSaved')} notes={fileFailures} />
         ) : null}
+        {unconfirmed.length > 0 ? <FileNotes lead={t('edit.filesUnconfirmed')} notes={unconfirmed} /> : null}
         {error ? <p className="error">{error}</p> : null}
         {conflict ? null : (
           <button type="submit" disabled={busy || !canSave || Boolean(offer)}>

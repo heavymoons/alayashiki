@@ -230,6 +230,7 @@ export const STRINGS = {
     'edit.continueLatest': 'Continue from the latest version',
     'edit.saving': 'Saving…',
     'edit.notHidden': 'Saved. These comments could not be hidden:',
+    'edit.saved': 'Saved.',
     'edit.openPage': 'Open the page',
     'edit.delete': 'Delete this page',
     'edit.deleteWarning':
@@ -243,7 +244,11 @@ export const STRINGS = {
       'Drop or paste files into the body to attach them: pictures (PNG, JPEG, GIF, WebP) are shown in it, other files are linked. They are uploaded when you save — up to 25 MiB each. Every member and their agents can download them, and only an administrator can purge one — never add a secret.',
     'edit.filesQueued': 'Files to upload to this page when you save: {count}.',
     'edit.filesLost':
-      'The body names {count} file(s) this screen no longer holds — the tab was reloaded, or the draft restored. Drop or paste those files again, or remove their placeholders; saved as they are, they stay names that were never attached.',
+      'The body links files this screen does not hold — the tab was closed or reloaded, or the draft restored. Before saving, link each to a file this page already has, remove the link, or drop a file of the same name again.',
+    'edit.lostChoose': 'Choose an attached file',
+    'edit.lostLink': 'Link',
+    'edit.lostRemove': 'Remove the link',
+    'edit.filesUnconfirmed': 'Sent, but not confirmed:',
     'edit.fileEmpty': '“{name}” is empty, so it was not added.',
     'edit.fileTooLarge': '“{name}” is over 25 MiB, so it was not added.',
     'edit.filesOverLimit': 'Adding these files would put the body over its limit, so none was added.',
@@ -296,7 +301,7 @@ export const STRINGS = {
     'files.purgedName': 'A purged file',
     'files.purgedBy': 'purged by',
     'files.attachOnSave': 'attached when saved',
-    'files.notAttached': 'not attached',
+    'files.notAttached': 'not attached — editing the page can fix it',
     'members.verified': 'Email confirmed',
     'members.unverified': 'Not confirmed',
     'members.unverifiedReason':
@@ -535,6 +540,7 @@ export const STRINGS = {
     'edit.continueLatest': '最新版から続ける',
     'edit.saving': '保存中…',
     'edit.notHidden': '保存しました。次のコメントは隠せませんでした：',
+    'edit.saved': '保存しました。',
     'edit.openPage': 'ページを開く',
     'edit.delete': 'このページを削除する',
     'edit.deleteWarning':
@@ -548,7 +554,11 @@ export const STRINGS = {
       '本文にファイルをドロップするか貼り付けると添付できます。画像（PNG、JPEG、GIF、WebP）は本文中に表示され、ほかのファイルはリンクになります。アップロードは保存したときで、1つ 25 MiB までです。メンバー全員とそのエージェントがダウンロードでき、消去できるのは管理者だけです。秘密情報は添付しないでください。',
     'edit.filesQueued': '保存したときにこのページへアップロードするファイル: {count} 件。',
     'edit.filesLost':
-      '本文が指すファイルのうち {count} 件は、この画面にもうありません（タブを再読み込みしたか、下書きを戻したため）。そのファイルをもう一度ドロップするか貼り付けるか、プレースホルダーを消してください。そのまま保存すると、添付されなかった名前として残ります。',
+      '本文が指すファイルのうち、この画面にないものがあります（タブを閉じたか再読み込みしたか、下書きを戻したため）。保存する前に、それぞれをこのページの添付ファイルにつなぐか、リンクを外すか、同じ名前のファイルをもう一度ドロップしてください。',
+    'edit.lostChoose': '添付ファイルを選ぶ',
+    'edit.lostLink': 'つなぐ',
+    'edit.lostRemove': 'リンクを外す',
+    'edit.filesUnconfirmed': '次のファイルは送りましたが、確認できていません:',
     'edit.fileEmpty': '「{name}」は空なので、追加しませんでした。',
     'edit.fileTooLarge': '「{name}」は 25 MiB を超えているので、追加しませんでした。',
     'edit.filesOverLimit': 'これらのファイルを足すと本文が上限を超えるため、どれも追加しませんでした。',
@@ -601,7 +611,7 @@ export const STRINGS = {
     'files.purgedName': '消去したファイル',
     'files.purgedBy': '消去した人',
     'files.attachOnSave': '保存時に添付',
-    'files.notAttached': '添付されていません',
+    'files.notAttached': '添付されていません。ページを編集すると直せます',
     'members.verified': 'メール確認済み',
     'members.unverified': '未確認',
     'members.unverifiedReason':

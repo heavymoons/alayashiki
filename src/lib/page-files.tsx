@@ -65,7 +65,8 @@ export const uploadSteps = (pageId: string, file: File, name: string): UploadSte
  * `sendFile`'s line is the one that counts here too. Once the bytes are sent
  * the file is the page's, so its id goes into the body even when hearing back
  * from `fileUrl` failed — the file stays "not uploaded yet" until the next
- * `fileUrl` sees the bytes, and drawing the body asks for one.
+ * `fileUrl` sees the bytes, and drawing the body asks for one. That is said,
+ * as the page's own upload says it: `unconfirmed` is the notice.
  */
 export const uploadQueuedFile = async (
   pageId: string,
@@ -87,7 +88,7 @@ export const uploadQueuedFile = async (
   )
   if (outcome.kind === 'stopped') return { kind: 'failed', message: outcome.message }
   if (!fileId) return { kind: 'failed', message: words.uploadFailed }
-  return { kind: 'uploaded', fileId }
+  return outcome.notice ? { kind: 'uploaded', fileId, unconfirmed: outcome.notice } : { kind: 'uploaded', fileId }
 }
 
 export const PageFiles = ({

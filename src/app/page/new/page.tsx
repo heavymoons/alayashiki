@@ -17,10 +17,17 @@ import {
   type PageType,
   type StoredDraft,
 } from '@/lib/edit'
-import { attachAfterCreate, handOver, queueState, type FileQueue } from '@/lib/editor-files'
+import {
+  attachAfterCreate,
+  handOver,
+  lostPlaceholders,
+  queueState,
+  type FileFailure,
+  type FileQueue,
+} from '@/lib/editor-files'
 import { GuardedLink, useLeaveGuard } from '@/lib/leave-guard'
 import { useLocale, useT } from '@/lib/locale'
-import { PageEditor } from '@/lib/page-editor'
+import { FileNotes, PageEditor } from '@/lib/page-editor'
 import { uploadQueuedFile } from '@/lib/page-files'
 import { editHref, pageHref, refusalOf } from '@/lib/pages'
 import { templateSkeleton, templateTitles } from '@/lib/template'
@@ -72,10 +79,14 @@ const NewPageBody = () => {
    * uploaded to does not exist before then, and leaving creates nothing.
    */
   const [queue, setQueue] = useState<FileQueue<File>>(new Map())
+  /** Created, with files whose upload was not confirmed: said before leaving for the page (#269 review). */
+  const [created, setCreated] = useState<{ pageId: string; unconfirmed: FileFailure[] } | null>(null)
 
   const check = base && draft ? checkDraft({ base, draft, summary, creating: true }) : null
   const pending = draft ? queueState(draft.content, queue).pending : []
-  const release = useLeaveGuard(Boolean(check?.dirty) || pending.length > 0)
+  const release = useLeaveGuard((Boolean(check?.dirty) || pending.length > 0) && created === null)
+  // A link to a file this screen does not hold (a restored draft) is removed or re-dropped first.
+  const canSave = Boolean(check?.canSave) && draft !== null && lostPlaceholders(draft.content, queue).length === 0
 
   useEffect(() => {
     if (!viewer) return
@@ -90,6 +101,7 @@ const NewPageBody = () => {
     setTaken(null)
     setTemplateUnread(false)
     setQueue(new Map())
+    setCreated(null)
 
     void (async () => {
       // Starting empty is the fallback either way. A template that is not there
@@ -156,7 +168,7 @@ const NewPageBody = () => {
 
   const create = async (event: React.FormEvent) => {
     event.preventDefault()
-    if (!draft || !check?.canSave || busy) return
+    if (!draft || !canSave || busy) return
     const token = opened.current
     const current = () => opened.current === token
     setBusy(true)
@@ -210,7 +222,8 @@ const NewPageBody = () => {
       release()
       dropDraft(sessionDrafts(), key)
       if (outcome.kind === 'done') {
-        router.push(pageHref({ by: 'id', pageId: data.pageId }))
+        if (outcome.unconfirmed.length > 0) setCreated({ pageId: data.pageId, unconfirmed: outcome.unconfirmed })
+        else router.push(pageHref({ by: 'id', pageId: data.pageId }))
         return
       }
       // The text goes where the edit screen keeps a draft, so a reload keeps
@@ -249,6 +262,16 @@ const NewPageBody = () => {
     return (
       <Chrome title={heading} wide>
         <p className="hint">{t('common.loading')}</p>
+      </Chrome>
+    )
+  }
+
+  if (created) {
+    return (
+      <Chrome title={heading} wide>
+        <p>{t('edit.saved')}</p>
+        <FileNotes lead={t('edit.filesUnconfirmed')} notes={created.unconfirmed} />
+        <GuardedLink href={pageHref({ by: 'id', pageId: created.pageId })}>{t('edit.openPage')}</GuardedLink>
       </Chrome>
     )
   }
@@ -294,7 +317,7 @@ const NewPageBody = () => {
           </p>
         ) : null}
         {error ? <p className="error">{error}</p> : null}
-        <button type="submit" disabled={busy || !check.canSave || Boolean(offer)}>
+        <button type="submit" disabled={busy || !canSave || Boolean(offer)}>
           {busy ? t('edit.saving') : t('edit.create')}
         </button>
       </form>
