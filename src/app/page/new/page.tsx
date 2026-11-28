@@ -9,11 +9,16 @@ import {
   checkDraft,
   createArguments,
   draftKey,
+  drafts,
   dropDraft,
+  dropOwnDraft,
+  findDraft,
   moveDraft,
-  loadDraft,
+  pruneDrafts,
+  sessionDraftKey,
   sessionDrafts,
   storeDraft,
+  thisTab,
   type Fields,
   type PageType,
   type StoredDraft,
@@ -33,6 +38,7 @@ import { FileNotes, PageEditor } from '@/lib/page-editor'
 import { uploadQueuedFile } from '@/lib/page-files'
 import { editHref, pageHref, refusalOf } from '@/lib/pages'
 import { templateSkeleton, templateTitles } from '@/lib/template'
+import { useDraftTabs } from '@/lib/use-draft-tabs'
 import { useViewer } from '@/lib/viewer'
 
 /*
@@ -60,13 +66,18 @@ const NewPageBody = () => {
   const params = useSearchParams()
   const asked: PageType = params.get('type') === 'issue' ? 'issue' : 'document'
   const askedTitle = params.get('title') ?? ''
-  const key = useMemo(() => draftKey({ type: asked, title: askedTitle }), [asked, askedTitle])
+  const memberId = viewer?.memberId ?? ''
+  const key = useMemo(() => draftKey(memberId, { type: asked, title: askedTitle }), [memberId, asked, askedTitle])
+  /** Where a tab kept this draft before #271, carried over when the screen opens. */
+  const sessionKey = useMemo(() => sessionDraftKey({ type: asked, title: askedTitle }), [asked, askedTitle])
 
   /** What the page starts as: the template's body, and what the URL filled in. Null while it is read. */
   const [base, setBase] = useState<Fields | null>(null)
   const [draft, setDraft] = useState<Fields | null>(null)
   const [summary, setSummary] = useState('')
   const [offer, setOffer] = useState<StoredDraft | null>(null)
+  /** Another tab is keeping this draft, so this one keeps nothing until it takes it back. */
+  const { elsewhere, setElsewhere } = useDraftTabs(key, setOffer)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   /** The page that already has the title, when creating was refused for it. */
@@ -104,6 +115,7 @@ const NewPageBody = () => {
     setTemplateUnread(false)
     setQueue(new Map())
     setCreated(null)
+    pruneDrafts(drafts(), memberId, Date.now())
 
     void (async () => {
       // Starting empty is the fallback either way. A template that is not there
@@ -134,38 +146,54 @@ const NewPageBody = () => {
       const start: Fields = { content, title: askedTitle, type: asked, status: 'active' }
       setBase(start)
       setDraft(start)
-      setOffer(loadDraft(sessionDrafts(), key))
+      setOffer(findDraft({ storage: drafts(), key }, { storage: sessionDrafts(), key: sessionKey }))
     })()
-  }, [viewer, asked, askedTitle, key, locale])
+  }, [viewer, memberId, asked, askedTitle, key, sessionKey, locale])
 
+  // Kept as it is typed, as the edit screen keeps its own: not over a draft on
+  // offer, not over another tab's, and a session copy from before #271 dropped
+  // only once this one is kept.
   useEffect(() => {
-    if (!base || !draft || offer) return
+    // Never under a key with no member in it: that one would be every member's.
+    if (!base || !draft || offer || elsewhere || memberId === '') return
     if (!checkDraft({ base, draft, summary, creating: true }).dirty) {
-      dropDraft(sessionDrafts(), key)
+      dropOwnDraft(drafts(), key, thisTab())
       setUnkept(false)
       return
     }
-    const kept = storeDraft(sessionDrafts(), key, {
+    const kept = storeDraft(drafts(), key, {
       openedRevisionId: null,
       base,
       draft,
       summary,
       resolves: [],
       savedAt: new Date().toISOString(),
+      tabId: thisTab(),
     })
+    if (kept) dropDraft(sessionDrafts(), sessionKey)
     setUnkept(!kept)
-  }, [base, draft, summary, offer, key])
+  }, [base, draft, summary, offer, elsewhere, key, sessionKey])
+
+  /** Created: this tab's new-page draft goes, and a session copy with it. Another tab's stays. */
+  const forget = () => {
+    dropOwnDraft(drafts(), key, thisTab())
+    dropDraft(sessionDrafts(), sessionKey)
+  }
 
   const restore = () => {
     if (!offer) return
     setDraft(offer.draft)
     setSummary(offer.summary)
     setOffer(null)
+    setElsewhere(false)
   }
 
+  /** The person saw the draft and threw it away: every copy of it goes, whichever tab wrote it. */
   const discard = () => {
-    dropDraft(sessionDrafts(), key)
+    dropDraft(drafts(), key)
+    dropDraft(sessionDrafts(), sessionKey)
     setOffer(null)
+    setElsewhere(false)
   }
 
   const create = async (event: React.FormEvent) => {
@@ -199,7 +227,7 @@ const NewPageBody = () => {
       }
       if (pending.length === 0) {
         release()
-        dropDraft(sessionDrafts(), key)
+        forget()
         router.push(pageHref({ by: 'id', pageId: data.pageId }))
         return
       }
@@ -210,20 +238,22 @@ const NewPageBody = () => {
       // The body as written, placeholders and all, becomes the page's draft
       // the moment the page exists, before any upload, so that a reload from
       // here on reopens it on the page's edit screen, where what landed can be
-      // linked and the rest dropped again. It is in this tab's session
-      // storage: a tab closed outright loses it, as every draft here.
+      // linked and the rest dropped again. It is kept where every draft is
+      // (`drafts`), so a tab closed now and the page's edit screen opened
+      // again later offers it too — its text, not its files (#271).
       //
       // Moved, not copied then dropped: if the storage refuses the new copy,
       // the new-page draft is left as it was and the screen says the draft is
       // not kept, rather than losing both (#269 review).
       const keep = (content: string) =>
-        moveDraft(sessionDrafts(), key, draftKey({ pageId: data.pageId }), {
+        moveDraft(drafts(), key, draftKey(memberId, { pageId: data.pageId }), {
           openedRevisionId: data.revisionId,
           base: created,
           draft: { ...created, content },
           summary: '',
           resolves: [],
           savedAt: new Date().toISOString(),
+          tabId: thisTab(),
         })
       let kept = keep(draft.content)
       if (!kept) setUnkept(true)
@@ -249,8 +279,8 @@ const NewPageBody = () => {
       if (outcome.kind === 'done') {
         // Saved in full: neither draft is needed, and the new-page one would
         // offer to create the page a second time.
-        dropDraft(sessionDrafts(), key)
-        dropDraft(sessionDrafts(), draftKey({ pageId: data.pageId }))
+        forget()
+        dropDraft(drafts(), draftKey(memberId, { pageId: data.pageId }))
         if (outcome.unconfirmed.length > 0) setCreated({ pageId: data.pageId, unconfirmed: outcome.unconfirmed })
         else router.push(pageHref({ by: 'id', pageId: data.pageId }))
         return
@@ -260,7 +290,7 @@ const NewPageBody = () => {
       // kept, the new-page one stays as the copy a reload can still offer.
       const { handover } = outcome
       kept = keep(handover.content) || kept
-      if (kept) dropDraft(sessionDrafts(), key)
+      if (kept) forget()
       handOver(handover)
       router.push(editHref(data.pageId))
     } catch (cause) {
@@ -306,6 +336,11 @@ const NewPageBody = () => {
       {offer ? (
         <section className="detail">
           <p>{t('edit.draftFound')}</p>
+          {/* Files are not kept with a draft (#271): said before restoring, not only after. */}
+          {lostPlaceholders(offer.draft.content, queue).length > 0 ? (
+            <p className="hint">{t('edit.draftFiles')}</p>
+          ) : null}
+          <p className="hint">{t('edit.draftWhere')}</p>
           <div className="row wrap">
             <button type="button" onClick={restore}>
               {t('edit.restore')}
@@ -314,6 +349,13 @@ const NewPageBody = () => {
               {t('edit.discard')}
             </button>
           </div>
+        </section>
+      ) : elsewhere ? (
+        <section className="detail" role="status">
+          <p>{t('edit.draftElsewhere')}</p>
+          <button type="button" onClick={() => setElsewhere(false)}>
+            {t('edit.draftTakeOver')}
+          </button>
         </section>
       ) : null}
 

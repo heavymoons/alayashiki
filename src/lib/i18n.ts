@@ -210,10 +210,17 @@ export const STRINGS = {
     'edit.nothingChanged': 'Nothing has changed from the version opened.',
     'edit.leaveConfirm': 'You have changes that are not saved. Leave and lose them?',
     'edit.draftFound': 'There is a draft here that was never saved.',
+    'edit.draftFiles':
+      'It links files dropped into it. Files are not kept with a draft, so after restoring, drop each again, link it to a file the page already has, or remove the link before saving.',
+    'edit.draftWhere':
+      'Drafts are kept in this browser, under your account, until you save or discard them or for 14 days after you last typed. Signing out does not remove them.',
+    'edit.draftElsewhere':
+      'This page is being edited in another tab, so this tab’s changes are not being kept as a draft. They can still be saved.',
+    'edit.draftTakeOver': 'Keep this tab’s draft instead',
     'edit.restore': 'Restore it',
     'edit.discard': 'Discard it',
     'edit.draftNotKept':
-      'This browser is not keeping your draft, so going back or forward will lose it. Copy it somewhere before you leave.',
+      'This browser is not keeping your draft, so going back or forward, reloading or closing the tab will lose it. Copy it somewhere before you leave.',
     'edit.conflict':
       'Somebody else saved this page after you opened it. Your draft is kept. Here is what they changed; save again over their version.',
     'edit.conflictTheirs': 'Only they changed this. Theirs stays.',
@@ -520,10 +527,17 @@ export const STRINGS = {
     'edit.nothingChanged': '開いた版から何も変わっていません。',
     'edit.leaveConfirm': '保存していない変更があります。この画面を離れて、変更を捨てますか？',
     'edit.draftFound': '保存していない下書きがあります。',
+    'edit.draftFiles':
+      'この下書きはドロップしたファイルにリンクしています。ファイルは下書きと一緒には残らないため、戻したあと保存する前に、もう一度ドロップするか、ページの添付ファイルにつなぐか、リンクを外してください。',
+    'edit.draftWhere':
+      '下書きはこのブラウザに、あなたのアカウントごとに、保存するか捨てるまで、または最後に入力してから14日のあいだ残ります。サインアウトしても消えません。',
+    'edit.draftElsewhere':
+      'このページは別のタブで編集されているため、このタブの変更は下書きとして残していません。保存はできます。',
+    'edit.draftTakeOver': 'このタブの下書きを残す',
     'edit.restore': '戻す',
     'edit.discard': '捨てる',
     'edit.draftNotKept':
-      'このブラウザでは下書きを残せていません。戻る・進むで離れると失われます。離れる前に、どこかへ写しておいてください。',
+      'このブラウザでは下書きを残せていません。戻る・進む、再読み込み、タブを閉じるなどで離れると失われます。離れる前に、どこかへ写しておいてください。',
     'edit.conflict':
       'あなたが開いた後に、ほかの人がこのページを保存しました。下書きは残っています。相手が変えたものを確かめ、最新版に対して保存し直してください。',
     'edit.conflictTheirs': '相手だけが変えました。相手の値が残ります。',

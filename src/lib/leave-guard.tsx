@@ -26,7 +26,8 @@ import { useT } from './locale'
  *   (the header, the menu, a link in the preview) asks here first, through
  *   `Link`'s `onNavigate`, and is cancelled if the person says no.
  * - Back and forward cannot be stopped in the App Router at all. The edit
- *   screen keeps its draft in `sessionStorage` instead (`edit.ts`).
+ *   screen keeps its draft in the browser's storage instead (`drafts` in
+ *   `edit.ts`), which also outlives a tab closed without asking (#271).
  *
  * A ref rather than state: nothing is drawn differently for being dirty, and
  * the header should not re-render on every keystroke of the editor.

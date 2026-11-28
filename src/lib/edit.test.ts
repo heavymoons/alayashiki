@@ -6,18 +6,26 @@ import {
   conflictOf,
   createArguments,
   decodeDraft,
+  DRAFT_DAYS,
   draftKey,
   dropDraft,
+  dropOwnDraft,
   editArguments,
+  findDraft,
   loadDraft,
+  ownsDraft,
+  pruneDrafts,
   rebase,
   moveDraft,
   restoreDraft,
+  sessionDraftKey,
+  staleDrafts,
   storeDraft,
   type DraftStorage,
   type Fields,
   type StoredDraft,
 } from './edit'
+import { lostPlaceholders } from './editor-files'
 
 const opened: Fields = { content: 'one\ntwo\n', title: 'Design', type: 'document', status: 'active' }
 
@@ -204,8 +212,25 @@ describe('a draft kept across leaving', () => {
       getItem: (key) => map.get(key) ?? null,
       setItem: (key, value) => void map.set(key, value),
       removeItem: (key) => void map.delete(key),
+      key: (index) => [...map.keys()][index] ?? null,
+      get length() {
+        return map.size
+      },
     }
   }
+
+  /** A storage that reads what `inner` holds and refuses every write: a full quota. */
+  const full = (inner: DraftStorage): DraftStorage => ({
+    ...inner,
+    getItem: (key) => inner.getItem(key),
+    key: (index) => inner.key(index),
+    get length() {
+      return inner.length
+    },
+    setItem: () => {
+      throw new Error('quota')
+    },
+  })
 
   const stored: StoredDraft = {
     openedRevisionId: 'r1',
@@ -216,10 +241,15 @@ describe('a draft kept across leaving', () => {
     savedAt: '2026-11-10T00:00:00.000Z',
   }
 
-  it('is kept under the page, or what a new page was opened to make', () => {
-    expect(draftKey({ pageId: 'p1' })).toBe('alayashiki:draft:page:p1')
-    expect(draftKey({ type: 'issue', title: 'X' })).toBe('alayashiki:draft:new:issue:X')
-    expect(draftKey({ type: 'issue', title: 'X' })).not.toBe(draftKey({ type: 'document', title: 'X' }))
+  it('is kept under the member, and the page or what a new page was opened to make', () => {
+    expect(draftKey('m1', { pageId: 'p1' })).toBe('alayashiki:draft:v2:m1:page:p1')
+    expect(draftKey('m1', { type: 'issue', title: 'X' })).toBe('alayashiki:draft:v2:m1:new:issue:X')
+    expect(draftKey('m1', { type: 'issue', title: 'X' })).not.toBe(draftKey('m1', { type: 'document', title: 'X' }))
+    // Two members sharing a browser never see each other's.
+    expect(draftKey('m1', { pageId: 'p1' })).not.toBe(draftKey('m2', { pageId: 'p1' }))
+    // Where a tab kept one before #271, read to carry it over.
+    expect(sessionDraftKey({ pageId: 'p1' })).toBe('alayashiki:draft:page:p1')
+    expect(sessionDraftKey({ type: 'issue', title: 'X' })).toBe('alayashiki:draft:new:issue:X')
   })
 
   it('comes back as it was stored, with the revision it was written over', () => {
@@ -247,23 +277,23 @@ describe('a draft kept across leaving', () => {
       removeItem: () => {
         throw new Error('denied')
       },
+      key: () => {
+        throw new Error('denied')
+      },
+      length: 1,
     }
     expect(loadDraft(broken, 'k')).toBeNull()
     expect(() => storeDraft(broken, 'k', stored)).not.toThrow()
     expect(() => dropDraft(broken, 'k')).not.toThrow()
+    expect(() => dropOwnDraft(broken, 'k', 'tab')).not.toThrow()
+    expect(() => pruneDrafts(broken, 'm1', Date.now())).not.toThrow()
+    expect(findDraft({ storage: broken, key: 'k' }, { storage: broken, key: 's' })).toBeNull()
     expect(loadDraft(undefined, 'k')).toBeNull()
   })
 
   // Back and forward lose a draft that was not kept, so the screen has to know.
   it('says when it could not keep the draft', () => {
-    const full: DraftStorage = {
-      getItem: () => null,
-      setItem: () => {
-        throw new Error('quota')
-      },
-      removeItem: () => undefined,
-    }
-    expect(storeDraft(full, 'k', stored)).toBe(false)
+    expect(storeDraft(full(memory()), 'k', stored)).toBe(false)
     expect(storeDraft(undefined, 'k', stored)).toBe(false)
   })
 
@@ -280,14 +310,8 @@ describe('a draft kept across leaving', () => {
   it('leaves the old draft where it was, and says so, when the new key cannot be written', () => {
     const storage = memory()
     storeDraft(storage, 'new', stored)
-    // Room for what is there, none for anything more: a full session storage.
-    const full: DraftStorage = {
-      ...storage,
-      setItem: () => {
-        throw new Error('quota')
-      },
-    }
-    expect(moveDraft(full, 'new', 'page', stored)).toBe(false)
+    // Room for what is there, none for anything more: a full storage.
+    expect(moveDraft(full(storage), 'new', 'page', stored)).toBe(false)
     expect(loadDraft(storage, 'new')).toEqual(stored)
     expect(loadDraft(storage, 'page')).toBeNull()
     expect(moveDraft(undefined, 'new', 'page', stored)).toBe(false)
@@ -306,6 +330,123 @@ describe('a draft kept across leaving', () => {
     expect(restored.base).toEqual(opened)
     const kinds = Object.fromEntries((restored.conflict ?? []).map((one) => [one.field, one.kind]))
     expect(kinds).toEqual({ content: 'mine', title: 'theirs', type: 'none', status: 'none' })
+  })
+
+  describe('kept beyond the tab (#271)', () => {
+    const key = draftKey('m1', { pageId: 'p1' })
+    const sessionKey = sessionDraftKey({ pageId: 'p1' })
+    const older = { ...stored, draft: { ...opened, content: 'older' }, savedAt: '2026-11-10T00:00:00.000Z' }
+    const newer = { ...stored, draft: { ...opened, content: 'newer' }, savedAt: '2026-11-11T00:00:00.000Z' }
+
+    it('is offered again in a tab opened after the first was closed', () => {
+      const local = memory()
+      storeDraft(local, key, { ...stored, tabId: 'closed-tab' })
+      // A new tab: a session storage of its own, the same local storage.
+      const found = findDraft({ storage: local, key }, { storage: memory(), key: sessionKey })
+      expect(found).toEqual({ ...stored, tabId: 'closed-tab' })
+      // Restoring it is the same conflict handling as before.
+      expect(restoreDraft(found!, { revisionId: 'r2', fields: { ...opened, title: 'Renamed' } }).conflict).not.toBeNull()
+    })
+
+    it('carries a draft a tab kept in session storage over, and drops that copy once it is kept', () => {
+      const local = memory()
+      const session = memory()
+      storeDraft(session, sessionKey, stored)
+      expect(findDraft({ storage: local, key }, { storage: session, key: sessionKey })).toEqual(stored)
+      expect(loadDraft(local, key)).toEqual(stored)
+      expect(session.map.size).toBe(0)
+    })
+
+    it('keeps offering the session copy, and keeps it, when the carried-over one cannot be written', () => {
+      const session = memory()
+      storeDraft(session, sessionKey, stored)
+      const local = memory()
+      expect(findDraft({ storage: full(local), key }, { storage: session, key: sessionKey })).toEqual(stored)
+      expect(loadDraft(session, sessionKey)).toEqual(stored)
+      expect(findDraft({ storage: undefined, key }, { storage: session, key: sessionKey })).toEqual(stored)
+      expect(loadDraft(session, sessionKey)).toEqual(stored)
+    })
+
+    it('offers the newer of two copies and overwrites neither', () => {
+      const pairs: [StoredDraft, StoredDraft][] = [
+        [older, newer],
+        [newer, older],
+      ]
+      for (const [inLocal, inSession] of pairs) {
+        const local = memory()
+        const session = memory()
+        storeDraft(local, key, inLocal)
+        storeDraft(session, sessionKey, inSession)
+        expect(findDraft({ storage: local, key }, { storage: session, key: sessionKey })).toEqual(newer)
+        expect(loadDraft(local, key)).toEqual(inLocal)
+        expect(loadDraft(session, sessionKey)).toEqual(inSession)
+      }
+    })
+
+    it('is this tab\'s to write and drop only when no other tab wrote it', () => {
+      expect(ownsDraft(null, 'a')).toBe(true)
+      expect(ownsDraft({ ...stored, tabId: 'a' }, 'a')).toBe(true)
+      expect(ownsDraft({ ...stored, tabId: 'b' }, 'a')).toBe(false)
+      // Kept before tabs were told apart: nobody claims it.
+      expect(ownsDraft(stored, 'a')).toBe(true)
+    })
+
+    it('leaves another tab\'s draft when this one saves or has nothing to keep', () => {
+      const local = memory()
+      storeDraft(local, key, { ...stored, tabId: 'b' })
+      dropOwnDraft(local, key, 'a')
+      expect(loadDraft(local, key)).toEqual({ ...stored, tabId: 'b' })
+      // Taken over by this tab, it is this tab's to drop once saved.
+      storeDraft(local, key, { ...stored, tabId: 'a' })
+      dropOwnDraft(local, key, 'a')
+      expect(loadDraft(local, key)).toBeNull()
+    })
+
+    it('is dropped by a discard, whichever tab wrote it', () => {
+      const local = memory()
+      const session = memory()
+      storeDraft(local, key, { ...newer, tabId: 'b' })
+      storeDraft(session, sessionKey, older)
+      dropDraft(local, key)
+      dropDraft(session, sessionKey)
+      expect(findDraft({ storage: local, key }, { storage: session, key: sessionKey })).toBeNull()
+    })
+
+    it('prunes this member\'s drafts last kept more than two weeks ago, and nobody else\'s', () => {
+      const now = Date.parse('2026-11-28T00:00:00.000Z')
+      const day = 24 * 60 * 60 * 1000
+      const at = (ms: number) => ({ ...stored, savedAt: new Date(ms).toISOString() })
+      const local = memory()
+      storeDraft(local, draftKey('m1', { pageId: 'old' }), at(now - (DRAFT_DAYS + 1) * day))
+      storeDraft(local, draftKey('m1', { pageId: 'recent' }), at(now - (DRAFT_DAYS - 1) * day))
+      storeDraft(local, draftKey('m2', { pageId: 'old' }), at(now - (DRAFT_DAYS + 1) * day))
+      local.setItem(draftKey('m1', { pageId: 'junk' }), '{')
+      local.setItem('unrelated', 'x')
+      expect(staleDrafts(local.map, 'm1', now)).toEqual([draftKey('m1', { pageId: 'old' })])
+      pruneDrafts(local, 'm1', now)
+      expect([...local.map.keys()].sort()).toEqual(
+        [
+          draftKey('m1', { pageId: 'recent' }),
+          draftKey('m1', { pageId: 'junk' }),
+          draftKey('m2', { pageId: 'old' }),
+          'unrelated',
+        ].sort(),
+      )
+    })
+
+    it('names the files a restored draft links but no longer has', () => {
+      const local = memory()
+      const withFiles = { ...stored, draft: { ...opened, content: 'see ![a.png](alayashiki-file:local-1) and [b](alayashiki-file:f1)' } }
+      storeDraft(local, key, withFiles)
+      const found = findDraft({ storage: local, key }, { storage: memory(), key: sessionKey })
+      // Reopened, the screen holds no files: the placeholder is flagged, the uploaded file is not.
+      expect(lostPlaceholders(found!.draft.content, new Map()).map((one) => one.localId)).toEqual(['local-1'])
+      expect(lostPlaceholders(stored.draft.content, new Map())).toEqual([])
+    })
+
+    it('says a draft over a full storage is not kept, rather than throwing', () => {
+      expect(storeDraft(full(memory()), key, { ...stored, tabId: 'a' })).toBe(false)
+    })
   })
 
   // A close writes no revision, so the draft still names the latest one.
