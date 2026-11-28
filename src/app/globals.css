@@ -340,6 +340,36 @@ textarea {
   margin-top: 0.75rem;
 }
 
+/* The starter pages (#270): one per line, closed until opened, as comments are. */
+details.starter-page {
+  border-top: 1px solid var(--line);
+  padding: 0.5rem 0;
+}
+
+details.starter-page > summary {
+  cursor: pointer;
+  padding: 0.25rem 0;
+}
+
+details.starter-page > summary h2 {
+  display: inline;
+  margin: 0;
+  font-size: 1rem;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--ink);
+}
+
+.starter-markdown {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0.5rem 0 0.75rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
 .row {
   display: flex;
   align-items: center;

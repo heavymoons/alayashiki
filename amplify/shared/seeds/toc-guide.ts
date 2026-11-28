@@ -14,6 +14,12 @@
  * reviewed as it is used (SharePoint information architecture). The numbers in
  * it are rules of thumb, said as such, because fixed write rules did worse
  * than guidance about the purpose.
+ *
+ * Its "作業メモ" section (#270) keeps working notes out of the contents
+ * without losing them: on the subject's document as comments first, a
+ * `メモ:` page only where there is no subject yet, folded in at review, moved
+ * rather than deleted. One way among others, said as such, since how a
+ * workspace takes notes is its own to decide.
  */
 export const TOC_GUIDE = `Home をこの workspace の目次に保ち、ページが増えるのに合わせて索引ページを育て、ときどき使われ方に合わせて構造を見直すための手順です。ここに書くのは一例で、合わなければこのページを書き換えてかまいません。数字はどれも目安です。
 
@@ -26,7 +32,7 @@ export const TOC_GUIDE = `Home をこの workspace の目次に保ち、ペー�
   - なぜ: 中身のない分類は、どこに書くかを迷わせるだけです。
 - **主題のページどうしは「関連」でつなぎます。** 索引のツリーとは別に、関係のある主題へ \`[[...]]\` を張ります。
   - なぜ: いくつものページにまたがる問いは、横のリンクで辿れると速く答えられます。
-- 作業の記録や、一度きりのメモは、索引に入れなくてかまいません。キーワード（\`pages_linking\`）で引ければ足ります。
+- 作業の記録や作業中のメモは、索引に入れなくてかまいません。キーワード（\`pages_linking\`）で引ければ足ります。置き場所は、下の「作業メモ」に書きます。
 
 ## ページを足すとき
 
@@ -34,6 +40,16 @@ export const TOC_GUIDE = `Home をこの workspace の目次に保ち、ペー�
 2. document を作ります（[[Template:主題]]）。出典と確かめた日を添え、まだ確かめていないことは、そうと書きます。今の状態（設定値や件数など）は書き写さず、確かめ方を書きます。
 3. 合う索引ページがあれば、そこに1行足します。無ければ、上の目安で索引ページを作り、Home の目次に1行足します。
 4. 関係のある主題のページに、「関連」の1行を足します。
+
+## 作業メモ
+
+荒いメモを、なくさずに目次の外に置く一例です。この workspace の進め方に合わせて変えてください。
+
+- **メモは、まず主題のページに書きます。** 経過、まだ確かでない分かったこと、そのほかの作業中のメモは、その主題の document へのコメント（\`comment_on_page\`）にします。その document を読む人の目に入ります。
+- **メモのページは、主題がまだ無いときだけ作ります。** タイトルは \`メモ:<主題>\` にし、本文で何についてのメモかのキーワードにリンクし、Home や索引には載せません。そのキーワード（\`pages_linking\`）で引けます。
+  - なぜ: Home と索引は、いま有効なものを人が探す場所で、メモが並ぶと埋もれます。
+- **見直しのときに取り込みます。** ページのコメントが本文より長くなったとき（\`survey_wiki\` の \`pagesPastBody\`）もそうします。確かになったことを document の本文に書き、同じ編集で、もとになったコメントを隠します（\`write_page\` の \`resolvesComments\`）。主題が育ったメモのページは document か索引の1行にし、済んだものは inactive にします。動かし、消しません。
+- **古いものにも辿り着けます。** 隠したコメントと前の版は履歴（\`page_history\`）に残り、inactive のページもタイトルとキーワードで引けます。
 
 ## 見直すとき
 

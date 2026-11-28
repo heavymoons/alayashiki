@@ -174,6 +174,12 @@ export const Chrome = ({
             <p className="who">{viewer?.email || viewer?.memberId || 'Not signed in'}</p>
             <Link href="/account">{t('nav.account')}</Link>
             <Link href="/account/keys">{t('nav.keys')}</Link>
+            {/*
+              Behind the menu rather than in the bar: it is opened when
+              somebody looks after this workspace's Home or guide, not daily,
+              and Home stays the first thing the bar leads to (#270).
+            */}
+            <Link href="/starter">{t('nav.starter')}</Link>
             {viewer?.role === 'admin' ? (
               <>
                 <hr />

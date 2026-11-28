@@ -25,4 +25,5 @@ When you add a page, or look for something and cannot reach it, read [[Growing t
 
 - Before investigating, read the pages linking the work's keyword (\`pages_linking\`). For a repository it is \`repo:github.com/<owner>/<name>\`.
 - What is true now in a document, what is to be done in an issue, progress in comments. Whether to use issues at all is up to you.
+- For example: the contents and the index pages are for people to find what is current. Agents' rough working notes go as comments on the subject's document (or, where there is no such page yet, on a notes page such as \`Notes:<topic>\`), to be folded into the document later.
 `

@@ -18,7 +18,7 @@ export const TOC_GUIDE = `How to keep Home as this workspace's table of contents
   - Why: a category with nothing in it only makes people unsure where to write.
 - **Join subject pages to each other with "Related".** Apart from the tree of indexes, link related subjects with \`[[...]]\`.
   - Why: a question that spans several pages is answered faster when the sideways links can be followed.
-- Records of work and one-off notes do not need to be in an index. Being found by keyword (\`pages_linking\`) is enough.
+- Records of work and working notes do not need to be in an index. Being found by keyword (\`pages_linking\`) is enough; where they go is under "Work notes" below.
 
 ## Adding a page
 
@@ -26,6 +26,16 @@ export const TOC_GUIDE = `How to keep Home as this workspace's table of contents
 2. Make the document ([[Template:subject]]). Give the source and the date it was checked, and say so when something has not been checked. Do not copy current state, such as settings or counts; write how to check it.
 3. If an index page fits, add a line to it. If none does, make one by the rule of thumb above and add a line for it to Home's contents.
 4. Add a "Related" line to the pages on related subjects.
+
+## Work notes
+
+One way to keep rough notes out of the contents without losing them. Change it to suit how this workspace works.
+
+- **Notes go on the subject first.** Progress, findings not yet settled and other working notes go as comments on the subject's document (\`comment_on_page\`), where whoever reads that document sees them.
+- **A notes page only when there is no subject yet.** Title it \`Notes:<topic>\`, link it in its body to the keyword of what it is about, and do not list it in Home or an index: it is found by that keyword (\`pages_linking\`).
+  - Why: Home and the indexes are where people look for what is current, and notes listed there crowd it out.
+- **Fold them in when reviewing**, or when a page's comments have run past its body (\`pagesPastBody\` in \`survey_wiki\`). Write what has settled into the document's body and, in the same edit, hide the comments it came from (\`resolvesComments\` on \`write_page\`). A notes page whose subject has grown becomes a document or a line in an index; one that is finished is made inactive. Move it; do not delete it.
+- **Older material stays reachable.** Hidden comments and earlier versions stay in the history (\`page_history\`), and an inactive page is still found by its title and its keywords.
 
 ## Reviewing
 
