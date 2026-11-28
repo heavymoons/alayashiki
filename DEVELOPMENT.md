@@ -488,12 +488,21 @@ row and the URLs.
   the comments to hide and the version it was written over, so restoring over a newer version is
   the field-by-field conflict a refused save is. Where `localStorage` cannot be reached, the tab's
   `sessionStorage` is used, which outlives a reload only. A draft stays in the browser until it is
-  saved, discarded, or 14 days pass since it was last typed into — signing out does not remove it,
-  and the screen says so with the offer. A draft a tab kept in `sessionStorage` before this is
-  carried over when the screen opens, and removed only once the new copy is kept; if both exist the
-  newer is offered and neither is dropped until the person chooses. Two tabs on one page do not
+  saved or discarded — nothing drops it for its age, and signing out does not remove it; the screen
+  says so with the offer. When a draft cannot be kept, the notice says the storage may be full and
+  lists the member's other drafts here (title, or "New document/issue: …", and when it was last
+  kept), each with its own Discard; discarding one tries keeping this one again (`listDrafts`).
+  A draft a tab kept in `sessionStorage` before this names no member, and a tab outlives a sign-out,
+  so it is neither shown nor carried over: the screen only says the tab holds one whose account
+  cannot be confirmed. "It's mine — show it" offers it like any other, and restoring writes it
+  under this member's key, dropping the session copy only once that is written; "Discard it" drops
+  only the session copy (`claimSessionDraft`). It is left alongside the member's own draft for the
+  page, and acting on one never touches the other. Two tabs on one page do not
   overwrite each other: when another tab writes the draft (the `storage` event), this one stops
-  keeping its own and says so, with a button to keep this tab's instead (`use-draft-tabs.tsx`).
+  keeping its own and says so, with a button to keep this tab's instead (`use-draft-tabs.tsx`). A tab
+  drops only drafts it wrote itself, or the one it showed and the person discarded; a new page created
+  with files moves the draft to the page's key only over nothing or its own, and leaves a new-page
+  draft another tab keeps.
   Dropped files are not kept with a draft — Web Storage holds strings, and keeping attachments in
   IndexedDB would be a second file store — so the offer says when the draft links files that must
   be dropped again, and Save stays blocked until each is resolved.

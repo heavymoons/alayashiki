@@ -5,21 +5,22 @@ import {
   checkDraft,
   conflictOf,
   createArguments,
+  claimSessionDraft,
   decodeDraft,
-  DRAFT_DAYS,
   draftKey,
   dropDraft,
   dropOwnDraft,
+  dropShownDraft,
   editArguments,
-  findDraft,
+  findDrafts,
+  listDrafts,
   loadDraft,
+  memberDrafts,
   ownsDraft,
-  pruneDrafts,
   rebase,
   moveDraft,
   restoreDraft,
   sessionDraftKey,
-  staleDrafts,
   storeDraft,
   type DraftStorage,
   type Fields,
@@ -286,8 +287,11 @@ describe('a draft kept across leaving', () => {
     expect(() => storeDraft(broken, 'k', stored)).not.toThrow()
     expect(() => dropDraft(broken, 'k')).not.toThrow()
     expect(() => dropOwnDraft(broken, 'k', 'tab')).not.toThrow()
-    expect(() => pruneDrafts(broken, 'm1', Date.now())).not.toThrow()
-    expect(findDraft({ storage: broken, key: 'k' }, { storage: broken, key: 's' })).toBeNull()
+    expect(listDrafts(broken, 'm1')).toEqual([])
+    expect(findDrafts({ storage: broken, key: 'k' }, { storage: broken, key: 's' })).toEqual({
+      offer: null,
+      unclaimed: false,
+    })
     expect(loadDraft(undefined, 'k')).toBeNull()
   })
 
@@ -300,21 +304,51 @@ describe('a draft kept across leaving', () => {
   // A new page's draft becomes the page's once the page exists (#269 review).
   it('is moved under its new key, and the old one dropped only once the new one is kept', () => {
     const storage = memory()
-    storeDraft(storage, 'new', stored)
-    const moved = { ...stored, draft: { ...stored.draft, content: 'with ![a](alayashiki-file:local-1)' } }
-    expect(moveDraft(storage, 'new', 'page', moved)).toBe(true)
+    storeDraft(storage, 'new', { ...stored, tabId: 'a' })
+    const moved = { ...stored, draft: { ...stored.draft, content: 'with ![a](alayashiki-file:local-1)' }, tabId: 'a' }
+    expect(moveDraft(storage, 'new', 'page', moved, 'a')).toBe(true)
     expect(loadDraft(storage, 'page')).toEqual(moved)
     expect(loadDraft(storage, 'new')).toBeNull()
   })
 
   it('leaves the old draft where it was, and says so, when the new key cannot be written', () => {
     const storage = memory()
-    storeDraft(storage, 'new', stored)
+    storeDraft(storage, 'new', { ...stored, tabId: 'a' })
     // Room for what is there, none for anything more: a full storage.
-    expect(moveDraft(full(storage), 'new', 'page', stored)).toBe(false)
-    expect(loadDraft(storage, 'new')).toEqual(stored)
+    expect(moveDraft(full(storage), 'new', 'page', { ...stored, tabId: 'a' }, 'a')).toBe(false)
+    expect(loadDraft(storage, 'new')).toEqual({ ...stored, tabId: 'a' })
     expect(loadDraft(storage, 'page')).toBeNull()
-    expect(moveDraft(undefined, 'new', 'page', stored)).toBe(false)
+    expect(moveDraft(undefined, 'new', 'page', stored, 'a')).toBe(false)
+  })
+
+  // #273 review: both ends of a move are somebody's.
+  it('leaves a new-page draft another tab keeps when this paused tab creates the page', () => {
+    const storage = memory()
+    const theirs = { ...stored, draft: { ...opened, content: 'tab A, still typing' }, tabId: 'A' }
+    storeDraft(storage, 'new', theirs)
+    expect(moveDraft(storage, 'new', 'page', { ...stored, tabId: 'B' }, 'B')).toBe(true)
+    expect(loadDraft(storage, 'new')).toEqual(theirs)
+    expect(loadDraft(storage, 'page')).toEqual({ ...stored, tabId: 'B' })
+    // And the own-only drop the created page then makes leaves it too.
+    dropOwnDraft(storage, 'new', 'B')
+    expect(loadDraft(storage, 'new')).toEqual(theirs)
+  })
+
+  it('does not write over another tab\'s draft under the new key', () => {
+    const storage = memory()
+    const theirs = { ...stored, tabId: 'A' }
+    storeDraft(storage, 'page', theirs)
+    storeDraft(storage, 'new', { ...stored, tabId: 'B' })
+    expect(moveDraft(storage, 'new', 'page', { ...stored, summary: 'B', tabId: 'B' }, 'B')).toBe(false)
+    expect(loadDraft(storage, 'page')).toEqual(theirs)
+    expect(loadDraft(storage, 'new')).toEqual({ ...stored, tabId: 'B' })
+  })
+
+  it('keeps the old draft when no tab is named in it', () => {
+    const storage = memory()
+    storeDraft(storage, 'new', stored)
+    expect(moveDraft(storage, 'new', 'page', { ...stored, tabId: 'B' }, 'B')).toBe(true)
+    expect(loadDraft(storage, 'new')).toEqual(stored)
   })
 
   it('continues over the same version', () => {
@@ -335,60 +369,105 @@ describe('a draft kept across leaving', () => {
   describe('kept beyond the tab (#271)', () => {
     const key = draftKey('m1', { pageId: 'p1' })
     const sessionKey = sessionDraftKey({ pageId: 'p1' })
-    const older = { ...stored, draft: { ...opened, content: 'older' }, savedAt: '2026-11-10T00:00:00.000Z' }
-    const newer = { ...stored, draft: { ...opened, content: 'newer' }, savedAt: '2026-11-11T00:00:00.000Z' }
+    const legacy = { ...stored, draft: { ...opened, content: 'from before the update' } }
+    const now = new Date('2026-11-28T00:00:00.000Z')
 
     it('is offered again in a tab opened after the first was closed', () => {
       const local = memory()
       storeDraft(local, key, { ...stored, tabId: 'closed-tab' })
       // A new tab: a session storage of its own, the same local storage.
-      const found = findDraft({ storage: local, key }, { storage: memory(), key: sessionKey })
-      expect(found).toEqual({ ...stored, tabId: 'closed-tab' })
+      const found = findDrafts({ storage: local, key }, { storage: memory(), key: sessionKey })
+      expect(found).toEqual({ offer: { ...stored, tabId: 'closed-tab' }, unclaimed: false })
       // Restoring it is the same conflict handling as before.
-      expect(restoreDraft(found!, { revisionId: 'r2', fields: { ...opened, title: 'Renamed' } }).conflict).not.toBeNull()
+      expect(restoreDraft(found.offer!, { revisionId: 'r2', fields: { ...opened, title: 'Renamed' } }).conflict).not.toBeNull()
     })
 
-    it('carries a draft a tab kept in session storage over, and drops that copy once it is kept', () => {
+    // #273 review: a session draft names no member, and a tab outlives a sign-out.
+    it('neither shows nor carries over a session draft to whoever signs in next', () => {
       const local = memory()
       const session = memory()
-      storeDraft(session, sessionKey, stored)
-      expect(findDraft({ storage: local, key }, { storage: session, key: sessionKey })).toEqual(stored)
-      expect(loadDraft(local, key)).toEqual(stored)
-      expect(session.map.size).toBe(0)
+      storeDraft(session, sessionKey, legacy) // member A, before the update
+      const asB = draftKey('mB', { pageId: 'p1' })
+      const found = findDrafts({ storage: local, key: asB }, { storage: session, key: sessionKey })
+      expect(found).toEqual({ offer: null, unclaimed: true })
+      expect(local.map.size).toBe(0)
+      expect(loadDraft(session, sessionKey)).toEqual(legacy)
     })
 
-    it('keeps offering the session copy, and keeps it, when the carried-over one cannot be written', () => {
-      const session = memory()
-      storeDraft(session, sessionKey, stored)
+    it('is kept under the member who claims it, and the session copy dropped once that is written', () => {
       const local = memory()
-      expect(findDraft({ storage: full(local), key }, { storage: session, key: sessionKey })).toEqual(stored)
-      expect(loadDraft(session, sessionKey)).toEqual(stored)
-      expect(findDraft({ storage: undefined, key }, { storage: session, key: sessionKey })).toEqual(stored)
-      expect(loadDraft(session, sessionKey)).toEqual(stored)
+      const session = memory()
+      storeDraft(session, sessionKey, legacy)
+      const claimed = claimSessionDraft({ storage: local, key }, { storage: session, key: sessionKey }, 'a', now)
+      const mine = { ...legacy, savedAt: now.toISOString(), tabId: 'a' }
+      expect(claimed).toEqual({ draft: mine, kept: true })
+      expect(loadDraft(local, key)).toEqual(mine)
+      expect(loadDraft(session, sessionKey)).toBeNull()
+      expect(claimSessionDraft({ storage: local, key }, { storage: session, key: sessionKey }, 'a', now)).toBeNull()
     })
 
-    it('offers the newer of two copies and overwrites neither', () => {
-      const pairs: [StoredDraft, StoredDraft][] = [
-        [older, newer],
-        [newer, older],
-      ]
-      for (const [inLocal, inSession] of pairs) {
-        const local = memory()
-        const session = memory()
-        storeDraft(local, key, inLocal)
-        storeDraft(session, sessionKey, inSession)
-        expect(findDraft({ storage: local, key }, { storage: session, key: sessionKey })).toEqual(newer)
-        expect(loadDraft(local, key)).toEqual(inLocal)
-        expect(loadDraft(session, sessionKey)).toEqual(inSession)
-      }
+    it('keeps the session copy when the claimed draft cannot be written', () => {
+      const session = memory()
+      storeDraft(session, sessionKey, legacy)
+      const local = memory()
+      expect(claimSessionDraft({ storage: full(local), key }, { storage: session, key: sessionKey }, 'a', now)?.kept).toBe(false)
+      expect(loadDraft(session, sessionKey)).toEqual(legacy)
+      expect(claimSessionDraft({ storage: undefined, key }, { storage: session, key: sessionKey }, 'a', now)?.kept).toBe(false)
+      expect(loadDraft(session, sessionKey)).toEqual(legacy)
     })
 
-    it('is this tab\'s to write and drop only when no other tab wrote it', () => {
+    it('does not write a claimed draft over one another tab keeps', () => {
+      const local = memory()
+      const session = memory()
+      storeDraft(local, key, { ...stored, tabId: 'b' })
+      storeDraft(session, sessionKey, legacy)
+      expect(claimSessionDraft({ storage: local, key }, { storage: session, key: sessionKey }, 'a', now)?.kept).toBe(false)
+      expect(loadDraft(local, key)).toEqual({ ...stored, tabId: 'b' })
+      expect(loadDraft(session, sessionKey)).toEqual(legacy)
+    })
+
+    // #273 review: two different drafts, each acted on by itself.
+    it('keeps both a member draft and a session draft until each is acted on', () => {
+      const local = memory()
+      const session = memory()
+      const own = { ...stored, tabId: 'old-tab' }
+      storeDraft(local, key, own)
+      storeDraft(session, sessionKey, legacy)
+      expect(findDrafts({ storage: local, key }, { storage: session, key: sessionKey })).toEqual({
+        offer: own,
+        unclaimed: true,
+      })
+      // Restoring the member's own one is taking it into the editor and keeping it as this tab's.
+      storeDraft(local, key, { ...own, tabId: 'a' })
+      expect(loadDraft(session, sessionKey)).toEqual(legacy)
+      // Discarding the session one leaves the member's.
+      dropDraft(session, sessionKey)
+      expect(loadDraft(local, key)).toEqual({ ...own, tabId: 'a' })
+    })
+
+    it('leaves the member draft when the session draft is claimed, and the session draft when the member draft is discarded', () => {
+      const local = memory()
+      const session = memory()
+      const own = { ...stored, tabId: 'old-tab' }
+      storeDraft(local, key, own)
+      storeDraft(session, sessionKey, legacy)
+      dropShownDraft(local, key, own, 'a')
+      expect(loadDraft(local, key)).toBeNull()
+      expect(loadDraft(session, sessionKey)).toEqual(legacy)
+
+      const other = draftKey('m1', { pageId: 'p2' })
+      storeDraft(local, other, own)
+      storeDraft(session, sessionKey, legacy)
+      claimSessionDraft({ storage: local, key }, { storage: session, key: sessionKey }, 'a', now)
+      expect(loadDraft(local, other)).toEqual(own)
+    })
+
+    it('is this tab\'s to write and drop only when this tab wrote it', () => {
       expect(ownsDraft(null, 'a')).toBe(true)
       expect(ownsDraft({ ...stored, tabId: 'a' }, 'a')).toBe(true)
       expect(ownsDraft({ ...stored, tabId: 'b' }, 'a')).toBe(false)
-      // Kept before tabs were told apart: nobody claims it.
-      expect(ownsDraft(stored, 'a')).toBe(true)
+      // A draft naming no tab is not taken to be this one's.
+      expect(ownsDraft(stored, 'a')).toBe(false)
     })
 
     it('leaves another tab\'s draft when this one saves or has nothing to keep', () => {
@@ -402,50 +481,84 @@ describe('a draft kept across leaving', () => {
       expect(loadDraft(local, key)).toBeNull()
     })
 
-    it('is dropped by a discard, whichever tab wrote it', () => {
+    it('discards the draft that was shown, and not one another tab wrote since', () => {
       const local = memory()
-      const session = memory()
-      storeDraft(local, key, { ...newer, tabId: 'b' })
-      storeDraft(session, sessionKey, older)
-      dropDraft(local, key)
-      dropDraft(session, sessionKey)
-      expect(findDraft({ storage: local, key }, { storage: session, key: sessionKey })).toBeNull()
+      const shown = { ...stored, tabId: 'b' }
+      storeDraft(local, key, shown)
+      dropShownDraft(local, key, shown, 'a')
+      expect(loadDraft(local, key)).toBeNull()
+
+      storeDraft(local, key, shown)
+      const since = { ...shown, savedAt: '2026-11-12T00:00:00.000Z', draft: { ...opened, content: 'typed since' } }
+      storeDraft(local, key, since)
+      dropShownDraft(local, key, shown, 'a')
+      expect(loadDraft(local, key)).toEqual(since)
     })
 
-    it('prunes this member\'s drafts last kept more than two weeks ago, and nobody else\'s', () => {
-      const now = Date.parse('2026-11-28T00:00:00.000Z')
-      const day = 24 * 60 * 60 * 1000
-      const at = (ms: number) => ({ ...stored, savedAt: new Date(ms).toISOString() })
+    it('lists this member\'s drafts, newest first, and nobody else\'s', () => {
       const local = memory()
-      storeDraft(local, draftKey('m1', { pageId: 'old' }), at(now - (DRAFT_DAYS + 1) * day))
-      storeDraft(local, draftKey('m1', { pageId: 'recent' }), at(now - (DRAFT_DAYS - 1) * day))
-      storeDraft(local, draftKey('m2', { pageId: 'old' }), at(now - (DRAFT_DAYS + 1) * day))
+      storeDraft(local, draftKey('m1', { pageId: 'p1' }), { ...stored, savedAt: '2026-11-01T00:00:00.000Z' })
+      storeDraft(local, draftKey('m1', { type: 'issue', title: 'Plan' }), {
+        ...stored,
+        openedRevisionId: null,
+        draft: { ...opened, type: 'issue', title: 'Plan' },
+        savedAt: '2026-11-02T00:00:00.000Z',
+      })
+      storeDraft(local, draftKey('m2', { pageId: 'p1' }), stored)
+      storeDraft(local, draftKey('m12', { pageId: 'p1' }), stored)
       local.setItem(draftKey('m1', { pageId: 'junk' }), '{')
       local.setItem('unrelated', 'x')
-      expect(staleDrafts(local.map, 'm1', now)).toEqual([draftKey('m1', { pageId: 'old' })])
-      pruneDrafts(local, 'm1', now)
-      expect([...local.map.keys()].sort()).toEqual(
-        [
-          draftKey('m1', { pageId: 'recent' }),
-          draftKey('m1', { pageId: 'junk' }),
-          draftKey('m2', { pageId: 'old' }),
-          'unrelated',
-        ].sort(),
-      )
+      const expected = [
+        {
+          key: draftKey('m1', { type: 'issue', title: 'Plan' }),
+          kind: 'new',
+          type: 'issue',
+          title: 'Plan',
+          savedAt: '2026-11-02T00:00:00.000Z',
+        },
+        { key: draftKey('m1', { pageId: 'p1' }), kind: 'page', type: 'document', title: 'Design', savedAt: '2026-11-01T00:00:00.000Z' },
+      ]
+      expect(memberDrafts(local.map, 'm1')).toEqual(expected)
+      expect(listDrafts(local, 'm1')).toEqual(expected)
+      expect(listDrafts(undefined, 'm1')).toEqual([])
+    })
+
+    it('keeps a draft after a full storage once another is discarded to make room', () => {
+      const local = memory()
+      let room = 1
+      const tight: DraftStorage = {
+        ...local,
+        getItem: (one) => local.getItem(one),
+        removeItem: (one) => {
+          if (local.map.has(one)) room += 1
+          local.removeItem(one)
+        },
+        key: (index) => local.key(index),
+        get length() {
+          return local.length
+        },
+        setItem: (one, value) => {
+          if (!local.map.has(one) && room === 0) throw new Error('quota')
+          if (!local.map.has(one)) room -= 1
+          local.setItem(one, value)
+        },
+      }
+      const other = draftKey('m1', { pageId: 'p2' })
+      expect(storeDraft(tight, other, stored)).toBe(true)
+      expect(storeDraft(tight, key, { ...stored, tabId: 'a' })).toBe(false)
+      expect(listDrafts(tight, 'm1').map((one) => one.key)).toEqual([other])
+      dropDraft(tight, other)
+      expect(storeDraft(tight, key, { ...stored, tabId: 'a' })).toBe(true)
     })
 
     it('names the files a restored draft links but no longer has', () => {
       const local = memory()
       const withFiles = { ...stored, draft: { ...opened, content: 'see ![a.png](alayashiki-file:local-1) and [b](alayashiki-file:f1)' } }
       storeDraft(local, key, withFiles)
-      const found = findDraft({ storage: local, key }, { storage: memory(), key: sessionKey })
+      const found = findDrafts({ storage: local, key }, { storage: memory(), key: sessionKey })
       // Reopened, the screen holds no files: the placeholder is flagged, the uploaded file is not.
-      expect(lostPlaceholders(found!.draft.content, new Map()).map((one) => one.localId)).toEqual(['local-1'])
+      expect(lostPlaceholders(found.offer!.draft.content, new Map()).map((one) => one.localId)).toEqual(['local-1'])
       expect(lostPlaceholders(stored.draft.content, new Map())).toEqual([])
-    })
-
-    it('says a draft over a full storage is not kept, rather than throwing', () => {
-      expect(storeDraft(full(memory()), key, { ...stored, tabId: 'a' })).toBe(false)
     })
   })
 
