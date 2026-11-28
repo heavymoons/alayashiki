@@ -3,7 +3,7 @@
 import Link from 'next/link'
 import { useEffect, useState } from 'react'
 
-import type { Schema } from '@/../amplify/data/resource'
+import type { Schema } from '@/../amplify/data/schema'
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { useT } from '@/lib/locale'

@@ -2,7 +2,7 @@
 
 import Link from 'next/link'
 
-import type { Schema } from '../../amplify/data/resource'
+import type { Schema } from '../../amplify/data/schema'
 import { formatMoment } from './dates'
 import { formatSize } from './list-view'
 import { useLocale, useT } from './locale'
