@@ -36,6 +36,7 @@
   "devDependencies": {
     "@aws-amplify/backend": "^1.22.0",
     "@aws-amplify/backend-cli": "^1.8.2",
+    "@aws-amplify/data-schema": "1.26.3",
     "@aws-crypto/sha256-js": "^5.2.0",
     "@aws-sdk/client-cognito-identity-provider": "^3.1053.0",
     "@aws-sdk/client-dynamodb": "^3.1053.0",

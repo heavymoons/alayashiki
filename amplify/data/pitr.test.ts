@@ -9,7 +9,7 @@ type Resource = { Type: string; Properties: Record<string, unknown> }
 
 /** Every model the schema declares, read from its source the way schema-drift does. */
 const models = () =>
-  [...readFileSync(fileURLToPath(new URL('./resource.ts', import.meta.url)), 'utf8').matchAll(/^ {4}([A-Z][A-Za-z]+): a\s*\n\s*\.model\(/gm)].map(
+  [...readFileSync(fileURLToPath(new URL('./schema.ts', import.meta.url)), 'utf8').matchAll(/^ {4}([A-Z][A-Za-z]+): a\s*\n\s*\.model\(/gm)].map(
     (match) => match[1]!,
   )
 

@@ -3,7 +3,7 @@
 import { useRouter, useSearchParams } from 'next/navigation'
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react'
 
-import type { Schema } from '@/../amplify/data/resource'
+import type { Schema } from '@/../amplify/data/schema'
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { DiffView } from '@/lib/diff-view'

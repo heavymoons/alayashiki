@@ -4,7 +4,7 @@ import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react'
 
-import type { Schema } from '@/../amplify/data/resource'
+import type { Schema } from '@/../amplify/data/schema'
 import { MAX_COMMENT_BYTES } from '@/../amplify/shared/constants'
 import { utf8ByteLength } from '@/../amplify/shared/content'
 import { issueKeyword, normalizeName } from '@/../amplify/shared/keys'

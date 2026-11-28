@@ -24,7 +24,7 @@
  */
 import { useEffect, useRef, useState } from 'react'
 
-import type { Schema } from '@/../amplify/data/resource'
+import type { Schema } from '@/../amplify/data/schema'
 import { MAX_PAGE_FILE_BYTES } from '@/../amplify/shared/constants'
 import { Byline } from './byline-view'
 import { client } from './client'

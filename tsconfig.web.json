@@ -1,0 +1,16 @@
+{
+  "extends": "./tsconfig.json",
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "next-env.d.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    ".amplify",
+    "out",
+    ".next",
+    "src/**/*.test.ts",
+    "src/**/*.test.tsx"
+  ]
+}

@@ -15,7 +15,7 @@ import { DEFINITIONS } from './tables'
  * those in a form worth parsing — so it catches an index added or removed,
  * which is the drift that actually happens.
  */
-const schemaSource = readFileSync(new URL('../data/resource.ts', import.meta.url), 'utf8')
+const schemaSource = readFileSync(new URL('../data/schema.ts', import.meta.url), 'utf8')
 
 /** Every `.name('byX')` inside a `secondaryIndexes` block, per model. */
 const declaredIndexes = (): Map<string, Set<string>> => {
