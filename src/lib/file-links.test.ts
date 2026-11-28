@@ -1,10 +1,20 @@
-import { isValidElement } from 'react'
+import { createElement, isValidElement } from 'react'
 import type { ReactElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 
-import { appendFiles, browserUploadHeaders, fileLinkText, formatSize, linkTargetAt, unconfirmedNotice } from './file-links'
-import { FileLink } from './file-view'
-import { inline } from './markdown'
+import {
+  appendFiles,
+  browserUploadHeaders,
+  fileLinkText,
+  formatSize,
+  isInlineImageType,
+  linkTargetAt,
+  localIdOfHref,
+  unconfirmedNotice,
+} from './file-links'
+import { FileImage, FileLink, QueuedFile, QueuedFilesProvider } from './file-view'
+import { inline, Markdown } from './markdown'
 
 const ID = '0f8fad5b-d9cb-469f-a165-70867728950e'
 
@@ -136,5 +146,88 @@ describe('an upload whose bytes went but could not be confirmed (#208)', () => {
     expect(unconfirmedNotice(template, [{ message: "costs $& and $'" }])).toBe(
       "sent, but confirming failed: costs $& and $'.",
     )
+  })
+})
+
+describe('a picture of a file, drawn (#268)', () => {
+  const elementsOf = (text: string) => inline(text, 'k').filter(isValidElement) as ReactElement<Record<string, unknown>>[]
+
+  it('is the picture of the file, by id, with its alt text and no URL', () => {
+    const nodes = inline(`see ![the screen](alayashiki-file:${ID}) here`, 'k')
+    expect(nodes[0]).toBe('see ')
+    expect(nodes[2]).toBe(' here')
+    const [picture] = elementsOf(`![the screen](alayashiki-file:${ID})`)
+    expect(picture?.type).toBe(FileImage)
+    expect(picture?.props).toEqual({ fileId: ID, alt: 'the screen' })
+  })
+
+  it('shows its alt text while it loads, and puts no URL in the page', () => {
+    const html = renderToStaticMarkup(createElement(Markdown, { text: `![the screen](alayashiki-file:${ID})` }))
+    expect(html).toContain('the screen')
+    expect(html).not.toMatch(/https?:|<img/)
+  })
+
+  it('is the ! and the link it always was for an address, which no page may make a reader fetch', () => {
+    const nodes = inline('![x](https://example.com/a.png)', 'k')
+    expect(nodes[0]).toBe('!')
+    const link = nodes[1] as ReactElement<Record<string, unknown>>
+    expect(link.type).toBe('a')
+    expect(link.props.href).toBe('https://example.com/a.png')
+  })
+
+  it('is text for a scheme that is not drawn, as a link to it was', () => {
+    expect(inline('![x](javascript:alert(1))', 'k')).toEqual(['![x](javascript:alert(1))'])
+    expect(inline('![](alayashiki-file:' + ID + ')', 'k')).toEqual([`![](alayashiki-file:${ID})`])
+  })
+
+  it('leaves ![[…]] the ! and the wiki link it was', () => {
+    const nodes = inline('![[Design]]', 'k')
+    expect(nodes[0]).toBe('!')
+    expect((nodes[1] as ReactElement<Record<string, unknown>>).props['data-keyword']).toBe('design')
+  })
+
+  it('is drawn only for the raster types, never an SVG', () => {
+    expect(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'IMAGE/PNG'].every(isInlineImageType)).toBe(true)
+    expect(['image/svg+xml', 'text/html', 'application/pdf', ''].some(isInlineImageType)).toBe(false)
+  })
+})
+
+describe('a file an editor holds and has not uploaded (#268)', () => {
+  const elementsOf = (text: string) => inline(text, 'k').filter(isValidElement) as ReactElement<Record<string, unknown>>[]
+
+  it('is read as a local id, never as a file of the workspace', () => {
+    expect(linkTargetAt('[a](alayashiki-file:local-1)', 4)).toEqual({ localId: 'local-1', href: 'alayashiki-file:local-1' })
+    expect(localIdOfHref('alayashiki-file:local-')).toBeUndefined()
+    expect(localIdOfHref(`alayashiki-file:${ID}`)).toBeUndefined()
+  })
+
+  it('is the queued file, as a picture or as a name', () => {
+    const [picture, named] = elementsOf('![a.png](alayashiki-file:local-1) [b.pdf](alayashiki-file:local-2)')
+    expect(picture?.type).toBe(QueuedFile)
+    expect(picture?.props).toEqual({ localId: 'local-1', label: 'a.png', image: true })
+    expect(named?.type).toBe(QueuedFile)
+    expect(named?.props).toEqual({ localId: 'local-2', label: 'b.pdf', image: false })
+  })
+
+  it('is a name not attached in a saved body or a version in the history, never a link', () => {
+    const html = renderToStaticMarkup(
+      createElement(Markdown, { text: '![a.png](alayashiki-file:local-1) and [b.pdf](alayashiki-file:local-2)' }),
+    )
+    expect(html).toContain('a.png')
+    expect(html).toContain('b.pdf')
+    expect(html.match(/not attached/g)).toHaveLength(2)
+    expect(html).not.toMatch(/<a |<button|<img/)
+  })
+
+  it('is said to be attached on save in the editor that holds it', () => {
+    const files = new Map([['local-2', new File(['x'], 'b.pdf', { type: 'application/pdf' })]])
+    const html = renderToStaticMarkup(
+      createElement(QueuedFilesProvider, {
+        files,
+        children: createElement(Markdown, { text: '[b.pdf](alayashiki-file:local-2) [c](alayashiki-file:local-3)' }),
+      }),
+    )
+    expect(html).toContain('attached when saved')
+    expect(html).toContain('not attached')
   })
 })

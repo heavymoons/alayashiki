@@ -230,6 +230,7 @@ export const STRINGS = {
     'edit.continueLatest': 'Continue from the latest version',
     'edit.saving': 'Saving…',
     'edit.notHidden': 'Saved. These comments could not be hidden:',
+    'edit.saved': 'Saved.',
     'edit.openPage': 'Open the page',
     'edit.delete': 'Delete this page',
     'edit.deleteWarning':
@@ -239,6 +240,23 @@ export const STRINGS = {
     'edit.nameTaken': 'A document with this title already exists.',
     'edit.templateUnread': 'The template could not be read, so this page starts empty.',
     'edit.openExisting': 'Open it',
+    'edit.filesHint':
+      'Drop or paste files into the body to attach them: pictures (PNG, JPEG, GIF, WebP) are shown in it, other files are linked. They are uploaded when you save — up to 25 MiB each. Every member and their agents can download them, and only an administrator can purge one — never add a secret.',
+    'edit.filesQueued': 'Files to upload to this page when you save: {count}.',
+    'edit.filesLost':
+      'The body links files this screen does not hold — the page was reloaded or the draft restored, and dropped files are not kept across that. Before saving, link each to a file this page already has, remove the link, or drop a file of the same name again.',
+    'edit.lostChoose': 'Choose an attached file',
+    'edit.lostLink': 'Link',
+    'edit.lostRemove': 'Remove the link',
+    'edit.filesUnconfirmed': 'Sent, but not confirmed:',
+    'edit.fileEmpty': '“{name}” is empty, so it was not added.',
+    'edit.fileTooLarge': '“{name}” is over 25 MiB, so it was not added.',
+    'edit.filesOverLimit': 'Adding these files would put the body over its limit, so none was added.',
+    'edit.filesNotSaved':
+      'Nothing was saved, because not every file could be uploaded. The files that did upload are already attached to the page — listed under its files — and linked in this draft. Press Save to try the rest again.',
+    'edit.fileUploadFailed': '“{name}”: {reason}',
+    'edit.filesAfterCreate':
+      'The page was created, but not all of its files are attached yet. Your text and the files still to upload are here; press Save to try again.',
     'page.edit': 'Edit',
     'page.close': 'Close',
     'page.reopen': 'Reopen',
@@ -282,6 +300,8 @@ export const STRINGS = {
     'files.purgeFinish': 'Finish purging',
     'files.purgedName': 'A purged file',
     'files.purgedBy': 'purged by',
+    'files.attachOnSave': 'attached when saved',
+    'files.notAttached': 'not attached — editing the page can fix it',
     'members.verified': 'Email confirmed',
     'members.unverified': 'Not confirmed',
     'members.unverifiedReason':
@@ -520,6 +540,7 @@ export const STRINGS = {
     'edit.continueLatest': '最新版から続ける',
     'edit.saving': '保存中…',
     'edit.notHidden': '保存しました。次のコメントは隠せませんでした：',
+    'edit.saved': '保存しました。',
     'edit.openPage': 'ページを開く',
     'edit.delete': 'このページを削除する',
     'edit.deleteWarning':
@@ -529,6 +550,23 @@ export const STRINGS = {
     'edit.nameTaken': 'このタイトルのドキュメントは、すでにあります。',
     'edit.templateUnread': 'テンプレートを読めなかったため、空のページから始めます。',
     'edit.openExisting': 'それを開く',
+    'edit.filesHint':
+      '本文にファイルをドロップするか貼り付けると添付できます。画像（PNG、JPEG、GIF、WebP）は本文中に表示され、ほかのファイルはリンクになります。アップロードは保存したときで、1つ 25 MiB までです。メンバー全員とそのエージェントがダウンロードでき、消去できるのは管理者だけです。秘密情報は添付しないでください。',
+    'edit.filesQueued': '保存したときにこのページへアップロードするファイル: {count} 件。',
+    'edit.filesLost':
+      '本文が指すファイルのうち、この画面にないものがあります（再読み込みしたか下書きを戻したため。ドロップしたファイルはそれをまたいで残りません）。保存する前に、それぞれをこのページの添付ファイルにつなぐか、リンクを外すか、同じ名前のファイルをもう一度ドロップしてください。',
+    'edit.lostChoose': '添付ファイルを選ぶ',
+    'edit.lostLink': 'つなぐ',
+    'edit.lostRemove': 'リンクを外す',
+    'edit.filesUnconfirmed': '次のファイルは送りましたが、確認できていません:',
+    'edit.fileEmpty': '「{name}」は空なので、追加しませんでした。',
+    'edit.fileTooLarge': '「{name}」は 25 MiB を超えているので、追加しませんでした。',
+    'edit.filesOverLimit': 'これらのファイルを足すと本文が上限を超えるため、どれも追加しませんでした。',
+    'edit.filesNotSaved':
+      'アップロードできなかったファイルがあるため、何も保存していません。アップロードできたファイルはすでにページに添付され（ページのファイル一覧に出ます）、この下書きからリンクされています。保存を押すと、残りをもう一度試します。',
+    'edit.fileUploadFailed': '「{name}」: {reason}',
+    'edit.filesAfterCreate':
+      'ページは作成しましたが、ファイルはまだすべては添付されていません。本文とまだアップロードしていないファイルはここにあります。保存を押すと、もう一度試します。',
     'page.edit': '編集',
     'page.close': '閉じる',
     'page.reopen': '開き直す',
@@ -572,6 +610,8 @@ export const STRINGS = {
     'files.purgeFinish': '消去を終える',
     'files.purgedName': '消去したファイル',
     'files.purgedBy': '消去した人',
+    'files.attachOnSave': '保存時に添付',
+    'files.notAttached': '添付されていません。ページを編集すると直せます',
     'members.verified': 'メール確認済み',
     'members.unverified': '未確認',
     'members.unverifiedReason':

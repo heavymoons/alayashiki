@@ -522,6 +522,21 @@ section h2,
 }
 
 /*
+ * A picture of a page file (#268): no wider than the column, and on a line of
+ * its own; while it loads, its alt text in the quiet colour.
+ */
+.prose .file-image {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0.5rem 0;
+}
+
+.prose .file-image.loading {
+  color: var(--quiet);
+}
+
+/*
  * A Mermaid diagram (#253): fitted to the column, and at actual size scrolled
  * sideways inside it rather than widening the page on a phone.
  */

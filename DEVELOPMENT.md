@@ -461,6 +461,25 @@ row and the URLs.
   a button that requests a URL when clicked; nothing is indexed for it. `/page` lists a page's files
   and uploads from the browser directly to the bucket (`connect-src` already allows
   `https://*.amazonaws.com`).
+- **`![alt](alayashiki-file:<fileId>)` shows a file as a picture** (#268), for PNG, JPEG, GIF and
+  WebP by the stored type, never SVG; anything else, and any failure, falls back to the file's
+  button. The screen asks `fileUrl`, fetches the bytes without credentials and draws them from a
+  `blob:` URL, so no signed URL is put in the body or the DOM (`FileImage` in
+  [file-view.tsx](src/lib/file-view.tsx)). Files dropped or pasted into either editor go in at the
+  caret as `alayashiki-file:local-<id>` placeholders and are uploaded only on save
+  ([editor-files.ts](src/lib/editor-files.ts)), so leaving creates nothing. A save whose uploads
+  partly fail writes nothing, but the files that did upload are already on the page. A new page is
+  created first with every placeholder taken out — no version the server keeps names a file only
+  the tab holds — while the body as written becomes the page's draft; it is then saved again with
+  the ids once every file has landed. If that fails, or the tab is reloaded meanwhile, its edit screen
+  takes over the draft and the remaining files. The draft is in the tab's session storage: if that
+  refuses it, the new-page draft is kept instead and the screen says the draft is not kept; a tab
+  closed outright loses it either way, leaving a page with no broken link and the files that
+  landed listed on it, to be linked again by hand. A file whose bytes went up but could not be
+  confirmed is linked anyway and named after the save, as the page's own upload does. A placeholder
+  with no file behind it (a reload or a restored draft: dropped files do not outlive the page) blocks Save until it is linked to one
+  of the page's files (the same name is suggested), unlinked, or dropped again; one already saved is
+  shown as "not attached", never as a link.
 - **Only an administrator's purge of one file removes bytes** (#231, `purgePageFile`, the
   `purge_file` tool), and no lifecycle rule covers `files/`. Deleting a page keeps its files' rows
   and bytes; `fileUrl` refuses them with `gone:`. A purge first marks the row in one transaction —

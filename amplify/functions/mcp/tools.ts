@@ -417,7 +417,8 @@ const REFUSALS =
 const URLS_ARE_NOT_KEPT =
   'The URL in the answer is a short-lived credential: use it now, and never store it, paste it into a ' +
   'page or a comment, or log it — ask again when you need another. To refer to a file in a body, ' +
-  `write [label](${FILE_LINK_SCHEME}<fileId>); the screen turns that into a link that asks for a fresh URL. `
+  `write [label](${FILE_LINK_SCHEME}<fileId>); the screen turns that into a link that asks for a fresh URL. ` +
+  `A PNG, JPEG, GIF or WebP written as ![alt](${FILE_LINK_SCHEME}<fileId>) is shown inline instead. `
 
 const STATUS = {
   type: 'string',

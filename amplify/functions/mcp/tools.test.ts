@@ -400,6 +400,7 @@ describe('what each tool tells an agent', () => {
         '15 minutes',
         'never store it, paste it into a page or a comment, or log it',
         '[label](alayashiki-file:<fileId>)',
+        '![alt](alayashiki-file:<fileId>)',
         'Only an administrator can purge a file, one at a time',
         'never upload a secret',
         'a file whose bytes were never uploaded is not carried',
@@ -417,6 +418,7 @@ describe('what each tool tells an agent', () => {
         'one an administrator purged',
         'never store it, paste it into a page or a comment, or log it',
         '[label](alayashiki-file:<fileId>)',
+        '![alt](alayashiki-file:<fileId>)',
       ],
     ],
     [

@@ -10,6 +10,7 @@ import {
   createArguments,
   draftKey,
   dropDraft,
+  moveDraft,
   loadDraft,
   sessionDrafts,
   storeDraft,
@@ -17,10 +18,20 @@ import {
   type PageType,
   type StoredDraft,
 } from '@/lib/edit'
+import {
+  attachAfterCreate,
+  handOver,
+  lostPlaceholders,
+  withoutLocalLinks,
+  queueState,
+  type FileFailure,
+  type FileQueue,
+} from '@/lib/editor-files'
 import { GuardedLink, useLeaveGuard } from '@/lib/leave-guard'
 import { useLocale, useT } from '@/lib/locale'
-import { PageEditor } from '@/lib/page-editor'
-import { pageHref, refusalOf } from '@/lib/pages'
+import { FileNotes, PageEditor } from '@/lib/page-editor'
+import { uploadQueuedFile } from '@/lib/page-files'
+import { editHref, pageHref, refusalOf } from '@/lib/pages'
 import { templateSkeleton, templateTitles } from '@/lib/template'
 import { useViewer } from '@/lib/viewer'
 
@@ -65,9 +76,19 @@ const NewPageBody = () => {
   /** The template could not be read, so the page starts empty instead of from it. */
   const [templateUnread, setTemplateUnread] = useState(false)
   const opened = useRef(0)
+  /**
+   * Files dropped into the body (#268), held until Create: the page they are
+   * uploaded to does not exist before then, and leaving creates nothing.
+   */
+  const [queue, setQueue] = useState<FileQueue<File>>(new Map())
+  /** Created, with files whose upload was not confirmed: said before leaving for the page (#269 review). */
+  const [created, setCreated] = useState<{ pageId: string; unconfirmed: FileFailure[] } | null>(null)
 
   const check = base && draft ? checkDraft({ base, draft, summary, creating: true }) : null
-  const release = useLeaveGuard(Boolean(check?.dirty))
+  const pending = draft ? queueState(draft.content, queue).pending : []
+  const release = useLeaveGuard((Boolean(check?.dirty) || pending.length > 0) && created === null)
+  // A link to a file this screen does not hold (a restored draft) is removed or re-dropped first.
+  const canSave = Boolean(check?.canSave) && draft !== null && lostPlaceholders(draft.content, queue).length === 0
 
   useEffect(() => {
     if (!viewer) return
@@ -81,6 +102,8 @@ const NewPageBody = () => {
     setError(null)
     setTaken(null)
     setTemplateUnread(false)
+    setQueue(new Map())
+    setCreated(null)
 
     void (async () => {
       // Starting empty is the fallback either way. A template that is not there
@@ -147,14 +170,17 @@ const NewPageBody = () => {
 
   const create = async (event: React.FormEvent) => {
     event.preventDefault()
-    if (!draft || !check?.canSave || busy) return
+    if (!draft || !canSave || busy) return
     const token = opened.current
     const current = () => opened.current === token
     setBusy(true)
     setError(null)
     setTaken(null)
     try {
-      const { data, errors } = await client.mutations.writePage(createArguments(draft, summary))
+      // Created without its placeholders (#269 re-review): no version the
+      // server keeps names a file only this tab holds, however this stops.
+      const sent = { ...draft, content: withoutLocalLinks(draft.content) }
+      const { data, errors } = await client.mutations.writePage(createArguments(sent, summary))
       if (!current()) return
       if (errors?.length || !data) {
         const message = errors?.[0]?.message ?? 'writePage answered nothing'
@@ -171,9 +197,72 @@ const NewPageBody = () => {
         setTaken({ title: draft.title, pageId: existing.data?.pageId ?? null })
         return
       }
+      if (pending.length === 0) {
+        release()
+        dropDraft(sessionDrafts(), key)
+        router.push(pageHref({ by: 'id', pageId: data.pageId }))
+        return
+      }
+      // The page exists now, so its files can be uploaded to it, and the body
+      // saved once more with their ids (#268). Whatever happens from here, the
+      // page is not created again: a failure carries on on its edit screen.
+      const created: Fields = { ...sent, status: 'active' }
+      // The body as written, placeholders and all, becomes the page's draft
+      // the moment the page exists, before any upload, so that a reload from
+      // here on reopens it on the page's edit screen, where what landed can be
+      // linked and the rest dropped again. It is in this tab's session
+      // storage: a tab closed outright loses it, as every draft here.
+      //
+      // Moved, not copied then dropped: if the storage refuses the new copy,
+      // the new-page draft is left as it was and the screen says the draft is
+      // not kept, rather than losing both (#269 review).
+      const keep = (content: string) =>
+        moveDraft(sessionDrafts(), key, draftKey({ pageId: data.pageId }), {
+          openedRevisionId: data.revisionId,
+          base: created,
+          draft: { ...created, content },
+          summary: '',
+          resolves: [],
+          savedAt: new Date().toISOString(),
+        })
+      let kept = keep(draft.content)
+      if (!kept) setUnkept(true)
+      const outcome = await attachAfterCreate({
+        pageId: data.pageId,
+        revisionId: data.revisionId,
+        fields: created,
+        content: draft.content,
+        queue: new Map(pending),
+        upload: (file) =>
+          uploadQueuedFile(data.pageId, file, { uploadFailed: t('files.uploadFailed'), unconfirmed: t('files.unconfirmed') }),
+        edit: async (edit) => {
+          const saved = await client.mutations.writePage(edit)
+          if (saved.errors?.length || !saved.data) {
+            console.error('writePage with the new page’s files failed', saved.errors)
+            return saved.errors?.[0]?.message ?? 'writePage answered nothing'
+          }
+          return null
+        },
+      })
+      if (!current()) return
       release()
-      dropDraft(sessionDrafts(), key)
-      router.push(pageHref({ by: 'id', pageId: data.pageId }))
+      if (outcome.kind === 'done') {
+        // Saved in full: neither draft is needed, and the new-page one would
+        // offer to create the page a second time.
+        dropDraft(sessionDrafts(), key)
+        dropDraft(sessionDrafts(), draftKey({ pageId: data.pageId }))
+        if (outcome.unconfirmed.length > 0) setCreated({ pageId: data.pageId, unconfirmed: outcome.unconfirmed })
+        else router.push(pageHref({ by: 'id', pageId: data.pageId }))
+        return
+      }
+      // The draft now holds the ids that landed; the files left go in memory,
+      // which only this tab's navigation keeps. Until the page's draft is
+      // kept, the new-page one stays as the copy a reload can still offer.
+      const { handover } = outcome
+      kept = keep(handover.content) || kept
+      if (kept) dropDraft(sessionDrafts(), key)
+      handOver(handover)
+      router.push(editHref(data.pageId))
     } catch (cause) {
       console.error('writePage threw', cause)
       if (current()) setError(cause instanceof Error ? cause.message : 'writePage failed')
@@ -197,6 +286,16 @@ const NewPageBody = () => {
     return (
       <Chrome title={heading} wide>
         <p className="hint">{t('common.loading')}</p>
+      </Chrome>
+    )
+  }
+
+  if (created) {
+    return (
+      <Chrome title={heading} wide>
+        <p>{t('edit.saved')}</p>
+        <FileNotes lead={t('edit.filesUnconfirmed')} notes={created.unconfirmed} />
+        <GuardedLink href={pageHref({ by: 'id', pageId: created.pageId })}>{t('edit.openPage')}</GuardedLink>
       </Chrome>
     )
   }
@@ -227,6 +326,11 @@ const NewPageBody = () => {
           check={check}
           showStatus={false}
           disabled={busy || Boolean(offer)}
+          files={queue}
+          onAddFiles={(content, added) => {
+            setDraft({ ...draft, content })
+            setQueue((before) => new Map([...before, ...added]))
+          }}
         />
         {taken ? (
           <p className="error">
@@ -237,7 +341,7 @@ const NewPageBody = () => {
           </p>
         ) : null}
         {error ? <p className="error">{error}</p> : null}
-        <button type="submit" disabled={busy || !check.canSave || Boolean(offer)}>
+        <button type="submit" disabled={busy || !canSave || Boolean(offer)}>
           {busy ? t('edit.saving') : t('edit.create')}
         </button>
       </form>

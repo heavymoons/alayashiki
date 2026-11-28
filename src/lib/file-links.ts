@@ -10,15 +10,39 @@ import { FILE_LINK_SCHEME, fileIdOfHref } from '../../amplify/shared/files'
 export { fileIdOfHref }
 
 /**
+ * A file dropped or pasted into an editor and not yet uploaded (#268):
+ * `alayashiki-file:local-<id>`, where the id names a `File` the editor holds
+ * and nothing on the server.
+ *
+ * It is a body's text like any other until the save that uploads the file
+ * swaps it for the real id, so it can be typed over, cut and pasted, and
+ * deleted. Not a UUID by construction — the prefix sees to that — so
+ * `fileIdOfHref` never mistakes one for a file of the workspace, and a body
+ * saved with one still in it (a new page whose uploads failed, a tab reloaded
+ * with the files gone) names no file: it is drawn as a name that was never
+ * attached, not as a link that fails.
+ */
+export const LOCAL_FILE_PREFIX = 'local-'
+
+const LOCAL_ID = /^local-[0-9a-z-]{1,64}$/i
+
+/** The local id a link's target names, or undefined when it names none. */
+export const localIdOfHref = (href: string): string | undefined => {
+  if (!href.startsWith(FILE_LINK_SCHEME)) return undefined
+  const id = href.slice(FILE_LINK_SCHEME.length)
+  return LOCAL_ID.test(id) ? id : undefined
+}
+
+/**
  * The target of `[label](target)` starting at `from`, up to the first `)`, or
  * nothing when a space or the end comes first — the rule `[label](https://…)`
  * has always been read by — and only when it is a link this screen draws:
- * http(s), or a file of this workspace.
+ * http(s), a file of this workspace, or a file an editor holds (#268).
  */
 export const linkTargetAt = (
   text: string,
   from: number,
-): { href: string } | { fileId: string; href: string } | undefined => {
+): { href: string } | { fileId: string; href: string } | { localId: string; href: string } | undefined => {
   let to = from
   while (to < text.length) {
     const char = text[to]!
@@ -30,8 +54,24 @@ export const linkTargetAt = (
   const href = text.slice(from, to)
   if (href.startsWith('https://') || href.startsWith('http://')) return { href }
   const fileId = fileIdOfHref(href)
-  return fileId ? { fileId, href } : undefined
+  if (fileId) return { fileId, href }
+  const localId = localIdOfHref(href)
+  return localId ? { localId, href } : undefined
 }
+
+/**
+ * The types a body's `![alt](alayashiki-file:<id>)` is drawn as a picture for
+ * (#268); anything else is drawn as the file's link.
+ *
+ * The four raster formats every browser decodes, and not SVG: an SVG is a
+ * document, scripts and links and all, and although an `<img>` runs none of
+ * it, the type is the uploader's claim and never checked against the bytes —
+ * so the list is of what is harmless to decode even when the claim is false.
+ */
+export const INLINE_IMAGE_TYPES: ReadonlySet<string> = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
+
+export const isInlineImageType = (contentType: string): boolean =>
+  INLINE_IMAGE_TYPES.has(contentType.trim().toLowerCase())
 
 /** A size as a person reads it: bytes, then KiB and MiB with one decimal. */
 export const formatSize = (bytes: number): string => {
@@ -59,9 +99,12 @@ export const browserUploadHeaders = (
       .map((header) => [header.name, header.value]),
   )
 
+/** A file's name as a link's label: brackets and line breaks would end it early. */
+export const fileLabel = (name: string): string => name.replace(/[[\]\n]/g, ' ')
+
 /** The body text that links a file, for a reader to paste into a page. */
 export const fileLinkText = (name: string, fileId: string): string =>
-  `[${name.replace(/[[\]\n]/g, ' ')}](${FILE_LINK_SCHEME}${fileId})`
+  `[${fileLabel(name)}](${FILE_LINK_SCHEME}${fileId})`
 
 /**
  * The files already listed, then those of the next page that are not among

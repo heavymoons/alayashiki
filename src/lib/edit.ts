@@ -335,6 +335,17 @@ export const dropDraft = (storage: DraftStorage | undefined, key: string): void 
   }
 }
 
+/**
+ * Keeps a draft under a new key and only then drops the old one, so that a
+ * write the storage refuses — full, or switched off — leaves the old copy
+ * rather than none. Whether the new one is kept.
+ */
+export const moveDraft = (storage: DraftStorage | undefined, from: string, to: string, draft: StoredDraft): boolean => {
+  if (!storeDraft(storage, to, draft)) return false
+  dropDraft(storage, from)
+  return true
+}
+
 /** Where the edit screen stands once a stored draft is taken back. */
 export type Restored = {
   base: Fields

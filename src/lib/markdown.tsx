@@ -15,7 +15,7 @@ import { issueKeyword, normalizeName } from '../../amplify/shared/keys'
 import { isMermaidInfo } from './diagram'
 import { MermaidDiagram } from './diagram-view'
 import { linkTargetAt } from './file-links'
-import { FileLink } from './file-view'
+import { FileImage, FileLink, QueuedFile } from './file-view'
 // A link in a preview leaves the edit it previews: it asks first, as the header does.
 import { GuardedLink as Link } from './leave-guard'
 import { pageHref } from './pages'
@@ -198,6 +198,31 @@ export const inline = (
       }
     }
 
+    // ![alt](alayashiki-file:<id>), a picture of a file of this workspace
+    // (#268) — and only that: `![alt](https://…)` is the `!` and the link it
+    // always was, so no page can make a reader's browser fetch an address
+    // somebody wrote. Before the other rules, which would take the `[` alone.
+    if (char === '!' && text[at + 1] === '[') {
+      const close = nextClose(at + 2)
+      if (close > at + 2 && text[close + 1] === '(') {
+        const target = linkTargetAt(text, close + 2)
+        if (target !== undefined && ('fileId' in target || 'localId' in target)) {
+          const alt = text.slice(at + 2, close)
+          flush()
+          nodes.push(
+            'fileId' in target ? (
+              <FileImage key={`${key}-${index}`} fileId={target.fileId} alt={alt} />
+            ) : (
+              <QueuedFile key={`${key}-${index}`} localId={target.localId} label={alt} image />
+            ),
+          )
+          index += 1
+          at = close + 2 + target.href.length + 1
+          continue
+        }
+      }
+    }
+
     // [[target|label]], before [label](href) — which would otherwise take the
     // first `[` as the start of a label.
     if (char === '[') {
@@ -258,6 +283,10 @@ export const inline = (
               // download URL when pressed. The body holds the id and never a
               // URL, and none is put in the page before the press.
               <FileLink key={`${key}-${index}`} fileId={target.fileId} label={text.slice(at + 1, close)} />
+            ) : 'localId' in target ? (
+              // A file an editor holds and uploads on save (#268): its name,
+              // never a link, since no file of that id exists to link to.
+              <QueuedFile key={`${key}-${index}`} localId={target.localId} label={text.slice(at + 1, close)} image={false} />
             ) : (
               // Only http(s) reaches here, which is what keeps `javascript:`
               // from ever becoming a link.
