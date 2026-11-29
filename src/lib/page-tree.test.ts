@@ -6,6 +6,13 @@ const page = (title: string, overrides: Partial<TreePage> = {}): TreePage => ({
 })
 
 describe('page title tree', () => {
+  it('shows standalone active documents as root pages', () => {
+    expect(pageTree([page('Projects'), page('Notes'), page('Hidden', { status: 'inactive' })])).toEqual([
+      { name: 'Notes', title: 'Notes', pageId: 'Notes', children: [] },
+      { name: 'Projects', title: 'Projects', pageId: 'Projects', children: [] },
+    ])
+  })
+
   it('groups slash titles even when the parent page does not exist', () => {
     expect(pageTree([page('プロジェクト/alayashiki/設計')])).toEqual([
       { name: 'プロジェクト', title: 'プロジェクト', pageId: undefined, children: [

@@ -14,7 +14,7 @@ export const pageTree = (pages: readonly TreePage[]): TreeNode[] => {
     // must also split segments when deriving the tree.
     const parts = page.title.split(/[\/／]/)
     // Empty path segments are literal titles, not hierarchy boundaries.
-    if (parts.length < 2 || parts.some((part) => part.trim() === '')) continue
+    if (parts.some((part) => part.trim() === '')) continue
     let parent = root
     let title = ''
     for (const name of parts) {
