@@ -12,6 +12,8 @@ describe('currentSection', () => {
     expect(at('/page?title=Home')).toBe('home')
     expect(at('/page?title=%20home%20')).toBe('home')
     expect(at('/page?title=HOME')).toBe('home')
+    expect(at('/page/Home')).toBe('home')
+    expect(at('/page/%20HOME%20')).toBe('home')
   })
 
   it('is Pages for every other page, for the screens around one, and for the listings', () => {

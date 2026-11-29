@@ -19,6 +19,11 @@ const HOME_TITLE = 'Home'
 const PAGES_PATHS = ['/pages', '/page', '/keywords']
 
 export const currentSection = (path: string, params: URLSearchParams): NavSection => {
+  if (/^\/page\/[^/]+$/.test(path)) {
+    try {
+      if (normalizeName(decodeURIComponent(path.slice(6))) === normalizeName(HOME_TITLE)) return 'home'
+    } catch { /* A malformed URL is not Home. */ }
+  }
   if (path === '/page') {
     const title = params.get('title')
     if (title !== null && normalizeName(title) === normalizeName(HOME_TITLE)) return 'home'

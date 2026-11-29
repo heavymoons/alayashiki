@@ -9,6 +9,7 @@ import { listViewSearch, readListView, titleSearchHref, type List } from './list
 import { useT } from './locale'
 import { currentSideEntry, type SideEntry } from './nav'
 import { newPageHref, pageHref } from './pages'
+import { PageTree } from './page-tree-view'
 
 /**
  * The side bar a wide window has room for (#249): a way to find a page by its
@@ -115,6 +116,8 @@ const SideBody = ({ current, term }: { current: SideEntry | null; term: string }
           </li>
         </ul>
       </nav>
+
+      <PageTree />
 
       <ul className="side-list side-new">
         <li>

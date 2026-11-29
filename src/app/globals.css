@@ -1405,6 +1405,12 @@ button.link.missing {
   padding-top: 0.75rem;
 }
 
+.side-tree summary { cursor: pointer; overflow-wrap: anywhere; }
+.side-tree ul { list-style: none; padding-left: 1rem; margin: 0.25rem 0; }
+.side-tree li { margin: 0.25rem 0; overflow-wrap: anywhere; }
+.side-tree a { color: var(--ink); }
+.side-tree .hint { margin: 0.4rem 0; }
+
 /* The related pages: a plain list of names to follow, one per line. */
 .link-list {
   list-style: none;

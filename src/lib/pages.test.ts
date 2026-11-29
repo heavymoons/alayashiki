@@ -16,7 +16,8 @@ import {
 /** A link as the browser follows it: parsed against an origin, then read back. */
 const follow = (href: string) => {
   const url = new URL(href, 'https://example.com')
-  return { pathname: url.pathname, address: readAddress(url.searchParams) }
+  const parts = url.pathname.startsWith('/page/') ? url.pathname.slice(6).split('/').map(decodeURIComponent) : undefined
+  return { pathname: url.pathname, address: parts ? { by: 'title', title: parts.join('/') } : readAddress(url.searchParams) }
 }
 
 describe('naming a page in a URL', () => {
@@ -38,11 +39,16 @@ describe('naming a page in a URL', () => {
     ]) {
       const href = pageHref({ by: 'title', title })
       const { pathname, address } = follow(href)
-      // The path never changes, which is what keeps `.` and `..` from being
-      // normalised into somewhere else.
-      expect(pathname, title).toBe('/page')
+      expect(pathname.startsWith('/page'), title).toBe(true)
       expect(address, title).toEqual({ by: 'title', title })
     }
+  })
+
+  it('uses readable paths without route collisions or path-normalized names', () => {
+    expect(pageHref({ by: 'title', title: 'プロジェクト/alayashiki' })).toBe('/page/%E3%83%97%E3%83%AD%E3%82%B8%E3%82%A7%E3%82%AF%E3%83%88/alayashiki')
+    expect(pageHref({ by: 'title', title: 'new' })).toBe('/page?title=new')
+    expect(pageHref({ by: 'title', title: 'edit/child' })).toBe('/page?title=edit%2Fchild')
+    expect(pageHref({ by: 'title', title: 'a/../b' })).toBe('/page?title=a%2F..%2Fb')
   })
 
   it('carries an issue number and a page id', () => {
