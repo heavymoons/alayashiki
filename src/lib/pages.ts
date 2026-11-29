@@ -4,11 +4,9 @@
  * No React and no network, so that the addressing can be tested without a
  * browser — the rules here are the ones a wrong guess would break quietly.
  *
- * **A page is named in the query, never in the path.** `.` and `..` are titles a
- * document may have, and `/page/.` or `/page/..` is normalised by the URL
- * parser into `/page/` or `/` before anything here sees it; encoding does not
- * help, because `encodeURIComponent('.')` is `.`. `URLSearchParams` carries
- * every title there is, those two included, and gives it back unchanged.
+ * Ordinary document titles are readable paths. Titles that collide with
+ * routes or browser path normalisation retain a query address so existing
+ * documents remain accessible without changing their names.
  *
  * **A listing, a feed or a history links by `pageId`.** A document's title
  * leaves it when the document is deleted, so a title link to a deleted page
@@ -25,6 +23,14 @@ export type PageAddress =
 
 /** The page screen for one page. */
 export const pageHref = (address: PageAddress): string => {
+  if (address.by === 'title') {
+    const parts = address.title.split('/')
+    const reserved = ['new', 'edit', 'history']
+    if (
+      !reserved.includes(parts[0]!) &&
+      parts.every((part) => part !== '' && part !== '.' && part !== '..')
+    ) return `/page/${parts.map(encodeURIComponent).join('/')}`
+  }
   const params = new URLSearchParams()
   if (address.by === 'title') params.set('title', address.title)
   else if (address.by === 'issue') params.set('issue', String(address.issueNumber))

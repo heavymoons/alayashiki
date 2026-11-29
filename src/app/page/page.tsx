@@ -1,7 +1,7 @@
 'use client'
 
 import Link from 'next/link'
-import { useSearchParams } from 'next/navigation'
+import { useParams, useSearchParams } from 'next/navigation'
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react'
 
 import type { Schema } from '@/../amplify/data/schema'
@@ -71,8 +71,13 @@ const PageBody = () => {
   const t = useT()
   const locale = useLocale()
   const params = useSearchParams()
+  const pathParams = useParams<{ title?: string[] }>()
   const query = params.toString()
-  const address = useMemo(() => readAddress(new URLSearchParams(query)), [query])
+  const title = pathParams.title?.join('/')
+  const address = useMemo(
+    () => title !== undefined ? { by: 'title' as const, title } : readAddress(new URLSearchParams(query)),
+    [query, title],
+  )
 
   const [view, setView] = useState<View | null>(null)
   const [failure, setFailure] = useState<Failure | null>(null)

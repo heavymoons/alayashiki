@@ -57,6 +57,8 @@ export async function middleware(request: NextRequest) {
 
 export const config = {
   matcher: [
+    // Page titles may end in an image extension; those URLs are private too.
+    '/page/:path*',
     /*
      * Everything except the front door, Next's own assets, the files a
      * browser asks for on its own, and the diagram frame (#253): static files

@@ -23,6 +23,7 @@ import {
   type PageType,
 } from '@/lib/list-view'
 import { newPageHref } from '@/lib/pages'
+import { PageTree } from '@/lib/page-tree-view'
 import { readUntilFound } from '@/lib/read-until-found'
 import { unwrap, useListing, type Fetcher } from '@/lib/use-listing'
 import { useViewer } from '@/lib/viewer'
@@ -171,6 +172,7 @@ const PagesBody = () => {
         </>
       }
     >
+      <div className="narrow-only"><PageTree /></div>
       <div className="tabbar">
         <div className="tabs" role="tablist" aria-label={t('pages.lists')}>
           {TABS.map((tab, index) => (
