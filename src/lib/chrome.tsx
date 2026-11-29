@@ -102,12 +102,14 @@ const SectionLinks = ({ current }: { current: NavSection }) => {
 
 export const Chrome = ({
   title,
+  titleIcon,
   wide,
   reading,
   actions,
   children,
 }: {
   title: string
+  titleIcon?: ReactNode
   /** Screens whose content is a table or a tree, rather than prose. */
   wide?: boolean
   /** A page read with what it links to beside it, where the window is wide enough for both. */
@@ -203,7 +205,7 @@ export const Chrome = ({
           className={['shell', wide || reading ? 'wide' : '', reading ? 'reading' : ''].filter(Boolean).join(' ')}
         >
           <div className="heading">
-            <h1>{title}</h1>
+            <h1>{titleIcon}{title}</h1>
             {actions ? <div className="actions">{actions}</div> : null}
           </div>
           {children}
