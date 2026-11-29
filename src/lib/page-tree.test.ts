@@ -23,14 +23,19 @@ describe('page title tree', () => {
     ])
   })
 
-  it('links a real parent page, and excludes inactive pages, issues and empty segments', () => {
+  it('links a real parent page, excludes inactive pages and issues, and retains literal titles', () => {
     const tree = pageTree([
       page('A'), page('A/B'), page('A/hidden', { status: 'inactive' }),
-      page('A/issue', { type: 'issue' }), page('A//literal'), page('/literal'),
+      page('A/issue', { type: 'issue' }), page('A//literal'), page('/literal'), page('A/'),
     ])
-    expect(tree).toEqual([{ name: 'A', title: 'A', pageId: 'A', children: [
-      { name: 'B', title: 'A/B', pageId: 'A/B', children: [] },
-    ] }])
+    expect(tree).toEqual([
+      { name: '/literal', title: '/literal', pageId: '/literal', children: [] },
+      { name: 'A', title: 'A', pageId: 'A', children: [
+        { name: 'B', title: 'A/B', pageId: 'A/B', children: [] },
+      ] },
+      { name: 'A/', title: 'A/', pageId: 'A/', children: [] },
+      { name: 'A//literal', title: 'A//literal', pageId: 'A//literal', children: [] },
+    ])
   })
 
   it('merges case and width variants using actual page titles and ids', () => {
