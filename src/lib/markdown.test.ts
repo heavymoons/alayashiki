@@ -142,43 +142,33 @@ describe('links into the workspace', () => {
       'Results:\n\n| a | b |\n|:-:|--|\n| [[G|g]] | #24 |\n\n## [[H]]',
       '- [ ] write [[Design]] for #25\n- [x] done',
       '[[a`b]] and <b>[[html]]</b> #26',
+      '> ~~~\n> [[example]]\n> ~~~\n[[outside]]',
+      '| col |\n| --- |\n| `[[a|b]]` |',
+      '[see #12](https://e.com)',
+      '[go to [[x]]](https://e.com)',
+      '[[a]](https://e.com)',
+      '[[a *b* c]]',
+      'para\n\n    [[indented]]',
+      '`a\n\n[[x]]`',
+      '&#35;12',
     ]
     for (const body of corpus) {
       expect(new Set(drawn(body)), JSON.stringify(body)).toEqual(new Set(extractKeywords(body)))
     }
   })
 
-  /**
-   * Where the two still part, written down so that each is a decision rather
-   * than a surprise. The index reads the raw body, leaving out fences and code
-   * spans by its own rule (`wikitext.ts`); the drawing reads the text GFM
-   * leaves once it has read everything else. Each of these is a body somebody
-   * is unlikely to write, and the index is not changed to suit the drawing.
-   */
-  it('parts from the index only where it says it does', () => {
-    const divergences: [string, string[], string[]][] = [
-      // Inside an external link's label: a link cannot hold a second one.
-      ['[see #12](https://e.com)', [], ['#12']],
-      ['[go to [[x]]](https://e.com)', [], ['x']],
-      // GFM reads this as a link labelled `[a]`, which then holds the [[a]].
-      ['[[a]](https://e.com)', [], ['a']],
-      // GFM's emphasis inside [[...]] cuts the text it would be read from.
-      ['[[a *b* c]]', [], ['a *b* c']],
-      // An indented code block: code to GFM, text to the index, which knows only fences.
-      ['para\n\n    [[indented]]', [], ['indented']],
-      // A code span the index carries across a blank line; GFM's end at the paragraph.
-      ['`a\n\n[[x]]`', ['x'], []],
-      // A character reference: the index reads `&#35;12` as `#35`, the drawing as the `#12` it shows.
-      ['&#35;12', ['#12'], ['#35']],
-    ]
-    for (const [body, rendered, indexed] of divergences) {
-      expect(drawn(body), JSON.stringify(body)).toEqual(rendered)
-      expect(extractKeywords(body), JSON.stringify(body)).toEqual(indexed)
-    }
-  })
+
 })
 
 describe('GFM, as a reader gets it', () => {
+  it('keeps URLs and Markdown punctuation inside wiki links', () => {
+    for (const title of ['url:https://example.com/x', 'ishinao@example.com', '2*3*4', 'a~~b~~']) {
+      const body = `[[${title}]]`
+      expect(drawn(body)).toEqual([title])
+      expect(extractKeywords(body)).toEqual([title])
+    }
+  })
+
   it('nests lists, unordered and ordered, at any depth (#288)', () => {
     const html = htmlOf('- one\n  - two\n    1. three\n    2. four\n- five')
     expect(html).toMatch(/<ul>\s*<li>one\s*<ul>\s*<li>two\s*<ol>\s*<li>three<\/li>\s*<li>four<\/li>\s*<\/ol>\s*<\/li>\s*<\/ul>\s*<\/li>\s*<li>five<\/li>\s*<\/ul>/)

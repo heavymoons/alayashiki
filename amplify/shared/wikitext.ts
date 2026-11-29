@@ -11,71 +11,18 @@
  * the syntax rather than uses it, and a convention page explaining how to write
  * `[[...]]` would otherwise fill the index with its own examples.
  */
+import { unified } from 'unified'
+import remarkParse from 'remark-parse'
+import remarkGfm from 'remark-gfm'
+import { wikiLinkAt, issueAt, maskWikiLinks } from './markdown-links'
+
 import { MAX_KEYWORDS_PER_PAGE, MAX_NAME_BYTES } from './constants'
 import { utf8ByteLength } from './content'
-import { issueKeyword, normalizeName } from './keys'
+import { issueKeyword } from './keys'
 
-/**
- * A fence opens a block when it starts a line, after at most three spaces, and
- * the block ends at a fence of the same character at least as long — the
- * CommonMark rule. An unclosed fence runs to the end of the body, as it renders.
- */
-const FENCE = /^ {0,3}(`{3,}|~{3,})/
+const parser = unified().use(remarkParse).use(remarkGfm, { singleTilde: false })
 
-/** Replaces every character but a newline, so what follows stays where it was. */
-const blank = (text: string): string => text.replace(/[^\n]/g, ' ')
-
-const withoutFencedBlocks = (content: string): string => {
-  const lines = content.split('\n')
-  let open: { char: string; length: number } | undefined
-  return lines
-    .map((line) => {
-      const fence = FENCE.exec(line)
-      if (open) {
-        if (fence && fence[1]![0] === open.char && fence[1]!.length >= open.length) {
-          // A closing fence carries nothing after it but spaces.
-          if (line.slice(fence[0].length).trim() === '') open = undefined
-        }
-        return blank(line)
-      }
-      if (fence) {
-        open = { char: fence[1]![0]!, length: fence[1]!.length }
-        return blank(line)
-      }
-      return line
-    })
-    .join('\n')
-}
-
-/**
- * Inline code: a run of backticks, closed by the next run of exactly the same
- * length. A run that is never closed is literal backticks, as it renders.
- */
-const withoutCodeSpans = (content: string): string => {
-  let out = ''
-  let at = 0
-  const runs = /`+/g
-  let match: RegExpExecArray | null
-  while ((match = runs.exec(content)) !== null) {
-    const opener = match[0]
-    const from = match.index
-    let closer: RegExpExecArray | null
-    let closedAt = -1
-    const rest = /`+/g
-    rest.lastIndex = from + opener.length
-    while ((closer = rest.exec(content)) !== null) {
-      if (closer[0].length === opener.length) {
-        closedAt = closer.index + closer[0].length
-        break
-      }
-    }
-    if (closedAt < 0) continue
-    out += content.slice(at, from) + blank(content.slice(from, closedAt))
-    at = closedAt
-    runs.lastIndex = closedAt
-  }
-  return out + content.slice(at)
-}
+type MdNode = { type: string; value?: string; children?: MdNode[] }
 
 /** `[[target]]` or `[[target|label]]`, on one line, with no brackets inside. */
 const WIKI_LINK = /\[\[([^[\]\n]+?)\]\]/g
@@ -88,17 +35,6 @@ const ONE_LINK = new RegExp(`^${WIKI_LINK.source}$`)
 export const isOneLink = (text: string): boolean => ONE_LINK.test(text)
 
 /**
- * `#12`, where it is a reference and not something else that contains `#`.
- *
- * Not after a letter, a digit or `/` — which leaves out `page#12`, `x.html#12`
- * and `/#12` in a URL — and not a heading's `# 1`, since the digit has to
- * follow the `#` directly. At most nine digits: a longer run of digits is a
- * colour, a hash or an id rather than an issue anybody filed, and indexing it
- * would only crowd the hundred keywords a page may have.
- */
-const ISSUE_REFERENCE = /(?<![A-Za-z0-9/])#([0-9]{1,9})(?![0-9])/g
-
-/**
  * Every keyword the body declares, normalised, once each, in the order first
  * written.
  *
@@ -109,24 +45,38 @@ const ISSUE_REFERENCE = /(?<![A-Za-z0-9/])#([0-9]{1,9})(?![0-9])/g
  * zeros, and `#0` is nothing, because no issue has it.
  */
 export const extractKeywords = (content: string): string[] => {
-  const readable = withoutCodeSpans(withoutFencedBlocks(content))
-  const found: string[] = []
-  const seen = new Set<string>()
-  const add = (keyword: string) => {
-    if (keyword === '' || seen.has(keyword)) return
-    seen.add(keyword)
-    found.push(keyword)
+  if (!content.includes('[[') && !content.includes('#')) return []
+  const { masked, restore } = maskWikiLinks(content)
+  const tree = parser.parse(masked) as MdNode
+  const links: string[] = []
+  const issues: string[] = []
+  const pending = [tree]
+  while (pending.length) {
+    const node = pending.pop()!
+    if (node.type === 'link' || node.type === 'linkReference') continue
+    if (node.type === 'text' || node.type === 'html') {
+      const value = restore(node.value ?? '')
+      for (let at = 0; at < value.length;) {
+        const link = value[at] === '[' ? wikiLinkAt(value, at) : undefined
+        if (link) {
+          links.push(link.keyword)
+          at = link.end
+          continue
+        }
+        const issue = value[at] === '#' ? issueAt(value, at) : undefined
+        if (issue) {
+          issues.push(issueKeyword(issue.issueNumber))
+          at = issue.end
+          continue
+        }
+        at += 1
+      }
+    }
+    const children = node.children ?? []
+    for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]!)
   }
+  const found = [...new Set([...links, ...issues])]
 
-  for (const link of readable.matchAll(WIKI_LINK)) {
-    add(normalizeName(link[1]!.split('|')[0]!))
-  }
-  // A link's own text is a keyword, not a place to look for references.
-  const outsideLinks = readable.replace(WIKI_LINK, (link) => blank(link))
-  for (const reference of outsideLinks.matchAll(ISSUE_REFERENCE)) {
-    const issueNumber = Number(reference[1])
-    if (issueNumber > 0) add(issueKeyword(issueNumber))
-  }
   return found
 }
 
