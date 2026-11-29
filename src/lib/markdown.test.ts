@@ -161,6 +161,14 @@ describe('links into the workspace', () => {
 })
 
 describe('GFM, as a reader gets it', () => {
+  it('keeps URLs and Markdown punctuation inside wiki links', () => {
+    for (const title of ['url:https://example.com/x', 'ishinao@example.com', '2*3*4', 'a~~b~~']) {
+      const body = `[[${title}]]`
+      expect(drawn(body)).toEqual([title])
+      expect(extractKeywords(body)).toEqual([title])
+    }
+  })
+
   it('nests lists, unordered and ordered, at any depth (#288)', () => {
     const html = htmlOf('- one\n  - two\n    1. three\n    2. four\n- five')
     expect(html).toMatch(/<ul>\s*<li>one\s*<ul>\s*<li>two\s*<ol>\s*<li>three<\/li>\s*<li>four<\/li>\s*<\/ol>\s*<\/li>\s*<\/ul>\s*<\/li>\s*<li>five<\/li>\s*<\/ul>/)

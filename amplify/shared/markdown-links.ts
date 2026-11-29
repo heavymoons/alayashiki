@@ -76,21 +76,31 @@ export const unusedStandIn = (text: string): string => {
   return String.fromCharCode(code)
 }
 
-/** `text` with every `|` inside a `[[...]]` swapped for `standIn`, and nothing else moved. */
-export const maskLinkBars = (text: string, standIn: string): string => {
+/** Protect wiki-link contents from GFM syntax while preserving source offsets. */
+export const maskWikiLinks = (text: string): { masked: string; restore: (value: string) => string } => {
+  const chars = '|*_~:/@.'
+  let used = text
+  const substitutions = new Map<string, string>()
+  for (const char of chars) {
+    const marker = unusedStandIn(used)
+    substitutions.set(char, marker)
+    used += marker
+  }
   let out = ''
   let from = 0
   let at = text.indexOf('[[')
   while (at !== -1) {
     const link = wikiLinkAt(text, at)
     if (link) {
-      out += text.slice(from, at) + text.slice(at, link.end).replaceAll('|', standIn)
+      const segment = text.slice(at, link.end).replace(/[|*_~:\/@.]/g, (char) => substitutions.get(char)!)
+      out += text.slice(from, at) + segment
       from = link.end
       at = text.indexOf('[[', link.end)
-    } else {
-      at = text.indexOf('[[', at + 1)
-    }
+    } else at = text.indexOf('[[', at + 1)
   }
-  return out + text.slice(from)
+  const reverse = new Map([...substitutions].map(([char, marker]) => [marker, char]))
+  return {
+    masked: out + text.slice(from),
+    restore: (value) => [...value].map((char) => reverse.get(char) ?? char).join(''),
+  }
 }
-

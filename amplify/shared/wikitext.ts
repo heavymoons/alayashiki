@@ -14,11 +14,13 @@
 import { unified } from 'unified'
 import remarkParse from 'remark-parse'
 import remarkGfm from 'remark-gfm'
-import { wikiLinkAt, issueAt, unusedStandIn, maskLinkBars } from './markdown-links'
+import { wikiLinkAt, issueAt, maskWikiLinks } from './markdown-links'
 
 import { MAX_KEYWORDS_PER_PAGE, MAX_NAME_BYTES } from './constants'
 import { utf8ByteLength } from './content'
 import { issueKeyword } from './keys'
+
+const parser = unified().use(remarkParse).use(remarkGfm, { singleTilde: false })
 
 type MdNode = { type: string; value?: string; children?: MdNode[] }
 
@@ -44,9 +46,8 @@ export const isOneLink = (text: string): boolean => ONE_LINK.test(text)
  */
 export const extractKeywords = (content: string): string[] => {
   if (!content.includes('[[') && !content.includes('#')) return []
-  const standIn = unusedStandIn(content)
-  const tree = unified().use(remarkParse).use(remarkGfm, { singleTilde: false })
-    .parse(maskLinkBars(content, standIn)) as MdNode
+  const { masked, restore } = maskWikiLinks(content)
+  const tree = parser.parse(masked) as MdNode
   const links: string[] = []
   const issues: string[] = []
   const pending = [tree]
@@ -54,7 +55,7 @@ export const extractKeywords = (content: string): string[] => {
     const node = pending.pop()!
     if (node.type === 'link' || node.type === 'linkReference') continue
     if (node.type === 'text' || node.type === 'html') {
-      const value = (node.value ?? '').replaceAll(standIn, '|')
+      const value = restore(node.value ?? '')
       for (let at = 0; at < value.length;) {
         const link = value[at] === '[' ? wikiLinkAt(value, at) : undefined
         if (link) {

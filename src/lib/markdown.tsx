@@ -40,7 +40,7 @@ import type { Components, Options } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
 import { issueKeyword } from '../../amplify/shared/keys'
-import { wikiLinkAt, issueAt, unusedStandIn, maskLinkBars } from '../../amplify/shared/markdown-links'
+import { wikiLinkAt, issueAt, maskWikiLinks } from '../../amplify/shared/markdown-links'
 import { isMermaidInfo } from './diagram'
 import { MermaidDiagram } from './diagram-view'
 import { fileIdOfHref, localIdOfHref } from './file-links'
@@ -80,7 +80,7 @@ const UNLINKED = new Set(['link', 'linkReference'])
 type Settings = {
   /** The body as stored: tasks are found in it, and nothing in it is moved. */
   text: string
-  standIn: string
+  restore: (value: string) => string
   missing?: ReadonlySet<string>
   pendingTask?: number | null
 }
@@ -245,10 +245,10 @@ const drawTask = (item: MdNode, settings: Settings) => {
 const rewrite = (node: MdNode, settings: Settings, unlinked: boolean): MdNode[] => {
   // The stand-ins for `|` back, wherever a `[[...]]` ended up: code, an
   // address, a picture's alt text, or the text read for links below.
-  const back = (value: string) => value.replaceAll(settings.standIn, '|')
+  const back = settings.restore
   for (const field of ['value', 'url', 'alt', 'title', 'lang', 'meta'] as const) {
     const value = node[field]
-    if (typeof value === 'string' && value.includes(settings.standIn)) node[field] = back(value)
+    if (typeof value === 'string') node[field] = back(value)
   }
 
   // HTML is text. `react-markdown` would also turn it into text — but only
@@ -471,14 +471,14 @@ export const Markdown = ({
   /** Every box held still, while something else on the screen is being written. */
   tasksDisabled?: boolean
 }) => {
-  const standIn = unusedStandIn(text)
-  const settings: Settings = { text, standIn, missing, pendingTask }
+  const { masked, restore } = maskWikiLinks(text)
+  const settings: Settings = { text, restore, missing, pendingTask }
   const waiting = tasksDisabled === true || (pendingTask !== null && pendingTask !== undefined)
   // `react-markdown`'s synchronous `Markdown`, called as the function it is:
   // it uses no hooks, so neither does this, and a test can call this one as a
   // function too and walk what it returns.
   const drawn = ReactMarkdown({
-    children: text.includes('[[') ? maskLinkBars(text, standIn) : text,
+    children: masked,
     // `~one~` is not struck through: a single tilde is how a range is written
     // (`3~5日`), and GitHub's two are enough.
     remarkPlugins: [[remarkGfm, { singleTilde: false }], () => (tree: unknown) => void rewrite(tree as MdNode, settings, false)],
