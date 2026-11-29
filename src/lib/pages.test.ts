@@ -9,6 +9,7 @@ import {
   pageArguments,
   pageHref,
   readAddress,
+  titleFromPath,
   refusalOf,
   type PageAddress,
 } from './pages'
@@ -49,6 +50,16 @@ describe('naming a page in a URL', () => {
     expect(pageHref({ by: 'title', title: 'new' })).toBe('/page?title=new')
     expect(pageHref({ by: 'title', title: 'edit/child' })).toBe('/page?title=edit%2Fchild')
     expect(pageHref({ by: 'title', title: 'a/../b' })).toBe('/page?title=a%2F..%2Fb')
+  })
+
+  it('reads the encoded browser pathname once, including literal percent sequences', () => {
+    for (const title of ['heavymoons/alayashiki#173 日本語', '100% & more', '%23', '%E3%81%82', 'a/%2F/b', '設計/概要']) {
+      const href = pageHref({ by: 'title', title })
+      const pathname = new URL(href, 'https://example.com').pathname
+      expect(titleFromPath(pathname), title).toBe(title)
+    }
+    expect(titleFromPath('/page/%E3%81')).toBeNull()
+    expect(titleFromPath('/page')).toBeNull()
   })
 
   it('carries an issue number and a page id', () => {
