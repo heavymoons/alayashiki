@@ -1,6 +1,6 @@
 'use client'
 
-import { useLayoutEffect, useRef, useState } from 'react'
+import { createElement, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 
 import { MAX_COMMENT_BYTES, MAX_HOME_BYTES, MAX_PAGE_CONTENT_BYTES } from '../../amplify/shared/constants'
 import { formatMoment } from './dates'
@@ -66,6 +66,8 @@ export const PageEditor = ({
 }) => {
   const t = useT()
   const [previewing, setPreviewing] = useState(false)
+  const bodyId = useId()
+  useEffect(() => { void import('@github/markdown-toolbar-element') }, [])
   /** Whether the title has been edited here: an empty one is said only after (#155). */
   const [titleTouched, setTitleTouched] = useState(false)
   const titleSaid = titleMessage(check.titleIssue, titleTouched, draft.title, t)
@@ -176,13 +178,26 @@ export const PageEditor = ({
           </QueuedFilesProvider>
         </div>
       ) : (
+        <>
+        {createElement('markdown-toolbar', { for: bodyId, className: 'markdown-toolbar', 'aria-label': t('edit.formatting') },
+          ([['header-2', 'edit.formatHeading'], ['bold', 'edit.formatBold'], ['italic', 'edit.formatItalic'],
+            ['link', 'edit.formatLink'], ['unordered-list', 'edit.formatBullet'], ['ordered-list', 'edit.formatNumbered'],
+            ['task-list', 'edit.formatTask']] as const).map(([command, label]) =>
+            <button key={command} type="button" data-md-button={command} disabled={disabled}>{t(label)}</button>,
+          ),
+        )}
         <textarea
+          id={bodyId}
           ref={body}
           rows={18}
           value={draft.content}
           disabled={disabled}
           aria-label={t('edit.fieldBody')}
           onChange={(event) => onDraft({ ...draft, content: event.target.value })}
+          onInput={(event) => {
+            // The toolbar's fallback writes the value and dispatches a CustomEvent.
+            if (event.nativeEvent instanceof CustomEvent) onDraft({ ...draft, content: event.currentTarget.value })
+          }}
           // Only a drag carrying files is taken over; dragged text drops as it always did.
           onDragOver={(event) => {
             if (!disabled && event.dataTransfer.types.includes('Files')) event.preventDefault()
@@ -200,6 +215,7 @@ export const PageEditor = ({
             take(pasted)
           }}
         />
+        </>
       )}
       <p className="hint">{t('edit.filesHint')}</p>
       {pending.length > 0 ? (

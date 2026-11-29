@@ -27,11 +27,14 @@
   },
   "dependencies": {
     "@aws-amplify/adapter-nextjs": "^1.7.3",
+    "@github/markdown-toolbar-element": "^2.2.3",
     "aws-amplify": "^6.17.0",
     "mermaid": "^11.17.2",
     "next": "^16.4.6",
     "react": "^19.2.6",
-    "react-dom": "^19.2.6"
+    "react-dom": "^19.2.6",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
     "@aws-amplify/backend": "^1.22.0",

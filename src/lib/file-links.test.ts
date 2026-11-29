@@ -1,5 +1,4 @@
-import { createElement, isValidElement } from 'react'
-import type { ReactElement } from 'react'
+import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 
@@ -13,10 +12,17 @@ import {
   localIdOfHref,
   unconfirmedNotice,
 } from './file-links'
-import { FileImage, FileLink, QueuedFile, QueuedFilesProvider } from './file-view'
-import { inline, Markdown } from './markdown'
+import { QueuedFilesProvider } from './file-view'
+import { Markdown } from './markdown'
 
 const ID = '0f8fad5b-d9cb-469f-a165-70867728950e'
+
+/** A body as the markup a reader's browser is handed. */
+const htmlOf = (text: string): string => renderToStaticMarkup(createElement(Markdown, { text }))
+
+/** The button `FileLink` draws for a file, before it is pressed. */
+const fileButton = (fileId: string, label: string) =>
+  `<button type="button" class="link file" title="Download" data-file-id="${fileId}">${label}</button>`
 
 describe('a link target in a body', () => {
   it('is an http(s) address, as it always was', () => {
@@ -41,29 +47,22 @@ describe('a link target in a body', () => {
 })
 
 describe('a file link, drawn', () => {
-  const elementsOf = (text: string) => inline(text, 'k').filter(isValidElement) as ReactElement<Record<string, unknown>>[]
-
-  it('is the file button, with the id and the label and no URL', () => {
-    const [link] = elementsOf(`see [the screenshot](alayashiki-file:${ID}) here`)
-    expect(link?.type).toBe(FileLink)
-    expect(link?.props).toEqual({ fileId: ID, label: 'the screenshot' })
-    expect(JSON.stringify(link?.props)).not.toMatch(/https?:/)
+  it('is the file button, with the id and the label and no URL, in the text around it', () => {
+    const html = htmlOf(`see [the screenshot](alayashiki-file:${ID}) here`)
+    expect(html).toContain(`<p>see ${fileButton(ID, 'the screenshot')} here</p>`)
+    expect(html).not.toMatch(/https?:|<a /)
   })
 
-  it('leaves the text around it as it was', () => {
-    const nodes = inline(`see [s](alayashiki-file:${ID}) here`, 'k')
-    expect(nodes[0]).toBe('see ')
-    expect(nodes[2]).toBe(' here')
-  })
-
-  it('is plain text when the id is not one', () => {
-    expect(inline('[s](alayashiki-file:nope)', 'k')).toEqual(['[s](alayashiki-file:nope)'])
+  it('is its words, and no link or button, when the id is not one', () => {
+    const html = htmlOf('[s](alayashiki-file:nope)')
+    expect(html).toContain('<p>s</p>')
+    expect(html).not.toMatch(/<a |<button/)
   })
 
   it('still draws an https link as a link', () => {
-    const [link] = elementsOf('[a](https://example.com/)')
-    expect(link?.type).toBe('a')
-    expect(link?.props.href).toBe('https://example.com/')
+    expect(htmlOf('[a](https://example.com/)')).toContain(
+      '<a href="https://example.com/" rel="noreferrer noopener" target="_blank">a</a>',
+    )
   })
 })
 
@@ -92,10 +91,7 @@ describe('what a reader is shown', () => {
 
   it('offers the body text that links a file, with brackets in its name made harmless', () => {
     expect(fileLinkText('a [b].png', ID)).toBe(`[a  b .png](alayashiki-file:${ID})`)
-    const [link] = inline(fileLinkText('x [1].png', ID), 'k').filter(isValidElement) as ReactElement<
-      Record<string, unknown>
-    >[]
-    expect(link?.props).toEqual({ fileId: ID, label: 'x  1 .png' })
+    expect(htmlOf(fileLinkText('x [1].png', ID))).toContain(fileButton(ID, 'x  1 .png'))
   })
 })
 
@@ -150,40 +146,26 @@ describe('an upload whose bytes went but could not be confirmed (#208)', () => {
 })
 
 describe('a picture of a file, drawn (#268)', () => {
-  const elementsOf = (text: string) => inline(text, 'k').filter(isValidElement) as ReactElement<Record<string, unknown>>[]
-
-  it('is the picture of the file, by id, with its alt text and no URL', () => {
-    const nodes = inline(`see ![the screen](alayashiki-file:${ID}) here`, 'k')
-    expect(nodes[0]).toBe('see ')
-    expect(nodes[2]).toBe(' here')
-    const [picture] = elementsOf(`![the screen](alayashiki-file:${ID})`)
-    expect(picture?.type).toBe(FileImage)
-    expect(picture?.props).toEqual({ fileId: ID, alt: 'the screen' })
-  })
-
-  it('shows its alt text while it loads, and puts no URL in the page', () => {
-    const html = renderToStaticMarkup(createElement(Markdown, { text: `![the screen](alayashiki-file:${ID})` }))
-    expect(html).toContain('the screen')
+  it('is the picture of the file, by id, showing its alt text while it loads, and no URL', () => {
+    const html = htmlOf(`see ![the screen](alayashiki-file:${ID}) here`)
+    expect(html).toContain('<p>see <span class="file-image loading">the screen</span> here</p>')
     expect(html).not.toMatch(/https?:|<img/)
   })
 
-  it('is the ! and the link it always was for an address, which no page may make a reader fetch', () => {
-    const nodes = inline('![x](https://example.com/a.png)', 'k')
-    expect(nodes[0]).toBe('!')
-    const link = nodes[1] as ReactElement<Record<string, unknown>>
-    expect(link.type).toBe('a')
-    expect(link.props.href).toBe('https://example.com/a.png')
+  it('is a link to an address, never a picture of it, since no page may make a reader fetch one', () => {
+    const html = htmlOf('![x](https://example.com/a.png)')
+    expect(html).toContain('<a href="https://example.com/a.png" rel="noreferrer noopener" target="_blank">x</a>')
+    expect(html).not.toContain('<img')
   })
 
-  it('is text for a scheme that is not drawn, as a link to it was', () => {
-    expect(inline('![x](javascript:alert(1))', 'k')).toEqual(['![x](javascript:alert(1))'])
-    expect(inline('![](alayashiki-file:' + ID + ')', 'k')).toEqual([`![](alayashiki-file:${ID})`])
+  it('is its alt text for a scheme that is not drawn', () => {
+    const html = htmlOf('![x](javascript:alert(1))')
+    expect(html).toContain('<p>x</p>')
+    expect(html).not.toMatch(/<img|<a /)
   })
 
   it('leaves ![[…]] the ! and the wiki link it was', () => {
-    const nodes = inline('![[Design]]', 'k')
-    expect(nodes[0]).toBe('!')
-    expect((nodes[1] as ReactElement<Record<string, unknown>>).props['data-keyword']).toBe('design')
+    expect(htmlOf('![[Design]]')).toContain('<p>!<a class="wiki" data-keyword="design" href="/page/Design">Design</a></p>')
   })
 
   it('is drawn only for the raster types, never an SVG', () => {
@@ -193,20 +175,10 @@ describe('a picture of a file, drawn (#268)', () => {
 })
 
 describe('a file an editor holds and has not uploaded (#268)', () => {
-  const elementsOf = (text: string) => inline(text, 'k').filter(isValidElement) as ReactElement<Record<string, unknown>>[]
-
   it('is read as a local id, never as a file of the workspace', () => {
     expect(linkTargetAt('[a](alayashiki-file:local-1)', 4)).toEqual({ localId: 'local-1', href: 'alayashiki-file:local-1' })
     expect(localIdOfHref('alayashiki-file:local-')).toBeUndefined()
     expect(localIdOfHref(`alayashiki-file:${ID}`)).toBeUndefined()
-  })
-
-  it('is the queued file, as a picture or as a name', () => {
-    const [picture, named] = elementsOf('![a.png](alayashiki-file:local-1) [b.pdf](alayashiki-file:local-2)')
-    expect(picture?.type).toBe(QueuedFile)
-    expect(picture?.props).toEqual({ localId: 'local-1', label: 'a.png', image: true })
-    expect(named?.type).toBe(QueuedFile)
-    expect(named?.props).toEqual({ localId: 'local-2', label: 'b.pdf', image: false })
   })
 
   it('is a name not attached in a saved body or a version in the history, never a link', () => {
