@@ -83,7 +83,9 @@ export default function Account() {
   }
 
   const choose = async (next: Locale) => {
-    if (next === locale) return
+    // Against what is saved, not what is shown (#286): a Japanese browser with
+    // nothing saved already shows Japanese, and pressing 日本語 must save it.
+    if (next === viewer?.locale) return
     setError(null)
     setBusy(true)
     try {
@@ -123,13 +125,16 @@ export default function Account() {
       <section>
         <h2>{t('account.language')}</h2>
         <p className="hint">{t('account.languageHint')}</p>
+        {!viewer.locale ? (
+          <p className="hint">{t('account.languageUnsaved').replace('{language}', NAMES[locale])}</p>
+        ) : null}
         <div className="row">
           {SUPPORTED_LOCALES.map((candidate) => (
             <button
               key={candidate}
               type="button"
               disabled={busy}
-              aria-pressed={candidate === locale}
+              aria-pressed={candidate === viewer.locale}
               onClick={() => void choose(candidate)}
             >
               {NAMES[candidate]}
