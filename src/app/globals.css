@@ -603,9 +603,9 @@ section h2,
 
 /*
  * A task list item: its box where the bullet would be, so that a list mixing
- * tasks and plain items keeps one left edge. The box is only drawn (see
- * `TASK` in markdown.tsx), so it is shown at the theme's colours rather than
- * as a dimmed control.
+ * tasks and plain items keeps one left edge. Shown at the theme's colours
+ * rather than as a dimmed control, since most boxes are only drawn (see `TASK`
+ * in markdown.tsx); the one being saved is in the quiet colour until it is.
  */
 .prose li.task {
   list-style: none;
@@ -618,6 +618,14 @@ section h2,
   vertical-align: middle;
   accent-color: var(--ink);
   opacity: 1;
+}
+
+.prose li.task > input[type='checkbox']:not(:disabled) {
+  cursor: pointer;
+}
+
+.prose li.task.pending {
+  color: var(--quiet);
 }
 
 /*

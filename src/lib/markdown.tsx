@@ -9,6 +9,7 @@
  * against every member, running on this app's own origin. A note is text.
  */
 
+import { isValidElement } from 'react'
 import type { ReactNode } from 'react'
 
 import { issueKeyword, normalizeName } from '../../amplify/shared/keys'
@@ -319,7 +320,8 @@ export const inline = (
  */
 const FENCE = /^ {0,3}(`{3,}|~{3,})/
 
-type Block = { kind: 'code'; code: string } | { kind: 'diagram'; source: string } | { kind: 'text'; text: string }
+/** A text block's `at` is where it starts in the body, so that a task in it can be found there again. */
+type Block = { kind: 'code'; code: string } | { kind: 'diagram'; source: string } | { kind: 'text'; text: string; at: number }
 
 /**
  * The body as blocks: fenced code, and between fences, text cut at blank lines.
@@ -331,6 +333,8 @@ type Block = { kind: 'code'; code: string } | { kind: 'diagram'; source: string 
 const blocksOf = (text: string): Block[] => {
   const blocks: Block[] = []
   let prose: string[] = []
+  /** Where the first of `prose` starts in the body. */
+  let proseAt = 0
   let code: string[] = []
   let open: { char: string; length: number; diagram: boolean } | undefined
 
@@ -342,13 +346,26 @@ const blocksOf = (text: string): Block[] => {
     blocks.push(open?.diagram ? { kind: 'diagram', source: body } : { kind: 'code', code: body })
   }
 
+  // The parts are what `split(/\n{2,}/)` would make of the lines, with where
+  // each starts: the blank lines between them are all a cut ever drops.
   const endProse = () => {
     if (prose.length === 0) return
-    for (const part of prose.join('\n').split(/\n{2,}/)) blocks.push({ kind: 'text', text: part })
+    const joined = prose.join('\n')
+    const cuts = /\n{2,}/g
+    let from = 0
+    for (let cut = cuts.exec(joined); cut !== null; cut = cuts.exec(joined)) {
+      blocks.push({ kind: 'text', text: joined.slice(from, cut.index), at: proseAt + from })
+      from = cut.index + cut[0].length
+    }
+    blocks.push({ kind: 'text', text: joined.slice(from), at: proseAt + from })
     prose = []
   }
 
+  /** Where the line being read starts in the body: every line before it and its newline. */
+  let lineAt = 0
   for (const line of text.split('\n')) {
+    const at = lineAt
+    lineAt += line.length + 1
     const fence = FENCE.exec(line)
     if (open) {
       if (
@@ -374,6 +391,7 @@ const blocksOf = (text: string): Block[] => {
       }
       continue
     }
+    if (prose.length === 0) proseAt = at
     prose.push(line)
   }
   if (open) endCode()
@@ -390,11 +408,13 @@ const LIST_ITEM = /^[-*]\s+/
  * it, `- [y] x` and `- []` stay the text they were — so does `- [x](https://…)`,
  * a link, since what follows its `]` is not a space.
  *
- * The box is drawn and never toggled. A click that ticked it would have to
- * rewrite the body, and a body is written only against the revision it was
- * read at (compare-and-swap): a box that wrote on click would either skip that
- * check or fail it whenever anybody else had written since, from a control that
- * looks as if it cannot fail. Ticking one is an edit, made in the editor.
+ * A box is only drawn, unless whoever draws the body says what pressing it
+ * does (`onToggleTask`). Ticking one rewrites the body, and a body is written
+ * only against the revision it was read at (compare-and-swap): so only the
+ * page screen, which shows the current revision and knows its id, offers it —
+ * an edit's preview, a version in the history and a comment never do. That
+ * screen writes the change (`saveTaskToggle` in `task-toggle.ts`), and a
+ * refusal because somebody wrote first is said, not worked round.
  */
 const TASK = /^\[([ xX])\][ \t]+(?=\S)/
 
@@ -402,8 +422,11 @@ type Align = 'left' | 'center' | 'right' | undefined
 
 type Segment =
   | { kind: 'heading'; line: string }
-  /** `inCode[j]`: whether line `j` starts inside a code span, which no task marker is read in. */
-  | { kind: 'list'; lines: string[]; inCode: boolean[] }
+  /**
+   * `inCode[j]`: whether line `j` starts inside a code span, which no task
+   * marker is read in. `starts[j]`: where line `j` starts in its block.
+   */
+  | { kind: 'list'; lines: string[]; inCode: boolean[]; starts: number[] }
   | { kind: 'paragraph'; lines: string[] }
   | { kind: 'table'; header: string[]; align: Align[]; rows: string[][] }
 
@@ -590,11 +613,13 @@ const segmentsOf = (block: string): Segment[] => {
   // lines times spans).
   const spans = codeSpansOf(block)
   const inCode: boolean[] = []
+  const starts: number[] = []
   let span = 0
   let start = 0
   for (const line of lines) {
     while (span < spans.length && spans[span]![1] < start) span += 1
     inCode.push(span < spans.length && spans[span]![0] < start && start <= spans[span]![1])
+    starts.push(start)
     start += line.length + 1
   }
   /** Line `j` starts and ends outside code: no span runs into it or on out of it. */
@@ -609,6 +634,7 @@ const segmentsOf = (block: string): Segment[] => {
       else if (last.kind === 'list') {
         last.lines.push(line)
         last.inCode.push(true)
+        last.starts.push(starts[i]!)
       } else last.lines.push(line)
       continue
     }
@@ -641,27 +667,68 @@ const segmentsOf = (block: string): Segment[] => {
       if (last?.kind === 'list') {
         last.lines.push(line)
         last.inCode.push(false)
-      } else segments.push({ kind: 'list', lines: [line], inCode: [false] })
+        last.starts.push(starts[i]!)
+      } else segments.push({ kind: 'list', lines: [line], inCode: [false], starts: [starts[i]!] })
     } else if (last?.kind === 'paragraph') last.lines.push(line)
     else segments.push({ kind: 'paragraph', lines: [line] })
   }
   return segments
 }
 
+/**
+ * What a run of inline nodes says, as words: a link as its label, code and
+ * bold as what is inside them, a file as its name or its alt text. The name a
+ * task's box is announced by, since the box and its words are siblings and
+ * nothing else ties them together.
+ *
+ * A name rather than `aria-labelledby`: an id would have to be unique on a
+ * screen that draws several bodies at once — the page and its comments — and
+ * `useId` is not to be had here, where `Markdown` is also called as a plain
+ * function.
+ */
+const plainText = (node: ReactNode): string => {
+  if (node === null || node === undefined || typeof node === 'boolean') return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(plainText).join('')
+  if (!isValidElement(node)) return ''
+  const props = node.props as { children?: ReactNode; label?: unknown; alt?: unknown }
+  if (props.children !== undefined) return plainText(props.children)
+  return typeof props.label === 'string' ? props.label : typeof props.alt === 'string' ? props.alt : ''
+}
+
+/** A task's box, pressed: where its `[` is in the body, and whether it was ticked before the press. */
+export type TaskToggle = { offset: number; checked: boolean }
+
 export const Markdown = ({
   text,
   missing,
+  onToggleTask,
+  pendingTask,
+  tasksDisabled,
 }: {
   text: string
   /** Keywords known to have no document, drawn as red links. Nothing is asked per link. */
   missing?: ReadonlySet<string>
+  /**
+   * Makes task boxes something to press, and is called with which one was.
+   * Without it — a preview, a version in the history, a comment — a box is
+   * only drawn (see `TASK`). The caller writes the change, against the
+   * revision it drew.
+   */
+  onToggleTask?: (task: TaskToggle) => void
+  /** The task whose change is being saved: drawn as it will be, and marked as waiting. Every box waits with it. */
+  pendingTask?: number | null
+  /** Every box held still, while something else on the screen is being written. */
+  tasksDisabled?: boolean
 }) => {
   const blocks = blocksOf(text)
+  const waiting = tasksDisabled === true || (pendingTask !== null && pendingTask !== undefined)
   return (
     <div className="prose">
       {blocks.flatMap((entry, i) => {
         if (entry.kind === 'code') return [<pre key={i}>{entry.code}</pre>]
         if (entry.kind === 'diagram') return [<MermaidDiagram key={i} source={entry.source} />]
+        const blockAt = entry.at
         return segmentsOf(entry.text).map((segment, s) => {
           const key = `${i}-${s}`
           if (segment.kind === 'heading') {
@@ -678,10 +745,27 @@ export const Markdown = ({
                   // Only an item's own line, and never one a code span runs into.
                   const task = item !== line && !segment.inCode[j] ? TASK.exec(item) : null
                   if (task) {
+                    const content = inline(item.slice(task[0].length), `l${key}-${j}`, missing)
+                    // The `[`, in the body: the line's place, past its bullet.
+                    const offset = blockAt + segment.starts[j]! + (line.length - item.length)
+                    const checked = task[1] !== ' '
+                    const pending = pendingTask === offset
+                    const name = plainText(content).trim()
                     return (
-                      <li key={j} className="task">
-                        <input type="checkbox" checked={task[1] !== ' '} disabled readOnly />
-                        {inline(item.slice(task[0].length), `l${key}-${j}`, missing)}
+                      <li key={j} className={pending ? 'task pending' : 'task'} aria-busy={pending || undefined}>
+                        {onToggleTask ? (
+                          <input
+                            type="checkbox"
+                            // While it is saved, the box shows what was asked for.
+                            checked={pending ? !checked : checked}
+                            disabled={waiting}
+                            aria-label={name || undefined}
+                            onChange={() => onToggleTask({ offset, checked })}
+                          />
+                        ) : (
+                          <input type="checkbox" checked={checked} disabled readOnly aria-label={name || undefined} />
+                        )}
+                        {content}
                       </li>
                     )
                   }

@@ -12,7 +12,8 @@ import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { formatMoment } from '@/lib/dates'
 import { useLocale, useT } from '@/lib/locale'
-import { Markdown } from '@/lib/markdown'
+import { Markdown, type TaskToggle } from '@/lib/markdown'
+import { saveTaskToggle } from '@/lib/task-toggle'
 import { CLOSED, isOpenFor, toggledFor, type Disclosure } from '@/lib/list-view'
 import { ListFooter, PageLinks, PageRows, type PageSummary } from '@/lib/page-list'
 import {
@@ -91,6 +92,20 @@ const PageBody = () => {
   const [filesUpload, setFilesUpload] = useState<PageUpload>(NO_UPLOAD)
   /** What the last file purge here said when it did not finish (#231), kept for the same reason. */
   const [purgeNotice, setPurgeNotice] = useState<string | null>(null)
+  /** A file purge is out (#231): the page's own writes wait for it, as the files list does. */
+  const [filesPurging, setFilesPurging] = useState(false)
+  /**
+   * Where the task being ticked is (#276), while its write is out: drawn as
+   * asked, and every other box held until it answers.
+   */
+  const [pendingTask, setPendingTask] = useState<number | null>(null)
+  /**
+   * Why a tick was not saved, said beside the body rather than at the foot of
+   * the page: because the page had changed — kept across the read that
+   * follows, which is the point of it — or because the write failed. Cleared
+   * when another page is opened or another box pressed.
+   */
+  const [taskNotice, setTaskNotice] = useState<{ text: string; failed: boolean } | null>(null)
   /**
    * Moved on by every address opened, and only by that: an upload begun here
    * and answered after another page was opened is not that page's (#209
@@ -102,6 +117,8 @@ const PageBody = () => {
     shownAddress.current += 1
     setFilesUpload(NO_UPLOAD)
     setPurgeNotice(null)
+    setTaskNotice(null)
+    setFilesPurging(false)
   }, [address])
   const startUpload = uploadStarter(() => shownAddress.current, shownAddress.current, {
     show: setFilesUpload,
@@ -147,6 +164,7 @@ const PageBody = () => {
     setHidden(null)
     setError(null)
     setActing(false)
+    setPendingTask(null)
 
     const linking = (keyword: string) =>
       void reloadBacklinks(async (cursor) => {
@@ -234,6 +252,40 @@ const PageBody = () => {
     const { pageId } = view
     setMarkedUseful(null)
     if (await act('markPageUseful', () => client.mutations.markPageUseful({ pageId }))) setMarkedUseful(pageId)
+  }
+
+  /**
+   * A task's box pressed (#276): the body with that marker flipped, written
+   * against the revision on screen. Like `act`, for the page on screen only,
+   * and holding the screen's other writes while it is out; unlike it, a
+   * refusal because somebody wrote first is not an error to show raw. The page
+   * is read again and the notice says nothing was saved; their text stays.
+   * Any other failure leaves the page as it is shown, the box as it was.
+   */
+  const toggleTask = async ({ offset, checked }: TaskToggle) => {
+    if (!view || acting || filesPurging || pendingTask !== null) return
+    const token = opened.current
+    const current = () => opened.current === token
+    setActing(true)
+    setPendingTask(offset)
+    setError(null)
+    setTaskNotice(null)
+    const outcome = await saveTaskToggle({
+      page: view,
+      offset,
+      checked,
+      write: (args) => client.mutations.writePage(args),
+    })
+    if (!current()) return
+    setActing(false)
+    setPendingTask(null)
+    if (outcome.kind === 'failed') {
+      setTaskNotice({ text: `${t('page.taskFailed')} ${outcome.message}`, failed: true })
+      return
+    }
+    if (outcome.kind === 'conflict') setTaskNotice({ text: t('page.taskConflict'), failed: false })
+    // Saved, changed meanwhile or gone: what the server now has is read and shown.
+    setReloads((count) => count + 1)
   }
 
   /** Hides a comment, or shows a hidden one again: one at a time, by its key. */
@@ -444,7 +496,19 @@ const PageBody = () => {
       <div className="reading-grid">
         {/* Read as a document, not as a box among the controls around it. */}
         <article className="document">
-          <Markdown text={view.content} missing={missing} />
+          {taskNotice ? (
+            <p className={taskNotice.failed ? 'error' : 'hint'} role={taskNotice.failed ? 'alert' : 'status'}>
+              {taskNotice.text}
+            </p>
+          ) : null}
+          {/* The only body whose boxes can be pressed: the current revision, which this screen knows the id of. */}
+          <Markdown
+            text={view.content}
+            missing={missing}
+            onToggleTask={(task) => void toggleTask(task)}
+            pendingTask={pendingTask}
+            tasksDisabled={acting || filesPurging}
+          />
         </article>
 
         <aside className="related" aria-label={t('page.related')}>
@@ -483,6 +547,7 @@ const PageBody = () => {
               setPurgeNotice(failure)
               setReloads((count) => count + 1)
             }}
+            onPurging={setFilesPurging}
           />
 
           {/*

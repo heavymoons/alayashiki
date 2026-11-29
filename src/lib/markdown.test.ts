@@ -894,7 +894,13 @@ describe('task lists', () => {
       if (element.props.className !== 'task') return ['item', textOf(element.props.children)]
       const [box, rest] = element.props.children as [ReactElement<Record<string, unknown>>, ReactNode]
       expect(box.type).toBe('input')
-      expect(box.props).toEqual({ type: 'checkbox', checked: box.props.checked, disabled: true, readOnly: true })
+      expect(box.props).toEqual({
+        type: 'checkbox',
+        checked: box.props.checked,
+        disabled: true,
+        readOnly: true,
+        'aria-label': textOf(rest).trim(),
+      })
       return [box.props.checked ? 'done' : 'todo', textOf(rest)]
     })
   }
@@ -907,7 +913,7 @@ describe('task lists', () => {
       ['todo', 'tabbed'],
     ])
     expect(htmlOf('- [x] done')).toBe(
-      '<div class="prose"><ul><li class="task"><input type="checkbox" disabled="" readOnly="" checked=""/>done</li></ul></div>',
+      '<div class="prose"><ul><li class="task"><input type="checkbox" disabled="" readOnly="" aria-label="done" checked=""/>done</li></ul></div>',
     )
   })
 
@@ -1004,4 +1010,122 @@ describe('how long a table takes', () => {
     // Lines that each look like a header and are never followed by a delimiter.
     expect(ratio((lines) => 'a | b\n'.repeat(lines))).toBeLessThan(20)
   }, 30_000)
+})
+
+/** Every task box a body draws, with the item it is in, in the order drawn. */
+const boxesOf = (node: ReactNode): { box: ReactElement<Record<string, unknown>>; item: ReactElement<Record<string, unknown>> }[] => {
+  if (node === null || node === undefined || typeof node !== 'object') return []
+  if (Array.isArray(node)) return node.flatMap(boxesOf)
+  const element = node as ReactElement<Record<string, unknown> & { children?: ReactNode }>
+  if (element.type === 'li' && element.props.className?.toString().startsWith('task')) {
+    const [box] = element.props.children as [ReactElement<Record<string, unknown>>]
+    return [{ box, item: element }]
+  }
+  return boxesOf(element.props.children)
+}
+
+describe('task boxes, named (#276 review)', () => {
+  it('names each box by what its item says, as words', () => {
+    const body = [
+      '- [ ] read [[Design|the design]] and #12',
+      '- [x] `code` and **bold** and [a link](https://e.com/x)',
+      `- [ ] attach [the shot](alayashiki-file:${ID}) ![a picture](alayashiki-file:${ID})`,
+    ].join('\n')
+    expect(boxesOf(Markdown({ text: body })).map(({ box }) => box.props['aria-label'])).toEqual([
+      'read the design and #12',
+      'code and bold and a link',
+      'attach the shot a picture',
+    ])
+  })
+
+  it('is named the same way where it can be pressed', () => {
+    const [only] = boxesOf(Markdown({ text: '- [ ] write **it**', onToggleTask: () => {} }))
+    expect(only!.box.props['aria-label']).toBe('write it')
+  })
+})
+
+describe('task boxes that can be pressed (#276)', () => {
+  it('can be pressed only when the caller says what pressing does', () => {
+    const [still] = boxesOf(Markdown({ text: '- [ ] a' }))
+    expect(still!.box.props.disabled).toBe(true)
+    expect(still!.box.props.onChange).toBeUndefined()
+    const pressed: unknown[] = []
+    const [live] = boxesOf(Markdown({ text: '- [ ] a', onToggleTask: (task) => pressed.push(task) }))
+    expect(live!.box.props.disabled).toBe(false)
+    expect(live!.box.props.readOnly).toBeUndefined()
+    ;(live!.box.props.onChange as () => void)()
+    expect(pressed).toEqual([{ offset: 2, checked: false }])
+  })
+
+  it('finds each task where its [ is in the body, wherever in the body it is', () => {
+    const body = [
+      'intro [x] not a task',
+      '',
+      '## Heading',
+      '- [ ] first',
+      '- plain',
+      '* [X] second',
+      '  - [ ] continuation',
+      '',
+      '```',
+      '- [ ] in a fence',
+      '```',
+      '| a | b |',
+      '|---|---|',
+      '| - [ ] | x |',
+      '- [x] after the table',
+      '',
+      '',
+      '',
+      '~~~md',
+      '- [x] tilde fence',
+      '~~~',
+      'text',
+      '-   [ ]   spaced',
+    ].join('\n')
+    const pressed: { offset: number; checked: boolean }[] = []
+    const boxes = boxesOf(Markdown({ text: body, onToggleTask: (task) => pressed.push(task) }))
+    for (const { box } of boxes) (box.props.onChange as () => void)()
+    expect(pressed.map(({ offset }) => body.slice(offset, offset + 3))).toEqual(['[ ]', '[X]', '[x]', '[ ]'])
+    expect(pressed.map(({ checked }) => checked)).toEqual([false, true, true, false])
+    expect(pressed.map(({ offset }) => body.slice(offset).split('\n')[0])).toEqual([
+      '[ ] first',
+      '[X] second',
+      '[x] after the table',
+      '[ ]   spaced',
+    ])
+  })
+
+  it('finds them the same with CRLF line endings', () => {
+    const body = 'a\r\n\r\n- [ ] one\r\n- [x] two\r\n'
+    const pressed: number[] = []
+    for (const { box } of boxesOf(Markdown({ text: body, onToggleTask: ({ offset }) => pressed.push(offset) }))) {
+      ;(box.props.onChange as () => void)()
+    }
+    expect(pressed.map((offset) => body.slice(offset, offset + 3))).toEqual(['[ ]', '[x]'])
+  })
+
+  it('draws the task being saved as asked, marked as waiting, and holds every box until it answers', () => {
+    const text = '- [ ] one\n- [x] two'
+    const boxes = boxesOf(Markdown({ text, onToggleTask: () => {}, pendingTask: 2 }))
+    expect(boxes.map(({ box }) => [box.props.checked, box.props.disabled])).toEqual([
+      [true, true],
+      [true, true],
+    ])
+    expect(boxes.map(({ item }) => [item.props.className, item.props['aria-busy']])).toEqual([
+      ['task pending', true],
+      ['task', undefined],
+    ])
+    const held = boxesOf(Markdown({ text, onToggleTask: () => {}, tasksDisabled: true }))
+    expect(held.map(({ box }) => [box.props.checked, box.props.disabled])).toEqual([
+      [false, true],
+      [true, true],
+    ])
+  })
+
+  it('leaves everything that is not a task as it was, a press handler given or not', () => {
+    for (const text of ['a | b', '## Status\n- one\n- two', '| a |\n|---|\n| 1 |', '- [y] x\n- [ ]']) {
+      expect(renderToStaticMarkup(createElement(Markdown, { text, onToggleTask: () => {} }))).toBe(htmlOf(text))
+    }
+  })
 })
