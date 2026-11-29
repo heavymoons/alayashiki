@@ -11,11 +11,11 @@ export const TOC_GUIDE = `How to keep Home as this workspace's table of contents
 
 ## Shape
 
-- **Home → index pages → subject documents** is the basic shape, two steps deep. Put an index under an index at most one level further.
+- **Home → index pages → subject documents** is one possible shape. Project titles can also use \`/\` to organize pages as deeply as needed.
   - Why: Home goes into every connection's instructions, so the shorter it is the faster it is read and the less a mistake in it spreads. A deeper structure takes more steps to follow.
 - **An index page** is titled \`Index:<area>\`. Its body lists one \`[[Subject]] — what it says\` per line. Divide areas by what people come here to do.
-- **Do not make an empty category.** Make an index page once there are about three documents in its area. Until then, a line added straight to Home's contents, or a keyword to look it up by, is enough.
-  - Why: a category with nothing in it only makes people unsure where to write.
+- **Create categories as needed.** One option is to make an index page once there are about three documents in its area. Until then, a line added straight to Home's contents, or a keyword to look it up by, is enough.
+  - Beyond the starter entry points, add categories when they are useful.
 - **Join subject pages to each other with "Related".** Apart from the tree of indexes, link related subjects with \`[[...]]\`.
   - Why: a question that spans several pages is answered faster when the sideways links can be followed.
 - Records of work and working notes do not need to be in an index. Being found by keyword (\`pages_linking\`) is enough; where they go is under "Work notes" below.
@@ -32,7 +32,7 @@ export const TOC_GUIDE = `How to keep Home as this workspace's table of contents
 One way to keep rough notes out of the contents without losing them. Change it to suit how this workspace works.
 
 - **Notes go on the subject first.** Progress, findings not yet settled and other working notes go as comments on the subject's document (\`comment_on_page\`), where whoever reads that document sees them.
-- **A notes page only when there is no subject yet.** Title it \`Notes:<topic>\`, link it in its body to the keyword of what it is about, and do not list it in Home or an index: it is found by that keyword (\`pages_linking\`).
+- **A notes page is also useful when there is no subject yet.** Choose a title such as \`Notes:<topic>\` or \`Notes/Topic\` and link its subject's keyword in the body. You can link to it from a notes entry point or find it by that keyword (\`pages_linking\`).
   - Why: Home and the indexes are where people look for what is current, and notes listed there crowd it out.
 - **Fold them in when reviewing**, or when comments have piled up since the body was last updated (\`pagesPastBody\` in \`survey_wiki\`). Write what has settled into the document's body and, in the same edit, hide the comments it came from (\`resolvesComments\` on \`write_page\`). A notes page whose subject has grown becomes a document or a line in an index; one that is finished is made inactive. Move it; do not delete it.
 - **Older material stays reachable.** Hidden comments and earlier versions stay in the history (\`page_history\`), and an inactive page is still found by its title and its keywords.

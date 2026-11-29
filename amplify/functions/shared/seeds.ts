@@ -2,18 +2,18 @@
  * Putting the seed pages in place, once, and finishing the job if it stopped
  * halfway (#123 §4, #117 §5.1).
  *
- * A new workspace starts with six documents that say what it is and how it is
+ * A new workspace starts with documents that say what it is and how it is
  * used. They are pages like any other — editable, renamable, deletable — and
  * the server's part ends once they exist. So the rule is narrow:
  *
  * - **Finished is a row, not a page.** The `Sequence` row `seeds` says seeding
- *   is done. Until it is there, every call looks up all six titles in one
+ *   is done. Until it is there, every call looks up the seed titles in one
  *   `BatchGet` of `PageName` and creates only the ones that are missing.
  * - **Nothing is ever overwritten.** A page is made only by `createPage`, whose
  *   transaction takes the title's `PageName` row on condition that nobody has
  *   it; a title somebody wrote first is `nameTaken`, and that is counted as
  *   present, not as a failure.
- * - **Once finished, nothing comes back.** When all six are present, however
+ * - **Once finished, nothing comes back.** When all seeds are present, however
  *   they got there, the row is written on condition that it is not already
  *   there, and after that this reads one row and stops. A seed page somebody
  *   deleted or renamed after that stays deleted or renamed — that was their
@@ -140,16 +140,26 @@ const pagesNamed = async (client: DynamoDBDocumentClient, titles: readonly strin
   return new Map(found.map((row) => [String(row.name), String(row.pageId)]))
 }
 
+/**
+ * Only the original convention pages identify the language of an interrupted
+ * seeding. Generic member-written titles like "Projects" and "メモ" must not
+ * be treated as language evidence: either can exist in any workspace.
+ */
+const LANGUAGE_EVIDENCE_SETS: Record<Locale, readonly SeedPage[]> = {
+  en: SEED_SETS.en.slice(0, 6),
+  ja: SEED_SETS.ja.slice(0, 6),
+}
+
 /** For each language, its titles no other set has, normalised: the ones a page can be evidence by. */
 const OWN_TITLES: ReadonlyArray<readonly [Locale, ReadonlySet<string>]> = SUPPORTED_LOCALES.map((locale) => {
   const elsewhere = new Set(
     SUPPORTED_LOCALES.filter((other) => other !== locale).flatMap((other) =>
-      SEED_SETS[other].map((page) => normalizeName(page.title)),
+      LANGUAGE_EVIDENCE_SETS[other].map((page) => normalizeName(page.title)),
     ),
   )
   return [
     locale,
-    new Set(SEED_SETS[locale].map((page) => normalizeName(page.title)).filter((title) => !elsewhere.has(title))),
+    new Set(LANGUAGE_EVIDENCE_SETS[locale].map((page) => normalizeName(page.title)).filter((title) => !elsewhere.has(title))),
   ] as const
 })
 
@@ -165,7 +175,7 @@ const OWN_TITLES: ReadonlyArray<readonly [Locale, ReadonlySet<string>]> = SUPPOR
  * nothing, and neither does `Template:issue`.
  */
 const evidenceOf = async (client: DynamoDBDocumentClient): Promise<Set<Locale>> => {
-  const all = SUPPORTED_LOCALES.flatMap((locale) => SEED_SETS[locale].map((page) => page.title))
+  const all = SUPPORTED_LOCALES.flatMap((locale) => LANGUAGE_EVIDENCE_SETS[locale].map((page) => page.title))
   const present = await pagesNamed(client, all)
   const found = new Set<Locale>()
   for (const [locale, own] of OWN_TITLES) {

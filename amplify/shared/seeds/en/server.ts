@@ -66,10 +66,10 @@ Why: none of them can be seen from inside one page.
 
 ## The seed pages
 
-When the workspace is new, the server puts six pages in place: [[Home]], [[Rules]], [[What the server decides]], [[Template:issue]], [[Template:subject]] and [[Growing the contents]]. They are written in one language, decided once when the first agent connects.
+When the workspace is new, the server puts eight pages in place: [[Home]], [[Rules]], [[What the server decides]], [[Template:issue]], [[Template:subject]], [[Growing the contents]], [[Projects]] and [[Notes]]. They are written in one language, decided once when the first agent connects.
 
 - A page that already has one of those titles is kept, and not overwritten.
-- Once all six are there, seeding is finished. After that, a page that was deleted or renamed is not made again.
+- Once all eight are there, seeding is finished. After that, a page that was deleted or renamed is not made again.
 - A page deleted before seeding finished is put back the next time an agent connects.
 
 The body of [[Home]] goes into the connection's instructions as far as there is room. When it does not all fit, they say how much and which sections are not shown, and to read it whole with \`read_page\`.

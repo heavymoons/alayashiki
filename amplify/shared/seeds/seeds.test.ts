@@ -22,11 +22,11 @@ describe.each(SUPPORTED_LOCALES.map((locale) => [locale] as const))('the %s seed
   const titles = new Set(set.map((page) => normalizeName(page.title)))
   const home = set[0]!
 
-  it('has six pages, Home first, under the titles the server and the screens read', () => {
-    expect(set).toHaveLength(6)
+  it('has eight pages, Home first, under the titles the server and the screens read', () => {
+    expect(set).toHaveLength(8)
     expect(home.title).toBe('Home')
     expect(set.map((page) => page.title)).toContain('Template:issue')
-    expect(new Set(set.map((page) => normalizeName(page.title))).size).toBe(6)
+    expect(new Set(set.map((page) => normalizeName(page.title))).size).toBe(8)
   })
 
   it('keeps Home well inside what initialize can deliver, and under the 3 KB the guide reviews at', () => {
@@ -60,7 +60,7 @@ describe.each(SUPPORTED_LOCALES.map((locale) => [locale] as const))('the %s seed
 })
 
 /**
- * The two sets are one set of pages in two languages (#174): the same six
+ * The two sets are one set of pages in two languages (#174): the same eight
  * roles in the same order, each page linking the same pages as its
  * counterpart — read through the pairing of titles — and saying the same
  * things the server enforces. A translation that dropped a link, or a section,
@@ -119,6 +119,8 @@ describe('the Japanese seed pages', () => {
       'Template:issue',
       'Template:主題',
       '目次の育て方',
+      'プロジェクト',
+      'メモ',
     ])
   })
 
@@ -160,7 +162,7 @@ describe('the Japanese seed pages', () => {
 
   /**
    * Home is a table of contents, and every entry in it is a page that exists
-   * (#169): no category is listed before there is something in it.
+   * (#169): even the starter entry points are real pages.
    */
   it('list in Home’s contents only pages that are there', () => {
     const home = JA.find((page) => page.title === 'Home')!
@@ -279,5 +281,21 @@ describe('the work-notes guidance in both languages (#270)', () => {
 
   it('keeps Home short in both, with the example in', () => {
     for (const set of [EN, JA]) expect(utf8ByteLength(set[0]!.content)).toBeLessThan(3 * 1024)
+  })
+})
+
+describe.each([
+  { locale: 'ja', projects: 'プロジェクト', notes: 'メモ', example: 'プロジェクト/プロジェクトA/サブプロジェクトA' },
+  { locale: 'en', projects: 'Projects', notes: 'Notes', example: 'Projects/Project A/Subproject A' },
+] as const)('project and notes starting points in $locale', ({ locale, projects, notes, example }) => {
+  it('links two real starting pages from Home without creating or linking fictional children', () => {
+    const pages = SEED_SETS[locale]
+    const home = pages[0]!.content
+    expect(extractKeywords(home)).toContain(normalizeName(projects))
+    expect(extractKeywords(home)).toContain(normalizeName(notes))
+    const project = pages.find((page) => page.title === projects)!
+    expect(project.content).toContain(`\`${example}\``)
+    expect(pages.map((page) => page.title)).not.toContain(example)
+    expect(extractKeywords(project.content)).not.toContain(normalizeName(example))
   })
 })
