@@ -21,6 +21,16 @@ export type PageAddress =
   | { by: 'issue'; issueNumber: number }
   | { by: 'id'; pageId: string }
 
+/** Read the browser's encoded pathname exactly once, including literal `%` in titles. */
+export const titleFromPath = (pathname: string): string | null => {
+  if (!pathname.startsWith('/page/') || pathname.length === 6) return null
+  try {
+    return decodeURIComponent(pathname.slice(6))
+  } catch {
+    return null
+  }
+}
+
 /** The page screen for one page. */
 export const pageHref = (address: PageAddress): string => {
   if (address.by === 'title') {

@@ -33,9 +33,10 @@ const contradicted = `sdc${stamp}`
 const unknown = `sdu2${stamp}`
 const rowless = `sdn${stamp}`
 const strong = `sds${stamp}`
-const all = [resumed, userFirst, earlier, fresh, japanese, kept, legacyHome, legacyMore, mixed, contradicted, unknown, rowless, strong]
+const genericTitle = `sdg${stamp}`
+const all = [resumed, userFirst, earlier, fresh, japanese, kept, legacyHome, legacyMore, mixed, contradicted, unknown, rowless, strong, genericTitle]
 /** The language the seeding member saved, per workspace; absent means they saved none. */
-const savedLocale: Record<string, string> = { [japanese]: 'ja', [kept]: 'ja', [strong]: 'ja' }
+const savedLocale: Record<string, string> = { [japanese]: 'ja', [kept]: 'ja', [strong]: 'ja', [genericTitle]: 'ja' }
 /** Every bootstrapped deployment has a `Workspace` row; this one is made without, to see seeding refuse. */
 const withWorkspaceRow = all.filter((suffix) => suffix !== rowless)
 
@@ -165,6 +166,18 @@ describe.skipIf(!available)('seeding the pages a workspace starts with', () => {
       title: 'home',
       content: 'our own home page',
       currentRevisionId: theirs.revisionId,
+    })
+  })
+
+  it('does not mistake a generic title for language evidence or overwrite it', async () => {
+    use(genericTitle)
+    const theirs = await call('Mutation', 'writePage', { title: 'Projects', content: 'existing project notes' })
+    const result = await seed()
+    expect(result.complete).toBe(true)
+    expect(result.created).toContain('プロジェクト')
+    expect(result.created).toContain('メモ')
+    expect(await call('Query', 'readPage', { title: 'Projects' })).toMatchObject({
+      content: 'existing project notes', currentRevisionId: theirs.revisionId,
     })
   })
 

@@ -18,6 +18,8 @@ This page is the table of contents. It goes into every connection's instructions
 - [[What the server decides]] — what no rule here can change (revision history, what happens when two write at once, and so on).
 - [[Growing the contents]] — one way to grow this page and the index pages.
 - Example formats: [[Template:subject]] (document), [[Template:issue]] (issue)
+- [[Projects]] — an example starting point for projects.
+- [[Notes]] — an example starting point for work notes.
 
 When you add a page, or look for something and cannot reach it, read [[Growing the contents]] and fix this contents list and the indexes if needed.
 
