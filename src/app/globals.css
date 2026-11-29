@@ -523,14 +523,36 @@ section h2,
 
 .prose h2,
 .prose h3,
-.prose h4 {
+.prose h4,
+.prose h5,
+.prose h6 {
   font-size: 1rem;
   margin: 0.5rem 0 0.25rem;
 }
 
 .prose p,
-.prose ul {
+.prose ul,
+.prose ol,
+.prose blockquote {
   margin: 0.4rem 0;
+}
+
+/* A list inside a list item (#288) sits close under the item it belongs to. */
+.prose li > ul,
+.prose li > ol {
+  margin: 0.15rem 0;
+}
+
+.prose blockquote {
+  padding-left: 0.75rem;
+  border-left: 3px solid var(--line);
+  color: var(--quiet);
+}
+
+.prose hr {
+  border: none;
+  border-top: 1px solid var(--line);
+  margin: 0.75rem 0;
 }
 
 .prose pre {
@@ -604,14 +626,17 @@ section h2,
 /*
  * A task list item: its box where the bullet would be, so that a list mixing
  * tasks and plain items keeps one left edge. Shown at the theme's colours
- * rather than as a dimmed control, since most boxes are only drawn (see `TASK`
- * in markdown.tsx); the one being saved is in the quiet colour until it is.
+ * rather than as a dimmed control, since most boxes are only drawn (see
+ * `wireTasks` in markdown.tsx); the one being saved is in the quiet colour
+ * until it is. In a loose list (items apart by blank lines) the box is inside
+ * the item's first paragraph, as GFM draws it.
  */
 .prose li.task {
   list-style: none;
 }
 
-.prose li.task > input[type='checkbox'] {
+.prose li.task > input[type='checkbox'],
+.prose li.task > p:first-child > input[type='checkbox'] {
   width: auto;
   padding: 0;
   margin: 0 0.4em 0 -1.4em;
@@ -620,7 +645,8 @@ section h2,
   opacity: 1;
 }
 
-.prose li.task > input[type='checkbox']:not(:disabled) {
+.prose li.task > input[type='checkbox']:not(:disabled),
+.prose li.task > p:first-child > input[type='checkbox']:not(:disabled) {
   cursor: pointer;
 }
 
@@ -711,18 +737,27 @@ section h2,
 }
 
 .document > .prose h4,
-.document > .prose h5 {
+.document > .prose h5,
+.document > .prose h6 {
   font-size: 1rem;
   margin: 1.25rem 0 0.25rem;
 }
 
 .document > .prose p,
-.document > .prose ul {
+.document > .prose ul,
+.document > .prose ol,
+.document > .prose blockquote {
   margin: 0.75rem 0;
 }
 
-.document > .prose ul {
+.document > .prose ul,
+.document > .prose ol {
   padding-left: 1.4rem;
+}
+
+.document > .prose li > ul,
+.document > .prose li > ol {
+  margin: 0.2rem 0;
 }
 
 .document > .prose li + li {
@@ -786,6 +821,13 @@ section h2,
   height: 2rem;
   flex: none;
   background: url('/brand.svg') center / contain no-repeat;
+}
+
+.markdown-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  margin: 0.5rem 0;
 }
 
 .chrome nav {
