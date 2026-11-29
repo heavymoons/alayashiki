@@ -69,7 +69,7 @@ export const unusedStandIn = (text: string): string => {
   const used = new Set<number>()
   for (let at = 0; at < text.length; at += 1) {
     const code = text.charCodeAt(at)
-    if (code >= 0xe000 && code <= 0xf8ff) used.add(code)
+    if (code >= 0xe000 && code <= 0xfffd) used.add(code)
   }
   let code = 0xe000
   while (used.has(code)) code += 1
@@ -78,6 +78,7 @@ export const unusedStandIn = (text: string): string => {
 
 /** Protect wiki-link contents from GFM syntax while preserving source offsets. */
 export const maskWikiLinks = (text: string): { masked: string; restore: (value: string) => string } => {
+  if (!text.includes('[[')) return { masked: text, restore: (value) => value }
   const chars = '|*_~:/@.'
   let used = text
   const substitutions = new Map<string, string>()
