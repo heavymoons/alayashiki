@@ -291,7 +291,7 @@ export const STRINGS = {
     'page.markedUseful': 'Marked as useful. It is now near the top of Recently used.',
     'page.taskConflict':
       'This page was changed by someone else since you opened it, so nothing was saved. It has been reloaded — check the item again if it is still needed.',
-    'page.taskFailed': 'Could not save the checkbox, so the page is as it was. Try again:',
+    'page.taskFailed': 'Could not confirm whether the checkbox was saved. Reload the page to check:',
     'page.newComment': 'New comment',
     'page.comment': 'Comment',
     'page.commentClose': 'Comment and close',
@@ -631,7 +631,7 @@ export const STRINGS = {
     'page.markedUseful': '参考にしたと記録しました。「最近使われた文書」の上のほうに出ます。',
     'page.taskConflict':
       'このページは開いた後にほかの人が変更していたため、何も保存していません。最新の内容を読み込み直しました。まだ必要なら、もう一度チェックしてください。',
-    'page.taskFailed': 'チェックを保存できなかったため、ページは元のままです。もう一度試してください:',
+    'page.taskFailed': 'チェックの保存結果を確認できませんでした。ページを再読み込みして確認してください:',
     'page.newComment': '新しいコメント',
     'page.comment': 'コメントする',
     'page.commentClose': '書いて閉じる',
