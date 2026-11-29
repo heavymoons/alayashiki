@@ -151,6 +151,7 @@ export const Chrome = ({
       </a>
       <header className="chrome">
         <Link href={HOME_HREF} className="brand">
+          <span className="brand-mark" aria-hidden="true" />
           alayashiki
         </Link>
 

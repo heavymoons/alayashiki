@@ -772,10 +772,20 @@ section h2,
 }
 
 .brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
   font-weight: 600;
   text-decoration: none;
   color: var(--ink);
   white-space: nowrap;
+}
+
+.brand-mark {
+  width: 2rem;
+  height: 2rem;
+  flex: none;
+  background: url('/brand.svg') center / contain no-repeat;
 }
 
 .chrome nav {
