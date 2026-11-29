@@ -534,7 +534,12 @@ const cellsOf = (row: string): string[] | undefined => {
  * in it stays the list it was. Checked character by character before anything
  * is split, so a long line that is not one costs one pass and no more.
  */
-const delimiterOf = (line: string): Align[] | undefined => {
+const delimiterOf = (raw: string): Align[] | undefined => {
+  // A body written with CRLF line ends keeps its `\r` on every line, since
+  // lines are cut at `\n` alone and the stored text is never rewritten. The
+  // other rows trim it off with their cells; this check is character by
+  // character, so it is taken off here, and only here (#276 review).
+  const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw
   if (!line.includes('|') || !/^[ \t|:-]*$/.test(line) || LIST_ITEM.test(line.trimStart())) return undefined
   const cells = line.split('|')
   if (cells[0]!.trim() === '') cells.shift()

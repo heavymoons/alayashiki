@@ -680,6 +680,28 @@ describe('what is neither a table nor a task list', () => {
 })
 
 describe('tables (#274)', () => {
+  // #276 review: a body stored with CRLF line ends, never rewritten.
+  it('reads a table written with CRLF line ends as the same table written with LF', () => {
+    const lf = '| a | :-: | b |\n|:---|:---:|---:|\n| 1 | [[x|y]] | `c|d` |\n| 2 | 3 |\n\nafter'
+    const crlf = lf.replaceAll('\n', '\r\n')
+    const drawn = htmlOf(crlf)
+    expect(drawn).toContain('<table>')
+    expect(drawn).toContain('text-align:center')
+    expect(drawn).toContain('text-align:right')
+    // Every cell trims its CR away, so the table is the LF one exactly. Only the
+    // table: a CRLF blank line is not cut at (`\n{2,}`), as before this change,
+    // so the paragraph after it is drawn as it was.
+    const table = (html: string) => html.slice(html.indexOf('<table>'), html.indexOf('</table>') + 8)
+    expect(table(drawn)).toBe(table(htmlOf(lf)))
+    expect(table(drawn)).not.toContain('\r')
+  })
+
+  it('still reads a CRLF delimiter row only when it is one, and its tasks at the same offsets', () => {
+    expect(htmlOf('| a |\r\n|-x-|\r\n')).not.toContain('<table>')
+    expect(htmlOf('| a |\r\n---\r\n')).not.toContain('<table>')
+    expect(htmlOf('| a |\r\n| --- |\r\n- [ ] after\r\n')).toContain('<table>')
+  })
+
   it('draws a header, a delimiter row and rows as a table in a scrolling wrapper', () => {
     const html = htmlOf('| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |')
     expect(html).toBe(
