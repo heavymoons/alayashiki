@@ -13,7 +13,7 @@ import { client } from '@/lib/client'
 import { formatMoment } from '@/lib/dates'
 import { useLocale, useT } from '@/lib/locale'
 import { Markdown, type TaskToggle } from '@/lib/markdown'
-import { saveTaskToggle } from '@/lib/task-toggle'
+import { runTaskToggle, saveTaskToggle } from '@/lib/task-toggle'
 import { CLOSED, isOpenFor, toggledFor, type Disclosure } from '@/lib/list-view'
 import { ListFooter, PageLinks, PageRows, type PageSummary } from '@/lib/page-list'
 import {
@@ -119,6 +119,10 @@ const PageBody = () => {
     setPurgeNotice(null)
     setTaskNotice(null)
     setFilesPurging(false)
+    // A write's hold ends with the page it was for, not with a read of the
+    // same page — an upload's read can land while a tick is out (#276 review).
+    setActing(false)
+    setPendingTask(null)
   }, [address])
   const startUpload = uploadStarter(() => shownAddress.current, shownAddress.current, {
     show: setFilesUpload,
@@ -163,8 +167,6 @@ const PageBody = () => {
     setMissing(new Set())
     setHidden(null)
     setError(null)
-    setActing(false)
-    setPendingTask(null)
 
     const linking = (keyword: string) =>
       void reloadBacklinks(async (cursor) => {
@@ -210,14 +212,16 @@ const PageBody = () => {
   /**
    * One write from this screen, then the page read again. Started for the page
    * on screen: if another is opened meanwhile, the answer is dropped, and the
-   * other page is not read again for it.
+   * other page is not read again for it. A read of the same page meanwhile —
+   * an upload finishing — is not another page: the answer is still this
+   * page's, and its hold is released by it (#276 review).
    */
   const act = async (
     what: string,
     run: () => Promise<{ errors?: readonly { message: string }[] | null }>,
   ): Promise<boolean> => {
-    const token = opened.current
-    const current = () => opened.current === token
+    const token = shownAddress.current
+    const current = () => shownAddress.current === token
     setActing(true)
     setError(null)
     let done = false
@@ -264,28 +268,30 @@ const PageBody = () => {
    */
   const toggleTask = async ({ offset, checked }: TaskToggle) => {
     if (!view || acting || filesPurging || pendingTask !== null) return
-    const token = opened.current
-    const current = () => opened.current === token
-    setActing(true)
-    setPendingTask(offset)
+    // The address, not `opened`: a read of this same page while the write is
+    // out — an upload finishing — must not drop its answer (#276 review).
+    const token = shownAddress.current
+    const page = view
     setError(null)
     setTaskNotice(null)
-    const outcome = await saveTaskToggle({
-      page: view,
-      offset,
-      checked,
-      write: (args) => client.mutations.writePage(args),
+    await runTaskToggle({
+      save: () => saveTaskToggle({ page, offset, checked, write: (args) => client.mutations.writePage(args) }),
+      stillHere: () => shownAddress.current === token,
+      hold: () => {
+        setActing(true)
+        setPendingTask(offset)
+      },
+      release: () => {
+        setActing(false)
+        setPendingTask(null)
+      },
+      notice: (outcome) => {
+        if (outcome.kind === 'failed') setTaskNotice({ text: `${t('page.taskFailed')} ${outcome.message}`, failed: true })
+        else if (outcome.kind === 'conflict') setTaskNotice({ text: t('page.taskConflict'), failed: false })
+      },
+      // Saved, changed meanwhile or gone: what the server now has is read and shown.
+      reload: () => setReloads((count) => count + 1),
     })
-    if (!current()) return
-    setActing(false)
-    setPendingTask(null)
-    if (outcome.kind === 'failed') {
-      setTaskNotice({ text: `${t('page.taskFailed')} ${outcome.message}`, failed: true })
-      return
-    }
-    if (outcome.kind === 'conflict') setTaskNotice({ text: t('page.taskConflict'), failed: false })
-    // Saved, changed meanwhile or gone: what the server now has is read and shown.
-    setReloads((count) => count + 1)
   }
 
   /** Hides a comment, or shows a hidden one again: one at a time, by its key. */

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import type { EditArguments } from './edit'
-import { saveTaskToggle, toggleTask, type ShownPage, type WritePage } from './task-toggle'
+import { runTaskToggle, saveTaskToggle, toggleTask, type ShownPage, type ToggleOutcome, type WritePage } from './task-toggle'
 
 describe('flipping one task marker', () => {
   const body = '# Plan\n- [ ] one\n- [x] two\n- [X] three\n- [ ] four'
@@ -100,5 +100,66 @@ describe('saving a ticked box', () => {
     })
     expect(error).toHaveBeenCalledTimes(3)
     error.mockRestore()
+  })
+})
+
+/**
+ * The order of events around one tick (#276 review): a read of the same page
+ * landing while the write is out — an upload finishing — must not drop the
+ * answer, or the server is written and the screen stays on the older read.
+ */
+describe('runTaskToggle', () => {
+  const harness = (save: () => Promise<ToggleOutcome>) => {
+    const log: string[] = []
+    let address = 1
+    const run = runTaskToggle({
+      save: async () => {
+        log.push('save')
+        return save()
+      },
+      stillHere: () => address === 1,
+      hold: () => log.push('hold'),
+      release: () => log.push('release'),
+      notice: (outcome) => log.push(`notice:${outcome.kind}`),
+      reload: () => log.push('reload'),
+    })
+    return { log, run, leave: () => (address = 2) }
+  }
+
+  it('reads the page again once saved, though an upload read it again while the write was out', async () => {
+    let answer!: (outcome: ToggleOutcome) => void
+    const { log, run } = harness(() => new Promise((resolve) => (answer = resolve)))
+    // The upload's own read of the page, mid-write: same address, so not leaving.
+    log.push('upload-reload')
+    answer({ kind: 'saved' })
+    expect(await run).toEqual({ kind: 'saved' })
+    expect(log).toEqual(['hold', 'save', 'upload-reload', 'release', 'notice:saved', 'reload'])
+  })
+
+  it('says the page changed and reads it again on a conflict', async () => {
+    const { log, run } = harness(async () => ({ kind: 'conflict' }))
+    expect(await run).toEqual({ kind: 'conflict' })
+    expect(log).toEqual(['hold', 'save', 'release', 'notice:conflict', 'reload'])
+  })
+
+  it('reads a page gone meanwhile again, so the screen says it is gone', async () => {
+    const { log, run } = harness(async () => ({ kind: 'gone' }))
+    await run
+    expect(log.slice(-2)).toEqual(['notice:gone', 'reload'])
+  })
+
+  it('leaves the page as shown after a failure, releasing the hold and saying why', async () => {
+    const { log, run } = harness(async () => ({ kind: 'failed', message: 'Network error' }))
+    expect(await run).toEqual({ kind: 'failed', message: 'Network error' })
+    expect(log).toEqual(['hold', 'save', 'release', 'notice:failed'])
+  })
+
+  it('drops the answer when another page was opened while the write was out', async () => {
+    let answer!: (outcome: ToggleOutcome) => void
+    const { log, run, leave } = harness(() => new Promise((resolve) => (answer = resolve)))
+    leave()
+    answer({ kind: 'saved' })
+    expect(await run).toBeNull()
+    expect(log).toEqual(['hold', 'save'])
   })
 })

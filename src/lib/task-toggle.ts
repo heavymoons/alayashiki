@@ -103,3 +103,34 @@ export const saveTaskToggle = async (args: {
     return { kind: 'failed', message: cause instanceof Error ? cause.message : 'writePage failed' }
   }
 }
+
+/**
+ * What the screen does around one tick (#276 review), apart from React so the
+ * order of events can be tested.
+ *
+ * The page may be read again while the write is out — an upload finishing
+ * asks for that — and a read is not leaving the page. So the answer is kept
+ * as long as the same address is on screen (`stillHere`), not only while no
+ * read has happened: dropping it then left the server written and the screen
+ * on the read taken before the write, with the box held. Once it answers, the
+ * page is read again whatever happened meanwhile, so what is shown is what
+ * the server has. Another address opened meanwhile drops it: that page is not
+ * this one's to read again or to tell about.
+ */
+export const runTaskToggle = async (args: {
+  save: () => Promise<ToggleOutcome>
+  stillHere: () => boolean
+  hold: () => void
+  release: () => void
+  notice: (outcome: ToggleOutcome) => void
+  reload: () => void
+}): Promise<ToggleOutcome | null> => {
+  args.hold()
+  const outcome = await args.save()
+  if (!args.stillHere()) return null
+  args.release()
+  args.notice(outcome)
+  // A failed write changed nothing: the page stays as shown, the box as it was.
+  if (outcome.kind !== 'failed') args.reload()
+  return outcome
+}
