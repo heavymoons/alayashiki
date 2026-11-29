@@ -57,6 +57,8 @@ export const STRINGS = {
     'common.back': 'Back',
     'account.language': 'Language',
     'account.languageHint': 'Which language this workspace speaks to you in. Agents keep their own.',
+    'account.languageUnsaved':
+      'Following your browser: {language}. Choose a language to save it for your account and new starting pages.',
     'account.displayName': 'Display name',
     'account.displayNameHint':
       'What other members see on what you wrote, in place of “member” and the head of your id. Leave it empty to go back to that. Agents see your id, as before.',
@@ -397,6 +399,8 @@ export const STRINGS = {
     'common.back': '戻る',
     'account.language': '言語',
     'account.languageHint': 'この画面があなたに話しかける言語です。エージェント側は別に決まります。',
+    'account.languageUnsaved':
+      'ブラウザの設定に合わせて{language}で表示しています。選択するとアカウントに保存され、新規の初期ページにも使われます。',
     'account.displayName': '表示名',
     'account.displayNameHint':
       'あなたが書いたものに、ほかのメンバーには「メンバー」と ID の先頭の代わりにこの名前が出ます。空にすると元の表示に戻ります。エージェントには、今までどおり ID が届きます。',
