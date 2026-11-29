@@ -280,10 +280,10 @@ const links = (text: string, missing?: ReadonlySet<string>): Linked[] =>
 describe('links into the workspace', () => {
   it('draws [[target|label]] to the target, showing the label', () => {
     expect(links('see [[Design|設計]] here')).toEqual([
-      { keyword: 'design', href: '/page?title=Design', text: '設計', className: 'wiki' },
+      { keyword: 'design', href: '/page/Design', text: '設計', className: 'wiki' },
     ])
     expect(links('[[Design]]')).toEqual([
-      { keyword: 'design', href: '/page?title=Design', text: 'Design', className: 'wiki' },
+      { keyword: 'design', href: '/page/Design', text: 'Design', className: 'wiki' },
     ])
     // The label may hold its own bars; only the first one divides.
     expect(links('[[a|b|c]]').map((link) => [link.keyword, link.text])).toEqual([['a', 'b|c']])
@@ -636,7 +636,7 @@ describe('what is neither a table nor a task list', () => {
       ["text\n---", "<div class=\"prose\"><p>text\n---</p></div>"],
       ["a \\| b\n--- | ---", "<div class=\"prose\"><p>a \\| b\n--- | ---</p></div>"],
       ["a `|` b\n--- | ---", "<div class=\"prose\"><p>a <code>|</code> b\n--- | ---</p></div>"],
-      ["[[x|y]]\n--- | ---", "<div class=\"prose\"><p><a class=\"wiki\" data-keyword=\"x\" href=\"/page?title=x\">y</a>\n--- | ---</p></div>"],
+      ["[[x|y]]\n--- | ---", "<div class=\"prose\"><p><a class=\"wiki\" data-keyword=\"x\" href=\"/page/x\">y</a>\n--- | ---</p></div>"],
       ["a | `b\n|---|---|\n` c", "<div class=\"prose\"><p>a | <code>b\n|---|---|\n</code> c</p></div>"],
       ["## a | b\n|---|---|", "<div class=\"prose\"><h3>a | b</h3><p>|---|---|</p></div>"],
       ["- a | b\n|---|---|", "<div class=\"prose\"><ul><li>a | b</li><li>|---|---|</li></ul></div>"],
@@ -650,7 +650,7 @@ describe('what is neither a table nor a task list', () => {
       ["- [] x", "<div class=\"prose\"><ul><li>[] x</li></ul></div>"],
       ["- [ ]x", "<div class=\"prose\"><ul><li>[ ]x</li></ul></div>"],
       ["* [x]", "<div class=\"prose\"><ul><li>[x]</li></ul></div>"],
-      ["- [[link]] x", "<div class=\"prose\"><ul><li><a class=\"wiki\" data-keyword=\"link\" href=\"/page?title=link\">link</a> x</li></ul></div>"],
+      ["- [[link]] x", "<div class=\"prose\"><ul><li><a class=\"wiki\" data-keyword=\"link\" href=\"/page/link\">link</a> x</li></ul></div>"],
       ["- [x](https://e.com) link", "<div class=\"prose\"><ul><li><a href=\"https://e.com\" rel=\"noreferrer noopener\" target=\"_blank\">x</a> link</li></ul></div>"],
       ["- a\n  [ ] b", "<div class=\"prose\"><ul><li>a</li><li>  [ ] b</li></ul></div>"],
       ["[ ] not a list", "<div class=\"prose\"><p>[ ] not a list</p></div>"],
@@ -665,13 +665,13 @@ describe('what is neither a table nor a task list', () => {
       ["a `x\n## [[Secret]]\ny` b", "<div class=\"prose\"><p>a <code>x\n## [[Secret]]\ny</code> b</p></div>"],
       ["intro `x\n- [[Secret]] #31\n` end", "<div class=\"prose\"><p>intro <code>x\n- [[Secret]] #31\n</code> end</p></div>"],
       ["## Title `x\n[[Secret]]` after", "<div class=\"prose\"><p>## Title <code>x\n[[Secret]]</code> after</p></div>"],
-      ["before\n`one\n## [[Secret]]\n- [[Other]]\ntwo`\n## [[After]]", "<div class=\"prose\"><p>before\n<code>one\n## [[Secret]]\n- [[Other]]\ntwo</code></p><h3><a class=\"wiki\" data-keyword=\"after\" href=\"/page?title=After\">After</a></h3></div>"],
+      ["before\n`one\n## [[Secret]]\n- [[Other]]\ntwo`\n## [[After]]", "<div class=\"prose\"><p>before\n<code>one\n## [[Secret]]\n- [[Other]]\ntwo</code></p><h3><a class=\"wiki\" data-keyword=\"after\" href=\"/page/After\">After</a></h3></div>"],
       ["```\n## not a heading\n- nor a list\n```", "<div class=\"prose\"><pre>## not a heading\n- nor a list</pre></div>"],
       ["```\n| a | b |\n|---|---|\n```", "<div class=\"prose\"><pre>| a | b |\n|---|---|</pre></div>"],
-      ["See [[Design]]\n```mermaid\ngraph TD\n  A[\"[[Secret]] #12\"] --> B\n```\nafter #3", "<div class=\"prose\"><p>See <a class=\"wiki\" data-keyword=\"design\" href=\"/page?title=Design\">Design</a></p><figure class=\"diagram\"><pre>graph TD\n  A[&quot;[[Secret]] #12&quot;] --&gt; B</pre><figcaption class=\"diagram-status\">Mermaid diagram — shown as source until it is drawn.</figcaption></figure><p>after <a class=\"issue\" data-keyword=\"#3\" href=\"/page?issue=3\">#3</a></p></div>"],
+      ["See [[Design]]\n```mermaid\ngraph TD\n  A[\"[[Secret]] #12\"] --> B\n```\nafter #3", "<div class=\"prose\"><p>See <a class=\"wiki\" data-keyword=\"design\" href=\"/page/Design\">Design</a></p><figure class=\"diagram\"><pre>graph TD\n  A[&quot;[[Secret]] #12&quot;] --&gt; B</pre><figcaption class=\"diagram-status\">Mermaid diagram — shown as source until it is drawn.</figcaption></figure><p>after <a class=\"issue\" data-keyword=\"#3\" href=\"/page?issue=3\">#3</a></p></div>"],
       [`see [the screenshot](alayashiki-file:${ID}) and ![pic](alayashiki-file:${ID}) and [q](alayashiki-file:local-1)`, "<div class=\"prose\"><p>see <button type=\"button\" class=\"link file\" title=\"Download\" data-file-id=\"0f8fad5b-d9cb-469f-a165-70867728950e\">the screenshot</button> and <span class=\"file-image loading\">pic</span> and <span class=\"file-queued\">q <span class=\"hint\">(not attached — editing the page can fix it)</span></span></p></div>"],
-      ["mixed **bold [[b1]]** and `code #20` and #21 | pipe", "<div class=\"prose\"><p>mixed <strong>bold <a class=\"wiki\" data-keyword=\"b1\" href=\"/page?title=b1\">b1</a></strong> and <code>code #20</code> and <a class=\"issue\" data-keyword=\"#21\" href=\"/page?issue=21\">#21</a> | pipe</p></div>"],
-      ["[label](https://e.com/a|b) [[real|shown]] #19", "<div class=\"prose\"><p><a href=\"https://e.com/a|b\" rel=\"noreferrer noopener\" target=\"_blank\">label</a> <a class=\"wiki\" data-keyword=\"real\" href=\"/page?title=real\">shown</a> <a class=\"issue\" data-keyword=\"#19\" href=\"/page?issue=19\">#19</a></p></div>"],
+      ["mixed **bold [[b1]]** and `code #20` and #21 | pipe", "<div class=\"prose\"><p>mixed <strong>bold <a class=\"wiki\" data-keyword=\"b1\" href=\"/page/b1\">b1</a></strong> and <code>code #20</code> and <a class=\"issue\" data-keyword=\"#21\" href=\"/page?issue=21\">#21</a> | pipe</p></div>"],
+      ["[label](https://e.com/a|b) [[real|shown]] #19", "<div class=\"prose\"><p><a href=\"https://e.com/a|b\" rel=\"noreferrer noopener\" target=\"_blank\">label</a> <a class=\"wiki\" data-keyword=\"real\" href=\"/page/real\">shown</a> <a class=\"issue\" data-keyword=\"#19\" href=\"/page?issue=19\">#19</a></p></div>"],
       ["##### five\n###### six", "<div class=\"prose\"><p>##### five\n###### six</p></div>"],
       ["> quote\n1. one\n2. two", "<div class=\"prose\"><p>&gt; quote\n1. one\n2. two</p></div>"],
     ]
@@ -761,7 +761,7 @@ describe('tables (#274)', () => {
     const html = htmlOf(
       `| what | how |\n|---|---|\n| [[Design|設計]] | **bold** and #12 |\n| \`a|b\` | [shot](alayashiki-file:${ID}) |`,
     )
-    expect(html).toContain('<td><a class="wiki" data-keyword="design" href="/page?title=Design">設計</a></td>')
+    expect(html).toContain('<td><a class="wiki" data-keyword="design" href="/page/Design">設計</a></td>')
     expect(html).toContain('<td><strong>bold</strong> and <a class="issue" data-keyword="#12" href="/page?issue=12">#12</a></td>')
     expect(html).toContain('<td><code>a|b</code></td>')
     expect(html).toContain(`data-file-id="${ID}">shot</button></td>`)

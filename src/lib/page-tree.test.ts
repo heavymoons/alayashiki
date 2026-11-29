@@ -1,0 +1,54 @@
+import { describe, expect, it } from 'vitest'
+import { pageTree, type TreePage } from './page-tree'
+
+const page = (title: string, overrides: Partial<TreePage> = {}): TreePage => ({
+  title, pageId: title, type: 'document', status: 'active', ...overrides,
+})
+
+describe('page title tree', () => {
+  it('groups slash titles even when the parent page does not exist', () => {
+    expect(pageTree([page('プロジェクト/alayashiki/設計')])).toEqual([
+      { name: 'プロジェクト', title: 'プロジェクト', pageId: undefined, children: [
+        { name: 'alayashiki', title: 'プロジェクト/alayashiki', pageId: undefined, children: [
+          { name: '設計', title: 'プロジェクト/alayashiki/設計', pageId: 'プロジェクト/alayashiki/設計', children: [] },
+        ] },
+      ] },
+    ])
+  })
+
+  it('links a real parent page, and excludes inactive pages, issues and empty segments', () => {
+    const tree = pageTree([
+      page('A'), page('A/B'), page('A/hidden', { status: 'inactive' }),
+      page('A/issue', { type: 'issue' }), page('A//literal'), page('/literal'),
+    ])
+    expect(tree).toEqual([{ name: 'A', title: 'A', pageId: 'A', children: [
+      { name: 'B', title: 'A/B', pageId: 'A/B', children: [] },
+    ] }])
+  })
+
+  it('merges case and width variants using actual page titles and ids', () => {
+    const tree = pageTree([
+      page('Project'), page('project/A'), page('ＰＲＯＪＥＣＴ/B'),
+      page('PROJECT/a/Child'),
+    ])
+    expect(tree).toEqual([{ name: 'Project', title: 'Project', pageId: 'Project', children: [
+      { name: 'A', title: 'project/A', pageId: 'project/A', children: [
+        { name: 'Child', title: 'PROJECT/a/Child', pageId: 'PROJECT/a/Child', children: [] },
+      ] },
+      { name: 'B', title: 'ＰＲＯＪＥＣＴ/B', pageId: 'ＰＲＯＪＥＣＴ/B', children: [] },
+    ] }])
+  })
+
+  it('treats fullwidth and ASCII slashes as the same boundaries regardless of input order', () => {
+    const first = page('A／B/C')
+    const second = page('A/B/D')
+    const expected = [{ name: 'A', title: 'A', pageId: undefined, children: [
+      { name: 'B', title: 'A/B', pageId: undefined, children: [
+        { name: 'C', title: first.title, pageId: first.pageId, children: [] },
+        { name: 'D', title: second.title, pageId: second.pageId, children: [] },
+      ] },
+    ] }]
+    expect(pageTree([first, second])).toEqual(expected)
+    expect(pageTree([second, first])).toEqual(expected)
+  })
+})
