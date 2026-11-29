@@ -372,6 +372,17 @@ dropped, and a cursor always continues on the index that issued it. An archive c
 `lastActiveAt` as an optional page field without a new format version; an import uses it, or
 `updatedAt`, and writes `typeActiveSk` for every live page.
 
+**Ticking a task on the page screen** (#276). The body on `/page` is the only one whose task boxes
+(`- [ ] …`, `- [x] …`) can be pressed: `Markdown` draws them pressable only when given
+`onToggleTask`, which the edit preview, the history and comments do not pass. A press is an edit of
+the content alone — `saveTaskToggle` in [task-toggle.ts](src/lib/task-toggle.ts) flips that one
+marker (found by the offset of its `[` in the body) and sends `editArguments` with
+`expectedRevisionId` set to the revision on screen, no summary — so it writes a revision and moves
+`lastActiveAt` like any edit. While it is out every box is held; on success the page is read again;
+on a conflict nothing is written, the page is read again and a notice says to tick it again if it is
+still wanted; any other failure leaves the page as shown and says why. A kept edit draft of the page
+is not touched; opening it later meets the newer revision as a conflict.
+
 **A deleted page's purge** (#231, `purgePage` in
 [page-purge.ts](amplify/functions/shared/page-purge.ts), the `purge_page` tool) refuses a live page
 (`invalid:`), and marks a deleted one in one transaction: the caller checks redaction holds, no

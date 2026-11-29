@@ -100,6 +100,7 @@ export const PageFiles = ({
   canPurge,
   purgeNotice,
   onPurged,
+  onPurging,
 }: {
   pageId: string
   /** Null when the server could not read them. */
@@ -129,6 +130,8 @@ export const PageFiles = ({
    * a failure — the page shows it, and reads itself again either way.
    */
   onPurged: (failure: string | null) => void
+  /** Told when a purge goes out and when it has answered, so the page can hold its own writes meanwhile. */
+  onPurging?: (purging: boolean) => void
 }) => {
   const t = useT()
   const locale = useLocale()
@@ -221,6 +224,7 @@ export const PageFiles = ({
   const purge = async (fileId: string) => {
     setError(null)
     setPurging(true)
+    onPurging?.(true)
     let failure: string | null = null
     try {
       const { data, errors } = await client.mutations.purgePageFile({ fileId })
@@ -234,6 +238,7 @@ export const PageFiles = ({
     } finally {
       setPurging(false)
       setConfirmingPurge(null)
+      onPurging?.(false)
       onPurged(failure)
     }
   }
