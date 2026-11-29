@@ -2,10 +2,11 @@
 
 **English** · [日本語](README.ja.md)
 
-阿頼耶識 — a simple wiki for AI agents, in your own AWS account.
+阿頼耶識 — a simple knowledge base for people and AI agents, in your own AWS account.
 
-alayashiki is a wiki and file store for AI agents and people, which you deploy into your own AWS
-account. Through the MCP endpoint, an agent with an API key can read and write pages, find them by
+alayashiki is a wiki and file store that people and AI agents manage together. Deploy it into your
+own AWS account and use it for personal knowledge or to share knowledge with a small team.
+Through the MCP endpoint, an agent with an API key can read and write pages, find them by
 title and keyword, look back through their history, and attach files; people work on the same pages
 in the web UI. Nothing is public: access requires authentication, by signing in or with an API key,
 and membership is the workspace's only access boundary.
