@@ -986,17 +986,22 @@ describe('how long a table takes', () => {
   it('grows with the rows and with the length of a row, not with their square', () => {
     const cost = (text: string) => {
       const started = process.hrtime.bigint()
-      for (let i = 0; i < 3; i += 1) Markdown({ text })
+      Markdown({ text })
       return Number(process.hrtime.bigint() - started) / 1e6
     }
     const ratio = (shape: (n: number) => string) => {
       cost(shape(500))
-      const least = (n: number) => Math.min(...Array.from({ length: 5 }, () => cost(shape(n))))
+      // Least of three, each built once: enough to steady a ratio, few enough
+      // for a slow CI runner to finish (it timed out at five, three renders each).
+      const least = (n: number) => {
+        const text = shape(n)
+        return Math.min(...Array.from({ length: 3 }, () => cost(text)))
+      }
       return least(16_000) / Math.max(least(2_000), 0.01)
     }
     expect(ratio((rows) => `| a | b |\n|---|---|\n${'| `x` | [[y|z]] |\n'.repeat(rows)}`)).toBeLessThan(20)
     expect(ratio((chars) => `| a |\n|---|\n|${'[[a|`|\\|'.repeat(chars / 8)}`)).toBeLessThan(20)
     // Lines that each look like a header and are never followed by a delimiter.
     expect(ratio((lines) => 'a | b\n'.repeat(lines))).toBeLessThan(20)
-  })
+  }, 30_000)
 })
