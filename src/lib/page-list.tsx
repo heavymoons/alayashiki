@@ -45,12 +45,17 @@ export const PageRows = ({
           <li key={page.pageId}>
             <div className="row wrap">
               <Link href={pageHref({ by: 'id', pageId: page.pageId })} className="title">
-                {page.type === 'issue' ? <><IssueIcon closed={page.status !== 'active'} /><span className="visually-hidden">{t(page.status === 'active' ? 'page.issueOpen' : 'page.issueClosed')}: </span></> : null}
+                {page.type === 'issue' ? (
+                  <>
+                    <IssueIcon closed={page.status !== 'active'} label={t(page.status === 'active' ? 'page.issueOpen' : 'page.issueClosed')} />
+                    <span className="visually-hidden">{t(page.status === 'active' ? 'page.issueOpen' : 'page.issueClosed')}: </span>
+                  </>
+                ) : null}
                 {page.type === 'issue' && page.issueNumber ? <span className="number">#{page.issueNumber}</span> : null}
                 {page.title}
               </Link>
               <span className={`badge ${page.status}`}>{page.type}</span>
-              {page.status !== 'active' ? <span className="badge">{page.status}</span> : null}
+              {page.status !== 'active' ? <span className="badge">{page.type === 'issue' ? t('page.issueClosed') : page.status}</span> : null}
               {page.deleted ? <span className="badge gone">{t('pages.deleted')}</span> : null}
             </div>
             {snippet ? <p className="hint snippet">{snippet}</p> : null}
@@ -82,11 +87,16 @@ export const PageLinks = ({ pages }: { pages: readonly PageSummary[] }) => {
       {pages.map((page) => (
         <li key={page.pageId}>
           <Link href={pageHref({ by: 'id', pageId: page.pageId })}>
-            {page.type === 'issue' ? <><IssueIcon closed={page.status !== 'active'} /><span className="visually-hidden">{t(page.status === 'active' ? 'page.issueOpen' : 'page.issueClosed')}: </span></> : null}
+            {page.type === 'issue' ? (
+                  <>
+                    <IssueIcon closed={page.status !== 'active'} label={t(page.status === 'active' ? 'page.issueOpen' : 'page.issueClosed')} />
+                    <span className="visually-hidden">{t(page.status === 'active' ? 'page.issueOpen' : 'page.issueClosed')}: </span>
+                  </>
+                ) : null}
             {page.type === 'issue' && page.issueNumber ? <span className="number">#{page.issueNumber}</span> : null}
             {page.title}
           </Link>
-          {page.status !== 'active' ? <span className="badge">{page.status}</span> : null}
+          {page.status !== 'active' ? <span className="badge">{page.type === 'issue' ? t('page.issueClosed') : page.status}</span> : null}
           {page.deleted ? <span className="badge gone">{t('pages.deleted')}</span> : null}
         </li>
       ))}

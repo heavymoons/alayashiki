@@ -8,6 +8,7 @@
   /* Links and the keyboard's focus: the one colour that is not ink (#249). */
   --link: #2459b3;
   --focus: #3b7be0;
+  --issue-open: #19713a;
   /* A surface a step off the paper: hover, the chosen tab, inline code. */
   --tint: color-mix(in srgb, var(--ink) 6%, transparent);
   --bar-height: 3.5rem;
@@ -22,6 +23,7 @@
     --alert: #ff8a80;
     --link: #8db4f5;
     --focus: #6f9ff0;
+    --issue-open: #70cf8a;
   }
 }
 
@@ -224,12 +226,12 @@ a.button.quiet:hover,
 /* Issue state is shown by both shape and text; it does not depend on colour. */
 .issue-icon {
   display: inline-block;
-  width: 1.1em;
-  height: 1.1em;
+  width: 1em;
+  height: 1em;
   vertical-align: -0.18em;
   margin-right: 0.4em;
   fill: none;
-  stroke: #19713a;
+  stroke: var(--issue-open);
   stroke-width: 2;
   stroke-linecap: round;
   stroke-linejoin: round;
@@ -249,9 +251,8 @@ a.button.quiet:hover,
   border: 0;
 }
 
-@media (prefers-color-scheme: dark) {
-  .issue-icon { stroke: #70cf8a; }
-  .issue-icon.closed { stroke: var(--quiet); }
+@media (forced-colors: active) {
+  .issue-icon, .issue-icon.closed { stroke: CanvasText; }
 }
 
 .issue-status {
@@ -264,6 +265,8 @@ a.button.quiet:hover,
   border-radius: 0.4rem;
   padding: 0.12rem 0.55rem;
 }
+
+.issue-status.inactive { border-style: dashed; }
 
 .actions {
   display: flex;
