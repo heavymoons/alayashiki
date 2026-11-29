@@ -166,7 +166,7 @@ describe('the Japanese seed pages', () => {
    */
   it('list in Home’s contents only pages that are there', () => {
     const home = JA.find((page) => page.title === 'Home')!
-    const contents = home.content.split('## 目次')[1]!.split('\n## ')[0]!
+    const contents = home.content.split('## alayashiki の使い方')[1]!.split('\n## ')[0]!
     const titles = new Set(JA.map((page) => normalizeName(page.title)))
     const listed = extractKeywords(contents)
     expect(listed.length).toBeGreaterThan(0)
@@ -234,8 +234,8 @@ describe('the Japanese seed pages', () => {
  * links nothing and no workspace starts with it wanted.
  */
 describe.each([
-  { locale: 'en', ways: '## Ways to use it', contents: '## Contents', section: '## Work notes', notes: '`Notes:<topic>`', oneWay: /One way/, guide: 'Growing the contents' },
-  { locale: 'ja', ways: '## 使い方の例', contents: '## 目次', section: '## 作業メモ', notes: '`メモ:<主題>`', oneWay: /一例/, guide: '目次の育て方' },
+  { locale: 'en', ways: '## Ways to use it', contents: '## Using alayashiki', section: '## Work notes', notes: '`Notes:<topic>`', oneWay: /One way/, guide: 'Growing the contents' },
+  { locale: 'ja', ways: '## 使い方の例', contents: '## alayashiki の使い方', section: '## 作業メモ', notes: '`メモ:<主題>`', oneWay: /一例/, guide: '目次の育て方' },
 ] as const)('the work-notes guidance in $locale (#270)', ({ locale, ways, contents, section, notes, oneWay, guide }) => {
   const set = SEED_SETS[locale]
   const home = set[0]!.content
@@ -285,9 +285,41 @@ describe('the work-notes guidance in both languages (#270)', () => {
 })
 
 describe.each([
-  { locale: 'ja', projects: 'プロジェクト', notes: 'メモ', example: 'プロジェクト/プロジェクトA/サブプロジェクトA' },
-  { locale: 'en', projects: 'Projects', notes: 'Notes', example: 'Projects/Project A/Subproject A' },
-] as const)('project and notes starting points in $locale', ({ locale, projects, notes, example }) => {
+  {
+    locale: 'ja',
+    projects: 'プロジェクト',
+    notes: 'メモ',
+    example: 'プロジェクト/プロジェクトA/サブプロジェクトA',
+    first: '## プロジェクトとメモ',
+    after: ['## alayashiki の使い方', '## 使い方の例'],
+  },
+  {
+    locale: 'en',
+    projects: 'Projects',
+    notes: 'Notes',
+    example: 'Projects/Project A/Subproject A',
+    first: '## Projects and notes',
+    after: ['## Using alayashiki', '## Ways to use it'],
+  },
+] as const)('project and notes starting points in $locale', ({ locale, projects, notes, example, first, after }) => {
+  /**
+   * The way into the work comes first (#284): Home opens with the projects and
+   * the notes, and the guidance on using the wiki — what it is, the contents,
+   * the ways to use it — follows. Only in the starter: a workspace's own Home
+   * is its own, and seeding never writes over it.
+   */
+  it('opens Home with the projects and notes, and puts the guidance after them', () => {
+    const home = SEED_SETS[locale][0]!.content
+    expect(home.startsWith(`${first}\n`)).toBe(true)
+    const section = home.slice(first.length).split('\n## ')[0]!
+    expect(extractKeywords(section)).toEqual([normalizeName(projects), normalizeName(notes)])
+    // Listed once, there, and not again in the contents below.
+    expect(extractKeywords(home).filter((keyword) => keyword === normalizeName(projects))).toHaveLength(1)
+    expect(extractKeywords(home).filter((keyword) => keyword === normalizeName(notes))).toHaveLength(1)
+    const headings = home.split('\n').filter((line) => line.startsWith('## '))
+    expect(headings).toEqual([first, ...after])
+  })
+
   it('links two real starting pages from Home without creating or linking fictional children', () => {
     const pages = SEED_SETS[locale]
     const home = pages[0]!.content
