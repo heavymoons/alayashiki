@@ -5,6 +5,7 @@ import Link from 'next/link'
 import type { Schema } from '../../amplify/data/schema'
 import { formatMoment } from './dates'
 import { formatSize } from './list-view'
+import { IssueIcon } from './issue-icon'
 import { useLocale, useT } from './locale'
 import { readableSnippet } from './page-snippet'
 import { pageHref } from './pages'
@@ -44,6 +45,7 @@ export const PageRows = ({
           <li key={page.pageId}>
             <div className="row wrap">
               <Link href={pageHref({ by: 'id', pageId: page.pageId })} className="title">
+                {page.type === 'issue' ? <><IssueIcon closed={page.status !== 'active'} /><span className="visually-hidden">{t(page.status === 'active' ? 'page.issueOpen' : 'page.issueClosed')}: </span></> : null}
                 {page.type === 'issue' && page.issueNumber ? <span className="number">#{page.issueNumber}</span> : null}
                 {page.title}
               </Link>
@@ -80,6 +82,7 @@ export const PageLinks = ({ pages }: { pages: readonly PageSummary[] }) => {
       {pages.map((page) => (
         <li key={page.pageId}>
           <Link href={pageHref({ by: 'id', pageId: page.pageId })}>
+            {page.type === 'issue' ? <><IssueIcon closed={page.status !== 'active'} /><span className="visually-hidden">{t(page.status === 'active' ? 'page.issueOpen' : 'page.issueClosed')}: </span></> : null}
             {page.type === 'issue' && page.issueNumber ? <span className="number">#{page.issueNumber}</span> : null}
             {page.title}
           </Link>

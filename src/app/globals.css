@@ -221,6 +221,50 @@ a.button.quiet:hover,
   overflow-wrap: anywhere;
 }
 
+/* Issue state is shown by both shape and text; it does not depend on colour. */
+.issue-icon {
+  display: inline-block;
+  width: 1.1em;
+  height: 1.1em;
+  vertical-align: -0.18em;
+  margin-right: 0.4em;
+  fill: none;
+  stroke: #19713a;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.issue-icon.closed { stroke: var(--quiet); }
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (prefers-color-scheme: dark) {
+  .issue-icon { stroke: #70cf8a; }
+  .issue-icon.closed { stroke: var(--quiet); }
+}
+
+.issue-status {
+  display: inline-flex;
+  align-items: center;
+  font-weight: 600;
+  font-size: 1rem;
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  padding: 0.12rem 0.55rem;
+}
+
 .actions {
   display: flex;
   align-items: center;

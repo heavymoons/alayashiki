@@ -11,6 +11,7 @@ import { issueKeyword, normalizeName } from '@/../amplify/shared/keys'
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { formatMoment } from '@/lib/dates'
+import { IssueIcon } from '@/lib/issue-icon'
 import { useLocale, useT } from '@/lib/locale'
 import { Markdown, type TaskToggle } from '@/lib/markdown'
 import { runTaskToggle, saveTaskToggle } from '@/lib/task-toggle'
@@ -461,6 +462,7 @@ const PageBody = () => {
   return (
     <Chrome
       title={heading}
+      titleIcon={view.type === 'issue' ? <IssueIcon closed={view.status !== 'active'} /> : undefined}
       reading
       actions={
         <>
@@ -488,8 +490,13 @@ const PageBody = () => {
       }
     >
       <div className="row wrap hint meta">
-        <span className="badge">{view.type}</span>
-        <span className={`badge ${view.status}`}>{view.status}</span>
+        {view.type === 'issue' ? (
+          <span className={`issue-status ${view.status}`}>
+            {t(view.status === 'active' ? 'page.issueOpen' : 'page.issueClosed')}
+          </span>
+        ) : (
+          <><span className="badge">{view.type}</span><span className={`badge ${view.status}`}>{view.status}</span></>
+        )}
         <time>{formatMoment(view.updatedAt, locale)}</time>
         {view.lastEditedByActorId ? <Byline actorId={view.lastEditedByActorId} /> : null}
       </div>
