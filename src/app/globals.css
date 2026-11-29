@@ -567,6 +567,60 @@ section h2,
 }
 
 /*
+ * A table (#274): as wide as it needs, scrolled sideways inside its wrapper
+ * rather than widening the page on a phone, and ruled in the line colour so
+ * that it reads in either theme. A cell's words wrap normally: `.prose`
+ * breaks anywhere, which in a narrow column would stack a cell one letter to
+ * a line instead of letting the table scroll.
+ */
+.prose .table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+  margin: 0.5rem 0;
+}
+
+.prose table {
+  border-collapse: collapse;
+  overflow-wrap: normal;
+}
+
+.prose th,
+.prose td {
+  border: 1px solid var(--line);
+  padding: 0.3rem 0.6rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.prose th {
+  background: var(--tint);
+  font-weight: 600;
+}
+
+.document > .prose .table-wrap {
+  margin: 0.75rem 0;
+}
+
+/*
+ * A task list item: its box where the bullet would be, so that a list mixing
+ * tasks and plain items keeps one left edge. The box is only drawn (see
+ * `TASK` in markdown.tsx), so it is shown at the theme's colours rather than
+ * as a dimmed control.
+ */
+.prose li.task {
+  list-style: none;
+}
+
+.prose li.task > input[type='checkbox'] {
+  width: auto;
+  padding: 0;
+  margin: 0 0.4em 0 -1.4em;
+  vertical-align: middle;
+  accent-color: var(--ink);
+  opacity: 1;
+}
+
+/*
  * A Mermaid diagram (#253): fitted to the column, and at actual size scrolled
  * sideways inside it rather than widening the page on a phone.
  */

@@ -384,7 +384,28 @@ const blocksOf = (text: string): Block[] => {
 const HEADING = /^(#{1,4})\s+(.*)$/
 const LIST_ITEM = /^[-*]\s+/
 
-type Segment = { kind: 'heading'; line: string } | { kind: 'list'; lines: string[] } | { kind: 'paragraph'; lines: string[] }
+/**
+ * A task list item's marker (GFM): `[ ]`, `[x]` or `[X]` at the start of an
+ * item, then a space or tab, then something to say. `- [ ]` with nothing after
+ * it, `- [y] x` and `- []` stay the text they were — so does `- [x](https://…)`,
+ * a link, since what follows its `]` is not a space.
+ *
+ * The box is drawn and never toggled. A click that ticked it would have to
+ * rewrite the body, and a body is written only against the revision it was
+ * read at (compare-and-swap): a box that wrote on click would either skip that
+ * check or fail it whenever anybody else had written since, from a control that
+ * looks as if it cannot fail. Ticking one is an edit, made in the editor.
+ */
+const TASK = /^\[([ xX])\][ \t]+(?=\S)/
+
+type Align = 'left' | 'center' | 'right' | undefined
+
+type Segment =
+  | { kind: 'heading'; line: string }
+  /** `inCode[j]`: whether line `j` starts inside a code span, which no task marker is read in. */
+  | { kind: 'list'; lines: string[]; inCode: boolean[] }
+  | { kind: 'paragraph'; lines: string[] }
+  | { kind: 'table'; header: string[]; align: Align[]; rows: string[][] }
 
 /**
  * Where `inline` would draw code in a block: the offsets of each span's two
@@ -409,6 +430,120 @@ const codeSpansOf = (block: string): [number, number][] => {
 }
 
 /**
+ * The cells of one table row (#274), or nothing when no `|` in it divides one
+ * cell from the next.
+ *
+ * A `|` divides unless it is escaped as `\|`, stands inside a code span of the
+ * row, or stands inside a `[[...]]` the renderer would draw — so that
+ * `` `a|b` `` is code and `[[target|label]]` is the link it is everywhere
+ * else. Those two exceptions are where this parts from GFM, which cuts a row at
+ * every unescaped pipe whatever it is in: here a cut through code or a link
+ * would draw half of each, and the link the index reads in `[[a|b]]` (target
+ * `a`) would be drawn as two cells of text, a backlink nobody can follow from
+ * the page that has it.
+ *
+ * A backslash takes the character after it when that is `|` or another
+ * backslash, so `\\|` is a backslash and then a divider, as in GFM; before
+ * anything else it is the backslash it always was, there being no other
+ * escapes in this renderer. `\|` is drawn as `|`, inside code too (as GFM
+ * does), but not inside a `[[...]]`: the index reads `[[a\|b]]` as target
+ * `a\`, and the drawing has to link that, not `a`.
+ *
+ * One leading and one trailing `|` are the row's edges and not dividers. The
+ * cells come back untrimmed, for `fitted` to join and trim. One pass over the row, the code spans found first by
+ * `inline`'s own rule, and each `[[` scanned only to its first bracket, tick or
+ * end of line, as in `inline`.
+ */
+const cellsOf = (row: string): string[] | undefined => {
+  const spans = codeSpansOf(row)
+  let span = 0
+  const cells: string[] = []
+  let cell = ''
+  let dividers = 0
+  let at = 0
+  while (at < row.length) {
+    const char = row[at]!
+    if (span < spans.length && spans[span]![0] === at) {
+      const close = spans[span]![1]
+      cell += row.slice(at, close + 1).replaceAll('\\|', '|')
+      at = close + 1
+      span += 1
+      continue
+    }
+    if (char === '[' && row[at + 1] === '[') {
+      const link = wikiLinkAt(row, at)
+      if (link) {
+        cell += row.slice(at, link.end)
+        at = link.end
+        continue
+      }
+    }
+    if (char === '\\' && (row[at + 1] === '|' || row[at + 1] === '\\')) {
+      cell += row[at + 1] === '|' ? '|' : '\\\\'
+      at += 2
+      continue
+    }
+    if (char === '|') {
+      cells.push(cell)
+      cell = ''
+      dividers += 1
+    } else {
+      cell += char
+    }
+    at += 1
+  }
+  if (dividers === 0) return undefined
+  cells.push(cell)
+  if (cells[0]!.trim() === '') cells.shift()
+  if (cells.length > 0 && cells[cells.length - 1]!.trim() === '') cells.pop()
+  return cells
+}
+
+/**
+ * The alignment of each column, when `line` is a table's delimiter row: cells
+ * of one or more `-`, a `:` at either end or both, spaces around, and at least
+ * one `|` — so `---` alone is the text (or nothing) it was and not a
+ * one-column table, and a single column is written `| --- |`, `--- |` or
+ * `| ---`.
+ *
+ * A row that reads as a list item — `- | -`, which GFM also reads as a list
+ * before it reads a table — is not one, so that a list after a line with a pipe
+ * in it stays the list it was. Checked character by character before anything
+ * is split, so a long line that is not one costs one pass and no more.
+ */
+const delimiterOf = (line: string): Align[] | undefined => {
+  if (!line.includes('|') || !/^[ \t|:-]*$/.test(line) || LIST_ITEM.test(line.trimStart())) return undefined
+  const cells = line.split('|')
+  if (cells[0]!.trim() === '') cells.shift()
+  if (cells.length > 0 && cells[cells.length - 1]!.trim() === '') cells.pop()
+  if (cells.length === 0) return undefined
+  const align: Align[] = []
+  for (const raw of cells) {
+    const cell = raw.trim()
+    if (!/^:?-+:?$/.test(cell)) return undefined
+    const left = cell.startsWith(':')
+    const right = cell.endsWith(':')
+    align.push(left && right ? 'center' : right ? 'right' : left ? 'left' : undefined)
+  }
+  return align
+}
+
+/**
+ * A row's cells fitted to its table's columns, and trimmed.
+ *
+ * A short row gets empty cells, as in GFM. A long one does not lose what is
+ * past the last column, as it would in GFM: its last cell runs to the end of
+ * the row, dividers and all. Dropped, the text would still be in the body and
+ * a `[[...]]` or `#12` in it still in the index — a page listed under a link
+ * nobody reading it can see, or follow.
+ */
+const fitted = (cells: string[], columns: number): string[] =>
+  (cells.length > columns
+    ? [...cells.slice(0, columns - 1), cells.slice(columns - 1).join('|')]
+    : [...cells, ...Array<string>(columns - cells.length).fill('')]
+  ).map((cell) => cell.trim())
+
+/**
  * A text block as the headings, paragraphs and lists it is made of.
  *
  * A block is cut only at blank lines, and what agents write rarely leaves one
@@ -426,28 +561,87 @@ const codeSpansOf = (block: string): [number, number][] => {
  * code in it, as it was before this and as the index reads it, not a heading
  * linking Secret. Such a line stays in whatever came before it — a heading it
  * continues becomes the paragraph the whole was before.
+ *
+ * A table (#274, GFM) starts at a line with a dividing `|` in it (`cellsOf`)
+ * when the very next line is a delimiter row (`delimiterOf`) of as many
+ * columns; the lines before it in the block stay the paragraph — or list —
+ * they were. A heading or a list item is not a table's header, as in GFM, but
+ * a header line does end a list it follows, as a heading does: it is not one
+ * of the list's lines. Its rows are the lines after the delimiter row that
+ * have a dividing `|` and are not a heading or a list item; the first line
+ * that is any of those ends the table and is read as it would be anywhere
+ * else. GFM would also take a line with no `|` as a row, a cell wide; here it
+ * is the paragraph it reads as, which is the safer guess about what was meant.
+ *
+ * A table row never starts or ends inside a code span of the block, the rule
+ * above: a span that runs from one row into the next is code the index reads
+ * across both, and cutting cells through it would draw what is inside as text
+ * and links. So a header whose code runs on is no header, and a row whose code
+ * runs on ends the table before it.
  */
 const segmentsOf = (block: string): Segment[] => {
   const segments: Segment[] = []
-  // The spans come in order and never overlap, and lines start further on
-  // each time, so one cursor walks both: a span is passed once it has closed
-  // before a line starts, and never looked at again (#207 review — testing
-  // every span at every line was lines times spans).
+  const lines = block.split('\n')
+  // Whether each line starts inside a code span, worked out before the lines
+  // are read, because a table looks one line ahead. The spans come in order
+  // and never overlap, and lines start further on each time, so one cursor
+  // walks both: a span is passed once it has closed before a line starts, and
+  // never looked at again (#207 review — testing every span at every line was
+  // lines times spans).
   const spans = codeSpansOf(block)
+  const inCode: boolean[] = []
   let span = 0
   let start = 0
-  for (const line of block.split('\n')) {
-    const last = segments[segments.length - 1]
+  for (const line of lines) {
     while (span < spans.length && spans[span]![1] < start) span += 1
-    const inCode = span < spans.length && spans[span]![0] < start && start <= spans[span]![1]
+    inCode.push(span < spans.length && spans[span]![0] < start && start <= spans[span]![1])
     start += line.length + 1
-    if (inCode && last) {
+  }
+  /** Line `j` starts and ends outside code: no span runs into it or on out of it. */
+  const wholeRow = (j: number) => !inCode[j] && !inCode[j + 1]
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!
+    const last = segments[segments.length - 1]
+    // Never after a table: its last row ends outside code (`wholeRow`), so the line after it starts outside.
+    if (inCode[i] && last && last.kind !== 'table') {
       if (last.kind === 'heading') segments[segments.length - 1] = { kind: 'paragraph', lines: [last.line, line] }
-      else last.lines.push(line)
-    } else if (HEADING.test(line)) segments.push({ kind: 'heading', line })
-    else if (LIST_ITEM.test(line) || last?.kind === 'list') {
-      if (last?.kind === 'list') last.lines.push(line)
-      else segments.push({ kind: 'list', lines: [line] })
+      else if (last.kind === 'list') {
+        last.lines.push(line)
+        last.inCode.push(true)
+      } else last.lines.push(line)
+      continue
+    }
+    if (HEADING.test(line)) {
+      segments.push({ kind: 'heading', line })
+      continue
+    }
+    if (!LIST_ITEM.test(line) && i + 1 < lines.length && wholeRow(i) && wholeRow(i + 1)) {
+      // The delimiter row first: it is the cheaper test and the one that fails.
+      const align = delimiterOf(lines[i + 1]!)
+      const cells = align && cellsOf(line)
+      if (align && cells && cells.length === align.length) {
+        const header = fitted(cells, align.length)
+        const rows: string[][] = []
+        let next = i + 2
+        while (next < lines.length) {
+          const row = lines[next]!
+          if (HEADING.test(row) || LIST_ITEM.test(row) || !wholeRow(next)) break
+          const cells = cellsOf(row)
+          if (!cells) break
+          rows.push(fitted(cells, align.length))
+          next += 1
+        }
+        segments.push({ kind: 'table', header, align, rows })
+        i = next - 1
+        continue
+      }
+    }
+    if (LIST_ITEM.test(line) || last?.kind === 'list') {
+      if (last?.kind === 'list') {
+        last.lines.push(line)
+        last.inCode.push(false)
+      } else segments.push({ kind: 'list', lines: [line], inCode: [false] })
     } else if (last?.kind === 'paragraph') last.lines.push(line)
     else segments.push({ kind: 'paragraph', lines: [line] })
   }
@@ -479,10 +673,47 @@ export const Markdown = ({
           if (segment.kind === 'list') {
             return (
               <ul key={key}>
-                {segment.lines.map((line, j) => (
-                  <li key={j}>{inline(line.replace(LIST_ITEM, ''), `l${key}-${j}`, missing)}</li>
-                ))}
+                {segment.lines.map((line, j) => {
+                  const item = line.replace(LIST_ITEM, '')
+                  // Only an item's own line, and never one a code span runs into.
+                  const task = item !== line && !segment.inCode[j] ? TASK.exec(item) : null
+                  if (task) {
+                    return (
+                      <li key={j} className="task">
+                        <input type="checkbox" checked={task[1] !== ' '} disabled readOnly />
+                        {inline(item.slice(task[0].length), `l${key}-${j}`, missing)}
+                      </li>
+                    )
+                  }
+                  return <li key={j}>{inline(item, `l${key}-${j}`, missing)}</li>
+                })}
               </ul>
+            )
+          }
+          if (segment.kind === 'table') {
+            // Alignment as an inline style: React writes it as a property, so
+            // nothing a page holds becomes markup, and no class is needed per
+            // column. Each cell is read by the inline rules, keyed by where it is.
+            const cell = (Tag: 'th' | 'td', text: string, row: string, c: number) => (
+              <Tag key={c} style={segment.align[c] ? { textAlign: segment.align[c] } : undefined}>
+                {inline(text, `t${key}-${row}-${c}`, missing)}
+              </Tag>
+            )
+            return (
+              <div key={key} className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>{segment.header.map((text, c) => cell('th', text, 'h', c))}</tr>
+                  </thead>
+                  {segment.rows.length > 0 ? (
+                    <tbody>
+                      {segment.rows.map((cells, r) => (
+                        <tr key={r}>{cells.map((text, c) => cell('td', text, String(r), c))}</tr>
+                      ))}
+                    </tbody>
+                  ) : null}
+                </table>
+              </div>
             )
           }
           return <p key={key}>{inline(segment.lines.join('\n'), `p${key}`, missing)}</p>
