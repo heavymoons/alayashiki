@@ -122,7 +122,7 @@ const writeState = (path, text) => {
 
 /**
  * Reads a state file, never through a link (`O_NOFOLLOW`, which `stateDir`
- * requires); undefined when it is not there or is not a plain file of ours.
+ * requires); undefined unless it is a small, singly linked plain file of ours.
  *
  * Opened `O_NONBLOCK` and then held to `fstat`: a FIFO put at the name would
  * otherwise hold the open, or the read, and the hook with it, for good. The
@@ -133,7 +133,7 @@ const readState = (path) => {
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0))
     const stat = fstatSync(fd)
-    if (!stat.isFile() || stat.uid !== process.getuid()) return undefined
+    if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 || stat.size > 8192) return undefined
     return readFileSync(fd, 'utf8')
   } catch {
     return undefined
@@ -296,7 +296,7 @@ const alreadyReported = (workspace) => {
     if (error?.code !== 'EEXIST') return false
     try {
       const stat = lstatSync(reportedPath(workspace))
-      return stat.isFile() && stat.uid === process.getuid()
+      return stat.isFile() && stat.uid === process.getuid() && stat.nlink === 1
     } catch {
       return false
     }
