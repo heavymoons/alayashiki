@@ -61,7 +61,7 @@ describe('a file link, drawn', () => {
 
   it('still draws an https link as a link', () => {
     expect(htmlOf('[a](https://example.com/)')).toContain(
-      '<a href="https://example.com/" rel="noreferrer noopener" target="_blank">a</a>',
+      '<a href="https://example.com/" rel="noreferrer noopener">a</a>',
     )
   })
 })
@@ -154,7 +154,7 @@ describe('a picture of a file, drawn (#268)', () => {
 
   it('is a link to an address, never a picture of it, since no page may make a reader fetch one', () => {
     const html = htmlOf('![x](https://example.com/a.png)')
-    expect(html).toContain('<a href="https://example.com/a.png" rel="noreferrer noopener" target="_blank">x</a>')
+    expect(html).toContain('<a href="https://example.com/a.png" rel="noreferrer noopener">x</a>')
     expect(html).not.toContain('<img')
   })
 

@@ -195,7 +195,7 @@ describe('GFM, as a reader gets it', () => {
 
   it('links a bare web address, as GitHub does, and only to the web', () => {
     expect(htmlOf('see https://e.com/x here')).toContain(
-      '<a href="https://e.com/x" rel="noreferrer noopener" target="_blank">https://e.com/x</a>',
+      '<a href="https://e.com/x" rel="noreferrer noopener">https://e.com/x</a>',
     )
     // An email address is not a mailto: link here, only its words.
     expect(htmlOf('write to a@e.com')).not.toContain('<a')
@@ -235,16 +235,16 @@ describe('what is never drawn as markup', () => {
     expect(htmlOf('[a](javascript:alert(1))')).toContain('<p>a</p>')
   })
 
-  it('opens an external link in a new tab, telling it nothing of where it came from', () => {
+  it('opens an external link in the same tab without a referrer', () => {
     expect(htmlOf('[go](https://example.com/a)')).toContain(
-      '<a href="https://example.com/a" rel="noreferrer noopener" target="_blank">go</a>',
+      '<a href="https://example.com/a" rel="noreferrer noopener">go</a>',
     )
   })
 
   it('never makes a reader fetch an image somebody linked: it is a link to it', () => {
     const html = htmlOf('![a cat](https://example.com/cat.png)')
     expect(html).not.toContain('<img')
-    expect(html).toContain('<a href="https://example.com/cat.png" rel="noreferrer noopener" target="_blank">a cat</a>')
+    expect(html).toContain('<a href="https://example.com/cat.png" rel="noreferrer noopener">a cat</a>')
     expect(htmlOf('![x](javascript:alert(1))')).not.toMatch(/<img|<a/)
   })
 

@@ -335,7 +335,7 @@ const Anchor = ({ href, children }: { href?: string; children?: ReactNode }) => 
   if (localId) return <QueuedFile localId={localId} label={plainText(children)} image={false} />
   if (href && isWebAddress(href)) {
     return (
-      <a href={href} rel="noreferrer noopener" target="_blank">
+      <a href={href} rel="noreferrer noopener">
         {children}
       </a>
     )
@@ -358,7 +358,7 @@ const Picture = ({ src, alt }: { src?: unknown; alt?: string }) => {
   if (localId) return <QueuedFile localId={localId} label={words} image />
   if (isWebAddress(href)) {
     return (
-      <a href={href} rel="noreferrer noopener" target="_blank">
+      <a href={href} rel="noreferrer noopener">
         {words || href}
       </a>
     )
