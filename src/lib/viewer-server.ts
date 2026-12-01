@@ -1,9 +1,11 @@
 import { cookies } from 'next/headers'
 
 import { generateServerClientUsingCookies } from '@aws-amplify/adapter-nextjs/data'
+import { getCurrentUser } from 'aws-amplify/auth/server'
 
 import outputs from '../../amplify_outputs.json'
 import type { Schema } from '../../amplify/data/schema'
+import { runWithAmplifyServerContext } from './amplify-server'
 import type { Viewer } from './client'
 
 /**
@@ -15,6 +17,21 @@ import type { Viewer } from './client'
  */
 const serverClient = generateServerClientUsingCookies<Schema>({ config: outputs, cookies })
 
+const lookupFailed = async (stage: 'graphql' | 'thrown') => {
+  try {
+    // Anonymous visitors normally reach the front door; do not log them as a
+    // service failure. Check only after a failed lookup, not on every request.
+    await runWithAmplifyServerContext({ nextServerContext: { cookies }, operation: getCurrentUser })
+  } catch (cause) {
+    if (cause instanceof Error && cause.name === 'UserUnAuthenticatedException') {
+      return { viewer: null, unavailable: false }
+    }
+  }
+  // Neither the exception nor GraphQL errors are safe to put in logs.
+  console.error(JSON.stringify({ event: 'viewer.server_unavailable', stage }))
+  return { viewer: null, unavailable: true }
+}
+
 /**
  * Who is asking, resolved once per request.
  *
@@ -22,22 +39,17 @@ const serverClient = generateServerClientUsingCookies<Schema>({ config: outputs,
  * finding out who it is talking to. Every page repeating that was a rule every
  * new page had to remember.
  *
- * `null` means signed in but not a member — an account that exists and has not
- * been approved, which is a different thing from not being signed in and is
- * kept different.
+ * A successful null means no membership. A failed lookup is kept separate so
+ * protected pages can offer a retry instead of claiming the caller is not a member.
  */
-export const viewerOnServer = async (): Promise<Viewer | null> => {
+export const viewerOnServer = async (): Promise<{ viewer: Viewer | null; unavailable: boolean }> => {
   try {
     const { data, errors } = await serverClient.queries.getViewer()
-    if (errors?.length) {
-      console.error('getViewer failed on the server', errors)
-      return null
+    if (errors?.length || data === undefined) {
+      return lookupFailed('graphql')
     }
-    return data ?? null
-  } catch (cause) {
-    // An anonymous request reaches here on `/`, which is not an error: that page
-    // is the one place a caller may have no session at all.
-    console.warn('getViewer skipped', cause instanceof Error ? cause.message : cause)
-    return null
+    return { viewer: data ?? null, unavailable: false }
+  } catch {
+    return lookupFailed('thrown')
   }
 }
