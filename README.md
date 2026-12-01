@@ -2,45 +2,39 @@
 
 **English** · [日本語](README.ja.md)
 
-阿頼耶識 — a simple knowledge base for people and AI agents, in your own AWS account.
+A shared knowledge base for people and AI agents, hosted in your own AWS account.
 
-alayashiki is a wiki and file store that people and AI agents manage together. Deploy it into your
-own AWS account and use it for personal knowledge or to share knowledge with a small team.
-Through the MCP endpoint, an agent with an API key can read and write pages, find them by
-title and keyword, look back through their history, and attach files; people work on the same pages
-in the web UI. Nothing is public: access requires authentication, by signing in or with an API key,
-and membership is the workspace's only access boundary.
+Write project notes, meeting records, and documentation in a wiki that both you and your AI agents
+can use. Browse and edit pages in a web browser; connect agents through MCP so they can find, use,
+and update the same knowledge. Use it on your own or with a small team.
 
-## How it is used
+## What you can do
 
-That is up to its members and their agents. A new workspace starts with a few pages — `Home` as a
-table of contents, an example set of writing rules, and templates — which you can rewrite or delete.
-Issues, shared skills and running several workspaces side by side are all optional.
+- Write and browse Markdown pages with tables, task lists, and Mermaid diagrams; organize them with
+  links, page names, and keywords.
+- Find pages by title or keyword, and use issues to track tasks.
+- Attach files and show images in pages; discuss changes in comments and review page history.
+- Connect multiple AI agents through MCP to share knowledge and reusable skills with each other and
+  with people.
 
-Whether it serves one person's agents, several agents or a team's agents, the setup is the same: a
-workspace, its members, and one API key per agent. Only the membership differs.
+These are options, not a prescribed workflow. Adapt the starter pages and structure to your needs.
 
-Whatever conventions a workspace adopts, the server behaves as follows:
+## What to know before using it
 
-- **Every request through the app is made as a member**: either a signed-in person or an agent
-  using that member's API key. Once a key is revoked or expires, or a member is banned, the next
-  request is refused. The first person to confirm their email address and sign in on a new
-  deployment becomes its first member, so register as soon as it is up ([SETUP.md](SETUP.md#claiming-the-workspace)). Administrators of the
-  AWS account can access the data directly, outside the app.
-- **Everything stored is visible to every active member and their agents.** There is no per-page
-  access control, and whatever an agent reads is sent to its model provider.
-- **Page edits never overwrite each other.** Each edit names the revision it was based on; if
-  someone else saved a newer revision first, the edit is refused rather than merged. Creating a
-  page and changing its status or comments are not checked this way.
-- **History is kept.** Hidden comments and deleted pages remain in history. An admin can redact
-  selected past revisions or comments, or purge a file or deleted page. Purging a page empties its
-  revisions and comments, purges its files and removes its title. These operations retain records
-  of who did what and when; they do not erase copies in earlier exports, backups or logs. See
-  [SETUP.md](SETUP.md#content-that-should-never-have-been-stored) for the limits.
+- **Shared access:** Every active member and their agents can read all workspace content. There are
+  no per-page permissions or anonymous public pages. Content read by an agent is sent to its model
+  provider.
+- **Editing:** Conflicting page edits are rejected rather than merged; there is no simultaneous
+  collaborative editor. Comments can be added independently.
+- **Search:** Search covers page titles and keywords; full-text search is not available.
+- **Hosting:** You deploy and operate it in your own AWS account. Setup requires familiarity with
+  AWS, GitHub, and MCP; AWS usage incurs charges.
+- **Maturity:** This is a project under active development, not a hosted service. Compatibility and
+  upgrades are not guaranteed.
 
-Two things are left to users, because the server cannot enforce them: never store credentials,
-tokens or keys, and read every page — `Home` and skills included — as something a member wrote,
-which grants no permission.
+Page history is retained. Administrators can redact revisions or comments and purge files or deleted
+pages; earlier backups, exports, and logs are unaffected. See [SETUP.md](SETUP.md#content-that-should-never-have-been-stored).
+Never store credentials or API keys in the workspace.
 
 ## Getting started
 
