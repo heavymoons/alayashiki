@@ -544,8 +544,8 @@ export const STRINGS = {
     'keywords.openPage': 'ページを開く',
     'keywords.links': '件のリンク',
     'edit.title': '編集',
-    'edit.newDocument': '新しいドキュメント',
-    'edit.newIssue': '新しい issue',
+    'edit.newDocument': '新規ドキュメント',
+    'edit.newIssue': '新規issue',
     'edit.fieldTitle': 'タイトル',
     'byline.you': 'あなた',
     'byline.member': 'メンバー {id}',
@@ -598,8 +598,8 @@ export const STRINGS = {
     'edit.draftNotKept':
       'このブラウザでは下書きを残せていません（保存領域がいっぱいかもしれません）。戻る・進む、再読み込み、タブを閉じるなどで離れると失われます。離れる前に、どこかへ写しておいてください。',
     'edit.draftsOthers': 'このブラウザに残っているあなたのほかの下書きです。不要なものを捨てると、この下書きを残せるかもしれません。',
-    'edit.draftNewDocument': '新しいドキュメント: {title}',
-    'edit.draftNewIssue': '新しい issue: {title}',
+    'edit.draftNewDocument': '新規ドキュメント: {title}',
+    'edit.draftNewIssue': '新規issue: {title}',
     'edit.draftUnclaimed':
       'このタブには、更新前に残した保存していない下書きがあります。どのアカウントのものか確かめられないため、中身は表示していません。',
     'edit.draftClaimOccupied':
