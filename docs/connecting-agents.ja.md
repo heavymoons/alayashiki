@@ -92,12 +92,20 @@ claude mcp add --scope local --transport http alayashiki \
 
 Claude Code と Codex には hook があります。hook の出力は、モデルが見ようとしなくてもコンテキストに入ります。
 
+hook は、`~/.local/state/alayashiki-hook` とその親ディレクトリを、ACL を含め、ほかのユーザーが
+書き換えられない環境でのみインストールしてください。書き換えられると、ファイルの内容が接続先の
+workspace に送られる可能性があります。hook は親の権限や ACL を検査しません。
+
 ```sh
 pnpm hook:install     # この端末にある側へインストールします
 ```
 
 Codex は、信頼済みにした hook しか実行しません。Codex の中で `/hooks` を実行してください。hook を
 変更したときも、もう一度実行が必要です。
+
+hook を無効にするには、`~/.claude/settings.json` と `~/.codex/hooks.json` のうち使用している設定から、
+`SessionStart` と `UserPromptSubmit` にある `alayashiki-hook.mjs` の項目だけを削除してください。
+再インストールすると項目は復元されます。
 
 **アップグレードのたびに再実行してください。** インストールされるのはコピーなので、`git pull` では
 更新されません。インストールしたバージョンと置き換えたバージョンが表示されるので、アップグレードが

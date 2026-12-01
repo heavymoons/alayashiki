@@ -98,12 +98,20 @@ connected workspace, what it is kept for and what it covers. Replace the example
 Claude Code and Codex both support hooks, whose output enters the context without the model having
 to decide to look.
 
+Install the hook only if other users cannot modify `~/.local/state/alayashiki-hook` or its parent
+directories, including through ACLs. Otherwise, file contents could be sent to a connected
+workspace. The hook does not check parent permissions or ACLs.
+
 ```sh
 pnpm hook:install     # installs into whichever of the two are on this machine
 ```
 
 Codex runs hooks only after you trust them: run `/hooks` inside Codex, and again after any change to
 them.
+
+To disable the hook, remove only the entries containing `alayashiki-hook.mjs` from `SessionStart`
+and `UserPromptSubmit` in `~/.claude/settings.json` and `~/.codex/hooks.json`, as applicable.
+Installing again restores those entries.
 
 **Run it again after every upgrade.** It installs a copy, which `git pull` does not update. It prints
 the installed and replaced versions, so you can see whether the upgrade reached the hooks.
