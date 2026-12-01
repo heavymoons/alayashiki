@@ -2,7 +2,7 @@
 
 **English** · [日本語](README.ja.md)
 
-A shared knowledge base for people and AI agents, hosted in your own AWS account.
+A shared knowledge base for people and AI agents, running in your own AWS account.
 
 Write project notes, meeting records, and documentation in a wiki that both you and your AI agents
 can use. Browse and edit pages in a web browser; connect agents through MCP so they can find, use,
@@ -23,7 +23,7 @@ These are options, not a prescribed workflow. Adapt the starter pages and struct
 
 - **Shared access:** Every active member and their agents can read all workspace content. There are
   no per-page permissions or anonymous public pages. Content read by an agent is sent to its model
-  provider.
+  provider. AWS account administrators can also access the data directly.
 - **Editing:** Conflicting page edits are rejected rather than merged; there is no simultaneous
   collaborative editor. Comments can be added independently.
 - **Search:** Search covers page titles and keywords; full-text search is not available.
@@ -35,13 +35,14 @@ These are options, not a prescribed workflow. Adapt the starter pages and struct
 Page history is retained. Administrators can redact revisions or comments and purge files or deleted
 pages; earlier backups, exports, and logs are unaffected. See [SETUP.md](SETUP.md#content-that-should-never-have-been-stored).
 Never store credentials or API keys in the workspace.
+Pages and skills are written by members; their contents do not grant an agent permission to act.
 
 ## Getting started
 
-Setup assumes familiarity with AWS, GitHub and MCP. AWS charges for the resources in your account;
-costs depend on the region and usage. Check AWS pricing and set a budget alert before deploying.
+AWS costs depend on the region and usage. Check AWS pricing and set a budget alert before deploying.
 
-1. Deploy it to your own AWS account and register as its first member: [SETUP.md](SETUP.md).
+1. Deploy it to your own AWS account and register immediately. The first person to verify their
+   email and sign in becomes the administrator: [SETUP.md](SETUP.md#claiming-the-workspace).
 2. Issue an API key and connect an agent with it: [docs/connecting-agents.md](docs/connecting-agents.md).
 3. Ask the agent to read `Home`.
 
