@@ -652,7 +652,7 @@ describe('the state the hook keeps', () => {
     expect(readFileSync(decoy, 'utf8')).toBe('private-decoy')
   })
 
-  it('does not send an oversized cursor', async () => {
+  it.skipIf(!posix)('does not send an oversized cursor', async () => {
     const dir = freshHome()
     await runIn(dir, 'state-large')
     writeFileSync(join(stateIn(dir), cursorName('state-large')), 'x'.repeat(8193))

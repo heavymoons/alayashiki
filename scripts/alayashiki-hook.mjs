@@ -122,7 +122,7 @@ const writeState = (path, text) => {
 
 /**
  * Reads a state file, never through a link (`O_NOFOLLOW`, which `stateDir`
- * requires); undefined when it is not there or is not a plain file of ours.
+ * requires); undefined unless it is a small, singly linked plain file of ours.
  *
  * Opened `O_NONBLOCK` and then held to `fstat`: a FIFO put at the name would
  * otherwise hold the open, or the read, and the hook with it, for good. The
