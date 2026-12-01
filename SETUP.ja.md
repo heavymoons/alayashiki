@@ -421,7 +421,7 @@ aws sns list-subscriptions --query \
 ```sh
 git remote add upstream https://github.com/heavymoons/alayashiki.git   # upstream が無い場合だけ
 git fetch upstream
-git merge upstream/main        # あるいはタグ
+git merge upstream/main
 git push                       # Amplify がビルドします
 pnpm hook:install              # hook はコピーなので、これで更新します
 ```
@@ -479,23 +479,15 @@ read」と表示してセッションを続けます。インストールし直�
 
 ### ページのモデルへのアップグレード
 
-MCP のツールがページを扱うように変わるリリース（#127）から、**旧オブジェクトモデルのデータは MCP から参照できなく
-なります。** それより前に書かれたノート、タスク、調査結果（finding）、作業ログ、ファイルはテーブルと Web の
-画面に残りますが、エージェントにはページしか見えません。**旧データを変換する仕組みはありません。** 必要な
-ものは読んで、ページとして書き直してください。
-
-- **次のリリースで、旧画面と旧操作を削除します**
-  （[#159](https://github.com/heavymoons/alayashiki/issues/159)）。対象は `/notes`、`/tasks`、`/files`、
-  `/search`、`/guides`、API のオブジェクト関連のフィールド、`artifacts` と `backfill-blobs` の関数、
-  sweep の旧データとタスクに対する処理です。**そのリリースにアップグレードする前に、必要なものをこれらの
-  画面で読んでおいてください。** テーブルとその行は、その次のリリースまで残ります。
-- **その次のリリースで、旧テーブルを削除します。元には戻せません。** 13 のモデル——`Object`、
-  `ObjectRevision`、`TaskFacet`、`FileFacet`、`Artifact`、`ObjectBlob`、`ObjectTag`、`FindingCurrent`、
-  `TagPair`、`TagStat`、`BackfillState`、`SweepCursor`、`CleanupJob`——をスキーマから外し、テーブルを
-  行ごと削除します。削除保護も point-in-time recovery もエクスポートもありません。**デプロイする前に、
-  必要なものを取り出してください。** 残りの14のテーブルには影響しません。
-- どちらのリリースでも、バケットと、その `committed/`、`content/`、`pending/`、`ephemeral/` 以下の
-  データは、誰かが削除するまで残ります。
+旧オブジェクトモデルはページモデルに置き換わりました。MCP から旧データを参照することはできず（#127）、
+旧画面・旧操作・旧テーブルは削除されています（[#159](https://github.com/heavymoons/alayashiki/issues/159)）。
+**#159 より前の環境に現在の版をデプロイすると、ページモデルを使用中でも旧テーブルとそのデータが削除されます。**
+アプリは旧テーブルの自動変換・削除保護・エクスポートを行いません。アップグレード前に、旧画面が使える場合は
+そこから必要なデータを取り出すか、AWS でテーブルをバックアップしてください。削除されたモデルは `Object`、
+`ObjectRevision`、`TaskFacet`、`FileFacet`、`Artifact`、`ObjectBlob`、`ObjectTag`、`FindingCurrent`、
+`TagPair`、`TagStat`、`BackfillState`、`SweepCursor`、`CleanupJob` です。
+バケットの `committed/`、`content/`、`pending/`、`ephemeral/` 以下のデータは、
+別途削除しない限り残ります。
 
 **エージェントが読むファイルにある旧ツール名を書き換えてください。** `find_context`、`record_finding`、
 `capture` などの旧ツールを挙げている `CLAUDE.md` や `AGENTS.md` があると、エージェントは「unknown tool」

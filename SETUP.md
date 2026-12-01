@@ -449,7 +449,7 @@ Changing the address later takes the same steps: update the variable, deploy, an
 ```sh
 git remote add upstream https://github.com/heavymoons/alayashiki.git   # only if you have no upstream yet
 git fetch upstream
-git merge upstream/main        # or a tag
+git merge upstream/main
 git push                       # Amplify builds it
 pnpm hook:install              # the hook is a copy; this updates it
 ```
@@ -510,23 +510,15 @@ What changed, and when:
 
 ### Upgrading to the page model
 
-From the release that switches the MCP tools to pages (#127), **data in the old object model can no
-longer be reached through MCP.** Notes, tasks, findings, work logs and files written before then stay
-in their tables and on the web screens, but agents see only pages. **Nothing converts the old data**;
-read what you need and write it again as pages.
-
-- **The next release removes the old screens and operations**
-  ([#159](https://github.com/heavymoons/alayashiki/issues/159)): `/notes`, `/tasks`, `/files`,
-  `/search`, `/guides`, the object fields of the API, the `artifacts` and `backfill-blobs`
-  functions, and the sweep's passes over old bytes and tasks. **Read what you need on those screens
-  before upgrading to it.** The tables and their rows remain until the release after.
-- **The release after that deletes the old tables, irreversibly.** Thirteen models leave the schema —
-  `Object`, `ObjectRevision`, `TaskFacet`, `FileFacet`, `Artifact`, `ObjectBlob`, `ObjectTag`,
-  `FindingCurrent`, `TagPair`, `TagStat`, `BackfillState`, `SweepCursor` and `CleanupJob` — and their
-  tables are deleted with every row: no deletion protection, no point-in-time recovery, no export.
-  **Take out what you want before deploying it.** The other fourteen tables are untouched.
-- In both releases, the bucket and its bytes under `committed/`, `content/`, `pending/` and
-  `ephemeral/` remain until someone removes them.
+The page model replaced the old object model. MCP no longer reads old objects (#127), and the old
+screens, operations and tables have been removed ([#159](https://github.com/heavymoons/alayashiki/issues/159)).
+**Deploying the current version over a deployment from before #159 deletes its old tables and rows,**
+even if it already uses pages. The app does not convert, protect or export those tables. Before
+upgrading, take out anything you need using the old screens if available, or back up the tables in
+AWS. The removed models are `Object`, `ObjectRevision`, `TaskFacet`, `FileFacet`, `Artifact`,
+`ObjectBlob`, `ObjectTag`, `FindingCurrent`, `TagPair`, `TagStat`, `BackfillState`, `SweepCursor`
+and `CleanupJob`. Bytes in the bucket
+under `committed/`, `content/`, `pending/` and `ephemeral/` remain until removed separately.
 
 **Replace old tool names in every file agents read.** A `CLAUDE.md` or `AGENTS.md` that names
 `find_context`, `record_finding`, `capture` or another old tool now leads agents to an "unknown tool"
