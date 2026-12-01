@@ -652,6 +652,15 @@ describe('the state the hook keeps', () => {
     expect(readFileSync(decoy, 'utf8')).toBe('private-decoy')
   })
 
+  it('does not send an oversized cursor', async () => {
+    const dir = freshHome()
+    await runIn(dir, 'state-large')
+    writeFileSync(join(stateIn(dir), cursorName('state-large')), 'x'.repeat(8193))
+
+    await runIn(dir, 'state-large')
+    expect(callsOf('state-large').some((call) => call.tool === 'get_updates')).toBe(false)
+  })
+
   it.skipIf(!posix)('keeps no state in a directory others can write, and says so', async () => {
     const dir = freshHome()
     mkdirSync(stateIn(dir), { recursive: true })
