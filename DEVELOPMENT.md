@@ -26,6 +26,8 @@ This guide is for working on alayashiki itself. To *run* alayashiki rather than 
   allowlist, so no other package runs a postinstall script by accident.
 - **`pnpm.overrides` pins esbuild to `^0.28.1`**, newer than the versions transitive dependencies
   ask for. Older versions are affected by GHSA-gv7w-rqvm-qjhr and GHSA-g7r4-m6w7-qqqr.
+- Security overrides also keep vulnerable versions of immutable, lodash, and mysql2 on patched
+  releases within the same major version. Vite is a direct dev dependency to select a patched peer.
 - **`.npmrc` sets `auto-install-peers=true`**, so peer dependency ranges are resolved instead of
   producing warnings.
 
