@@ -4,6 +4,7 @@ import { createServer } from 'node:http'
 import type { Server } from 'node:http'
 import {
   chmodSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -622,6 +623,42 @@ describe('the state the hook keeps', () => {
     expect(callsOf('state-link').some((c) => c.args.since === 'decoy-since')).toBe(false)
     // The rename put a file of its own in the link's place.
     expect(lstatSync(join(stateIn(dir), cursor!)).isSymbolicLink()).toBe(false)
+  })
+
+  it.skipIf(!posix)('does not send the contents of a hard-linked file as a cursor', async () => {
+    const dir = freshHome()
+    await runIn(dir, 'state-hardlink')
+    const cursor = join(stateIn(dir), cursorName('state-hardlink'))
+    const decoy = join(dir, 'decoy')
+    writeFileSync(decoy, 'private-decoy')
+    rmSync(cursor)
+    linkSync(decoy, cursor)
+
+    await runIn(dir, 'state-hardlink')
+    expect(callsOf('state-hardlink').some((call) => call.args.since === 'private-decoy')).toBe(false)
+    expect(readFileSync(decoy, 'utf8')).toBe('private-decoy')
+  })
+
+  it.skipIf(!posix)('does not let a hard-linked marker silence a connection failure', async () => {
+    const dir = freshHome()
+    mkdirSync(stateIn(dir), { recursive: true, mode: 0o700 })
+    const decoy = join(dir, 'decoy')
+    writeFileSync(decoy, 'private-decoy')
+    linkSync(decoy, join(stateIn(dir), `${cursorName('state-hardlink-marker')}.unreachable`))
+    const down = (b: typeof behaviour) => { b.failing = new Set(['list_pages:recent:50']) }
+
+    const out = await runIn(dir, 'state-hardlink-marker', 'prompt', [], down)
+    expect(out).toContain('recent changes could not be read')
+    expect(readFileSync(decoy, 'utf8')).toBe('private-decoy')
+  })
+
+  it.skipIf(!posix)('does not send an oversized cursor', async () => {
+    const dir = freshHome()
+    await runIn(dir, 'state-large')
+    writeFileSync(join(stateIn(dir), cursorName('state-large')), 'x'.repeat(8193))
+
+    await runIn(dir, 'state-large')
+    expect(callsOf('state-large').some((call) => call.tool === 'get_updates')).toBe(false)
   })
 
   it.skipIf(!posix)('keeps no state in a directory others can write, and says so', async () => {
