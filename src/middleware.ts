@@ -1,4 +1,4 @@
-import { fetchAuthSession } from 'aws-amplify/auth/server'
+import { getCurrentUser } from 'aws-amplify/auth/server'
 import { NextResponse } from 'next/server'
 import type { NextRequest } from 'next/server'
 
@@ -32,10 +32,13 @@ export async function middleware(request: NextRequest) {
     nextServerContext: { request, response },
     operation: async (contextSpec) => {
       try {
-        const session = await fetchAuthSession(contextSpec)
-        // A session with no tokens is an anonymous caller, not an error.
-        return session.tokens !== undefined
+        // The gate needs the verified user-pool token, not identity-pool AWS
+        // credentials. An identity-pool failure must not hide a valid session.
+        await getCurrentUser(contextSpec)
+        return true
       } catch (cause) {
+        // No usable token is an anonymous caller, not an error.
+        if (cause instanceof Error && cause.name === 'UserUnAuthenticatedException') return false
         // A failure is not the same as being signed out, and nothing else
         // would say it happened. A fixed word for what kind, and nothing of
         // the error or the request: either can carry a token, a cookie or a
