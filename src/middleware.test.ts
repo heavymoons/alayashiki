@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-const { fetchAuthSession, adapter } = vi.hoisted(() => ({
-  fetchAuthSession: vi.fn(),
+const { getCurrentUser, adapter } = vi.hoisted(() => ({
+  getCurrentUser: vi.fn(),
   adapter: { refreshedCookie: false },
 }))
 
-vi.mock('aws-amplify/auth/server', () => ({ fetchAuthSession }))
+vi.mock('aws-amplify/auth/server', () => ({ getCurrentUser }))
 // Stands in for the adapter: on a refresh it writes the new tokens to the
 // response it was handed, which is all this test needs of it.
 vi.mock('@/lib/amplify-server', () => ({
@@ -31,13 +31,13 @@ const request = (path: string) => new NextRequest(`https://wiki.example.com${pat
 
 afterEach(() => {
   vi.restoreAllMocks()
-  fetchAuthSession.mockReset()
+  getCurrentUser.mockReset()
   adapter.refreshedCookie = false
 })
 
 describe('the gate', () => {
   it('lets a signed-in request through with the cookies the refresh wrote (#200)', async () => {
-    fetchAuthSession.mockResolvedValue({ tokens: {} })
+    getCurrentUser.mockResolvedValue({ username: 'member', userId: 'user' })
     adapter.refreshedCookie = true
 
     const response = await middleware(request('/pages'))
@@ -48,7 +48,7 @@ describe('the gate', () => {
 
   it('sends an anonymous request to the front door without logging', async () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {})
-    fetchAuthSession.mockResolvedValue({})
+    getCurrentUser.mockRejectedValue(Object.assign(new Error('No session'), { name: 'UserUnAuthenticatedException' }))
 
     const response = await middleware(request('/page?title=Home'))
 
@@ -60,7 +60,7 @@ describe('the gate', () => {
 
   it('logs a failed session check, then keeps the gate closed', async () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {})
-    fetchAuthSession.mockRejectedValue(
+    getCurrentUser.mockRejectedValue(
       Object.assign(new Error('Rate exceeded'), { name: 'TooManyRequestsException' }),
     )
 
@@ -79,11 +79,11 @@ describe('the gate', () => {
       new Error(`refresh failed for https://cognito-idp.example.com/?refresh_token=${token} cookie=${token}`),
       { name: `NotAuthorizedException: ${token}`, cause: { token } },
     )
-    fetchAuthSession.mockRejectedValue(leaky)
+    getCurrentUser.mockRejectedValue(leaky)
 
     await middleware(request(`/${token}/page?title=secret&access_token=${token}`))
     // And a thrown value that is not an Error at all.
-    fetchAuthSession.mockRejectedValue(`raw ${token}`)
+    getCurrentUser.mockRejectedValue(`raw ${token}`)
     await middleware(request('/pages'))
 
     expect(error).toHaveBeenCalledTimes(2)
