@@ -441,6 +441,11 @@ pnpm hook:install              # hook はコピーなので、これで更新し
 ACL（macOS など）があれば、書き換えられます。所有者の確認や `O_NOFOLLOW` が使えないシステム（Windows）では、
 状態を保存せず「no writable cursor」と表示します。
 
+状態ディレクトリとその親ディレクトリは、ACL を含め、ほかのユーザーが書き換えられないようにしてください。
+書き換えられる環境では、プロンプト時の hook が自分のファイルの内容を接続先の workspace に送るよう
+細工される可能性があります。その環境では alayashiki の hook を無効にしてください。hook は親ディレクトリの
+権限や ACL を検査しません。
+
 **古い hook が壊れることはありません。** バージョン4は `list_pages`、`pages_linking`、`get_updates` を
 呼びます。バージョン3以前は `orient`、`find_context`、古い `get_updates` を呼び続け、「… could not be
 read」と表示してセッションを続けます。インストールし直せば、この表示は消えます。

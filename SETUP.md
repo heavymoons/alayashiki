@@ -470,6 +470,11 @@ so a home or `~/.local` that others can write, or an ACL (such as on macOS) gran
 still lets them tamper with it. Where the system offers no owner check or `O_NOFOLLOW` (Windows), the
 hook keeps no state and says "no writable cursor".
 
+Keep the state directory and its parents private from other users, including through ACLs. If another
+user can change them, the prompt hook can be tricked into sending content from your files to a
+connected workspace. Disable the alayashiki hook in that environment. The hook does not verify
+parent permissions or ACLs.
+
 **Old hooks do not break.** Version 4 calls `list_pages`, `pages_linking` and `get_updates`. Version 3
 or earlier still calls `orient`, `find_context` and the old `get_updates`; it prints "… could not be
 read" and the session continues. Reinstalling removes the message.

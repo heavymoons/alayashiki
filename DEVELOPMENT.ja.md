@@ -25,6 +25,8 @@ alayashiki を変更せずに**動かしたい**ときは [SETUP.ja.md](SETUP.ja
   省けません。許可リストなので、ほかのパッケージの postinstall がうっかり実行されることはありません
 - **`pnpm.overrides` で esbuild を `^0.28.1` に固定する。** 推移的依存が求めるバージョンより新しいもの
   です。これより古いバージョンには GHSA-gv7w-rqvm-qjhr と GHSA-g7r4-m6w7-qqqr の脆弱性があります
+- 脆弱なバージョンの immutable・lodash・mysql2 も、同じメジャーバージョン内の修正版を指定します。
+  Vite は修正版の peer 依存を選ぶため、devDependency に直接指定します
 - **`.npmrc` で `auto-install-peers=true` を設定する。** peer 依存を、警告を出すだけにせず、指定された範囲で解決します
 
 AWS SDK のバージョンは、通常のアプリよりも重要です。Amplify のバンドラは `@aws-sdk/*` を、ランタイム
