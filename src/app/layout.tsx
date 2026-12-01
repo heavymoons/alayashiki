@@ -27,19 +27,19 @@ export const metadata: Metadata = {
  * with the same code.
  */
 export default async function RootLayout({ children }: { children: ReactNode }) {
-  const viewer = await viewerOnServer()
+  const { viewer, unavailable } = await viewerOnServer()
   const locale = await localeOnServer(viewer)
 
   return (
     <html lang={locale}>
       <body>
-        <ViewerProvider viewer={viewer}>
-          <MemberNamesProvider>
-            <LocaleProvider locale={locale}>
+        <LocaleProvider locale={locale}>
+          <ViewerProvider viewer={viewer} unavailable={unavailable}>
+            <MemberNamesProvider>
               <LeaveGuardProvider>{children}</LeaveGuardProvider>
-            </LocaleProvider>
-          </MemberNamesProvider>
-        </ViewerProvider>
+            </MemberNamesProvider>
+          </ViewerProvider>
+        </LocaleProvider>
       </body>
     </html>
   )

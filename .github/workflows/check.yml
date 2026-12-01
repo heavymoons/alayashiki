@@ -30,10 +30,10 @@
 # repository can actually keep at zero — `DEVELOPMENT.md` carries the list of
 # what is held below it and why — so a failure here means something new.
 #
-# **`lint` and `build` need an `amplify_outputs.json`, and no checkout has one.**
+# **`unit`, `lint` and `build` need an `amplify_outputs.json`, and no checkout has one.**
 # It is deployment output, never tracked, and the app imports it: `tsc` cannot
 # type the import and `next build` cannot load the config without it. So those
-# two copy in `.github/ci/outputs.json`, whose values are placeholders that reach
+# jobs copy in `.github/ci/outputs.json`, whose values are placeholders that reach
 # nothing. It holds only the three properties the code reads by name, not the
 # whole shape, and that is deliberate: when the code starts reading a fourth, the
 # check fails naming it, which is the prompt to add it here.
@@ -58,6 +58,8 @@ jobs:
       - run: corepack enable
       - run: pnpm install --frozen-lockfile
       - run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+      - name: Stand in for the deployment's outputs
+        run: cp .github/ci/outputs.json amplify_outputs.json
       - run: pnpm test
 
   lint:
