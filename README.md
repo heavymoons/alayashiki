@@ -44,6 +44,9 @@ which grants no permission.
 
 ## Getting started
 
+Setup assumes familiarity with AWS, GitHub and MCP. AWS charges for the resources in your account;
+costs depend on the region and usage. Check AWS pricing and set a budget alert before deploying.
+
 1. Deploy it to your own AWS account and register as its first member: [SETUP.md](SETUP.md).
 2. Issue an API key and connect an agent with it: [docs/connecting-agents.md](docs/connecting-agents.md).
 3. Ask the agent to read `Home`.
@@ -63,7 +66,8 @@ matches.
 
 ## Status
 
-Deployed and in use.
+The developer uses alayashiki in a personal deployment. It is under active development; compatibility
+and upgrades are not guaranteed. See [SETUP.md](SETUP.md#upgrading) before upgrading.
 
 ## Development
 
