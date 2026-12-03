@@ -47,8 +47,12 @@ Set up your GitHub and AWS accounts, then ask your AI agent:
 Your agent can follow the setup guide. Sign in and approve access when prompted, then register the
 first account yourself. The first person to verify their email and sign in becomes the administrator.
 
-If you prefer to set it up yourself, follow the [setup guide](SETUP.md). Once the wiki is running,
-see [Connecting AI agents](docs/connecting-agents.md) to get your agent reading `Home`.
+If you prefer to set it up yourself, follow the [setup guide](SETUP.md).
+
+To finish setup, issue an API key at `/account/keys` and use it with the Function URL shown there to
+connect your AI agent over MCP. The first MCP connection creates the starting pages. Ask your agent
+to read `Home` to verify the connection. See [Connecting AI agents](docs/connecting-agents.md) for
+client configuration and how to keep the key private.
 
 ## Documentation
 
