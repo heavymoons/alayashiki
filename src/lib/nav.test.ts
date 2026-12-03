@@ -35,6 +35,12 @@ describe('currentSection', () => {
   it('does not take a Home title on another path for Home', () => {
     expect(at('/page/edit?title=Home')).toBe('pages')
   })
+
+  it('marks only the matching shortcut when viewing open issues or bookmarks', () => {
+    expect(at('/pages?list=open_issues')).toBe('open_issues')
+    expect(at('/bookmarks?term=design')).toBe('bookmarks')
+    expect(at('/pages?list=closed_issues')).toBe('pages')
+  })
 })
 
 describe('currentSideEntry', () => {
