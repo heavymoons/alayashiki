@@ -32,6 +32,17 @@ export const apiKeyMemberSk = (createdAt: string, keyId: string): string =>
   `${createdAt}#${keyId}`
 
 /**
+ * A member's bookmark of a page (#307): the row's own key, one per member and
+ * page, so adding twice is one row and removing needs no lookup.
+ */
+export const bookmarkKey = (memberId: string, pageId: string): string => `${memberId}#${pageId}`
+
+/** `byMemberCreated` on `Bookmark` — one member's bookmarks, newest first. */
+export const bookmarkMemberPk = (workspaceId: string, memberId: string): string =>
+  `WS#${workspaceId}#MEMBER#${memberId}`
+export const bookmarkMemberSk = (createdAt: string, pageId: string): string => `${createdAt}#${pageId}`
+
+/**
  * `byKeyId` — locates the row to revoke. Scoped, because revocation happens
  * after authentication: the workspace is already known, and scoping stops a
  * member of one workspace revoking another's key by id.

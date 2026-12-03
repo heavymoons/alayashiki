@@ -26,6 +26,12 @@ export const DEFINITIONS: Definition[] = [
   { model: 'Approval', pk: 'workspaceId', sk: 'username' },
   { model: 'Workspace', pk: 'workspaceId' },
   {
+    model: 'Bookmark',
+    pk: 'workspaceId',
+    sk: 'bookmarkKey',
+    indexes: [{ name: 'byMemberCreated', pk: 'bookmarkMemberPk', sk: 'bookmarkMemberSk' }],
+  },
+  {
     model: 'Member',
     pk: 'workspaceId',
     sk: 'memberId',
@@ -150,6 +156,7 @@ export const tableEnvironment = (suffix: string): Record<string, string> => ({
   BOOTSTRAP_TABLE: tableName('Bootstrap', suffix),
   WORKSPACE_TABLE: tableName('Workspace', suffix),
   MEMBER_TABLE: tableName('Member', suffix),
+  BOOKMARK_TABLE: tableName('Bookmark', suffix),
   API_KEY_TABLE: tableName('ApiKey', suffix),
   MEMBERSHIP_EVENT_TABLE: tableName('MembershipEvent', suffix),
   AUDIT_EVENT_TABLE: tableName('AuditEvent', suffix),
