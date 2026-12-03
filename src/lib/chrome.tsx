@@ -22,7 +22,7 @@ import { useViewer } from './viewer'
  *
  * Icons carry the row so it fits; labels stay beside them because an icon alone
  * is a guess, and drop away only when the window is too narrow for both. What
- * belongs to you and what belongs to administrators go behind a menu — they are
+ * concerns account settings and administration go behind a menu — they are
  * opened rarely and would otherwise crowd out what is used daily.
  *
  * Every link here asks before leaving an unsaved edit (`leave-guard.tsx`): the
@@ -38,6 +38,8 @@ const Icon = ({ path }: { path: string }) => (
 const PATHS = {
   home: 'M4 11l8-7 8 7M6 10v10h4v-6h4v6h4V10',
   pages: 'M4 4h7v16H4zM13 4h7v16h-7zM6.5 8h2.5M6.5 12h2.5M15.5 8h2.5M15.5 12h2.5',
+  issues: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0zM12 12h.01',
+  bookmarks: 'M12 3l2.8 5.7 6.3.9-4.6 4.5 1.1 6.3-5.6-3-5.6 3 1.1-6.3L2.9 9.6l6.3-.9z',
   menu: 'M5 12h14M5 6h14M5 18h14',
   search: 'M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13zM15.5 15.5L20 20',
 } as const
@@ -56,6 +58,8 @@ const PRIMARY: { section: Exclude<NavSection, null>; href: string; label: Messag
   // (#129).
   { section: 'home', href: HOME_HREF, label: 'nav.home', icon: PATHS.home },
   { section: 'pages', href: '/pages', label: 'nav.pages', icon: PATHS.pages },
+  { section: 'open_issues', href: '/pages?list=open_issues', label: 'pages.openIssues', icon: PATHS.issues },
+  { section: 'bookmarks', href: '/bookmarks', label: 'nav.bookmarks', icon: PATHS.bookmarks },
 ]
 
 /**
@@ -156,7 +160,7 @@ export const Chrome = ({
       <header className="chrome">
         <Link href={HOME_HREF} className="brand">
           <span className="brand-mark" aria-hidden="true" />
-          alayashiki
+          <span className="brand-name">alayashiki</span>
         </Link>
 
         <nav aria-label="Sections">
@@ -177,8 +181,6 @@ export const Chrome = ({
               it, not on every screen.
             */}
             <p className="who">{viewer?.email || viewer?.memberId || 'Not signed in'}</p>
-            {/* Here as well as in the side bar, which a phone does without (#307). */}
-            <Link href="/bookmarks">{t('nav.bookmarks')}</Link>
             <Link href="/account">{t('nav.account')}</Link>
             <Link href="/account/keys">{t('nav.keys')}</Link>
             {/*

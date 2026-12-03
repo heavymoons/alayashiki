@@ -2,8 +2,7 @@
  * Which item of the main navigation is current, decided from where the browser
  * is. No React, so the rules can be tested without one.
  *
- * Home and Pages both open `/page`, so the path alone cannot tell them apart:
- * the title in the query does. Only `/page?title=Home` is Home. Edit and history
+ * Home can also open at `/page?title=Home`. Edit and history
  * screens address a page by id, never by title, so they cannot be told to be
  * Home's and belong to Pages — a simple rule over a guess.
  */
@@ -11,7 +10,7 @@ import { normalizeName } from '../../amplify/shared/keys'
 
 import { readListView } from './list-view'
 
-export type NavSection = 'home' | 'pages' | null
+export type NavSection = 'home' | 'pages' | 'open_issues' | 'bookmarks' | null
 
 const HOME_TITLE = 'Home'
 
@@ -19,6 +18,8 @@ const HOME_TITLE = 'Home'
 const PAGES_PATHS = ['/pages', '/page', '/keywords']
 
 export const currentSection = (path: string, params: URLSearchParams): NavSection => {
+  if (path === '/bookmarks') return 'bookmarks'
+  if (path === '/pages' && currentSideEntry(path, params) === 'open_issues') return 'open_issues'
   if (/^\/page\/[^/]+$/.test(path)) {
     try {
       if (normalizeName(decodeURIComponent(path.slice(6))) === normalizeName(HOME_TITLE)) return 'home'
