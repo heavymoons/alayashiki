@@ -3,6 +3,7 @@
 import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { Suspense, useId, useState } from 'react'
 
+import { SideBookmarks } from './bookmarks'
 import type { MessageKey } from './i18n'
 import { GuardedLink as Link, useConfirmLeave } from './leave-guard'
 import { listViewSearch, readListView, titleSearchHref, type List } from './list-view'
@@ -116,6 +117,8 @@ const SideBody = ({ current, term }: { current: SideEntry | null; term: string }
           </li>
         </ul>
       </nav>
+
+      <SideBookmarks />
 
       <PageTree />
 

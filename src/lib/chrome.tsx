@@ -103,6 +103,7 @@ const SectionLinks = ({ current }: { current: NavSection }) => {
 export const Chrome = ({
   title,
   titleIcon,
+  titleControl,
   wide,
   reading,
   actions,
@@ -110,6 +111,7 @@ export const Chrome = ({
 }: {
   title: string
   titleIcon?: ReactNode
+  titleControl?: ReactNode
   /** Screens whose content is a table or a tree, rather than prose. */
   wide?: boolean
   /** A page read with what it links to beside it, where the window is wide enough for both. */
@@ -175,6 +177,8 @@ export const Chrome = ({
               it, not on every screen.
             */}
             <p className="who">{viewer?.email || viewer?.memberId || 'Not signed in'}</p>
+            {/* Here as well as in the side bar, which a phone does without (#307). */}
+            <Link href="/bookmarks">{t('nav.bookmarks')}</Link>
             <Link href="/account">{t('nav.account')}</Link>
             <Link href="/account/keys">{t('nav.keys')}</Link>
             {/*
@@ -205,7 +209,14 @@ export const Chrome = ({
           className={['shell', wide || reading ? 'wide' : '', reading ? 'reading' : ''].filter(Boolean).join(' ')}
         >
           <div className="heading">
-            <h1>{titleIcon}{title}</h1>
+            {titleControl ? (
+              <div className="heading-with-control">
+                {titleControl}
+                <h1>{titleIcon}{title}</h1>
+              </div>
+            ) : (
+              <h1>{titleIcon}{title}</h1>
+            )}
             {actions ? <div className="actions">{actions}</div> : null}
           </div>
           {children}

@@ -223,6 +223,41 @@ a.button.quiet:hover,
   overflow-wrap: anywhere;
 }
 
+.heading-with-control {
+  flex: 1 1 16rem;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  column-gap: 0.25rem;
+}
+
+.heading-with-control h1 {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+.bookmark-star {
+  grid-column: 1;
+  grid-row: 1;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  padding: 0;
+  border-color: transparent;
+  font-size: 1.5rem;
+  line-height: 1;
+  color: var(--quiet);
+}
+
+.bookmark-star[aria-pressed='true'] {
+  color: var(--link);
+}
+
+.bookmark-star-error {
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
+}
+
 /* Issue state is shown by both shape and text; it does not depend on colour. */
 .issue-icon {
   display: inline-block;
@@ -1127,6 +1162,12 @@ button.link.missing {
   text-decoration: underline;
 }
 
+/* A control in a row stays pressable above the link that covers it (#307). */
+.pages li button {
+  position: relative;
+  z-index: 1;
+}
+
 .pages .number {
   color: var(--quiet);
   font-weight: 400;
@@ -1503,6 +1544,11 @@ button.link.missing {
   border-top: 1px solid var(--line);
   padding-top: 0.75rem;
 }
+
+.side-bookmarks { display: flex; flex-direction: column; gap: 0.35rem; }
+.side-bookmarks .side-heading { font-size: 0.875rem; font-weight: 600; margin: 0; }
+.side-bookmarks .side-list a { overflow-wrap: anywhere; }
+.side-bookmarks .side-list .hint { padding: 0.35rem 0.6rem; }
 
 .side-tree summary { cursor: pointer; overflow-wrap: anywhere; }
 .side-tree ul { list-style: none; padding-left: 1rem; margin: 0.25rem 0; }
