@@ -27,7 +27,7 @@ import { utf8ByteLength } from '../../shared/content'
 
 /**
  * What each page of a set is, by its place in the set: every set has the same
- * eight roles in the same order (`shared/seeds/index.ts`), so one line each
+ * roles in the same order (`shared/seeds/index.ts`), so one line each
  * serves both languages.
  */
 export const STARTER_ROLES: readonly string[] = [
@@ -39,6 +39,8 @@ export const STARTER_ROLES: readonly string[] = [
   'One way to grow Home and index pages, keep work notes, and review the structure.',
   'An optional starting point for organizing project pages.',
   'An optional starting point for work notes.',
+  'A sample project with a goal, status, and next step.',
+  'A sample note showing how to capture and follow up on work.',
 ]
 
 export const STARTER_NOTE =
