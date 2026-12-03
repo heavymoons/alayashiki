@@ -16,6 +16,7 @@ import { alarmEmail, relyingPartyId } from './shared/deployment'
 import { lifecycleRules } from './shared/lifecycle'
 import { data } from './data/resource'
 import { apiKeys } from './functions/api-keys/resource'
+import { bookmarks } from './functions/bookmarks/resource'
 import { bootstrap } from './functions/bootstrap/resource'
 import { exportWorkspace } from './functions/export/resource'
 import { importWorkspace } from './functions/import/resource'
@@ -34,6 +35,7 @@ const backend = defineBackend({
   data,
   storage,
   apiKeys,
+  bookmarks,
   bootstrap,
   exportWorkspace,
   importWorkspace,
@@ -879,6 +881,34 @@ backend.preferences.resources.lambda.addToRolePolicy(
   new PolicyStatement({
     actions: ['dynamodb:UpdateItem'],
     resources: [tables['Member']!.tableArn],
+  }),
+)
+
+/**
+ * A member's own bookmarks (#307): its own table in full, and of the others
+ * only what checking and listing need — the caller's `Member` row, and the
+ * pages a bookmark names. Writes are transactions guarded by those two rows,
+ * which is why `ConditionCheckItem` is on them and nothing that changes them.
+ */
+backend.bookmarks.addEnvironment('BOOKMARK_TABLE', tables['Bookmark']!.tableName)
+backend.bookmarks.addEnvironment('MEMBER_TABLE', tables['Member']!.tableName)
+backend.bookmarks.addEnvironment('PAGE_TABLE', tables['Page']!.tableName)
+backend.bookmarks.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:DeleteItem', 'dynamodb:Query'],
+    resources: [tables['Bookmark']!.tableArn, `${tables['Bookmark']!.tableArn}/index/byMemberCreated`],
+  }),
+)
+backend.bookmarks.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:GetItem', 'dynamodb:ConditionCheckItem'],
+    resources: [tables['Member']!.tableArn],
+  }),
+)
+backend.bookmarks.resources.lambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:BatchGetItem', 'dynamodb:ConditionCheckItem'],
+    resources: [tables['Page']!.tableArn],
   }),
 )
 

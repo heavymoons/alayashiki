@@ -12,7 +12,7 @@ import {
 
 // Both handlers and resource rules accept the same function reference type.
 type FunctionRef = Exclude<Parameters<typeof a.handler.function>[0], string>
-export type SchemaFunctions = { readonly [K in 'apiKeys' | 'bootstrap' | 'members' | 'mcp' | 'objects' | 'preferences' | 'viewer' | 'workspace']: FunctionRef }
+export type SchemaFunctions = { readonly [K in 'apiKeys' | 'bootstrap' | 'members' | 'bookmarks' | 'mcp' | 'objects' | 'preferences' | 'viewer' | 'workspace']: FunctionRef }
 
 /**
  * The first slice schema.
@@ -736,6 +736,35 @@ export const buildSchema = (fn: SchemaFunctions) =>
       .disableOperations(['queries', 'mutations', 'subscriptions'])
       .authorization((allow) => [allow.authenticated()]),
 
+    /**
+     * One member's bookmark of one page (#307).
+     *
+     * Keyed by member and page together, so bookmarking twice is one row and
+     * removing needs no lookup. Only the page's id is kept, never its title:
+     * a listing reads the page's current row, so a rename shows at once and a
+     * purge leaves nothing here. Rows are a member's own — no operation reads
+     * another member's — and they are not carried by an export, like the rest
+     * of a member's own settings.
+     */
+    Bookmark: a
+      .model({
+        workspaceId: a.id().required(),
+        /** `bookmarkKey(memberId, pageId)`. */
+        bookmarkKey: a.string().required(),
+        memberId: a.string().required(),
+        pageId: a.string().required(),
+        createdAt: a.string().required(),
+        bookmarkMemberPk: a.string().required(),
+        bookmarkMemberSk: a.string().required(),
+      })
+      .identifier(['workspaceId', 'bookmarkKey'])
+      .secondaryIndexes((index) => [
+        // One member's bookmarks, newest first.
+        index('bookmarkMemberPk').sortKeys(['bookmarkMemberSk']).name('byMemberCreated').queryField(null),
+      ])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
     /** Someone in the workspace. */
     MemberSummary: a.customType({
       memberId: a.string().required(),
@@ -977,6 +1006,40 @@ export const buildSchema = (fn: SchemaFunctions) =>
       .arguments({ displayName: a.string().required() })
       .returns(a.string())
       .handler(a.handler.function(fn.preferences))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Adds (`bookmarked: true`) or removes the caller's bookmark of a page
+     * (#307); true when it is now bookmarked. No argument names whose: the
+     * key is the caller's subject, and the write is conditioned on an active
+     * membership. Only a page there to be read can be added; any bookmark can
+     * be removed.
+     */
+    setPageBookmark: a
+      .mutation()
+      .arguments({ pageId: a.string().required(), bookmarked: a.boolean().required() })
+      .returns(a.boolean())
+      .handler(a.handler.function(fn.bookmarks))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** Whether the caller has bookmarked this page. */
+    pageBookmarked: a
+      .query()
+      .arguments({ pageId: a.string().required() })
+      .returns(a.boolean())
+      .handler(a.handler.function(fn.bookmarks))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * The caller's bookmarks, newest first. With `contains`, only those whose
+     * current title contains it — a page of answers can then be short and
+     * still carry a cursor; ask again until none comes back.
+     */
+    listMyBookmarks: a
+      .query()
+      .arguments({ contains: a.string(), limit: a.integer(), cursor: a.string() })
+      .returns(a.ref('BookmarkList'))
+      .handler(a.handler.function(fn.bookmarks))
       .authorization((allow) => [allow.authenticated()]),
 
     /**
@@ -1499,6 +1562,25 @@ export const buildSchema = (fn: SchemaFunctions) =>
       lastEditedByActorId: a.string(),
       activeCommentCount: a.integer().required(),
       deleted: a.boolean().required(),
+    }),
+
+    /** A bookmark in the caller's list: the page as it is now, never a copy kept with the bookmark (#307). */
+    BookmarkRow: a.customType({
+      pageId: a.string().required(),
+      /** Empty when `gone`. */
+      title: a.string().required(),
+      type: a.string(),
+      status: a.string(),
+      issueNumber: a.integer(),
+      deleted: a.boolean().required(),
+      /** Purged, or no longer in this workspace: there is nothing left to open, only the bookmark to remove. */
+      gone: a.boolean().required(),
+      bookmarkedAt: a.string().required(),
+    }),
+
+    BookmarkList: a.customType({
+      items: a.ref('BookmarkRow').array().required(),
+      cursor: a.string(),
     }),
 
     PageSummaryList: a.customType({

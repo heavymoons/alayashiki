@@ -1,6 +1,7 @@
 import { defineData } from '@aws-amplify/backend'
 
 import { apiKeys } from '../functions/api-keys/resource'
+import { bookmarks } from '../functions/bookmarks/resource'
 import { bootstrap } from '../functions/bootstrap/resource'
 import { members } from '../functions/members/resource'
 import { mcp } from '../functions/mcp/resource'
@@ -12,7 +13,7 @@ import { buildSchema } from './schema'
 
 export type { Schema } from './schema'
 
-const schema = buildSchema({ apiKeys, bootstrap, members, mcp, objects, preferences, viewer, workspace })
+const schema = buildSchema({ apiKeys, bookmarks, bootstrap, members, mcp, objects, preferences, viewer, workspace })
 
 export const data = defineData({
   schema,

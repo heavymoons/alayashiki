@@ -8,6 +8,7 @@ import type { Schema } from '@/../amplify/data/schema'
 import { MAX_COMMENT_BYTES } from '@/../amplify/shared/constants'
 import { utf8ByteLength } from '@/../amplify/shared/content'
 import { issueKeyword, normalizeName } from '@/../amplify/shared/keys'
+import { BookmarkToggle } from '@/lib/bookmarks'
 import { Chrome } from '@/lib/chrome'
 import { client } from '@/lib/client'
 import { formatMoment } from '@/lib/dates'
@@ -463,6 +464,7 @@ const PageBody = () => {
     <Chrome
       title={heading}
       titleIcon={view.type === 'issue' ? <IssueIcon closed={view.status !== 'active'} /> : undefined}
+      titleControl={<BookmarkToggle key={view.pageId} page={view} />}
       reading
       actions={
         <>
