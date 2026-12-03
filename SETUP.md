@@ -92,8 +92,8 @@ the domain itself to Amplify in step 6. See "Serving from your own domain".
 8. **Confirm the alarm subscription**, if you set `ALAYASHIKI_ALARM_EMAIL`. AWS mails a confirmation
    link after the first deploy; **until someone opens it, no alarm is delivered.**
 
-9. **If you want the starting pages in Japanese, choose 日本語 at `/account` first.** See "The
-   starting pages, and their language".
+9. **Connect your first AI agent over MCP.** If you want the starting pages in Japanese, first
+   save 日本語 at `/account`.
 
    Then **issue an API key** at `/account/keys`, connect an MCP client to the Function URL shown
    there, **and call `read_page({title: "Home"})`.** Connecting successfully proves little, because
@@ -176,10 +176,10 @@ this description to decide which one to use for what. See [connecting agents](do
 
 ## The starting pages, and their language
 
-A new workspace starts with six pages ([#174](https://github.com/heavymoons/alayashiki/issues/174)),
-either in **English** (`Home`, `Rules`, `What the server decides`, `Template:issue`,
-`Template:subject`, `Growing the contents`) or in **Japanese** (`Home`, `規約`, `サーバが決めていること`,
-`Template:issue`, `Template:主題`, `目次の育て方`).
+A new workspace gets a Home, guides, templates, and two indexes with one sample page in each.
+In English, Home links to `Projects` and `Notes`, which link to `Projects/Sample project` and
+`Notes/Sample note`. In Japanese, the equivalent titles are `プロジェクト`, `メモ`,
+`プロジェクト/サンプルプロジェクト`, and `メモ/サンプルメモ`. Adapt or remove the samples as needed.
 
 - **The language is decided once, when the first agent connects.** It is the language the connecting
   member saved at `/account`, or English if they saved none. The browser's language is not used. To
@@ -187,7 +187,7 @@ either in **English** (`Home`, `Rules`, `What the server decides`, `Template:iss
 - **It is stored as `seedLocale` on the `Workspace` row** before the first page is written. If a
   workspace is exported before seeding finishes, `workspace.json` includes it (archive version 4,
   which older deployments refuse). If seeding stops halfway, the next connection continues in the
-  same language, whoever makes it, so the six pages are never mixed.
+  same language, whoever makes it.
 - **Existing pages take precedence.** If seeding stopped before the language was stored (any seeding
   from before this version, which was always Japanese, or a workspace imported from an archive
   without it), the rest are created in the same set as the existing pages, judged by a title only one
@@ -209,7 +209,9 @@ There are no starting pages in other languages. Once the pages exist, **ask an a
 them**, for example:
 
 > Translate the pages `Rules`, `What the server decides`, `Template:issue`, `Template:subject`,
-> `Growing the contents` and `Home` into <language>. Read each with `read_page` and write it back
+> `Growing the contents`, `Home`, the Projects and Notes indexes, and their sample pages into
+> <language>. When translating a parent title, use that title as the prefix of its child page and
+> update the links between them. Read each page with `read_page` and write it back
 > with `write_page`, passing the `currentRevisionId` you read as `expectedRevisionId`. Keep the
 > meaning exactly; do not add, drop or soften a rule. Keep unchanged: anything in backticks or code
 > blocks, tool and field names (`read_page`, `expectedRevisionId`, …), the keyword prefixes

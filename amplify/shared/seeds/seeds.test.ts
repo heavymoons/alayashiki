@@ -22,11 +22,11 @@ describe.each(SUPPORTED_LOCALES.map((locale) => [locale] as const))('the %s seed
   const titles = new Set(set.map((page) => normalizeName(page.title)))
   const home = set[0]!
 
-  it('has eight pages, Home first, under the titles the server and the screens read', () => {
-    expect(set).toHaveLength(8)
+  it('has ten pages, Home first, under the titles the server and the screens read', () => {
+    expect(set).toHaveLength(10)
     expect(home.title).toBe('Home')
     expect(set.map((page) => page.title)).toContain('Template:issue')
-    expect(new Set(set.map((page) => normalizeName(page.title))).size).toBe(8)
+    expect(titles.size).toBe(set.length)
   })
 
   it('keeps Home well inside what initialize can deliver, and under the 3 KB the guide reviews at', () => {
@@ -50,8 +50,12 @@ describe.each(SUPPORTED_LOCALES.map((locale) => [locale] as const))('the %s seed
   })
 
   it('leads from Home to all the others', () => {
-    const linked = new Set(extractKeywords(home.content))
-    for (const page of set.slice(1)) expect(linked).toContain(normalizeName(page.title))
+    const links = new Map(set.map((page) => [normalizeName(page.title), extractKeywords(page.content)]))
+    const reached = new Set([normalizeName(home.title)])
+    for (const title of reached) {
+      for (const target of links.get(title) ?? []) reached.add(target)
+    }
+    expect(reached).toEqual(titles)
   })
 
   it('keeps every page well short of the size its rules ask pages to stay under', () => {
@@ -60,7 +64,7 @@ describe.each(SUPPORTED_LOCALES.map((locale) => [locale] as const))('the %s seed
 })
 
 /**
- * The two sets are one set of pages in two languages (#174): the same eight
+ * The two sets are one set of pages in two languages (#174): the same
  * roles in the same order, each page linking the same pages as its
  * counterpart — read through the pairing of titles — and saying the same
  * things the server enforces. A translation that dropped a link, or a section,
@@ -121,6 +125,8 @@ describe('the Japanese seed pages', () => {
       '目次の育て方',
       'プロジェクト',
       'メモ',
+      'プロジェクト/サンプルプロジェクト',
+      'メモ/サンプルメモ',
     ])
   })
 
@@ -205,12 +211,6 @@ describe('the Japanese seed pages', () => {
     expect(guide.content).toContain('[[Template:主題]]')
   })
 
-  it('lead from Home to all the others', () => {
-    const home = JA.find((page) => page.title === 'Home')!
-    const linked = new Set(extractKeywords(home.content))
-    for (const page of JA.slice(1)) expect(linked).toContain(normalizeName(page.title))
-  })
-
   it('say, in the rules, how to write another tracker’s number without linking an issue here (#170)', () => {
     const rules = JA.find((page) => page.title === '規約')!
     expect(rules.content).toContain('`owner/repo#12`')
@@ -234,8 +234,8 @@ describe('the Japanese seed pages', () => {
  * links nothing and no workspace starts with it wanted.
  */
 describe.each([
-  { locale: 'en', ways: '## Ways to use it', contents: '## Using alayashiki', section: '## Work notes', notes: '`Notes:<topic>`', oneWay: /One way/, guide: 'Growing the contents' },
-  { locale: 'ja', ways: '## 使い方の例', contents: '## alayashiki の使い方', section: '## 作業メモ', notes: '`メモ:<主題>`', oneWay: /一例/, guide: '目次の育て方' },
+  { locale: 'en', ways: '## Ways to use it', contents: '## Using alayashiki', section: '## Work notes', notes: '`Notes/Topic`', oneWay: /One way/, guide: 'Growing the contents' },
+  { locale: 'ja', ways: '## 使い方の例', contents: '## alayashiki の使い方', section: '## 作業メモ', notes: '`メモ/主題`', oneWay: /一例/, guide: '目次の育て方' },
 ] as const)('the work-notes guidance in $locale (#270)', ({ locale, ways, contents, section, notes, oneWay, guide }) => {
   const set = SEED_SETS[locale]
   const home = set[0]!.content
@@ -263,9 +263,9 @@ describe.each([
   })
 
   it('names the notes page in code only, so it links nothing', () => {
-    const prefix = normalizeName(notes.slice(1, notes.indexOf(':') + 1))
+    const example = normalizeName(notes.slice(1, -1))
     for (const content of [home, toc]) {
-      expect(extractKeywords(content).filter((keyword) => keyword.startsWith(prefix))).toEqual([])
+      expect(extractKeywords(content)).not.toContain(example)
     }
   })
 })
@@ -289,7 +289,8 @@ describe.each([
     locale: 'ja',
     projects: 'プロジェクト',
     notes: 'メモ',
-    example: 'プロジェクト/プロジェクトA/サブプロジェクトA',
+    sampleProject: 'プロジェクト/サンプルプロジェクト',
+    sampleNote: 'メモ/サンプルメモ',
     first: '## プロジェクトとメモ',
     after: ['## alayashiki の使い方', '## 使い方の例'],
   },
@@ -297,11 +298,12 @@ describe.each([
     locale: 'en',
     projects: 'Projects',
     notes: 'Notes',
-    example: 'Projects/Project A/Subproject A',
+    sampleProject: 'Projects/Sample project',
+    sampleNote: 'Notes/Sample note',
     first: '## Projects and notes',
     after: ['## Using alayashiki', '## Ways to use it'],
   },
-] as const)('project and notes starting points in $locale', ({ locale, projects, notes, example, first, after }) => {
+] as const)('project and notes starting points in $locale', ({ locale, projects, notes, sampleProject, sampleNote, first, after }) => {
   /**
    * The way into the work comes first (#284): Home opens with the projects and
    * the notes, and the guidance on using the wiki — what it is, the contents,
@@ -320,14 +322,12 @@ describe.each([
     expect(headings).toEqual([first, ...after])
   })
 
-  it('links two real starting pages from Home without creating or linking fictional children', () => {
-    const pages = SEED_SETS[locale]
-    const home = pages[0]!.content
-    expect(extractKeywords(home)).toContain(normalizeName(projects))
-    expect(extractKeywords(home)).toContain(normalizeName(notes))
-    const project = pages.find((page) => page.title === projects)!
-    expect(project.content).toContain(`\`${example}\``)
-    expect(pages.map((page) => page.title)).not.toContain(example)
-    expect(extractKeywords(project.content)).not.toContain(normalizeName(example))
+  it('links each sample from its own localized parent and back', () => {
+    const pages = new Map(SEED_SETS[locale].map((page) => [page.title, page.content]))
+    for (const [parent, sample] of [[projects, sampleProject], [notes, sampleNote]] as const) {
+      expect(sample.split('/')[0]).toBe(parent)
+      expect(extractKeywords(pages.get(parent)!)).toContain(normalizeName(sample))
+      expect(extractKeywords(pages.get(sample)!)).toContain(normalizeName(parent))
+    }
   })
 })
