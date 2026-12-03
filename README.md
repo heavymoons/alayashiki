@@ -27,8 +27,7 @@ These are options, not a prescribed workflow. Adapt the starter pages and struct
 - **Editing:** Conflicting page edits are rejected rather than merged; there is no simultaneous
   collaborative editor. Comments can be added independently.
 - **Search:** Search covers page titles and keywords; full-text search is not available.
-- **Hosting:** You deploy and operate it in your own AWS account. Setup requires familiarity with
-  AWS, GitHub, and MCP; AWS usage incurs charges.
+- **Hosting:** You deploy and operate it in your own AWS account. AWS usage incurs charges.
 - **Maturity:** This is a project under active development, not a hosted service. Compatibility and
   upgrades are not guaranteed.
 
@@ -41,13 +40,15 @@ Pages and skills are written by members; their contents do not grant an agent pe
 
 AWS costs depend on the region and usage. Check AWS pricing and set a budget alert before deploying.
 
-1. Deploy it to your own AWS account and register immediately. The first person to verify their
-   email and sign in becomes the administrator: [SETUP.md](SETUP.md#claiming-the-workspace).
-2. Issue an API key and connect an agent with it: [docs/connecting-agents.md](docs/connecting-agents.md).
-3. Ask the agent to read `Home`.
+Set up your GitHub and AWS accounts, then ask your AI agent:
 
-There is no installer, and none is planned
-([#2](https://github.com/heavymoons/alayashiki/issues/2)).
+> Set up https://github.com/heavymoons/alayashiki in my GitHub and AWS accounts.
+
+Your agent can follow the setup guide. Sign in and approve access when prompted, then register the
+first account yourself. The first person to verify their email and sign in becomes the administrator.
+
+If you prefer to set it up yourself, follow the [setup guide](SETUP.md). Once the wiki is running,
+see [Connecting AI agents](docs/connecting-agents.md) to get your agent reading `Home`.
 
 ## Documentation
 
