@@ -41,11 +41,11 @@
 
    ```sh
    alayashiki_release=v0.1.0
-   git clone --branch "$alayashiki_release" https://github.com/heavymoons/alayashiki.git
-   cd alayashiki
-   git switch -c main
-   git remote rename origin upstream
-   git remote add origin "https://github.com/<you>/<your-copy>.git"
+   git clone --branch "$alayashiki_release" https://github.com/heavymoons/alayashiki.git &&
+   cd alayashiki &&
+   git switch -c main &&
+   git remote rename origin upstream &&
+   git remote add origin "https://github.com/<you>/<your-copy>.git" &&
    git push --atomic -u origin main "refs/tags/${alayashiki_release}"
    ```
 
@@ -442,13 +442,14 @@ test "$(git rev-parse HEAD)" = "$(git rev-parse "${alayashiki_release_ref}^{comm
 git push --atomic origin main "$alayashiki_release_ref"
 ```
 
-選んだタグと同じコミットへ fast-forward できたときに push します。すでにそのタグより先のコミットや独自の
-変更がある場合は、差分を確認してから更新してください。push 後は、リリースのコミットが Amplify にデプロイ
+選んだタグと同じコミットへ fast-forward できたときに push します。ブランチがタグより先に進んでいると、
+Git が `Already up to date` と表示しても push の前で止まります。この場合や独自のコミットがある場合は、
+差分を確認してから更新してください。push 後は、リリースのコミットが Amplify にデプロイ
 されたことを確認します。設定はデプロイ時の変数、インフラの設定、管理画面に保存されます。bootstrap は再実行
 されないので、アップグレードで2人目の管理者が作られることはありません。
 
-**`pnpm hook:install` は、hook を使うすべての端末で実行してください**（デプロイに使う端末だけでは
-ありません）。このコマンドは hook を `~/.claude` と `~/.codex/hooks` にコピーします。これらの場所は
+デプロイ後、**hook を使う端末では、同じバージョンのチェックアウトから別途 `pnpm hook:install` を実行
+してください。** このコマンドは hook を `~/.claude` と `~/.codex/hooks` にコピーします。これらの場所は
 `git pull` では更新されません。実行するとインストールしたバージョンと置き換えたバージョンが表示されます。
 何度実行しても問題ありません。バージョン5からは、セッションごとの読んだ位置を、同じ端末のほかのユーザーが
 書き換えうる共有の一時ディレクトリではなく、`~/.local/state/alayashiki-hook`（モード 0700）に保存します。

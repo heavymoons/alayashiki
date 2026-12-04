@@ -43,11 +43,11 @@ the domain itself to Amplify in step 6. See "Serving from your own domain".
 
    ```sh
    alayashiki_release=v0.1.0
-   git clone --branch "$alayashiki_release" https://github.com/heavymoons/alayashiki.git
-   cd alayashiki
-   git switch -c main
-   git remote rename origin upstream
-   git remote add origin "https://github.com/<you>/<your-copy>.git"
+   git clone --branch "$alayashiki_release" https://github.com/heavymoons/alayashiki.git &&
+   cd alayashiki &&
+   git switch -c main &&
+   git remote rename origin upstream &&
+   git remote add origin "https://github.com/<you>/<your-copy>.git" &&
    git push --atomic -u origin main "refs/tags/${alayashiki_release}"
    ```
 
@@ -473,12 +473,14 @@ git push --atomic origin main "$alayashiki_release_ref"
 ```
 
 This pushes the selected release only when the branch can fast-forward to its exact commit. If the
-branch already contains newer commits or your own changes, review the difference before upgrading.
+branch is ahead of the tag, Git may say `Already up to date` and the command stops before pushing.
+If that happens or you have your own commits, review the difference before upgrading.
 After the push, check that Amplify deploys the commit shown on the release. Your configuration is
 stored in deploy-time variables, infrastructure settings and the admin screens. Bootstrap does not
 run again, so an upgrade cannot create a second admin.
 
-**Run `pnpm hook:install` on every machine that uses the hook**, not only the one you deploy from. It
+After deploying, **run `pnpm hook:install` separately on every machine that uses the hook**, using
+a checkout of the version you just deployed. It
 copies the hook into `~/.claude` and `~/.codex/hooks`, which `git pull` does not update. It prints
 the installed and replaced versions, and is safe to rerun. From version 5 the hook keeps each
 session's place in `~/.local/state/alayashiki-hook` (mode 0700) instead of the shared temporary
