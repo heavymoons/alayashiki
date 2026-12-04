@@ -37,15 +37,21 @@ the domain itself to Amplify in step 6. See "Serving from your own domain".
    gh repo create <your-copy> --private        # or use the web UI
    ```
 
-2. **Clone this repository and push it to your copy.**
+2. **Choose a published release and push that version to your copy.** The example uses
+   `v0.1.0`, the first Technical Preview. Find available versions on the
+   [Releases page](https://github.com/heavymoons/alayashiki/releases).
 
    ```sh
-   git clone https://github.com/heavymoons/alayashiki.git
-   cd alayashiki
-   git remote rename origin upstream
-   git remote add origin https://github.com/<you>/<your-copy>.git
-   git push -u origin main
+   alayashiki_release=v0.1.0
+   git clone --branch "$alayashiki_release" https://github.com/heavymoons/alayashiki.git &&
+   cd alayashiki &&
+   git switch -c main &&
+   git remote rename origin upstream &&
+   git remote add origin "https://github.com/<you>/<your-copy>.git" &&
+   git push --atomic -u origin main "refs/tags/${alayashiki_release}"
    ```
+
+   Your copy's `main` branch now points to the selected release. Choose this branch in Amplify.
 
    Do not use GitHub's *Use this template*: it drops the history, so later upgrades fail with
    "unrelated histories". A fork cannot be made private.
@@ -448,20 +454,33 @@ Changing the address later takes the same steps: update the variable, deploy, an
 
 ## Upgrading
 
+Choose a newer version from [Releases](https://github.com/heavymoons/alayashiki/releases) and read
+its release notes for any migration steps. In your deployment checkout, replace `v0.1.0` below
+with the tag you chose. If your deployment uses a branch other than `main`, use that branch in
+both commands that name it.
+
+If your clone does not have an `upstream` remote yet, add it with
+`git remote add upstream https://github.com/heavymoons/alayashiki.git`.
+
 ```sh
-git remote add upstream https://github.com/heavymoons/alayashiki.git   # only if you have no upstream yet
-git fetch upstream
-git merge upstream/main
-git push                       # Amplify builds it
-pnpm hook:install              # the hook is a copy; this updates it
+alayashiki_release=v0.1.0
+alayashiki_release_ref="refs/tags/${alayashiki_release}"
+git switch main &&
+git fetch --no-tags upstream "${alayashiki_release_ref}:${alayashiki_release_ref}" &&
+git merge --ff-only "$alayashiki_release_ref" &&
+test "$(git rev-parse HEAD)" = "$(git rev-parse "${alayashiki_release_ref}^{commit}")" &&
+git push --atomic origin main "$alayashiki_release_ref"
 ```
 
-Nothing specific to your deployment is tracked in the repository, so the merge is a fast-forward as
-long as you have not committed changes of your own. Your configuration is stored in deploy-time
-variables, infrastructure settings and the admin screens. Bootstrap does not run again, so an
-upgrade cannot create a second admin.
+This pushes the selected release only when the branch can fast-forward to its exact commit. If the
+branch is ahead of the tag, Git may say `Already up to date` and the command stops before pushing.
+If that happens or you have your own commits, review the difference before upgrading.
+After the push, check that Amplify deploys the commit shown on the release. Your configuration is
+stored in deploy-time variables, infrastructure settings and the admin screens. Bootstrap does not
+run again, so an upgrade cannot create a second admin.
 
-**Run `pnpm hook:install` on every machine that uses the hook**, not only the one you deploy from. It
+After deploying, **run `pnpm hook:install` separately on every machine that uses the hook**, using
+a checkout of the version you just deployed. It
 copies the hook into `~/.claude` and `~/.codex/hooks`, which `git pull` does not update. It prints
 the installed and replaced versions, and is safe to rerun. From version 5 the hook keeps each
 session's place in `~/.local/state/alayashiki-hook` (mode 0700) instead of the shared temporary

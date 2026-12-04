@@ -1,6 +1,7 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
 import { DynamoDBDocumentClient, GetCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
 
+import { version as releaseVersion } from '../../../package.json'
 import {
   LATELY_DEADLINE_MS,
   MCP_CALL_RESERVE_MS,
@@ -499,7 +500,7 @@ export const dispatch = async (
         serverInfo: {
           // Folded: a client prints this, and an old row may hold a line break (#113).
           name: `alayashiki (${identity?.label ? oneLine(identity.label, MAX_LABEL_BYTES) : 'undescribed'})`,
-          version: '0.1.0',
+          version: releaseVersion,
         },
         // The shared model an agent cannot infer from the tool list, plus how
         // this particular workspace is being used. Guidance that has to be

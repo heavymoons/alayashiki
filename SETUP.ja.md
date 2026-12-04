@@ -35,15 +35,21 @@
    gh repo create <your-copy> --private        # または Web UI で
    ```
 
-2. **このリポジトリを clone し、自分のコピーへ push する。**
+2. **公開済みのバージョンを選び、自分のリポジトリに push する。** この例では最初の Technical Preview
+   である `v0.1.0` を使います。公開済みのバージョンは [リリース一覧](https://github.com/heavymoons/alayashiki/releases)
+   で確認できます。
 
    ```sh
-   git clone https://github.com/heavymoons/alayashiki.git
-   cd alayashiki
-   git remote rename origin upstream
-   git remote add origin https://github.com/<you>/<your-copy>.git
-   git push -u origin main
+   alayashiki_release=v0.1.0
+   git clone --branch "$alayashiki_release" https://github.com/heavymoons/alayashiki.git &&
+   cd alayashiki &&
+   git switch -c main &&
+   git remote rename origin upstream &&
+   git remote add origin "https://github.com/<you>/<your-copy>.git" &&
+   git push --atomic -u origin main "refs/tags/${alayashiki_release}"
    ```
+
+   自分のリポジトリの `main` が、選んだリリースと同じコミットを指します。Amplify ではこのブランチを選びます。
 
    GitHub の *Use this template* は使わないでください。履歴が引き継がれず、後でアップグレードするときに
    merge が「unrelated histories」で失敗します。fork は非公開にできません。
@@ -419,20 +425,31 @@ aws sns list-subscriptions --query \
 
 ## アップグレード
 
+[リリース一覧](https://github.com/heavymoons/alayashiki/releases)で更新先を選び、移行手順がある場合は
+リリースノートで確認します。デプロイに使っているリポジトリで、以下の `v0.1.0` を選んだタグに置き換えて
+実行します。`main` 以外のブランチをデプロイしている場合は、下の2か所の `main` をそのブランチ名に変えます。
+
+`upstream` がまだ登録されていない場合は、先に
+`git remote add upstream https://github.com/heavymoons/alayashiki.git` を実行します。
+
 ```sh
-git remote add upstream https://github.com/heavymoons/alayashiki.git   # upstream が無い場合だけ
-git fetch upstream
-git merge upstream/main
-git push                       # Amplify がビルドします
-pnpm hook:install              # hook はコピーなので、これで更新します
+alayashiki_release=v0.1.0
+alayashiki_release_ref="refs/tags/${alayashiki_release}"
+git switch main &&
+git fetch --no-tags upstream "${alayashiki_release_ref}:${alayashiki_release_ref}" &&
+git merge --ff-only "$alayashiki_release_ref" &&
+test "$(git rev-parse HEAD)" = "$(git rev-parse "${alayashiki_release_ref}^{commit}")" &&
+git push --atomic origin main "$alayashiki_release_ref"
 ```
 
-デプロイ環境に固有の値はリポジトリに含めません。設定はデプロイ時の変数、インフラの設定、管理画面に
-保存されます。そのため、自分で変更をコミットしていなければ merge は fast-forward になります。bootstrap は
-再実行されないので、アップグレードで2人目の管理者が作られることはありません。
+選んだタグと同じコミットへ fast-forward できたときに push します。ブランチがタグより先に進んでいると、
+Git が `Already up to date` と表示しても push の前で止まります。この場合や独自のコミットがある場合は、
+差分を確認してから更新してください。push 後は、リリースのコミットが Amplify にデプロイ
+されたことを確認します。設定はデプロイ時の変数、インフラの設定、管理画面に保存されます。bootstrap は再実行
+されないので、アップグレードで2人目の管理者が作られることはありません。
 
-**`pnpm hook:install` は、hook を使うすべての端末で実行してください**（デプロイに使う端末だけでは
-ありません）。このコマンドは hook を `~/.claude` と `~/.codex/hooks` にコピーします。これらの場所は
+デプロイ後、**hook を使う端末では、同じバージョンのチェックアウトから別途 `pnpm hook:install` を実行
+してください。** このコマンドは hook を `~/.claude` と `~/.codex/hooks` にコピーします。これらの場所は
 `git pull` では更新されません。実行するとインストールしたバージョンと置き換えたバージョンが表示されます。
 何度実行しても問題ありません。バージョン5からは、セッションごとの読んだ位置を、同じ端末のほかのユーザーが
 書き換えうる共有の一時ディレクトリではなく、`~/.local/state/alayashiki-hook`（モード 0700）に保存します。
