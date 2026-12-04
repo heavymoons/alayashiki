@@ -126,6 +126,18 @@ Its values are placeholders. It contains only the properties the code reads by n
 change starts reading another one, `lint` fails with `Property '…' does not exist`; add that
 property to the file.
 
+## Publishing a release
+
+Start with `v0.1.0`. For each new public release, update `package.json` to the next version
+in the release PR. Use a patch release for compatible fixes and a minor release while on `0.x`
+for features or incompatible changes. After CI passes, publish a matching GitHub tag and release
+from the merged commit, such as `v0.1.1` for `"version": "0.1.1"`. Leave published tags where
+they are.
+
+The MCP server reports the version from `package.json`. Commits and repeated deploys do not advance
+the release number. In release notes, call out any changes to MCP tools, stored data, or backups
+that require action when [upgrading](SETUP.md#upgrading).
+
 ## What `pnpm audit` says, and what is done about it
 
 `pnpm audit` reports a standing number of findings on this repository, and that number is not a
