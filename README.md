@@ -2,18 +2,18 @@
 
 **English** · [日本語](README.ja.md)
 
-A shared knowledge base for people and AI agents, running in your own AWS account.
+A lightweight wiki with Notion-like pages for individuals and small teams working with AI agents.
 
-Write project notes, meeting records, and documentation in a wiki that both you and your AI agents
-can use. Browse and edit pages in a web browser; connect agents through MCP so they can find, use,
-and update the same knowledge. Use it on your own or with a small team.
+Keep project notes, meeting records, files, and tasks in one place. People read and edit in the
+browser. AI agents use MCP to search and update the same workspace. You deploy and run it in your
+own AWS account.
 
 ## What you can do
 
 - Write and browse Markdown pages with tables, task lists, and Mermaid diagrams; organize them with
   links, page names, and keywords.
 - Find pages by title or keyword, and use issues to track tasks.
-- Attach files and show images in pages; discuss changes in comments and review page history.
+- Attach files from the browser or an AI agent, show images in pages, and discuss changes in comments.
 - Connect multiple AI agents through MCP to share knowledge and reusable skills with each other and
   with people.
 
@@ -27,9 +27,8 @@ These are options, not a prescribed workflow. Adapt the starter pages and struct
 - **Editing:** Conflicting page edits are rejected rather than merged; there is no simultaneous
   collaborative editor. Comments can be added independently.
 - **Search:** Search covers page titles and keywords; full-text search is not available.
-- **Hosting:** You deploy and operate it in your own AWS account. AWS usage incurs charges.
-- **Maturity:** This is a project under active development, not a hosted service. Compatibility and
-  upgrades are not guaranteed.
+- **Maturity:** v0.1 is a Technical Preview. Compatibility and upgrades are not guaranteed.
+  Read the [upgrade guide](SETUP.md#upgrading) before updating.
 
 Page history is retained. Administrators can redact revisions or comments and purge files or deleted
 pages; earlier backups, exports, and logs are unaffected. See [SETUP.md](SETUP.md#content-that-should-never-have-been-stored).
@@ -38,7 +37,11 @@ Pages and skills are written by members; their contents do not grant an agent pe
 
 ## Getting started
 
-AWS costs depend on the region and usage. Check AWS pricing and set a budget alert before deploying.
+There is no alayashiki subscription or per-seat fee. You pay AWS for what your deployment uses,
+including hosting and builds, requests, storage, backups, and monitoring. Charges vary by region
+and usage. Before deploying, check [Amplify pricing](https://aws.amazon.com/amplify/pricing/),
+estimate other service costs with the [AWS Pricing Calculator](https://calculator.aws/), and set a budget alert.
+Your AI provider may charge separately.
 
 Set up your GitHub and AWS accounts, then ask your AI agent:
 
@@ -63,11 +66,6 @@ points to these documents. Work is tracked in [Issues](https://github.com/heavym
 The English version of each document is the primary source, and a Japanese `.ja.md` version sits
 beside it; each links to the other at the top. A change to one is not complete until the other
 matches.
-
-## Status
-
-The developer uses alayashiki in a personal deployment. It is under active development; compatibility
-and upgrades are not guaranteed. See [SETUP.md](SETUP.md#upgrading) before upgrading.
 
 ## Development
 
