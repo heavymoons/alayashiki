@@ -1129,6 +1129,16 @@ button.link.missing {
   text-decoration-style: dashed;
 }
 
+/* `[[a/b/c]]` with no label of its own, as a page's heading reads (#319): the
+   parents quiet, the page's own name strong. Red stays red when it is missing. */
+a.wiki .wiki-parents {
+  color: color-mix(in srgb, currentColor 90%, var(--paper));
+}
+
+a.wiki .wiki-name {
+  font-weight: 600;
+}
+
 /*
  * A list of pages (#249): each row one target, its title first and loudest,
  * what it is beside it, a line of what it says, and the facts under that.

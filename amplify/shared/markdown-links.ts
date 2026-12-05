@@ -16,7 +16,7 @@ import { normalizeName } from './keys'
 export const wikiLinkAt = (
   text: string,
   from: number,
-): { target: string; label: string; keyword: string; end: number } | undefined => {
+): { target: string; label: string; hasLabel: boolean; keyword: string; end: number } | undefined => {
   if (text[from] !== '[' || text[from + 1] !== '[') return undefined
   let to = from + 2
   while (to < text.length) {
@@ -30,8 +30,10 @@ export const wikiLinkAt = (
   const target = bar === -1 ? inner : inner.slice(0, bar)
   const keyword = normalizeName(target)
   if (keyword === '') return undefined
-  const label = bar === -1 ? inner : inner.slice(bar + 1)
-  return { target: target.trim(), label: label.trim() === '' ? target.trim() : label, keyword, end: to + 2 }
+  const explicitLabel = bar === -1 ? '' : inner.slice(bar + 1)
+  const hasLabel = explicitLabel.trim() !== ''
+  const label = bar === -1 ? inner : hasLabel ? explicitLabel : target.trim()
+  return { target: target.trim(), label, hasLabel, keyword, end: to + 2 }
 }
 
 /** What may stand before a `#12` that is not one: `page#12`, `x.html#12`, `/#12`. */

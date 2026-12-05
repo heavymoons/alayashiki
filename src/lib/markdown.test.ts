@@ -59,6 +59,27 @@ describe('links into the workspace', () => {
     expect(htmlOf('[[g|]]')).toContain('href="/page/g">g</a>')
   })
 
+  it('shows a title with parents as a page heading reads, unless a label is written (#319)', () => {
+    const title = 'プロジェクト/サイト制作／トップページ'
+    const html = htmlOf(`[[${title}]]`, new Set([normalizeName(title)]))
+    // One link, its address and keyword as before, its words the title as written.
+    expect(html.match(/<a /g)).toHaveLength(1)
+    expect(html).toContain(`<a class="wiki missing" data-keyword="${normalizeName(title)}" href="/page/`)
+    expect(html).toContain('<span class="wiki-parents">プロジェクト/サイト制作／</span><span class="wiki-name">トップページ</span></a>')
+    expect(drawn(`[[${title}]]`)).toEqual([normalizeName(title)])
+    // An empty label falls back to the target, drawn the same way.
+    expect(htmlOf('[[a/b|]]')).toContain('<span class="wiki-parents">a/</span><span class="wiki-name">b</span></a>')
+    // A label is shown as written, even when it says the target itself.
+    expect(htmlOf('[[a/b|a/b]]')).toContain('href="/page/a/b">a/b</a>')
+    expect(htmlOf('[[a/b|B]]')).toContain('href="/page/a/b">B</a>')
+    // A blank segment means the slashes are the name's, as in the sidebar.
+    expect(htmlOf('[[a//b]]')).not.toContain('wiki-parents')
+    // Ordinary links, issue references and code are as they were.
+    expect(htmlOf('[a/b](https://e.com/a/b) #12 `[[a/b]]`')).not.toContain('wiki-parents')
+    // Read out, and listed under a task, as the whole title.
+    expect(elementsOf(Markdown({ text: '- [ ] see [[a/b]]' }), 'input')[0]!.props['aria-label']).toBe('see a/b')
+  })
+
   it('links only what fits on one line with no bracket inside', () => {
     for (const body of ['[[a\nb]]', '[[a[b]]', '[[a]b]]', '[[ ]]', '[[|label]]']) {
       expect(drawn(body), JSON.stringify(body)).toEqual([])
