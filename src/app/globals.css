@@ -1133,6 +1133,7 @@ button.link.missing {
    parents quiet, the page's own name strong. Red stays red when it is missing. */
 a.wiki .wiki-parents {
   color: color-mix(in srgb, currentColor 90%, var(--paper));
+  font-size: 0.875em;
 }
 
 a.wiki .wiki-name {
