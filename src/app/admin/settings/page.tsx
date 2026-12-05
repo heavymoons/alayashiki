@@ -16,6 +16,7 @@ import { client } from '@/lib/client'
 import { formatMoment } from '@/lib/dates'
 import { useLocale } from '@/lib/locale'
 import { useViewer } from '@/lib/viewer'
+import { WebhooksPanel } from '@/lib/webhooks-panel'
 
 type Identity = {
   workspaceRef: string
@@ -280,6 +281,9 @@ await load()
       ) : (
         <p className="hint">Only an administrator can change this.</p>
       )}
+
+      {/* Signed outbound webhooks (#323): an administrator's alone, as the fields behind them are. */}
+      {isAdmin ? <WebhooksPanel /> : null}
 
       {error ? <p role="alert">{error}</p> : null}
     </Chrome>

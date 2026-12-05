@@ -2032,7 +2032,13 @@ export const markPageUseful = async (
 export const addComment = async (
   client: DynamoDBDocumentClient,
   args: { pageId: string; body: string; status?: PageStatus; now?: string } & Who,
-): Promise<{ commentId: string; commentSk: string; updatedAt: string }> => {
+): Promise<{
+  commentId: string
+  commentSk: string
+  updatedAt: string
+  /** Whether the status it named differed from the page's, so this comment closed or reopened it (#323). */
+  statusChanged: boolean
+}> => {
   if (args.body.trim() === '') throw new PageRefusal('invalid', 'a comment needs a body')
   checkCommentBytes(args.body)
 
@@ -2072,7 +2078,10 @@ export const addComment = async (
                 "the page's status or type changed since it was read; read it again",
               ),
     )
-    return { commentId, commentSk: commentSk(now, commentId), updatedAt: now }
+    // The write held the status it read (`held`), so a status that differed
+    // from it is a status this transaction changed.
+    const statusChanged = args.status !== undefined && args.status !== page.status
+    return { commentId, commentSk: commentSk(now, commentId), updatedAt: now, statusChanged }
   })
 }
 

@@ -23,6 +23,7 @@ import {
 import { ensureWorkspaceRef } from '../shared/workspace'
 import { isPageField, pageLatelyBlock, resolvePageField } from './page-resolvers'
 import type { PageResolverDeps } from './page-resolvers'
+import { webhookPublisher } from './webhook-publish'
 
 const client = DynamoDBDocumentClient.from(new DynamoDBClient({}))
 
@@ -164,6 +165,8 @@ const pageDeps: PageResolverDeps = {
   actorOf: (event) => actorOf(event as ResolverEvent<unknown>),
   agentOf: (event) => agentOf(event as ResolverEvent<unknown>),
   workspaceRef,
+  // Committed transitions, handed to the webhook delivery function (#323).
+  publish: webhookPublisher({ workspaceRef }),
 }
 
 /**

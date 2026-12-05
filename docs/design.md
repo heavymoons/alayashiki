@@ -83,6 +83,13 @@ The same Function URL serves the same tools as a plain JSON HTTP API under `/api
 same authentication, rate limit and authorization as MCP. A key issued as read-only is refused every
 tool that writes, on either surface, before the tool runs.
 
+An administrator can register HTTPS destinations for signed webhooks on `/admin/settings`. After a
+page is created, edited, closed or reopened, or deleted, or a file is confirmed as uploaded, the
+objects function queues one event, and a separate delivery function sends it. An event carries IDs
+and its type only. Delivery is at least once and can miss events, so receivers reconcile through the
+change feed. Destinations must be public HTTPS hosts, and are checked again at the socket on every
+delivery. See [webhooks.md](webhooks.md).
+
 ## AWS
 
 The app is built with Amplify Gen 2. It uses Cognito for sign-in, AppSync and Lambda in front of
