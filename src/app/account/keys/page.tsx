@@ -17,6 +17,7 @@ type Key = {
   expiresAt?: string | null
   revokedAt?: string | null
   lastUsedAt?: string | null
+  readOnly?: boolean | null
 }
 
 export default function Keys() {
@@ -25,6 +26,8 @@ export default function Keys() {
   const locale = useLocale()
   const [keys, setKeys] = useState<Key[]>([])
   const [label, setLabel] = useState('')
+  /** Read and write unless chosen otherwise, as every key was before the choice existed (#322). */
+  const [readOnly, setReadOnly] = useState(false)
   /** Held only until the page is left. The server cannot show it again. */
   const [issued, setIssued] = useState<{ keyId: string; token: string } | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -51,13 +54,14 @@ await load()
     setError(null)
     setBusy(true)
     try {
-      const { data, errors } = await client.mutations.createApiKey({ agentLabel: label })
+      const { data, errors } = await client.mutations.createApiKey({ agentLabel: label, readOnly })
       if (errors?.length || !data) {
         setError(errors?.[0]?.message ?? 'createApiKey failed')
         return
       }
       setIssued({ keyId: data.keyId, token: data.token })
       setLabel('')
+      setReadOnly(false)
       await load()
     } finally {
       setBusy(false)
@@ -124,6 +128,17 @@ await load()
             onChange={(e) => setLabel(e.target.value)}
           />
         </label>
+        <label>
+          {t('keys.access')}
+          <select
+            value={readOnly ? 'read' : 'readwrite'}
+            onChange={(e) => setReadOnly(e.target.value === 'read')}
+          >
+            <option value="readwrite">{t('keys.accessReadWrite')}</option>
+            <option value="read">{t('keys.accessReadOnly')}</option>
+          </select>
+        </label>
+        <p className="hint">{t('keys.accessHint')}</p>
         <button type="submit" disabled={busy}>
           {busy ? 'Issuing…' : 'Issue a key'}
         </button>
@@ -148,6 +163,8 @@ await load()
           <li key={key.keyId}>
             <strong>{key.agentLabel || key.keyId}</strong>
             <p className="hint">
+              {key.readOnly ? t('keys.readOnlyLabel') : t('keys.readWriteLabel')}
+              {' · '}
               issued {formatMoment(key.createdAt, locale)}
               {key.lastUsedAt ? ` · last used ${formatMoment(key.lastUsedAt, locale)}` : ' · never used'}
               {key.revokedAt ? ` · revoked ${formatMoment(key.revokedAt, locale)}` : ''}

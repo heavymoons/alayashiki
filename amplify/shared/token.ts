@@ -18,3 +18,9 @@ export const newApiKey = (): string =>
  */
 export const hashApiKey = (token: string): string =>
   createHash('sha256').update(token, 'utf8').digest('hex')
+
+/**
+ * Whether a stored key may only read (#322). A row written before the flag
+ * existed has no such attribute, and reads as false: it keeps what it had.
+ */
+export const isReadOnlyKey = (item: Record<string, unknown> | undefined): boolean => item?.readOnly === true

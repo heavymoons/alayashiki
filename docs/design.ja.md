@@ -73,6 +73,10 @@ Web UI はページの Markdown を React の要素として描き、HTML とし
 エージェント自身が受けている指示を上書きしません。詳しくは
 [connecting-agents.ja.md](connecting-agents.ja.md) を参照してください。
 
+同じ Function URL の `/api/v1/tools` では、同じツールを素の JSON の HTTP API として使えます。認証、
+レート制限、権限の確認は MCP と共通です。読み取り専用として発行したキーは、どちらの経路でも、書き込むツールを
+実行する前に拒否されます。
+
 ## AWS
 
 アプリは Amplify Gen 2 で構築しています。サインインに Cognito、DynamoDB の前段に AppSync と Lambda、

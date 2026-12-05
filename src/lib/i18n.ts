@@ -378,6 +378,13 @@ export const STRINGS = {
     'members.noneWaiting': 'Nobody is waiting.',
     'members.noneYet':
       'Nobody waiting in what has been read so far, but there may be more. Load more to check.',
+    'keys.access': 'Access',
+    'keys.accessReadWrite': 'Read and write',
+    'keys.accessReadOnly': 'Read only',
+    'keys.accessHint':
+      'A read-only key can read pages, history, lists and files, and is refused every tool that writes, over MCP and the HTTP API alike.',
+    'keys.readOnlyLabel': 'read only',
+    'keys.readWriteLabel': 'read and write',
   },
   ja: {
     'nav.account': 'アカウント',
@@ -743,6 +750,13 @@ export const STRINGS = {
     'members.noneWaiting': '承認を待っている人はいません。',
     'members.noneYet':
       'これまでに読んだ範囲には承認待ちの人がいませんが、続きがある可能性があります。続きを読み込んで確認してください。',
+    'keys.access': '権限',
+    'keys.accessReadWrite': '読み書き',
+    'keys.accessReadOnly': '読み取り専用',
+    'keys.accessHint':
+      '読み取り専用のキーは、ページ、履歴、一覧、ファイルを読めます。書き込むツールは、MCP でも HTTP API でも拒否されます。',
+    'keys.readOnlyLabel': '読み取り専用',
+    'keys.readWriteLabel': '読み書き',
   },
 } as const
 

@@ -55,7 +55,21 @@ export type Tool = {
      * handler does. It is a credential's hash, and is never logged.
      */
     credential?: string,
+    /**
+     * Whether the key this request authenticated with may only read (#322).
+     * Read by `file_url` alone, whose field would otherwise finalize a pending
+     * upload; a tool a read-only key may not call never runs at all.
+     */
+    readOnlyKey?: boolean,
   ) => Promise<unknown>
+  /**
+   * What a read-only API key may do with this tool (#322): the authority,
+   * kept apart from `readOnly`, which is only the hint clients are shown.
+   * `read` runs for any key; `write` is refused before it is dispatched, over
+   * MCP and the HTTP API alike. A tool hinted read-only whose field could
+   * still write says how it is kept from doing so (`file_url`).
+   */
+  keyAccess: 'read' | 'write'
   /**
    * Whether `dispatch` hands this tool the authenticated key's hash. Only the
    * resolvers of a redaction and of the purges — a file's and a deleted
@@ -298,8 +312,8 @@ const requestFileUploadDocument = `mutation RequestFileUpload(${REF_VARIABLES}, 
   }
 }`
 
-const fileUrlDocument = `query FileUrl($fileId: String!, $actorId: String) {
-  fileUrl(fileId: $fileId, actorId: $actorId) {
+const fileUrlDocument = `query FileUrl($fileId: String!, $actorId: String, $confirmUpload: Boolean) {
+  fileUrl(fileId: $fileId, actorId: $actorId, confirmUpload: $confirmUpload) {
     fileId pageId name contentType sizeBytes url expiresAt
   }
 }`
@@ -471,6 +485,7 @@ export const tools: Tool[] = [
       },
     },
     readOnly: true,
+    keyAccess: 'read',
     handler: async (args, ctx) => callAppSync(readPageDocument, { ...args, actorId: ctx.actorId }),
   },
   {
@@ -527,6 +542,7 @@ export const tools: Tool[] = [
       },
     },
     readOnly: false,
+    keyAccess: 'write',
     handler: async (args, ctx, _budget, askForLately) =>
       carrying(writePageDocument, { ...args, ...ctx }, askForLately),
   },
@@ -557,6 +573,7 @@ export const tools: Tool[] = [
       required: ['body'],
     },
     readOnly: false,
+    keyAccess: 'write',
     handler: async (args, ctx, _budget, askForLately) =>
       carrying(commentOnPageDocument, { ...args, ...ctx }, askForLately),
   },
@@ -577,6 +594,7 @@ export const tools: Tool[] = [
       required: ['status'],
     },
     readOnly: false,
+    keyAccess: 'write',
     handler: async (args, ctx, _budget, askForLately) =>
       carrying(setPageStatusDocument, { ...args, ...ctx }, askForLately),
   },
@@ -595,6 +613,7 @@ export const tools: Tool[] = [
       properties: { ...PAGE_REF },
     },
     readOnly: false,
+    keyAccess: 'write',
     handler: async (args, ctx) => callAppSync(markPageUsefulDocument, { ...args, ...ctx }),
   },
   {
@@ -620,6 +639,7 @@ export const tools: Tool[] = [
       required: ['commentSks', 'status'],
     },
     readOnly: false,
+    keyAccess: 'write',
     handler: async (args, ctx, _budget, askForLately) =>
       carrying(setCommentStatusDocument, { ...args, ...ctx }, askForLately),
   },
@@ -642,6 +662,7 @@ export const tools: Tool[] = [
       required: ['expectedRevisionId'],
     },
     readOnly: false,
+    keyAccess: 'write',
     handler: async (args, ctx) => callAppSync(deletePageDocument, { ...args, ...ctx }),
   },
   {
@@ -681,6 +702,7 @@ export const tools: Tool[] = [
       required: ['pageId'],
     },
     readOnly: false,
+    keyAccess: 'write',
     takesCredential: true,
     // The three arguments by name, not spread: nothing an agent passes can
     // stand in for the credential the handler supplies.
@@ -716,6 +738,7 @@ export const tools: Tool[] = [
       },
     },
     readOnly: true,
+    keyAccess: 'read',
     handler: async (args, ctx) => callAppSync(pageHistoryDocument, { ...args, actorId: ctx.actorId }),
   },
   {
@@ -757,6 +780,7 @@ export const tools: Tool[] = [
       },
     },
     readOnly: true,
+    keyAccess: 'read',
     handler: async (args, ctx) => callAppSync(listPagesDocument, { ...args, actorId: ctx.actorId }),
   },
   {
@@ -783,6 +807,7 @@ export const tools: Tool[] = [
       required: ['keyword'],
     },
     readOnly: true,
+    keyAccess: 'read',
     handler: async (args, ctx, _budget, askForLately) =>
       carrying(pagesLinkingDocument, { ...args, actorId: ctx.actorId }, askForLately),
   },
@@ -799,6 +824,7 @@ export const tools: Tool[] = [
       REFUSALS,
     inputSchema: { type: 'object', properties: {} },
     readOnly: true,
+    keyAccess: 'read',
     handler: async (_args, ctx) => {
       const { readWorkspaceIdentity: identity } = await callAppSync<{ readWorkspaceIdentity: WorkspaceIdentity | null }>(
         identityQuery,
@@ -845,6 +871,7 @@ export const tools: Tool[] = [
       },
     },
     readOnly: true,
+    keyAccess: 'read',
     handler: async (args, ctx) =>
       callAppSync(surveyWikiDocument, {
         actorId: ctx.actorId,
@@ -871,6 +898,7 @@ export const tools: Tool[] = [
       },
     },
     readOnly: true,
+    keyAccess: 'read',
     // Served from the text bundled with this function: no data API call, so
     // nothing to grant and nothing written (`starter.ts`).
     handler: async (args) => starterPages(args),
@@ -892,6 +920,7 @@ export const tools: Tool[] = [
       },
     },
     readOnly: true,
+    keyAccess: 'read',
     handler: async (args, ctx) => callAppSync(listKeywordsDocument, { ...args, actorId: ctx.actorId }),
   },
   {
@@ -927,6 +956,7 @@ export const tools: Tool[] = [
       required: ['name', 'sizeBytes'],
     },
     readOnly: false,
+    keyAccess: 'write',
     handler: async (args, ctx) => callAppSync(requestFileUploadDocument, { ...args, ...ctx }),
   },
   {
@@ -936,7 +966,9 @@ export const tools: Tool[] = [
       'size. The file is served as an attachment under its name: fetch it with curl --fail -o <path> ' +
       "'<url>'. The first call after an upload is also what checks the bytes are there and marks the " +
       'file ready; before they are, it is refused as notFound:, and bytes of a size other than the one ' +
-      'declared are refused as invalid:. A file on a deleted page, or one an administrator purged, is gone:. ' +
+      'declared are refused as invalid:. With a read-only API key nothing is confirmed: a file still pending ' +
+      'is refused as forbidden:, and one already ready is served. ' +
+      'A file on a deleted page, or one an administrator purged, is gone:. ' +
       'fileIds come from ' +
       'upload_file, from the files read_page lists, and from links in a body. ' +
       URLS_ARE_NOT_KEPT +
@@ -949,7 +981,20 @@ export const tools: Tool[] = [
       required: ['fileId'],
     },
     readOnly: true,
-    handler: async (args, ctx) => callAppSync(fileUrlDocument, { ...args, actorId: ctx.actorId }),
+    keyAccess: 'read',
+    // Hinted read-only, and its field marks a pending file ready (#163). A
+    // read-only key reads files and does not finalize uploads (#322), so it
+    // sends `confirmUpload: false` — after the spread and from the key, never
+    // from anything an agent passes — and the field writes nothing.
+    handler: async (args, ctx, _budget, _askForLately, _credential, readOnlyKey) => {
+      const rest = { ...args }
+      delete rest.confirmUpload
+      return callAppSync(fileUrlDocument, {
+        ...rest,
+        actorId: ctx.actorId,
+        ...(readOnlyKey ? { confirmUpload: false } : {}),
+      })
+    },
   },
   {
     name: 'purge_file',
@@ -981,6 +1026,7 @@ export const tools: Tool[] = [
       required: ['fileId'],
     },
     readOnly: false,
+    keyAccess: 'write',
     takesCredential: true,
     // The one argument by name, not spread: nothing an agent passes can stand
     // in for the credential the handler supplies.
@@ -1024,6 +1070,7 @@ export const tools: Tool[] = [
       required: ['pageId'],
     },
     readOnly: false,
+    keyAccess: 'write',
     takesCredential: true,
     // The one argument by name, not spread: nothing an agent passes can stand
     // in for the credential the handler supplies.
@@ -1051,6 +1098,7 @@ export const tools: Tool[] = [
       },
     },
     readOnly: true,
+    keyAccess: 'read',
     handler: async (args, ctx) => callAppSync(listPageChangesDocument, { ...args, actorId: ctx.actorId }),
   },
 ]

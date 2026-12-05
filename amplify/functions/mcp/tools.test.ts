@@ -128,6 +128,16 @@ describe('the tools an agent is offered', () => {
     expect(toolByName.get(name)!.readOnly).toBe(readOnly)
   })
 
+  /**
+   * What a read-only key may call (#322), kept apart from the hint. Every tool
+   * hinted read-only is one such a key may call — none of their fields writes
+   * content, and the one that could finalize an upload (`file_url`) is told
+   * the key is read-only — and every other is refused before it runs.
+   */
+  it.each(tools.map((tool) => [tool.name, tool] as const))('%s says what a read-only key may do with it', (_name, tool) => {
+    expect(tool.keyAccess).toBe(tool.readOnly ? 'read' : 'write')
+  })
+
   it.each(Object.keys(FIELD))('%s says who is asking, and a write says which agent', async (name) => {
     const [, variables] = await sent(name)
     expect(variables.actorId).toBe('member-1')
@@ -146,6 +156,34 @@ describe('the tools an agent is offered', () => {
     const document = MCP_DOCUMENTS[FIELD[tool.name]!]!
     const properties = Object.keys((tool.inputSchema as { properties: Record<string, unknown> }).properties)
     for (const property of properties) expect(document).toContain(`$${property}:`)
+  })
+})
+
+/**
+ * `file_url` is hinted read-only and its field marks a pending file ready
+ * (#163). A read-only key reads files and does not finalize uploads (#322).
+ */
+describe('file_url and the key it is called with', () => {
+  const variablesFor = async (args: Record<string, unknown>, readOnlyKey?: boolean) => {
+    callAppSync.mockClear()
+    callAppSync.mockResolvedValue({})
+    await toolByName.get('file_url')!.handler(args, ctx, 0, undefined, undefined, readOnlyKey)
+    return callAppSync.mock.calls[0]![1] as Record<string, unknown>
+  }
+
+  it('asks the field not to confirm an upload for a read-only key', async () => {
+    expect(await variablesFor(CALLS.file_url!, true)).toMatchObject({ confirmUpload: false })
+  })
+
+  it('sends nothing about it for any other key, so the field behaves as it always has', async () => {
+    expect(await variablesFor(CALLS.file_url!, false)).not.toHaveProperty('confirmUpload')
+    expect(await variablesFor(CALLS.file_url!)).not.toHaveProperty('confirmUpload')
+  })
+
+  it('takes no confirmUpload from the agent, either way', async () => {
+    expect(await variablesFor({ ...CALLS.file_url, confirmUpload: true }, true)).toMatchObject({ confirmUpload: false })
+    expect(await variablesFor({ ...CALLS.file_url, confirmUpload: false }, false)).not.toHaveProperty('confirmUpload')
+    expect(MCP_DOCUMENTS.fileUrl).toContain('confirmUpload: $confirmUpload')
   })
 })
 

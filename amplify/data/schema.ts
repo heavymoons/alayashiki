@@ -179,6 +179,11 @@ export const buildSchema = (fn: SchemaFunctions) =>
         expiresAt: a.string(),
         revokedAt: a.string(),
         lastUsedAt: a.string(),
+        /**
+         * A key that may only read (#322). Absent on keys issued before it
+         * existed, and absent reads as false: those keep the access they had.
+         */
+        readOnly: a.boolean(),
         apiKeyMemberPk: a.string(),
         apiKeyMemberSk: a.string(),
         /** Scoped, unlike `tokenHash`: revocation happens after authentication, so the workspace is known. */
@@ -914,6 +919,7 @@ export const buildSchema = (fn: SchemaFunctions) =>
       token: a.string().required(),
       agentLabel: a.string(),
       createdAt: a.string().required(),
+      readOnly: a.boolean().required(),
     }),
 
     /** A key as it can be shown afterwards: everything except the secret. */
@@ -924,6 +930,7 @@ export const buildSchema = (fn: SchemaFunctions) =>
       expiresAt: a.string(),
       revokedAt: a.string(),
       lastUsedAt: a.string(),
+      readOnly: a.boolean().required(),
     }),
 
     ApiKeyList: a.customType({
@@ -1191,7 +1198,7 @@ export const buildSchema = (fn: SchemaFunctions) =>
      */
     createApiKey: a
       .mutation()
-      .arguments({ agentLabel: a.string().required(), expiresInDays: a.integer() })
+      .arguments({ agentLabel: a.string().required(), expiresInDays: a.integer(), readOnly: a.boolean() })
       .returns(a.ref('IssuedApiKey'))
       .handler(a.handler.function(fn.apiKeys))
       .authorization((allow) => [allow.authenticated()]),
@@ -1979,12 +1986,18 @@ export const buildSchema = (fn: SchemaFunctions) =>
      * `ready` once its bytes are there at the declared size; `notFound:` when
      * they are not there yet, `gone:` when its page was deleted or the file
      * was purged (#231).
+     *
+     * `confirmUpload: false` (#322) never marks a file ready: a `pending` one
+     * is refused as `forbidden:` without its bytes being looked at. The MCP
+     * handler sends it for a read-only API key, which may read files and may
+     * not finalize an upload. Absent, the field behaves as it always has.
      */
     fileUrl: a
       .query()
       .arguments({
         fileId: a.string().required(),
         actorId: a.string(),
+        confirmUpload: a.boolean(),
       })
       .returns(a.ref('FileDownload'))
       .handler(a.handler.function(fn.objects))
