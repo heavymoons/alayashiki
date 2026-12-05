@@ -31,6 +31,7 @@ export const DEFINITIONS: Definition[] = [
     sk: 'bookmarkKey',
     indexes: [{ name: 'byMemberCreated', pk: 'bookmarkMemberPk', sk: 'bookmarkMemberSk' }],
   },
+  { model: 'WebhookDestination', pk: 'workspaceId', sk: 'destinationId' },
   {
     model: 'Member',
     pk: 'workspaceId',
@@ -157,6 +158,7 @@ export const tableEnvironment = (suffix: string): Record<string, string> => ({
   WORKSPACE_TABLE: tableName('Workspace', suffix),
   MEMBER_TABLE: tableName('Member', suffix),
   BOOKMARK_TABLE: tableName('Bookmark', suffix),
+  WEBHOOK_DESTINATION_TABLE: tableName('WebhookDestination', suffix),
   API_KEY_TABLE: tableName('ApiKey', suffix),
   MEMBERSHIP_EVENT_TABLE: tableName('MembershipEvent', suffix),
   AUDIT_EVENT_TABLE: tableName('AuditEvent', suffix),

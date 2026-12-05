@@ -8,12 +8,13 @@ import { mcp } from '../functions/mcp/resource'
 import { objects } from '../functions/objects/resource'
 import { preferences } from '../functions/preferences/resource'
 import { viewer } from '../functions/viewer/resource'
+import { webhooks } from '../functions/webhooks/resource'
 import { workspace } from '../functions/workspace/resource'
 import { buildSchema } from './schema'
 
 export type { Schema } from './schema'
 
-const schema = buildSchema({ apiKeys, bookmarks, bootstrap, members, mcp, objects, preferences, viewer, workspace })
+const schema = buildSchema({ apiKeys, bookmarks, bootstrap, members, mcp, objects, preferences, viewer, webhooks, workspace })
 
 export const data = defineData({
   schema,

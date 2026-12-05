@@ -88,6 +88,7 @@ import {
   sealFilesCursor,
 } from '../shared/files'
 import type { FilesPosition, PageFileRow } from '../shared/files'
+import type { Publish } from './webhook-publish'
 
 type Item = Record<string, unknown>
 
@@ -112,6 +113,14 @@ export type PageResolverDeps = {
   actorOf: (event: PageEvent<unknown>) => string
   agentOf: (event: PageEvent<unknown>) => string | undefined
   workspaceRef: () => Promise<string>
+  /**
+   * Hands a committed transition to webhook delivery (#323): a page created,
+   * edited (renamed, retyped or given a new body), closed or reopened, or
+   * deleted, and a file confirmed as uploaded. Called after the write commits
+   * and only then, once per transition; it never throws. Absent in tests that
+   * do not ask about it.
+   */
+  publish?: Publish
 }
 
 /** The fields this module answers, so the router can hand them over without naming each. */
@@ -454,6 +463,8 @@ const fileUrl = async (deps: PageResolverDeps, event: PageEvent<FileUrlArgs>) =>
   fileDownloadUrl(deps.client, {
     fileId: event.arguments.fileId ?? '',
     ...(event.arguments.confirmUpload === false ? { confirmUpload: false } : {}),
+    // Only the call whose update moved the row to ready publishes (#323).
+    onConfirmed: async ({ fileId, pageId }) => deps.publish?.({ type: 'file.ready', pageId, fileId }),
   })
 
 type PurgeFileArgs = { fileId: string; credential?: string | null }
@@ -597,6 +608,7 @@ const writePage = async (deps: PageResolverDeps, event: PageEvent<WriteArgs>) =>
         comment: args.comment ?? null,
         ...who,
       })
+      await deps.publish?.({ type: 'page.created', pageId: created.pageId, revisionId: created.revisionId })
       // A new document only: an issue is a piece of work by design (#179).
       const placement =
         type === 'document'
@@ -626,6 +638,9 @@ const writePage = async (deps: PageResolverDeps, event: PageEvent<WriteArgs>) =>
     comment: args.comment ?? null,
     ...who,
   })
+  // One event for the edit, whatever it changed with the body — a rename, a
+  // type, a status. Hiding the comments it took in, below, is bookkeeping.
+  await deps.publish?.({ type: 'page.updated', pageId: written.pageId, revisionId: written.revisionId })
 
   const commentsHidden: string[] = []
   const commentsAlreadyHidden: string[] = []
@@ -752,8 +767,11 @@ const commentOnPage = async (deps: PageResolverDeps, event: PageEvent<CommentArg
     actorId: deps.actorOf(event),
     agent: deps.agentOf(event) ?? null,
   })
+  const { statusChanged, ...comment } = added
+  // A comment is not an event; a comment that closed or reopened the page is that status change.
+  if (statusChanged) await deps.publish?.({ type: 'page.status_changed', pageId })
   const counted = await sinceBody(() => activeCommentsSinceBody(deps.client, pageId), pageId)
-  return { pageId, ...added, commentsSinceBody: exactly(counted), fold: foldSuggestion(counted, status === 'inactive') }
+  return { pageId, ...comment, commentsSinceBody: exactly(counted), fold: foldSuggestion(counted, status === 'inactive') }
 }
 
 type StatusArgs = PageRef & { status: string }
@@ -767,6 +785,8 @@ const setPageStatus = async (deps: PageResolverDeps, event: PageEvent<StatusArgs
     actorId: deps.actorOf(event),
     agent: deps.agentOf(event) ?? null,
   })
+  // Asking for the status the page already has changed nothing, and publishes nothing.
+  if (outcome.changed) await deps.publish?.({ type: 'page.status_changed', pageId })
   return { pageId, status, ...outcome }
 }
 
@@ -813,12 +833,14 @@ type DeleteArgs = PageRef & { expectedRevisionId: string }
 
 const deletePage = async (deps: PageResolverDeps, event: PageEvent<DeleteArgs>) => {
   const pageId = await resolveRef(deps.client, event.arguments)
-  return removePage(deps.client, {
+  const removed = await removePage(deps.client, {
     pageId,
     expectedRevisionId: event.arguments.expectedRevisionId,
     actorId: deps.actorOf(event),
     agent: deps.agentOf(event) ?? null,
   })
+  await deps.publish?.({ type: 'page.deleted', pageId: removed.pageId, revisionId: removed.revisionId })
+  return removed
 }
 
 type RedactArgs = {

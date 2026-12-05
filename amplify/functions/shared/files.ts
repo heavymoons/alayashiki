@@ -356,7 +356,20 @@ export const fileDownloadUrl = async (
    * before its bytes are looked at, so nothing is written: the caller (a
    * read-only API key) may read files and may not finalize an upload.
    */
-  args: { fileId: string; now?: Date; confirmUpload?: boolean },
+  args: {
+    fileId: string
+    now?: Date
+    confirmUpload?: boolean
+    /**
+     * Told once, when this call is the one whose conditional update moved the
+     * row from `pending` to `ready` (#323) — after the bytes were found at
+     * their declared size and the update committed, and never for a call that
+     * found the row ready already or lost the race to another. Awaited, and
+     * expected not to throw: the webhook publisher it is given logs its own
+     * failures.
+     */
+    onConfirmed?: (file: { fileId: string; pageId: string }) => Promise<void>
+  },
 ): Promise<{
   fileId: string
   pageId: string
@@ -415,6 +428,7 @@ export const fileDownloadUrl = async (
       throw invalid(`the uploaded bytes are ${size} long and this file was declared as ${row.sizeBytes}; it is not served`)
     }
     const readyAt = (args.now ?? new Date()).toISOString()
+    let confirmedHere = false
     try {
       await client.send(
         new UpdateCommand({
@@ -429,6 +443,7 @@ export const fileDownloadUrl = async (
         }),
       )
       console.log(JSON.stringify({ event: 'file.ready', fileId: row.fileId, sizeBytes: size }))
+      confirmedHere = true
     } catch (error) {
       if (!(error instanceof Error && error.name === 'ConditionalCheckFailedException')) throw error
       // Somebody else saw the bytes first, and the row is ready either way —
@@ -444,6 +459,8 @@ export const fileDownloadUrl = async (
       )
       if (!since || since.purgeState !== undefined) throw purgedRefusal()
     }
+    // Outside the try, so nothing the hook does is read as the update's failure.
+    if (confirmedHere) await args.onConfirmed?.({ fileId: row.fileId, pageId: row.pageId })
   }
 
   const { url, expiresAt: until } = await signDownload(row)

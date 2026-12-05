@@ -385,6 +385,27 @@ export const STRINGS = {
       'A read-only key can read pages, history, lists and files, and is refused every tool that writes, over MCP and the HTTP API alike.',
     'keys.readOnlyLabel': 'read only',
     'keys.readWriteLabel': 'read and write',
+    'webhooks.title': 'Webhooks',
+    'webhooks.lede':
+      'When a page is created, edited, closed or reopened, or deleted, or a file finishes uploading, alayashiki sends a signed POST to each enabled destination. The request carries IDs and the event type only, never titles or content.',
+    'webhooks.docs': 'How to verify the signature and catch up on missed events:',
+    'webhooks.url': 'Destination URL (HTTPS)',
+    'webhooks.description': 'Description (optional)',
+    'webhooks.urlHint':
+      'A public host name on port 443. IP addresses, local names and redirects are refused, and the host must resolve to public IPv4 addresses when each event is sent.',
+    'webhooks.register': 'Register',
+    'webhooks.registering': 'Registering…',
+    'webhooks.secretTitle': 'Copy the signing secret now',
+    'webhooks.secretHint':
+      'It is shown only this once. Use it to verify the X-Alayashiki-Signature header. If you lose it, remove this destination and register it again.',
+    'webhooks.none': 'No destinations yet.',
+    'webhooks.enabled': 'enabled',
+    'webhooks.disabled': 'disabled',
+    'webhooks.registered': 'registered',
+    'webhooks.enable': 'Enable',
+    'webhooks.disable': 'Disable',
+    'webhooks.remove': 'Remove',
+    'webhooks.removeConfirm': 'Remove this destination and its signing secret? Nothing more will be sent to it.',
   },
   ja: {
     'nav.account': 'アカウント',
@@ -757,6 +778,27 @@ export const STRINGS = {
       '読み取り専用のキーは、ページ、履歴、一覧、ファイルを読めます。書き込むツールは、MCP でも HTTP API でも拒否されます。',
     'keys.readOnlyLabel': '読み取り専用',
     'keys.readWriteLabel': '読み書き',
+    'webhooks.title': 'Webhook',
+    'webhooks.lede':
+      'ページの作成・編集・クローズ／再オープン・削除と、ファイルのアップロード完了のたびに、有効な送信先へ署名付きの POST を送ります。送るのは ID とイベントの種類だけで、タイトルや本文は含みません。',
+    'webhooks.docs': '署名の検証方法と、取りこぼしたイベントへの追いつき方:',
+    'webhooks.url': '送信先 URL（HTTPS）',
+    'webhooks.description': '説明（任意）',
+    'webhooks.urlHint':
+      'ポート 443 の公開ホスト名を指定してください。IP アドレス、ローカルな名前、リダイレクトは使えません。送信のたびに、ホスト名が公開 IPv4 アドレスに解決されることを確認します。',
+    'webhooks.register': '登録する',
+    'webhooks.registering': '登録中…',
+    'webhooks.secretTitle': '署名シークレットをいまコピーしてください',
+    'webhooks.secretHint':
+      '表示されるのはこの一度だけです。X-Alayashiki-Signature ヘッダーの検証に使います。なくした場合は、この送信先を削除して登録し直してください。',
+    'webhooks.none': '送信先はまだありません。',
+    'webhooks.enabled': '有効',
+    'webhooks.disabled': '無効',
+    'webhooks.registered': '登録',
+    'webhooks.enable': '有効にする',
+    'webhooks.disable': '無効にする',
+    'webhooks.remove': '削除',
+    'webhooks.removeConfirm': 'この送信先と署名シークレットを削除しますか？ 以後、ここへは何も送られません。',
   },
 } as const
 

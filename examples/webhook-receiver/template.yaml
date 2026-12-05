@@ -1,0 +1,68 @@
+# A minimal receiver for alayashiki webhooks: one Lambda function behind a
+# Function URL. An example to copy, not part of an alayashiki deployment.
+#
+# Intrinsic functions are written in their long form (Ref:, Fn::GetAtt:) so the
+# file is plain YAML.
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Minimal receiver for signed alayashiki webhooks (example)
+
+Resources:
+  # Where the signing secret lives: Secrets Manager, never the template, a
+  # parameter or the function's environment. It starts as a random
+  # placeholder, because alayashiki shows the real secret only after this
+  # stack's URL is registered there; README.md says how to store it.
+  WebhookSigningSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Signing secret for alayashiki webhooks (replace the placeholder with the whsec_ value)
+      GenerateSecretString:
+        PasswordLength: 32
+        ExcludePunctuation: true
+
+  ReceiverFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Runtime: nodejs22.x
+      Architectures:
+        - arm64
+      Handler: index.handler
+      CodeUri: src/
+      MemorySize: 128
+      Timeout: 5
+      Environment:
+        Variables:
+          SIGNING_SECRET_ARN:
+            Ref: WebhookSigningSecret
+      Policies:
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn:
+              Ref: WebhookSigningSecret
+      # Public, because alayashiki does not sign AWS requests; the webhook
+      # signature is what authenticates a request.
+      FunctionUrlConfig:
+        AuthType: NONE
+
+  # A public Function URL also needs lambda:InvokeFunction, limited here to
+  # calls that arrive through the URL. SAM adds the lambda:InvokeFunctionUrl
+  # permission for AuthType NONE itself.
+  ReceiverFunctionInvokeViaUrl:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName:
+        Ref: ReceiverFunction
+      Principal: '*'
+      InvokedViaFunctionUrl: true
+
+Outputs:
+  WebhookUrl:
+    Description: Register this URL as a destination in alayashiki's /admin/settings
+    Value:
+      Fn::GetAtt:
+        - ReceiverFunctionUrl
+        - FunctionUrl
+  SigningSecretArn:
+    Description: Store the signing secret alayashiki shows here
+    Value:
+      Ref: WebhookSigningSecret

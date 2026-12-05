@@ -28,6 +28,9 @@ import { storage } from './storage/resource'
 import { objects } from './functions/objects/resource'
 import { preferences } from './functions/preferences/resource'
 import { viewer } from './functions/viewer/resource'
+import { webhookDelivery } from './functions/webhook-delivery/resource'
+import { webhooks } from './functions/webhooks/resource'
+import { WEBHOOK_LISTED_ATTRIBUTES, WEBHOOK_TOGGLED_ATTRIBUTES } from './shared/webhooks'
 import { workspace } from './functions/workspace/resource'
 
 const backend = defineBackend({
@@ -45,6 +48,8 @@ const backend = defineBackend({
   objects,
   preferences,
   viewer,
+  webhookDelivery,
+  webhooks,
   workspace,
 })
 
@@ -910,6 +915,104 @@ backend.bookmarks.resources.lambda.addToRolePolicy(
     actions: ['dynamodb:BatchGetItem', 'dynamodb:ConditionCheckItem'],
     resources: [tables['Page']!.tableArn],
   }),
+)
+
+/**
+ * Signed outbound webhooks (#323): three roles, each with its own share.
+ *
+ * - **The admin fields** (`webhooks`) register, list, toggle and remove
+ *   destinations. They write a destination's row — its signing secret among
+ *   it — and read back only the attributes in `WEBHOOK_LISTED_ATTRIBUTES`:
+ *   the `Query` is conditioned on naming only those (`dynamodb:Attributes`)
+ *   and on `Select: SPECIFIC_ATTRIBUTES`, the pattern AWS documents for
+ *   attribute-level reads. The toggle's `UpdateItem` may name only the
+ *   attributes it sets and the key, and neither it nor the `DeleteItem` may
+ *   ask for values back. `GetItem` on `Member` is the administrator check.
+ * - **The delivery function** (`webhookDelivery`) reads every destination,
+ *   secret included, to sign with — a `Query` and nothing else. It has no
+ *   URL, no schedule, and no place in the data API.
+ * - **The objects function** may invoke the delivery function and nothing
+ *   more: `lambda:InvokeFunction` on that one function, which is the only
+ *   path to it. It never reads the destinations.
+ *
+ * Whether DynamoDB enforces the attribute conditions as written is a deploy
+ * check, as the bucket's condition keys are.
+ */
+const webhookTable = tables['WebhookDestination']!
+const webhooksLambda = backend.webhooks.resources.lambda
+backend.webhooks.addEnvironment('WEBHOOK_DESTINATION_TABLE', webhookTable.tableName)
+backend.webhooks.addEnvironment('MEMBER_TABLE', tables['Member']!.tableName)
+webhooksLambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:PutItem'],
+    resources: [webhookTable.tableArn],
+    conditions: { StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' } },
+  }),
+)
+webhooksLambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:Query'],
+    resources: [webhookTable.tableArn],
+    conditions: {
+      'ForAllValues:StringEquals': { 'dynamodb:Attributes': [...WEBHOOK_LISTED_ATTRIBUTES] },
+      StringEquals: { 'dynamodb:Select': 'SPECIFIC_ATTRIBUTES' },
+    },
+  }),
+)
+webhooksLambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:UpdateItem'],
+    resources: [webhookTable.tableArn],
+    conditions: {
+      'ForAllValues:StringEquals': { 'dynamodb:Attributes': [...WEBHOOK_TOGGLED_ATTRIBUTES] },
+      StringEquals: { 'dynamodb:ReturnValues': ['NONE'] },
+    },
+  }),
+)
+webhooksLambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:UpdateItem'],
+    resources: [webhookTable.tableArn],
+    conditions: {
+      'ForAllValues:StringEquals': { 'dynamodb:Attributes': ['workspaceId', 'destinationId', 'count'] },
+      'ForAnyValue:StringEquals': { 'dynamodb:EnclosingOperation': ['TransactWriteItems'] },
+      StringEqualsIfExists: { 'dynamodb:ReturnValues': 'NONE' },
+    },
+  }),
+)
+webhooksLambda.addToRolePolicy(
+  new PolicyStatement({
+    actions: ['dynamodb:DeleteItem'],
+    resources: [webhookTable.tableArn],
+    conditions: { StringEqualsIfExists: { 'dynamodb:ReturnValues': ['NONE'] } },
+  }),
+)
+webhooksLambda.addToRolePolicy(
+  new PolicyStatement({ actions: ['dynamodb:GetItem'], resources: [tables['Member']!.tableArn] }),
+)
+
+const deliveryLambda = backend.webhookDelivery.resources.lambda
+backend.webhookDelivery.addEnvironment('WEBHOOK_DESTINATION_TABLE', webhookTable.tableName)
+deliveryLambda.addToRolePolicy(
+  new PolicyStatement({ actions: ['dynamodb:Query'], resources: [webhookTable.tableArn] }),
+)
+
+/*
+ * Lambda's queue in front of delivery: an event throttled by the cap below
+ * waits there, and an invocation that throws — the destinations could not be
+ * read — is tried twice more with the same event id. Six hours is the most
+ * Lambda keeps one; an event older than that is dropped, and receivers catch
+ * up through the change feed.
+ *
+ * Two at a time at most, so a burst of writes becomes a queue rather than
+ * many functions each opening connections to every destination.
+ */
+deliveryLambda.configureAsyncInvoke({ retryAttempts: 2, maxEventAge: Duration.hours(6) })
+backend.webhookDelivery.resources.cfnResources.cfnFunction.reservedConcurrentExecutions = 2
+
+backend.objects.addEnvironment('WEBHOOK_DELIVERY_FUNCTION', deliveryLambda.functionName)
+backend.objects.resources.lambda.addToRolePolicy(
+  new PolicyStatement({ actions: ['lambda:InvokeFunction'], resources: [deliveryLambda.functionArn] }),
 )
 
 /**

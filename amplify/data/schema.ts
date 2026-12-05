@@ -12,7 +12,7 @@ import {
 
 // Both handlers and resource rules accept the same function reference type.
 type FunctionRef = Exclude<Parameters<typeof a.handler.function>[0], string>
-export type SchemaFunctions = { readonly [K in 'apiKeys' | 'bootstrap' | 'members' | 'bookmarks' | 'mcp' | 'objects' | 'preferences' | 'viewer' | 'workspace']: FunctionRef }
+export type SchemaFunctions = { readonly [K in 'apiKeys' | 'bootstrap' | 'members' | 'bookmarks' | 'mcp' | 'objects' | 'preferences' | 'viewer' | 'webhooks' | 'workspace']: FunctionRef }
 
 /**
  * The first slice schema.
@@ -770,6 +770,35 @@ export const buildSchema = (fn: SchemaFunctions) =>
       .disableOperations(['queries', 'mutations', 'subscriptions'])
       .authorization((allow) => [allow.authenticated()]),
 
+    /**
+     * Where signed webhook events are sent (#323), and the key each is signed
+     * with.
+     *
+     * A table of its own, so its grants are its own: the admin fields write
+     * rows and read every attribute but `signingSecret`, and the delivery
+     * function reads them all and writes none (`backend.ts`). No index — every
+     * read is the one partition, which holds at most
+     * `MAX_WEBHOOK_DESTINATIONS` rows. Not carried by an export: a secret
+     * does not belong in an archive, and a destination is set up again where
+     * the workspace lands.
+     */
+    WebhookDestination: a
+      .model({
+        workspaceId: a.id().required(),
+        destinationId: a.string().required(),
+        url: a.string().required(),
+        description: a.string(),
+        /** Shown once, when the destination is registered. Never listed, never logged. */
+        signingSecret: a.string().required(),
+        enabled: a.boolean().required(),
+        createdAt: a.string().required(),
+        createdBy: a.string().required(),
+        updatedAt: a.string(),
+      })
+      .identifier(['workspaceId', 'destinationId'])
+      .disableOperations(['queries', 'mutations', 'subscriptions'])
+      .authorization((allow) => [allow.authenticated()]),
+
     /** Someone in the workspace. */
     MemberSummary: a.customType({
       memberId: a.string().required(),
@@ -940,6 +969,43 @@ export const buildSchema = (fn: SchemaFunctions) =>
     RevokedApiKey: a.customType({
       keyId: a.string().required(),
       revokedAt: a.string().required(),
+    }),
+
+    /** A webhook destination as it is listed: everything but its signing secret (#323). */
+    WebhookDestinationSummary: a.customType({
+      destinationId: a.string().required(),
+      url: a.string().required(),
+      description: a.string(),
+      enabled: a.boolean().required(),
+      createdAt: a.string().required(),
+      createdBy: a.string(),
+      updatedAt: a.string(),
+    }),
+
+    WebhookDestinationList: a.customType({
+      items: a.ref('WebhookDestinationSummary').array().required(),
+    }),
+
+    /** A destination just registered. The signing secret appears here once and is never listed again. */
+    CreatedWebhookDestination: a.customType({
+      destinationId: a.string().required(),
+      url: a.string().required(),
+      description: a.string(),
+      enabled: a.boolean().required(),
+      createdAt: a.string().required(),
+      createdBy: a.string(),
+      signingSecret: a.string().required(),
+    }),
+
+    WebhookDestinationToggled: a.customType({
+      destinationId: a.string().required(),
+      enabled: a.boolean().required(),
+      updatedAt: a.string().required(),
+    }),
+
+    RemovedWebhookDestination: a.customType({
+      destinationId: a.string().required(),
+      removed: a.boolean().required(),
     }),
 
     /** What `claimWorkspace` did, in a word the caller can branch on. */
@@ -1214,6 +1280,43 @@ export const buildSchema = (fn: SchemaFunctions) =>
       .arguments({ keyId: a.string().required() })
       .returns(a.ref('RevokedApiKey'))
       .handler(a.handler.function(fn.apiKeys))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * Signed outbound webhooks (#323): an administrator's, from
+     * `/admin/settings`. `allow.authenticated()` says only that the caller
+     * signed in; the handler requires a Cognito subject whose `Member` row is
+     * an active administrator. None of these is among the fields the MCP role
+     * may call, so no agent reaches them.
+     */
+    listWebhookDestinations: a
+      .query()
+      .returns(a.ref('WebhookDestinationList'))
+      .handler(a.handler.function(fn.webhooks))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** Registers an HTTPS destination, enabled, and answers with its signing secret — once. */
+    createWebhookDestination: a
+      .mutation()
+      .arguments({ url: a.string().required(), description: a.string() })
+      .returns(a.ref('CreatedWebhookDestination'))
+      .handler(a.handler.function(fn.webhooks))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** Disables a destination, keeping it, or enables it again. */
+    setWebhookDestinationEnabled: a
+      .mutation()
+      .arguments({ destinationId: a.string().required(), enabled: a.boolean().required() })
+      .returns(a.ref('WebhookDestinationToggled'))
+      .handler(a.handler.function(fn.webhooks))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** Removes a destination and its signing secret for good. */
+    removeWebhookDestination: a
+      .mutation()
+      .arguments({ destinationId: a.string().required() })
+      .returns(a.ref('RemovedWebhookDestination'))
+      .handler(a.handler.function(fn.webhooks))
       .authorization((allow) => [allow.authenticated()]),
 
     /**
