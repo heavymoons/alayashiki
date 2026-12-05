@@ -217,6 +217,27 @@ a.button.quiet:hover,
   gap: 0.5rem 1rem;
 }
 
+/* The parents in a page's title, above its heading; they wrap rather than overflow. */
+.breadcrumbs ol {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  margin: 0 0 0.25rem;
+  padding: 0;
+  list-style: none;
+  color: var(--quiet);
+  font-size: 0.9rem;
+}
+
+.breadcrumbs li {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.breadcrumbs li span {
+  margin-inline-end: 0.25rem;
+}
+
 .heading h1 {
   flex: 1 1 16rem;
   min-width: 0;

@@ -18,6 +18,7 @@ import { Markdown, type TaskToggle } from '@/lib/markdown'
 import { runTaskToggle, saveTaskToggle } from '@/lib/task-toggle'
 import { CLOSED, isOpenFor, toggledFor, type Disclosure } from '@/lib/list-view'
 import { ListFooter, PageLinks, PageRows, type PageSummary } from '@/lib/page-list'
+import { titleTrail } from '@/lib/page-tree'
 import {
   backlinkKeyword,
   editHref,
@@ -25,6 +26,7 @@ import {
   keywordHref,
   newPageHref,
   pageArguments,
+  pageHref,
   readAddress,
   refusalOf,
   titleFromPath,
@@ -455,7 +457,9 @@ const PageBody = () => {
     )
   }
 
-  const heading = view.type === 'issue' && view.issueNumber ? `#${view.issueNumber} ${view.title}` : view.title
+  // The parents in the title are links above the heading; the heading is its last segment.
+  const trail = titleTrail(view.title)
+  const heading = view.type === 'issue' && view.issueNumber ? `#${view.issueNumber} ${trail.name}` : trail.name
   const keywords = view.keywords.filter((keyword): keyword is string => Boolean(keyword))
   const commentBytes = utf8ByteLength(commentText)
   const canComment = !acting && commentText.trim() !== '' && commentBytes <= MAX_COMMENT_BYTES
@@ -466,6 +470,20 @@ const PageBody = () => {
       titleIcon={view.type === 'issue' ? <IssueIcon closed={view.status !== 'active'} /> : undefined}
       titleControl={<BookmarkToggle key={view.pageId} page={view} />}
       reading
+      crumbs={
+        trail.ancestors.length > 0 ? (
+          <nav className="breadcrumbs" aria-label={t('page.breadcrumbs')}>
+            <ol>
+              {trail.ancestors.map((ancestor, index) => (
+                <li key={ancestor.title}>
+                  {index > 0 ? <span aria-hidden="true">/</span> : null}
+                  <Link href={pageHref({ by: 'title', title: ancestor.title })}>{ancestor.name}</Link>
+                </li>
+              ))}
+            </ol>
+          </nav>
+        ) : undefined
+      }
       actions={
         <>
           <Link href={editHref(view.pageId)} className="button">

@@ -4,17 +4,32 @@ import { normalizeName } from '../../amplify/shared/keys'
 export type TreePage = { title: string; pageId: string; type: string; status: string; deleted?: boolean | null }
 export type TreeNode = { name: string; title: string; pageId?: string; children: TreeNode[] }
 
+/**
+ * A title's path segments, or null when it is one literal name. NFKC treats
+ * the fullwidth slash as the same character as `/`, so it splits too; a blank
+ * segment means the slashes are part of the name, not hierarchy boundaries.
+ */
+const titleSegments = (title: string): string[] | null => {
+  const parts = title.split(/[\/／]/)
+  return parts.some((part) => part.trim() === '') ? null : parts
+}
+
+/** The titles of a page's parents in the tree, nearest last, and its own last segment. */
+export const titleTrail = (title: string): { ancestors: { name: string; title: string }[]; name: string } => {
+  const parts = titleSegments(title)
+  if (!parts) return { ancestors: [], name: title }
+  const ancestors = parts.slice(0, -1).map((name, index) => ({ name, title: parts.slice(0, index + 1).join('/') }))
+  return { ancestors, name: parts.at(-1)! }
+}
+
 export const pageTree = (pages: readonly TreePage[]): TreeNode[] => {
   const root: TreeNode = { name: '', title: '', children: [] }
   const active = pages.filter((p) => p.type === 'document' && p.status === 'active' && !p.deleted)
   const pagesByName = new Map(active.map((p) => [normalizeName(p.title), p]))
   const nodes = new Map<string, TreeNode>()
   for (const page of active) {
-    // NFKC treats the fullwidth slash as the same character as `/`, so it
-    // must also split segments when deriving the tree.
-    const parts = page.title.split(/[\/／]/)
-    // Empty path segments are literal titles, not hierarchy boundaries.
-    if (parts.some((part) => part.trim() === '')) {
+    const parts = titleSegments(page.title)
+    if (!parts) {
       root.children.push({ name: page.title, title: page.title, pageId: page.pageId, children: [] })
       continue
     }
