@@ -10,7 +10,7 @@ import {
 import { WORKSPACE_ID } from '../../shared/constants'
 import { newId } from '../../shared/ids'
 import { apiKeyIdPk, apiKeyMemberPk, apiKeyMemberSk } from '../../shared/keys'
-import { hashApiKey, newApiKey } from '../../shared/token'
+import { hashApiKey, isReadOnlyKey, newApiKey } from '../../shared/token'
 
 const client = DynamoDBDocumentClient.from(new DynamoDBClient({}))
 
@@ -40,7 +40,7 @@ const requireMember = async (event: ResolverEvent<unknown>): Promise<string> => 
   return memberId
 }
 
-type CreateArgs = { agentLabel: string; expiresInDays?: number | null }
+type CreateArgs = { agentLabel: string; expiresInDays?: number | null; readOnly?: boolean | null }
 
 /**
  * The plaintext key exists in this response and nowhere else, ever again.
@@ -51,6 +51,9 @@ const createApiKey = async (event: ResolverEvent<CreateArgs>) => {
   const keyId = newId()
   const createdAt = new Date().toISOString()
   const days = event.arguments.expiresInDays ?? null
+  // Only an explicit true makes a read-only key; leaving it out issues the
+  // key every client issued before the choice existed.
+  const readOnly = event.arguments.readOnly === true
 
   await client.send(
     new PutCommand({
@@ -65,6 +68,7 @@ const createApiKey = async (event: ResolverEvent<CreateArgs>) => {
         agentLabel: event.arguments.agentLabel,
         createdAt,
         expiresAt: days ? new Date(Date.now() + days * 86_400_000).toISOString() : undefined,
+        readOnly,
         apiKeyMemberPk: apiKeyMemberPk(WORKSPACE_ID, memberId),
         apiKeyMemberSk: apiKeyMemberSk(createdAt, keyId),
         apiKeyIdPk: apiKeyIdPk(WORKSPACE_ID, keyId),
@@ -74,9 +78,9 @@ const createApiKey = async (event: ResolverEvent<CreateArgs>) => {
     }),
   )
 
-  console.log(JSON.stringify({ event: 'apikey.created', keyId, memberId }))
+  console.log(JSON.stringify({ event: 'apikey.created', keyId, memberId, readOnly }))
   // Never logged, never stored: this is the only time the plaintext exists.
-  return { keyId, token, agentLabel: event.arguments.agentLabel, createdAt }
+  return { keyId, token, agentLabel: event.arguments.agentLabel, createdAt, readOnly }
 }
 
 const listApiKeys = async (event: ResolverEvent<unknown>) => {
@@ -99,6 +103,7 @@ const listApiKeys = async (event: ResolverEvent<unknown>) => {
       expiresAt: item.expiresAt ? String(item.expiresAt) : undefined,
       revokedAt: item.revokedAt ? String(item.revokedAt) : undefined,
       lastUsedAt: item.lastUsedAt ? String(item.lastUsedAt) : undefined,
+      readOnly: isReadOnlyKey(item),
     })),
   }
 }

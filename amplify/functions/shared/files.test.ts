@@ -92,6 +92,48 @@ describe('a download URL and a purge marking the file at the same moment', () =>
   })
 })
 
+/**
+ * A read-only key's download (#322): it reads a file that is ready and never
+ * confirms one that is pending, so nothing is written and S3 is not asked.
+ */
+describe('a download URL that may not confirm an upload', () => {
+  const row = {
+    workspaceId: 'ws-default',
+    fileId: ID,
+    pageId: 'page-1',
+    name: 'report.pdf',
+    contentType: 'application/pdf',
+    sizeBytes: 10,
+    createdAt: '2026-11-20T00:00:00.000Z',
+    createdByActorId: 'member-1',
+  }
+
+  const client = (status: string) => {
+    const commands: string[] = []
+    const send = async (command: unknown) => {
+      commands.push((command as { constructor: { name: string } }).constructor.name)
+      const input = (command as { input: { TableName: string } }).input
+      if (input.TableName === 'PAGE_TABLE-unit') return { Item: { workspaceId: 'ws-default', pageId: 'page-1' } }
+      return { Item: { ...row, status } }
+    }
+    return { client: { send } as unknown as Parameters<typeof fileDownloadUrl>[0], commands }
+  }
+
+  it('refuses a pending file as forbidden: and writes nothing', async () => {
+    const { client: pending, commands } = client('pending')
+    await expect(fileDownloadUrl(pending, { fileId: ID, confirmUpload: false })).rejects.toThrow(/^this file has not been confirmed/)
+    await expect(fileDownloadUrl(pending, { fileId: ID, confirmUpload: false })).rejects.toMatchObject({ code: 'forbidden' })
+    expect(commands.every((name) => name === 'GetCommand')).toBe(true)
+  })
+
+  it('still serves a file that is already ready', async () => {
+    const { client: ready, commands } = client('ready')
+    const answer = await fileDownloadUrl(ready, { fileId: ID, confirmUpload: false })
+    expect(answer.url).toContain(`/files/${ID}`)
+    expect(commands.every((name) => name === 'GetCommand')).toBe(true)
+  })
+})
+
 describe('the upload URL', () => {
   it('is a PUT to files/{fileId}, signing the type, the length and that nothing is there yet', async () => {
     const before = Date.now()

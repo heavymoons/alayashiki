@@ -79,6 +79,10 @@ key, or from a banned member, are refused. The server sends the alayashiki agent
 instructions and `about_workspace`. The guide describes how the server behaves and does not override
 an agent's own instructions. See [connecting-agents.md](connecting-agents.md).
 
+The same Function URL serves the same tools as a plain JSON HTTP API under `/api/v1/tools`, with the
+same authentication, rate limit and authorization as MCP. A key issued as read-only is refused every
+tool that writes, on either surface, before the tool runs.
+
 ## AWS
 
 The app is built with Amplify Gen 2. It uses Cognito for sign-in, AppSync and Lambda in front of

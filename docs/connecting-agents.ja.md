@@ -51,6 +51,44 @@ claude mcp add --scope local --transport http alayashiki \
 スコープは local にして、設定をバージョン管理に含めないでください。**キーはあなた自身のもの**で、そのキーを
 使うエージェントは、あなたの名前で版を書き込みます。
 
+### 読み取り専用のキー
+
+キーを発行するとき、「読み取り専用」を選べます。読み取り専用のキーで使えるのは、読むツールだけです。ページ、
+履歴、一覧、キーワード、survey、ファイルを読めます。書き込むツールは、MCP でも HTTP API でも `forbidden:` で
+拒否され、そのキーのツール一覧にも出ません。このキーで接続しても、サンプルページは作られません。まだ pending の
+ファイルは確定されずに拒否されます。ready のファイルは取得できます。この選択ができる前に発行したキーは、
+これまでどおり読み書きできます。
+
+どのキーでも、リクエストのたびに内部の記録が 2 つ更新されます。キーの最終使用日時と、レート制限のカウンターです。
+また、ワークスペース自身の参照が必要になったとき、初回に限り読み取りでも記録されることがあります。
+いずれも、ページ、コメント、ファイルは変更しません。
+
+## HTTP API
+
+同じ Function URL は、MCP を使わないスクリプト向けに、素の JSON も受け付けます。キー、レート制限、
+ツールは MCP と共通です。
+
+```sh
+# このキーで使えるツールと入力スキーマ
+curl -H "Authorization: Bearer alk_..." "https://<your deployment>.lambda-url.<region>.on.aws/api/v1/tools"
+
+# ツールを呼ぶ: 本文は、そのツールの引数をそのまま JSON オブジェクトにしたもの
+curl -X POST -H "Authorization: Bearer alk_..." -H "Content-Type: application/json" \
+  -d '{"title": "Home"}' \
+  "https://<your deployment>.lambda-url.<region>.on.aws/api/v1/tools/read_page"
+```
+
+- 成功すると `200` で `{"result": …}` を返します。値は MCP のツールが返すものと同じで、`lately` ブロックは
+  含みません。
+- 失敗すると `{"error": {"code": "…", "message": "…"}}` を、対応するステータスで返します。
+  `invalid` と不正な JSON は `400`、`unauthenticated` は `401`、`forbidden` は `403`、`notFound` と
+  `unknownTool` は `404`、`conflict`、`nameTaken`、`importing` は `409`、`gone` は `410`、`rateLimited` は
+  `Retry-After` 付きの `429`、それ以外は `500` です。
+- 接続時の案内と `lately` ブロックはありません。`Home` は `read_page` で、最近の変更は `get_updates` で
+  読んでください。
+- ツールがファイルのバイト列を返す場合は、JSON の中に base64 の `imageBase64` と `imageMediaType` として入り、
+  サイズの上限は MCP と同じです。それ以外のダウンロードは `file_url` を使います。
+
 ## 意図どおりに使われるようにする
 
 接続すると、サーバーは `initialize` の応答で使い方の案内を送ります。ただし、クライアントによってはこの案内を

@@ -54,6 +54,45 @@ claude mcp add --scope local --transport http alayashiki \
 Use local scope, which keeps the configuration out of version control: **the key is yours**, and an
 agent using it writes revisions under your name.
 
+### Read-only keys
+
+When you issue a key, you can choose **Read only**. A read-only key can call the tools that read:
+pages, history, lists, keywords, the survey and files. Every tool that writes is refused with
+`forbidden:`, over MCP and the HTTP API alike, and is not listed for that key. Connecting with it
+does not create the starter pages. A file that is still pending is refused rather than confirmed;
+a file that is already ready is served. Keys issued before this choice existed can still read and
+write.
+
+Two internal records still change on every request, whatever the key: the key's last-used time and
+its rate-limit counter. A read can also record the workspace's own reference the first time one is
+needed. None of these changes pages, comments or files.
+
+## HTTP API
+
+The same Function URL also accepts plain JSON, for scripts that do not use MCP. It uses the same
+key, rate limit and tools.
+
+```sh
+# The tools this key may call, with their input schemas
+curl -H "Authorization: Bearer alk_..." "https://<your deployment>.lambda-url.<region>.on.aws/api/v1/tools"
+
+# Call one: the body is the tool's arguments as a bare JSON object
+curl -X POST -H "Authorization: Bearer alk_..." -H "Content-Type: application/json" \
+  -d '{"title": "Home"}' \
+  "https://<your deployment>.lambda-url.<region>.on.aws/api/v1/tools/read_page"
+```
+
+- A successful call answers `200` with `{"result": …}`. The value is the one the MCP tool returns,
+  without the `lately` block.
+- A failed call answers `{"error": {"code": "…", "message": "…"}}` with a matching status:
+  `invalid` and bad JSON `400`, `unauthenticated` `401`, `forbidden` `403`, `notFound` and
+  `unknownTool` `404`, `conflict`, `nameTaken` and `importing` `409`, `gone` `410`, `rateLimited`
+  `429` with `Retry-After`, and anything else `500`.
+- There are no connection instructions and no `lately` block. Read `Home` with `read_page` and the
+  recent changes with `get_updates`.
+- If a tool ever returns file bytes, they appear in the JSON as base64 `imageBase64` with
+  `imageMediaType`, under the same size budget as MCP. Downloads otherwise go through `file_url`.
+
 ## Make the usage natural
 
 On connection, the server sends instructions in its `initialize` response, so an agent can learn how

@@ -351,7 +351,12 @@ const uploadedSize = async (fileId: string): Promise<number | undefined> => {
  */
 export const fileDownloadUrl = async (
   client: DynamoDBDocumentClient,
-  args: { fileId: string; now?: Date },
+  /**
+   * `confirmUpload: false` (#322) refuses a `pending` file as `forbidden:`
+   * before its bytes are looked at, so nothing is written: the caller (a
+   * read-only API key) may read files and may not finalize an upload.
+   */
+  args: { fileId: string; now?: Date; confirmUpload?: boolean },
 ): Promise<{
   fileId: string
   pageId: string
@@ -389,6 +394,13 @@ export const fileDownloadUrl = async (
   if (page.deletedAt) throw new PageRefusal('gone', 'the page this file belongs to has been deleted')
 
   if (row.status === 'pending') {
+    if (args.confirmUpload === false) {
+      throw new PageRefusal(
+        'forbidden',
+        'this file has not been confirmed as uploaded yet, and a read-only API key does not confirm an upload: ' +
+          'a read-and-write key, or the person who uploaded it, has to ask for it first',
+      )
+    }
     const size = await uploadedSize(row.fileId)
     if (size === undefined) {
       throw new PageRefusal(

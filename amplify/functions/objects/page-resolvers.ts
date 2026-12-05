@@ -443,11 +443,18 @@ const requestFileUpload = async (deps: PageResolverDeps, event: PageEvent<Upload
   })
 }
 
-type FileUrlArgs = { fileId: string }
+type FileUrlArgs = { fileId: string; confirmUpload?: boolean | null }
 
-/** A download URL for a file, its bytes having been seen (#163). */
+/**
+ * A download URL for a file, its bytes having been seen (#163). Only an
+ * explicit `confirmUpload: false` (#322, a read-only key) withholds the
+ * confirmation; absent keeps what every caller had.
+ */
 const fileUrl = async (deps: PageResolverDeps, event: PageEvent<FileUrlArgs>) =>
-  fileDownloadUrl(deps.client, { fileId: event.arguments.fileId ?? '' })
+  fileDownloadUrl(deps.client, {
+    fileId: event.arguments.fileId ?? '',
+    ...(event.arguments.confirmUpload === false ? { confirmUpload: false } : {}),
+  })
 
 type PurgeFileArgs = { fileId: string; credential?: string | null }
 
