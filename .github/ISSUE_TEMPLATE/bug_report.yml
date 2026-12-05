@@ -1,0 +1,47 @@
+name: Bug report / 不具合の報告
+description: Something did not work as expected. / 期待どおりに動かなかったこと。
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. Do not include API keys, tokens, passwords, your deployment's URLs, AWS account identifiers, or private wiki content. Report security vulnerabilities privately (see SECURITY.md).
+
+        issue は公開されます。API キー、トークン、パスワード、自分の環境の URL、AWS アカウントの識別子、非公開の Wiki 本文は書かないでください。セキュリティ上の問題は SECURITY.md の非公開の窓口へ。
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where / どこで
+      options:
+        - Web UI (PC)
+        - Web UI (phone / スマートフォン)
+        - MCP (agent / エージェント)
+        - Setup or upgrade / セットアップ・アップグレード
+        - Other / その他
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version / バージョン
+      description: The tag or commit you deployed, e.g. v0.2.0. / デプロイしたタグまたはコミット。
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you did / 行った操作
+      description: |
+        Web UI: the screens you went through and what you pressed. MCP: the client (Codex, Claude Code, …) and the request, without secrets.
+        Web UI：たどった画面と押した項目。MCP：クライアント名と、秘密情報を除いた依頼文。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected / 期待した動き
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual / 実際の動き
+    validations:
+      required: true

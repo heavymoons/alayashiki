@@ -1,0 +1,21 @@
+name: Feedback or idea / 感想・要望
+description: How it went when you tried it, or something you would like it to do. / 使ってみた感想や、欲しい機能。
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. Do not include secrets or anything from your wiki that should stay private.
+
+        issue は公開されます。秘密情報や、Wiki の非公開にしたい内容は書かないでください。
+  - type: textarea
+    id: use
+    attributes:
+      label: How you use it / どう使っているか
+      description: One person or a team, which agents, what kind of work. / ひとりかチームか、使っている AI、どんな作業か。
+  - type: textarea
+    id: feedback
+    attributes:
+      label: Feedback or idea / 感想・要望
+      description: What worked, what got in the way, or what you would like added. / うまくいったこと、困ったこと、欲しい機能。
+    validations:
+      required: true
