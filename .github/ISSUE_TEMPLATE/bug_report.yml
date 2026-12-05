@@ -4,9 +4,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Issues are public. Do not include API keys, tokens, passwords, your deployment's URLs or AWS account identifiers. Report security vulnerabilities privately (see SECURITY.md).
+        Issues are public. Do not include API keys, tokens, passwords, your deployment's URLs, AWS account identifiers, or private wiki content. Report security vulnerabilities privately (see SECURITY.md).
 
-        issue は公開されます。API キー、トークン、パスワード、自分の環境の URL、AWS アカウントの識別子は書かないでください。セキュリティ上の問題は SECURITY.md の非公開の窓口へ。
+        issue は公開されます。API キー、トークン、パスワード、自分の環境の URL、AWS アカウントの識別子、非公開の Wiki 本文は書かないでください。セキュリティ上の問題は SECURITY.md の非公開の窓口へ。
   - type: dropdown
     id: surface
     attributes:
