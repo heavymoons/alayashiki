@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability / セキュリティ上の問題
+    url: https://github.com/heavymoons/alayashiki/security/advisories/new
+    about: Report privately, not in a public issue. / 公開の issue ではなく、非公開で報告してください。
