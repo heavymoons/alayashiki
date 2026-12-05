@@ -47,6 +47,7 @@ import { fileIdOfHref, localIdOfHref } from './file-links'
 import { FileImage, FileLink, QueuedFile } from './file-view'
 // A link in a preview leaves the edit it previews: it asks first, as the header does.
 import { GuardedLink as Link } from './leave-guard'
+import { titleTrail } from './page-tree'
 import { pageHref } from './pages'
 
 /**
@@ -88,6 +89,28 @@ type Settings = {
 const textNode = (value: string): MdNode => ({ type: 'text', value })
 
 /**
+ * What a `[[...]]` shows. A label somebody wrote is shown as written. Without
+ * one, a title with parents is shown as the page's heading is (#318, #319):
+ * the parents quiet, the page's own name strong — still one run of text, the
+ * title as written, so the link is read out by its whole title. The parents
+ * are found by the sidebar's rule (`titleTrail`), so a blank segment or a
+ * fullwidth slash divides here exactly where it does there.
+ */
+const wikiLinkWords = ({ label, hasLabel }: { label: string; hasLabel: boolean }): MdNode[] => {
+  if (hasLabel) return [textNode(label)]
+  const { ancestors, name } = titleTrail(label)
+  if (ancestors.length === 0) return [textNode(label)]
+  return [
+    {
+      type: 'wikiParents',
+      data: { hName: 'span', hProperties: { className: 'wiki-parents' } },
+      children: [textNode(label.slice(0, label.length - name.length))],
+    },
+    { type: 'wikiName', data: { hName: 'span', hProperties: { className: 'wiki-name' } }, children: [textNode(name)] },
+  ]
+}
+
+/**
  * A run of text, with each `[[...]]` and `#12` in it as a link into the
  * workspace (#129) — the index's grammar, read over what GFM left as text.
  *
@@ -121,7 +144,7 @@ const linkified = (value: string, settings: Settings): MdNode[] => {
               dataKeyword: link.keyword,
             },
           },
-          children: [textNode(link.label)],
+          children: wikiLinkWords(link),
         })
         at = link.end
         continue
