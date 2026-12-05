@@ -111,9 +111,12 @@ export const Chrome = ({
   wide,
   reading,
   actions,
+  crumbs,
   children,
 }: {
   title: string
+  /** Drawn above the heading: the way back up to what the title is under. */
+  crumbs?: ReactNode
   titleIcon?: ReactNode
   titleControl?: ReactNode
   /** Screens whose content is a table or a tree, rather than prose. */
@@ -210,6 +213,7 @@ export const Chrome = ({
           tabIndex={-1}
           className={['shell', wide || reading ? 'wide' : '', reading ? 'reading' : ''].filter(Boolean).join(' ')}
         >
+          {crumbs}
           <div className="heading">
             {titleControl ? (
               <div className="heading-with-control">

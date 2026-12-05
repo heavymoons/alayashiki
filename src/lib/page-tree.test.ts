@@ -1,8 +1,24 @@
 import { describe, expect, it } from 'vitest'
-import { pageTree, type TreePage } from './page-tree'
+import { pageTree, titleTrail, type TreePage } from './page-tree'
 
 const page = (title: string, overrides: Partial<TreePage> = {}): TreePage => ({
   title, pageId: title, type: 'document', status: 'active', ...overrides,
+})
+
+describe('page title breadcrumb', () => {
+  it('keeps each ancestor address and displays only the last segment as the heading', () => {
+    expect(titleTrail('プロジェクト／サイト制作/トップページ')).toEqual({
+      ancestors: [
+        { name: 'プロジェクト', title: 'プロジェクト' },
+        { name: 'サイト制作', title: 'プロジェクト/サイト制作' },
+      ],
+      name: 'トップページ',
+    })
+  })
+
+  it.each(['Home', '/first', 'A//B', 'A/ /B', 'A/'])('preserves the literal title %s', (title) => {
+    expect(titleTrail(title)).toEqual({ ancestors: [], name: title })
+  })
 })
 
 describe('page title tree', () => {
