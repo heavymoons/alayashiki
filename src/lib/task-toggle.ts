@@ -44,7 +44,10 @@ export type ShownPage = {
 }
 
 /**
- * - `saved`: written; the screen reads the page again for the new revision.
+ * - `saved`: written; `content` is the body sent and `revisionId` the revision
+ *   the server made of it (#329), so the screen can show both without reading
+ *   the page again. `revisionId` is null when the answer did not name one, and
+ *   then only a read can say what the page is at.
  * - `conflict`: somebody wrote first, or the shown text no longer has the
  *   marker; nothing was written, and the screen reads the latest.
  * - `gone`: the page was deleted, or is being purged, meanwhile; reading it
@@ -53,7 +56,7 @@ export type ShownPage = {
  *   screen keeps what it shows and says why.
  */
 export type ToggleOutcome =
-  | { kind: 'saved' }
+  | { kind: 'saved'; content: string; revisionId: string | null; updatedAt: string | null }
   | { kind: 'conflict' }
   | { kind: 'gone' }
   | { kind: 'failed'; message: string }
@@ -97,7 +100,13 @@ export const saveTaskToggle = async (args: {
       console.error('writePage for a task failed', errors)
       return { kind: 'failed', message }
     }
-    return { kind: 'saved' }
+    const answer = data as { revisionId?: unknown; updatedAt?: unknown }
+    return {
+      kind: 'saved',
+      content,
+      revisionId: typeof answer.revisionId === 'string' && answer.revisionId !== '' ? answer.revisionId : null,
+      updatedAt: typeof answer.updatedAt === 'string' ? answer.updatedAt : null,
+    }
   } catch (cause) {
     console.error('writePage for a task threw', cause)
     return { kind: 'failed', message: cause instanceof Error ? cause.message : 'writePage failed' }
@@ -112,10 +121,16 @@ export const saveTaskToggle = async (args: {
  * asks for that — and a read is not leaving the page. So the answer is kept
  * as long as the same address is on screen (`stillHere`), not only while no
  * read has happened: dropping it then left the server written and the screen
- * on the read taken before the write, with the box held. Once it answers, the
- * page is read again whatever happened meanwhile, so what is shown is what
- * the server has. Another address opened meanwhile drops it: that page is not
- * this one's to read again or to tell about.
+ * on the read taken before the write, with the box held. Another address
+ * opened meanwhile drops it: that page is not this one's to change, read
+ * again or tell about.
+ *
+ * A saved tick is shown where the page stands (#329): `apply` is handed what
+ * was saved and answers whether the screen took it, and only when it did not
+ * is the page read again (`afterSaved` says when). A conflict or a page gone
+ * is read again, so what is shown is what the server has. A failed write
+ * changed nothing: the page stays as shown, and the box goes back with the
+ * hold.
  */
 export const runTaskToggle = async (args: {
   save: () => Promise<ToggleOutcome>
@@ -123,6 +138,8 @@ export const runTaskToggle = async (args: {
   hold: () => void
   release: () => void
   notice: (outcome: ToggleOutcome) => void
+  /** Shows a saved tick without a read; false when the page has to be read again instead. */
+  apply: (saved: Extract<ToggleOutcome, { kind: 'saved' }>) => boolean
   reload: () => void
 }): Promise<ToggleOutcome | null> => {
   args.hold()
@@ -130,7 +147,34 @@ export const runTaskToggle = async (args: {
   if (!args.stillHere()) return null
   args.release()
   args.notice(outcome)
-  // A failed write changed nothing: the page stays as shown, the box as it was.
-  if (outcome.kind !== 'failed') args.reload()
+  if (outcome.kind === 'saved') {
+    if (!args.apply(outcome)) args.reload()
+  } else if (outcome.kind !== 'failed') args.reload()
   return outcome
+}
+
+/**
+ * What a saved tick does to the screen (#329), given the revision the screen
+ * shows when the answer arrives (`shown`, null while a read of the page is
+ * out) and the one the write was made against (`base`).
+ *
+ * - `apply`: the screen still shows `base`. The saved body and its revision
+ *   are put on the page as it stands, with no read: nothing is taken down and
+ *   nothing scrolls.
+ * - `keep`: the screen shows some other revision. The write was accepted
+ *   against `base`, so nothing else was written between the two, and a read
+ *   showing anything but `base` was answered after the write: it holds this
+ *   tick already, or a later revision still. Putting the saved body over it
+ *   could only take the page back.
+ * - `reload`: a read is out, or the answer named no revision. That read may
+ *   have been answered before the write, so the page is read again; the read
+ *   begun last is the one shown, and it is begun after the write.
+ */
+export const afterSaved = (
+  shown: string | null,
+  base: string,
+  revisionId: string | null,
+): 'apply' | 'keep' | 'reload' => {
+  if (revisionId === null || shown === null) return 'reload'
+  return shown === base ? 'apply' : 'keep'
 }

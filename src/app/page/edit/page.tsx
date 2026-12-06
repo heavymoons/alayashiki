@@ -31,7 +31,10 @@ import {
   findDrafts,
   listDrafts,
   loadDraft,
+  newerVersion,
   ownsDraft,
+  planTakeIn,
+  takeIn,
   rebase,
   restoreDraft,
   sessionDraftKey,
@@ -49,8 +52,10 @@ import type { MessageKey } from '@/lib/i18n'
 import { GuardedLink, useLeaveGuard } from '@/lib/leave-guard'
 import { useT } from '@/lib/locale'
 import { Markdown } from '@/lib/markdown'
+import { hasConflictMarkers, placeAfter, type BodyPlace } from '@/lib/merge'
 import { DraftOffer, FileNotes, PageEditor, UnclaimedDraft, UnkeptDraft } from '@/lib/page-editor'
 import { uploadQueuedFile } from '@/lib/page-files'
+import { browserWatchEnvironment, startPageWatch } from '@/lib/page-watch'
 import { historyHref, pageHref, refusalOf } from '@/lib/pages'
 import { useDraftTabs } from '@/lib/use-draft-tabs'
 import { useViewer } from '@/lib/viewer'
@@ -167,9 +172,58 @@ const EditBody = () => {
   const canSave =
     check && lost === 0
       ? check.canSave ||
-        (pending > 0 && !check.contentOver && !check.summaryOver && check.titleProblem === undefined)
+        (pending > 0 &&
+          !check.contentOver &&
+          !check.summaryOver &&
+          check.titleProblem === undefined &&
+          !check.unresolved)
       : false
   const release = useLeaveGuard((Boolean(check?.dirty) || pending > 0) && notHidden === null)
+
+  /**
+   * What a look at the page found while it was being edited (#329): the
+   * latest version when it is not the one the screen works with, or that the
+   * page is gone. Only said — see `newerVersion` — and laid out as a conflict
+   * when the person asks to compare.
+   */
+  const [newer, setNewer] = useState<{ gone: false; view: View } | { gone: true } | null>(null)
+  /** The two versions were too large to put together: said, and compared by hand instead. */
+  const [tooLarge, setTooLarge] = useState(false)
+  /** The body's box and where its selection goes after the body is replaced (`PageEditor`). */
+  const area = useRef<HTMLTextAreaElement | null>(null)
+  const selectionAfter = useRef<BodyPlace | null>(null)
+  const watchPaused = useRef(true)
+  const watchVersion = useRef(0)
+  // Kept in a ref for the watch, which outlives the render it was started in.
+  useEffect(() => {
+    watchPaused.current = !editing || !view || busy || offer !== null || notHidden !== null
+  })
+  useEffect(() => {
+    if (!viewer || pageId === '') return
+    setNewer(null)
+    return startPageWatch({
+      environment: browserWatchEnvironment(),
+      paused: () => watchPaused.current,
+      check: async () => {
+        const token = opened.current
+        const version = watchVersion.current
+        const { data, errors } = await client.queries.readPage({ pageId })
+        // Another page was opened, or a save began, while this was out: its own answer says what happened.
+        if (opened.current !== token || watchVersion.current !== version || watchPaused.current) return
+        if (errors?.length || !data) {
+          const { code } = refusalOf(errors?.[0]?.message ?? '')
+          if (code === 'gone' || code === 'notFound') setNewer({ gone: true })
+          else console.error('checking the page again failed', errors)
+          return
+        }
+        setNewer((before) =>
+          before && !before.gone && before.view.currentRevisionId === data.currentRevisionId
+            ? before
+            : { gone: false, view: data },
+        )
+      },
+    })
+  }, [viewer, pageId])
 
   useEffect(() => {
     if (!viewer || pageId === '') return
@@ -178,6 +232,8 @@ const EditBody = () => {
     setView(null)
     setFailure(null)
     setEditing(null)
+    setTooLarge(false)
+    selectionAfter.current = null
     setOffer(null)
     setComments([])
     setCommentsPartial(false)
@@ -410,6 +466,8 @@ const EditBody = () => {
   const send = async (args: EditArguments, base: Fields, draft: Fields, notes: readonly FileFailure[] = []) => {
     const token = opened.current
     const current = () => opened.current === token
+    watchVersion.current += 1
+    setNewer(null)
     setBusy(true)
     setError(null)
     try {
@@ -432,6 +490,7 @@ const EditBody = () => {
           return
         }
         const theirs = fieldsOf(latest.data)
+        setNewer(null)
         setView(latest.data)
         setEditing((before) =>
           before
@@ -546,6 +605,7 @@ const EditBody = () => {
     const rebased = rebase(conflict.fields, conflict.choices)
     // The same rule as Save: a link to a file nobody holds is resolved first.
     if (!rebased.ready || lostPlaceholders(rebased.draft.content, queue).length > 0) return
+    if (hasConflictMarkers(rebased.draft.content)) return
     const next: Editing = {
       ...editing,
       base: conflict.latest,
@@ -672,6 +732,81 @@ const EditBody = () => {
           resolves: [],
         })
       : null
+  const newerKind =
+    newer && !newer.gone
+      ? newerVersion(
+          { baseRevisionId: editing.baseRevisionId, conflictRevisionId: conflict?.latestRevisionId ?? null },
+          newer.view.currentRevisionId,
+        )
+      : 'same'
+  /**
+   * The newer version laid out against the draft, as a refused save lays it
+   * out (#329): the same conflict, worked through the same way. The draft is
+   * not changed by this, and neither is the revision it is written over until
+   * the person saves against the latest or moves onto it.
+   */
+  const compareWithLatest = () => {
+    if (!newer || newer.gone || busy) return
+    const latest = newer.view
+    const theirs = fieldsOf(latest)
+    setView(latest)
+    setEditing((before) =>
+      before
+        ? {
+            ...before,
+            conflict: {
+              latestRevisionId: latest.currentRevisionId,
+              latest: theirs,
+              fields: conflictOf(before.base, theirs, before.draft),
+              choices: {},
+            },
+          }
+        : before,
+    )
+  }
+  /**
+   * Asks to take a latest version into the draft (#329): works out what that
+   * would do and asks before editing the draft. If the comparison is too
+   * large, the two versions can still be compared by hand.
+   */
+  const askTakeIn = (source: { latest: Fields; latestRevisionId: string; view: View | null }) => {
+    if (busy || check.unresolved) return
+    const plan = planTakeIn(editing.base, editing.draft, source.latest)
+    setTooLarge(plan.kind === 'tooLarge')
+    if (plan.kind === 'tooLarge') {
+      if (source.view) compareWithLatest()
+      return
+    }
+    const message = plan.conflicts === 0
+      ? t('edit.takeInConfirm')
+      : t('edit.mergeMyselfConfirm').replace('{count}', () => String(plan.conflicts))
+    if (!window.confirm(message)) return
+
+    const taken = takeIn(editing.base, editing.draft, source.latest, plan.content)
+    const box = area.current
+    if (box) {
+      selectionAfter.current = placeAfter(
+        box.value,
+        plan.content.replace(/\r\n?/g, '\n'),
+        { start: box.selectionStart, end: box.selectionEnd, scrollTop: box.scrollTop },
+        Number.parseFloat(getComputedStyle(box).lineHeight) || 20,
+      )
+    }
+    const { latest, latestRevisionId } = source
+    if (source.view) setView(source.view)
+    setEditing((before) =>
+      !before
+        ? before
+        : taken.kind === 'settled'
+          ? { ...before, base: taken.base, baseRevisionId: latestRevisionId, draft: taken.draft, conflict: null }
+          : {
+              ...before,
+              draft: taken.draft,
+              // A title, type or status both changed is still chosen as it always was.
+              conflict: { latestRevisionId, latest, fields: taken.fields, choices: taken.choices },
+            },
+    )
+  }
   const update = (patch: Partial<Editing>) => setEditing((before) => (before ? { ...before, ...patch } : before))
   // Typing on while a conflict is up changes what "mine" is, so the conflict is
   // worked out again from the same two versions; the choices made stay.
@@ -728,6 +863,49 @@ const EditBody = () => {
         </>
       ) : null}
 
+      {/* Said, not acted on: the draft and the version it is saved against stay as they are (#329). */}
+      {newer?.gone ? (
+        <p className="hint" role="status">
+          {t('edit.newerGone')}
+        </p>
+      ) : newerKind !== 'same' ? (
+        <section className="detail" role="status">
+          <p>{t(newerKind === 'newer' ? 'edit.newerVersion' : 'edit.newerAgain')}</p>
+          <div className="row wrap">
+            <button
+              type="button"
+              disabled={busy || check.unresolved}
+              onClick={() =>
+                newer && !newer.gone
+                  ? askTakeIn({
+                      latest: fieldsOf(newer.view),
+                      latestRevisionId: newer.view.currentRevisionId,
+                      view: newer.view,
+                    })
+                  : undefined
+              }
+            >
+              {t('edit.takeInLatest')}
+            </button>
+            <button type="button" disabled={busy} onClick={compareWithLatest}>
+              {t('edit.compareChanges')}
+            </button>
+          </div>
+        </section>
+      ) : null}
+
+      {tooLarge ? (
+        <p className="hint" role="status">
+          {t('edit.takeInTooLarge')}
+        </p>
+      ) : null}
+
+      {check.unresolved ? (
+        <p className="error" role="status">
+          {t('edit.unresolvedMarkers')}
+        </p>
+      ) : null}
+
       {conflict ? (
         <section className="detail conflict">
           <p>{t('edit.conflict')}</p>
@@ -743,6 +921,20 @@ const EditBody = () => {
                 }
               />
             ))}
+          {/* For a body both changed: their changes taken into the draft, instead of choosing one whole body. */}
+          {conflict.fields.some((one) => one.field === 'content' && one.kind === 'both') ? (
+            <div className="row wrap">
+              <button
+                type="button"
+                disabled={busy || check.unresolved}
+                onClick={() =>
+                  askTakeIn({ latest: conflict.latest, latestRevisionId: conflict.latestRevisionId, view: null })
+                }
+              >
+                {t('edit.takeInLatest')}
+              </button>
+            </div>
+          ) : null}
           {rebased && !rebased.ready ? <p className="hint">{t('edit.chooseFirst')}</p> : null}
           {rebased?.ready && !leftToSend ? (
             <>
@@ -768,6 +960,8 @@ const EditBody = () => {
                 busy ||
                 !rebased?.ready ||
                 lostPlaceholders(rebased.draft.content, queue).length > 0 ||
+                // A body with a conflict still marked in it is not saved from here either (#329).
+                hasConflictMarkers(rebased.draft.content) ||
                 check.contentOver ||
                 check.summaryOver ||
                 check.titleProblem !== undefined
@@ -789,6 +983,8 @@ const EditBody = () => {
           check={check}
           showStatus
           disabled={busy || Boolean(offer)}
+          area={area}
+          selectionAfter={selectionAfter}
           files={queue}
           attached={(view.files ?? []).filter((file): file is NonNullable<typeof file> => Boolean(file))}
           onAddFiles={(content, added) => {

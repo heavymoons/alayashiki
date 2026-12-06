@@ -2,7 +2,7 @@
 
 import Link from 'next/link'
 import { usePathname, useSearchParams } from 'next/navigation'
-import { Suspense, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 import type { Schema } from '@/../amplify/data/schema'
 import { MAX_COMMENT_BYTES } from '@/../amplify/shared/constants'
@@ -15,7 +15,9 @@ import { formatMoment } from '@/lib/dates'
 import { IssueIcon } from '@/lib/issue-icon'
 import { useLocale, useT } from '@/lib/locale'
 import { Markdown, type TaskToggle } from '@/lib/markdown'
-import { runTaskToggle, saveTaskToggle } from '@/lib/task-toggle'
+import { browserWatchEnvironment, pageStamp, startPageWatch } from '@/lib/page-watch'
+import { restoreAnchor, takeAnchor, type ScrollAnchor } from '@/lib/scroll-anchor'
+import { afterSaved, runTaskToggle, saveTaskToggle } from '@/lib/task-toggle'
 import { CLOSED, isOpenFor, toggledFor, type Disclosure } from '@/lib/list-view'
 import { ListFooter, PageLinks, PageRows, type PageSummary } from '@/lib/page-list'
 import { titleTrail } from '@/lib/page-tree'
@@ -164,12 +166,23 @@ const PageBody = () => {
    * cursor would append the same comments twice.
    */
   const commentsInFlight = useRef<string | null>(null)
+  /**
+   * The revision the body on screen is of, null while a read of the page is
+   * out. A saved tick is put on the page only while this is still the revision
+   * it was written against (#329, `afterSaved`); a ref, because the answer
+   * needs what is shown now, not what was when the box was pressed.
+   */
+  const shownRevision = useRef<string | null>(null)
+  /** Whether comments past the first read have been read with *More*; a background read leaves those alone. */
+  const moreCommentsRead = useRef(false)
 
   useEffect(() => {
     if (!viewer || address.by === 'none') return
     const token = (opened.current += 1)
     const current = () => opened.current === token
     commentsInFlight.current = null
+    moreCommentsRead.current = false
+    shownRevision.current = null
     setView(null)
     setFailure(null)
     setComments([])
@@ -206,6 +219,7 @@ const PageBody = () => {
         }
         return
       }
+      shownRevision.current = data.currentRevisionId
       setView(data)
       setComments(data.activeComments.filter((comment): comment is Comment => Boolean(comment)))
       setCommentsCursor(data.commentsCursor ?? null)
@@ -215,6 +229,84 @@ const PageBody = () => {
       if (current()) setMissing(unwritten)
     })()
   }, [viewer, address, reloadBacklinks, reloads])
+
+  /**
+   * The page looked at again while it is on screen (#329), so that what
+   * another person or an agent wrote shows without a reload. Unlike the read
+   * above, nothing is taken down for it: the answer is put on the screen as it
+   * stands — the comment being typed, what is open and the reader's place all
+   * stay — and only when it shows something new (`pageStamp`).
+   *
+   * Not asked while this screen is writing, and an answer is dropped when
+   * anything happened to the page here while it was out: another read began,
+   * another address was opened, a tick was saved, or a write started. A page
+   * deleted meanwhile, or an address that now names another page, goes through
+   * the ordinary read, which is the one that knows how to say so.
+   */
+  const watchPaused = useRef(true)
+  const shownView = useRef<View | null>(null)
+  // Kept in refs for the watch, which outlives the render it was started in.
+  useEffect(() => {
+    watchPaused.current =
+      !view || failure !== null || acting || pendingTask !== null || filesPurging || filesUpload.busy
+    shownView.current = view
+  })
+  const article = useRef<HTMLElement>(null)
+  /** Where the reader was when a background read changed the body, put back once it is drawn. */
+  const anchor = useRef<ScrollAnchor | null>(null)
+  useLayoutEffect(() => {
+    if (!anchor.current) return
+    restoreAnchor(article.current, anchor.current)
+    anchor.current = null
+  }, [view])
+
+  useEffect(() => {
+    if (!viewer || address.by === 'none') return
+    return startPageWatch({
+      environment: browserWatchEnvironment(),
+      paused: () => watchPaused.current,
+      check: async () => {
+        const read = opened.current
+        const place = shownAddress.current
+        const revision = shownRevision.current
+        if (revision === null) return
+        const { data, errors } = await client.queries.readPage(pageArguments(address))
+        const before = shownView.current
+        if (
+          opened.current !== read ||
+          shownAddress.current !== place ||
+          shownRevision.current !== revision ||
+          watchPaused.current ||
+          !before
+        ) {
+          return
+        }
+        if (errors?.length || !data) {
+          const { code } = refusalOf(errors?.[0]?.message ?? '')
+          if (code === 'gone' || code === 'notFound') setReloads((count) => count + 1)
+          else console.error('checking the page again failed', errors)
+          return
+        }
+        if (data.pageId !== before.pageId) {
+          setReloads((count) => count + 1)
+          return
+        }
+        if (pageStamp(data) === pageStamp(before)) return
+
+        if (data.content !== before.content) anchor.current = takeAnchor(article.current)
+        shownRevision.current = data.currentRevisionId
+        setView(data)
+        // The comments read here are the first of them; ones read further with *More* are left as they are.
+        if (!moreCommentsRead.current) {
+          setComments(data.activeComments.filter((comment): comment is Comment => Boolean(comment)))
+          setCommentsCursor(data.commentsCursor ?? null)
+        }
+        const links = new Set(data.keywords.filter((keyword): keyword is string => Boolean(keyword)))
+        const unwritten = await wantedAmong(links)
+        if (opened.current === read && shownAddress.current === place) setMissing(unwritten)
+      },
+    })
+  }, [viewer, address])
 
   // A comment half written about one page is not about the next one opened.
   useEffect(() => setCommentText(''), [address])
@@ -275,6 +367,14 @@ const PageBody = () => {
    * refusal because somebody wrote first is not an error to show raw. The page
    * is read again and the notice says nothing was saved; their text stays.
    * Any other failure leaves the page as it is shown, the box as it was.
+   *
+   * Saved, the body and the revision the server answered with are put on the
+   * page where it stands (#329): reading it again took the whole screen down
+   * and back for one box. Only the body, its revision and when it changed are
+   * set — a tick moves no title, status or keyword — and only while the screen
+   * still shows the revision written against (`afterSaved`), so a read of this
+   * page answered around the write is neither overwritten by this nor shown in
+   * place of it.
    */
   const toggleTask = async ({ offset, checked }: TaskToggle) => {
     if (!view || acting || filesPurging || pendingTask !== null) return
@@ -299,7 +399,28 @@ const PageBody = () => {
         if (outcome.kind === 'failed') setTaskNotice({ text: `${t('page.taskFailed')} ${outcome.message}`, failed: true })
         else if (outcome.kind === 'conflict') setTaskNotice({ text: t('page.taskConflict'), failed: false })
       },
-      // Saved, changed meanwhile or gone: what the server now has is read and shown.
+      apply: (saved) => {
+        const { content, revisionId, updatedAt } = saved
+        const next = afterSaved(shownRevision.current, page.currentRevisionId, revisionId)
+        if (next === 'reload' || revisionId === null) return false
+        if (next === 'keep') return true
+        shownRevision.current = revisionId
+        setView((shown) =>
+          shown && shown.pageId === page.pageId && shown.currentRevisionId === page.currentRevisionId
+            ? {
+                ...shown,
+                content,
+                currentRevisionId: revisionId,
+                revisionId,
+                parentRevisionId: shown.currentRevisionId,
+                updatedAt: updatedAt ?? shown.updatedAt,
+                lastEditedByActorId: viewer?.memberId ?? shown.lastEditedByActorId,
+              }
+            : shown,
+        )
+        return true
+      },
+      // Changed meanwhile, gone, or saved while a read was out: what the server now has is read and shown.
       reload: () => setReloads((count) => count + 1),
     })
   }
@@ -342,6 +463,7 @@ const PageBody = () => {
         setError(errors?.[0]?.message ?? 'readPage failed')
         return
       }
+      moreCommentsRead.current = true
       setComments((before) => [
         ...before,
         ...data.activeComments.filter((comment): comment is Comment => Boolean(comment)),
@@ -534,7 +656,7 @@ const PageBody = () => {
       */}
       <div className="reading-grid">
         {/* Read as a document, not as a box among the controls around it. */}
-        <article className="document">
+        <article className="document" ref={article}>
           {taskNotice ? (
             <p className={taskNotice.failed ? 'error' : 'hint'} role={taskNotice.failed ? 'alert' : 'status'}>
               {taskNotice.text}

@@ -1,6 +1,6 @@
 'use client'
 
-import { createElement, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { createElement, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 
 import { MAX_COMMENT_BYTES, MAX_HOME_BYTES, MAX_PAGE_CONTENT_BYTES } from '../../amplify/shared/constants'
 import { formatMoment } from './dates'
@@ -23,6 +23,7 @@ import { QueuedFilesProvider } from './file-view'
 import type { MessageKey } from './i18n'
 import { useLocale, useT } from './locale'
 import { Markdown } from './markdown'
+import type { BodyPlace } from './merge'
 import { titleMessage } from './title-message'
 
 /**
@@ -48,7 +49,13 @@ export const PageEditor = ({
   files,
   onAddFiles,
   attached = [],
+  area,
+  selectionAfter,
 }: {
+  /** The body's box, when the screen needs to read where the caret is (#329). */
+  area?: RefObject<HTMLTextAreaElement | null>
+  /** Set by the screen before it replaces the body: the selection and scroll to put back after. */
+  selectionAfter?: RefObject<BodyPlace | null>
   draft: Fields
   onDraft: (next: Fields) => void
   summary: string
@@ -71,7 +78,8 @@ export const PageEditor = ({
   /** Whether the title has been edited here: an empty one is said only after (#155). */
   const [titleTouched, setTitleTouched] = useState(false)
   const titleSaid = titleMessage(check.titleIssue, titleTouched, draft.title, t)
-  const body = useRef<HTMLTextAreaElement>(null)
+  const ownBody = useRef<HTMLTextAreaElement>(null)
+  const body = area ?? ownBody
   /** Where the caret goes once the body with the new placeholders is drawn. */
   const caretAfter = useRef<number | null>(null)
   /** What the last drop or paste of files refused, said until the next one. */
@@ -90,6 +98,17 @@ export const PageEditor = ({
     caretAfter.current = null
     body.current.focus()
     body.current.setSelectionRange(caret, caret)
+  })
+  // The same for a body the screen replaced whole (#329): the selection and the
+  // scroll it worked out for the new text, put back once that text is drawn.
+  // The person accepted the change, so they can continue typing here.
+  useLayoutEffect(() => {
+    const place = selectionAfter?.current
+    if (!place || !body.current) return
+    selectionAfter.current = null
+    body.current.focus({ preventScroll: true })
+    body.current.setSelectionRange(place.start, place.end)
+    body.current.scrollTop = place.scrollTop
   })
 
   const take = (dropped: File[]) => {
