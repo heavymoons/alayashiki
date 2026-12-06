@@ -232,6 +232,8 @@ const EditBody = () => {
     setView(null)
     setFailure(null)
     setEditing(null)
+    setTooLarge(false)
+    selectionAfter.current = null
     setOffer(null)
     setComments([])
     setCommentsPartial(false)
