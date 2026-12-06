@@ -218,6 +218,31 @@ export const rebase = (conflicts: readonly FieldConflict[], choices: Partial<Rec
   return { ready: true, draft }
 }
 
+/**
+ * What a look at the page while it is being edited found (#329), given the
+ * revision the draft is written over and, when a conflict is being worked
+ * through, the revision it was laid out against.
+ *
+ * - `same`: nothing newer than what the screen already works with.
+ * - `newer`: somebody saved since the draft was begun, and the screen has not
+ *   shown it yet.
+ * - `newerAgain`: a conflict is up, and the page has moved on past the version
+ *   it was laid out against.
+ *
+ * Either is only said, with a way to compare: the draft and the revision a
+ * save names are not changed by looking, and the save's own check against the
+ * revision it names is what decides.
+ */
+export const newerVersion = (
+  working: { baseRevisionId: string; conflictRevisionId: string | null },
+  latestRevisionId: string,
+): 'same' | 'newer' | 'newerAgain' => {
+  if (working.conflictRevisionId !== null) {
+    return latestRevisionId === working.conflictRevisionId ? 'same' : 'newerAgain'
+  }
+  return latestRevisionId === working.baseRevisionId ? 'same' : 'newer'
+}
+
 // ---------------------------------------------------------------------------
 // A draft kept across leaving
 // ---------------------------------------------------------------------------

@@ -267,6 +267,15 @@ export const STRINGS = {
     'edit.takeTheirs': 'Take theirs',
     'edit.saveAgainst': 'Save over the latest version',
     'edit.chooseFirst': 'Choose for every field you both changed before saving.',
+    'edit.newerVersion':
+      'Someone saved a newer version of this page while you were editing. Your draft is unchanged, and nothing is saved until you save.',
+    'edit.newerAgain': 'The page has changed again since the version compared below.',
+    'edit.newerGone': 'This page was deleted while you were editing. Your draft is still kept in this browser.',
+    'edit.compareChanges': 'Compare changes',
+    'edit.mergeOffer':
+      'You and they changed different lines, so both sets of changes can be combined. Shown below against their version; check it before using it.',
+    'edit.takeMerged': 'Use the combined text',
+    'edit.mergedTaken': 'Your draft now holds both sets of changes. Review it, then save.',
     'edit.nothingLeft': 'Nothing of yours is left to save over the latest version.',
     'edit.continueLatest': 'Continue from the latest version',
     'edit.saving': 'Saving…',
@@ -660,6 +669,15 @@ export const STRINGS = {
     'edit.takeTheirs': '相手の値を採る',
     'edit.saveAgainst': '最新版に対して保存する',
     'edit.chooseFirst': '両方が変えた欄をすべて選ぶまで、保存できません。',
+    'edit.newerVersion':
+      '編集中に、ほかの人がこのページの新しい版を保存しました。下書きはそのままで、保存するまで何も書き込まれません。',
+    'edit.newerAgain': '下で比較している版のあとに、ページがさらに変更されました。',
+    'edit.newerGone': '編集中にこのページが削除されました。下書きはこのブラウザに残っています。',
+    'edit.compareChanges': '変更を比較',
+    'edit.mergeOffer':
+      '自分と相手が変えた行が重なっていないので、両方の変更を組み合わせられます。相手の版との差分を下に示します。内容を確認してから使ってください。',
+    'edit.takeMerged': '組み合わせた本文を使う',
+    'edit.mergedTaken': '下書きに両方の変更が入りました。内容を確認してから保存してください。',
     'edit.nothingLeft': '最新版に対して保存する、あなたの変更は残っていません。',
     'edit.continueLatest': '最新版から続ける',
     'edit.saving': '保存中…',

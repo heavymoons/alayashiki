@@ -31,6 +31,7 @@ import {
   findDrafts,
   listDrafts,
   loadDraft,
+  newerVersion,
   ownsDraft,
   rebase,
   restoreDraft,
@@ -49,8 +50,10 @@ import type { MessageKey } from '@/lib/i18n'
 import { GuardedLink, useLeaveGuard } from '@/lib/leave-guard'
 import { useT } from '@/lib/locale'
 import { Markdown } from '@/lib/markdown'
+import { mergeLines } from '@/lib/merge'
 import { DraftOffer, FileNotes, PageEditor, UnclaimedDraft, UnkeptDraft } from '@/lib/page-editor'
 import { uploadQueuedFile } from '@/lib/page-files'
+import { browserWatchEnvironment, startPageWatch } from '@/lib/page-watch'
 import { historyHref, pageHref, refusalOf } from '@/lib/pages'
 import { useDraftTabs } from '@/lib/use-draft-tabs'
 import { useViewer } from '@/lib/viewer'
@@ -170,6 +173,46 @@ const EditBody = () => {
         (pending > 0 && !check.contentOver && !check.summaryOver && check.titleProblem === undefined)
       : false
   const release = useLeaveGuard((Boolean(check?.dirty) || pending > 0) && notHidden === null)
+
+  /**
+   * What a look at the page found while it was being edited (#329): the
+   * latest version when it is not the one the screen works with, or that the
+   * page is gone. Only said — see `newerVersion` — and laid out as a conflict
+   * when the person asks to compare.
+   */
+  const [newer, setNewer] = useState<{ gone: false; view: View } | { gone: true } | null>(null)
+  const watchPaused = useRef(true)
+  const watchVersion = useRef(0)
+  // Kept in a ref for the watch, which outlives the render it was started in.
+  useEffect(() => {
+    watchPaused.current = !editing || !view || busy || offer !== null || notHidden !== null
+  })
+  useEffect(() => {
+    if (!viewer || pageId === '') return
+    setNewer(null)
+    return startPageWatch({
+      environment: browserWatchEnvironment(),
+      paused: () => watchPaused.current,
+      check: async () => {
+        const token = opened.current
+        const version = watchVersion.current
+        const { data, errors } = await client.queries.readPage({ pageId })
+        // Another page was opened, or a save began, while this was out: its own answer says what happened.
+        if (opened.current !== token || watchVersion.current !== version || watchPaused.current) return
+        if (errors?.length || !data) {
+          const { code } = refusalOf(errors?.[0]?.message ?? '')
+          if (code === 'gone' || code === 'notFound') setNewer({ gone: true })
+          else console.error('checking the page again failed', errors)
+          return
+        }
+        setNewer((before) =>
+          before && !before.gone && before.view.currentRevisionId === data.currentRevisionId
+            ? before
+            : { gone: false, view: data },
+        )
+      },
+    })
+  }, [viewer, pageId])
 
   useEffect(() => {
     if (!viewer || pageId === '') return
@@ -410,6 +453,8 @@ const EditBody = () => {
   const send = async (args: EditArguments, base: Fields, draft: Fields, notes: readonly FileFailure[] = []) => {
     const token = opened.current
     const current = () => opened.current === token
+    watchVersion.current += 1
+    setNewer(null)
     setBusy(true)
     setError(null)
     try {
@@ -432,6 +477,7 @@ const EditBody = () => {
           return
         }
         const theirs = fieldsOf(latest.data)
+        setNewer(null)
         setView(latest.data)
         setEditing((before) =>
           before
@@ -672,6 +718,57 @@ const EditBody = () => {
           resolves: [],
         })
       : null
+  const newerKind =
+    newer && !newer.gone
+      ? newerVersion(
+          { baseRevisionId: editing.baseRevisionId, conflictRevisionId: conflict?.latestRevisionId ?? null },
+          newer.view.currentRevisionId,
+        )
+      : 'same'
+  /**
+   * The newer version laid out against the draft, as a refused save lays it
+   * out (#329): the same conflict, worked through the same way. The draft is
+   * not changed by this, and neither is the revision it is written over until
+   * the person saves against the latest or moves onto it.
+   */
+  const compareWithLatest = () => {
+    if (!newer || newer.gone || busy) return
+    const latest = newer.view
+    const theirs = fieldsOf(latest)
+    setView(latest)
+    setEditing((before) =>
+      before
+        ? {
+            ...before,
+            conflict: {
+              latestRevisionId: latest.currentRevisionId,
+              latest: theirs,
+              fields: conflictOf(before.base, theirs, before.draft),
+              choices: {},
+            },
+          }
+        : before,
+    )
+  }
+  /**
+   * The body with both sides' changes, taken into the draft because the person
+   * pressed for it (`mergeLines`). It holds what the other side wrote, so it is
+   * this side's body that is kept over theirs; nothing is saved until they save.
+   */
+  const takeMerged = (content: string) =>
+    setEditing((before) => {
+      if (!before?.conflict) return before
+      const draft = { ...before.draft, content }
+      return {
+        ...before,
+        draft,
+        conflict: {
+          ...before.conflict,
+          fields: conflictOf(before.base, before.conflict.latest, draft),
+          choices: { ...before.conflict.choices, content: 'mine' },
+        },
+      }
+    })
   const update = (patch: Partial<Editing>) => setEditing((before) => (before ? { ...before, ...patch } : before))
   // Typing on while a conflict is up changes what "mine" is, so the conflict is
   // worked out again from the same two versions; the choices made stay.
@@ -728,6 +825,20 @@ const EditBody = () => {
         </>
       ) : null}
 
+      {/* Said, not acted on: the draft and the version it is saved against stay as they are (#329). */}
+      {newer?.gone ? (
+        <p className="hint" role="status">
+          {t('edit.newerGone')}
+        </p>
+      ) : newerKind !== 'same' ? (
+        <section className="detail" role="status">
+          <p>{t(newerKind === 'newer' ? 'edit.newerVersion' : 'edit.newerAgain')}</p>
+          <button type="button" disabled={busy} onClick={compareWithLatest}>
+            {t('edit.compareChanges')}
+          </button>
+        </section>
+      ) : null}
+
       {conflict ? (
         <section className="detail conflict">
           <p>{t('edit.conflict')}</p>
@@ -737,6 +848,7 @@ const EditBody = () => {
               <ConflictField
                 key={one.field}
                 conflict={one}
+                onTakeMerged={takeMerged}
                 choice={conflict.choices[one.field]}
                 onChoose={(choice) =>
                   update({ conflict: { ...conflict, choices: { ...conflict.choices, [one.field]: choice } } })
@@ -882,14 +994,28 @@ const ConflictField = ({
   conflict,
   choice,
   onChoose,
+  onTakeMerged,
 }: {
   conflict: FieldConflict
   choice: Choice | undefined
   onChoose: (choice: Choice) => void
+  /** Takes a body holding both sides' changes into the draft (#329). */
+  onTakeMerged: (content: string) => void
 }) => {
   const t = useT()
   const label = KIND_LABEL[conflict.kind]
   const theirsChanged = conflict.kind === 'theirs' || conflict.kind === 'both' || conflict.kind === 'same'
+  /**
+   * For a body both sides changed: the two sets of changes put together, when
+   * they are on different lines (`mergeLines`). Offered beside the choice, never
+   * taken unasked; when the changes overlap, or are too many to compare, there
+   * is nothing to offer and the choice below is all there is.
+   */
+  const merged = useMemo(() => {
+    if (conflict.field !== 'content' || conflict.kind !== 'both') return null
+    const merge = mergeLines(conflict.opened, conflict.mine, conflict.latest)
+    return merge.kind === 'merged' ? merge.content : null
+  }, [conflict.field, conflict.kind, conflict.opened, conflict.mine, conflict.latest])
   return (
     <div>
       <h3>{t(FIELD_LABEL[conflict.field])}</h3>
@@ -916,6 +1042,22 @@ const ConflictField = ({
               {conflict.opened} → {conflict.mine}
             </pre>
           )}
+          {conflict.field === 'content' && merged !== null && merged === conflict.mine ? (
+            <p className="hint" role="status">
+              {t('edit.mergedTaken')}
+            </p>
+          ) : conflict.field === 'content' && merged !== null ? (
+            <>
+              <p className="hint">{t('edit.mergeOffer')}</p>
+              {/* Against their version: what saving the combined body would change of it. */}
+              <DiffView before={conflict.latest} after={merged} />
+              <div className="row wrap">
+                <button type="button" onClick={() => onTakeMerged(merged)}>
+                  {t('edit.takeMerged')}
+                </button>
+              </div>
+            </>
+          ) : null}
           <div className="row wrap">
             <button type="button" aria-pressed={choice === 'mine'} onClick={() => onChoose('mine')}>
               {t('edit.keepMine')}

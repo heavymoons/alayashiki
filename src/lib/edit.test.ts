@@ -17,6 +17,7 @@ import {
   listDrafts,
   loadDraft,
   memberDrafts,
+  newerVersion,
   ownsDraft,
   rebase,
   moveDraft,
@@ -28,8 +29,63 @@ import {
   type StoredDraft,
 } from './edit'
 import { lostPlaceholders } from './editor-files'
+import { mergeLines } from './merge'
 
 const opened: Fields = { content: 'one\ntwo\n', title: 'Design', type: 'document', status: 'active' }
+
+describe('a newer version found while editing (#329)', () => {
+  it('is nothing new while the page is still at the version the draft is over', () => {
+    expect(newerVersion({ baseRevisionId: 'r1', conflictRevisionId: null }, 'r1')).toBe('same')
+  })
+
+  it('is said when somebody saved since', () => {
+    expect(newerVersion({ baseRevisionId: 'r1', conflictRevisionId: null }, 'r2')).toBe('newer')
+  })
+
+  it('is not said again for the version a conflict is already laid out against', () => {
+    expect(newerVersion({ baseRevisionId: 'r1', conflictRevisionId: 'r2' }, 'r2')).toBe('same')
+  })
+
+  it('is said again when the page moves on past that version', () => {
+    expect(newerVersion({ baseRevisionId: 'r1', conflictRevisionId: 'r2' }, 'r3')).toBe('newerAgain')
+  })
+
+  it('compared, is the conflict a refused save lays out, and leaves the draft and its base alone', () => {
+    const theirs: Fields = { ...opened, content: 'zero\none\ntwo\n' }
+    const draft: Fields = { ...opened, content: 'one\ntwo\nthree\n' }
+    const before = { opened: { ...opened }, draft: { ...draft } }
+    const fields = conflictOf(opened, theirs, draft)
+    expect(fields.find((one) => one.field === 'content')).toMatchObject({ kind: 'both', mine: draft.content, latest: theirs.content })
+    expect({ opened, draft }).toEqual(before)
+    // Nothing is sent until every field both changed has a choice.
+    expect(rebase(fields, {})).toEqual({ ready: false, undecided: ['content'] })
+  })
+
+  it('takes a combined body as this side’s, written over their version and sent against it', () => {
+    const body = 'a\n\nb\n\nc\n'
+    const base: Fields = { ...opened, content: body }
+    const theirs: Fields = { ...base, content: body.replace('c', 'C') }
+    const mine: Fields = { ...base, content: body.replace('a', 'A') }
+    const merge = mergeLines(base.content, mine.content, theirs.content)
+    expect(merge).toEqual({ kind: 'merged', content: 'A\n\nb\n\nC\n' })
+    if (merge.kind !== 'merged') throw new Error('not merged')
+
+    // Taken into the draft and chosen as mine: what is sent is over their revision, and holds their change.
+    const draft: Fields = { ...mine, content: merge.content }
+    const rebased = rebase(conflictOf(base, theirs, draft), { content: 'mine' })
+    expect(rebased).toEqual({ ready: true, draft })
+    expect(
+      editArguments({ pageId: 'p1', expectedRevisionId: 'r2', opened: theirs, draft, summary: '', resolves: [] }),
+    ).toEqual({ pageId: 'p1', expectedRevisionId: 'r2', content: 'A\n\nb\n\nC\n' })
+  })
+
+  it('offers nothing to combine when both changed the same line, leaving the choice', () => {
+    const base: Fields = { ...opened, content: 'a\nb\n' }
+    expect(mergeLines(base.content, 'A\nb\n', 'a2\nb\n')).toEqual({ kind: 'overlap' })
+    const fields = conflictOf(base, { ...base, content: 'a2\nb\n' }, { ...base, content: 'A\nb\n' })
+    expect(rebase(fields, { content: 'theirs' })).toEqual({ ready: true, draft: { ...base, content: 'a2\nb\n' } })
+  })
+})
 
 const edit = (draft: Fields, summary = '', resolves: string[] = []) =>
   editArguments({ pageId: 'p1', expectedRevisionId: 'r1', opened, draft, summary, resolves })
