@@ -19,6 +19,8 @@ import {
   memberDrafts,
   newerVersion,
   ownsDraft,
+  planTakeIn,
+  takeIn,
   rebase,
   moveDraft,
   restoreDraft,
@@ -29,7 +31,6 @@ import {
   type StoredDraft,
 } from './edit'
 import { lostPlaceholders } from './editor-files'
-import { mergeLines } from './merge'
 
 const opened: Fields = { content: 'one\ntwo\n', title: 'Design', type: 'document', status: 'active' }
 
@@ -61,29 +62,112 @@ describe('a newer version found while editing (#329)', () => {
     expect(rebase(fields, {})).toEqual({ ready: false, undecided: ['content'] })
   })
 
-  it('takes a combined body as this side’s, written over their version and sent against it', () => {
-    const body = 'a\n\nb\n\nc\n'
-    const base: Fields = { ...opened, content: body }
+})
+
+describe('taking the latest version into the draft (#329)', () => {
+  const body = 'a\n\nb\n\nc\n'
+  const base: Fields = { ...opened, content: body }
+
+  it('plans a clean take-in when the two changed different lines, and changes nothing by planning', () => {
     const theirs: Fields = { ...base, content: body.replace('c', 'C') }
     const mine: Fields = { ...base, content: body.replace('a', 'A') }
-    const merge = mergeLines(base.content, mine.content, theirs.content)
-    expect(merge).toEqual({ kind: 'merged', content: 'A\n\nb\n\nC\n' })
-    if (merge.kind !== 'merged') throw new Error('not merged')
-
-    // Taken into the draft and chosen as mine: what is sent is over their revision, and holds their change.
-    const draft: Fields = { ...mine, content: merge.content }
-    const rebased = rebase(conflictOf(base, theirs, draft), { content: 'mine' })
-    expect(rebased).toEqual({ ready: true, draft })
-    expect(
-      editArguments({ pageId: 'p1', expectedRevisionId: 'r2', opened: theirs, draft, summary: '', resolves: [] }),
-    ).toEqual({ pageId: 'p1', expectedRevisionId: 'r2', content: 'A\n\nb\n\nC\n' })
+    const before = JSON.stringify([base, mine, theirs])
+    expect(planTakeIn(base, mine, theirs)).toEqual({ kind: 'plan', content: 'A\n\nb\n\nC\n', conflicts: 0 })
+    expect(JSON.stringify([base, mine, theirs])).toBe(before)
   })
 
-  it('offers nothing to combine when both changed the same line, leaving the choice', () => {
-    const base: Fields = { ...opened, content: 'a\nb\n' }
-    expect(mergeLines(base.content, 'A\nb\n', 'a2\nb\n')).toEqual({ kind: 'overlap' })
-    const fields = conflictOf(base, { ...base, content: 'a2\nb\n' }, { ...base, content: 'A\nb\n' })
-    expect(rebase(fields, { content: 'theirs' })).toEqual({ ready: true, draft: { ...base, content: 'a2\nb\n' } })
+  it('taken in, is a draft over the latest version: saved against it, sending only this side’s change', () => {
+    const theirs: Fields = { ...base, content: body.replace('c', 'C') }
+    const mine: Fields = { ...base, content: body.replace('a', 'A') }
+    const plan = planTakeIn(base, mine, theirs)
+    if (plan.kind !== 'plan') throw new Error('no plan')
+    const taken = takeIn(base, mine, theirs, plan.content)
+    expect(taken).toEqual({ kind: 'settled', base: theirs, draft: { ...mine, content: 'A\n\nb\n\nC\n' } })
+    if (taken.kind !== 'settled') throw new Error('not settled')
+    // The save names the latest revision, so one written since is still refused by the server.
+    expect(
+      editArguments({ pageId: 'p1', expectedRevisionId: 'r2', opened: taken.base, draft: taken.draft, summary: '', resolves: [] }),
+    ).toEqual({ pageId: 'p1', expectedRevisionId: 'r2', content: 'A\n\nb\n\nC\n' })
+    expect(checkDraft({ base: taken.base, draft: taken.draft, summary: '', creating: false })).toMatchObject({
+      unresolved: false,
+      canSave: true,
+    })
+  })
+
+  it('marks the lines both changed, takes in the rest, and may not be saved until the markers are gone', () => {
+    const theirs: Fields = { ...base, content: 'a\n\ntheirs\n\nC\n' }
+    const mine: Fields = { ...base, content: 'A\n\nmine\n\nc\n' }
+    const plan = planTakeIn(base, mine, theirs)
+    expect(plan).toMatchObject({ kind: 'plan', conflicts: 1 })
+    if (plan.kind !== 'plan') throw new Error('no plan')
+    expect(plan.content).toBe(
+      'A\n\n<<<<<<< alayashiki:mine\nmine\n======= alayashiki\ntheirs\n>>>>>>> alayashiki:latest\n\nC\n',
+    )
+    const taken = takeIn(base, mine, theirs, plan.content)
+    if (taken.kind !== 'settled') throw new Error('not settled')
+    expect(checkDraft({ base: taken.base, draft: taken.draft, summary: '', creating: false })).toMatchObject({
+      unresolved: true,
+      canSave: false,
+      dirty: true,
+    })
+    // Settled by hand: the markers deleted, one line kept.
+    const settled = { ...taken.draft, content: 'A\n\nmine and theirs\n\nC\n' }
+    expect(checkDraft({ base: taken.base, draft: settled, summary: '', creating: false })).toMatchObject({
+      unresolved: false,
+      canSave: true,
+    })
+  })
+
+  it('holds a draft restored with markers in it to the same rule', () => {
+    const latest = { revisionId: 'r2', fields: { ...base, content: 'a\n\ntheirs\n\nc\n' } }
+    const stored: StoredDraft = {
+      openedRevisionId: 'r2',
+      base: latest.fields,
+      draft: { ...base, content: 'a\n\n<<<<<<< alayashiki:mine\nmine\n======= alayashiki\ntheirs\n>>>>>>> alayashiki:latest\n\nc\n' },
+      summary: '',
+      resolves: [],
+      savedAt: '2026-12-06T00:00:00.000Z',
+    }
+    const restored = restoreDraft(stored, latest)
+    expect(restored.conflict).toBeNull()
+    expect(checkDraft({ base: restored.base, draft: restored.draft, summary: '', creating: false })).toMatchObject({
+      unresolved: true,
+      canSave: false,
+    })
+  })
+
+  it('leaves a title both changed to the choice it always was, with the body already taken in', () => {
+    const theirs: Fields = { ...base, title: 'Their title', content: body.replace('c', 'C') }
+    const mine: Fields = { ...base, title: 'My title', content: body.replace('a', 'A') }
+    const plan = planTakeIn(base, mine, theirs)
+    if (plan.kind !== 'plan') throw new Error('no plan')
+    const taken = takeIn(base, mine, theirs, plan.content)
+    expect(taken).toMatchObject({ kind: 'choose', draft: { title: 'My title', content: 'A\n\nb\n\nC\n' }, choices: { content: 'mine' } })
+    if (taken.kind !== 'choose') throw new Error('not choose')
+    expect(rebase(taken.fields, taken.choices)).toEqual({ ready: false, undecided: ['title'] })
+    expect(rebase(taken.fields, { ...taken.choices, title: 'theirs' })).toEqual({
+      ready: true,
+      draft: { ...mine, title: 'Their title', content: 'A\n\nb\n\nC\n' },
+    })
+  })
+
+  it('takes a status only they changed along with the body', () => {
+    const theirs: Fields = { ...base, status: 'inactive', content: body.replace('c', 'C') }
+    const mine: Fields = { ...base, content: body.replace('a', 'A') }
+    const plan = planTakeIn(base, mine, theirs)
+    if (plan.kind !== 'plan') throw new Error('no plan')
+    expect(takeIn(base, mine, theirs, plan.content)).toEqual({
+      kind: 'settled',
+      base: theirs,
+      draft: { ...mine, status: 'inactive', content: 'A\n\nb\n\nC\n' },
+    })
+  })
+
+  it('plans nothing past the diff budget, leaving the comparison by hand', () => {
+    const lines = (prefix: string) => Array.from({ length: 30 }, (_, i) => `${prefix}${i}`).join('\n')
+    expect(
+      planTakeIn({ ...base, content: lines('a') }, { ...base, content: lines('b') }, { ...base, content: lines('c') }, 100),
+    ).toEqual({ kind: 'tooLarge' })
   })
 })
 

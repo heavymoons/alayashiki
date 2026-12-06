@@ -33,6 +33,8 @@ import {
   loadDraft,
   newerVersion,
   ownsDraft,
+  planTakeIn,
+  takeIn,
   rebase,
   restoreDraft,
   sessionDraftKey,
@@ -50,7 +52,7 @@ import type { MessageKey } from '@/lib/i18n'
 import { GuardedLink, useLeaveGuard } from '@/lib/leave-guard'
 import { useT } from '@/lib/locale'
 import { Markdown } from '@/lib/markdown'
-import { mergeLines } from '@/lib/merge'
+import { hasConflictMarkers, placeAfter, type BodyPlace } from '@/lib/merge'
 import { DraftOffer, FileNotes, PageEditor, UnclaimedDraft, UnkeptDraft } from '@/lib/page-editor'
 import { uploadQueuedFile } from '@/lib/page-files'
 import { browserWatchEnvironment, startPageWatch } from '@/lib/page-watch'
@@ -170,7 +172,11 @@ const EditBody = () => {
   const canSave =
     check && lost === 0
       ? check.canSave ||
-        (pending > 0 && !check.contentOver && !check.summaryOver && check.titleProblem === undefined)
+        (pending > 0 &&
+          !check.contentOver &&
+          !check.summaryOver &&
+          check.titleProblem === undefined &&
+          !check.unresolved)
       : false
   const release = useLeaveGuard((Boolean(check?.dirty) || pending > 0) && notHidden === null)
 
@@ -181,6 +187,11 @@ const EditBody = () => {
    * when the person asks to compare.
    */
   const [newer, setNewer] = useState<{ gone: false; view: View } | { gone: true } | null>(null)
+  /** The two versions were too large to put together: said, and compared by hand instead. */
+  const [tooLarge, setTooLarge] = useState(false)
+  /** The body's box and where its selection goes after the body is replaced (`PageEditor`). */
+  const area = useRef<HTMLTextAreaElement | null>(null)
+  const selectionAfter = useRef<BodyPlace | null>(null)
   const watchPaused = useRef(true)
   const watchVersion = useRef(0)
   // Kept in a ref for the watch, which outlives the render it was started in.
@@ -592,6 +603,7 @@ const EditBody = () => {
     const rebased = rebase(conflict.fields, conflict.choices)
     // The same rule as Save: a link to a file nobody holds is resolved first.
     if (!rebased.ready || lostPlaceholders(rebased.draft.content, queue).length > 0) return
+    if (hasConflictMarkers(rebased.draft.content)) return
     const next: Editing = {
       ...editing,
       base: conflict.latest,
@@ -751,24 +763,48 @@ const EditBody = () => {
     )
   }
   /**
-   * The body with both sides' changes, taken into the draft because the person
-   * pressed for it (`mergeLines`). It holds what the other side wrote, so it is
-   * this side's body that is kept over theirs; nothing is saved until they save.
+   * Asks to take a latest version into the draft (#329): works out what that
+   * would do and asks before editing the draft. If the comparison is too
+   * large, the two versions can still be compared by hand.
    */
-  const takeMerged = (content: string) =>
-    setEditing((before) => {
-      if (!before?.conflict) return before
-      const draft = { ...before.draft, content }
-      return {
-        ...before,
-        draft,
-        conflict: {
-          ...before.conflict,
-          fields: conflictOf(before.base, before.conflict.latest, draft),
-          choices: { ...before.conflict.choices, content: 'mine' },
-        },
-      }
-    })
+  const askTakeIn = (source: { latest: Fields; latestRevisionId: string; view: View | null }) => {
+    if (busy || check.unresolved) return
+    const plan = planTakeIn(editing.base, editing.draft, source.latest)
+    setTooLarge(plan.kind === 'tooLarge')
+    if (plan.kind === 'tooLarge') {
+      if (source.view) compareWithLatest()
+      return
+    }
+    const message = plan.conflicts === 0
+      ? t('edit.takeInConfirm')
+      : t('edit.mergeMyselfConfirm').replace('{count}', () => String(plan.conflicts))
+    if (!window.confirm(message)) return
+
+    const taken = takeIn(editing.base, editing.draft, source.latest, plan.content)
+    const box = area.current
+    if (box) {
+      selectionAfter.current = placeAfter(
+        box.value,
+        plan.content.replace(/\r\n?/g, '\n'),
+        { start: box.selectionStart, end: box.selectionEnd, scrollTop: box.scrollTop },
+        Number.parseFloat(getComputedStyle(box).lineHeight) || 20,
+      )
+    }
+    const { latest, latestRevisionId } = source
+    if (source.view) setView(source.view)
+    setEditing((before) =>
+      !before
+        ? before
+        : taken.kind === 'settled'
+          ? { ...before, base: taken.base, baseRevisionId: latestRevisionId, draft: taken.draft, conflict: null }
+          : {
+              ...before,
+              draft: taken.draft,
+              // A title, type or status both changed is still chosen as it always was.
+              conflict: { latestRevisionId, latest, fields: taken.fields, choices: taken.choices },
+            },
+    )
+  }
   const update = (patch: Partial<Editing>) => setEditing((before) => (before ? { ...before, ...patch } : before))
   // Typing on while a conflict is up changes what "mine" is, so the conflict is
   // worked out again from the same two versions; the choices made stay.
@@ -833,10 +869,39 @@ const EditBody = () => {
       ) : newerKind !== 'same' ? (
         <section className="detail" role="status">
           <p>{t(newerKind === 'newer' ? 'edit.newerVersion' : 'edit.newerAgain')}</p>
-          <button type="button" disabled={busy} onClick={compareWithLatest}>
-            {t('edit.compareChanges')}
-          </button>
+          <div className="row wrap">
+            <button
+              type="button"
+              disabled={busy || check.unresolved}
+              onClick={() =>
+                newer && !newer.gone
+                  ? askTakeIn({
+                      latest: fieldsOf(newer.view),
+                      latestRevisionId: newer.view.currentRevisionId,
+                      view: newer.view,
+                    })
+                  : undefined
+              }
+            >
+              {t('edit.takeInLatest')}
+            </button>
+            <button type="button" disabled={busy} onClick={compareWithLatest}>
+              {t('edit.compareChanges')}
+            </button>
+          </div>
         </section>
+      ) : null}
+
+      {tooLarge ? (
+        <p className="hint" role="status">
+          {t('edit.takeInTooLarge')}
+        </p>
+      ) : null}
+
+      {check.unresolved ? (
+        <p className="error" role="status">
+          {t('edit.unresolvedMarkers')}
+        </p>
       ) : null}
 
       {conflict ? (
@@ -848,13 +913,26 @@ const EditBody = () => {
               <ConflictField
                 key={one.field}
                 conflict={one}
-                onTakeMerged={takeMerged}
                 choice={conflict.choices[one.field]}
                 onChoose={(choice) =>
                   update({ conflict: { ...conflict, choices: { ...conflict.choices, [one.field]: choice } } })
                 }
               />
             ))}
+          {/* For a body both changed: their changes taken into the draft, instead of choosing one whole body. */}
+          {conflict.fields.some((one) => one.field === 'content' && one.kind === 'both') ? (
+            <div className="row wrap">
+              <button
+                type="button"
+                disabled={busy || check.unresolved}
+                onClick={() =>
+                  askTakeIn({ latest: conflict.latest, latestRevisionId: conflict.latestRevisionId, view: null })
+                }
+              >
+                {t('edit.takeInLatest')}
+              </button>
+            </div>
+          ) : null}
           {rebased && !rebased.ready ? <p className="hint">{t('edit.chooseFirst')}</p> : null}
           {rebased?.ready && !leftToSend ? (
             <>
@@ -880,6 +958,8 @@ const EditBody = () => {
                 busy ||
                 !rebased?.ready ||
                 lostPlaceholders(rebased.draft.content, queue).length > 0 ||
+                // A body with a conflict still marked in it is not saved from here either (#329).
+                hasConflictMarkers(rebased.draft.content) ||
                 check.contentOver ||
                 check.summaryOver ||
                 check.titleProblem !== undefined
@@ -901,6 +981,8 @@ const EditBody = () => {
           check={check}
           showStatus
           disabled={busy || Boolean(offer)}
+          area={area}
+          selectionAfter={selectionAfter}
           files={queue}
           attached={(view.files ?? []).filter((file): file is NonNullable<typeof file> => Boolean(file))}
           onAddFiles={(content, added) => {
@@ -994,28 +1076,14 @@ const ConflictField = ({
   conflict,
   choice,
   onChoose,
-  onTakeMerged,
 }: {
   conflict: FieldConflict
   choice: Choice | undefined
   onChoose: (choice: Choice) => void
-  /** Takes a body holding both sides' changes into the draft (#329). */
-  onTakeMerged: (content: string) => void
 }) => {
   const t = useT()
   const label = KIND_LABEL[conflict.kind]
   const theirsChanged = conflict.kind === 'theirs' || conflict.kind === 'both' || conflict.kind === 'same'
-  /**
-   * For a body both sides changed: the two sets of changes put together, when
-   * they are on different lines (`mergeLines`). Offered beside the choice, never
-   * taken unasked; when the changes overlap, or are too many to compare, there
-   * is nothing to offer and the choice below is all there is.
-   */
-  const merged = useMemo(() => {
-    if (conflict.field !== 'content' || conflict.kind !== 'both') return null
-    const merge = mergeLines(conflict.opened, conflict.mine, conflict.latest)
-    return merge.kind === 'merged' ? merge.content : null
-  }, [conflict.field, conflict.kind, conflict.opened, conflict.mine, conflict.latest])
   return (
     <div>
       <h3>{t(FIELD_LABEL[conflict.field])}</h3>
@@ -1042,22 +1110,6 @@ const ConflictField = ({
               {conflict.opened} → {conflict.mine}
             </pre>
           )}
-          {conflict.field === 'content' && merged !== null && merged === conflict.mine ? (
-            <p className="hint" role="status">
-              {t('edit.mergedTaken')}
-            </p>
-          ) : conflict.field === 'content' && merged !== null ? (
-            <>
-              <p className="hint">{t('edit.mergeOffer')}</p>
-              {/* Against their version: what saving the combined body would change of it. */}
-              <DiffView before={conflict.latest} after={merged} />
-              <div className="row wrap">
-                <button type="button" onClick={() => onTakeMerged(merged)}>
-                  {t('edit.takeMerged')}
-                </button>
-              </div>
-            </>
-          ) : null}
           <div className="row wrap">
             <button type="button" aria-pressed={choice === 'mine'} onClick={() => onChoose('mine')}>
               {t('edit.keepMine')}

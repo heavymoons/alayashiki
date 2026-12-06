@@ -272,10 +272,15 @@ export const STRINGS = {
     'edit.newerAgain': 'The page has changed again since the version compared below.',
     'edit.newerGone': 'This page was deleted while you were editing. Your draft is still kept in this browser.',
     'edit.compareChanges': 'Compare changes',
-    'edit.mergeOffer':
-      'You and they changed different lines, so both sets of changes can be combined. Shown below against their version; check it before using it.',
-    'edit.takeMerged': 'Use the combined text',
-    'edit.mergedTaken': 'Your draft now holds both sets of changes. Review it, then save.',
+    'edit.takeInLatest': 'Take in the latest changes',
+    'edit.takeInConfirm':
+      'Take the latest version’s changes into what you are editing? They are on different lines from yours, so both are kept. Nothing is published until you save.',
+    'edit.mergeMyselfConfirm':
+      'The latest version changed the same lines as you in {count} place(s). Merge them yourself? Each place will be marked in the body with your lines and the latest version’s, between “<<<<<<< alayashiki:mine” and “>>>>>>> alayashiki:latest”; everything else is combined. Edit each place and delete the marker lines. You cannot save until none is left.',
+    'edit.takeInTooLarge':
+      'The two versions differ too much to combine automatically. Compare them below and choose, or copy across by hand.',
+    'edit.unresolvedMarkers':
+      'The body still has conflict markers (lines beginning “<<<<<<< alayashiki”, “======= alayashiki” or “>>>>>>> alayashiki”). Settle each place and delete those lines to save.',
     'edit.nothingLeft': 'Nothing of yours is left to save over the latest version.',
     'edit.continueLatest': 'Continue from the latest version',
     'edit.saving': 'Saving…',
@@ -674,10 +679,15 @@ export const STRINGS = {
     'edit.newerAgain': '下で比較している版のあとに、ページがさらに変更されました。',
     'edit.newerGone': '編集中にこのページが削除されました。下書きはこのブラウザに残っています。',
     'edit.compareChanges': '変更を比較',
-    'edit.mergeOffer':
-      '自分と相手が変えた行が重なっていないので、両方の変更を組み合わせられます。相手の版との差分を下に示します。内容を確認してから使ってください。',
-    'edit.takeMerged': '組み合わせた本文を使う',
-    'edit.mergedTaken': '下書きに両方の変更が入りました。内容を確認してから保存してください。',
+    'edit.takeInLatest': '最新版の変更を取り込む',
+    'edit.takeInConfirm':
+      '最新版の変更を編集内容に取り込みますか？ 自分の変更とは別の行なので、両方が残ります。保存するまで公開されません。',
+    'edit.mergeMyselfConfirm':
+      '最新版は、自分と同じ行を {count} か所で変更しています。自分でマージしますか？ その箇所に、自分の行と最新版の行を「<<<<<<< alayashiki:mine」と「>>>>>>> alayashiki:latest」ではさんで本文に入れます。それ以外の変更は取り込みます。各箇所を直し、目印の行を消してください。目印が残っている間は保存できません。',
+    'edit.takeInTooLarge':
+      '2つの版の違いが大きく、自動では取り込めません。下の比較から選ぶか、手作業で写してください。',
+    'edit.unresolvedMarkers':
+      '本文に競合の目印（「<<<<<<< alayashiki」「======= alayashiki」「>>>>>>> alayashiki」で始まる行）が残っています。各箇所を直し、その行を消すと保存できます。',
     'edit.nothingLeft': '最新版に対して保存する、あなたの変更は残っていません。',
     'edit.continueLatest': '最新版から続ける',
     'edit.saving': '保存中…',

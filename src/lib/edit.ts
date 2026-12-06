@@ -17,6 +17,7 @@
 import { MAX_COMMENT_BYTES, MAX_HOME_BYTES, MAX_PAGE_CONTENT_BYTES } from '../../amplify/shared/constants'
 import { utf8ByteLength } from '../../amplify/shared/content'
 import { normalizeName, titleIssue, titleProblem, type TitleIssue } from '../../amplify/shared/keys'
+import { hasConflictMarkers, integrateLines } from './merge'
 
 export const FIELDS = ['content', 'title', 'type', 'status'] as const
 export type Field = (typeof FIELDS)[number]
@@ -66,6 +67,13 @@ export type DraftCheck = {
   /** Home over what the instructions carry. A warning, not a reason to refuse. */
   homeOver: boolean
   home: boolean
+  /**
+   * The body still holds a conflict marker left by taking in the latest
+   * version (#329, `merge.ts`): it is not saved until the person has settled
+   * what is between them. Read from the body itself, so a draft restored later
+   * is held to it too.
+   */
+  unresolved: boolean
   /** Whether there is anything a person would lose by leaving. */
   dirty: boolean
   canSave: boolean
@@ -95,8 +103,10 @@ export const checkDraft = (args: {
   const problem = titleProblem(draft.type, draft.title)
   const issue = titleIssue(draft.type, draft.title)
   const home = isHome(draft) || isHome(base)
-  const valid = !contentOver && !summaryOver && problem === undefined
+  const unresolved = !creating && hasConflictMarkers(draft.content)
+  const valid = !contentOver && !summaryOver && problem === undefined && !unresolved
   return {
+    unresolved,
     changed,
     contentBytes,
     contentOver,
@@ -241,6 +251,47 @@ export const newerVersion = (
     return latestRevisionId === working.conflictRevisionId ? 'same' : 'newerAgain'
   }
   return latestRevisionId === working.baseRevisionId ? 'same' : 'newer'
+}
+
+/**
+ * What taking the latest version into the draft would do to the body (#329),
+ * worked out before anything is changed so the screen can ask first: how many
+ * places collide, or that the two are too large to put together.
+ */
+export type TakeInPlan = { kind: 'plan'; content: string; conflicts: number } | { kind: 'tooLarge' }
+
+export const planTakeIn = (base: Fields, draft: Fields, latest: Fields, limit?: number): TakeInPlan => {
+  const merged = integrateLines(base.content, draft.content, latest.content, limit)
+  return merged.kind === 'tooLarge' ? merged : { kind: 'plan', content: merged.content, conflicts: merged.conflicts }
+}
+
+/**
+ * The draft after the latest version was taken into it (#329).
+ *
+ * `content` is the body `planTakeIn` worked out: it holds the latest version's
+ * changes already, with markers where they collided, so for the body this
+ * side's value is the one kept. The other fields go as a conflict always goes:
+ * what only they changed is theirs, what only this side changed stays.
+ *
+ * - `settled`: nothing else collides. The draft is now one written over the
+ *   latest version, and that version is what a save names.
+ * - `choose`: a title, type or status both sides changed differently is still
+ *   to be chosen, in the conflict the screen already knows how to show. The
+ *   body is in the draft, and the version written over moves on when the
+ *   choice is made.
+ */
+export type TakenIn =
+  | { kind: 'settled'; base: Fields; draft: Fields }
+  | { kind: 'choose'; draft: Fields; fields: FieldConflict[]; choices: Partial<Record<Field, Choice>> }
+
+export const takeIn = (base: Fields, draft: Fields, latest: Fields, content: string): TakenIn => {
+  const next = { ...draft, content }
+  const fields = conflictOf(base, latest, next)
+  const choices: Partial<Record<Field, Choice>> = { content: 'mine' }
+  const rebased = rebase(fields, choices)
+  return rebased.ready
+    ? { kind: 'settled', base: latest, draft: rebased.draft }
+    : { kind: 'choose', draft: next, fields, choices }
 }
 
 // ---------------------------------------------------------------------------
