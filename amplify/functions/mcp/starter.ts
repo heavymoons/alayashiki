@@ -38,9 +38,9 @@ export const STARTER_ROLES: readonly string[] = [
   'An example format for a subject document.',
   'One way to grow Home and index pages, keep work notes, and review the structure.',
   'An optional starting point for organizing project pages.',
-  'An optional starting point for work notes.',
-  'A sample project with a goal, status, and next step.',
-  'A sample note showing how to capture and follow up on work.',
+  'An optional starting point for records that belong to no project.',
+  'A sample project with a goal, status, and next step, naming a research-notes page under it.',
+  'A sample note: an everyday record that belongs to no project.',
 ]
 
 export const STARTER_NOTE =

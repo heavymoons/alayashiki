@@ -1,19 +1,24 @@
-/** An optional starting point for work notes. */
+/**
+ * An optional starting point for records that belong to no project (#332). A
+ * project's own notes go under the project; the sample here is an everyday
+ * record that stands on its own.
+ */
 export const SAMPLE_NOTE_TITLE = 'メモ/サンプルメモ'
 
-export const NOTES = `ここは作業メモの入口の一例です。必要に応じて名前や内容を変え、メモへのリンクを追加してください。
+export const NOTES = `ここはプロジェクトに属さない記録の入口の一例です。必要に応じて名前や内容を変え、メモへのリンクを追加してください。
 
 - [[${SAMPLE_NOTE_TITLE}]]
 
-主題のページがあれば、経過はそのコメントにも残せます。まだ主題がないときは \`メモ/主題\` のようなページを作り、本文に共通のキーワードを記して後から探せます。
+プロジェクトの調査、議事録、作業メモは、そのプロジェクトの配下に置きます。どのプロジェクトにも属さない記録は \`メモ/主題\` のようなページを作り、本文に共通のキーワードを記して後から探せます。
 
-見直しのときに確かになった内容を主題のページに取り込みます。使い方はこの workspace に合わせて変えてください。
+あとでプロジェクトや主題のページができたら、確かになった内容をそこに取り込みます。使い方はこの workspace に合わせて変えてください。
 `
 
-export const SAMPLE_NOTE = `案内ページについての架空の作業メモです。
+export const SAMPLE_NOTE = `プリンターのトナーを交換したときのメモの例です。
 
-- 最初に載せる候補：連絡先、開発環境の準備、よく使うリンク。
-- 次回：開発環境の準備を試し、確認できた手順をプロジェクトの文書にまとめる。
+- プリンターのトナーを交換した。型番は前面カバーの内側のラベルに書いてある。
+- 交換後にテスト印刷をして、かすれがないことを確かめた。
+- 予備は棚の上段に1本ある。残りが無くなる前に注文する。
 
 [[メモ]]
 `

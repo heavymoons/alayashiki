@@ -31,10 +31,10 @@ export const TOC_GUIDE = `How to keep Home as this workspace's table of contents
 
 One way to keep rough notes out of the contents without losing them. Change it to suit how this workspace works.
 
-- **Notes go on the subject first.** Progress, findings not yet settled and other working notes go as comments on the subject's document (\`comment_on_page\`), where whoever reads that document sees them.
-- **A notes page is also useful when there is no subject yet.** Choose a title such as \`Notes:<topic>\` or \`Notes/Topic\` and link its subject's keyword in the body. You can link to it from a notes entry point or find it by that keyword (\`pages_linking\`).
+- **A project's research, meeting notes and work notes go under that project from the start.** Title them like \`Projects/<name>/Research notes\`. Where the subject already has a document, progress and findings not yet settled can go as comments on it instead (\`comment_on_page\`), where whoever reads that document sees them.
+- **A notes page is for a record that belongs to no project.** Choose a title such as \`Notes:<topic>\` or \`Notes/Topic\` and link the keyword of what it records in the body. You can link to it from a notes entry point or find it by that keyword (\`pages_linking\`).
   - Why: Home and the indexes are where people look for what is current, and notes listed there crowd it out.
-- **Fold them in when reviewing**, or when comments have piled up since the body was last updated (\`pagesPastBody\` in \`survey_wiki\`). Write what has settled into the document's body and, in the same edit, hide the comments it came from (\`resolvesComments\` on \`write_page\`). A notes page whose subject has grown becomes a document or a line in an index; one that is finished is made inactive. Move it; do not delete it.
+- **Fold them in when reviewing**, or when comments have piled up since the body was last updated (\`pagesPastBody\` in \`survey_wiki\`). Write what has settled into the document's body and, in the same edit, hide the comments it came from (\`resolvesComments\` on \`write_page\`). Link useful notes from the index so people can find them later. If you move the useful parts to another page, mark the original note inactive to keep its history.
 - **Older material stays reachable.** Hidden comments and earlier versions stay in the history (\`page_history\`), and an inactive page is still found by its title and its keywords.
 
 ## Reviewing

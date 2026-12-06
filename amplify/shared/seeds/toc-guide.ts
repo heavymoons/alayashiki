@@ -16,10 +16,11 @@
  * than guidance about the purpose.
  *
  * Its "作業メモ" section (#270) keeps working notes out of the contents
- * without losing them: on the subject's document as comments first, a
- * `メモ:` page only where there is no subject yet, folded in at review, moved
- * rather than deleted. One way among others, said as such, since how a
- * workspace takes notes is its own to decide.
+ * without losing them: a project's research, meeting notes and work notes
+ * under the project from the start (or as comments where the subject has a
+ * document), a `メモ` page for a record that belongs to no project (#332),
+ * folded in at review, moved rather than deleted. One way among others, said
+ * as such, since how a workspace takes notes is its own to decide.
  */
 export const TOC_GUIDE = `Home をこの workspace の目次に保ち、ページが増えるのに合わせて索引ページを育て、ときどき使われ方に合わせて構造を見直すための手順です。ここに書くのは一例で、合わなければこのページを書き換えてかまいません。数字はどれも目安です。
 
@@ -45,10 +46,10 @@ export const TOC_GUIDE = `Home をこの workspace の目次に保ち、ペー�
 
 荒いメモを、なくさずに目次の外に置く一例です。この workspace の進め方に合わせて変えてください。
 
-- **メモは、まず主題のページに書きます。** 経過、まだ確かでない分かったこと、そのほかの作業中のメモは、その主題の document へのコメント（\`comment_on_page\`）にします。その document を読む人の目に入ります。
-- **メモのページは、主題がまだ無いときにも使えます。** タイトルは \`メモ:<主題>\` や \`メモ/主題\` など自由に決め、本文で何についてのメモかのキーワードにリンクします。必要ならメモの入口から辿れます。そのキーワード（\`pages_linking\`）でも引けます。
+- **プロジェクトの調査、議事録、作業メモは、最初からそのプロジェクトの配下に置きます。** タイトルは \`プロジェクト/<名前>/調査メモ\` のようにします。主題の document が既にあれば、経過やまだ確かでない分かったことは、そのコメント（\`comment_on_page\`）にしてもかまいません。その document を読む人の目に入ります。
+- **メモのページは、プロジェクトに属さない記録に使います。** タイトルは \`メモ:<主題>\` や \`メモ/主題\` など自由に決め、本文で何についての記録かのキーワードにリンクします。必要ならメモの入口から辿れます。そのキーワード（\`pages_linking\`）でも引けます。
   - なぜ: Home と索引は、いま有効なものを人が探す場所で、メモが並ぶと埋もれます。
-- **見直しのときに取り込みます。** 本文を更新してからコメントがたまったとき（\`survey_wiki\` の \`pagesPastBody\`）もそうします。確かになったことを document の本文に書き、同じ編集で、もとになったコメントを隠します（\`write_page\` の \`resolvesComments\`）。主題が育ったメモのページは document か索引の1行にし、済んだものは inactive にします。動かし、消しません。
+- **見直しのときに取り込みます。** 本文を更新してからコメントがたまったとき（\`survey_wiki\` の \`pagesPastBody\`）もそうします。確かになったことを document の本文に書き、同じ編集で、もとになったコメントを隠します（\`write_page\` の \`resolvesComments\`）。後から読む人にも役立つメモは、索引にリンクを足します。要点を別のページに移して役目を終えたメモは、履歴が残るよう inactive にします。
 - **古いものにも辿り着けます。** 隠したコメントと前の版は履歴（\`page_history\`）に残り、inactive のページもタイトルとキーワードで引けます。
 
 ## 見直すとき
