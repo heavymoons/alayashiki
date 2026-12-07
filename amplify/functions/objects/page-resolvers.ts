@@ -47,7 +47,7 @@ import type { PageStatus, PageType } from '../../shared/constants'
 import { openCursor, packPageLately, pageBelongsInLately, redactionCaller, sealCursor } from '../../shared/decisions'
 import type { PageLately, PageLatelyRow } from '../../shared/decisions'
 import { utf8ByteLength } from '../../shared/content'
-import { normalizeName, vocabularyPk, wsUpdatedPk } from '../../shared/keys'
+import { commentIdOfSk, normalizeName, vocabularyPk, wsUpdatedPk } from '../../shared/keys'
 import { extractKeywords, isOneLink } from '../../shared/wikitext'
 import {
   activeCommentsAfter,
@@ -58,6 +58,7 @@ import {
   listPages,
   pageHistory as readHistory,
   pagesByKeyword,
+  readComments,
   readPage as openPage,
   resolveDocument,
   resolveIssue,
@@ -116,7 +117,8 @@ export type PageResolverDeps = {
   /**
    * Hands a committed transition to webhook delivery (#323): a page created,
    * edited (renamed, retyped or given a new body), closed or reopened, or
-   * deleted, and a file confirmed as uploaded. Called after the write commits
+   * deleted, a file confirmed as uploaded, and a comment posted, hidden or
+   * shown again (#334). Called after the write commits
    * and only then, once per transition; it never throws. Absent in tests that
    * do not ask about it.
    */
@@ -136,6 +138,7 @@ export const PAGE_FIELDS = [
   'pagesLinking',
   'purgePage',
   'purgePageFile',
+  'readComments',
   'readPage',
   'redactPageHistory',
   'requestFileUpload',
@@ -283,6 +286,19 @@ const commentView = (comment: Item) => ({
   createdByAgent: text(comment, 'createdByAgent'),
   postedWithRevisionId: text(comment, 'postedWithRevisionId'),
 })
+
+/**
+ * A comment a write posted, as an event (#334): `comment_on_page`'s, or the
+ * one `write_page` carried. Nothing when the write carried none.
+ */
+const publishPosted = async (deps: PageResolverDeps, pageId: string, commentId: string | undefined) => {
+  if (commentId) await deps.publish?.({ type: 'comment.created', pageId, commentId })
+}
+
+/** What a hide or a restore calls for each comment it actually changed (#334). */
+const publishCommentStatus = (deps: PageResolverDeps, pageId: string) => async (sk: string) => {
+  await deps.publish?.({ type: 'comment.status_changed', pageId, commentId: commentIdOfSk(sk) })
+}
 
 // ---------------------------------------------------------------------------
 // The fields
@@ -609,6 +625,7 @@ const writePage = async (deps: PageResolverDeps, event: PageEvent<WriteArgs>) =>
         ...who,
       })
       await deps.publish?.({ type: 'page.created', pageId: created.pageId, revisionId: created.revisionId })
+      await publishPosted(deps, created.pageId, created.commentId)
       // A new document only: an issue is a piece of work by design (#179).
       const placement =
         type === 'document'
@@ -639,8 +656,10 @@ const writePage = async (deps: PageResolverDeps, event: PageEvent<WriteArgs>) =>
     ...who,
   })
   // One event for the edit, whatever it changed with the body — a rename, a
-  // type, a status. Hiding the comments it took in, below, is bookkeeping.
+  // type, a status. The comment it carried, and each comment it took in and
+  // hid below, are events of their own (#334).
   await deps.publish?.({ type: 'page.updated', pageId: written.pageId, revisionId: written.revisionId })
+  await publishPosted(deps, written.pageId, written.commentId)
 
   const commentsHidden: string[] = []
   const commentsAlreadyHidden: string[] = []
@@ -654,6 +673,7 @@ const writePage = async (deps: PageResolverDeps, event: PageEvent<WriteArgs>) =>
         pageId,
         commentSks: [commentSk],
         resolvedRevisionId: written.revisionId,
+        onChanged: publishCommentStatus(deps, pageId),
         ...who,
       })
       commentsHidden.push(...outcome.hidden)
@@ -768,7 +788,8 @@ const commentOnPage = async (deps: PageResolverDeps, event: PageEvent<CommentArg
     agent: deps.agentOf(event) ?? null,
   })
   const { statusChanged, ...comment } = added
-  // A comment is not an event; a comment that closed or reopened the page is that status change.
+  // The comment, and — when it closed or reopened the page — that status change as well (#334).
+  await publishPosted(deps, pageId, comment.commentId)
   if (statusChanged) await deps.publish?.({ type: 'page.status_changed', pageId })
   const counted = await sinceBody(() => activeCommentsSinceBody(deps.client, pageId), pageId)
   return { pageId, ...comment, commentsSinceBody: exactly(counted), fold: foldSuggestion(counted, status === 'inactive') }
@@ -821,11 +842,14 @@ const setCommentStatus = async (deps: PageResolverDeps, event: PageEvent<Comment
   const commentSks = event.arguments.commentSks ?? []
   if (commentSks.length === 0) throw invalid('name at least one comment, by its commentSk')
   const who = { actorId: deps.actorOf(event), agent: deps.agentOf(event) ?? null }
+  // Each comment whose status this call changed, as it commits (#334); one
+  // that already had the status changed nothing and publishes nothing.
+  const onChanged = publishCommentStatus(deps, pageId)
   if (status === 'inactive') {
-    const outcome = await hideComments(deps.client, { pageId, commentSks, ...who })
+    const outcome = await hideComments(deps.client, { pageId, commentSks, onChanged, ...who })
     return { pageId, status, changed: outcome.hidden, unchanged: outcome.alreadyHidden }
   }
-  const outcome = await restoreComments(deps.client, { pageId, commentSks, ...who })
+  const outcome = await restoreComments(deps.client, { pageId, commentSks, onChanged, ...who })
   return { pageId, status, changed: outcome.restored, unchanged: outcome.alreadyActive }
 }
 
@@ -903,6 +927,34 @@ const pageHistory = async (deps: PageResolverDeps, event: PageEvent<HistoryArgs>
     cursor: event.arguments.cursor ?? null,
   })
   return { pageId, ...history }
+}
+
+type CommentsArgs = PageRef & {
+  commentId?: string | null
+  includeHidden?: boolean | null
+  newestFirst?: boolean | null
+  limit?: number | null
+  cursor?: string | null
+}
+
+/**
+ * A page's comments alone (#334): one by the `commentId` a comment event
+ * carried, or a page of them. Any member, and a read-only key — it writes
+ * nothing. What it reads, and how, is `readComments` in `shared/page-reads.ts`.
+ */
+const readCommentsField = async (deps: PageResolverDeps, event: PageEvent<CommentsArgs>) => {
+  const pageId = await resolveRef(deps.client, event.arguments)
+  const commentId = event.arguments.commentId ?? undefined
+  const read = await readComments(deps.client, {
+    workspaceRef: await deps.workspaceRef(),
+    pageId,
+    ...(commentId !== undefined ? { commentId } : {}),
+    includeHidden: event.arguments.includeHidden === true,
+    descending: event.arguments.newestFirst === true,
+    limit: limitOf(event.arguments.limit, 50),
+    cursor: event.arguments.cursor ?? null,
+  })
+  return { pageId, ...read }
 }
 
 /** The derived lists #117 §4 names, by the name a caller asks with. */
@@ -1210,6 +1262,8 @@ export const resolvePageField = async (deps: PageResolverDeps, event: PageEvent<
         return await deletePage(deps, event as unknown as PageEvent<DeleteArgs>)
       case 'pageHistory':
         return await pageHistory(deps, event as unknown as PageEvent<HistoryArgs>)
+      case 'readComments':
+        return await readCommentsField(deps, event as unknown as PageEvent<CommentsArgs>)
       case 'listDerivedPages':
         return await listDerivedPages(deps, event as unknown as PageEvent<ListArgs>)
       case 'pagesLinking':

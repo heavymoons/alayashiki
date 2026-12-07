@@ -31,6 +31,7 @@ const CALLS: Record<string, Record<string, unknown>> = {
   delete_page: { pageId: 'p-1', expectedRevisionId: 'r-1' },
   redact_page_history: { pageId: 'p-1', revisionIds: ['r-1'], commentSks: ['c-1'] },
   page_history: { pageId: 'p-1' },
+  read_comments: { pageId: 'p-1', commentId: 'c-1' },
   list_pages: { list: 'open_issues' },
   pages_linking: { keyword: 'repo:github.com/acme/b' },
   list_keywords: {},
@@ -63,6 +64,7 @@ const FIELD: Record<string, string> = {
   delete_page: 'deletePage',
   redact_page_history: 'redactPageHistory',
   page_history: 'pageHistory',
+  read_comments: 'readComments',
   list_pages: 'listDerivedPages',
   pages_linking: 'pagesLinking',
   list_keywords: 'listKeywords',
@@ -87,7 +89,7 @@ beforeEach(() => {
 })
 
 describe('the tools an agent is offered', () => {
-  it('are the thirteen page tools, the three file tools, survey_wiki, about_workspace and starter_pages, and nothing else', () => {
+  it('are the fourteen page tools, the three file tools, survey_wiki, about_workspace and starter_pages, and nothing else', () => {
     // The old tools and these are never offered side by side (Requirements R1):
     // two ways to write the same thing is how half of it ends up in each.
     expect(tools.map((tool) => tool.name).sort()).toEqual([...Object.keys(FIELD), ...LOCAL].sort())
@@ -108,6 +110,7 @@ describe('the tools an agent is offered', () => {
   it.each([
     ['read_page', true],
     ['page_history', true],
+    ['read_comments', true],
     ['list_pages', true],
     ['pages_linking', true],
     ['list_keywords', true],
@@ -204,6 +207,7 @@ describe('naming a page', () => {
     'set_comment_status',
     'delete_page',
     'page_history',
+    'read_comments',
     'upload_file',
   ]
 

@@ -225,6 +225,9 @@ export const linkedSk = (linkedAt: string, pageId: string): string => `${linkedA
 export const commentSk = (createdAt: string, commentId: string): string =>
   `${createdAt}#${commentId}`
 
+/** The `commentId` a `commentSk` ends with: an ISO time has no `#` in it, so it follows the last one. */
+export const commentIdOfSk = (sk: string): string => sk.slice(sk.lastIndexOf('#') + 1)
+
 /**
  * `byPageActive` — the comments still worth reading.
  *

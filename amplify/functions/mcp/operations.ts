@@ -19,6 +19,7 @@ export const MCP_OPERATIONS = {
     'listPageChanges',
     'pageHistory',
     'pagesLinking',
+    'readComments',
     'readPage',
     'readWorkspaceIdentity',
     'surveyWiki',

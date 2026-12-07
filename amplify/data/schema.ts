@@ -612,6 +612,7 @@ export const buildSchema = (fn: SchemaFunctions) =>
       .identifier(['workspacePageId', 'commentSk'])
       .secondaryIndexes((index) => [
         index('activeCommentPk').sortKeys(['commentSk']).name('byPageActive').queryField(null),
+        index('commentId').sortKeys(['workspacePageId']).name('byCommentId').projection('KEYS_ONLY').queryField(null),
         index('actorPk').sortKeys(['actorSk']).name('byActor').queryField(null),
       ])
       .disableOperations(['queries', 'mutations', 'subscriptions'])
@@ -1643,6 +1644,40 @@ export const buildSchema = (fn: SchemaFunctions) =>
       alreadyRedacted: a.integer().required(),
     }),
 
+    /**
+     * A comment as `readComments` returns it (#334): what `PageHistoryEntry`
+     * says of a comment. `status` is its own — `inactive` is hidden — and one
+     * an administrator redacted has an empty body and `redactedAt`.
+     */
+    CommentEntry: a.customType({
+      commentId: a.string().required(),
+      /** What names it to `setCommentStatus`, `resolvesComments` and a redaction. */
+      commentSk: a.string().required(),
+      body: a.string().required(),
+      status: a.string().required(),
+      createdAt: a.string().required(),
+      createdByActorId: a.string().required(),
+      createdByAgent: a.string(),
+      postedWithRevisionId: a.string(),
+      resolvedRevisionId: a.string(),
+      hiddenAt: a.string(),
+      hiddenByActorId: a.string(),
+      restoredAt: a.string(),
+      restoredByActorId: a.string(),
+      redactedAt: a.string(),
+      redactedByActorId: a.string(),
+    }),
+
+    CommentList: a.customType({
+      pageId: a.string().required(),
+      /** At most `limit`, and fewer when their bodies would make the answer too large. One when asked by `commentId`. */
+      comments: a.ref('CommentEntry').array().required(),
+      /** Where the next page of comments starts. Absent at the end. Good for this page, order and `includeHidden` only. */
+      cursor: a.string(),
+      /** When the page was deleted: its comments are still read, as its history is. */
+      deletedAt: a.string(),
+    }),
+
     PageHistory: a.customType({
       pageId: a.string().required(),
       /** At most `limit`, and fewer when the comment bodies among them would make the answer too large. */
@@ -1982,6 +2017,29 @@ export const buildSchema = (fn: SchemaFunctions) =>
         actorId: a.string(),
       })
       .returns(a.ref('PageHistory'))
+      .handler(a.handler.function(fn.objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /**
+     * A page's comments alone (#334): with `commentId`, that one comment,
+     * whatever its status — what a receiver of a comment event asks for —
+     * and otherwise a page of them, active ones only unless `includeHidden`.
+     * An event, a status change, is never among them.
+     */
+    readComments: a
+      .query()
+      .arguments({
+        pageId: a.string(),
+        title: a.string(),
+        issueNumber: a.integer(),
+        commentId: a.string(),
+        includeHidden: a.boolean(),
+        newestFirst: a.boolean(),
+        limit: a.integer(),
+        cursor: a.string(),
+        actorId: a.string(),
+      })
+      .returns(a.ref('CommentList'))
       .handler(a.handler.function(fn.objects))
       .authorization((allow) => [allow.authenticated()]),
 

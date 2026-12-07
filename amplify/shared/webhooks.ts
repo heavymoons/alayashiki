@@ -9,9 +9,10 @@
  *
  * **What an event says.** Its id, its type and the ids it is about, and
  * nothing else: no title, no body, no file name or key. A receiver that wants
- * more reads it through the HTTP API with a key of its own, and one that missed
- * a page event can reconcile via `get_updates`. Retries can deliver the same
- * id more than once; receivers dedupe on it.
+ * more reads it through the HTTP API with a key of its own — a comment event's
+ * one comment with `read_comments` and its `commentId` (#334) — and one that
+ * missed a page event can reconcile via `get_updates`. Retries can deliver the
+ * same id more than once; receivers dedupe on it.
  */
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { BlockList, isIP, isIPv4 } from 'node:net'
@@ -23,6 +24,8 @@ export const WEBHOOK_EVENT_TYPES = [
   'page.status_changed',
   'page.deleted',
   'file.ready',
+  'comment.created',
+  'comment.status_changed',
 ] as const
 export type WebhookEventType = (typeof WEBHOOK_EVENT_TYPES)[number]
 
@@ -43,6 +46,8 @@ export type WebhookEvent = {
   revisionId?: string
   /** The file a `file.ready` is about. */
   fileId?: string
+  /** The comment a `comment.created` or `comment.status_changed` is about (#334). */
+  commentId?: string
 }
 
 /** The most destinations one workspace may register, and the most one event is sent to. */
@@ -107,19 +112,23 @@ const ID = /^[A-Za-z0-9-]{1,64}$/
 export const parseWebhookEvent = (value: unknown): WebhookEvent | string => {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return 'not an object'
   const record = value as Record<string, unknown>
-  const allowed = new Set(['id', 'type', 'workspaceRef', 'pageId', 'revisionId', 'fileId'])
+  const allowed = new Set(['id', 'type', 'workspaceRef', 'pageId', 'revisionId', 'fileId', 'commentId'])
   const extra = Object.keys(record).filter((key) => !allowed.has(key))
   if (extra.length > 0) return `unexpected fields: ${extra.join(', ')}`
-  const { id, type, workspaceRef, pageId, revisionId, fileId } = record
+  const { id, type, workspaceRef, pageId, revisionId, fileId, commentId } = record
   if (typeof type !== 'string' || !(WEBHOOK_EVENT_TYPES as readonly string[]).includes(type)) return 'unknown type'
   for (const [name, field] of Object.entries({ id, workspaceRef, pageId })) {
     if (typeof field !== 'string' || !ID.test(field)) return `${name} is not an id`
   }
-  for (const [name, field] of Object.entries({ revisionId, fileId })) {
+  for (const [name, field] of Object.entries({ revisionId, fileId, commentId })) {
     if (field !== undefined && (typeof field !== 'string' || !ID.test(field))) return `${name} is not an id`
   }
   if (type === 'file.ready' && fileId === undefined) return 'file.ready needs a fileId'
   if (type !== 'file.ready' && fileId !== undefined) return 'only file.ready carries a fileId'
+  const aboutComment = type === 'comment.created' || type === 'comment.status_changed'
+  if (aboutComment && commentId === undefined) return `${type} needs a commentId`
+  if (!aboutComment && commentId !== undefined) return 'only a comment event carries a commentId'
+  if (aboutComment && revisionId !== undefined) return 'a comment event carries no revisionId'
   return {
     id: id as string,
     type: type as WebhookEventType,
@@ -127,6 +136,7 @@ export const parseWebhookEvent = (value: unknown): WebhookEvent | string => {
     pageId: pageId as string,
     ...(typeof revisionId === 'string' ? { revisionId } : {}),
     ...(typeof fileId === 'string' ? { fileId } : {}),
+    ...(typeof commentId === 'string' ? { commentId } : {}),
   }
 }
 
@@ -139,6 +149,7 @@ export const webhookBody = (event: WebhookEvent): string =>
     pageId: event.pageId,
     ...(event.revisionId !== undefined ? { revisionId: event.revisionId } : {}),
     ...(event.fileId !== undefined ? { fileId: event.fileId } : {}),
+    ...(event.commentId !== undefined ? { commentId: event.commentId } : {}),
   })
 
 // ---------------------------------------------------------------------------

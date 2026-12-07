@@ -2099,6 +2099,10 @@ const ALREADY_HIDDEN = 'this comment is already hidden'
  *
  * `resolvedRevisionId` is the revision that took the discussion in, recorded on
  * each comment so a settled thread leads to what it produced.
+ *
+ * `onChanged` is called after each comment this call actually hid has
+ * committed (#334), and before the next is tried — so a comment hidden before
+ * a later one was refused is still reported, though the call throws.
  */
 export const hideComments = async (
   client: DynamoDBDocumentClient,
@@ -2107,6 +2111,7 @@ export const hideComments = async (
     commentSks: readonly string[]
     resolvedRevisionId?: string
     now?: string
+    onChanged?: (commentSk: string) => Promise<void>
   } & Who,
 ): Promise<{ hidden: string[]; alreadyHidden: string[] }> => {
   const now = args.now ?? new Date().toISOString()
@@ -2137,6 +2142,7 @@ export const hideComments = async (
         },
       )
       hidden.push(sk)
+      await args.onChanged?.(sk)
     } catch (error) {
       if (error instanceof PageRefusal && error.message === ALREADY_HIDDEN) {
         alreadyHidden.push(sk)
@@ -2159,11 +2165,17 @@ const ALREADY_ACTIVE = 'this comment is already active'
  * is a delete with extra steps. Built the same way as hiding: one small
  * transaction per comment, a failure leaves that comment as it was, and asking
  * for one already showing is reported as already active rather than refused,
- * so a caller may say again everything it meant.
+ * so a caller may say again everything it meant. `onChanged` is called as
+ * `hideComments` calls it, for each comment actually shown again (#334).
  */
 export const restoreComments = async (
   client: DynamoDBDocumentClient,
-  args: { pageId: string; commentSks: readonly string[]; now?: string } & Who,
+  args: {
+    pageId: string
+    commentSks: readonly string[]
+    now?: string
+    onChanged?: (commentSk: string) => Promise<void>
+  } & Who,
 ): Promise<{ restored: string[]; alreadyActive: string[] }> => {
   const now = args.now ?? new Date().toISOString()
   const restored: string[] = []
@@ -2190,6 +2202,7 @@ export const restoreComments = async (
         },
       )
       restored.push(sk)
+      await args.onChanged?.(sk)
     } catch (error) {
       if (error instanceof PageRefusal && error.message === ALREADY_ACTIVE) {
         alreadyActive.push(sk)

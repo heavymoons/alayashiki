@@ -12,7 +12,7 @@
 import { CreateTableCommand, DeleteTableCommand, DynamoDBClient } from '@aws-sdk/client-dynamodb'
 import type { CreateTableCommandInput } from '@aws-sdk/client-dynamodb'
 
-type Index = { name: string; pk: string; sk?: string }
+type Index = { name: string; pk: string; sk?: string; keysOnly?: boolean }
 
 type Definition = {
   model: string
@@ -83,6 +83,7 @@ export const DEFINITIONS: Definition[] = [
     sk: 'commentSk',
     indexes: [
       { name: 'byPageActive', pk: 'activeCommentPk', sk: 'commentSk' },
+      { name: 'byCommentId', pk: 'commentId', sk: 'workspacePageId', keysOnly: true },
       { name: 'byActor', pk: 'actorPk', sk: 'actorSk' },
     ],
   },
@@ -136,7 +137,7 @@ export const createTables = async (client: DynamoDBClient, suffix: string): Prom
                 { AttributeName: index.pk, KeyType: 'HASH' as const },
                 ...(index.sk ? [{ AttributeName: index.sk, KeyType: 'RANGE' as const }] : []),
               ],
-              Projection: { ProjectionType: 'ALL' as const },
+              Projection: { ProjectionType: index.keysOnly ? 'KEYS_ONLY' as const : 'ALL' as const },
             }))
           : undefined,
       }),

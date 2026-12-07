@@ -57,7 +57,7 @@ agent using it writes revisions under your name.
 ### Read-only keys
 
 When you issue a key, you can choose **Read only**. A read-only key can call the tools that read:
-pages, history, lists, keywords, the survey and files. Every tool that writes is refused with
+pages, comments, history, lists, keywords, the survey and files. Every tool that writes is refused with
 `forbidden:`, over MCP and the HTTP API alike, and is not listed for that key. Connecting with it
 does not create the starter pages. A file that is still pending is refused rather than confirmed;
 a file that is already ready is served. Keys issued before this choice existed can still read and
@@ -90,6 +90,8 @@ curl -X POST -H "Authorization: Bearer alk_..." -H "Content-Type: application/js
   `429` with `Retry-After`, and anything else `500`.
 - There are no connection instructions and no `lately` block. Read `Home` with `read_page` and the
   recent changes with `get_updates`.
+- A page's comments alone, without its body, come from `read_comments`: one by the `commentId` a
+  [webhook](webhooks.md#read-a-comment) carried, or a page of them with a cursor.
 - If a tool ever returns file bytes, they appear in the JSON as base64 `imageBase64` with
   `imageMediaType`, under the same size budget as MCP. Downloads otherwise go through `file_url`.
 

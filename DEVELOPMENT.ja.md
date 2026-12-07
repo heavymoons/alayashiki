@@ -345,7 +345,11 @@ middleware はセッションがあることを確かめ、ルートの layout �
 コメントの中身を消去する `redact_page_history` が、続いて管理者が1つのファイルの中身を消去する `purge_file`
 （下の「ページのファイル」を参照）と、管理者が削除済みのページを消去する `purge_page`（下記）が加わりました。
 認証に使った API キーのハッシュを resolver にも渡すのはこの3つのツールだけで、トランザクションの中でキーが
-まだ有効かを確かめます。どのツールも
+まだ有効かを確かめます。#334 では、ページのコメントだけを読む `read_comments` が加わりました。
+`comment.created` や `comment.status_changed` の Webhook が運ぶ `commentId` で 1 件を読むときは、
+`byCommentId` でキーを引き、`Comment` テーブルから強い整合性で取得します。一覧は `byPageActive` から、
+`includeHidden` のときはパーティションから
+読みます。どのツールも
 [page-resolvers.ts](amplify/functions/objects/page-resolvers.ts) の GraphQL フィールド1つに対応し、
 [tools.ts](amplify/functions/mcp/tools.ts) にある手書きの GraphQL ドキュメントとして送られ、そのフィールド名
 で `MCP_DOCUMENTS` に登録されています。`seedPages` はフィールドですがツールではなく、`initialize` が

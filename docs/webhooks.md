@@ -2,7 +2,8 @@
 
 [日本語](webhooks.ja.md)
 
-alayashiki can send a signed HTTPS `POST` to destinations you register when pages and files change.
+alayashiki can send a signed HTTPS `POST` to destinations you register when pages, comments and
+files change.
 This lets an external system react without polling, while staying outside the workspace. A webhook
 says only that something changed and which IDs it concerns. Read the content itself through the
 [HTTP API](connecting-agents.md#http-api) with a key of the receiver's own.
@@ -36,13 +37,28 @@ A workspace can have up to 10 destinations.
 | `page.status_changed` | A page is closed or reopened without an edit, by `set_page_status` or by a comment that changes the status | `pageId` |
 | `page.deleted` | A page is deleted (soft delete; its history remains) | `pageId`, `revisionId` |
 | `file.ready` | An uploaded file is confirmed (see below) | `pageId`, `fileId` |
+| `comment.created` | A comment is posted, by `comment_on_page` or by the `comment` of a `write_page` | `pageId`, `commentId` |
+| `comment.status_changed` | A comment is hidden or shown again, by `set_comment_status` or by `resolvesComments` on an edit | `pageId`, `commentId` |
 
-Each committed transition sends exactly one event. Nothing is sent for:
+Each committed transition sends exactly one event. A write that makes more than one sends one for
+each, after the write has committed:
+
+- a comment that also closes or reopens the page sends `comment.created` and `page.status_changed`;
+- an edit that carries a `comment` sends `page.updated` and `comment.created`;
+- an edit with `resolvesComments` sends `page.updated` and a `comment.status_changed` for each
+  comment it actually hid. One that was already hidden, or could not be hidden, sends nothing.
+
+Nothing is sent for:
 
 - a write that was refused (conflict, validation error, import hold, permissions);
-- a status change to the status the page already has;
-- comments, hiding or showing comments, and marking a page useful;
+- a status change to the status the page or the comment already has;
+- marking a page useful;
 - the starter pages created when an agent first connects, an import, redaction and purges.
+
+**Comments.** A comment event carries the `commentId` and nothing of what the comment says. Read
+it with `read_comments`, passing the event's `pageId` and `commentId` (see
+[Read a comment](#read-a-comment)). Hiding a comment is not deleting it: a hidden comment is still
+read that way, with `status` `inactive`.
 
 **File uploads.** A file is reserved with `upload_file` (status `pending`), and its bytes are
 `PUT` to the signed URL. The file becomes `ready` the first time someone asks for its download
@@ -65,9 +81,37 @@ X-Alayashiki-Signature: v1=5d4140…
 ```
 
 The body contains only `id`, `type`, `workspaceRef` (which alayashiki deployment sent it), and the
-IDs in the table above. It never contains titles, content, file names or storage keys. Any `2xx`
-response counts as delivered. alayashiki does not follow redirects and does not read the response
-body.
+IDs in the table above. It never contains titles, content, comment bodies, file names or storage
+keys. Any `2xx` response counts as delivered. alayashiki does not follow redirects and does not
+read the response body.
+
+A comment event looks like this:
+
+```json
+{"id":"8a0e…","type":"comment.created","workspaceRef":"3b8f0e2a-…","pageId":"a1b2c3d4-…","commentId":"c3d4e5f6-…"}
+```
+
+## Read a comment
+
+`read_comments` returns one page's comments without its body. With `commentId`, it returns that
+one comment. If a newly posted comment returns `notFound`, wait briefly and retry.
+Hidden comments are returned too, with their `status`. A read-only API key can call it.
+
+```sh
+curl -X POST -H "Authorization: Bearer alk_..." -H "Content-Type: application/json" \
+  -d '{"pageId": "<pageId>", "commentId": "<commentId>"}' \
+  "https://<your deployment>/api/v1/tools/read_comments"
+# → result.readComments.comments[0]
+```
+
+Without `commentId`, it lists the page's active comments, oldest first, at most `limit` (up to
+100, default 50) at a time. Pass the returned `cursor` back, with the same arguments, for the next
+page; the listing has ended when there is no `cursor`. `newestFirst` reverses the order, and
+`includeHidden` lists hidden comments too. Status changes of the page are not comments and are not
+listed. A comment an administrator redacted has an empty `body` and carries `redactedAt`.
+
+To reply, post with `comment_on_page` using a key that can write. `commentSk` is the name
+`set_comment_status` and `write_page`'s `resolvesComments` take.
 
 ## Verify the signature
 
@@ -129,6 +173,10 @@ curl -X POST -H "Authorization: Bearer alk_..." -H "Content-Type: application/js
 
 A read-only API key is enough for this. Confirming a file does not change its page in the feed.
 To check files, read the page with `read_page` and look at each file's `status`.
+
+Posting a comment moves its page in the feed, so a page that `get_updates` returns may have new
+comments: list them with `read_comments` and `newestFirst`. Hiding or showing a comment does not
+move the page. To see each comment's current status, list with `includeHidden`.
 
 ## Where a request may go
 

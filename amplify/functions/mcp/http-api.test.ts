@@ -106,6 +106,20 @@ describe('GET /api/v1/tools', () => {
 })
 
 describe('POST /api/v1/tools/{name}', () => {
+  it('reads a comment named by a webhook with a read-only key', async () => {
+    keyReadOnly = true
+    const args = { pageId: 'p-1', commentId: 'c-1' }
+    const readComments = { pageId: 'p-1', comments: [{ commentId: 'c-1', body: 'hello' }] }
+    callAppSync.mockResolvedValue({ readComments })
+
+    const response = await http('POST', '/api/v1/tools/read_comments', JSON.stringify(args))
+
+    expect(response.statusCode).toBe(200)
+    expect(json(response)).toEqual({ result: { readComments } })
+    expect(fieldsSent()).toEqual(['readComments'])
+    expect(callAppSync.mock.calls[0]?.[1]).toMatchObject({ ...args, actorId: 'member-1' })
+  })
+
   it('runs the tool with the bare JSON object as its arguments, and answers with its value', async () => {
     callAppSync.mockResolvedValue({ readPage: { pageId: 'p-1', title: 'Home', content: 'hello' } })
     const response = await http('POST', '/api/v1/tools/read_page', JSON.stringify({ title: 'Home' }))

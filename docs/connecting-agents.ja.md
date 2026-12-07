@@ -54,7 +54,7 @@ claude mcp add --scope local --transport http alayashiki \
 ### 読み取り専用のキー
 
 キーを発行するとき、「読み取り専用」を選べます。読み取り専用のキーで使えるのは、読むツールだけです。ページ、
-履歴、一覧、キーワード、survey、ファイルを読めます。書き込むツールは、MCP でも HTTP API でも `forbidden:` で
+コメント、履歴、一覧、キーワード、survey、ファイルを読めます。書き込むツールは、MCP でも HTTP API でも `forbidden:` で
 拒否され、そのキーのツール一覧にも出ません。このキーで接続しても、サンプルページは作られません。まだ pending の
 ファイルは確定されずに拒否されます。ready のファイルは取得できます。この選択ができる前に発行したキーは、
 これまでどおり読み書きできます。
@@ -86,6 +86,8 @@ curl -X POST -H "Authorization: Bearer alk_..." -H "Content-Type: application/js
   `Retry-After` 付きの `429`、それ以外は `500` です。
 - 接続時の案内と `lately` ブロックはありません。`Home` は `read_page` で、最近の変更は `get_updates` で
   読んでください。
+- ページの本文を含めずにコメントだけを読むときは `read_comments` を使います。[Webhook](webhooks.ja.md#コメントを読む)
+  で届いた `commentId` で 1 件を、またはカーソルで順に複数件を読めます。
 - ツールがファイルのバイト列を返す場合は、JSON の中に base64 の `imageBase64` と `imageMediaType` として入り、
   サイズの上限は MCP と同じです。それ以外のダウンロードは `file_url` を使います。
 

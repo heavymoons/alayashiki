@@ -32,6 +32,7 @@ export type TransitionEvent = {
   pageId: string
   revisionId?: string
   fileId?: string
+  commentId?: string
 }
 
 export type Publish = (transition: TransitionEvent) => Promise<void>
@@ -94,6 +95,7 @@ export const webhookPublisher = (args: {
         pageId: transition.pageId,
         ...(transition.revisionId !== undefined ? { revisionId: transition.revisionId } : {}),
         ...(transition.fileId !== undefined ? { fileId: transition.fileId } : {}),
+        ...(transition.commentId !== undefined ? { commentId: transition.commentId } : {}),
       }
       await invoke(functionName, JSON.stringify(event), AbortSignal.timeout(PUBLISH_TIMEOUT_MS))
       console.log(JSON.stringify({ event: 'webhook.published', eventId: id, type: transition.type, pageId: transition.pageId }))
