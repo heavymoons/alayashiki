@@ -222,6 +222,20 @@ const pageHistoryDocument = `query PageHistory(${REF_VARIABLES}, $newestFirst: B
   }
 }`
 
+/** A page's comments alone (#334): one by `commentId`, or a page of them. */
+const readCommentsDocument = `query ReadComments(${REF_VARIABLES}, $commentId: String, $includeHidden: Boolean,
+  $newestFirst: Boolean, $limit: Int, $cursor: String, $actorId: String) {
+  readComments(${REF_ARGUMENTS}, commentId: $commentId, includeHidden: $includeHidden,
+    newestFirst: $newestFirst, limit: $limit, cursor: $cursor, actorId: $actorId) {
+    pageId
+    comments {
+      commentId commentSk body status createdAt createdByActorId createdByAgent postedWithRevisionId
+      resolvedRevisionId hiddenAt hiddenByActorId restoredAt restoredByActorId redactedAt redactedByActorId
+    }
+    cursor deletedAt
+  }
+}`
+
 /**
  * A redaction (#231), with the key the request authenticated with as
  * `credential`. Sent by `redact_page_history` alone: no other document
@@ -385,6 +399,7 @@ export const MCP_DOCUMENTS: Record<string, string> = {
   pagesLinking: pagesLinkingDocument,
   purgePage: purgePageDocument,
   purgePageFile: purgePageFileDocument,
+  readComments: readCommentsDocument,
   readPage: readPageDocument,
   readWorkspaceIdentity: identityQuery,
   redactPageHistory: redactPageHistoryDocument,
@@ -740,6 +755,38 @@ export const tools: Tool[] = [
     readOnly: true,
     keyAccess: 'read',
     handler: async (args, ctx) => callAppSync(pageHistoryDocument, { ...args, actorId: ctx.actorId }),
+  },
+  {
+    name: 'read_comments',
+    description:
+      "A page's comments alone, without its body or its revisions. With commentId — the id a " +
+      'comment.created or comment.status_changed webhook carried, or one read here — just that comment, ' +
+      'with its current status, including hidden ones. If a newly posted comment is not found yet, try again shortly. ' +
+      'Without it, a page of them in time order, oldest first unless newestFirst: the active ones, or with ' +
+      'includeHidden the hidden ones too, each with its status and who hid or restored it. A comment an ' +
+      'administrator redacted has an empty body and carries redactedAt. Status changes of the page are not ' +
+      'comments and are not here; page_history has them. Pass the returned cursor back, asking the same way, ' +
+      'to continue; only a missing cursor means there is no more. commentSk is what set_comment_status and ' +
+      "write_page's resolvesComments name a comment by. A deleted page's comments are read by pageId. " +
+      NAME_ONE +
+      REFUSALS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...PAGE_REF,
+        commentId: {
+          type: 'string',
+          description: 'One comment, by its commentId. Leave it out to list them.',
+        },
+        includeHidden: { type: 'boolean', description: 'List hidden comments too. Defaults to active ones only.' },
+        newestFirst: { type: 'boolean', description: 'Newest first. Defaults to oldest first.' },
+        limit: { type: 'integer', description: 'Up to 100. Defaults to 50.' },
+        cursor: { type: 'string', description: 'The cursor a previous call on this page returned.' },
+      },
+    },
+    readOnly: true,
+    keyAccess: 'read',
+    handler: async (args, ctx) => callAppSync(readCommentsDocument, { ...args, actorId: ctx.actorId }),
   },
   {
     name: 'list_pages',

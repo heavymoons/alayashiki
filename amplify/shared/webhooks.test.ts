@@ -61,6 +61,22 @@ describe('an event', () => {
       fileId: EVENT.id,
     })
   })
+
+  /** A comment event names its page and its comment, and nothing about what it says (#334). */
+  it.each(['comment.created', 'comment.status_changed'])('takes a commentId on %s, requires it, and nothing more', (type) => {
+    const COMMENT = 'c3d4e5f6-a7b8-4c9d-8e0f-1a2b3c4d5e6f'
+    const event = { id: EVENT.id, type, workspaceRef: EVENT.workspaceRef, pageId: EVENT.pageId, commentId: COMMENT }
+    expect(parseWebhookEvent(event)).toEqual(event)
+    expect(JSON.parse(webhookBody(event as WebhookEvent))).toEqual(event)
+    expect(parseWebhookEvent({ ...event, commentId: undefined })).toMatch(/needs a commentId/)
+    expect(parseWebhookEvent({ ...event, revisionId: EVENT.revisionId })).toMatch(/no revisionId/)
+    expect(parseWebhookEvent({ ...event, body: 'what was said' })).toMatch(/unexpected fields: body/)
+    expect(parseWebhookEvent({ ...event, commentId: 'what was said' })).toMatch(/commentId is not an id/)
+  })
+
+  it('refuses a commentId on an event that is not about a comment', () => {
+    expect(parseWebhookEvent({ ...EVENT, commentId: EVENT.id })).toMatch(/only a comment event/)
+  })
 })
 
 describe('the signature', () => {

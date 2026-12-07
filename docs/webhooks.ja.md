@@ -2,7 +2,7 @@
 
 [English](webhooks.md)
 
-ページやファイルが変わったとき、alayashiki は登録した送信先へ署名付きの HTTPS `POST` を送れます。外部の
+ページ、コメント、ファイルが変わったとき、alayashiki は登録した送信先へ署名付きの HTTPS `POST` を送れます。外部の
 システムは、ワークスペースの外にいたまま、ポーリングせずに変化へ反応できます。Webhook が伝えるのは「何かが
 変わったこと」と「どの ID か」だけです。内容は、受信側専用のキーで [HTTP API](connecting-agents.ja.md#http-api)
 から読んでください。
@@ -34,13 +34,27 @@ Webhook は管理者が **This workspace**（`/admin/settings`）で管理しま
 | `page.status_changed` | 編集を伴わずにクローズ／再オープンしたとき（`set_page_status`、またはステータスを変えるコメント） | `pageId` |
 | `page.deleted` | ページを削除したとき（論理削除。履歴は残ります） | `pageId`, `revisionId` |
 | `file.ready` | アップロードしたファイルが確認されたとき（下記） | `pageId`, `fileId` |
+| `comment.created` | コメントを投稿したとき（`comment_on_page`、または `write_page` の `comment`） | `pageId`, `commentId` |
+| `comment.status_changed` | コメントを非表示にした、または再表示したとき（`set_comment_status`、または編集時の `resolvesComments`） | `pageId`, `commentId` |
 
-確定した変更 1 つにつき、イベントはちょうど 1 つ送られます。次の場合は送られません。
+確定した変更 1 つにつき、イベントはちょうど 1 つ送られます。1 回の書き込みで複数の変更が起きたときは、書き込みが
+確定したあとに、それぞれのイベントを送ります。
+
+- ページをクローズ／再オープンするコメントでは、`comment.created` と `page.status_changed` を送ります。
+- `comment` を付けた編集では、`page.updated` と `comment.created` を送ります。
+- `resolvesComments` を付けた編集では、`page.updated` と、実際に非表示にしたコメントごとの
+  `comment.status_changed` を送ります。すでに非表示だったコメントや、非表示にできなかったコメントでは送りません。
+
+次の場合は送られません。
 
 - 拒否された書き込み（競合、入力エラー、インポート中、権限）。
-- ページがすでにそのステータスであるときのステータス変更。
-- コメント、コメントの非表示／再表示、ページを役に立ったと記録する操作。
+- ページやコメントがすでにそのステータスであるときのステータス変更。
+- ページを役に立ったと記録する操作。
 - エージェントの初回接続で作られるスターターページ、インポート、版の秘匿化、完全削除（purge）。
+
+**コメント。** コメントのイベントには `pageId` と `commentId` が入ります。内容は、イベントの
+`pageId` と `commentId` を渡して `read_comments` で読みます（[コメントを読む](#コメントを読む)）。非表示は削除では
+ないので、非表示にしたコメントも同じ方法で読め、`status` が `inactive` になっています。
 
 **ファイルのアップロード。** ファイルは `upload_file` で予約され（状態 `pending`）、バイト列は署名付き URL へ
 `PUT` されます。ファイルが `ready` になるのは、バイト列が宣言どおりのサイズで届いた**あと**、最初にダウンロード
@@ -62,8 +76,36 @@ X-Alayashiki-Signature: v1=5d4140…
 ```
 
 ボディに含まれるのは `id`、`type`、`workspaceRef`（どの alayashiki から送られたか）と、上の表の ID だけです。
-タイトル、本文、ファイル名、保存先のキーは含みません。`2xx` の応答で配信済みとみなします。リダイレクトはたどらず、
-応答のボディも読みません。
+タイトル、本文、コメントの内容、ファイル名、保存先のキーは含みません。`2xx` の応答で配信済みとみなします。
+リダイレクトはたどらず、応答のボディも読みません。
+
+コメントのイベントは次のようになります。
+
+```json
+{"id":"8a0e…","type":"comment.created","workspaceRef":"3b8f0e2a-…","pageId":"a1b2c3d4-…","commentId":"c3d4e5f6-…"}
+```
+
+## コメントを読む
+
+`read_comments` は、ページの本文を含めずに、そのページのコメントだけを返します。`commentId` を渡すと、その
+コメント 1 件を返します。投稿直後に `notFound` が返った場合は、短く待って再試行してください。非表示の
+コメントも `status` 付きで返します。読み取り専用の API キーでも呼べます。
+
+```sh
+curl -X POST -H "Authorization: Bearer alk_..." -H "Content-Type: application/json" \
+  -d '{"pageId": "<pageId>", "commentId": "<commentId>"}' \
+  "https://<your deployment>/api/v1/tools/read_comments"
+# → result.readComments.comments[0]
+```
+
+`commentId` を渡さないと、そのページの表示中のコメントを古い順に、1 回に `limit` 件（最大 100、既定 50）まで
+返します。続きは、返された `cursor` を同じ引数と一緒に渡して読みます。`cursor` が返らなければ最後まで読み
+終えています。`newestFirst` で新しい順に、`includeHidden` で非表示のコメントも含めて返します。ページの
+ステータス変更はコメントではないので含みません。管理者が秘匿化したコメントは、`body` が空で `redactedAt`
+が付きます。
+
+返信するときは、書き込みのできるキーで `comment_on_page` を使います。`commentSk` は、`set_comment_status`
+や `write_page` の `resolvesComments` でコメントを指定するときの名前です。
 
 ## 署名を検証する
 
@@ -122,6 +164,10 @@ curl -X POST -H "Authorization: Bearer alk_..." -H "Content-Type: application/js
 
 これには読み取り専用の API キーで足ります。ファイルの確認では、ページは変更フィード上で動きません。ファイルは
 `read_page` でページを読み、各ファイルの `status` を確認してください。
+
+コメントを投稿するとページは変更フィード上で動くので、`get_updates` で返ったページには新しいコメントがある
+かもしれません。`read_comments` に `newestFirst` を付けて確認してください。コメントの非表示／再表示では
+ページは動きません。各コメントの今の状態は、`includeHidden` を付けて一覧すると分かります。
 
 ## リクエストの送り先の制限
 

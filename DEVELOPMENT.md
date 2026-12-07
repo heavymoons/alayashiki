@@ -359,7 +359,10 @@ and gives no score. #231 added `redact_page_history`, an administrator's redacti
 and comments, then `purge_file`, an administrator's purge of one file's bytes (see Page files
 below), and `purge_page`, an administrator's purge of a deleted page (below); they are the three
 tools whose resolvers are also handed the authenticated key's hash, so their transactions can check
-the key is still valid. Each tool is one GraphQL field in
+the key is still valid. #334 added `read_comments`, a page's comments alone: one by the
+`commentId` a `comment.created` or `comment.status_changed` webhook carries, located through
+`byCommentId` and read strongly from the base table, or a page of them from `byPageActive` or from the partition with
+`includeHidden`. Each tool is one GraphQL field in
 [page-resolvers.ts](amplify/functions/objects/page-resolvers.ts), sent as a hand-written document
 from [tools.ts](amplify/functions/mcp/tools.ts) and registered in `MCP_DOCUMENTS` under that field's
 name. `seedPages` is a field but not a tool: `initialize` calls it.

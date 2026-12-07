@@ -1031,6 +1031,252 @@ export const pageHistory = async (
   }
 }
 
+/**
+ * A comment as `readComments` returns it (#334): what `page_history` says of
+ * one, without the revisions and status changes around it. `status` is the
+ * comment's own — `inactive` is hidden — and a comment an administrator
+ * redacted has an empty body and `redactedAt`, as it has in the history.
+ */
+export type CommentEntry = {
+  commentId: string
+  commentSk: string
+  body: string
+  status: PageStatus
+  createdAt: string
+  createdByActorId: string
+  createdByAgent?: string
+  postedWithRevisionId?: string
+  resolvedRevisionId?: string
+  hiddenAt?: string
+  hiddenByActorId?: string
+  restoredAt?: string
+  restoredByActorId?: string
+  redactedAt?: string
+  redactedByActorId?: string
+}
+
+const commentEntry = (item: Item): CommentEntry => {
+  const pick = (field: string) => {
+    const value = optional(item, field)
+    return value === undefined ? {} : { [field]: value }
+  }
+  return {
+    commentId: String(item.commentId),
+    commentSk: String(item.commentSk),
+    body: String(item.body ?? ''),
+    status: (item.status === 'inactive' ? 'inactive' : 'active') as PageStatus,
+    createdAt: String(item.createdAt),
+    createdByActorId: String(item.createdByActorId),
+    ...pick('createdByAgent'),
+    ...pick('postedWithRevisionId'),
+    ...pick('resolvedRevisionId'),
+    ...pick('hiddenAt'),
+    ...pick('hiddenByActorId'),
+    ...pick('restoredAt'),
+    ...pick('restoredByActorId'),
+    ...pick('redactedAt'),
+    ...pick('redactedByActorId'),
+  } as CommentEntry
+}
+
+/**
+ * A page's comments alone (#334): one by its `commentId`, or a page of them
+ * in order, with a cursor to the rest.
+ *
+ * **One, by id.** What a receiver of `comment.created` or
+ * `comment.status_changed` asks for, with the `pageId` and `commentId` the
+ * event carried. The index locates the row without reading the thread, and
+ * a strong read of that row returns its current status and body. A new row
+ * may take a moment to appear in the index. Hidden and redacted ones are returned
+ * as they are, with their status; an event, a status change, is not a comment
+ * and is refused as `invalid:`.
+ *
+ * **A page of them.** Active ones only by default, from `byPageActive` — the
+ * comments `readPage` opens with. `includeHidden` reads the partition itself
+ * instead, hidden comments and their bodies included, as `pageHistory` reads
+ * it: strongly on a page that has had a redaction, so a redacted body is
+ * never shown. At most `limit` and at most `PAGE_READ_BUDGET_BYTES` of them,
+ * at least one whenever any are left. The cursor names the last row passed
+ * and how the listing was asked for; it is refused for another page, or with
+ * the order or `includeHidden` changed.
+ *
+ * A deleted page's comments are read as its history is, by `pageId`; one
+ * being purged is `gone:` as every read of it is.
+ */
+export const readComments = async (
+  client: DynamoDBDocumentClient,
+  args: {
+    workspaceRef: string
+    pageId: string
+    commentId?: string
+    includeHidden?: boolean
+    descending?: boolean
+    limit?: number
+    cursor?: string | null
+  },
+): Promise<{ comments: CommentEntry[]; cursor?: string; deletedAt?: string }> => {
+  const { pageId } = args
+  const includeHidden = args.includeHidden === true
+  const descending = args.descending === true
+  const limit = Math.min(Math.max(args.limit ?? 50, 1), DRIVE_PAGE_SIZE)
+
+  let after: string | undefined
+  if (args.commentId === undefined) {
+    const opened = openCursor(args.workspaceRef, args.cursor)
+    if (opened.kind === 'legacy') throw new PageRefusal('invalid', 'this is not a comments cursor; pass back the one read_comments gave you')
+    if (opened.kind === 'ours') {
+      const k = opened.k as { of?: unknown; pageId?: unknown; commentSk?: unknown; hidden?: unknown; desc?: unknown }
+      if (k.of !== 'comments' || typeof k.commentSk !== 'string') {
+        throw new PageRefusal('invalid', 'this is not a comments cursor; pass back the one read_comments gave you')
+      }
+      if (k.pageId !== pageId) {
+        throw new PageRefusal('invalid', "this cursor is for a different page's comments; pass back the one this page gave you")
+      }
+      if (k.hidden !== includeHidden || k.desc !== descending) {
+        throw new PageRefusal('invalid', 'this cursor was given for another includeHidden or order; ask the same way again')
+      }
+      after = k.commentSk
+    }
+  } else if (args.cursor) {
+    throw new PageRefusal('invalid', 'a comment named by commentId has no cursor; pass one or the other')
+  }
+
+  const { Item: page } = await client.send(
+    new GetCommand({
+      TableName: table('PAGE_TABLE'),
+      Key: { workspaceId: WORKSPACE_ID, pageId },
+      ProjectionExpression: 'pageId, historyRedactedAt, purgeState, deletedAt',
+      ConsistentRead: true,
+    }),
+  )
+  if (!page) throw new PageRefusal('notFound', `no page has the id ${pageId}`)
+  if (page.purgeState !== undefined) throw purgedRefusal()
+  const redactedPage = typeof page.historyRedactedAt === 'string'
+  const deleted = typeof page.deletedAt === 'string' ? { deletedAt: page.deletedAt } : {}
+  const partition = workspacePageId(WORKSPACE_ID, pageId)
+
+  if (args.commentId !== undefined) {
+    const commentId = args.commentId.trim()
+    if (commentId === '') throw new PageRefusal('invalid', 'commentId is empty; pass the id a comment event or read gave you')
+    const TableName = table('COMMENT_TABLE')
+    const { Items } = await client.send(
+      new QueryCommand({
+        TableName,
+        IndexName: 'byCommentId',
+        KeyConditionExpression: 'commentId = :id AND workspacePageId = :page',
+        ExpressionAttributeValues: { ':id': commentId, ':page': partition },
+        Limit: 1,
+      }),
+    )
+    const commentSk = Items?.[0]?.commentSk
+    if (typeof commentSk !== 'string') throw new PageRefusal('notFound', `this page has no comment ${commentId}`)
+    const { Item: found } = await client.send(
+      new GetCommand({
+        TableName,
+        Key: { workspacePageId: partition, commentSk },
+        ConsistentRead: true,
+      }),
+    )
+    if (!found) throw new PageRefusal('notFound', `this page has no comment ${commentId}`)
+    if (found.kind === 'event') {
+      throw new PageRefusal('invalid', `${commentId} is an event, a status change, and not a comment`)
+    }
+    return { comments: [commentEntry(found)], ...deleted }
+  }
+
+  const fromIndex = !includeHidden
+  const comments: CommentEntry[] = []
+  let used = 0
+  /** The last row this call passed — returned, or skipped as an event — which is where the next one starts. */
+  let passed: string | undefined
+  let more = false
+  let queries = 0
+  let start: Item | undefined =
+    after === undefined
+      ? undefined
+      : fromIndex
+        ? { activeCommentPk: activeCommentPk(WORKSPACE_ID, pageId), workspacePageId: partition, commentSk: after }
+        : { workspacePageId: partition, commentSk: after }
+  reading: do {
+    const result = await client.send(
+      new QueryCommand({
+        TableName: table('COMMENT_TABLE'),
+        ...(fromIndex
+          ? {
+              IndexName: 'byPageActive',
+              KeyConditionExpression: 'activeCommentPk = :pk',
+              ExpressionAttributeValues: { ':pk': activeCommentPk(WORKSPACE_ID, pageId) },
+            }
+          : {
+              KeyConditionExpression: 'workspacePageId = :k',
+              ExpressionAttributeValues: { ':k': partition },
+              // As `pageHistory` reads it: the table as it is now, where a redaction has been.
+              ...(redactedPage ? { ConsistentRead: true } : {}),
+            }),
+        ScanIndexForward: !descending,
+        Limit: DRIVE_PAGE_SIZE,
+        ...(start ? { ExclusiveStartKey: start } : {}),
+      }),
+    )
+    queries += 1
+    for (const item of result.Items ?? []) {
+      if (comments.length >= limit) {
+        more = true
+        break reading
+      }
+      if (item.kind === 'event') {
+        passed = String(item.commentSk)
+        continue
+      }
+      const entry = commentEntry(item)
+      const bytes = jsonBytes(entry)
+      if (comments.length > 0 && used + bytes > PAGE_READ_BUDGET_BYTES) {
+        more = true
+        break reading
+      }
+      comments.push(entry)
+      used += bytes
+      passed = entry.commentSk
+    }
+    start = result.LastEvaluatedKey
+    if (start && (comments.length >= limit || queries >= MAX_DRIVE_PAGES)) {
+      more = true
+      break
+    }
+  } while (start)
+
+  // `byPageActive` may still hold a comment redacted a moment ago, body and
+  // all (#231): on a page that has had a redaction, each is checked against
+  // the table, and one redacted there is not returned — as `readPage` does.
+  if (fromIndex && redactedPage && comments.length > 0) {
+    const redacted = await redactedNow(client, 'COMMENT_TABLE', pageId, comments.map((entry) => entry.commentSk))
+    if (redacted.size > 0) {
+      console.log(JSON.stringify({ event: 'page.redacted_held_back', pageId, from: 'byPageActive', rows: redacted.size }))
+      for (let index = comments.length - 1; index >= 0; index -= 1) {
+        if (redacted.has(comments[index]!.commentSk)) comments.splice(index, 1)
+      }
+    }
+  }
+
+  const stoppedAt = start?.commentSk
+  const position = passed ?? (typeof stoppedAt === 'string' ? stoppedAt : undefined)
+  return {
+    comments,
+    ...(more && position !== undefined
+      ? {
+          cursor: sealCursor(args.workspaceRef, {
+            of: 'comments',
+            pageId,
+            commentSk: position,
+            hidden: includeHidden,
+            desc: descending,
+          }),
+        }
+      : {}),
+    ...deleted,
+  }
+}
+
 /** The listings that are one index and one partition each. */
 export type PageListing =
   | { by: 'typeStatus'; type: PageType; status: PageStatus }
