@@ -17,11 +17,12 @@ import {
   searchScopeKey,
   searches,
   tabAfterKey,
+  takesKeyword,
   takesType,
   type List,
   type ListView,
-  type PageType,
 } from '@/lib/list-view'
+import { IssueKeywordFilter } from '@/lib/issue-keyword-filter'
 import { newPageHref } from '@/lib/pages'
 import { PageTree } from '@/lib/page-tree-view'
 import { readUntilFound } from '@/lib/read-until-found'
@@ -62,25 +63,30 @@ const PAGE_SIZE = 50
 const CONTAINS_CALLS = 5
 
 /** What one tab asks, as a fetcher `useListing` keeps beside the list it loaded. */
-const fetcherFor = (list: List, type: PageType, term: string): Fetcher<PageSummary> => {
+const fetcherFor = ({ list, type, term, keyword = '', descendants = false }: ListView): Fetcher<PageSummary> => {
+  const filtered = takesKeyword(list) && keyword !== ''
   const ask = async (cursor: string | null) => {
     const data = unwrap(
       'listDerivedPages',
       await client.queries.listDerivedPages({
         ...(list === 'prefix' ? { prefix: term } : list === 'contains' ? { contains: term } : { list }),
         ...(takesType(list) ? { type } : {}),
+        ...(filtered ? { keyword, includeDescendants: descendants } : {}),
         limit: PAGE_SIZE,
         ...(cursor ? { cursor } : {}),
       }),
     )
     return { items: data.pages as PageSummary[], cursor: data.cursor }
   }
-  return list === 'contains' ? (cursor) => readUntilFound(ask, cursor, CONTAINS_CALLS) : ask
+  // A keyword is kept after reading, as contains is (#336): an answer can be empty and still have a cursor.
+  return list === 'contains' || filtered ? (cursor) => readUntilFound(ask, cursor, CONTAINS_CALLS) : ask
 }
 
 /** The question a tab asks, so that rows of another one are not shown under it. */
-const keyFor = (list: List, type: PageType, term: string) =>
-  `${list}|${takesType(list) ? type : ''}|${searches(list) ? term : ''}`
+const keyFor = ({ list, type, term, keyword = '', descendants = false }: ListView) =>
+  `${list}|${takesType(list) ? type : ''}|${searches(list) ? term : ''}|${
+    takesKeyword(list) && keyword !== '' ? `${descendants ? 1 : 0}${keyword}` : ''
+  }`
 
 export default function Pages() {
   // `useSearchParams` suspends while the page is prerendered; the screen is
@@ -106,12 +112,14 @@ const PagesBody = () => {
    * other tab: rows are keyed by tab as well, so none of the first tab's are
    * shown under the second.
    */
-  const { list, type, term } = readListView(params)
+  const { list, type, term, keyword = '', descendants = false } = readListView(params)
+  // The view as the address has it, the keyword filter (#336) carried between the two issue lists.
+  const view: ListView = { list, type, term, keyword, descendants }
   const [typed, setTyped] = useState(term)
   // A term arriving by the address — back, forward, a link — is what the box shows.
   useEffect(() => setTyped(term), [term])
   const waiting = searches(list) && term === ''
-  const listing = useListing<PageSummary>('pages', waiting ? undefined : keyFor(list, type, term))
+  const listing = useListing<PageSummary>('pages', waiting ? undefined : keyFor(view))
   const { reload } = listing
   const tabs = useRef<(HTMLButtonElement | null)[]>([])
   const panelId = useId()
@@ -119,21 +127,22 @@ const PagesBody = () => {
 
   useEffect(() => {
     if (!viewer || waiting) return
-    void reload(fetcherFor(list, type, term), keyFor(list, type, term))
-  }, [viewer, list, type, term, waiting, reload])
+    const asked: ListView = { list, type, term, keyword, descendants }
+    void reload(fetcherFor(asked), keyFor(asked))
+  }, [viewer, list, type, term, keyword, descendants, waiting, reload])
 
   const selected = TABS.findIndex((tab) => tab.list === list)
-  const scope = searchScopeKey({ list, type, term })
+  const scope = searchScopeKey(view)
   /** Another view, in place of this one: a change of tab is not a step to go back through. */
   const show = (next: Partial<ListView>) =>
-    router.replace(`${path}${listViewSearch({ list, type, term, ...next })}`, { scroll: false })
+    router.replace(`${path}${listViewSearch({ ...view, ...next })}`, { scroll: false })
 
   const search = (event: React.FormEvent) => {
     event.preventDefault()
     const next = typed.trim()
     if (next === '') return
     // The same term again is a reload, which setting it would not cause.
-    if (searches(list) && next === term) void reload(fetcherFor(list, type, next), keyFor(list, type, next))
+    if (searches(list) && next === term) void reload(fetcherFor({ ...view, term: next }), keyFor({ ...view, term: next }))
     // From another list: the contains search, of the type that list showed (`searchFrom`).
     else show(searchFrom({ list, type, term }, next))
   }
@@ -259,6 +268,15 @@ const PagesBody = () => {
 
         {/* What a search covers, and that it is not narrowed by state: the server has no such filter. */}
         {scope ? <p className="hint scope">{t(scope)}</p> : null}
+
+        {takesKeyword(list) ? (
+          <IssueKeywordFilter
+            open={list === 'open_issues'}
+            keyword={keyword}
+            descendants={descendants}
+            onApply={(next) => show(next)}
+          />
+        ) : null}
 
         {waiting ? null : (
           <>

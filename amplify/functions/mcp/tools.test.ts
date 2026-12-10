@@ -93,9 +93,9 @@ describe('the tools an agent is offered', () => {
     expect(tools.map((tool) => tool.name).sort()).toEqual([...Object.keys(FIELD), ...LOCAL].sort())
   })
 
-  it('are one for each page field but seeding, which is not anybody\'s call to make', () => {
+  it('cover the page fields exposed to agents', () => {
     expect(Object.values(FIELD).filter((field) => field !== 'readWorkspaceIdentity').sort()).toEqual(
-      PAGE_FIELDS.filter((field) => field !== 'seedPages').sort(),
+      PAGE_FIELDS.filter((field) => field !== 'seedPages' && field !== 'countOpenIssueKeywords').sort(),
     )
     expect(seedPagesQuery).toContain('seedPages(')
   })
@@ -625,6 +625,19 @@ describe('list_pages unlinked', () => {
     expect(description).toContain('Not a full list')
     expect(description).toContain('a page can be short or empty and still carry a cursor')
     expect(description).toContain('a link made a moment ago may not show yet')
+  })
+})
+
+/** list_pages narrowed by a keyword (#336): offered, sent, and described. */
+describe('list_pages by keyword', () => {
+  it('takes keyword and includeDescendants, sends both, and says what they narrow', () => {
+    const properties = (toolByName.get('list_pages')!.inputSchema as { properties: Record<string, unknown> }).properties
+    expect(properties).toHaveProperty('keyword')
+    expect(properties).toHaveProperty('includeDescendants')
+    expect(MCP_DOCUMENTS.listDerivedPages).toMatch(/keyword: \$keyword,\s+includeDescendants: \$includeDescendants/)
+    const description = toolByName.get('list_pages')!.description
+    expect(description).toContain('keyword narrows open_issues and closed_issues')
+    expect(description).toContain('good only for the same list and keyword')
   })
 })
 

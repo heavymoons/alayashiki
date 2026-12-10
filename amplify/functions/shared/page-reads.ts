@@ -35,6 +35,7 @@ import { openCursor, sealCursor } from '../../shared/decisions'
 import {
   activeCommentPk,
   documentName,
+  ISSUE_KEYWORD,
   issueName,
   keywordPk,
   normalizeName,
@@ -1135,6 +1136,101 @@ export const listPages = async (
   return {
     pages: rows.filter((row) => String(row.normalizedTitle).includes(text)),
     scanned: rows.length,
+    ...(cursor ? { cursor } : {}),
+  }
+}
+
+/** A keyword asked for (#336), or — with `descendants` — one below it: `a` reaches `a/b`, never `ab`. */
+export const keywordMatches = (keyword: string, wanted: string, descendants: boolean): boolean =>
+  keyword === wanted || (descendants && keyword.startsWith(`${wanted}/`))
+
+/**
+ * Open or closed issues whose current body links a keyword (#336), newest
+ * activity first, as the unfiltered list orders them.
+ *
+ * The same `byTypeStatus` partition, read `limit` rows at a time and kept here
+ * by each row's `keywords` — no table Scan and no body read. Each issue is one
+ * row, so one linking the keyword twice over is listed once. A page of answers
+ * can be short or empty and still carry a cursor, and `scanned` says how many
+ * were read. The cursor names the status, keyword and `descendants` it was
+ * issued for, and is refused under any others.
+ */
+export const listIssuesLinking = async (
+  client: DynamoDBDocumentClient,
+  args: {
+    workspaceRef: string
+    status: PageStatus
+    keyword: string
+    descendants: boolean
+    limit?: number
+    cursor?: string | null
+  },
+): Promise<{ pages: Item[]; scanned: number; cursor?: string }> => {
+  const filter = `${args.status}|${args.descendants ? 1 : 0}|${args.keyword}`
+  const opened = openCursor(args.workspaceRef, args.cursor)
+  const held = opened.kind === 'ours' ? (opened.k as { filter?: unknown; start?: Item } | null) : undefined
+  if (held !== undefined && held?.filter !== filter) {
+    throw new PageRefusal('invalid', 'this cursor continues another list or keyword filter; ask again without it')
+  }
+  const result = await client.send(
+    new QueryCommand({
+      TableName: table('PAGE_TABLE'),
+      ...listingQuery({ by: 'typeStatus', type: 'issue', status: args.status }),
+      ScanIndexForward: false,
+      Limit: Math.min(Math.max(args.limit ?? DRIVE_PAGE_SIZE, 1), DRIVE_PAGE_SIZE),
+      ...(held?.start ? { ExclusiveStartKey: held.start } : {}),
+    }),
+  )
+  const rows = result.Items ?? []
+  return {
+    pages: rows.filter(
+      (row) =>
+        Array.isArray(row.keywords) &&
+        row.keywords.some((keyword) => keywordMatches(String(keyword), args.keyword, args.descendants)),
+    ),
+    scanned: rows.length,
+    ...(result.LastEvaluatedKey
+      ? { cursor: sealCursor(args.workspaceRef, { filter, start: result.LastEvaluatedKey }) }
+      : {}),
+  }
+}
+
+/** How many open issues one `countOpenIssueKeywords` call reads: their `keywords` alone. */
+export const KEYWORD_COUNT_BATCH = 1000
+
+/**
+ * How many open issues link each keyword, over one batch of the open-issue
+ * partition (#336): `keywords` read and nothing else, issue references (`#12`)
+ * left out, each issue counted once per keyword. A batch, not the total — the
+ * caller adds the batches up until no cursor is left.
+ */
+export const countOpenIssueKeywords = async (
+  client: DynamoDBDocumentClient,
+  args: { workspaceRef: string; cursor?: string | null },
+): Promise<{ counts: { keyword: string; count: number }[]; issues: number; cursor?: string }> => {
+  const start = startOf(args.workspaceRef, args.cursor)
+  const result = await client.send(
+    new QueryCommand({
+      TableName: table('PAGE_TABLE'),
+      ...listingQuery({ by: 'typeStatus', type: 'issue', status: 'active' }),
+      ProjectionExpression: '#keywords',
+      ExpressionAttributeNames: { '#keywords': 'keywords' },
+      Limit: KEYWORD_COUNT_BATCH,
+      ...(start ? { ExclusiveStartKey: start } : {}),
+    }),
+  )
+  const rows = result.Items ?? []
+  const counts = new Map<string, number>()
+  for (const row of rows) {
+    const keywords = Array.isArray(row.keywords) ? row.keywords.map(String) : []
+    for (const keyword of new Set(keywords)) {
+      if (!ISSUE_KEYWORD.test(keyword)) counts.set(keyword, (counts.get(keyword) ?? 0) + 1)
+    }
+  }
+  const cursor = cursorOf(args.workspaceRef, result.LastEvaluatedKey)
+  return {
+    counts: [...counts].map(([keyword, count]) => ({ keyword, count })),
+    issues: rows.length,
     ...(cursor ? { cursor } : {}),
   }
 }

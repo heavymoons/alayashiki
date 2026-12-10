@@ -1693,6 +1693,20 @@ export const buildSchema = (fn: SchemaFunctions) =>
       cursor: a.string(),
     }),
 
+    KeywordCount: a.customType({
+      keyword: a.string().required(),
+      count: a.integer().required(),
+    }),
+
+    /** One batch of the open issues' keywords (#336): issue references left out, each issue counted once per keyword. */
+    KeywordCountBatch: a.customType({
+      counts: a.ref('KeywordCount').array().required(),
+      /** How many open issues this batch read. */
+      issues: a.integer().required(),
+      /** Where the next batch starts. Absent at the end, and only then are the counts a total. */
+      cursor: a.string(),
+    }),
+
     PageSummaryList: a.customType({
       pages: a.ref('PageSummary').array().required(),
       cursor: a.string(),
@@ -1997,11 +2011,23 @@ export const buildSchema = (fn: SchemaFunctions) =>
         contains: a.string(),
         /** For `ancient`, `prefix` and `contains`: `document` (the default) or `issue`. */
         type: a.string(),
+        /** For `open_issues` and `closed_issues`: only the issues whose body links this keyword (#336). */
+        keyword: a.string(),
+        /** With `keyword`: the keywords below it too, `keyword/...`. */
+        includeDescendants: a.boolean(),
         limit: a.integer(),
         cursor: a.string(),
         actorId: a.string(),
       })
       .returns(a.ref('PageSummaryList'))
+      .handler(a.handler.function(fn.objects))
+      .authorization((allow) => [allow.authenticated()]),
+
+    /** How many open issues link each keyword, one batch at a time; add the batches up until no cursor is left (#336). */
+    countOpenIssueKeywords: a
+      .query()
+      .arguments({ cursor: a.string(), actorId: a.string() })
+      .returns(a.ref('KeywordCountBatch'))
       .handler(a.handler.function(fn.objects))
       .authorization((allow) => [allow.authenticated()]),
 

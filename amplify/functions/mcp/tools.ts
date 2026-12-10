@@ -259,9 +259,9 @@ const purgePageDocument = `mutation PurgePage($pageId: String!, $actorId: String
 }`
 
 const listPagesDocument = `query ListPages($list: String, $prefix: String, $contains: String, $type: String,
-  $limit: Int, $cursor: String, $actorId: String) {
-  listDerivedPages(list: $list, prefix: $prefix, contains: $contains, type: $type, limit: $limit,
-    cursor: $cursor, actorId: $actorId) {
+  $keyword: String, $includeDescendants: Boolean, $limit: Int, $cursor: String, $actorId: String) {
+  listDerivedPages(list: $list, prefix: $prefix, contains: $contains, type: $type, keyword: $keyword,
+    includeDescendants: $includeDescendants, limit: $limit, cursor: $cursor, actorId: $actorId) {
     pages { ${SUMMARY} }
     cursor
     since
@@ -763,7 +763,10 @@ export const tools: Tool[] = [
       'keyword. Both ignore case and width, as titles do. contains reads up to limit titles a call ' +
       'and returns only the matches, so a page can be short or empty and still carry a cursor; ' +
       'scanned says how many were read, and you pass the cursor back until none comes. type chooses ' +
-      'between document and issue only for ancient, prefix and contains. The first page of recent ' +
+      'between document and issue only for ancient, prefix and contains. keyword narrows open_issues and ' +
+      'closed_issues to the issues whose body links it — bare, [[keyword]] or #12 — and includeDescendants ' +
+      'adds the keywords below it (keyword/...); like contains, a page can be short or empty and still carry ' +
+      'a cursor, which is good only for the same list and keyword. The first page of recent ' +
       'also answers with since: hand it to get_updates to hear what changes after it. cursor ' +
       'continues a list; since follows the ' +
       'changes; they are not the same thing. ' +
@@ -775,6 +778,8 @@ export const tools: Tool[] = [
         prefix: { type: 'string', description: 'The first characters of a title, instead of list.' },
         contains: { type: 'string', description: 'Part of a title, anywhere in it, instead of list or prefix.' },
         type: { type: 'string', enum: [...PAGE_TYPES], description: 'For ancient, prefix and contains only.' },
+        keyword: { type: 'string', description: 'For open_issues and closed_issues only: the issues linking it.' },
+        includeDescendants: { type: 'boolean', description: 'With keyword: the keywords below it (keyword/...) too.' },
         limit: { type: 'integer', description: 'Up to 100. Defaults to 25.' },
         cursor: { type: 'string', description: 'The cursor a previous call of the same list returned.' },
       },

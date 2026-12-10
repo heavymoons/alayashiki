@@ -116,6 +116,7 @@ curl -X POST -H "Authorization: Bearer alk_..." -H "Content-Type: application/js
 | 各行の全文、接続先の情報（対象プロジェクトの一覧、短縮される前の表示名など） | `about_workspace` |
 | Home の入りきらなかった分 | `read_page({title: "Home"})` |
 | 開いている issue | `list_pages({list: "open_issues"})`。instructions は件数を示し、ほかのエージェントがすでに進めている作業も含まれることを伝えます |
+| ある主題の開いている・閉じた issue | `list_pages({list: "open_issues", keyword: "プロジェクト/x", includeDescendants: true})`。本文でそのキーワードにリンクしている issue に絞り、`includeDescendants` で下位のキーワード（`プロジェクト/x/...`）も含めます。結果が空でもカーソルが返ることがあります |
 | すべての共有スキル | `list_pages({prefix: "Skill:"})` |
 
 **ただし、この方法で届く内容に強制力はありません。** instructions を無視するクライアントもあります。
