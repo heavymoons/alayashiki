@@ -17,7 +17,11 @@ export type List =
   | 'contains'
 export type PageType = 'document' | 'issue'
 
-export type ListView = { list: List; type: PageType; term: string }
+/**
+ * `keyword` and `descendants` narrow the two issue lists (#336) and nothing
+ * else; left out, they are no keyword, and the keyword alone.
+ */
+export type ListView = { list: List; type: PageType; term: string; keyword?: string; descendants?: boolean }
 
 const LISTS: readonly List[] = ['open_issues', 'closed_issues', 'active', 'recent', 'ancient', 'longest', 'prefix', 'contains']
 
@@ -27,7 +31,7 @@ const LISTS: readonly List[] = ['open_issues', 'closed_issues', 'active', 'recen
  * where a person starts, first in the side bar, and this is what the Pages
  * screen shows until another list is chosen.
  */
-export const DEFAULT_VIEW: ListView = { list: 'active', type: 'document', term: '' }
+export const DEFAULT_VIEW: ListView = { list: 'active', type: 'document', term: '', keyword: '', descendants: false }
 
 /** Lists whose search term is typed: the title begins with it, or contains it. */
 export const searches = (list: List) => list === 'prefix' || list === 'contains'
@@ -35,26 +39,39 @@ export const searches = (list: List) => list === 'prefix' || list === 'contains'
 /** Only these take a type; the server refuses it on the others. */
 export const takesType = (list: List) => list === 'ancient' || searches(list)
 
+/** Only these take a keyword (#336): the open and the closed issues. */
+export const takesKeyword = (list: List) => list === 'open_issues' || list === 'closed_issues'
+
 /** What the address says, with anything it does not know read as the default. */
 export const readListView = (params: URLSearchParams): ListView => {
-  const list = params.get('list')
+  const rawList = params.get('list')
+  const list = LISTS.includes(rawList as List) ? (rawList as List) : DEFAULT_VIEW.list
   const type = params.get('type')
+  const keyword = takesKeyword(list) ? (params.get('keyword') ?? '').trim() : ''
   return {
-    list: LISTS.includes(list as List) ? (list as List) : DEFAULT_VIEW.list,
+    list,
     type: type === 'issue' || type === 'document' ? type : DEFAULT_VIEW.type,
     term: (params.get('q') ?? '').trim(),
+    keyword,
+    descendants: keyword !== '' && params.get('includeDescendants') === '1',
   }
 }
 
 /**
  * The query for a view, carrying only what that list reads: a type where it
- * takes one, a term where it searches, and nothing at all for the default.
+ * takes one, a term where it searches, a keyword on the issue lists, and
+ * nothing at all for the default.
  */
 export const listViewSearch = (view: ListView): string => {
   const params = new URLSearchParams()
   if (view.list !== DEFAULT_VIEW.list) params.set('list', view.list)
   if (takesType(view.list) && view.type !== DEFAULT_VIEW.type) params.set('type', view.type)
   if (searches(view.list) && view.term !== '') params.set('q', view.term)
+  const keyword = view.keyword?.trim() ?? ''
+  if (takesKeyword(view.list) && keyword !== '') {
+    params.set('keyword', keyword)
+    if (view.descendants) params.set('includeDescendants', '1')
+  }
   const query = params.toString()
   return query === '' ? '' : `?${query}`
 }

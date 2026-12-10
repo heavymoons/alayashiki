@@ -725,6 +725,71 @@ describe.skipIf(!available)('the lists', () => {
     expect(closed.pages.every((page) => (page as unknown as { type: string }).type === 'issue')).toBe(true)
   })
 
+  it('narrows both issue lists by a keyword and below it, walked by cursor (#336)', async () => {
+    const ns = `ns${Math.random().toString(36).slice(2, 7)}`
+    const exact = await create(unique('kw exact'), `[[${ns}]] and [[${ns}]] again, #1`, 'issue')
+    const below = await create(unique('kw below'), `[[${ns}/sub]]`, 'issue')
+    const lookalike = await create(unique('kw lookalike'), `[[${ns}x]]`, 'issue')
+    const closed = await create(unique('kw closed'), `[[${ns}/sub]]`, 'issue')
+    await mutate('setPageStatus', { pageId: closed.pageId, status: 'inactive' })
+
+    /** Every page of a filtered list, one issue a call, so that empty pages and cursors are walked. */
+    const walk = async (args: Record<string, unknown>) => {
+      const found: string[] = []
+      let cursor: string | undefined
+      do {
+        const page = (await query('listDerivedPages', { ...args, limit: 1, cursor })) as unknown as Listed & {
+          scanned: number
+        }
+        // One row a call, or none on the last: DynamoDB may hand a cursor back with the last row.
+        expect(page.scanned).toBeLessThanOrEqual(1)
+        found.push(...page.pages.map((one) => one.pageId))
+        cursor = page.cursor
+      } while (cursor)
+      return found
+    }
+
+    expect(await walk({ list: 'open_issues', keyword: ns.toUpperCase() })).toEqual([exact.pageId])
+    expect(await walk({ list: 'open_issues', keyword: `[[${ns}]]`, includeDescendants: true })).toEqual([
+      below.pageId,
+      exact.pageId,
+    ])
+    expect(await walk({ list: 'closed_issues', keyword: ns, includeDescendants: true })).toEqual([closed.pageId])
+    expect(await walk({ list: 'open_issues', keyword: `${ns}x` })).toEqual([lookalike.pageId])
+
+    // A cursor belongs to its filter: another keyword, or none, is refused rather than read from.
+    const first = (await query('listDerivedPages', { list: 'open_issues', keyword: ns, limit: 1 })) as unknown as Listed
+    expect(first.cursor).toBeDefined()
+    for (const args of [{ keyword: `${ns}x` }, { keyword: ns, includeDescendants: true }, {}]) {
+      expect(
+        await refusedWith(query('listDerivedPages', { list: 'open_issues', ...args, limit: 1, cursor: first.cursor })),
+      ).toBe('invalid')
+    }
+  })
+
+  it('counts the open issues per keyword over every batch, without issue references (#336)', async () => {
+    const ns = `count${Math.random().toString(36).slice(2, 7)}`
+    await create(unique('count a'), `[[${ns}]] [[${ns}]] [[${ns}/b]] #1`, 'issue')
+    await create(unique('count b'), `[[${ns}]]`, 'issue')
+    const gone = await create(unique('count closed'), `[[${ns}]]`, 'issue')
+    await mutate('setPageStatus', { pageId: gone.pageId, status: 'inactive' })
+
+    const total = new Map<string, number>()
+    let cursor: string | undefined
+    do {
+      const batch = (await query('countOpenIssueKeywords', { cursor })) as unknown as {
+        counts: { keyword: string; count: number }[]
+        issues: number
+        cursor?: string
+      }
+      for (const { keyword, count } of batch.counts) total.set(keyword, (total.get(keyword) ?? 0) + count)
+      cursor = batch.cursor
+    } while (cursor)
+    expect(total.get(ns)).toBe(2)
+    expect(total.get(`${ns}/b`)).toBe(1)
+    expect([...total.keys()].some((keyword) => /^#[0-9]+$/.test(keyword))).toBe(false)
+  })
+
   it('refuses a list and a prefix together, neither, an unknown list, and a type where it chooses nothing', async () => {
     expect(await refusedWith(query('listDerivedPages', { list: 'recent', prefix: 'a' }))).toBe('invalid')
     expect(await refusedWith(query('listDerivedPages', { list: 'recent', contains: 'a' }))).toBe('invalid')

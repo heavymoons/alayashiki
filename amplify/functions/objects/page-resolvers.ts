@@ -52,8 +52,10 @@ import { extractKeywords, isOneLink } from '../../shared/wikitext'
 import {
   activeCommentsAfter,
   activeCommentsSinceBody,
+  countOpenIssueKeywords,
   placementOf,
   listActiveDocuments,
+  listIssuesLinking,
   listKeywords,
   listPages,
   pageHistory as readHistory,
@@ -126,6 +128,7 @@ export type PageResolverDeps = {
 /** The fields this module answers, so the router can hand them over without naming each. */
 export const PAGE_FIELDS = [
   'commentOnPage',
+  'countOpenIssueKeywords',
   'deletePage',
   'fileUrl',
   'listDerivedPages',
@@ -913,6 +916,8 @@ type ListArgs = {
   prefix?: string | null
   contains?: string | null
   type?: string | null
+  keyword?: string | null
+  includeDescendants?: boolean | null
   limit?: number | null
   cursor?: string | null
 }
@@ -931,6 +936,9 @@ type ListArgs = {
  * - `longest` — the largest pages first, the ones to split
  * - `unlinked` — the active documents no page links, newest change first:
  *   the ones to place in an index (#183); see `unlinkedDocuments`
+ * - `keyword` with `open_issues` or `closed_issues` (#336) — only the issues
+ *   whose body links it, and with `includeDescendants` the ones below it too;
+ *   see `listIssuesLinking`
  * - `prefix` instead of `list` — titles beginning with it, of one `type`
  * - `contains` instead of `list` — titles containing it, of one `type`, in
  *   title order (#196); filtered after reading, so a page can be short or
@@ -959,6 +967,31 @@ const listDerivedPages = async (deps: PageResolverDeps, event: PageEvent<ListArg
     throw invalid('type chooses between documents and issues only for ancient, prefix and contains')
   }
   const type = pageType(event.arguments.type, 'document')
+  const issues = list === 'open_issues' || list === 'closed_issues'
+  const hasKeyword = event.arguments.keyword !== null && event.arguments.keyword !== undefined
+  if ((hasKeyword || event.arguments.includeDescendants) && !issues) {
+    throw invalid('keyword and includeDescendants narrow open_issues and closed_issues only')
+  }
+  if (event.arguments.includeDescendants && !hasKeyword) throw invalid('includeDescendants needs a keyword')
+
+  if (issues && hasKeyword) {
+    const answer = await listIssuesLinking(deps.client, {
+      workspaceRef: await deps.workspaceRef(),
+      status: list === 'open_issues' ? 'active' : 'inactive',
+      keyword: normalizeName(keywordArgument(event.arguments.keyword!)),
+      descendants: event.arguments.includeDescendants === true,
+      limit: limitOf(event.arguments.limit, 25),
+      cursor: event.arguments.cursor ?? null,
+    })
+    return { pages: answer.pages.map(summary), cursor: answer.cursor, scanned: answer.scanned }
+  }
+  if (issues && event.arguments.cursor) {
+    // A filtered list's cursor is no place in the unfiltered one: refused, not handed to DynamoDB.
+    const opened = openCursor(await deps.workspaceRef(), event.arguments.cursor)
+    if (opened.kind === 'ours' && typeof opened.k === 'object' && opened.k !== null && 'filter' in opened.k) {
+      throw invalid('this cursor continues a keyword filter; ask with the same keyword, or again without the cursor')
+    }
+  }
 
   if (list === 'active') {
     const answer = await listActiveDocuments(deps.client, {
@@ -1032,6 +1065,13 @@ const listDerivedPages = async (deps: PageResolverDeps, event: PageEvent<ListArg
         : undefined,
   }
 }
+
+/** How many open issues link each keyword, one batch at a time (#336); see `countOpenIssueKeywords`. */
+const countOpenIssueKeywordsField = async (deps: PageResolverDeps, event: PageEvent<{ cursor?: string | null }>) =>
+  countOpenIssueKeywords(deps.client, {
+    workspaceRef: await deps.workspaceRef(),
+    cursor: event.arguments.cursor ?? null,
+  })
 
 type LinkingArgs = {
   keyword: string
@@ -1212,6 +1252,8 @@ export const resolvePageField = async (deps: PageResolverDeps, event: PageEvent<
         return await pageHistory(deps, event as unknown as PageEvent<HistoryArgs>)
       case 'listDerivedPages':
         return await listDerivedPages(deps, event as unknown as PageEvent<ListArgs>)
+      case 'countOpenIssueKeywords':
+        return await countOpenIssueKeywordsField(deps, event as unknown as PageEvent<{ cursor?: string | null }>)
       case 'pagesLinking':
         return await pagesLinking(deps, event as unknown as PageEvent<LinkingArgs>)
       case 'listKeywords':

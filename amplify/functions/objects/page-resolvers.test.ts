@@ -122,6 +122,12 @@ describe('listDerivedPages arguments', () => {
     [{ list: 'prefix' }],
     [{ list: 'recent', type: 'issue' }],
     [{ contains: 'a', type: 'page' }],
+    // A keyword narrows the two issue lists alone (#336), and below it needs one.
+    [{ list: 'recent', keyword: 'a' }],
+    [{ contains: 'a', keyword: 'a' }],
+    [{ list: 'active', includeDescendants: true }],
+    [{ list: 'open_issues', includeDescendants: true }],
+    [{ list: 'open_issues', keyword: '   ' }],
   ])('refuses %j as invalid, before reading anything', async (args) => {
     await expect(list(args)).rejects.toThrow(/^invalid: /)
     expect(sent).toEqual([])
@@ -147,6 +153,107 @@ describe('listDerivedPages arguments', () => {
     const prefixed = (await list({ prefix: 'x' })) as { pages: unknown[]; scanned?: number }
     expect(prefixed.pages).toHaveLength(4)
     expect(prefixed.scanned).toBeUndefined()
+  })
+})
+
+/**
+ * The issue lists narrowed by a keyword (#336), and the open issues' keywords
+ * counted, against a fake `byTypeStatus` partition; the integration tests read
+ * the real index.
+ */
+describe('issue lists by keyword', () => {
+  const sent: Record<string, unknown>[] = []
+  const issues = [
+    { pageId: 'a', keywords: ['project/a', '#3'] },
+    { pageId: 'ab', keywords: ['project/ab'] },
+    { pageId: 'a-x', keywords: ['project/a/x', 'project/a', 'other'] },
+    { pageId: 'none' },
+  ]
+  const deps: PageResolverDeps = {
+    client: {
+      send: vi.fn(async (command: { input: Record<string, unknown> }) => {
+        sent.push(command.input)
+        const page = command.input.ExclusiveStartKey ? issues.slice(2) : issues.slice(0, 2)
+        return {
+          Items: page.map((row) => ({ ...row, title: row.pageId, type: 'issue', status: 'active' })),
+          ...(command.input.ExclusiveStartKey ? {} : { LastEvaluatedKey: { pageId: 'ab' } }),
+        }
+      }),
+    } as unknown as DynamoDBDocumentClient,
+    requireMember: async () => undefined,
+    actorOf: () => 'actor',
+    agentOf: () => undefined,
+    workspaceRef: async () => 'ref-unit',
+  }
+  const ask = (fieldName: string, args: Record<string, unknown>) =>
+    resolvePageField(deps, { fieldName, arguments: args } as unknown as PageEvent<never>) as Promise<{
+      pages: { pageId: string }[]
+      scanned: number
+      cursor?: string
+    }>
+  const ids = (answer: { pages: { pageId: string }[] }) => answer.pages.map((page) => page.pageId)
+
+  beforeAll(() => {
+    process.env.PAGE_TABLE ??= 'Page-unit'
+  })
+  beforeEach(() => {
+    sent.length = 0
+  })
+
+  it('keeps the exact keyword, normalised, and carries on past an empty page', async () => {
+    const first = await ask('listDerivedPages', { list: 'open_issues', keyword: '[[Project/A]]' })
+    expect(ids(first)).toEqual(['a'])
+    expect(first.scanned).toBe(2)
+    expect(sent[0]).toMatchObject({ IndexName: 'byTypeStatus', ScanIndexForward: false })
+    expect(sent[0]).not.toHaveProperty('FilterExpression')
+    const second = await ask('listDerivedPages', { list: 'open_issues', keyword: 'project/a', cursor: first.cursor })
+    expect(ids(second)).toEqual(['a-x'])
+    expect(second.cursor).toBeUndefined()
+    expect(sent[1]!.ExclusiveStartKey).toEqual({ pageId: 'ab' })
+  })
+
+  it('takes the keywords below it with includeDescendants, never one that only begins the same', async () => {
+    const first = await ask('listDerivedPages', { list: 'closed_issues', keyword: 'project/a', includeDescendants: true })
+    expect(ids(first)).toEqual(['a'])
+    expect(String((sent[0]!.ExpressionAttributeValues as Record<string, unknown>)[':pk'])).toMatch(/#STATUS#inactive$/)
+    const empty = await ask('listDerivedPages', { list: 'open_issues', keyword: 'project/x' })
+    expect(empty).toMatchObject({ pages: [], scanned: 2 })
+    expect(empty.cursor).toBeDefined()
+  })
+
+  it('refuses a cursor under another status, keyword, below setting or the unfiltered list', async () => {
+    const { cursor } = await ask('listDerivedPages', { list: 'open_issues', keyword: 'project/a' })
+    sent.length = 0
+    for (const args of [
+      { list: 'closed_issues', keyword: 'project/a', cursor },
+      { list: 'open_issues', keyword: 'project/ab', cursor },
+      { list: 'open_issues', keyword: 'project/a', includeDescendants: true, cursor },
+      { list: 'open_issues', cursor },
+    ]) {
+      await expect(ask('listDerivedPages', args)).rejects.toThrow(/^invalid: .*cursor/)
+    }
+    expect(sent).toEqual([])
+  })
+
+  it('counts the open issues per keyword by batch, reading keywords alone and leaving out #12', async () => {
+    const first = (await ask('countOpenIssueKeywords', {})) as unknown as {
+      counts: { keyword: string; count: number }[]
+      issues: number
+      cursor?: string
+    }
+    expect(sent[0]).toMatchObject({ IndexName: 'byTypeStatus', ProjectionExpression: '#keywords' })
+    expect(first.issues).toBe(2)
+    expect(first.counts).toEqual([
+      { keyword: 'project/a', count: 1 },
+      { keyword: 'project/ab', count: 1 },
+    ])
+    const second = (await ask('countOpenIssueKeywords', { cursor: first.cursor })) as unknown as typeof first
+    expect(second.cursor).toBeUndefined()
+    expect(second.counts).toEqual([
+      { keyword: 'project/a/x', count: 1 },
+      { keyword: 'project/a', count: 1 },
+      { keyword: 'other', count: 1 },
+    ])
   })
 })
 

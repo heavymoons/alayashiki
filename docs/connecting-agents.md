@@ -123,6 +123,7 @@ Everything else is one call away:
 | Each line in full, and details of the workspace, such as every project it covers and its label in full if it was shortened | `about_workspace` |
 | What of Home did not fit | `read_page({title: "Home"})` |
 | The open issues | `list_pages({list: "open_issues"})` — the instructions give the count, and say the list includes work another agent may already be doing |
+| The open or closed issues of one subject | `list_pages({list: "open_issues", keyword: "project/x", includeDescendants: true})` — the issues whose body links the keyword, and with `includeDescendants` the keywords below it (`project/x/...`); a page can be empty and still carry a cursor |
 | Every shared skill | `list_pages({prefix: "Skill:"})` |
 
 **This delivery is not enforced**; some clients ignore server instructions. To put the text where the

@@ -364,6 +364,20 @@ the key is still valid. Each tool is one GraphQL field in
 from [tools.ts](amplify/functions/mcp/tools.ts) and registered in `MCP_DOCUMENTS` under that field's
 name. `seedPages` is a field but not a tool: `initialize` calls it.
 
+**Issue lists by keyword** (#336). `list_pages` with `open_issues` or `closed_issues` takes
+`keyword`, normalised as `pages_linking` takes it, and `includeDescendants`, which adds the keywords
+that begin with it and `/`. `listIssuesLinking` in
+[page-reads.ts](amplify/functions/shared/page-reads.ts) pages the same `byTypeStatus` partition as
+the unfiltered list, in its order, and keeps rows by their `keywords` attribute: no table Scan, no
+body read and no new index. A page of answers can be short or empty and still carry a cursor, and
+the cursor is sealed with the status, keyword and `includeDescendants` it was issued for; any other
+combination, the unfiltered list included, is refused. The Pages screen carries the filter in the
+address (`keyword`, `includeDescendants=1`) between the two issue lists. Its main keywords come from
+the web-only `countOpenIssueKeywords` field, which reads that partition's `keywords` alone, a batch
+at a time, leaving issue references (`#12`) out; the screen adds the batches up to the last one
+before showing the six most linked. The keywords filtered by lately are kept in the browser's
+`localStorage`, ten at most.
+
 **When a page was last active** (#266). `Page.lastActiveAt` is set by a create, by an edit that
 writes a revision (whatever else it changes with it), and by `markPageUseful` — the
 `mark_page_useful` tool and the page screen's *Mark useful* button. A status change, a comment, a

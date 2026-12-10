@@ -25,7 +25,21 @@ describe('readListView', () => {
   })
 
   it('reads the list, the type and the term', () => {
-    expect(read('list=contains&type=issue&q=%20design%20')).toEqual({ list: 'contains', type: 'issue', term: 'design' })
+    expect(read('list=contains&type=issue&q=%20design%20')).toEqual({
+      list: 'contains',
+      type: 'issue',
+      term: 'design',
+      keyword: '',
+      descendants: false,
+    })
+  })
+
+  it('reads a keyword filter, and below it only with a keyword (#336)', () => {
+    expect(read('list=open_issues&keyword=%20project%2Fa%20&includeDescendants=1')).toMatchObject({
+      keyword: 'project/a',
+      descendants: true,
+    })
+    expect(read('list=open_issues&includeDescendants=1')).toMatchObject({ keyword: '', descendants: false })
   })
 
   it('reads what it does not know as the default rather than refusing', () => {
@@ -46,11 +60,25 @@ describe('listViewSearch', () => {
 
   it('reads back as the view it was written from', () => {
     const views: ListView[] = [
-      { list: 'contains', type: 'issue', term: 'a & b' },
-      { list: 'prefix', type: 'document', term: 'Skill:' },
-      { list: 'longest', type: 'document', term: '' },
+      { list: 'contains', type: 'issue', term: 'a & b', keyword: '', descendants: false },
+      { list: 'prefix', type: 'document', term: 'Skill:', keyword: '', descendants: false },
+      { list: 'longest', type: 'document', term: '', keyword: '', descendants: false },
+      { list: 'open_issues', type: 'document', term: '', keyword: 'プロジェクト/a & b', descendants: true },
+      { list: 'closed_issues', type: 'document', term: '', keyword: 'repo:github.com/o/n', descendants: false },
     ]
     for (const view of views) expect(read(listViewSearch(view).slice(1))).toEqual(view)
+  })
+
+  it('carries a keyword on the issue lists only (#336)', () => {
+    expect(listViewSearch({ list: 'closed_issues', type: 'document', term: '', keyword: 'a', descendants: true })).toBe(
+      '?list=closed_issues&keyword=a&includeDescendants=1',
+    )
+    expect(listViewSearch({ list: 'open_issues', type: 'document', term: '', keyword: '', descendants: true })).toBe(
+      '?list=open_issues',
+    )
+    expect(listViewSearch({ list: 'recent', type: 'document', term: '', keyword: 'a', descendants: true })).toBe(
+      '?list=recent',
+    )
   })
 })
 
@@ -93,7 +121,7 @@ describe('titleSearchHref', () => {
     const href = titleSearchHref('  design ')
     expect(href).toBe('/pages?list=contains&q=design')
     const view = readListView(new URLSearchParams(href.split('?')[1]))
-    expect(view).toEqual({ list: 'contains', type: 'document', term: 'design' })
+    expect(view).toEqual({ list: 'contains', type: 'document', term: 'design', keyword: '', descendants: false })
     // The results screen draws the document/issue switch only for these.
     expect(takesType(view.list)).toBe(true)
   })

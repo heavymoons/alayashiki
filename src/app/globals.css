@@ -1305,6 +1305,31 @@ a.wiki .wiki-name {
   gap: 0.75rem;
 }
 
+/* The keyword filter over the issue lists (#336): every row wraps, so a phone 320px wide keeps it all in view. */
+.issue-keywords {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.issue-keywords input[type='search'] {
+  min-width: 0;
+  flex-basis: 12rem;
+}
+
+.keyword-chip {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.keyword-recent {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  max-width: 100%;
+}
+
 /* Two choices joined into one control, the chosen one filled. */
 .segmented {
   display: inline-flex;
