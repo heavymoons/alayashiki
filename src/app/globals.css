@@ -1312,6 +1312,11 @@ a.wiki .wiki-name {
   gap: 0.5rem;
 }
 
+.issue-keywords form,
+.issue-keywords label.row {
+  flex-direction: row;
+}
+
 .issue-keywords input[type='search'] {
   min-width: 0;
   flex-basis: 12rem;
