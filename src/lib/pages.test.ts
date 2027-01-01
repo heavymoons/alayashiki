@@ -173,4 +173,9 @@ describe('the write screens', () => {
       expect(url.searchParams.get('title')).toBe(title)
     }
   })
+
+  it('ask for a drawing by name, and for Markdown by saying nothing (#339)', () => {
+    expect(newPageHref({ type: 'document', format: 'svg' })).toBe('/page/new?type=document&format=svg')
+    expect(newPageHref({ type: 'document', format: 'markdown' })).toBe('/page/new?type=document')
+  })
 })

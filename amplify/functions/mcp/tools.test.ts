@@ -226,6 +226,12 @@ describe('naming a page', () => {
     expect(schema.properties).toHaveProperty('issueNumber')
     expect(toolByName.get('write_page')!.description).toContain('title is always the title the page will have')
   })
+
+  it('takes a format, markdown or svg, and shows a drawing to copy (#339)', () => {
+    const schema = toolByName.get('write_page')!.inputSchema as { properties: Record<string, { enum?: unknown }> }
+    expect(schema.properties.format?.enum).toEqual(['markdown', 'svg'])
+    expect(toolByName.get('write_page')!.description).toContain('<desc>[[')
+  })
 })
 
 /**

@@ -1195,3 +1195,77 @@ describe('the activity a page is listed by', () => {
     })
   })
 })
+
+describe('a body format (#339)', () => {
+  const svg = '<svg><title>[[Heading]]</title><desc>#4</desc><text>[[Caption]]</text></svg>'
+  const itemOf = (step: Step) => (step.action.Put as { Item: Record<string, unknown> }).Item
+  const create = (format?: 'markdown' | 'svg') =>
+    createSteps({
+      pageId: 'page-1',
+      revisionId: 'rev-1',
+      type: 'document',
+      title: 'Drawing',
+      normalizedTitle: 'drawing',
+      content: svg,
+      contentBytes: Buffer.byteLength(svg, 'utf8'),
+      ...(format ? { format } : {}),
+      keywords: [],
+      who,
+      now,
+    })
+
+  it('reads a drawing’s keywords from its <title> and <desc> only, and Markdown’s from all of it', () => {
+    expect(validateContent(svg, 'svg').keywords).toEqual(['heading', '#4'])
+    expect(validateContent(svg).keywords).toEqual(['heading', 'caption', '#4'])
+  })
+
+  it('holds the source as written to the same limit, whatever the format', () => {
+    expect(() => validateContent(`${largest}a`, 'svg')).toThrow(PageRefusal)
+  })
+
+  it('records svg on the revision and the page row, and Markdown as no field at all', () => {
+    const [drawnPage, , drawnRevision] = create('svg')
+    expect(itemOf(drawnRevision!).format).toBe('svg')
+    expect(itemOf(drawnPage!).format).toBe('svg')
+    // A drawing's snippet is what it says about itself, not its markup.
+    expect(itemOf(drawnPage!).snippet).toBe('[[Heading]] — #4')
+    for (const steps of [create('markdown'), create()]) {
+      expect(itemOf(steps[2]!)).not.toHaveProperty('format')
+      expect(itemOf(steps[0]!)).not.toHaveProperty('format')
+    }
+  })
+
+  const update = (format?: 'markdown' | 'svg') => {
+    const [revision, row] = editSteps({
+      page: page(),
+      expectedRevisionId: 'rev-1',
+      revisionId: 'rev-2',
+      type: 'document',
+      title: 'Old',
+      normalizedTitle: 'old',
+      content: svg,
+      contentBytes: Buffer.byteLength(svg, 'utf8'),
+      ...(format ? { format } : {}),
+      keywords: [],
+      who,
+      now,
+    })
+    const updateAction = row!.action.Update as {
+      UpdateExpression: string
+      ExpressionAttributeNames: Record<string, string>
+      ExpressionAttributeValues: Record<string, unknown>
+    }
+    return { revision: itemOf(revision!), update: updateAction }
+  }
+
+  it('sets the row’s format for a drawing, and removes it for Markdown, in the revision’s own transaction', () => {
+    const drawn = update('svg')
+    expect(drawn.revision.format).toBe('svg')
+    expect(drawn.update.UpdateExpression).toContain('#format = :format')
+    expect(drawn.update.ExpressionAttributeValues[':format']).toBe('svg')
+    expect(drawn.update.ExpressionAttributeNames['#format']).toBe('format')
+    const written = update()
+    expect(written.revision).not.toHaveProperty('format')
+    expect(written.update.UpdateExpression).toMatch(/ REMOVE #format ADD /)
+  })
+})

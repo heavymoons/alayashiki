@@ -5,6 +5,7 @@ import {
   COMMENT_KINDS,
   PAGE_FILE_STATUSES,
   PAGE_STATUSES,
+  PAGE_FORMATS,
   PAGE_TYPES,
   TRANSFER_KINDS,
   TRANSFER_PHASES,
@@ -323,6 +324,12 @@ export const buildSchema = (fn: SchemaFunctions) =>
         issueNumber: a.integer(),
         currentRevisionId: a.string(),
         /**
+         * The current revision's body format (#339), like `snippet` a copy of
+         * what that revision records: `svg`, or absent for Markdown. What an
+         * edit that names no format keeps.
+         */
+        format: a.enum([...PAGE_FORMATS]),
+        /**
          * The revision the keyword rows were last brought up to.
          *
          * Equal to `currentRevisionId` once the catch-up after a write has
@@ -512,6 +519,12 @@ export const buildSchema = (fn: SchemaFunctions) =>
         parentRevisionId: a.string(),
         content: a.string(),
         contentBytes: a.integer(),
+        /**
+         * What `content` is written in (#339): `svg`, or absent for Markdown —
+         * every revision from before there was a choice is. Under the same
+         * compare-and-swap as the body, because it is part of the body.
+         */
+        format: a.enum([...PAGE_FORMATS]),
         /** The title and type as of this revision, so a rename is in the history. */
         title: a.string(),
         type: a.enum([...PAGE_TYPES]),
@@ -1458,6 +1471,11 @@ export const buildSchema = (fn: SchemaFunctions) =>
       /** Set when the revision opened was redacted (#231): its `content` is then empty. */
       redactedAt: a.string(),
       content: a.string().required(),
+      /**
+       * What this revision's `content` is written in (#339): `markdown` or
+       * `svg`. Of the revision opened, which need not be the current one's.
+       */
+      format: a.string().required(),
       contentBytes: a.integer().required(),
       /**
        * Active comments posted after the current body was written (#176). Absent
@@ -1583,6 +1601,8 @@ export const buildSchema = (fn: SchemaFunctions) =>
       parentRevisionId: a.string(),
       title: a.string(),
       type: a.string(),
+      /** A revision's body format (#339): `markdown` or `svg`. */
+      format: a.string(),
       contentBytes: a.integer(),
       commentId: a.string(),
       commentSk: a.string(),
@@ -1855,6 +1875,11 @@ export const buildSchema = (fn: SchemaFunctions) =>
         type: a.string(),
         title: a.string(),
         content: a.string(),
+        /**
+         * `markdown` or `svg` (#339). Left out: Markdown for a new page, and
+         * the format the page has for an edit. An issue is Markdown.
+         */
+        format: a.string(),
         /** An edit only: `active` or `inactive`. */
         status: a.string(),
         /** An edit only: the comments it took in, by `commentSk`, hidden once it has committed. */

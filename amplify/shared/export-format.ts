@@ -49,6 +49,7 @@ import {
   COMMENT_KINDS,
   ISSUE_SEQUENCE,
   MAX_PAGE_CONTENT_BYTES,
+  PAGE_FORMATS,
   PAGE_STATUSES,
   PAGE_TYPES,
   SEED_SEQUENCE,
@@ -58,7 +59,8 @@ import { utf8ByteLength } from './content'
 import { contentTypeOf, fileNameProblem, fileSizeProblem, isFileId } from './files'
 import { documentName, issueName, normalizeName, titleProblem } from './keys'
 import { SUPPORTED_LOCALES } from './decisions'
-import { extractKeywords, keywordRefusal } from './wikitext'
+import { formatOf, formatProblem, keywordsOf } from './page-format'
+import { keywordRefusal } from './wikitext'
 
 /**
  * Bumped when a reader of version N could misread version N+1. An importer
@@ -233,6 +235,13 @@ export type ArchiveRevision = {
   title: string
   type: string
   content: string
+  /**
+   * What `content` is written in (#339): `svg`, or absent for Markdown, as
+   * the revision row records it. Optional without a new format version: an
+   * archive from before it has only Markdown, and a reader from before it
+   * passes over a field it does not read.
+   */
+  format?: string
   createdAt: string
   createdByActorId: string
   createdByAgent?: string
@@ -583,6 +592,7 @@ export const pageShapeProblems = (value: unknown): string[] => {
     revision.text('title')
     revision.oneOf('type', PAGE_TYPES)
     revision.text('content')
+    revision.oneOf('format', PAGE_FORMATS, false)
     revision.time('createdAt')
     revision.id('createdByActorId')
     revision.text('createdByAgent', false)
@@ -945,7 +955,10 @@ export const pageProblems = (page: ArchivePage): string[] => {
     if (bytes > MAX_PAGE_CONTENT_BYTES) {
       problems.push(`the current body is ${bytes} bytes, past the ${MAX_PAGE_CONTENT_BYTES} a page may have`)
     }
-    const declared = extractKeywords(current.content)
+    const format = formatOf(current.format)
+    const unfit = formatProblem(page.type as PageType, format)
+    if (unfit !== undefined) problems.push(`the current body could not have been written: ${unfit}`)
+    const declared = keywordsOf(current.content, format)
     const refusal = keywordRefusal(declared)
     if (refusal) problems.push(`the current body could not have been written: ${refusal}`)
     const carried = page.keywords.map((entry) => entry.keyword)
@@ -1558,8 +1571,10 @@ const yaml = (value: string): string => JSON.stringify(value)
  * tombstone, and what it was is in its JSON. Fields that do not apply are left
  * out rather than written empty.
  */
-export const pageMarkdown = (page: ArchivePage, content: string): string => {
+export const pageMarkdown = (page: ArchivePage, content: string, format?: string): string => {
   const lines = ['---', `title: ${yaml(page.title)}`, `type: ${yaml(page.type)}`, `status: ${yaml(page.status)}`]
+  // Said only for a drawing (#339): the body that follows is then SVG, not Markdown.
+  if (formatOf(format) === 'svg') lines.push(`format: ${yaml('svg')}`)
   if (page.issueNumber !== undefined) lines.push(`issueNumber: ${page.issueNumber}`)
   lines.push(
     `createdAt: ${yaml(page.createdAt)}`,

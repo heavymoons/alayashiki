@@ -15,6 +15,7 @@
  * does the rest.
  */
 import { MAX_COMMENT_BYTES, MAX_HOME_BYTES, MAX_PAGE_CONTENT_BYTES } from '../../amplify/shared/constants'
+import type { PageFormat } from '../../amplify/shared/constants'
 import { utf8ByteLength } from '../../amplify/shared/content'
 import { normalizeName, titleIssue, titleProblem, type TitleIssue } from '../../amplify/shared/keys'
 import { hasConflictMarkers, integrateLines } from './merge'
@@ -154,15 +155,18 @@ export const editArguments = (args: {
 
 /**
  * What `writePage` is sent to create a page. No `expectedRevisionId` is what
- * makes it a creation, and no status: a page starts active.
+ * makes it a creation, and no status: a page starts active. The format is
+ * sent only for a drawing (#339): left out is Markdown.
  */
 export const createArguments = (
   draft: Pick<Fields, 'type' | 'title' | 'content'>,
   summary: string,
-): { type: PageType; title: string; content: string; comment?: string } => ({
+  format: 'markdown' | 'svg' = 'markdown',
+): { type: PageType; title: string; content: string; format?: 'svg'; comment?: string } => ({
   type: draft.type,
   title: draft.title,
   content: draft.content,
+  ...(format === 'svg' ? { format } : {}),
   ...commentOf(summary),
 })
 
@@ -319,6 +323,8 @@ export type StoredDraft = {
   openedRevisionId: string | null
   base: Fields
   draft: Fields
+  /** What a page not yet created is written in (#339). Absent is Markdown; an edit keeps the page's own. */
+  format?: PageFormat
   summary: string
   resolves: string[]
   savedAt: string

@@ -72,6 +72,17 @@ loads that frame only when a diagram comes into view, checks each reply, and sho
 as an `<img>`, where an SVG runs no script and follows no link. Until a diagram is drawn, or when it
 cannot be, its source is shown.
 
+A document can instead be an SVG drawing ([#339](https://github.com/heavymoons/alayashiki/issues/339)):
+its format is recorded with each revision, under the same compare-and-swap as its body, and never
+guessed from the text; issues and comments are Markdown only. Its keywords are the `[[...]]` in its
+`<title>` and `<desc>` alone. The source is kept as written, but it is drawn only after being parsed
+and cut down to an allowlist of elements and attributes: no script, event attribute,
+`foreignObject`, animation, external reference or CSS `url()` other than a `#fragment`. A picture
+is named as `alayashiki-file:<fileId>`, never by URL; to draw it, the browser fetches the file's bytes
+with `fileUrl` and writes them into the copy it draws as a `data:` URI, so no signed URL is stored or
+expires in a past revision. The result is shown only as an `<img>` from a `blob:` URL, where it runs
+no script and loads nothing. Source that does not parse is shown as source, with why.
+
 ## MCP
 
 Agents connect with an API key issued to a member, and act as that member. Requests with a revoked

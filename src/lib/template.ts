@@ -55,3 +55,24 @@ export const templateTitles = (type: 'issue' | 'document', locale: 'en' | 'ja'):
   if (type === 'issue') return ['Template:issue']
   return locale === 'ja' ? ['Template:主題', 'Template:subject'] : ['Template:subject', 'Template:主題']
 }
+
+/** What an XML attribute or text may not hold as itself. */
+const xmlText = (text: string): string => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+
+/**
+ * What a new SVG page starts as (#339): a small drawing in the shape the
+ * notation guide recommends — its title in `<title>`, a `<desc>` for the
+ * keywords it links, and each part someone will change under an id that says
+ * what it is. Not read from a template page: a workspace's templates are
+ * Markdown, and a drawing that started from one would not draw.
+ */
+export const svgStarter = (title: string): string =>
+  [
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">',
+    `  <title>${xmlText(title)}</title>`,
+    '  <desc></desc>',
+    '  <rect id="background" width="640" height="360" fill="#f4f4f4"/>',
+    '  <text id="headline" x="40" y="190" font-size="40" fill="#222">Text</text>',
+    '</svg>',
+    '',
+  ].join('\n')

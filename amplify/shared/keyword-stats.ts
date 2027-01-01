@@ -9,7 +9,7 @@
  * one it came from.
  */
 import { ISSUE_KEYWORD, keywordStatSk, normalizeName, vocabularyPk, wantedPk } from './keys'
-import { extractKeywords } from './wikitext'
+import { formatOf, keywordsOf } from './page-format'
 
 /**
  * The names a revision's text declares that may have a `KeywordStat` row:
@@ -20,9 +20,16 @@ import { extractKeywords } from './wikitext'
  * What a page's purge records on the page row before it empties a revision
  * (#231). A redaction records nothing: it keeps no trace of what it removed.
  */
-export const purgeKeywordsOf = (revision: { content?: unknown; title?: unknown; type?: unknown }): string[] => {
+export const purgeKeywordsOf = (revision: {
+  content?: unknown
+  title?: unknown
+  type?: unknown
+  /** The revision's body format (#339): a drawing's links are in its `<title>` and `<desc>`. */
+  format?: unknown
+}): string[] => {
   const found = new Set<string>()
-  for (const keyword of extractKeywords(typeof revision.content === 'string' ? revision.content : '')) {
+  const content = typeof revision.content === 'string' ? revision.content : ''
+  for (const keyword of keywordsOf(content, formatOf(revision.format))) {
     if (!ISSUE_KEYWORD.test(keyword)) found.add(keyword)
   }
   if (revision.type === 'document' && typeof revision.title === 'string') {

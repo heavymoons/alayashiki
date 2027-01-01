@@ -35,7 +35,7 @@ import {
   TALLY_CHUNK_ITEMS,
   WORKSPACE_ID,
 } from '../../shared/constants'
-import type { PageStatus, PageType } from '../../shared/constants'
+import type { PageFormat, PageStatus, PageType } from '../../shared/constants'
 import { utf8ByteLength } from '../../shared/content'
 import { newId, snippetOf } from '../../shared/ids'
 import {
@@ -64,7 +64,8 @@ import {
 } from '../../shared/keys'
 import type { RedactionCaller } from '../../shared/decisions'
 import { keywordStatIndexKeys } from '../../shared/keyword-stats'
-import { extractKeywords, keywordRefusal } from '../../shared/wikitext'
+import { formatOf, formatProblem, keywordsOf, snippetSourceOf } from '../../shared/page-format'
+import { keywordRefusal } from '../../shared/wikitext'
 import { isCollision, isItemCollision, retryingCollisions } from './conflict'
 import { heldTransfer, importInProgressMessage } from './transfer'
 
@@ -389,8 +390,15 @@ export const validateTitle = (type: PageType, title: string): string => {
   return normalizeName(title)
 }
 
-/** A body, measured and read for its keywords. */
-export const validateContent = (content: string): { keywords: string[]; contentBytes: number } => {
+/**
+ * A body, measured and read for its keywords — as its format says (#339): a
+ * drawing declares them in its `<title>` and `<desc>` only. The limit is the
+ * same for both, on the source as written.
+ */
+export const validateContent = (
+  content: string,
+  format: PageFormat = 'markdown',
+): { keywords: string[]; contentBytes: number } => {
   const contentBytes = utf8ByteLength(content)
   if (contentBytes > MAX_PAGE_CONTENT_BYTES) {
     throw new PageRefusal(
@@ -399,10 +407,16 @@ export const validateContent = (content: string): { keywords: string[]; contentB
         ' Split it into pages that link each other',
     )
   }
-  const keywords = extractKeywords(content)
+  const keywords = keywordsOf(content, format)
   const refusal = keywordRefusal(keywords)
   if (refusal) throw new PageRefusal('invalid', refusal)
   return { keywords, contentBytes }
+}
+
+/** A format the page's type may have: an issue is Markdown (#339). */
+const validateFormat = (type: PageType, format: PageFormat): void => {
+  const problem = formatProblem(type, format)
+  if (problem !== undefined) throw new PageRefusal('invalid', problem)
 }
 
 /** A comment body held to its limit, whichever write carries it. */
@@ -451,6 +465,8 @@ export const revisionStep = (args: {
   parentRevisionId?: string
   content: string
   contentBytes: number
+  /** Recorded only when it is not Markdown: a revision with none is Markdown (#339). */
+  format?: PageFormat
   title: string
   type: PageType
   who: Who
@@ -468,6 +484,7 @@ export const revisionStep = (args: {
         ...(args.parentRevisionId ? { parentRevisionId: args.parentRevisionId } : {}),
         content: args.content,
         contentBytes: args.contentBytes,
+        ...(args.format === 'svg' ? { format: args.format } : {}),
         title: args.title,
         type: args.type,
         ...attribution(args.who, args.now, args.revisionId),
@@ -659,6 +676,8 @@ export const createSteps = (args: {
   issueNumber?: number
   content: string
   contentBytes: number
+  /** Markdown when left out. */
+  format?: PageFormat
   keywords: readonly string[]
   /** Posted with the page, in the same transaction, saying what it is for. */
   comment?: WriteComment
@@ -682,7 +701,10 @@ export const createSteps = (args: {
             normalizedTitle: args.normalizedTitle,
             ...(args.issueNumber !== undefined ? { issueNumber: args.issueNumber } : {}),
             currentRevisionId: args.revisionId,
-            snippet: snippetOf(args.content),
+            // The current revision's format, as `snippet` is its text: what an
+            // edit that names none keeps (#339). Absent is Markdown.
+            ...(args.format === 'svg' ? { format: args.format } : {}),
+            snippet: snippetOf(snippetSourceOf(args.content, args.format ?? 'markdown')),
             contentBytes: args.contentBytes,
             keywords: [...args.keywords],
             // A page created with a comment is born with it: the Put is the
@@ -719,6 +741,7 @@ export const createSteps = (args: {
       revisionId: args.revisionId,
       content: args.content,
       contentBytes: args.contentBytes,
+      ...(args.format ? { format: args.format } : {}),
       title: args.title,
       type: args.type,
       who: args.who,
@@ -748,6 +771,8 @@ export type PageRow = {
   normalizedTitle: string
   issueNumber?: number
   currentRevisionId: string
+  /** The current revision's format: Markdown when the row records none (#339). */
+  format?: PageFormat
   indexedRevisionId?: string
   keywords: string[]
   deletedAt?: string
@@ -768,6 +793,8 @@ export const editSteps = (args: {
   newIssueNumber?: number
   content: string
   contentBytes: number
+  /** The format of the body written: the page's own when the caller named none. Markdown when left out. */
+  format?: PageFormat
   keywords: readonly string[]
   /** Posted with the revision, in the same transaction, saying what changed and why. */
   comment?: WriteComment
@@ -803,7 +830,7 @@ export const editSteps = (args: {
     ':title': args.title,
     ':norm': args.normalizedTitle,
     ':type': args.type,
-    ':snip': snippetOf(args.content),
+    ':snip': snippetOf(snippetSourceOf(args.content, args.format ?? 'markdown')),
     ':bytes': args.contentBytes,
     ':keywords': [...args.keywords],
     ':actor': args.who.actorId,
@@ -816,8 +843,17 @@ export const editSteps = (args: {
     ':one': 1,
     ...pendingValues(pageId, now),
   }
-  const names: Record<string, string> = { '#type': 'type' }
+  const names: Record<string, string> = { '#type': 'type', '#format': 'format' }
   let condition = `currentRevisionId = :expected AND ${LIVE} AND ${NOT_BACKWARDS}`
+  // The row records the current revision's format as the revision does: only
+  // when it is not Markdown, so a drawing turned back into Markdown loses it.
+  const remove: string[] = []
+  if (args.format === 'svg') {
+    set.push('#format = :format')
+    values[':format'] = args.format
+  } else {
+    remove.push('#format')
+  }
 
   if (typeChanged || statusChanged) {
     set.push('typeStatusPk = :tsPk')
@@ -860,6 +896,7 @@ export const editSteps = (args: {
       parentRevisionId: args.expectedRevisionId,
       content: args.content,
       contentBytes: args.contentBytes,
+      format: args.format,
       title: args.title,
       type: args.type,
       who: args.who,
@@ -875,7 +912,9 @@ export const editSteps = (args: {
           // update of its own: one transaction may name the page row once, as
           // a comment that closes shares the status change's (`statusUpdate`).
           UpdateExpression:
-            `SET ${set.join(', ')} ADD ` +
+            `SET ${set.join(', ')}` +
+            (remove.length > 0 ? ` REMOVE ${remove.join(', ')}` : '') +
+            ' ADD ' +
             (args.comment ? 'commentCount :one, activeCommentCount :one, ' : '') +
             COUNT_WRITE,
           ConditionExpression: condition,
@@ -1304,6 +1343,7 @@ const readPageRow = async (
     normalizedTitle: String(Item.normalizedTitle),
     ...(typeof Item.issueNumber === 'number' ? { issueNumber: Item.issueNumber } : {}),
     currentRevisionId: String(Item.currentRevisionId),
+    format: formatOf(Item.format),
     ...(typeof Item.indexedRevisionId === 'string' ? { indexedRevisionId: Item.indexedRevisionId } : {}),
     keywords: Array.isArray(Item.keywords) ? Item.keywords.map(String) : [],
     ...(typeof Item.deletedAt === 'string' ? { deletedAt: Item.deletedAt } : {}),
@@ -1740,11 +1780,20 @@ const writablePage = async (client: DynamoDBDocumentClient, pageId: string): Pro
 
 export const createPage = async (
   client: DynamoDBDocumentClient,
-  args: { type: PageType; title: string; content: string; comment?: string | null } & Who & { now?: string },
+  args: {
+    type: PageType
+    title: string
+    content: string
+    /** Markdown when left out (#339): a new page is never guessed to be a drawing. */
+    format?: PageFormat
+    comment?: string | null
+  } & Who & { now?: string },
 ): Promise<WriteResult & { issueNumber?: number }> => {
   const now = args.now ?? new Date().toISOString()
+  const format = args.format ?? 'markdown'
   const normalizedTitle = validateTitle(args.type, args.title)
-  const { keywords, contentBytes } = validateContent(args.content)
+  validateFormat(args.type, format)
+  const { keywords, contentBytes } = validateContent(args.content, format)
   const body = validateWriteComment(args.comment)
   const gate = importGate(client)
   const issueNumber = args.type === 'issue' ? await nextIssueNumber(client, gate) : undefined
@@ -1764,6 +1813,7 @@ export const createPage = async (
       ...(issueNumber !== undefined ? { issueNumber } : {}),
       content: args.content,
       contentBytes,
+      format,
       keywords,
       ...(comment ? { comment } : {}),
       who: args,
@@ -1827,6 +1877,8 @@ export const editPage = async (
     pageId: string
     expectedRevisionId: string
     content?: string
+    /** Left out, the page keeps the format it has (#339). */
+    format?: PageFormat
     title?: string
     type?: PageType
     status?: PageStatus
@@ -1852,8 +1904,10 @@ export const editPage = async (
     const type = args.type ?? page.type
     const title = args.title ?? page.title
     const content = args.content ?? (await loadContent(client, page.pageId, args.expectedRevisionId))
+    const format = args.format ?? page.format ?? 'markdown'
     const normalizedTitle = validateTitle(type, title)
-    const { keywords, contentBytes } = validateContent(content)
+    validateFormat(type, format)
+    const { keywords, contentBytes } = validateContent(content, format)
     if (type === 'issue' && page.issueNumber === undefined) drawn ??= await nextIssueNumber(client, gate)
     const newIssueNumber = type === 'issue' && page.issueNumber === undefined ? drawn : undefined
     const revisionId = newId()
@@ -1873,6 +1927,7 @@ export const editPage = async (
         ...(newIssueNumber !== undefined ? { newIssueNumber } : {}),
         content,
         contentBytes,
+        format,
         keywords,
         ...(comment ? { comment } : {}),
         who: args,

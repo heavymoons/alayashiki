@@ -39,6 +39,26 @@ The "Why" under each rule is there to help: it says what you give up by changing
 - **Keep a page under about 30KB.** Past that, split it into pages joined by keywords.
   - Why: an agent spends its context on a page every time it reads it. The server's limit (384KB) is where a write fails, not a size to aim for.
 
+## SVG drawings
+
+- **To share a design, a document can be an SVG drawing** (\`format\` set to \`svg\` on \`write_page\`). A new page is Markdown by default, and the format is never guessed from the body. Issues and comments are Markdown.
+- **Keep a drawing simple.** Words go in \`<text>\`, each part someone will change gets an \`id\` that says what it is, and a photo or detailed picture is an attached image.
+  - Why: whoever changes it next, person or agent, does so by reading the source. There is no drawing tool.
+- **Put keywords in \`<title>\` or \`<desc>\`.** A \`[[...]]\` in the \`<text>\` a drawing shows is not indexed.
+- **Point at an attached picture with \`<image href="alayashiki-file:<fileId>">\`.** Never put a URL or the picture itself in the body.
+  - Why: a signed URL expires in minutes, and a picture's bytes would use up the body's limit (384KB).
+- Scripts, event attributes, \`foreignObject\`, animation and links out of the drawing are not drawn. For example:
+
+\`\`\`svg
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">
+  <title>Show heading</title>
+  <desc>Used in the opening of [[Shows/Morning news]]</desc>
+  <rect id="background" width="640" height="360" fill="#123456"/>
+  <image id="photo" href="alayashiki-file:<fileId>" x="400" y="40" width="200" height="150"/>
+  <text id="headline" x="40" y="200" font-size="48" fill="#ffffff">Today's feature</text>
+</svg>
+\`\`\`
+
 ## Status (active / inactive)
 
 - **Make a closed issue, or a document that has gone out of date, inactive.** Do not delete it.

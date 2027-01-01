@@ -5,7 +5,8 @@ import { TEMPLATE_SUBJECT } from '../../amplify/shared/seeds/template-subject'
 import { TEMPLATE_ISSUE as TEMPLATE_ISSUE_EN } from '../../amplify/shared/seeds/en/template-issue'
 import { TEMPLATE_SUBJECT as TEMPLATE_SUBJECT_EN } from '../../amplify/shared/seeds/en/template-subject'
 import { SEED_SETS } from '../../amplify/shared/seeds'
-import { COPY_THE_BOX, templateSkeleton, templateTitles } from './template'
+import { parseSvg, sanitizeSvg, svgKeywordText } from '../../amplify/shared/svg'
+import { COPY_THE_BOX, svgStarter, templateSkeleton, templateTitles } from './template'
 
 /**
  * A new page starts from a template's box only when the template says its
@@ -118,5 +119,16 @@ describe('templateTitles (#174)', () => {
         expect([...templateTitles('issue', 'en'), ...templateTitles('document', 'en')]).toContain(title)
       }
     }
+  })
+})
+
+describe('svgStarter (#339)', () => {
+  it('is a drawing that parses and draws whole, titled with the page, with nothing indexed yet', () => {
+    const body = svgStarter('A <b> & c')
+    expect(parseSvg(body).ok).toBe(true)
+    const drawn = sanitizeSvg(body)
+    expect(drawn.ok && drawn.removed).toEqual([])
+    expect(body).toContain('<title>A &lt;b&gt; &amp; c</title>')
+    expect(svgKeywordText(body)).toBe('A <b> & c')
   })
 })

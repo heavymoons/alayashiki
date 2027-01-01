@@ -986,6 +986,8 @@ const EditBody = () => {
           area={area}
           selectionAfter={selectionAfter}
           files={queue}
+          // The format the page has (#339): kept by the save, which names none.
+          format={view.format === 'svg' ? 'svg' : 'markdown'}
           attached={(view.files ?? []).filter((file): file is NonNullable<typeof file> => Boolean(file))}
           onAddFiles={(content, added) => {
             updateDraft({ ...editing.draft, content })

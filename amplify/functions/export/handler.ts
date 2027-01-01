@@ -55,7 +55,7 @@ import type {
 import { fileKey } from '../../shared/files'
 import { newId } from '../../shared/ids'
 import { workspacePageId } from '../../shared/keys'
-import { extractKeywords } from '../../shared/wikitext'
+import { formatOf, keywordsOf } from '../../shared/page-format'
 import {
   acquireTransferHold,
   advanceTransferHold,
@@ -709,6 +709,8 @@ export const archivePageOf = (row: Record<string, unknown>, rows: Record<Stage, 
       title: purge ? '' : String(revision.title ?? ''),
       type: String(revision.type ?? ''),
       content: purge ? '' : String(revision.content ?? ''),
+      // Only a drawing's is carried, as only a drawing's is stored (#339).
+      format: formatOf(revision.format) === 'svg' ? 'svg' : undefined,
       createdAt: String(revision.createdAt),
       createdByActorId: String(revision.createdByActorId),
       createdByAgent: optional(revision.createdByAgent),
@@ -746,7 +748,9 @@ export const archivePageOf = (row: Record<string, unknown>, rows: Record<Stage, 
   const current = byId.get(String(row.currentRevisionId))
   const keywords =
     current && !purge
-      ? extractKeywords(String(current.content ?? '')).map((keyword) => compact({ keyword, linkedAt: linked.get(keyword) }))
+      ? keywordsOf(String(current.content ?? ''), formatOf(current.format)).map((keyword) =>
+          compact({ keyword, linkedAt: linked.get(keyword) }),
+        )
       : []
 
   return compact({
@@ -926,7 +930,7 @@ const exportPage = async (
     await putArchiveFile(progress, pagePath(pageId), serialise(archived))
     if (!archived.deletedAt) {
       const current = archived.revisions.find((revision) => revision.revisionId === archived.currentRevisionId)
-      await putArchiveFile(progress, pageMarkdownPath(pageId), pageMarkdown(archived, current?.content ?? ''))
+      await putArchiveFile(progress, pageMarkdownPath(pageId), pageMarkdown(archived, current?.content ?? '', current?.format))
     }
     // The spool stays until the caller has saved a place past this page; see
     // `PageEnd`.

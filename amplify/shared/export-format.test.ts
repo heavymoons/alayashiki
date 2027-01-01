@@ -384,6 +384,23 @@ describe('verifyArchive', () => {
     expect(await problemsOf(files)).toContainEqual({ path: pagePath('p-doc'), problem: 'revision r3 is not on the chain from currentRevisionId' })
   })
 
+  it('reads a drawing’s keywords from its title and desc alone, and refuses an issue drawn in SVG (#339)', async () => {
+    const drawing = '<svg><title>[[Design]]</title><text>[[Not indexed]]</text></svg>'
+    const fine = withPage('p-doc', (page) => {
+      page.revisions[1]!.content = drawing
+      page.revisions[1]!.format = 'svg'
+      page.keywords = [{ keyword: 'design' }]
+    })
+    expect(await problemsOf(fine)).toEqual([])
+
+    const unknown = withPage('p-doc', (page) => {
+      page.revisions[1]!.format = 'png'
+    })
+    expect(await problemsOf(unknown)).toContainEqual(
+      expect.objectContaining({ path: pagePath('p-doc'), problem: expect.stringContaining('format') }),
+    )
+  })
+
   it('names keywords that are not the ones the current body declares', async () => {
     const files = withPage('p-doc', (page) => {
       page.keywords = [{ keyword: 'design' }]
@@ -1054,6 +1071,11 @@ describe('markdown', () => {
         '',
       ].join('\n'),
     )
+  })
+
+  it('says a drawing is SVG, and says nothing of Markdown (#339)', () => {
+    expect(pageMarkdown(document(), '<svg/>', 'svg')).toContain('status: "active"\nformat: "svg"\n')
+    expect(pageMarkdown(document(), 'text', 'markdown')).not.toContain('format:')
   })
 
   it('lists the documents still there, and the issues open and closed', () => {

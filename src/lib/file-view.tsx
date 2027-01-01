@@ -151,6 +151,9 @@ export const QueuedFilesProvider = ({ files, children }: { files: FileQueue<File
   <QueuedFilesContext.Provider value={files}>{children}</QueuedFilesContext.Provider>
 )
 
+/** The files the editor holds, for a drawing's preview to read its `<image>`s from (#339). Null outside an editor. */
+export const useQueuedFiles = (): FileQueue<File> | null => useContext(QueuedFilesContext)
+
 /**
  * A body's `alayashiki-file:local-<id>`: a file that was dropped into an
  * editor and is uploaded when it saves.

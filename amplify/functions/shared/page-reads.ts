@@ -29,8 +29,9 @@ import {
   PAGE_READ_BUDGET_BYTES,
   WORKSPACE_ID,
 } from '../../shared/constants'
-import type { PageStatus, PageType } from '../../shared/constants'
+import type { PageFormat, PageStatus, PageType } from '../../shared/constants'
 import { utf8ByteLength } from '../../shared/content'
+import { formatOf } from '../../shared/page-format'
 import { openCursor, sealCursor } from '../../shared/decisions'
 import {
   activeCommentPk,
@@ -703,6 +704,7 @@ const REVISION_FIELDS: Record<string, string> = {
   '#title': 'title',
   '#type': 'type',
   '#bytes': 'contentBytes',
+  '#format': 'format',
   '#redactedAt': 'redactedAt',
   '#redactedBy': 'redactedByActorId',
 }
@@ -788,6 +790,8 @@ export type HistoryEntry =
       parentRevisionId?: string
       title: string
       type: PageType
+      /** What its body is written in (#339); a revision that records none is Markdown. */
+      format: PageFormat
       contentBytes: number
       createdByActorId: string
       createdByAgent?: string
@@ -831,6 +835,7 @@ const historyEntry = (item: Item, from: 'revisions' | 'comments'): HistoryEntry 
       ...(parent ? { parentRevisionId: parent } : {}),
       title: String(item.title),
       type: item.type as PageType,
+      format: formatOf(item.format),
       contentBytes: Number(item.contentBytes ?? 0),
       createdByActorId: String(item.createdByActorId),
       ...(agent ? { createdByAgent: agent } : {}),

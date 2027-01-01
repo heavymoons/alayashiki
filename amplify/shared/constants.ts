@@ -664,6 +664,18 @@ export const PAGE_TYPES = ['document', 'issue'] as const
 export type PageType = (typeof PAGE_TYPES)[number]
 
 /**
+ * What a page's body is written in (#339): Markdown, or an SVG drawing.
+ *
+ * Chosen by whoever writes the page and recorded with each revision; never
+ * guessed from what the body looks like. A revision that records none is
+ * Markdown — every revision written before there was a choice — so only an
+ * SVG one carries the field. A document may be either; an issue, and every
+ * comment, is Markdown.
+ */
+export const PAGE_FORMATS = ['markdown', 'svg'] as const
+export type PageFormat = (typeof PAGE_FORMATS)[number]
+
+/**
  * Which listings a page is in: still to be read or done, or not.
  *
  * Two values and no more. Why something was closed is said in the body or a
