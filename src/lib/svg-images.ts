@@ -44,56 +44,113 @@ export const drawableType = (contentType: string): string | undefined => {
   return isInlineImageType(type) ? type : undefined
 }
 
+/** How long a `data:` URI of this many bytes is, known before they are fetched. */
+export const dataUriLength = (bytes: number, contentType: string): number =>
+  `data:${contentType};base64,`.length + 4 * Math.ceil(bytes / 3)
+
+/** How many different pictures one drawing is drawn with. */
+export const MAX_DRAWN_IMAGES = 48
+
+/**
+ * How long the `data:` URIs written into one drawing may be together. A
+ * picture is written out once for every `<image>` that names it, so a short
+ * source naming one file hundreds of times would otherwise fill the tab's
+ * memory. Room for one file of the largest size a page takes.
+ */
+export const MAX_DRAWN_IMAGE_CHARS = 64 * 1024 * 1024
+
+/** One picture, found and not yet fetched: how long its `data:` URI will be, and how to read it. */
+export type ImageFound = { kind: 'found'; length: number; load: () => Promise<ImageRead> }
+export type ImageOpen = ImageFound | { kind: 'missing'; reason: string }
+
+export type DrawingImages =
+  | { kind: 'read'; images: Map<string, string>; missing: MissingImage[] }
+  /** More different pictures, or more of them written out, than a drawing is drawn with. */
+  | { kind: 'tooMany' }
+  | { kind: 'tooLarge' }
+
 /**
  * Every file a drawing names, read at once: the `data:` URIs to draw with, by
  * file, and the ones that could not be read, in the order the drawing names
  * them. A read that throws is a picture that could not be read, not a drawing
  * that cannot be drawn.
+ *
+ * `counts` is how many `<image>` elements name each file. What they come to
+ * written out is added up from the sizes before any bytes are fetched, and
+ * again from what arrived, so a drawing over the limit is never put together.
  */
 export const readImages = async (
-  fileIds: readonly string[],
-  read: (fileId: string) => Promise<ImageRead>,
-): Promise<{ images: Map<string, string>; missing: MissingImage[] }> => {
+  counts: ReadonlyMap<string, number>,
+  open: (fileId: string) => Promise<ImageOpen>,
+): Promise<DrawingImages> => {
+  if (counts.size > MAX_DRAWN_IMAGES) return { kind: 'tooMany' }
+  const fileIds = [...counts.keys()]
+  const attempt = async <T>(fileId: string, work: () => Promise<T>): Promise<T | { kind: 'missing'; reason: string }> => {
+    try {
+      return await work()
+    } catch (cause) {
+      console.error('reading a picture for a drawing threw', { fileId, cause })
+      return { kind: 'missing', reason: cause instanceof Error ? cause.message : 'read failed' }
+    }
+  }
+  const fits = (lengths: readonly number[]): boolean =>
+    fileIds.reduce((sum, fileId, i) => sum + lengths[i]! * counts.get(fileId)!, 0) <= MAX_DRAWN_IMAGE_CHARS
+
+  const opened = await Promise.all(fileIds.map((fileId) => attempt(fileId, () => open(fileId))))
+  if (!fits(opened.map((one) => (one.kind === 'found' ? one.length : 0)))) return { kind: 'tooLarge' }
   const answers = await Promise.all(
-    fileIds.map(async (fileId): Promise<[string, ImageRead]> => {
-      try {
-        return [fileId, await read(fileId)]
-      } catch (cause) {
-        console.error('reading a picture for a drawing threw', { fileId, cause })
-        return [fileId, { kind: 'missing', reason: cause instanceof Error ? cause.message : 'read failed' }]
-      }
-    }),
+    opened.map((one, i) => (one.kind === 'found' ? attempt(fileIds[i]!, one.load) : one)),
   )
+  if (!fits(answers.map((one) => (one.kind === 'data' ? one.uri.length : 0)))) return { kind: 'tooLarge' }
+
   const images = new Map<string, string>()
   const missing: MissingImage[] = []
-  for (const [fileId, answer] of answers) {
-    if (answer.kind === 'data') images.set(fileId, answer.uri)
-    else missing.push({ fileId, reason: answer.reason })
-  }
-  return { images, missing }
+  answers.forEach((answer, i) => {
+    if (answer.kind === 'data') images.set(fileIds[i]!, answer.uri)
+    else missing.push({ fileId: fileIds[i]!, reason: answer.reason })
+  })
+  return { kind: 'read', images, missing }
 }
 
 /**
- * Pictures already read, by file id, so a preview redrawn at every keystroke
- * does not fetch them again. A file's bytes never change under its id — an
- * upload is refused over bytes already there — so a read stays good for as
- * long as the tab is open; only the last few are kept. A failure is not kept:
- * the next draw asks again.
+ * Pictures already found or read, by file id, so a preview redrawn at every
+ * keystroke does not fetch them again. A file's bytes never change under its
+ * id — an upload is refused over bytes already there — so a read stays good
+ * for as long as the tab is open; only the last few are kept. A failure is not
+ * kept: the next draw asks again.
  */
 export class ImageCache {
-  private readonly held = new Map<string, Promise<ImageRead>>()
-  constructor(private readonly limit = 48) {}
+  private readonly held = new Map<string, Promise<ImageOpen>>()
+  constructor(private readonly limit = MAX_DRAWN_IMAGES) {}
 
-  read(fileId: string, load: () => Promise<ImageRead>): Promise<ImageRead> {
+  open(fileId: string, find: () => Promise<ImageOpen>): Promise<ImageOpen> {
     const found = this.held.get(fileId)
     if (found) return found
-    const pending = load().then((answer) => {
-      if (answer.kind !== 'data') this.held.delete(fileId)
-      return answer
+    const forget = () => {
+      if (this.held.get(fileId) === pending) this.held.delete(fileId)
+    }
+    const pending: Promise<ImageOpen> = find().then((answer) => {
+      if (answer.kind !== 'found') {
+        forget()
+        return answer
+      }
+      let loading: Promise<ImageRead> | undefined
+      const load = () =>
+        (loading ??= answer.load().then(
+          (read) => {
+            if (read.kind !== 'data') forget()
+            return read
+          },
+          (cause) => {
+            forget()
+            throw cause
+          },
+        ))
+      return { ...answer, load }
     })
     this.held.set(fileId, pending)
     while (this.held.size > this.limit) this.held.delete(this.held.keys().next().value!)
-    pending.catch(() => this.held.delete(fileId))
+    pending.catch(forget)
     return pending
   }
 }

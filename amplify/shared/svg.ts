@@ -59,6 +59,14 @@ const positionOf = (source: string, at: number): string => {
 
 class SvgSyntax extends Error {}
 
+/** Told where markup may go as the source is read, for a screen that puts some in (`svgInsertRange`). */
+type Places = {
+  /** From `from` to `to`, both included, is between tags, directly inside `parent`. */
+  between: (from: number, to: number, parent: SvgElement) => void
+  /** Where the top element's end tag starts; not called for one that closes itself. */
+  rootEnd: (at: number) => void
+}
+
 /**
  * Text with its entity references read: the five XML predefines and numeric
  * ones. Any other name is refused — there is no DTD to have declared it, and a
@@ -89,16 +97,16 @@ const decode = (source: string, text: string, at: number): string =>
  * something (`[`): a declared entity is how a short file becomes a huge one,
  * and nothing a drawing needs is declared there.
  */
-export const parseSvg = (source: string): SvgParse => {
+export const parseSvg = (source: string, places?: Places): SvgParse => {
   try {
-    return { ok: true, root: parse(source) }
+    return { ok: true, root: parse(source, places) }
   } catch (error) {
     if (error instanceof SvgSyntax) return { ok: false, error: error.message }
     throw error
   }
 }
 
-const parse = (source: string): SvgElement => {
+const parse = (source: string, places?: Places): SvgElement => {
   let at = source.charCodeAt(0) === 0xfeff ? 1 : 0
   let root: SvgElement | undefined
   const stack: SvgElement[] = []
@@ -112,6 +120,7 @@ const parse = (source: string): SvgElement => {
   while (at < source.length) {
     const open = source.indexOf('<', at)
     const textEnd = open === -1 ? source.length : open
+    if (stack.length > 0) places?.between(at, textEnd, stack[stack.length - 1]!)
     if (textEnd > at) {
       const raw = source.slice(at, textEnd)
       if (stack.length === 0) {
@@ -158,6 +167,7 @@ const parse = (source: string): SvgElement => {
       if (element.name !== name) {
         throw new SvgSyntax(`</${name}> at ${positionOf(source, at)} closes <${element.name}>`)
       }
+      if (stack.length === 0) places?.rootEnd(at)
       at = end + 1
       continue
     }
@@ -312,8 +322,8 @@ export type SanitizedSvg =
   | {
       ok: true
       root: SvgElement
-      /** The files its `<image>` elements name, in the order they first appear. */
-      fileIds: string[]
+      /** The files its `<image>` elements name, in the order they first appear, and how many name each. */
+      imageCounts: ReadonlyMap<string, number>
       /** What was taken out, said once each: `<script>`, `onclick`, `href="https://…"`. */
       removed: string[]
     }
@@ -326,8 +336,9 @@ export type SanitizedSvg =
  * What is not on them is taken out, and named in `removed` so the editor can
  * say what will not show. An `href` is kept when it points within the drawing
  * (`#id`) or, on an `<image>`, at a file of the workspace
- * (`alayashiki-file:<fileId>`); `xlink:href` is read as `href`. Source that
- * does not parse, or whose top element is not `<svg>`, answers why instead.
+ * (`alayashiki-file:<fileId>`). `xlink:href` is read as `href` where there is
+ * no `href`, and passed over where there is, as browsers do: written back as
+ * two, they would be one attribute given twice. Source that does not parse, or whose top element is not `<svg>`, answers why instead.
  */
 export const sanitizeSvg = (source: string): SanitizedSvg => {
   const parsed = parseSvg(source)
@@ -336,16 +347,18 @@ export const sanitizeSvg = (source: string): SanitizedSvg => {
     return { ok: false, error: `the top element is <${parsed.root.name}>; an SVG page is one <svg> element` }
   }
   const removed = new Set<string>()
-  const fileIds: string[] = []
+  const imageCounts = new Map<string, number>()
 
   const attributesOf = (element: SvgElement): [string, string][] => {
     const kept: [string, string][] = []
+    const hasHref = element.attributes.some(([name]) => name === 'href')
     for (const [name, value] of element.attributes) {
       if (name === 'xmlns' || name.startsWith('xmlns:')) continue
+      if (name === 'xlink:href' && hasHref) continue
       if (name === 'href' || name === 'xlink:href') {
         const file = element.name === 'image' ? imageFileOf(value) : undefined
         if (file !== undefined) {
-          if (!fileIds.includes(file)) fileIds.push(file)
+          imageCounts.set(file, (imageCounts.get(file) ?? 0) + 1)
           kept.push(['href', value])
         } else if (FRAGMENT.test(value) && element.name !== 'image') {
           kept.push(['href', value])
@@ -408,7 +421,7 @@ export const sanitizeSvg = (source: string): SanitizedSvg => {
     attributes: attributesOf(parsed.root),
     children: childrenOf(parsed.root),
   }
-  return { ok: true, root, fileIds, removed: [...removed] }
+  return { ok: true, root, imageCounts, removed: [...removed] }
 }
 
 // ---------------------------------------------------------------------------
@@ -458,6 +471,54 @@ export const serializeSvg = (root: SvgElement, images: ReadonlyMap<string, strin
   }
   write(root, true)
   return parts.join('')
+}
+
+// ---------------------------------------------------------------------------
+// Where a picture can be put in
+// ---------------------------------------------------------------------------
+
+/** The elements an `<image>` is drawn in. Inside a `<title>`, a `<text>` or a `<style>` it would be lost. */
+const HOLDS_IMAGE: ReadonlySet<string> = new Set(['svg', 'g', 'a', 'defs', 'symbol', 'switch', 'mask', 'pattern', 'marker'])
+
+export type SvgInsertRange =
+  /** What to replace with the new elements; empty where they only go in. */
+  | { ok: true; start: number; end: number }
+  /** `broken`: the source does not parse, so no place in it is known. `place`: elements cannot go there. */
+  | { ok: false; reason: 'broken' | 'place' }
+
+/**
+ * Where an `<image>` asked for at a selection goes, so that the source still
+ * parses with it there.
+ *
+ * Between elements, it replaces the selection. Outside the top element — where
+ * the caret is before anybody has clicked in the source — it goes in just
+ * before the end tag, and what was selected is kept. Inside a tag, an
+ * attribute, a comment or an element that holds no picture, or over a
+ * selection that would leave half an element, it is refused.
+ */
+export const svgInsertRange = (source: string, start: number, end: number): SvgInsertRange => {
+  let startIn: SvgElement | undefined
+  let endIn: SvgElement | undefined
+  let first: number | undefined
+  let last: number | undefined
+  const parsed = parseSvg(source, {
+    between: (from, to, parent) => {
+      first ??= from
+      if (from <= start && start <= to) startIn = parent
+      if (from <= end && end <= to) endIn = parent
+    },
+    rootEnd: (at) => {
+      last = at
+    },
+  })
+  if (!parsed.ok || parsed.root.name !== 'svg') return { ok: false, reason: 'broken' }
+  // `<svg/>` has no inside to put anything in.
+  if (first === undefined || last === undefined) return { ok: false, reason: 'place' }
+  const rootStart = source.lastIndexOf('<svg', first)
+  const rootClose = source.indexOf('>', last) + 1
+  if (start <= rootStart || end >= rootClose) return { ok: true, start: last, end: last }
+  if (!startIn || startIn !== endIn || !HOLDS_IMAGE.has(startIn.name)) return { ok: false, reason: 'place' }
+  return { ok: true, start, end }
 }
 
 // ---------------------------------------------------------------------------

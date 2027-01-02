@@ -81,7 +81,9 @@ and cut down to an allowlist of elements and attributes: no script, event attrib
 is named as `alayashiki-file:<fileId>`, never by URL; to draw it, the browser fetches the file's bytes
 with `fileUrl` and writes them into the copy it draws as a `data:` URI, so no signed URL is stored or
 expires in a past revision. The result is shown only as an `<img>` from a `blob:` URL, where it runs
-no script and loads nothing. Source that does not parse is shown as source, with why.
+no script and loads nothing. Source that does not parse is shown as source, with why; so is a drawing
+that names more than 48 different pictures, or whose pictures come to more than 64 MB once written in,
+counted for every `<image>` that names them and checked before any is fetched.
 
 ## MCP
 

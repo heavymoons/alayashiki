@@ -335,8 +335,15 @@ export const STRINGS = {
     'edit.svgImagesOtherNone': 'That page has no pictures a drawing can show.',
     'edit.svgImagesMore': 'More pictures',
     'edit.svgInsert': 'Insert',
+    'edit.svgInsertPlace':
+      'The picture was not added: it cannot go where the cursor is. Put the cursor between elements — not inside a tag, a comment, <title> or <text> — and try again.',
+    'edit.svgInsertBroken':
+      'The picture was not added, because the source cannot be read as SVG. Fix what the preview says first, then try again.',
     'svg.invalid': 'This drawing could not be drawn, so its source is shown. Reason:',
     'svg.alt': 'A drawing',
+    'svg.tooManyImages': 'This drawing uses more than {max} different pictures, so its source is shown.',
+    'svg.imagesTooLarge':
+      'The pictures in this drawing come to more than {max} MB once embedded, so its source is shown. A picture counts each time it is used: use smaller files, or use them fewer times.',
     'svg.imagesMissing': 'Some pictures in this drawing could not be shown:',
     'svg.removed': 'Not drawn, because they are not allowed here:',
     'svg.notImage': 'not a PNG, JPEG, GIF or WebP picture',
@@ -776,8 +783,15 @@ export const STRINGS = {
     'edit.svgImagesOtherNone': 'そのページには、図に使える画像がありません。',
     'edit.svgImagesMore': 'ほかの画像',
     'edit.svgInsert': '挿入',
+    'edit.svgInsertPlace':
+      'カーソルの位置には画像を入れられないため、追加しませんでした。タグ、コメント、<title>、<text> の中ではなく、要素と要素の間にカーソルを置いてやり直してください。',
+    'edit.svgInsertBroken':
+      'ソースを SVG として読めないため、画像を追加しませんでした。プレビューに出ている理由を先に直してから、やり直してください。',
     'svg.invalid': 'この図は描けなかったため、ソースを表示しています。理由:',
     'svg.alt': '図',
+    'svg.tooManyImages': 'この図は {max} 種類を超える画像を使っているため、ソースを表示しています。',
+    'svg.imagesTooLarge':
+      'この図の画像は、埋め込むと合計 {max} MB を超えるため、ソースを表示しています。同じ画像も使った回数だけ数えます。画像を小さくするか、使う回数を減らしてください。',
     'svg.imagesMissing': 'この図の画像のうち、表示できないものがあります:',
     'svg.removed': '許可されていないため、次のものは描いていません:',
     'svg.notImage': 'PNG・JPEG・GIF・WebP の画像ではありません',

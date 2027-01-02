@@ -6,6 +6,7 @@ import {
   parseSvg,
   sanitizeSvg,
   serializeSvg,
+  svgInsertRange,
   svgKeywordText,
   svgSummaryText,
 } from './svg'
@@ -162,12 +163,12 @@ describe('what is drawn of a drawing', () => {
 })
 
 describe('pictures in a drawing', () => {
-  it('names the files its images point at, workspace and editor ones alike, once each', () => {
+  it('counts the images that point at each file, workspace and editor ones alike', () => {
     const sanitized = sanitizeSvg(
       `<svg><image href="alayashiki-file:${FILE}"/><image xlink:href="alayashiki-file:${FILE}"/>` +
         '<image href="alayashiki-file:local-1234"/><image href="alayashiki-file:not-an-id"/></svg>',
     )
-    expect(sanitized.ok && sanitized.fileIds).toEqual([FILE, 'local-1234'])
+    expect(sanitized.ok && [...sanitized.imageCounts]).toEqual([[FILE, 2], ['local-1234', 1]])
     expect(sanitized.ok && sanitized.removed).toEqual(['href="alayashiki-file:not-an-id"'])
   })
 
@@ -176,6 +177,26 @@ describe('pictures in a drawing', () => {
     expect(drawn(source, { [FILE]: 'data:image/png;base64,iVBOR' })).toBe(
       '<svg xmlns="http://www.w3.org/2000/svg"><image id="photo" href="data:image/png;base64,iVBOR" width="10"/><image/></svg>',
     )
+  })
+
+  it('takes href over xlink:href in either order, so neither is written twice', () => {
+    const other = '7c9e6679-7425-40de-944b-e07fc1f90ae7'
+    for (const pair of [
+      `href="alayashiki-file:${FILE}" xlink:href="alayashiki-file:${other}"`,
+      `xlink:href="alayashiki-file:${other}" href="alayashiki-file:${FILE}"`,
+    ]) {
+      const source = `<svg xmlns:xlink="http://www.w3.org/1999/xlink"><image ${pair}/></svg>`
+      const sanitized = sanitizeSvg(source)
+      expect(sanitized.ok && [...sanitized.imageCounts]).toEqual([[FILE, 1]])
+      expect(drawn(source, { [FILE]: 'data:a', [other]: 'data:b' })).toBe(
+        '<svg xmlns="http://www.w3.org/2000/svg"><image href="data:a"/></svg>',
+      )
+    }
+    const use = drawn('<svg><use xlink:href="#b" href="#a"/><use xlink:href="#b"/></svg>')
+    expect(use).toBe('<svg xmlns="http://www.w3.org/2000/svg"><use href="#a"/><use href="#b"/></svg>')
+    expect(parseSvg(use).ok).toBe(true)
+    // An href that is not kept is not made up for by the other.
+    expect(drawn('<svg><use href="https://example.com/" xlink:href="#a"/></svg>')).toContain('<use/>')
   })
 
   it('reads only its own scheme as a file', () => {
@@ -226,5 +247,54 @@ describe('a body written to be hard to read (#339)', () => {
     expect(
       svgKeywordText('<svg><!-- <title>[[no]]</title> --><title id="t">[[a]] &amp; <b>x</b></title><desc><![CDATA[[[b]]]]></desc><g>'),
     ).toBe('[[a]] & x\n\n[[b]]')
+  })
+})
+
+describe('where a picture can be put in (#339)', () => {
+  const source = [
+    '<?xml version="1.0"?>',
+    '<!-- <svg> -->',
+    '<svg viewBox="0 0 9 9">',
+    '  <title>A name</title>',
+    '  <!-- a note -->',
+    '  <g id="photos"><rect width="1"/></g>',
+    '  <text>words</text>',
+    '</svg>',
+    '',
+  ].join('\n')
+  const at = (text: string, into = 0) => source.indexOf(text) + into
+  const end = at('</svg>')
+  const put = (start: number, stop = start) => svgInsertRange(source, start, stop)
+
+  it('is the selection between elements', () => {
+    for (const caret of [at('  <title'), at('<title'), at('<g '), at('<rect'), at('</g>'), end]) {
+      expect(put(caret)).toEqual({ ok: true, start: caret, end: caret })
+    }
+    expect(put(at('<rect'), at('</g>'))).toEqual({ ok: true, start: at('<rect'), end: at('</g>') })
+  })
+
+  it('is before the end tag when asked for outside the drawing, keeping what was selected', () => {
+    const before = { ok: true, start: end, end }
+    expect(put(0)).toEqual(before)
+    expect(put(at('<svg viewBox'))).toEqual(before)
+    expect(put(source.length)).toEqual(before)
+    expect(put(0, source.length)).toEqual(before)
+  })
+
+  it('is refused in a tag, an attribute, a comment, or an element that draws no picture', () => {
+    const refused = { ok: false, reason: 'place' }
+    for (const caret of [
+      at('viewBox'), at('0 0 9 9', 2), at('a note'), at('A name', 2), at('words', 2), at('photos', 1), at('</g>', 2), end + 2,
+    ]) {
+      expect(put(caret)).toEqual(refused)
+    }
+    // Half an element selected: what is left would not parse.
+    expect(put(at('<g '), at('<rect'))).toEqual(refused)
+    expect(svgInsertRange('<svg/>', 0, 0)).toEqual(refused)
+  })
+
+  it('is not known in a source that does not parse', () => {
+    expect(svgInsertRange('<svg><g></svg>', 5, 5)).toEqual({ ok: false, reason: 'broken' })
+    expect(svgInsertRange('', 0, 0)).toEqual({ ok: false, reason: 'broken' })
   })
 })

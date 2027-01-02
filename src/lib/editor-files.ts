@@ -25,6 +25,7 @@ import { MAX_PAGE_CONTENT_BYTES, MAX_PAGE_FILE_BYTES } from '../../amplify/share
 import type { PageFormat } from '../../amplify/shared/constants'
 import { utf8ByteLength } from '../../amplify/shared/content'
 import { FILE_LINK_SCHEME } from '../../amplify/shared/files'
+import { parseSvg, svgInsertRange } from '../../amplify/shared/svg'
 import { editArguments, type EditArguments, type Fields } from './edit'
 import { LOCAL_FILE_PREFIX, fileLabel, isInlineImageType } from './file-links'
 
@@ -87,11 +88,58 @@ export const rejectionOf = (file: LocalFile, format: PageFormat = 'markdown'): F
 /** Where the textarea's selection was: the files replace it. */
 export type Selection = { start: number; end: number }
 
+/** Why a picture cannot go into a drawing where it was asked for: `svgInsertRange` says which is which. */
+export type BlockRefusal = 'svgBroken' | 'svgPlace'
+
+export type BlockPlan =
+  | { kind: 'inserted'; content: string; caret: number }
+  /** The body would be over what a page may hold. */
+  | { kind: 'overLimit' }
+  | { kind: BlockRefusal }
+
+/**
+ * The body with `block` in place of the selection, on lines of its own, and
+ * where the caret goes after it. The one way anything is put into a body from
+ * outside the keyboard: files dropped or pasted, and a picture chosen from
+ * those already attached.
+ *
+ * In a drawing it goes only where elements can (`svgInsertRange`), and the
+ * result is read once more before it is taken, so what was a drawing still is.
+ */
+export const insertBlock = (args: {
+  content: string
+  selection: Selection
+  block: string
+  format: PageFormat
+}): BlockPlan => {
+  const { content, block } = args
+  // A selection the textarea reports out of order or past the end is read as
+  // the nearest one that is not, rather than trusted to slice with.
+  let start = Math.max(0, Math.min(args.selection.start, args.selection.end, content.length))
+  let end = Math.max(start, Math.min(Math.max(args.selection.start, args.selection.end), content.length))
+  if (args.format === 'svg') {
+    const range = svgInsertRange(content, start, end)
+    if (!range.ok) return { kind: range.reason === 'broken' ? 'svgBroken' : 'svgPlace' }
+    start = range.start
+    end = range.end
+  }
+  const before = content.slice(0, start)
+  const after = content.slice(end)
+  const lead = before === '' || before.endsWith('\n') ? '' : '\n'
+  const trail = after === '' || after.startsWith('\n') ? '' : '\n'
+  const next = `${before}${lead}${block}${trail}${after}`
+  if (utf8ByteLength(next) > MAX_PAGE_CONTENT_BYTES) return { kind: 'overLimit' }
+  if (args.format === 'svg' && !parseSvg(next).ok) return { kind: 'svgPlace' }
+  return { kind: 'inserted', content: next, caret: before.length + lead.length + block.length }
+}
+
 export type InsertPlan<F extends LocalFile> =
   /** Nothing was taken: every file was refused, or there were none. */
   | { kind: 'none'; rejected: FileRejection[] }
   /** Taking them would put the body over what a page may hold, so none was. */
   | { kind: 'overLimit'; rejected: FileRejection[] }
+  /** A drawing, and not a place in it a picture can go: none was taken. */
+  | { kind: BlockRefusal; rejected: FileRejection[] }
   | { kind: 'inserted'; content: string; caret: number; queued: [string, F][]; rejected: FileRejection[] }
 
 /**
@@ -138,24 +186,10 @@ export const planInsert = <F extends LocalFile>(args: {
     return { kind: 'inserted', content, caret: Math.min(args.selection.end, content.length), queued: refilled, rejected }
   }
 
-  // A selection the textarea reports out of order or past the end is read as
-  // the nearest one that is not, rather than trusted to slice with.
-  const start = Math.max(0, Math.min(args.selection.start, args.selection.end, content.length))
-  const end = Math.max(start, Math.min(Math.max(args.selection.start, args.selection.end), content.length))
-  const before = content.slice(0, start)
-  const after = content.slice(end)
   const block = queued.map(([localId, file]) => placeholderText(file, localId, format)).join('\n')
-  const lead = before === '' || before.endsWith('\n') ? '' : '\n'
-  const trail = after === '' || after.startsWith('\n') ? '' : '\n'
-  const next = `${before}${lead}${block}${trail}${after}`
-  if (utf8ByteLength(next) > MAX_PAGE_CONTENT_BYTES) return { kind: 'overLimit', rejected }
-  return {
-    kind: 'inserted',
-    content: next,
-    caret: before.length + lead.length + block.length,
-    queued: [...refilled, ...queued],
-    rejected,
-  }
+  const plan = insertBlock({ content, selection: args.selection, block, format })
+  if (plan.kind !== 'inserted') return { kind: plan.kind, rejected }
+  return { ...plan, queued: [...refilled, ...queued], rejected }
 }
 
 /**

@@ -7,6 +7,7 @@ import type { PageFormat } from '../../amplify/shared/constants'
 import { formatMoment } from './dates'
 import type { DraftCheck, Fields, KeptDraft } from './edit'
 import {
+  insertBlock,
   linkableFiles,
   lostPlaceholders,
   planInsert,
@@ -17,6 +18,7 @@ import {
   takesPaste,
   unlinkLocalId,
   type AttachedFile,
+  type BlockPlan,
   type FileFailure,
   type FileQueue,
   type FileRejection,
@@ -97,8 +99,12 @@ export const PageEditor = ({
   const body = area ?? ownBody
   /** Where the caret goes once the body with the new placeholders is drawn. */
   const caretAfter = useRef<number | null>(null)
-  /** What the last drop or paste of files refused, said until the next one. */
-  const [refused, setRefused] = useState<{ rejected: FileRejection[]; overLimit: boolean } | null>(null)
+  /** What the last drop, paste or chosen picture refused, said until the next one. */
+  const [refused, setRefused] = useState<{
+    rejected: FileRejection[]
+    /** Why nothing was put in, when that was not a file's own fault. */
+    why: Exclude<BlockPlan['kind'], 'inserted'> | null
+  } | null>(null)
   const { pending } = queueState(draft.content, files)
   const lost = lostPlaceholders(draft.content, files)
   const linkable = linkableFiles(attached)
@@ -128,21 +134,22 @@ export const PageEditor = ({
     body.current.scrollTop = place.scrollTop
   })
 
-  const take = (dropped: File[]) => {
-    const area = body.current
+  /** Where the body's selection is: the end, before its box is there. */
+  const selectionNow = () => {
     const end = draft.content.length
+    return body.current ? { start: body.current.selectionStart, end: body.current.selectionEnd } : { start: end, end }
+  }
+
+  const take = (dropped: File[]) => {
     const plan = planInsert({
       content: draft.content,
-      selection: area ? { start: area.selectionStart, end: area.selectionEnd } : { start: end, end },
+      selection: selectionNow(),
       files: dropped,
       lost,
       format,
     })
-    setRefused(
-      plan.rejected.length > 0 || plan.kind === 'overLimit'
-        ? { rejected: plan.rejected, overLimit: plan.kind === 'overLimit' }
-        : null,
-    )
+    const why = plan.kind === 'inserted' || plan.kind === 'none' ? null : plan.kind
+    setRefused(plan.rejected.length > 0 || why ? { rejected: plan.rejected, why } : null)
     if (plan.kind !== 'inserted') return
     caretAfter.current = plan.caret
     onAddFiles(plan.content, plan.queued)
@@ -153,17 +160,16 @@ export const PageEditor = ({
 
   /** A picture already attached, put into the drawing at the caret on a line of its own (#339). */
   const insertImage = (fileId: string, name: string) => {
-    const area = body.current
-    const end = draft.content.length
-    const start = Math.max(0, Math.min(area?.selectionStart ?? end, end))
-    const stop = Math.max(start, Math.min(area?.selectionEnd ?? end, end))
-    const before = draft.content.slice(0, start)
-    const after = draft.content.slice(stop)
-    const text = svgImageText(fileId, name)
-    const lead = before === '' || before.endsWith('\n') ? '' : '\n'
-    const trail = after === '' || after.startsWith('\n') ? '' : '\n'
-    caretAfter.current = before.length + lead.length + text.length
-    onDraft({ ...draft, content: `${before}${lead}${text}${trail}${after}` })
+    const plan = insertBlock({
+      content: draft.content,
+      selection: selectionNow(),
+      block: svgImageText(fileId, name),
+      format: 'svg',
+    })
+    setRefused(plan.kind === 'inserted' ? null : { rejected: [], why: plan.kind })
+    if (plan.kind !== 'inserted') return
+    caretAfter.current = plan.caret
+    onDraft({ ...draft, content: plan.content })
   }
 
   const bodyBox = (
@@ -384,7 +390,17 @@ export const PageEditor = ({
               )}
             </li>
           ))}
-          {refused.overLimit ? <li>{t('edit.filesOverLimit')}</li> : null}
+          {refused.why ? (
+            <li>
+              {t(
+                refused.why === 'overLimit'
+                  ? 'edit.filesOverLimit'
+                  : refused.why === 'svgBroken'
+                    ? 'edit.svgInsertBroken'
+                    : 'edit.svgInsertPlace',
+              )}
+            </li>
+          ) : null}
         </ul>
       ) : null}
       <p className="hint">
