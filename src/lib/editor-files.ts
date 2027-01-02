@@ -22,8 +22,10 @@
  * administrator. The notices say so.
  */
 import { MAX_PAGE_CONTENT_BYTES, MAX_PAGE_FILE_BYTES } from '../../amplify/shared/constants'
+import type { PageFormat } from '../../amplify/shared/constants'
 import { utf8ByteLength } from '../../amplify/shared/content'
 import { FILE_LINK_SCHEME } from '../../amplify/shared/files'
+import { parseSvg, svgInsertRange } from '../../amplify/shared/svg'
 import { editArguments, type EditArguments, type Fields } from './edit'
 import { LOCAL_FILE_PREFIX, fileLabel, isInlineImageType } from './file-links'
 
@@ -43,24 +45,101 @@ export const newLocalId = (): string => `${LOCAL_FILE_PREFIX}${crypto.randomUUID
  */
 export const uploadName = (file: Pick<LocalFile, 'name'>): string => file.name.trim() || 'file'
 
-/** The body text a queued file starts as: a picture for the inline image types, a link for the rest. */
-export const placeholderText = (file: LocalFile, localId: string): string =>
-  `${isInlineImageType(file.type) ? '!' : ''}[${fileLabel(uploadName(file))}](${FILE_LINK_SCHEME}${localId})`
+/** A file's name as an XML attribute's value, for an SVG placeholder's `aria-label`. */
+const xmlAttribute = (text: string): string =>
+  text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 
-/** Why a file was not taken: nothing to upload, or more than a page file may be. */
-export type FileRejection = { name: string; reason: 'empty' | 'tooLarge' }
+/**
+ * Where a picture dropped into a drawing goes, and how big (#339): the top
+ * left corner, at a size that shows it, for the person or agent to move. Its
+ * own proportions are kept inside the box (`preserveAspectRatio`).
+ */
+export const SVG_IMAGE_BOX = { width: 320, height: 240 }
 
-export const rejectionOf = (file: LocalFile): FileRejection['reason'] | undefined =>
-  file.size === 0 ? 'empty' : file.size > MAX_PAGE_FILE_BYTES ? 'tooLarge' : undefined
+/** An `<image>` for a drawing, naming a file by its id — a workspace one, or a local one until the save uploads it. */
+export const svgImageText = (id: string, label: string): string =>
+  `<image href="${FILE_LINK_SCHEME}${id}" x="0" y="0" width="${SVG_IMAGE_BOX.width}" height="${SVG_IMAGE_BOX.height}"` +
+  ` preserveAspectRatio="xMidYMid meet" aria-label="${xmlAttribute(fileLabel(label))}"/>`
+
+/**
+ * The body text a queued file starts as: a picture for the inline image types,
+ * a link for the rest — or, in a drawing, an `<image>` (#339).
+ */
+export const placeholderText = (file: LocalFile, localId: string, format: PageFormat = 'markdown'): string =>
+  format === 'svg'
+    ? svgImageText(localId, uploadName(file))
+    : `${isInlineImageType(file.type) ? '!' : ''}[${fileLabel(uploadName(file))}](${FILE_LINK_SCHEME}${localId})`
+
+/**
+ * Why a file was not taken: nothing to upload, more than a page file may be,
+ * or — for a drawing, which only shows pictures — not a picture it can show.
+ */
+export type FileRejection = { name: string; reason: 'empty' | 'tooLarge' | 'notImage' }
+
+export const rejectionOf = (file: LocalFile, format: PageFormat = 'markdown'): FileRejection['reason'] | undefined =>
+  file.size === 0
+    ? 'empty'
+    : file.size > MAX_PAGE_FILE_BYTES
+      ? 'tooLarge'
+      : format === 'svg' && !isInlineImageType(file.type)
+        ? 'notImage'
+        : undefined
 
 /** Where the textarea's selection was: the files replace it. */
 export type Selection = { start: number; end: number }
+
+/** Why a picture cannot go into a drawing where it was asked for: `svgInsertRange` says which is which. */
+export type BlockRefusal = 'svgBroken' | 'svgPlace'
+
+export type BlockPlan =
+  | { kind: 'inserted'; content: string; caret: number }
+  /** The body would be over what a page may hold. */
+  | { kind: 'overLimit' }
+  | { kind: BlockRefusal }
+
+/**
+ * The body with `block` in place of the selection, on lines of its own, and
+ * where the caret goes after it. The one way anything is put into a body from
+ * outside the keyboard: files dropped or pasted, and a picture chosen from
+ * those already attached.
+ *
+ * In a drawing it goes only where elements can (`svgInsertRange`), and the
+ * result is read once more before it is taken, so what was a drawing still is.
+ */
+export const insertBlock = (args: {
+  content: string
+  selection: Selection
+  block: string
+  format: PageFormat
+}): BlockPlan => {
+  const { content, block } = args
+  // A selection the textarea reports out of order or past the end is read as
+  // the nearest one that is not, rather than trusted to slice with.
+  let start = Math.max(0, Math.min(args.selection.start, args.selection.end, content.length))
+  let end = Math.max(start, Math.min(Math.max(args.selection.start, args.selection.end), content.length))
+  if (args.format === 'svg') {
+    const range = svgInsertRange(content, start, end)
+    if (!range.ok) return { kind: range.reason === 'broken' ? 'svgBroken' : 'svgPlace' }
+    start = range.start
+    end = range.end
+  }
+  const before = content.slice(0, start)
+  const after = content.slice(end)
+  const lead = before === '' || before.endsWith('\n') ? '' : '\n'
+  const trail = after === '' || after.startsWith('\n') ? '' : '\n'
+  const next = `${before}${lead}${block}${trail}${after}`
+  if (utf8ByteLength(next) > MAX_PAGE_CONTENT_BYTES) return { kind: 'overLimit' }
+  if (args.format === 'svg' && !parseSvg(next).ok) return { kind: 'svgPlace' }
+  return { kind: 'inserted', content: next, caret: before.length + lead.length + block.length }
+}
 
 export type InsertPlan<F extends LocalFile> =
   /** Nothing was taken: every file was refused, or there were none. */
   | { kind: 'none'; rejected: FileRejection[] }
   /** Taking them would put the body over what a page may hold, so none was. */
   | { kind: 'overLimit'; rejected: FileRejection[] }
+  /** A drawing, and not a place in it a picture can go: none was taken. */
+  | { kind: BlockRefusal; rejected: FileRejection[] }
   | { kind: 'inserted'; content: string; caret: number; queued: [string, F][]; rejected: FileRejection[] }
 
 /**
@@ -82,15 +161,18 @@ export const planInsert = <F extends LocalFile>(args: {
   /** Placeholders with no file: one whose label is a dropped file's name takes that file, and no new link is written. */
   lost?: readonly LostPlaceholder[]
   makeId?: () => string
+  /** What the body is written in: a drawing takes pictures only, as `<image>` elements (#339). */
+  format?: PageFormat
 }): InsertPlan<F> => {
   const { content, files } = args
+  const format = args.format ?? 'markdown'
   const makeId = args.makeId ?? newLocalId
   const rejected: FileRejection[] = []
   const queued: [string, F][] = []
   const refilled: [string, F][] = []
   const lost = [...(args.lost ?? [])]
   for (const file of files) {
-    const reason = rejectionOf(file)
+    const reason = rejectionOf(file, format)
     if (reason) {
       rejected.push({ name: uploadName(file), reason })
       continue
@@ -104,24 +186,10 @@ export const planInsert = <F extends LocalFile>(args: {
     return { kind: 'inserted', content, caret: Math.min(args.selection.end, content.length), queued: refilled, rejected }
   }
 
-  // A selection the textarea reports out of order or past the end is read as
-  // the nearest one that is not, rather than trusted to slice with.
-  const start = Math.max(0, Math.min(args.selection.start, args.selection.end, content.length))
-  const end = Math.max(start, Math.min(Math.max(args.selection.start, args.selection.end), content.length))
-  const before = content.slice(0, start)
-  const after = content.slice(end)
-  const block = queued.map(([localId, file]) => placeholderText(file, localId)).join('\n')
-  const lead = before === '' || before.endsWith('\n') ? '' : '\n'
-  const trail = after === '' || after.startsWith('\n') ? '' : '\n'
-  const next = `${before}${lead}${block}${trail}${after}`
-  if (utf8ByteLength(next) > MAX_PAGE_CONTENT_BYTES) return { kind: 'overLimit', rejected }
-  return {
-    kind: 'inserted',
-    content: next,
-    caret: before.length + lead.length + block.length,
-    queued: [...refilled, ...queued],
-    rejected,
-  }
+  const block = queued.map(([localId, file]) => placeholderText(file, localId, format)).join('\n')
+  const plan = insertBlock({ content, selection: args.selection, block, format })
+  if (plan.kind !== 'inserted') return { kind: plan.kind, rejected }
+  return { ...plan, queued: [...refilled, ...queued], rejected }
 }
 
 /**
@@ -139,10 +207,11 @@ export const takesPaste = (clipboard: { fileCount: number; text: string }): bool
 /**
  * Every local id a body names, in the order they first appear.
  *
- * Read with the `)` that closes the link, so the id is the whole of the
- * target and one id that happens to start another is never taken for it.
+ * Read with what closes the target — the `)` of a Markdown link, or the quote
+ * of a drawing's `href="…"` (#339) — so the id is the whole of the target and
+ * one id that happens to start another is never taken for it.
  */
-const LOCAL_LINK = new RegExp(`${FILE_LINK_SCHEME}(${LOCAL_FILE_PREFIX}[0-9a-z-]{1,64})\\)`, 'gi')
+const LOCAL_LINK = new RegExp(`${FILE_LINK_SCHEME}(${LOCAL_FILE_PREFIX}[0-9a-z-]{1,64})[)"']`, 'gi')
 
 export const localIdsIn = (content: string): string[] => {
   const ids: string[] = []
@@ -152,9 +221,12 @@ export const localIdsIn = (content: string): string[] => {
   return ids
 }
 
-/** The body with every link to one local id pointing at the file it was uploaded as. */
+/** The body with every link to one local id pointing at the file it was uploaded as, in either format. */
 export const replaceLocalId = (content: string, localId: string, fileId: string): string =>
-  content.split(`${FILE_LINK_SCHEME}${localId})`).join(`${FILE_LINK_SCHEME}${fileId})`)
+  [')', '"', "'"].reduce(
+    (text, end) => text.split(`${FILE_LINK_SCHEME}${localId}${end}`).join(`${FILE_LINK_SCHEME}${fileId}${end}`),
+    content,
+  )
 
 /**
  * What the body names against what the editor holds: the queued files still
@@ -190,15 +262,34 @@ export type LostPlaceholder = { localId: string; label: string }
 const placeholderLink = (localId: string): RegExp =>
   new RegExp(`(!?)\\[([^\\]\\n]*)\\]\\(${FILE_LINK_SCHEME}${localId}\\)`, 'g')
 
-export const lostPlaceholders = (content: string, queue: FileQueue): LostPlaceholder[] =>
-  queueState(content, queue).lost.map((localId) => ({
-    localId,
-    label: placeholderLink(localId).exec(content)?.[2] ?? '',
-  }))
+/** A drawing's `<image>` naming a local id (#339), as `svgImageText` writes one or a person wrote it. */
+const placeholderImage = (localId: string): RegExp =>
+  new RegExp(`<image\\b[^>]*?\\bhref=(["'])${FILE_LINK_SCHEME}${localId}\\1[^>]*?/>`, 'g')
 
-/** The body with every link to a local id turned back into its label, as plain text. */
+/** The label of a drawing's placeholder: its `aria-label`, with what `svgImageText` escaped read back. */
+const imageLabel = (element: string): string =>
+  (/\baria-label="([^"]*)"/.exec(element)?.[1] ?? '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, '&')
+
+export const lostPlaceholders = (content: string, queue: FileQueue): LostPlaceholder[] =>
+  queueState(content, queue).lost.map((localId) => {
+    const link = placeholderLink(localId).exec(content)
+    const image = link ? null : placeholderImage(localId).exec(content)
+    return { localId, label: link?.[2] ?? (image ? imageLabel(image[0]) : '') }
+  })
+
+/**
+ * The body with every link to a local id turned back into its label, as plain
+ * text — or, in a drawing, with the `<image>` taken out, since a label alone
+ * there would be text outside any element.
+ */
 export const unlinkLocalId = (content: string, localId: string): string =>
-  content.replace(placeholderLink(localId), (_whole, _bang, label: string) => label)
+  content
+    .replace(placeholderLink(localId), (_whole, _bang, label: string) => label)
+    .replace(placeholderImage(localId), '')
 
 /**
  * The body with every placeholder taken out, as a new page is first created
@@ -209,7 +300,11 @@ export const unlinkLocalId = (content: string, localId: string): string =>
  * them. The placeholders themselves are kept in the page's draft, which is
  * what the uploads and the following edit work from.
  */
-const ANY_PLACEHOLDER = new RegExp(`!?\\[[^\\]\\n]*\\]\\(${FILE_LINK_SCHEME}${LOCAL_FILE_PREFIX}[0-9a-z-]{1,64}\\)`, 'gi')
+const ANY_PLACEHOLDER = new RegExp(
+  `!?\\[[^\\]\\n]*\\]\\(${FILE_LINK_SCHEME}${LOCAL_FILE_PREFIX}[0-9a-z-]{1,64}\\)` +
+    `|<image\\b[^>]*?\\bhref=(["'])${FILE_LINK_SCHEME}${LOCAL_FILE_PREFIX}[0-9a-z-]{1,64}\\1[^>]*?/>`,
+  'gi',
+)
 
 export const withoutLocalLinks = (content: string): string =>
   content

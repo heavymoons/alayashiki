@@ -7,6 +7,7 @@ import {
   MAX_PAGE_FILE_BYTES,
   MAX_REDACTION_TARGETS,
   PAGE_FILES_LISTED,
+  PAGE_FORMATS,
   PAGE_STATUSES,
   PAGE_TYPES,
 } from '../../shared/constants'
@@ -143,7 +144,7 @@ const readPageDocument = `query ReadPage(${REF_VARIABLES}, $revisionId: String, 
     filesCursor: $filesCursor, actorId: $actorId) {
     pageId type status title issueNumber keywords currentRevisionId revisionId
     revisionTitle revisionType revisionCreatedAt revisionCreatedByActorId redactedAt
-    content contentBytes commentsSinceBody createdAt updatedAt createdByActorId lastEditedByActorId deletedAt
+    content format contentBytes commentsSinceBody createdAt updatedAt createdByActorId lastEditedByActorId deletedAt
     activeComments { commentId commentSk body createdAt createdByActorId createdByAgent postedWithRevisionId }
     commentsCursor hiddenCommentCount hiddenCommentsReadWith indexed
     files {
@@ -155,10 +156,10 @@ const readPageDocument = `query ReadPage(${REF_VARIABLES}, $revisionId: String, 
 }`
 
 const writePageDocument = `mutation WritePage($pageId: String, $issueNumber: Int, $expectedRevisionId: String,
-  $type: String, $title: String, $content: String, $status: String, $resolvesComments: [String],
-  $comment: String, $actorId: String, $agent: String, $withLately: Boolean) {
+  $type: String, $title: String, $content: String, $format: String, $status: String,
+  $resolvesComments: [String], $comment: String, $actorId: String, $agent: String, $withLately: Boolean) {
   writePage(pageId: $pageId, issueNumber: $issueNumber, expectedRevisionId: $expectedRevisionId,
-    type: $type, title: $title, content: $content, status: $status,
+    type: $type, title: $title, content: $content, format: $format, status: $status,
     resolvesComments: $resolvesComments, comment: $comment, actorId: $actorId, agent: $agent,
     withLately: $withLately) {
     pageId revisionId updatedAt issueNumber indexed created commentId commentSk
@@ -214,7 +215,7 @@ const pageHistoryDocument = `query PageHistory(${REF_VARIABLES}, $newestFirst: B
     actorId: $actorId) {
     pageId
     entries {
-      entry at createdByActorId createdByAgent revisionId parentRevisionId title type contentBytes
+      entry at createdByActorId createdByAgent revisionId parentRevisionId title type format contentBytes
       commentId commentSk body status resolvedRevisionId postedWithRevisionId hiddenAt hiddenByActorId
       restoredAt restoredByActorId fromStatus toStatus redactedAt redactedByActorId
     }
@@ -436,6 +437,26 @@ const URLS_ARE_NOT_KEPT =
   `write [label](${FILE_LINK_SCHEME}<fileId>); the screen turns that into a link that asks for a fresh URL. ` +
   `A PNG, JPEG, GIF or WebP written as ![alt](${FILE_LINK_SCHEME}<fileId>) is shown inline instead. `
 
+/**
+ * What `write_page` and `read_page` say about a drawing (#339): how to ask for
+ * one, what is drawn of it, where its keywords come from, and the shape that
+ * keeps it editable by whoever reads it next. No URL in the example — the
+ * namespace is added when it is drawn, and a description holds no URL.
+ */
+const SVG_PAGES =
+  'A document may instead be an SVG drawing: create it with format svg (Markdown is the default; an edit ' +
+  'that leaves format out keeps the one the page has, and an issue is always Markdown). Its body is then one ' +
+  '<svg> element, kept as written and shown as a picture; scripts, on… attributes, foreignObject, animation ' +
+  'and anything that would fetch — an href or url() outside the drawing — are left out when it is drawn, and ' +
+  'source that does not parse is kept and shown as an error. Its keywords come only from [[...]] in its ' +
+  '<title> and <desc>, never from the <text> it draws. Keep it simple, so the next reader can change it: ' +
+  'words in <text>, a meaningful id on each part somebody will edit, keywords in <desc>, and a photo or ' +
+  'detailed picture uploaded with upload_file and placed as <image href="' +
+  `${FILE_LINK_SCHEME}<fileId>" x y width height/> (PNG, JPEG, GIF or WebP) — never a URL or embedded bytes. ` +
+  'For example: <svg viewBox="0 0 640 360"><title>Show heading</title><desc>[[Show: Morning news]]</desc>' +
+  '<rect id="background" width="640" height="360" fill="#123"/><text id="headline" x="40" y="200" ' +
+  'font-size="48" fill="#fff">Headline</text></svg>. '
+
 const STATUS = {
   type: 'string',
   enum: [...PAGE_STATUSES],
@@ -460,6 +481,8 @@ export const tools: Tool[] = [
       'commentsSinceBody counts the active comments posted after the current body was written: when ' +
       'it is more than a few, the body may be out of date, and what those comments say is the latest; ' +
       'null when it could not be counted whole. ' +
+      'format says what the body is written in: markdown, or svg for a drawing, whose keywords are in its ' +
+      '<title> and <desc>. ' +
       'Hidden comments are ' +
       'not shown here — hiddenCommentCount says how many there are, and page_history reads them, ' +
       'bodies and all. ' +
@@ -513,7 +536,8 @@ export const tools: Tool[] = [
       "this wiki's issue 12 — so write another tracker's issue or pull request as owner/repo#12, " +
       'as its URL, or in `backticks`, or it is filed under whatever issue here has that number. ' +
       `A body may be at most ` +
-      `${MAX_PAGE_CONTENT_BYTES} bytes of UTF-8. ` +
+      `${MAX_PAGE_CONTENT_BYTES} bytes of UTF-8, an SVG source as written included. ` +
+      SVG_PAGES +
       REFUSALS +
       STORAGE_RULES,
     inputSchema: {
@@ -528,6 +552,13 @@ export const tools: Tool[] = [
         type: { type: 'string', enum: [...PAGE_TYPES], description: 'document (the default) or issue.' },
         title: { type: 'string', description: 'The title the page will have. Required to create.' },
         content: { type: 'string', description: 'The whole body. Omit on an edit to keep it.' },
+        format: {
+          type: 'string',
+          enum: [...PAGE_FORMATS],
+          description:
+            'What content is written in: markdown (the default for a new page) or svg, a drawing — a document ' +
+            'only. Omit on an edit to keep the format the page has.',
+        },
         status: { ...STATUS, description: 'An edit only. A new page is created active.' },
         resolvesComments: {
           type: 'array',
@@ -719,7 +750,7 @@ export const tools: Tool[] = [
     name: 'page_history',
     description:
       "Everything that happened to one page, as one list in time order: its revisions (who, when, " +
-      'how many bytes, never the body), its comments with their bodies — hidden ones included, with ' +
+      'how many bytes, whether markdown or svg, never the body), its comments with their bodies — hidden ones included, with ' +
       'their status and who hid or restored them — and its status changes. A revision or comment an ' +
       'administrator redacted carries redactedAt and redactedByActorId, and its body — a revision\'s title too ' +
       '— is empty: it says who wrote it and when, and no longer what. Oldest first unless ' +

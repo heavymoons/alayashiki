@@ -63,10 +63,14 @@ export const editHref = (pageId: string): string =>
   `/page/edit?${new URLSearchParams({ id: pageId }).toString()}`
 
 /** The screen that makes a page, with a type and a title already filled in when given. */
-export const newPageHref = (prefill: { type?: 'document' | 'issue'; title?: string } = {}): string => {
+export const newPageHref = (
+  prefill: { type?: 'document' | 'issue'; title?: string; format?: 'markdown' | 'svg' } = {},
+): string => {
   const params = new URLSearchParams()
   if (prefill.type) params.set('type', prefill.type)
   if (prefill.title) params.set('title', prefill.title)
+  // Only a drawing is asked for by name (#339): a new page is Markdown unless it says otherwise.
+  if (prefill.format === 'svg') params.set('format', 'svg')
   const query = params.toString()
   return query === '' ? '/page/new' : `/page/new?${query}`
 }

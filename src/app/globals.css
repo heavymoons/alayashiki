@@ -1786,3 +1786,61 @@ details.comments > form {
     grid-area: rest;
   }
 }
+
+/*
+ * An SVG page (#339): the drawing fitted to the column, on a light ground so
+ * a drawing made without a background reads the same in the dark theme; the
+ * source beside it in the editor, or under it on a phone.
+ */
+.svg-view .svg-design {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.svg-view pre.svg-source {
+  max-height: 32rem;
+  overflow: auto;
+  padding: 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 0.8rem;
+}
+
+.svg-editor {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.75rem;
+  align-items: start;
+}
+
+.svg-editor > div {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.svg-editor textarea.svg-source {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.85rem;
+  min-height: 24rem;
+}
+
+.svg-editor .svg-preview {
+  margin: 0;
+}
+
+.svg-images {
+  margin: 0.5rem 0;
+}
+
+@media (max-width: 44rem) {
+  .svg-editor {
+    grid-template-columns: 1fr;
+  }
+}

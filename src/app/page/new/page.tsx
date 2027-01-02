@@ -41,7 +41,7 @@ import { useLocale, useT } from '@/lib/locale'
 import { DraftOffer, FileNotes, PageEditor, UnclaimedDraft, UnkeptDraft } from '@/lib/page-editor'
 import { uploadQueuedFile } from '@/lib/page-files'
 import { editHref, pageHref, refusalOf } from '@/lib/pages'
-import { templateSkeleton, templateTitles } from '@/lib/template'
+import { svgStarter, templateSkeleton, templateTitles } from '@/lib/template'
 import { useDraftTabs } from '@/lib/use-draft-tabs'
 import { useViewer } from '@/lib/viewer'
 
@@ -61,7 +61,7 @@ export default function NewPageScreen() {
   )
 }
 
-/** A document or an issue, made: `/page/new?type=issue&title=…`. */
+/** A document or an issue, made: `/page/new?type=issue&title=…`, and a drawing with `&format=svg` (#339). */
 const NewPageBody = () => {
   const viewer = useViewer()
   const t = useT()
@@ -70,6 +70,8 @@ const NewPageBody = () => {
   const params = useSearchParams()
   const asked: PageType = params.get('type') === 'issue' ? 'issue' : 'document'
   const askedTitle = params.get('title') ?? ''
+  // A drawing is a document: an issue asked for as SVG is an issue, in Markdown.
+  const askedFormat = params.get('format') === 'svg' && asked === 'document' ? 'svg' : 'markdown'
   const memberId = viewer?.memberId ?? ''
   const key = useMemo(() => draftKey(memberId, { type: asked, title: askedTitle }), [memberId, asked, askedTitle])
   /** Where a tab kept this draft before #271, with no member named: claimed or discarded by hand. */
@@ -100,6 +102,14 @@ const NewPageBody = () => {
   const [unkept, setUnkept] = useState(false)
   /** The template could not be read, so the page starts empty instead of from it. */
   const [templateUnread, setTemplateUnread] = useState(false)
+  /**
+   * What the body is written in (#339), chosen here and nowhere after: the
+   * edit screen keeps the format a page has. Kept with the draft, so a
+   * drawing restored later is not created as Markdown.
+   */
+  const [format, setFormat] = useState<'markdown' | 'svg'>(askedFormat)
+  /** What the template gave a Markdown page, to go back to if the format is switched back untouched. */
+  const templateBody = useRef('')
   const opened = useRef(0)
   /**
    * Files dropped into the body (#268), held until Create: the page they are
@@ -127,6 +137,8 @@ const NewPageBody = () => {
     setError(null)
     setTaken(null)
     setTemplateUnread(false)
+    setFormat(askedFormat)
+    templateBody.current = ''
     setQueue(new Map())
     setCreated(null)
     setUnclaimed(false)
@@ -159,7 +171,13 @@ const NewPageBody = () => {
         if (!current()) return
         setTemplateUnread(true)
       }
-      const start: Fields = { content, title: askedTitle, type: asked, status: 'active' }
+      templateBody.current = content
+      const start: Fields = {
+        content: askedFormat === 'svg' ? svgStarter(askedTitle) : content,
+        title: askedTitle,
+        type: asked,
+        status: 'active',
+      }
       setBase(start)
       setDraft(start)
       // A draft from before #271 names no member, so it is only said to be there (`findDrafts`).
@@ -167,7 +185,21 @@ const NewPageBody = () => {
       setOffer(found.offer)
       setUnclaimed(found.unclaimed)
     })()
-  }, [viewer, memberId, asked, askedTitle, key, sessionKey, locale])
+  }, [viewer, memberId, asked, askedTitle, askedFormat, key, sessionKey, locale])
+
+  /**
+   * Another format chosen: an untouched body becomes what that format starts
+   * as — the template for Markdown, a small drawing for SVG — and one the
+   * person has written in stays as they wrote it.
+   */
+  const switchFormat = (next: 'markdown' | 'svg') => {
+    if (!base || !draft || next === format) return
+    setFormat(next)
+    if (draft.content !== base.content) return
+    const content = next === 'svg' ? svgStarter(draft.title) : templateBody.current
+    setBase({ ...base, content })
+    setDraft({ ...draft, content })
+  }
 
   // Kept as it is typed, as the edit screen keeps its own: not over a draft on
   // offer, not over another tab's, and never touching a session copy from
@@ -184,13 +216,14 @@ const NewPageBody = () => {
       openedRevisionId: null,
       base,
       draft,
+      format,
       summary,
       resolves: [],
       savedAt: new Date().toISOString(),
       tabId: thisTab(),
     })
     setUnkept(!kept)
-  }, [base, draft, summary, offer, elsewhere, memberId, key, freed])
+  }, [base, draft, format, summary, offer, elsewhere, memberId, key, freed])
 
   /**
    * Created: this tab's new-page draft goes. Another tab's stays, and so does
@@ -204,6 +237,7 @@ const NewPageBody = () => {
   const restore = () => {
     if (!offer) return
     setDraft(offer.draft)
+    setFormat(offer.format === 'svg' ? 'svg' : 'markdown')
     setSummary(offer.summary)
     setOffer(null)
     setElsewhere(false)
@@ -248,6 +282,7 @@ const NewPageBody = () => {
     if (!claimed) return
     claimedSession.current = !claimed.kept
     setDraft(claimed.draft.draft)
+    setFormat(claimed.draft.format === 'svg' ? 'svg' : 'markdown')
     setSummary(claimed.draft.summary)
   }
 
@@ -277,7 +312,7 @@ const NewPageBody = () => {
       // Created without its placeholders (#269 re-review): no version the
       // server keeps names a file only this tab holds, however this stops.
       const sent = { ...draft, content: withoutLocalLinks(draft.content) }
-      const { data, errors } = await client.mutations.writePage(createArguments(sent, summary))
+      const { data, errors } = await client.mutations.writePage(createArguments(sent, summary, format))
       if (!current()) return
       if (errors?.length || !data) {
         const message = errors?.[0]?.message ?? 'writePage answered nothing'
@@ -446,6 +481,8 @@ const NewPageBody = () => {
           check={check}
           showStatus={false}
           disabled={busy || Boolean(offer)}
+          format={format}
+          onFormat={switchFormat}
           files={queue}
           onAddFiles={(content, added) => {
             setDraft({ ...draft, content })

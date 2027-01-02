@@ -238,6 +238,12 @@ describe('what is never drawn as markup', () => {
     expect(htmlOf('<script>alert(1)</script>')).toContain('&lt;script&gt;alert(1)&lt;/script&gt;')
   })
 
+  it('shows an SVG written in a Markdown page as text: a body is never read as a drawing for looking like one (#339)', () => {
+    const html = htmlOf('<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>')
+    expect(html).not.toMatch(/<svg|<rect/)
+    expect(html).toContain('&lt;svg viewBox=')
+  })
+
   it('links only http(s), and leaves the words of any other link as text', () => {
     for (const body of [
       '[a](javascript:alert(1))',

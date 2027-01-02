@@ -41,6 +41,7 @@ import { Byline } from '@/lib/byline-view'
 import { NO_UPLOAD, uploadStarter } from '@/lib/file-upload'
 import type { PageUpload } from '@/lib/file-upload'
 import { PageFiles } from '@/lib/page-files'
+import { SvgView } from '@/lib/svg-view'
 import { ReorganisePanel } from '@/lib/reorganise-panel'
 
 type View = NonNullable<Schema['readPage']['returnType']>
@@ -637,7 +638,11 @@ const PageBody = () => {
             {t(view.status === 'active' ? 'page.issueOpen' : 'page.issueClosed')}
           </span>
         ) : (
-          <><span className="badge">{view.type}</span><span className={`badge ${view.status}`}>{view.status}</span></>
+          <>
+            <span className="badge">{view.type}</span>
+            {view.format === 'svg' ? <span className="badge">svg</span> : null}
+            <span className={`badge ${view.status}`}>{view.status}</span>
+          </>
         )}
         <time>{formatMoment(view.updatedAt, locale)}</time>
         {view.lastEditedByActorId ? <Byline actorId={view.lastEditedByActorId} /> : null}
@@ -662,14 +667,19 @@ const PageBody = () => {
               {taskNotice.text}
             </p>
           ) : null}
-          {/* The only body whose boxes can be pressed: the current revision, which this screen knows the id of. */}
-          <Markdown
-            text={view.content}
-            missing={missing}
-            onToggleTask={(task) => void toggleTask(task)}
-            pendingTask={pendingTask}
-            tasksDisabled={acting || filesPurging}
-          />
+          {view.format === 'svg' ? (
+            // A drawing is drawn as a picture, and never read as Markdown (#339).
+            <SvgView source={view.content} />
+          ) : (
+            // The only body whose boxes can be pressed: the current revision, which this screen knows the id of.
+            <Markdown
+              text={view.content}
+              missing={missing}
+              onToggleTask={(task) => void toggleTask(task)}
+              pendingTask={pendingTask}
+              tasksDisabled={acting || filesPurging}
+            />
+          )}
         </article>
 
         <aside className="related" aria-label={t('page.related')}>

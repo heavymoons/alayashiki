@@ -222,6 +222,16 @@ describe('what a creation sends', () => {
     expect(createArguments({ type: 'document', title: 'A', content: '' }, 'first')).toMatchObject({ comment: 'first' })
     expect(createArguments({ type: 'document', title: 'A', content: '' }, ' ')).not.toHaveProperty('comment')
   })
+
+  it('names the format only for a drawing: left out is Markdown (#339)', () => {
+    expect(createArguments({ type: 'document', title: 'A', content: '<svg/>' }, '', 'svg')).toEqual({
+      type: 'document',
+      title: 'A',
+      content: '<svg/>',
+      format: 'svg',
+    })
+    expect(createArguments({ type: 'document', title: 'A', content: '' }, '', 'markdown')).not.toHaveProperty('format')
+  })
 })
 
 describe('whether a draft may be saved', () => {

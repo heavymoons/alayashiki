@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest'
 
 import { MAX_PAGE_CONTENT_BYTES, MAX_PAGE_FILE_BYTES } from '../../amplify/shared/constants'
+import { sanitizeSvg } from '../../amplify/shared/svg'
 import { createArguments, editArguments, type EditArguments, type Fields } from './edit'
 import {
   attachAfterCreate,
   attachQueued,
   handOver,
+  insertBlock,
   localIdsIn,
   lostPlaceholders,
   placeholderText,
@@ -13,6 +15,7 @@ import {
   queueState,
   replaceLocalId,
   suggestFile,
+  svgImageText,
   takeHandover,
   takesPaste,
   unlinkLocalId,
@@ -20,6 +23,7 @@ import {
   type FileUpload,
   type LocalFile,
 } from './editor-files'
+import { svgStarter } from './template'
 
 const ID_A = '0f8fad5b-d9cb-469f-a165-70867728950e'
 const ID_B = '7c9e6679-7425-40de-944b-e07fc1f90ae7'
@@ -592,5 +596,75 @@ describe('what the server is sent when a new page with files is saved (#269 re-r
     })
     expect(bodies).toEqual([])
     expect(result.kind).toBe('handover')
+  })
+})
+
+describe('pictures dropped into a drawing (#339)', () => {
+  const image = (id: string, label: string) =>
+    `<image href="alayashiki-file:${id}" x="0" y="0" width="320" height="240" preserveAspectRatio="xMidYMid meet" aria-label="${label}"/>`
+
+  it('become an <image> naming the local id, with the name as its label, made harmless as an attribute', () => {
+    expect(placeholderText(png(), 'local-1', 'svg')).toBe(image('local-1', 'shot.png'))
+    expect(svgImageText(ID_A, 'a "b" <c> & d.png')).toBe(image(ID_A, 'a &quot;b&quot; &lt;c&gt; &amp; d.png'))
+    // Markdown is untouched by the option.
+    expect(placeholderText(png(), 'local-1')).toBe('![shot.png](alayashiki-file:local-1)')
+  })
+
+  it('go in on a line of their own, and a file that is not a picture is refused', () => {
+    const content = '<svg>\n</svg>'
+    const plan = planInsert({
+      content,
+      selection: { start: 6, end: 6 },
+      files: [png(), pdf()],
+      makeId: ids('local-1', 'local-2'),
+      format: 'svg',
+    })
+    if (plan.kind !== 'inserted') throw new Error(plan.kind)
+    expect(plan.content).toBe(`<svg>\n${image('local-1', 'shot.png')}\n</svg>`)
+    expect(plan.rejected).toEqual([{ name: 'spec.pdf', reason: 'notImage' }])
+    expect(plan.queued.map(([id]) => id)).toEqual(['local-1'])
+  })
+
+  it('go inside the drawing however the caret was left, dropped or chosen alike (#340 review)', () => {
+    const starter = svgStarter('t')
+    for (const caret of [0, starter.length]) {
+      const selection = { start: caret, end: caret }
+      const dropped = planInsert({ content: starter, selection, files: [png()], makeId: ids('local-1'), format: 'svg' })
+      const chosen = insertBlock({ content: starter, selection, block: svgImageText(ID_A, 'shot.png'), format: 'svg' })
+      for (const [plan, id] of [[dropped, 'local-1'], [chosen, ID_A]] as const) {
+        if (plan.kind !== 'inserted') throw new Error(plan.kind)
+        expect(plan.content).toBe(starter.replace('</svg>', `${image(id, 'shot.png')}\n</svg>`))
+        const drawn = sanitizeSvg(plan.content)
+        expect(drawn.ok && [...drawn.imageCounts]).toEqual([[id, 1]])
+      }
+    }
+  })
+
+  it('are refused where no element can go, or in a source that does not parse, and nothing is queued', () => {
+    const starter = svgStarter('t')
+    const inAttribute = starter.indexOf('#f4f4f4')
+    const drop = (content: string, caret: number) =>
+      planInsert({ content, selection: { start: caret, end: caret }, files: [png()], format: 'svg' })
+    expect(drop(starter, inAttribute)).toEqual({ kind: 'svgPlace', rejected: [] })
+    expect(drop('<svg><g></svg>', 5)).toEqual({ kind: 'svgBroken', rejected: [] })
+    // In the middle of a character reference: between elements, and still not a place to cut.
+    expect(drop('<svg>a &amp; b</svg>', 9)).toEqual({ kind: 'svgPlace', rejected: [] })
+  })
+
+  it('are read as local ids, swapped for the uploaded id, and dropped from what a new page is first saved as', () => {
+    const body = `<svg>\n${image('local-1', 'shot.png')}\n<image href='alayashiki-file:local-2'/>\n</svg>`
+    expect(localIdsIn(body)).toEqual(['local-1', 'local-2'])
+    expect(replaceLocalId(body, 'local-1', ID_A)).toBe(
+      `<svg>\n${image(ID_A, 'shot.png')}\n<image href='alayashiki-file:local-2'/>\n</svg>`,
+    )
+    expect(withoutLocalLinks(body)).toBe('<svg>\n</svg>')
+  })
+
+  it('with no file behind them are listed by their label, and taken out rather than left as loose text', () => {
+    const body = `<svg>\n${image('local-1', 'a &amp; b.png')}\n</svg>`
+    expect(lostPlaceholders(body, new Map())).toEqual([{ localId: 'local-1', label: 'a & b.png' }])
+    expect(unlinkLocalId(body, 'local-1')).toBe('<svg>\n\n</svg>')
+    const linked = replaceLocalId(body, 'local-1', ID_A)
+    expect(lostPlaceholders(linked, new Map())).toEqual([])
   })
 })

@@ -1,20 +1,24 @@
 'use client'
 
-import { createElement, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react'
+import { createElement, useDeferredValue, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 
 import { MAX_COMMENT_BYTES, MAX_HOME_BYTES, MAX_PAGE_CONTENT_BYTES } from '../../amplify/shared/constants'
+import type { PageFormat } from '../../amplify/shared/constants'
 import { formatMoment } from './dates'
 import type { DraftCheck, Fields, KeptDraft } from './edit'
 import {
+  insertBlock,
   linkableFiles,
   lostPlaceholders,
   planInsert,
   queueState,
   replaceLocalId,
   suggestFile,
+  svgImageText,
   takesPaste,
   unlinkLocalId,
   type AttachedFile,
+  type BlockPlan,
   type FileFailure,
   type FileQueue,
   type FileRejection,
@@ -24,6 +28,8 @@ import type { MessageKey } from './i18n'
 import { useLocale, useT } from './locale'
 import { Markdown } from './markdown'
 import type { BodyPlace } from './merge'
+import { SvgImagePicker, type PickableFile } from './svg-image-picker'
+import { SvgView } from './svg-view'
 import { titleMessage } from './title-message'
 
 /**
@@ -37,6 +43,11 @@ import { titleMessage } from './title-message'
  * Files dropped or pasted into the body (#268) go in at the caret as
  * placeholders and are held here until the screen saves (`editor-files.ts`):
  * the screen keeps the queue, because its save is what uploads it.
+ *
+ * An SVG page (#339) is edited as its source, with the drawing beside it as it
+ * will be shown — there is no drawing tool. Pictures go in as `<image>`
+ * elements: dropped or pasted, or chosen from those already attached here or
+ * to another page.
  */
 export const PageEditor = ({
   draft,
@@ -51,6 +62,8 @@ export const PageEditor = ({
   attached = [],
   area,
   selectionAfter,
+  format = 'markdown',
+  onFormat,
 }: {
   /** The body's box, when the screen needs to read where the caret is (#329). */
   area?: RefObject<HTMLTextAreaElement | null>
@@ -69,7 +82,11 @@ export const PageEditor = ({
   /** The body with the new files' placeholders in it, and the files to queue under their ids. */
   onAddFiles: (content: string, added: [string, File][]) => void
   /** The page's files, offered for a placeholder whose file this screen no longer holds. None for a new page. */
-  attached?: readonly AttachedFile[]
+  attached?: readonly (AttachedFile & PickableFile)[]
+  /** What the body is written in (#339). */
+  format?: PageFormat
+  /** Offered only where the format is chosen: a new page. Elsewhere it is said, not changed. */
+  onFormat?: (next: PageFormat) => void
 }) => {
   const t = useT()
   const [previewing, setPreviewing] = useState(false)
@@ -82,13 +99,19 @@ export const PageEditor = ({
   const body = area ?? ownBody
   /** Where the caret goes once the body with the new placeholders is drawn. */
   const caretAfter = useRef<number | null>(null)
-  /** What the last drop or paste of files refused, said until the next one. */
-  const [refused, setRefused] = useState<{ rejected: FileRejection[]; overLimit: boolean } | null>(null)
+  /** What the last drop, paste or chosen picture refused, said until the next one. */
+  const [refused, setRefused] = useState<{
+    rejected: FileRejection[]
+    /** Why nothing was put in, when that was not a file's own fault. */
+    why: Exclude<BlockPlan['kind'], 'inserted'> | null
+  } | null>(null)
   const { pending } = queueState(draft.content, files)
   const lost = lostPlaceholders(draft.content, files)
   const linkable = linkableFiles(attached)
   /** The file chosen for each lost placeholder, when it is not the one suggested. */
   const [chosen, setChosen] = useState<Record<string, string>>({})
+  /** The drawing as it will be shown, a step behind the typing so a large one does not hold up the keys. */
+  const drawnSource = useDeferredValue(draft.content)
 
   // The value is controlled, so the caret is put back after React has drawn
   // the new body — set before, it would be moved to the end by the update.
@@ -111,20 +134,22 @@ export const PageEditor = ({
     body.current.scrollTop = place.scrollTop
   })
 
-  const take = (dropped: File[]) => {
-    const area = body.current
+  /** Where the body's selection is: the end, before its box is there. */
+  const selectionNow = () => {
     const end = draft.content.length
+    return body.current ? { start: body.current.selectionStart, end: body.current.selectionEnd } : { start: end, end }
+  }
+
+  const take = (dropped: File[]) => {
     const plan = planInsert({
       content: draft.content,
-      selection: area ? { start: area.selectionStart, end: area.selectionEnd } : { start: end, end },
+      selection: selectionNow(),
       files: dropped,
       lost,
+      format,
     })
-    setRefused(
-      plan.rejected.length > 0 || plan.kind === 'overLimit'
-        ? { rejected: plan.rejected, overLimit: plan.kind === 'overLimit' }
-        : null,
-    )
+    const why = plan.kind === 'inserted' || plan.kind === 'none' ? null : plan.kind
+    setRefused(plan.rejected.length > 0 || why ? { rejected: plan.rejected, why } : null)
     if (plan.kind !== 'inserted') return
     caretAfter.current = plan.caret
     onAddFiles(plan.content, plan.queued)
@@ -132,6 +157,54 @@ export const PageEditor = ({
 
   const said = (key: MessageKey, values: Record<string, string>) =>
     Object.entries(values).reduce((text, [name, value]) => text.replace(`{${name}}`, () => value), t(key))
+
+  /** A picture already attached, put into the drawing at the caret on a line of its own (#339). */
+  const insertImage = (fileId: string, name: string) => {
+    const plan = insertBlock({
+      content: draft.content,
+      selection: selectionNow(),
+      block: svgImageText(fileId, name),
+      format: 'svg',
+    })
+    setRefused(plan.kind === 'inserted' ? null : { rejected: [], why: plan.kind })
+    if (plan.kind !== 'inserted') return
+    caretAfter.current = plan.caret
+    onDraft({ ...draft, content: plan.content })
+  }
+
+  const bodyBox = (
+    <textarea
+      id={bodyId}
+      ref={body}
+      rows={18}
+      value={draft.content}
+      disabled={disabled}
+      aria-label={t(format === 'svg' ? 'edit.svgSource' : 'edit.fieldBody')}
+      spellCheck={format === 'svg' ? false : undefined}
+      className={format === 'svg' ? 'svg-source' : undefined}
+      onChange={(event) => onDraft({ ...draft, content: event.target.value })}
+      onInput={(event) => {
+        // The toolbar's fallback writes the value and dispatches a CustomEvent.
+        if (event.nativeEvent instanceof CustomEvent) onDraft({ ...draft, content: event.currentTarget.value })
+      }}
+      // Only a drag carrying files is taken over; dragged text drops as it always did.
+      onDragOver={(event) => {
+        if (!disabled && event.dataTransfer.types.includes('Files')) event.preventDefault()
+      }}
+      onDrop={(event) => {
+        if (disabled || event.dataTransfer.files.length === 0) return
+        event.preventDefault()
+        take(Array.from(event.dataTransfer.files))
+      }}
+      onPaste={(event) => {
+        if (disabled) return
+        const pasted = Array.from(event.clipboardData.files)
+        if (!takesPaste({ fileCount: pasted.length, text: event.clipboardData.getData('text/plain') })) return
+        event.preventDefault()
+        take(pasted)
+      }}
+    />
+  )
 
   return (
     <>
@@ -158,9 +231,27 @@ export const PageEditor = ({
             onChange={(event) => onDraft({ ...draft, type: event.target.value === 'issue' ? 'issue' : 'document' })}
           >
             <option value="document">document</option>
-            <option value="issue">issue</option>
+            {/* A drawing is a document; an issue is Markdown (#339). */}
+            <option value="issue" disabled={format === 'svg'}>
+              issue
+            </option>
           </select>
         </label>
+        {onFormat ? (
+          <label>
+            {t('edit.fieldFormat')}
+            <select
+              value={format}
+              disabled={disabled}
+              onChange={(event) => onFormat(event.target.value === 'svg' ? 'svg' : 'markdown')}
+            >
+              <option value="markdown">{t('edit.formatMarkdown')}</option>
+              <option value="svg" disabled={draft.type === 'issue'}>
+                {t('edit.formatSvg')}
+              </option>
+            </select>
+          </label>
+        ) : null}
         {showStatus ? (
           <label>
             {t('edit.fieldStatus')}
@@ -181,6 +272,33 @@ export const PageEditor = ({
       {/* The one edit that changes what every agent reads at the start of a session (#117 §6.1). */}
       {check.home ? <p className="hint">{t('edit.homeNote')}</p> : null}
 
+      {format === 'svg' && !onFormat ? (
+        <p className="hint">{t('edit.formatFixed').replace('{format}', () => t('edit.formatSvg'))}</p>
+      ) : null}
+      {format === 'svg' && draft.type === 'issue' ? <p className="error">{t('edit.issueMarkdown')}</p> : null}
+
+      {format === 'svg' ? (
+        <>
+          <p className="hint">{t('edit.svgHint')}</p>
+          {/* The source and the drawing side by side on a wide window; one under the other on a phone. */}
+          <div className="svg-editor">
+            <div>
+              <span>{t('edit.svgSource')}</span>
+              {bodyBox}
+            </div>
+            <div>
+              <span>{t('edit.svgPreview')}</span>
+              <div className="detail svg-preview">
+                <QueuedFilesProvider files={files}>
+                  <SvgView source={drawnSource} showRemoved />
+                </QueuedFilesProvider>
+              </div>
+            </div>
+          </div>
+          <SvgImagePicker attached={attached} disabled={disabled} onInsert={insertImage} />
+        </>
+      ) : (
+      <>
       <div className="row wrap">
         <span>{t('edit.fieldBody')}</span>
         <button type="button" aria-pressed={!previewing} onClick={() => setPreviewing(false)}>
@@ -205,36 +323,10 @@ export const PageEditor = ({
             <button key={command} type="button" data-md-button={command} disabled={disabled}>{t(label)}</button>,
           ),
         )}
-        <textarea
-          id={bodyId}
-          ref={body}
-          rows={18}
-          value={draft.content}
-          disabled={disabled}
-          aria-label={t('edit.fieldBody')}
-          onChange={(event) => onDraft({ ...draft, content: event.target.value })}
-          onInput={(event) => {
-            // The toolbar's fallback writes the value and dispatches a CustomEvent.
-            if (event.nativeEvent instanceof CustomEvent) onDraft({ ...draft, content: event.currentTarget.value })
-          }}
-          // Only a drag carrying files is taken over; dragged text drops as it always did.
-          onDragOver={(event) => {
-            if (!disabled && event.dataTransfer.types.includes('Files')) event.preventDefault()
-          }}
-          onDrop={(event) => {
-            if (disabled || event.dataTransfer.files.length === 0) return
-            event.preventDefault()
-            take(Array.from(event.dataTransfer.files))
-          }}
-          onPaste={(event) => {
-            if (disabled) return
-            const pasted = Array.from(event.clipboardData.files)
-            if (!takesPaste({ fileCount: pasted.length, text: event.clipboardData.getData('text/plain') })) return
-            event.preventDefault()
-            take(pasted)
-          }}
-        />
+        {bodyBox}
         </>
+      )}
+      </>
       )}
       <p className="hint">{t('edit.filesHint')}</p>
       {pending.length > 0 ? (
@@ -291,9 +383,24 @@ export const PageEditor = ({
       {refused ? (
         <ul className="error">
           {refused.rejected.map((one, i) => (
-            <li key={i}>{said(one.reason === 'empty' ? 'edit.fileEmpty' : 'edit.fileTooLarge', { name: one.name })}</li>
+            <li key={i}>
+              {said(
+                one.reason === 'empty' ? 'edit.fileEmpty' : one.reason === 'notImage' ? 'edit.fileNotImage' : 'edit.fileTooLarge',
+                { name: one.name },
+              )}
+            </li>
           ))}
-          {refused.overLimit ? <li>{t('edit.filesOverLimit')}</li> : null}
+          {refused.why ? (
+            <li>
+              {t(
+                refused.why === 'overLimit'
+                  ? 'edit.filesOverLimit'
+                  : refused.why === 'svgBroken'
+                    ? 'edit.svgInsertBroken'
+                    : 'edit.svgInsertPlace',
+              )}
+            </li>
+          ) : null}
         </ul>
       ) : null}
       <p className="hint">

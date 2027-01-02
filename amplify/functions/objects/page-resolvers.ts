@@ -43,12 +43,13 @@ import {
   REORGANISE_HINT_STEPS,
   WORKSPACE_ID,
 } from '../../shared/constants'
-import type { PageStatus, PageType } from '../../shared/constants'
+import type { PageFormat, PageStatus, PageType } from '../../shared/constants'
 import { openCursor, packPageLately, pageBelongsInLately, redactionCaller, sealCursor } from '../../shared/decisions'
 import type { PageLately, PageLatelyRow } from '../../shared/decisions'
 import { utf8ByteLength } from '../../shared/content'
 import { normalizeName, vocabularyPk, wsUpdatedPk } from '../../shared/keys'
 import { extractKeywords, isOneLink } from '../../shared/wikitext'
+import { formatArgument, formatOf, keywordsOf } from '../../shared/page-format'
 import {
   activeCommentsAfter,
   activeCommentsSinceBody,
@@ -164,6 +165,13 @@ const pageType = (value: string | null | undefined, fallback: PageType): PageTyp
     throw invalid(`type is one of ${PAGE_TYPES.join(', ')}; "${value}" is not`)
   }
   return value as PageType
+}
+
+/** A format the caller named (#339), or undefined for the default: Markdown on create, the page's own on edit. */
+const pageFormat = (value: string | null | undefined): PageFormat | undefined => {
+  const read = formatArgument(value)
+  if ('problem' in read) throw invalid(read.problem)
+  return read.format
 }
 
 const pageStatus = (value: string): PageStatus => {
@@ -371,6 +379,9 @@ const readPage = async (deps: PageResolverDeps, event: PageEvent<ReadArgs>) => {
     // Of whichever revision this body is; only a past one can be redacted (#231).
     redactedAt: text(opened.revision, 'redactedAt'),
     content,
+    // Of whichever revision this body is: a page can have been Markdown once
+    // and a drawing since, or the reverse (#339).
+    format: formatOf(opened.revision.format),
     contentBytes: utf8ByteLength(content),
     commentsSinceBody,
     createdAt: text(page, 'createdAt'),
@@ -533,6 +544,7 @@ type WriteArgs = {
   type?: string | null
   title?: string | null
   content?: string | null
+  format?: string | null
   status?: string | null
   resolvesComments?: string[] | null
   comment?: string | null
@@ -603,11 +615,13 @@ const writePage = async (deps: PageResolverDeps, event: PageEvent<WriteArgs>) =>
     }
     if (!args.title) throw invalid('a new page needs a title')
     const type = pageType(args.type, 'document')
+    const format = pageFormat(args.format) ?? 'markdown'
     try {
       const created = await createPage(client, {
         type,
         title: args.title,
         content: args.content ?? '',
+        format,
         comment: args.comment ?? null,
         ...who,
       })
@@ -618,7 +632,7 @@ const writePage = async (deps: PageResolverDeps, event: PageEvent<WriteArgs>) =>
           ? await placementFor(client, {
               pageId: created.pageId,
               title: args.title,
-              keywords: extractKeywords(args.content ?? ''),
+              keywords: keywordsOf(args.content ?? '', format),
             })
           : undefined
       return { ...created, created: true, ...(placement !== undefined ? { placement } : {}) }
@@ -635,6 +649,7 @@ const writePage = async (deps: PageResolverDeps, event: PageEvent<WriteArgs>) =>
     pageId,
     expectedRevisionId: args.expectedRevisionId,
     ...(args.content !== null && args.content !== undefined ? { content: args.content } : {}),
+    ...(args.format ? { format: pageFormat(args.format) } : {}),
     ...(args.title ? { title: args.title } : {}),
     ...(args.type ? { type: pageType(args.type, 'document') } : {}),
     ...(args.status ? { status: pageStatus(args.status) } : {}),

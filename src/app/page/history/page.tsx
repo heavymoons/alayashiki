@@ -13,6 +13,7 @@ import { DiffView } from '@/lib/diff-view'
 import { useLocale, useT } from '@/lib/locale'
 import { Markdown } from '@/lib/markdown'
 import { ListFooter } from '@/lib/page-list'
+import { SvgView } from '@/lib/svg-view'
 import { pageHref } from '@/lib/pages'
 import {
   canRedact,
@@ -28,8 +29,12 @@ import { Byline } from '@/lib/byline-view'
 
 type Entry = NonNullable<Schema['PageHistoryEntry']['type']>
 
-/** A version's body as `readPage` answered it: empty, with `redactedAt`, once redacted (#231). */
-type Body = { content: string; redactedAt?: string | null }
+/**
+ * A version's body as `readPage` answered it: empty, with `redactedAt`, once
+ * redacted (#231); and what it is written in, which can differ from one
+ * version to the next (#339).
+ */
+type Body = { content: string; format?: string | null; redactedAt?: string | null }
 
 /** The body of one version, as `readPage` answered it for that revision. */
 type Version = Body & { revisionId: string; at?: string | null }
@@ -135,7 +140,7 @@ const HistoryBody = () => {
     try {
       const data = unwrap('readPage', await client.queries.readPage({ pageId, revisionId }))
       if (!current()) return
-      bodies.current.set(revisionId, { content: data.content, redactedAt: data.redactedAt })
+      bodies.current.set(revisionId, { content: data.content, format: data.format, redactedAt: data.redactedAt })
       await showChange(revisionId, data.parentRevisionId ?? null, data.revisionCreatedAt ?? data.updatedAt)
     } catch (cause) {
       console.error('reading the asked revision failed', cause)
@@ -149,7 +154,7 @@ const HistoryBody = () => {
     const known = bodies.current.get(revisionId)
     if (known !== undefined) return known
     const data = unwrap('readPage', await client.queries.readPage({ pageId, revisionId }))
-    const read = { content: data.content, redactedAt: data.redactedAt }
+    const read = { content: data.content, format: data.format, redactedAt: data.redactedAt }
     bodies.current.set(revisionId, read)
     return read
   }
@@ -379,6 +384,16 @@ const HistoryBody = () => {
           ) : (
             <p className="hint">{t('history.redactedCompare')}</p>
           )}
+          {/* Two drawings are also shown as drawn, the earlier first, under the change to their source (#339). */}
+          {comparison.diff && (comparison.from.format === 'svg' || comparison.to.format === 'svg') ? (
+            <div className="side-by-side">
+              {[comparison.from, comparison.to].map((version) => (
+                <div key={version.revisionId}>
+                  {version.format === 'svg' ? <SvgView source={version.content} /> : <Markdown text={version.content} />}
+                </div>
+              ))}
+            </div>
+          ) : null}
         </section>
       ) : null}
 
@@ -394,6 +409,9 @@ const HistoryBody = () => {
           </div>
           {viewing.redactedAt ? (
             <p className="hint">{t('history.redactedBody')}</p>
+          ) : viewing.format === 'svg' ? (
+            // Drawn with the pictures it named then; one since purged says so under it (#339).
+            <SvgView source={viewing.content} />
           ) : (
             <Markdown text={viewing.content} />
           )}

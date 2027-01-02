@@ -37,6 +37,26 @@ export const RULES = `この workspace での書き方の一例です。サー�
 - **1ページは 30KB（日本語で約1万字）までを目安にします。** 超えたら、キーワードでつながる複数のページに分けます。
   - なぜ: ページは読むたびにエージェントの文脈を使います。サーバの上限（384KB）は書き込みが失敗する点で、目安ではありません。
 
+## SVG の図
+
+- **デザインを共有するなら、document を SVG の図として作れます**（\`write_page\` の \`format\` を \`svg\` に）。新しいページの既定は Markdown で、形式を本文から推測することはありません。issue とコメントは Markdown です。
+- **図はシンプルに書きます。** 文字は \`<text>\` に、直す部分には役割のわかる \`id\` を付け、写真や細かい絵は添付した画像にします。
+  - なぜ: 次に直す人やエージェントは、ソースを読んで直します。作図の道具はありません。
+- **キーワードは \`<title>\` か \`<desc>\` の中に書きます。** 図の中に描く \`<text>\` の \`[[...]]\` は索引に入りません。
+- **画像は \`<image href="alayashiki-file:<fileId>">\` で添付を指します。** URL や画像そのものは本文に入れません。
+  - なぜ: 期限付きの URL はすぐ切れ、画像そのものは本文の上限（384KB）を使います。
+- スクリプト、イベント属性、\`foreignObject\`、アニメーション、図の外へのリンクは描きません。例:
+
+\`\`\`svg
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">
+  <title>番組の見出し</title>
+  <desc>[[番組/朝のニュース]] のオープニングで使う</desc>
+  <rect id="background" width="640" height="360" fill="#123456"/>
+  <image id="photo" href="alayashiki-file:<fileId>" x="400" y="40" width="200" height="150"/>
+  <text id="headline" x="40" y="200" font-size="48" fill="#ffffff">今日の特集</text>
+</svg>
+\`\`\`
+
 ## status（active / inactive）
 
 - **閉じた issue と、古くなった document は inactive にします。** 消しません。

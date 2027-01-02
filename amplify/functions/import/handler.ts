@@ -57,6 +57,7 @@ import type {
 } from '../../shared/export-format'
 import { fileKey } from '../../shared/files'
 import { newId, snippetOf } from '../../shared/ids'
+import { formatOf, snippetSourceOf } from '../../shared/page-format'
 import { keywordStatIndexKeys, rebuildKeywordStats } from '../../shared/keyword-stats'
 import type { KeywordStatFacts } from '../../shared/keyword-stats'
 import {
@@ -1070,6 +1071,8 @@ const revisionRow = (page: ArchivePage, revision: ArchiveRevision, owner: string
     parentRevisionId: revision.parentRevisionId,
     content: revision.content,
     contentBytes: utf8ByteLength(revision.content),
+    // Only a drawing's, as the writers record it (#339).
+    format: formatOf(revision.format) === 'svg' ? 'svg' : undefined,
     title: revision.title,
     type: revision.type,
     createdByActorId: owner,
@@ -1165,7 +1168,9 @@ const pageRow = (page: ArchivePage, current: ArchiveRevision, owner: string): Ex
     issueNumber: page.issueNumber,
     currentRevisionId: page.currentRevisionId,
     indexedRevisionId: page.currentRevisionId,
-    snippet: snippetOf(current.content),
+    // The current revision's format, as `editSteps` leaves the row (#339).
+    format: formatOf(current.format) === 'svg' ? 'svg' : undefined,
+    snippet: snippetOf(snippetSourceOf(current.content, formatOf(current.format))),
     contentBytes,
     keywords: page.keywords.map((entry) => entry.keyword),
     commentCount: comments.length,
